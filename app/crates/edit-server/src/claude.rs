@@ -433,7 +433,7 @@ pub fn base(binary: &Path, cwd: &Path) -> Options {
             ("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL".into(), "1".into()),
             (
                 "CLAUDE_AGENT_SDK_CLIENT_APP".into(),
-                format!("edit/{}", crate::config::BUILD),
+                format!("edit/{}", crate::config::current_build()),
             ),
             ("MCP_TOOL_TIMEOUT".into(), "900000".into()),
             ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT".into(), "900000".into()),

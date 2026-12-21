@@ -185,6 +185,10 @@ pub async fn main(args: &[String]) -> Res<()> {
     };
     match command {
         "--version" | "-V" | "-v" | "version" => {
+            // The nightly number travels with the UI. Ask the installed server without starting it.
+            if BUILD.starts_with("packaged-") {
+                return commands::program::hand_over("--version", &[]);
+            }
             out(&format!("edit {BUILD}"));
             Ok(())
         }

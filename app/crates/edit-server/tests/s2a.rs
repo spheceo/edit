@@ -384,7 +384,10 @@ async fn an_export_a_restart_cut_short_is_carried_on_or_crossed_off() {
     );
     let kept = app.jobs.get(&format!("export:{alone}")).unwrap();
     assert_eq!(kept.state, State::Failed);
-    assert_eq!(kept.build.as_deref(), Some(edit_server::config::BUILD));
+    assert_eq!(
+        kept.build.as_deref(),
+        Some(edit_server::config::current_build())
+    );
     assert!(kept.error.unwrap().contains("share it again"));
     app.jobs.stop();
 }
@@ -414,7 +417,10 @@ async fn a_wait_says_what_it_needs_and_ends_at_once_with_nothing_to_wait_on() {
         Some("application/x-ndjson; charset=utf-8")
     );
     let said = lines(&answer);
-    assert_eq!(said[0]["hello"]["build"], edit_server::config::BUILD);
+    assert_eq!(
+        said[0]["hello"]["build"],
+        edit_server::config::current_build()
+    );
     assert_eq!(
         said.last().unwrap()["end"],
         json!({ "state": "none", "line": "no export of it is running or just ended (edit export starts one)" })
@@ -738,7 +744,7 @@ async fn the_log_the_diagnostics_and_the_timings_answer_as_the_bun_server_does()
         .await;
     assert_eq!(kept.json(), json!({ "ok": true }));
     let diagnostics = client.get("/api/diagnostics").await.json();
-    assert_eq!(diagnostics["version"], edit_server::config::BUILD);
+    assert_eq!(diagnostics["version"], edit_server::config::current_build());
     assert_eq!(diagnostics["home"], home.path().to_string_lossy().as_ref());
     assert_eq!(diagnostics["claude"], Value::Null);
     let timing = diagnostics["timings"]

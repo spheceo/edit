@@ -326,7 +326,7 @@ fn read_kept(path: &Path) -> Option<Bytes> {
 }
 
 async fn off<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
+    crate::spawn_blocking(work)
         .await
         .map_err(|error| format!("a block's disk work crashed: {error}"))
 }

@@ -1159,7 +1159,7 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                         &key,
                         State::Failed,
                         Some(message),
-                        Some(crate::config::BUILD),
+                        Some(crate::config::current_build()),
                     );
                 }
                 if share_job(app, project).is_some_and(|job| job.state == State::Failed) {
@@ -3404,7 +3404,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                         &job.key,
                         State::Failed,
                         Some("sharing needs Edit's cloud (sign in)"),
-                        Some(crate::config::BUILD),
+                        Some(crate::config::current_build()),
                     );
                     return Ok(());
                 }

@@ -16,8 +16,8 @@
 // - the page: headless Chrome opens the editor (window.__edit.preview) and asserts the first frame within 3 s, no
 //   decode error, a 3 s play with videoMisses at most 5 and no audio
 //   underrun, a scrub of 60 positions showing over half of them, full screen
-//   in and out with the picture still drawn after; then scripts/home-audit.ts
-//   at two widths against the same server. Between them it opens a script
+//   in and out with the picture still drawn after; scripts/home-audit.ts
+//   at two widths against the same server. It also opens a script
 //   as well (Script mode plays on the editor's player):
 //   one written as an import leaves it, its preview made the same
 //   way, and through window.__editScript (script/player.ts) asserts the
@@ -420,17 +420,21 @@ async function pageChecks(id: string): Promise<void> {
   );
   slowHere("scrub settles where it stopped", scrub.last === scrub.wanted, `frame ${scrub.last} drawn (${scrub.wanted} asked, within 10 s)`);
   timing("scrub coverage", scrub.shown > 30, `${scrub.shown} of 60 positions drawn (over 30)`);
-  // Full screen (F) and back; the picture is still drawn after.
-  const key = async () => {
+  // Chrome can leave the test tab in the background on a hosted Mac. Focus it before sending F
+  // and wait for each full screen transition to finish before asking for the next one.
+  await page.send("Page.bringToFront");
+  const toggle = async (enter: boolean) => {
     for (const type of ["keyDown", "keyUp"]) await page.send("Input.dispatchKeyEvent", { type, key: "f", code: "KeyF", text: type === "keyDown" ? "f" : undefined, windowsVirtualKeyCode: 70 });
-    await sleep(600);
+    for (let tries = 0; tries < 50; tries++) {
+      await sleep(50);
+      if (await page.js("document.fullscreenElement !== null") === enter) return true;
+    }
+    return false;
   };
   await page.js("document.activeElement?.blur?.(), true");
-  await key();
-  const full = await page.js("document.fullscreenElement !== null");
+  const full = await toggle(true);
   await shot(page, "full-screen");
-  await key();
-  const back = await page.js("document.fullscreenElement === null");
+  const back = full && await toggle(false);
   await page.js(`${P}.seek(${frames(4)})`);
   let drawn = null;
   for (let tries = 0; tries < 200 && drawn !== frames(4); tries++) {
@@ -479,7 +483,6 @@ async function scriptChecks(): Promise<void> {
     record("the script's player", "skip", "no Chrome on this machine");
     return;
   }
-  if (!makeScript()) return;
   const page = await openPage(`/scripts/${SCRIPT_ID}`);
   const opened = page.navigated;
   const S = "window.__editScript";
@@ -642,12 +645,21 @@ try {
           if (NATIVE_WARM) await nativeChecks(id, NATIVE, join(OUT, "warm"), "warm ");
         }
       } else {
-        await pageChecks(id).catch((error: unknown) => check("the page's player", false, String(error)));
-        running.chrome?.kill();
-        await running.chrome?.exited;
-        await scriptChecks().catch((error: unknown) => check("the script's player", false, String(error)));
-        running.chrome?.kill();
-        await homeAudit();
+        // Home uses its own Chrome profile and debugging port. Give it both fixtures before checking
+        // layouts alongside playback on CI. Keep real-machine playback timings free of that extra work.
+        const scriptReady = chromePath() === null || makeScript();
+        const players = async () => {
+          await pageChecks(id).catch((error: unknown) => check("the page's player", false, String(error)));
+          running.chrome?.kill();
+          await running.chrome?.exited;
+          if (scriptReady) await scriptChecks().catch((error: unknown) => check("the script's player", false, String(error)));
+          running.chrome?.kill();
+        };
+        if (HOSTED) await Promise.all([players(), homeAudit()]);
+        else {
+          await players();
+          await homeAudit();
+        }
       }
     }
   }

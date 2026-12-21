@@ -22,7 +22,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::events::Severity;
 use crate::files::now_ms;
 use crate::http::body::Body as JsonBody;
@@ -97,7 +97,7 @@ async fn wait(
                 sent_at = tokio::time::Instant::now();
             }};
         }
-        say!(json!({ "hello": { "pid": std::process::id(), "build": BUILD } }));
+        say!(json!({ "hello": { "pid": std::process::id(), "build": current_build() } }));
         let look_every = Duration::from_millis(
             app.waits
                 .timing
@@ -265,7 +265,7 @@ mod tests {
     async fn a_wait_ends_cleanly_through_compression() {
         for lines in ndjson_through_compression(routes(), "/api/wait?what=task&task=t1").await {
             let build = lines.first().and_then(|line| line.pointer("/hello/build"));
-            assert_eq!(build.and_then(Value::as_str), Some(BUILD));
+            assert_eq!(build.and_then(Value::as_str), Some(current_build()));
             let end = lines.last().and_then(|line| line.pointer("/end/line"));
             assert_eq!(
                 end.and_then(Value::as_str),

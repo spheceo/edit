@@ -216,7 +216,7 @@ impl Support {
     }
 
     pub fn attach(&self, app: &Arc<App>) {
-        let build = crate::config::BUILD;
+        let build = crate::config::current_build();
         if std::env::var("EDIT_CLAUDE_MAINTENANCE").as_deref() == Ok("0") {
             return;
         }

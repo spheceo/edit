@@ -423,7 +423,7 @@ pub async fn dispatch(
             json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false }, "prompts": { "listChanged": false } },
-                "serverInfo": { "name": "edit", "version": crate::config::BUILD },
+                "serverInfo": { "name": "edit", "version": crate::config::current_build() },
                 "instructions": instructions::INSTRUCTIONS,
             })
         }

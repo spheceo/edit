@@ -115,6 +115,7 @@ pub mod native_sources;
 pub mod old_copies;
 pub mod other_projects;
 pub mod outages;
+pub mod package;
 pub mod paid;
 pub mod patch;
 pub mod people;
@@ -200,6 +201,16 @@ use tokio::task::JoinHandle;
 
 pub use config::Config;
 
+/// Hundreds of request and tool handlers pass different closures to the same blocking pool.
+/// Give Tokio one task type per result type so changing one handler recompiles less code.
+#[track_caller]
+pub(crate) fn spawn_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> JoinHandle<T> {
+    let work: Box<dyn FnOnce() -> T + Send> = Box::new(work);
+    tokio::task::spawn_blocking(work)
+}
+
 /// How long a stop waits for requests in flight before it lets go of them (those held open only to wait end at once:
 /// `Platform::close`). A process left seconds after Quit is still Edit to macOS, which hands it an open meant for a
 /// new one (the M4, Dec 16: Edit reopened within 3 s of Quit stayed closed).
@@ -224,7 +235,7 @@ pub struct App {
     pub allowed_hosts: RwLock<Vec<String>>,
     /// The home's token internal routes want (`None`: not asked, as in tests that say so).
     pub api_token: Option<String>,
-    /// The web UI's built files on disk; `None`: the UI built into this binary (http/assets.rs).
+    /// The web UI's built files on disk; `None`: the packaged or embedded UI (http/assets.rs).
     pub web: Option<PathBuf>,
     pub started: Instant,
     port: AtomicU16,
@@ -529,7 +540,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         "edit",
         &format!(
             "{} answering on http://{addr} for {}",
-            config::BUILD,
+            config::current_build(),
             app.store.home().display()
         ),
     );

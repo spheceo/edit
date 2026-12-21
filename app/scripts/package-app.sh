@@ -6,7 +6,7 @@
 #   scripts/package-app.sh <target> <package dir> <out dir>
 #
 # <package dir> holds edit (crates/edit-cli), edit-window (the window, with Edit's
-# server and the UI inside it: scripts/build-release.sh), edit-ffmpeg, qjs-<target>,
+# server inside it), edit-ui (nightlies only), edit-ffmpeg, qjs-<target>,
 # edit-firecrawl with edit-firecrawl-LICENSE.txt, edit-speech and edit-webkit (the
 # release workflow's package/). Edit.app is edit-window (Contents/MacOS) with the
 # rest in its Resources. Writes <out>/Edit-<target>.zip (+ .sha256) and
@@ -36,16 +36,25 @@ trap 'rm -rf "$work"; if [[ -n "${keychain:-}" ]]; then security list-keychains 
 
 echo "==> Edit.app ($target)"
 # The release has the window already (scripts/build-release.sh, with custom-protocol as `tauri build` makes it, the
-# server and the UI inside): it's bundled as it is, not compiled again. Anywhere else (a Mac by hand), `tauri build`
+# server inside): it's bundled as it is, not compiled again. Anywhere else (a Mac by hand), `tauri build`
 # compiles it first, the UI inside too (`just web` before).
 helper="${CARGO_TARGET_DIR:-$root/target}/$target/release/edit-window"
 tauri=(build --features embed-web)
-if [[ "${CI:-}" == true && -x "$helper" ]]; then tauri=(bundle); fi
+if [[ "${CI:-}" == true ]]; then
+  # This may be a fresh runner with only the restored programs. Bundle the one the smoke test ran.
+  mkdir -p "${helper:h}"
+  install -m 755 "$pkg/edit-window" "$helper"
+  tauri=(bundle)
+fi
 (cd "$root/crates/edit-window" && bunx @tauri-apps/cli@2.12.4 "${tauri[@]}" --target "$target" --bundles app --config \
   "{\"bundle\":{\"resources\":{\"$pkg/edit-ffmpeg\":\"edit-ffmpeg\",\"$pkg/qjs-$target\":\"qjs-$target\",\"$pkg/edit-firecrawl\":\"edit-firecrawl\",\"$pkg/edit-firecrawl-LICENSE.txt\":\"edit-firecrawl-LICENSE.txt\",\"$pkg/edit-speech\":\"edit-speech\",\"$pkg/edit-webkit\":\"edit-webkit\",\"$pkg/edit\":\"edit\"}}}")
 built="${CARGO_TARGET_DIR:-$root/target}/$target/release/bundle/macos/Edit.app"
 app="$work/Edit.app"
 ditto "$built" "$app"
+# Seal the same UI that the command-line archive carries, before signing and notarising.
+if [[ -f "$pkg/edit-ui" ]]; then
+  install -m 644 "$pkg/edit-ui" "$app/Contents/Resources/edit-ui"
+fi
 # crates/edit-window/Info.plist's reasons, merged in by tauri: without them macOS refuses Desktop, Documents and
 # Downloads without asking (the folder picker on the M4, nightly-75).
 for key in NSDesktopFolderUsageDescription NSDocumentsFolderUsageDescription NSDownloadsFolderUsageDescription; do
@@ -88,23 +97,27 @@ echo "==> edit-firecrawl starts as signed"
 # The signed server must start and answer before anything ships: a program can hang
 # at start under the hardened runtime (script mode's, Oct 23), which only this signing
 # shows. `edit serve` as the team runs it: the command hands it to the window's
-# binary (Contents/MacOS/edit-window serve), the UI inside it.
+# binary (Contents/MacOS/edit-window serve), with the UI sealed in the app.
 echo "==> The signed server starts"
 server="$app/Contents/Resources/edit"
 limit=30
-perl -e 'alarm shift; exec @ARGV' "$limit" "$server" --version || { echo "the signed edit didn't answer --version within ${limit}s" >&2; exit 1; }
-perl -e 'alarm shift; exec @ARGV' "$limit" "$app/Contents/MacOS/edit-window" --version || { echo "the signed edit-window didn't answer --version within ${limit}s" >&2; exit 1; }
+for program in "$server" "$app/Contents/MacOS/edit-window"; do
+  version=$(perl -e 'alarm shift; exec @ARGV' "$limit" "$program" --version) || { echo "the signed $program didn't answer --version within ${limit}s" >&2; exit 1; }
+  echo "$program: $version"
+  if [[ -n "${EDIT_BUILD:-}" && "$version" != "edit $EDIT_BUILD" ]]; then echo "expected edit $EDIT_BUILD" >&2; exit 1; fi
+done
 home="$work/smoke-home"
 mkdir -p "$home"
-EDIT_KEYCHAIN_FILE="$home/keychain.json" EDIT_ADOPT_SHELL_ENV=1 EDIT_NO_BROWSER=1 EDIT_CLAUDE_MAINTENANCE=0 "$server" serve --home "$home" --port 7797 >"$work/smoke.log" 2>&1 &
+EDIT_ACCOUNTS_URL=http://127.0.0.1:9 EDIT_RELAY_URL=http://127.0.0.1:9 EDIT_RELAY_TOKEN='' \
+  EDIT_KEYCHAIN_FILE="$home/keychain.json" EDIT_ADOPT_SHELL_ENV=1 EDIT_NO_BROWSER=1 EDIT_CLAUDE_MAINTENANCE=0 "$server" serve --home "$home" --port 7797 >"$work/smoke.log" 2>&1 &
 smoke=$!
 answered=0
 for _ in $(seq 1 $((limit * 2))); do
   if curl -fsS -m 2 http://127.0.0.1:7797/api/health 2>/dev/null | grep -q '"name":"edit"'; then answered=1; break; fi
   sleep 0.5
 done
-# The UI is inside: its page answers without apps/web/dist anywhere.
-(( ! answered )) || curl -fsS -m 5 http://127.0.0.1:7797/ | grep -qi '<!doctype html' || { echo "the signed server has no UI inside" >&2; answered=0; }
+# The signed copy must serve this commit's UI, even when its program came from a previous build.
+(( ! answered )) || curl -fsS -m 5 http://127.0.0.1:7797/ | cmp "$root/apps/web/dist/index.html" - || { echo "the signed server has the wrong UI" >&2; answered=0; }
 kill "$smoke" 2>/dev/null || true
 wait "$smoke" 2>/dev/null || true
 (( answered )) || { echo "the signed edit serve didn't answer within ${limit}s:" >&2; cat "$work/smoke.log" >&2; exit 1; }
@@ -126,5 +139,9 @@ fi
 zip="$out/Edit-$target.zip"
 rm -f "$zip"
 ditto -c -k --keepParent "$app" "$zip"
+# Exercise the exact archive and extraction path an already installed Edit.app will use.
+ditto -x -k "$zip" "$work/update"
+codesign --verify --deep --strict "$work/update/Edit.app"
+if [[ -f "$pkg/edit-ui" ]]; then cmp "$pkg/edit-ui" "$work/update/Edit.app/Contents/Resources/edit-ui"; fi
 (cd "$out" && shasum -a 256 "${zip:t}" >"${zip:t}.sha256")
 echo "==> ${zip:t}, ${dmg:t}"

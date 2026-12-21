@@ -2,15 +2,14 @@ import type { D1Statement } from "../d1";
 import { stringify } from "../cjson";
 import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
-import { CLEANUP_KIND, baseOf, clearedMedia, due, dueForSweep, footageOf, identities, isMasterKey, keptSourcePrefix, lastActive, plan, refetchable, registrySources, type RegistryRow, type SweepProject, type SweepScript, type Unit } from "./footage-plan";
-import { docsOf, guard, retried, v, validate, type Doc } from "./rows";
-import { SCRIPTS_TABLE } from "../../script_names";
+import { CLEANUP_KIND, DAY, INACTIVE_DAYS, baseOf, clearedIds, clearedMedia, due, dueForKeptSource, footageOf, identities, isMasterKey, keptSourcePrefix, lastActive, plan, refetchable, registrySources, type RegistryRow, type SweepProject, type SweepScript, type Unit } from "./footage-plan";
+import { docsOf, guard, isStale, retried, v, validate, type Doc } from "./rows";
+import { activityColumns, activityOf, activityValues, idleOwners, referenceStamp, sameActivity, sameReferences } from "./activity";
+import { SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "../../script_names";
 
 /**
- * The footage sweep on D1 (convex/footage.ts and footageSweep.ts, Sphe, Nov
- * 15; from Dec 16, 7 days, and a project not Done untouched 15 days for footage that can come back): a project Done on Home and untouched for 7 days has the footage only
- * it uses deleted from R2, to be fetched again from its sources when someone
- * brings it back. The master and its kept source wait 30 days in both
+ * The footage sweep applies the team's activity clock and keeps anything
+ * Edit cannot fetch back. A master and its kept source wait 30 days in
  * footage-plan.ts and accounts' footagePlan.ts. The relay runs
  * `footage:sweep` once a day (index.ts),
  * sending what the live scripts hold in their `edit-shared.json`.
@@ -54,7 +53,7 @@ export interface State {
 }
 
 /**
- * What a run costs (the sweep is one cron invocation: Workers allow it 1,000 subrequests and 128 MB): the tables it
+ * What a run costs (the sweep is one memory-limited cron invocation): the tables it
  * reads whole are read a page at a time (`PAGE` rows: a page of thumbnails, up to 142 KB a row on prod, is a few MB,
  * where 4,000 at once could be hundreds), each page's references taken and the page let go; every body's R2 key
  * comes with the projects' read, the registry `BATCH` sources a statement, and `clear`'s reads one batch; the bodies
@@ -67,9 +66,10 @@ const BODIES = 6;
 const rowsOf = async (ctx: PortCtx, table: string, limit: number, select = "*") => (await ctx.db.prepare(`SELECT ${select} FROM "${table}" ORDER BY "_creationTime", rowid LIMIT ?`).bind(limit).all()).results;
 const all = async <T>(ctx: PortCtx, table: string, limit: number) => docsOf<T>(table, await rowsOf(ctx, table, limit));
 
-/** `all`'s rows (the same ones, in its order), `PAGE` at a time: each page handed to `each`, then let go. */
-async function eachPage<T>(ctx: PortCtx, table: string, limit: number, each: (rows: T[]) => void): Promise<void> {
-  const order = (await ctx.db.prepare(`SELECT rowid AS "r" FROM "${table}" ORDER BY "_creationTime", rowid LIMIT ?`).bind(limit).all<{ r: number }>()).results.map((row) => row.r);
+/** Freeze the order using only row numbers. The last library version has
+ * exactly the same hold on its footage as the first, however large the library. */
+async function eachPage<T>(ctx: PortCtx, table: string, each: (rows: T[]) => void): Promise<void> {
+  const order = (await ctx.db.prepare(`SELECT rowid AS "r" FROM "${table}" ORDER BY "_creationTime", rowid`).all<{ r: number }>()).results.map((row) => row.r);
   for (let at = 0; at < order.length; at += PAGE) {
     const some = order.slice(at, at + PAGE);
     const found = (await ctx.db.prepare(`SELECT *, rowid AS "_rowid" FROM "${table}" WHERE rowid IN (SELECT "value" FROM json_each(?))`).bind(JSON.stringify(some)).all()).results;
@@ -85,26 +85,31 @@ const textOf = (row: Doc) => JSON.stringify(row);
 /** `footage:state`'s answer, and each project body's R2 key (by its `_storage` id; null: none) for the run. */
 async function gather(ctx: PortCtx): Promise<{ state: State; keys: Map<string, string | null> }> {
   const now = ctx.now();
-  const [found, locks, later] = await Promise.all([
-    rowsOf(ctx, "editProjects", 4000, '*, (SELECT "key" FROM "_storage" WHERE "_storage"."_id" = "editProjects"."body") AS "_bodyKey"'),
+  const [found, locks, later, scriptVisits] = await Promise.all([
+    rowsOf(ctx, "editProjects", 4000, `*, ${activityColumns("edit")}, (SELECT "key" FROM "_storage" WHERE "_storage"."_id" = "editProjects"."body") AS "_bodyKey"`),
     all<LockDoc>(ctx, "editLocks", 4000),
     all<LaterDoc>(ctx, "editLater", 4000),
+    ctx.db.prepare(`SELECT "scriptId", ${activityColumns("script")} FROM "${SCRIPTS_TABLE}" WHERE "deletedAt" IS NULL`).all(),
   ]);
+  if ([found, locks, later].some((rows) => rows.length === 4000)) throw new Error("Refusing to clear footage with an incomplete project scan.");
   const rows = docsOf<ProjectDoc>("editProjects", found);
   const keys = new Map(found.map((row) => [String(row.body), (row._bodyKey as string | null) ?? null]));
   const lockOf = new Map(locks.map((lock) => [lock.projectId, lock.until]));
   const doneAt = new Map(later.filter((row) => row.done === true && row.key.startsWith("edit:")).map((row) => [row.key.slice("edit:".length), row.at]));
+  const visits = new Map(scriptVisits.results.map((row) => [String(row.scriptId), activityOf(row)]));
   const scriptLater = new Map(later.filter((row) => row.key.startsWith("script:")).map((row) => [row.key.slice("script:".length), row]));
   const held = new Map<string, string>();
   const hold = (text: string, who: string) => {
     for (const ref of identities(text)) if (!held.has(ref)) held.set(ref, who);
   };
   const scripts: State["scripts"] = [];
-  await eachPage<ScriptDoc>(ctx, SCRIPTS_TABLE, 4000, (page) => {
+  await eachPage<ScriptDoc>(ctx, SCRIPTS_TABLE, (page) => {
     for (const row of page) {
       if (row.deletedAt) continue;
       const mark = scriptLater.get(row.scriptId);
       scripts.push({
+        ...visits.get(row.scriptId),
+        lockedUntil: lockOf.get(`${SCRIPT_LOCK_PREFIX}${row.scriptId}`) ?? null,
         scriptId: row.scriptId,
         title: row.title,
         updatedAt: row.updatedAt,
@@ -119,15 +124,19 @@ async function gather(ctx: PortCtx): Promise<{ state: State; keys: Map<string, s
   const holdLive = (who: string) => (page: (Doc & { deletedAt?: number })[]) => {
     for (const row of page) if (!row.deletedAt) hold(textOf(row), who);
   };
-  await eachPage(ctx, "ideas", 4000, holdLive("an idea"));
-  await eachPage(ctx, "thumbnails", 4000, holdLive("a thumbnail"));
-  await eachPage(ctx, "thumbnailAssets", 4000, holdLive("a thumbnail asset"));
-  await eachPage<Doc>(ctx, "editNotes", 8000, (page) => {
+  await eachPage(ctx, "ideas", holdLive("an idea"));
+  await eachPage(ctx, "thumbnails", holdLive("a thumbnail"));
+  await eachPage(ctx, "thumbnailAssets", holdLive("a thumbnail asset"));
+  await eachPage<Doc>(ctx, "editLibraryVersions", (page) => {
+    for (const row of page) hold(textOf(row), "a library version");
+  });
+  await eachPage<Doc>(ctx, "editNotes", (page) => {
     for (const row of page) hold(textOf(row), "a note");
   });
   const state: State = {
     now,
-    projects: rows.map((row) => ({
+    projects: rows.map((row, i) => ({
+      ...activityOf(found[i]!),
       projectId: row.projectId,
       name: row.name,
       rev: row.rev,
@@ -136,7 +145,7 @@ async function gather(ctx: PortCtx): Promise<{ state: State; keys: Map<string, s
       doneAt: doneAt.get(row.projectId) ?? null,
       archived: !!row.archived,
       cleared: !!row.footageCleared,
-      ...(row.footageCleared ? { clearedRefs: [...identities(JSON.stringify(row.footageCleared))] } : {}),
+      ...(row.footageCleared ? { clearedRefs: [...clearedIds(row.footageCleared)] } : {}),
       lockedUntil: lockOf.get(row.projectId) ?? null,
       body: row.body,
     })),
@@ -178,7 +187,7 @@ type Versioned = { _id: string; version: number | null };
 /** Planned projects whose reads `clear` sends in one batch (three statements each). */
 const CLEAR_READS = 50;
 
-async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: number; why?: string }> {
+async function clear(ctx: PortCtx, projects: Planned[], snapshot?: { stamp: number; scriptIds: string[] }): Promise<{ cleared: number; why?: string }> {
   return retried(async () => {
     const now = ctx.now();
     const rows: ProjectDoc[] = [];
@@ -188,7 +197,7 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
     const reads: (Record<string, unknown> | null)[][] = [];
     for (let at = 0; at < projects.length; at += CLEAR_READS) {
       const statements = projects.slice(at, at + CLEAR_READS).flatMap((planned) => [
-        ctx.db.prepare(firstWithVersion("editProjects", "projectId", "*")).bind(planned.projectId),
+        ctx.db.prepare(firstWithVersion("editProjects", "projectId", `*, ${activityColumns("edit")}`)).bind(planned.projectId),
         ctx.db.prepare(firstWithVersion("editLater", "key", '"done", "at"')).bind(`edit:${planned.projectId}`),
         ctx.db.prepare(firstWithVersion("editLocks", "projectId", '"until"')).bind(planned.projectId),
       ]);
@@ -202,6 +211,7 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
       const later = laterRow;
       const lock = lockRow;
       const project: SweepProject = {
+        ...activityOf(found!),
         projectId: row.projectId,
         name: row.name,
         rev: row.rev,
@@ -210,7 +220,7 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
         doneAt: later?.done === 1 ? later.at : null,
         archived: !!row.archived,
         cleared: !!row.footageCleared,
-        ...(row.footageCleared ? { clearedRefs: [...identities(JSON.stringify(row.footageCleared))] } : {}),
+        ...(row.footageCleared ? { clearedRefs: [...clearedIds(row.footageCleared)] } : {}),
         lockedUntil: lock?.until ?? null,
         footage: { media: [], refs: new Set<string>() },
       };
@@ -219,7 +229,7 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
         const prefix = keptSourcePrefix(base);
         return source === `${base}#source` && prefix !== null && planned.targets.includes(prefix);
       });
-      const isDue = hasKeptSource ? dueForSweep(project, now) : due(project, now);
+      const isDue = hasKeptSource ? dueForKeptSource(project, now) : due(project, now);
       if (!isDue || lastActive(project) !== planned.lastActive) return { cleared: 0, why: `${planned.projectId} is no longer due` };
       rows.push(row);
       // One guard a project (D1 binds at most 100 values a statement): a change to any of these makes it plan again,
@@ -227,10 +237,11 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
       judged.push(
         guard(
           ctx.db,
-          [sameFirst("editProjects", "projectId"), sameFirst("editLater", "key"), sameFirst("editLocks", "projectId")].join(" AND "),
+          [sameFirst("editProjects", "projectId"), sameFirst("editLater", "key"), sameFirst("editLocks", "projectId"), sameActivity].join(" AND "),
           ...[planned.projectId, found!._id, found!._id, found!.version],
           ...[`edit:${planned.projectId}`, later?._id ?? null, later?._id ?? null, later?.version ?? null],
           ...[planned.projectId, lock?._id ?? null, lock?._id ?? null, lock?.version ?? null],
+          ...activityValues("edit", planned.projectId, project),
         ),
       );
     }
@@ -261,7 +272,18 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
     }
     // Nothing planned: nothing to write (Convex's loops run over nothing).
     if (judged.length === 0 && writes.length === 0) return { cleared: 0 };
-    await ctx.db.batch([...judged, ...writes]);
+    if (snapshot) {
+      judged.push(sameReferences(ctx.db, snapshot.stamp));
+      if (snapshot.scriptIds.length) judged.push(idleOwners(ctx.db, "script", snapshot.scriptIds, now - INACTIVE_DAYS * DAY, now));
+    }
+    try {
+      await ctx.db.batch([...judged, ...writes]);
+    } catch (error) {
+      // A changed shared dependency requires a whole new R2 plan, not a retry
+      // of this batch with yesterday's owners.
+      if (snapshot && isStale(error)) return { cleared: 0, why: "references or activity changed during the scan" };
+      throw error;
+    }
     return { cleared: rows.length };
   });
 }
@@ -270,6 +292,7 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
 async function run(ctx: PortCtx, scriptShared: { scriptId: string; text: string }[]): Promise<unknown> {
   const files = ctx.files;
   if (files === undefined) throw new Error("The footage sweep reads project bodies from R2, which this relay can't reach.");
+  const stamp = await referenceStamp(ctx.db);
   const { state: found, keys } = await gather(ctx);
   const shared = new Map<string, string[]>();
   for (const { scriptId, text } of scriptShared) shared.set(scriptId, [...(shared.get(scriptId) ?? []), ...identities(text)]);
@@ -306,6 +329,25 @@ async function run(ctx: PortCtx, scriptShared: { scriptId: string; text: string 
     }));
   }
   if (masters.some((row) => !row.originalReady)) planned = plan(input);
+  // Test all owners before changing any. A missing source keeps its whole
+  // unit, even where another project could fetch its own copy. Retry on
+  // later passes, including when another unit has already been cleared.
+  const saved = new Map(projects.map((project) => [project.projectId, project.updatedAt]));
+  const checks = planned.flatMap((one) => one.units.flatMap((unit) => unit.media.map((media) => ({
+    base: unit.base, source: unit.kind === "local" ? media.origin : media.source,
+    size: media.size, savedAt: saved.get(one.projectId)!,
+    // Whole Drive downloads recorded by hash can be checked byte-for-byte.
+    // An excerpt or a remux has its own bytes, distinct from the source.
+    sha256: unit.kind === "local" && media.origin?.startsWith("drive:") && !media.origin.includes("#")
+      && !isMasterKey(unit.base, media.original) ? /^sha256:([a-f0-9]{64})$/.exec(unit.base)?.[1] : undefined,
+  }))));
+  const missing = new Set<string>();
+  for (let at = 0; at < checks.length; at += BODIES) {
+    await Promise.all(checks.slice(at, at + BODIES).map(async ({ base, source, size, savedAt, sha256 }) => {
+      if (!source || !(await files.canRestore?.(source, source.includes("#") ? undefined : size, savedAt, sha256).catch(() => false))) missing.add(base);
+    }));
+  }
+  for (const one of planned) one.units = one.units.filter((unit) => !missing.has(unit.base));
   const clearing = SWEEP.clear && unseen.length === 0;
   // A source shared by projects cleared together counts once.
   const sum = (which: (unit: Unit) => boolean) => {
@@ -314,6 +356,8 @@ async function run(ctx: PortCtx, scriptShared: { scriptId: string; text: string 
     return [...counted.values()].reduce((total, bytes) => total + bytes, 0);
   };
   const clearingNow = planned.filter((one) => one.units.length > 0);
+  const releasing = new Set(clearingNow.flatMap((one) => one.units.map((unit) => unit.base)));
+  const scriptIds = scripts.filter((script) => [...script.refs].some((ref) => releasing.has(ref))).map((script) => script.scriptId);
   const done: { cleared: number; why?: string } =
     clearing && clearingNow.length > 0
       ? await clear(
@@ -327,10 +371,12 @@ async function run(ctx: PortCtx, scriptShared: { scriptId: string; text: string 
             sources: [...new Set(one.units.flatMap((unit) => unit.sources))],
             freedBytes: one.units.reduce((bytes, unit) => bytes + unit.bytes, 0),
           })),
+          { stamp, scriptIds },
         )
       : { cleared: 0 };
   return {
     dryRun: !clearing,
+    ...(missing.size ? { unavailableSources: missing.size } : {}),
     ...(unseen.length > 0 ? { scriptsUnseen: unseen.length } : {}),
     ...(done.why !== undefined ? { notCleared: done.why } : {}),
     projects: planned.filter((one) => one.units.length > 0).length,

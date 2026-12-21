@@ -20,6 +20,7 @@ import { projectPorts } from "./ports/projects";
 import { projectsPagePorts } from "./ports/projects-page";
 import { reviewPagePorts } from "./ports/review-page";
 import { reviewsPorts } from "./ports/reviews";
+import { markActivity } from "./ports/activity";
 import { seenPorts } from "./ports/seen";
 import { scriptPorts } from "./ports/scripts";
 
@@ -50,6 +51,7 @@ function portsOf(list: [string, Port][]): Map<string, Port> {
 
 export const PORTS = portsOf([
   ...seenPorts,
+  ["edit:markActivity", markActivity],
   uploadUrlPort,
   // The library, channels and groups (convex/edit.ts, channels.ts, groups.ts).
   ...libraryPorts,

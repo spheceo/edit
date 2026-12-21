@@ -35,6 +35,8 @@ export interface Session {
 
 export interface CleanupRow {
   id: string;
+  /** Time of the original decision, unchanged across retries. */
+  createdAt: number;
   target: string;
   /** What queued it (`edit-footage`, `edit-sweep:<class>`…), when the store says. */
   kind?: string;

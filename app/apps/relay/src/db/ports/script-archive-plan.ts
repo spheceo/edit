@@ -1,10 +1,9 @@
 /**
  * Which idle scripts the footage sweep archives (script-archive.ts), worked out from what the deployment holds:
- * pure, so the archive and its tests decide alike (Sphe, Dec 16: a script untouched for 15 days counts as done, and its
- * footage may go from the cloud if it can come back when someone opens it again; Edit brings it back as it opens,
- * storage.rs `bring_back`).
+ * Nine days after a team visit or Done, fifteen for older clients. Restore
+ * comes from the sources checked at archive time (storage.rs `bring_back`).
  *
- * A script is archived when all of these hold: not deleted; not archived already; untouched SCRIPT_IDLE_DAYS (its last
+ * A script is archived when all of these hold: not deleted; not archived already; idle for the same grace period as an edit (its last
  * save, and its Done or undone mark on Home, as `holds` reads them); nobody holding its lease (`SCRIPT_LOCK_PREFIX` + id); ready;
  * made from YouTube, Drive or a compilation (a disk's file or a commentary's can't come back); with footage in the cloud
  * to free; and every recording its preview is made from told apart from any other, so Edit fetches the same again:
@@ -14,7 +13,7 @@
  *   aside) has its size listed, or its hash in Edit's originals (`edit-shared.json`), or its size as the script's own
  *   sync kept it (its row's files);
  * - compilation: every video its `compilation/videos.json` lists (skips and what failed aside: the list's `missing` and
- *   the script's) is a YouTube video, or a Drive file or folder; Edit takes one back only when the piece it makes from
+ *   the script's) is a YouTube video or individual Drive file. Edit takes one back only when the piece it makes from
  *   it is as long as the part the words were heard on;
  * - and it has a length (its summary's `durationMs`), and every footage file its row names is one Edit fetches again
  *   or makes again (`whyNotFetched`): its preview, a compilation's kept video (`compilation/NN.ext`, by its link), a
@@ -27,7 +26,8 @@
  * `edit-shared.json` and every other small file stay. When it can't tell, it doesn't archive.
  */
 
-import { DAY, SCRIPT_IDLE_DAYS } from "./footage-plan";
+import type { Activity } from "./activity";
+import { DAY, idleDays } from "./footage-plan";
 import { SCRIPT_KEYS } from "../../script_names";
 
 /** Who the archive says archived it (Edit's banner, and the relay keeping it until Edit says the footage is back). */
@@ -51,7 +51,8 @@ export interface ScriptFile {
 }
 
 /** A script as the archive sees it. */
-export interface ArchiveScript {
+export interface ArchiveScript extends Activity {
+  done?: boolean;
   scriptId: string;
   title: string;
   rev: number;
@@ -110,8 +111,8 @@ export function footageOf(script: Pick<ArchiveScript, "scriptId" | "files">): Sc
   });
 }
 
-/** When it was last touched: its last save, or its Done or undone mark. */
-export const lastTouched = (script: Pick<ArchiveScript, "updatedAt" | "laterAt">): number => Math.max(script.updatedAt, script.laterAt ?? 0);
+/** A real visit supersedes the legacy save clock. Review work also extends the grace period. */
+export const lastTouched = (script: Activity & Pick<ArchiveScript, "updatedAt" | "laterAt">): number => Math.max(script.activityAt ?? Math.max(script.updatedAt, script.legacySeenAt ?? 0), script.laterAt ?? 0, script.reviewAt ?? 0);
 
 /** Why it isn't archived on what the database alone says (null: it may be, once its recordings are told). */
 export function whyNotYet(script: ArchiveScript, now: number): string | null {
@@ -120,7 +121,9 @@ export function whyNotYet(script: ArchiveScript, now: number): string | null {
   if (!ARCHIVE_KINDS.has(script.kind)) return script.kind === "file" ? "a file from someone's disk" : `a ${script.kind || "script with no footage kind"}`;
   if (script.status !== "ready") return "not ready";
   if (!(script.durationMs > 0)) return "no length to check it by";
-  if (now - lastTouched(script) < SCRIPT_IDLE_DAYS * DAY) return `touched in the last ${SCRIPT_IDLE_DAYS} days`;
+  if ((script.openNotes ?? 0) > 0) return "unresolved feedback";
+  const days = idleDays(script, !!script.done);
+  if (now - lastTouched(script) < days * DAY) return `touched in the last ${days} days`;
   if (script.lockedUntil !== null && script.lockedUntil > now) return "someone has it open";
   if (footageOf(script).length === 0) return "no footage in the cloud";
   return null;
@@ -205,8 +208,10 @@ function sharedOf(text: string | null): { source: string; key: string; file: str
 }
 
 /** Why its recordings can't all be told to come back the same (null: they can). */
-export function whyNotBack(script: Pick<ArchiveScript, "scriptId" | "kind" | "files" | "missing">, small: ArchiveSmall): string | null {
-  return whyNotTold(script, small) ?? whyNotFetched(script, small);
+export interface RestoreSource { source: string; size?: number }
+
+export function whyNotBack(script: Pick<ArchiveScript, "scriptId" | "kind" | "files" | "missing">, small: ArchiveSmall, sources: RestoreSource[] = []): string | null {
+  return whyNotTold(script, small, sources) ?? whyNotFetched(script, small);
 }
 
 /** Why a footage file its row names isn't one Edit fetches again or makes again (null: every one is). */
@@ -228,11 +233,14 @@ export function whyNotFetched(script: Pick<ArchiveScript, "scriptId" | "kind" | 
   return null;
 }
 
-function whyNotTold(script: Pick<ArchiveScript, "kind" | "files" | "missing">, small: ArchiveSmall): string | null {
+function whyNotTold(script: Pick<ArchiveScript, "kind" | "files" | "missing">, small: ArchiveSmall, sources: RestoreSource[]): string | null {
   const shared = sharedOf(small.shared);
   if (script.kind === "youtube") {
     if (shared === null) return "its edit-shared.json couldn't be read";
-    return shared.some((one) => /^youtube:[A-Za-z0-9_-]{11}$/.test(one.source)) ? null : "it names no YouTube video";
+    const videos = shared.filter((one) => /^youtube:[A-Za-z0-9_-]{11}$/.test(one.source));
+    if (!videos.length) return "it names no YouTube video";
+    for (const video of videos) sources.push({ source: video.source });
+    return null;
   }
   if (script.kind === "drive") {
     const manifest = record(parsed(small.manifest));
@@ -251,6 +259,8 @@ function whyNotTold(script: Pick<ArchiveScript, "kind" | "files" | "missing">, s
       left += 1;
       const name = `drive/${String(index).padStart(2, "0")}.${extensionOf(typeof one!.name === "string" ? one!.name : "")}`;
       const size = typeof one!.size === "number" ? one!.size : 0;
+      const bytes = size || kept.get(name);
+      sources.push({ source: `drive:${id}`, ...(bytes ? { size: bytes } : {}) });
       if (size > 0 || hashed.has(name) || (kept.get(name) ?? 0) > 0) continue;
       return "a recording is listed with no size or hash, so Drive's file can't be told from another";
     }
@@ -265,7 +275,12 @@ function whyNotTold(script: Pick<ArchiveScript, "kind" | "files" | "missing">, s
     for (const [index, entry] of listed.entries()) {
       if (skipped.has(String(index))) continue;
       const url = typeof record(entry)?.url === "string" ? (record(entry)!.url as string) : "";
-      if (youtubeId(url) === null && driveOf(url) === null) return "a video isn't a YouTube or Drive link";
+      const youtube = youtubeId(url);
+      const drive = driveOf(url);
+      if (youtube) sources.push({ source: `youtube:${youtube}` });
+      else if (drive?.folder) return "a Drive folder alone cannot verify its recordings";
+      else if (drive) sources.push({ source: `drive:${drive.id}` });
+      else return "a video isn't a YouTube or Drive link";
       left += 1;
     }
     return left > 0 ? null : "every video was skipped";

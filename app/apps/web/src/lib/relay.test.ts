@@ -775,9 +775,9 @@ describe("relay cloud: Edit's queued files", () => {
 
   it("empties a footage folder the footage sweep queued, and refuses any other folder (Nov 15)", async () => {
     await clearD1("cleanup");
-    const c1 = await putRow(d1.db, "cleanup", { kind: "edit-footage", target: "edit/pieces/v3/drive/AAA/", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
-    const c2 = await putRow(d1.db, "cleanup", { kind: "edit-footage", target: "edit/reviews/", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
-    const c3 = await putRow(d1.db, "cleanup", { kind: "edit-footage", target: "edit/pieces/", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c1 = await putRow(d1.db, "cleanup", { kind: "edit-footage", target: "edit/pieces/v3/drive/AAA/", attempts: 0, lastError: null, nextAt: 1, createdAt: Date.now() });
+    const c2 = await putRow(d1.db, "cleanup", { kind: "edit-footage", target: "edit/reviews/", attempts: 0, lastError: null, nextAt: 1, createdAt: Date.now() });
+    const c3 = await putRow(d1.db, "cleanup", { kind: "edit-footage", target: "edit/pieces/", attempts: 0, lastError: null, nextAt: 1, createdAt: Date.now() });
     const deleted: string[] = [];
     const stored = ["edit/pieces/v3/drive/AAA/head.mp4", "edit/pieces/v3/drive/AAA/video/1.m4s", "edit/pieces/v3/drive/AAAB/head.mp4"];
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
@@ -785,7 +785,7 @@ describe("relay cloud: Edit's queued files", () => {
       if (at.searchParams.get("list-type") === "2") {
         const prefix = at.searchParams.get("prefix") ?? "";
         const keys = stored.filter((key) => key.startsWith(prefix) && !deleted.includes(key));
-        return new Response(`<ListBucketResult><IsTruncated>false</IsTruncated>${keys.map((key) => `<Contents><Key>${key}</Key><Size>1</Size></Contents>`).join("")}</ListBucketResult>`);
+        return new Response(`<ListBucketResult><IsTruncated>false</IsTruncated>${keys.map((key) => `<Contents><Key>${key}</Key><Size>1</Size><LastModified>2025-01-01T00:00:00Z</LastModified><ETag>&quot;piece&quot;</ETag></Contents>`).join("")}</ListBucketResult>`);
       }
       deleted.push(decodeURIComponent(at.pathname.split("/").slice(2).join("/")));
       return new Response(null, { status: 204 });
@@ -801,14 +801,16 @@ describe("relay cloud: Edit's queued files", () => {
 
   it("deletes an archived script's footage the archive queued, and nothing else under the scripts' keys (Dec 16)", async () => {
     await clearD1("cleanup");
-    const c1 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/proxy.mp4`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
-    const c2 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/transcript.json`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
-    const c3 = await putRow(d1.db, "cleanup", { kind: "r2", target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/pieces/00.mp4`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
-    const c4 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c1 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/proxy.mp4`, attempts: 0, lastError: null, nextAt: 1, createdAt: Date.now() });
+    const c2 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/transcript.json`, attempts: 0, lastError: null, nextAt: 1, createdAt: Date.now() });
+    const c3 = await putRow(d1.db, "cleanup", { kind: "r2", target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/pieces/00.mp4`, attempts: 0, lastError: null, nextAt: 1, createdAt: Date.now() });
+    const c4 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/`, attempts: 0, lastError: null, nextAt: 1, createdAt: Date.now() });
     // Queued by the relay of nightly-143, before script mode's rename: deleted all the same.
-    const c5 = await putRow(d1.db, "cleanup", { kind: "writer-footage", target: "writer/scripts/abc2/files/u-1/proxy.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c5 = await putRow(d1.db, "cleanup", { kind: "writer-footage", target: "writer/scripts/abc2/files/u-1/proxy.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: Date.now() });
     const deleted: string[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "HEAD") return new Response(null, { headers: { "last-modified": new Date(1000).toUTCString(), etag: '"original"' } });
+      expect(new Headers(init?.headers).get("if-match")).toBe('"original"');
       deleted.push(decodeURIComponent(new URL(String(url)).pathname.split("/").slice(2).join("/")));
       return new Response(null, { status: 204 });
     }));

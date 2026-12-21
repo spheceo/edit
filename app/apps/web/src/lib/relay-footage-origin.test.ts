@@ -11,7 +11,7 @@ import { encode } from "../../../relay/src/db/ids";
 import { local } from "../../../relay/src/db/local";
 import type { PortCtx } from "../../../relay/src/db/port-kit";
 import { answerOf } from "../../../relay/src/db/ports";
-import { clearedMedia, due, footageOf, plan, refetchable, type SweepProject } from "../../../relay/src/db/ports/footage-plan";
+import { clearedIds, clearedMedia, due, footageOf, plan, refetchable, type SweepProject } from "../../../relay/src/db/ports/footage-plan";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
 
 const NOW = 1_800_000_000_000;
@@ -63,13 +63,27 @@ async function seedFootageDb(db: D1) {
   };
 }
 
-describe("when footage is due (Dec 16: Done 7 days; not Done but untouched 15)", () => {
+describe("automatic settling and the legacy fallback", () => {
   const at = (days: number, done: boolean): SweepProject => ({ ...project(), updatedAt: NOW - days * DAY, doneAt: done ? NOW - days * DAY : null });
   const planOf = (one: SweepProject) => plan({ now: NOW, projects: [one], scripts: [], held: new Map(), registry: new Map() });
 
-  it("clears a Done project's footage after 7 days, not 6", () => {
-    expect(due(at(6, true), NOW)).toBe(false);
-    expect(due(at(7, true), NOW)).toBe(true);
+  it("never counts a recovery link as a second file already released", () => {
+    const media = [{ key: `edit/originals/sha256/${HEX}/a.mp4`, source: { id: `sha256:${HEX}`, origin: "drive:1AbCdEfGhIjKlMn" } }];
+    expect([...clearedIds({ media, targets: [] })]).toEqual([`sha256:${HEX}`]);
+  });
+
+  it("gives Done and automatically settled edits nine full idle days", () => {
+    expect(due(at(8, true), NOW)).toBe(false);
+    expect(due(at(9, true), NOW)).toBe(true);
+    const tracked = { ...at(1, false), activityAt: NOW - 9 * DAY };
+    expect(due(tracked, NOW - 1)).toBe(false);
+    expect(due(tracked, NOW)).toBe(true);
+    expect(due({ ...tracked, activityAt: NOW - DAY }, NOW)).toBe(false);
+    expect(due({ ...tracked, legacySeenAt: NOW }, NOW)).toBe(true);
+    expect(due({ ...at(20, false), legacySeenAt: NOW }, NOW)).toBe(false);
+    expect(due({ ...tracked, lockedUntil: NOW + 1 }, NOW)).toBe(false);
+    expect(due({ ...tracked, reviewAt: NOW - DAY }, NOW)).toBe(false);
+    expect(due({ ...tracked, openNotes: 1 }, NOW)).toBe(false);
   });
 
   it("clears an untouched project that isn't Done after 15 days, but only footage that can be fetched again", () => {
@@ -77,12 +91,19 @@ describe("when footage is due (Dec 16: Done 7 days; not Done but untouched 15)",
     expect(due(at(15, false), NOW)).toBe(true);
     const [planned] = planOf(at(15, false));
     expect(planned!.units.map((unit) => unit.base)).toEqual([`sha256:${HEX}`]);
-    expect(planned!.kept).toEqual([expect.objectContaining({ base: `sha256:${OTHER}`, why: "a file from someone's disk, in a project that isn't Done" })]);
-    // Done, the same disk's file waits 30 days, as before Dec 16; what can be fetched again goes at 7.
-    const [done] = planOf(at(15, true));
-    expect(done!.units.map((unit) => unit.base)).toEqual([`sha256:${HEX}`]);
-    expect(done!.kept).toEqual([expect.objectContaining({ base: `sha256:${OTHER}`, why: "a file that can't be fetched again, kept 30 days" })]);
-    expect(planOf(at(30, true))[0]!.units.map((unit) => unit.base).sort()).toEqual([`sha256:${HEX}`, `sha256:${OTHER}`].sort());
+    expect(planned!.kept).toEqual([expect.objectContaining({ base: `sha256:${OTHER}`, why: "no recoverable source link" })]);
+    for (const days of [9, 15, 30, 365]) {
+      const [done] = planOf(at(days, true));
+      expect(done!.units.map((unit) => unit.base)).toEqual([`sha256:${HEX}`]);
+      expect(done!.kept[0]?.why).toBe("no recoverable source link");
+    }
+  });
+
+  it("protects every copy if one project cannot restore the same recording", () => {
+    const other = { ...at(60, true), projectId: "other", footage: footageOf(body.replace("drive:1AbCdEfGhIjKlMn#61.061333-120.5", "drive:bad#9-4")) };
+    const plans = plan({ now: NOW, projects: [at(45, true), other], scripts: [], held: new Map(), registry: new Map() });
+    expect(plans).toHaveLength(2);
+    expect(plans.flatMap((one) => one.units)).toEqual([]);
   });
 });
 
@@ -93,11 +114,9 @@ describe("the footage sweep keeps where footage came from", () => {
     const [planned] = plan({ now: NOW, projects: [project(footage)], scripts: [], held: new Map(), registry: new Map() });
     expect(planned!.units.map((unit) => [unit.base, refetchable(unit)])).toEqual([
       [`sha256:${HEX}`, true],
-      [`sha256:${OTHER}`, false],
     ]);
     expect(clearedMedia(planned!).map((one) => one.source)).toEqual([
       { kind: "local", id: `sha256:${HEX}`, url: "https://drive.google.com/file/d/1AbCdEfGhIjKlMn/view", origin: "drive:1AbCdEfGhIjKlMn#61.061333-120.5" },
-      { kind: "local", id: `sha256:${OTHER}` },
     ]);
   });
 
@@ -149,9 +168,10 @@ describe("the footage sweep clears a master's kept source with its project", () 
     { name: "a project's other footage was already cleared", secondDone: 30, masterReady: true, objectExists: true, partial: true, cleared: 2 },
     { name: "one project has been Done for 29 days", secondDone: 29, masterReady: true, objectExists: true, cleared: 0 },
     { name: "one project is still in progress after 40 idle days", secondDone: null, masterReady: true, objectExists: true, cleared: 0 },
+    { name: "a source link no longer works", secondDone: 30, masterReady: true, objectExists: true, available: false, cleared: 0 },
     { name: "the master is registered but unready", secondDone: 30, masterReady: false, objectExists: true, cleared: 0 },
     { name: "the master is absent from R2 despite its ready flag", secondDone: 30, masterReady: true, objectExists: false, cleared: 0 },
-  ])("$name", async ({ secondDone, masterReady, objectExists, partial, cleared }) => {
+  ])("$name", async ({ secondDone, masterReady, objectExists, partial, available, cleared }) => {
     const d1 = await local();
     try {
       const put = await seedFootageDb(d1.db);
@@ -176,6 +196,7 @@ describe("the footage sweep clears a master's kept source with its project", () 
           delete: async () => {},
           url: async (key) => key,
           exists: async (key) => key === masterKey && objectExists,
+          canRestore: async () => available !== false,
         },
       };
       expect(await answerOf("footage:sweep", "action", ctx, { scriptShared: [] })).toMatchObject({ status: "success", value: { cleared } });

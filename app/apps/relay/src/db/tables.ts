@@ -53,3 +53,11 @@ export const uploads = sqliteTable("_uploads", {
 export const guard = sqliteTable("_guard", {
   ok: integer("ok").notNull(),
 }, (t) => [check("stale_read", sql`${t.ok} = 1`)]);
+
+// One clock per team project. Separate from editSeen (Home badges), locks and
+// body revisions so background traffic can never manufacture a visit.
+export const activity = sqliteTable("_activity", {
+  key: text("key").primaryKey(),
+  openedAt: integer("openedAt").notNull().default(0),
+  workedAt: integer("workedAt").notNull().default(0),
+});

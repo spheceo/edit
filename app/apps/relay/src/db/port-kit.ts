@@ -80,6 +80,8 @@ export interface FileStore {
   delete(keys: string[]): Promise<void>;
   url(key: string): Promise<string>;
   exists?(key: string): Promise<boolean>;
+  /** The retention sweeps alone check external source availability. */
+  canRestore?(source: string, size: number | undefined, savedAt: number, sha256?: string): Promise<boolean>;
 }
 
 /** Work a write sets off, as Convex schedules it: the function and its arguments. */

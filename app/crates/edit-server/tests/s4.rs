@@ -967,6 +967,37 @@ async fn seen_and_done_go_through_the_cloud() {
         json!({ "ok": true })
     );
 
+    let local = client.app.store.home().join("opened.json");
+    assert!(!local.exists(), "read receipts are separate from activity");
+    for (key, event, at) in [
+        ("edit:p1", "open", 99),
+        ("edit:p1", "work", 103),
+        ("edit:p1", "open", 97),
+        ("script:abc", "open", 201),
+    ] {
+        let result = client
+            .post(
+                "/api/activity",
+                json!({ "key": key, "event": event, "at": at }),
+            )
+            .await;
+        assert_eq!(result.json(), json!({ "ok": true }));
+    }
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&local).unwrap()).unwrap(),
+        json!({ "p1": 103 })
+    );
+    for args in [
+        json!({ "key": "edit:p1", "event": "heartbeat", "at": 105 }),
+        json!({ "key": "idea:i1", "event": "open", "at": 104 }),
+        json!({ "key": "edit:p1", "event": "work", "at": 0 }),
+    ] {
+        assert_eq!(
+            client.post("/api/activity", args).await.status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
     let later = client.get("/api/later").await.json();
     assert_eq!(
         later,
@@ -997,6 +1028,13 @@ async fn seen_and_done_go_through_the_cloud() {
         .map(|(_, path, _)| path.clone())
         .collect();
     assert!(paths.contains(&"edit:markSeen".to_owned()));
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|path| *path == "edit:markActivity")
+            .count(),
+        4
+    );
     assert!(paths.contains(&"edit:setLater".to_owned()));
     assert!(paths.contains(&"edit:clearLater".to_owned()));
 

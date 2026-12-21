@@ -124,7 +124,7 @@ export const versionSql = (table: string) => `(SELECT max("seq") FROM "_changes"
 /** One row's version in the change log (null: never written since the log began). */
 export const rowVersionSql = '(SELECT max("seq") FROM "_changes" WHERE "tbl" = ? AND "rowId" = ?)';
 
-const isStale = (error: unknown) => error instanceof Error && /malformed JSON/.test(error.message);
+export const isStale = (error: unknown) => error instanceof Error && /malformed JSON/.test(error.message);
 
 /** Runs `work` (reads, then a guarded batch) again while its guard found what it read had changed, as Convex retries a mutation. */
 export async function retried<T>(work: () => Promise<T>, attempts = 8): Promise<T> {

@@ -32,6 +32,7 @@
 import { allow, burstKey, forbiddenOf, withCaller, type AuthEnv, type Caller, type Permission } from "./auth";
 import { bodyRefused, channelRefused, EDIT_CALLS, ideaRefused, isAdmin, LISTABLE, maxExpires, PROJECT_BODIES, PROJECT_WRITES, projectOfKey, reportRefused, WRITABLE } from "./authz";
 import { mayUseDrive, NO_DRIVE } from "./google";
+import { recoveryCheck } from "./recovery_sources";
 import { cancelJob, driveJob, jobStatus, type JobsEnv } from "./jobs";
 import { readable as scriptReadable, scriptArgs, scriptCloud, scriptKeyRefused } from "./script_cloud";
 import { OLD_SCRIPT_ROUTE, renamedCall, SCRIPT_KEYS } from "./script_names";
@@ -49,14 +50,17 @@ import type { FeedbackEnv } from "./feedback";
 import { relayPortCtx } from "./backend/d1";
 import { stringify } from "./db/cjson";
 import { queueCleanup } from "./db/ports/cleanup";
+import { CLEANUP_KIND, DAY } from "./db/ports/footage-plan";
 import { SCRIPT_CLEANUP_KIND, scriptFootageTarget } from "./db/ports/script-archive-plan";
-import { guard } from "./db/ports/rows";
-import { deletes, FRESH_MS, gather, isSweepKind, kindOf, LISTED, plan, planLines, type Obj, type SweepPlan } from "./r2_sweep";
+import { guard, isStale } from "./db/ports/rows";
+import { idleOwners, referenceStamp, sameReferences } from "./db/ports/activity";
+import { deletes, freshMs, gather, GRACE, isSweepKind, kindOf, LISTED, plan, planLines, REVIEWS_DONE_DAYS, SHARED_ORIGINAL_MS, type Obj, type SweepPlan } from "./r2_sweep";
 import { tellChanged } from "./changes";
 import { BadRequest, Forbidden, isObject, json, Upstream } from "./http";
 import { encodePath, fileRoutes, importMaster, listObjects, objectUrl, r2Config, r2Fetch, unescapeXml, wellFormedKey, xmlValue, type R2 } from "./r2";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv, LiveFootageEnv {
+  YOUTUBE_API_KEY?: string;
   /** The environment's D1 database. */
   DB?: D1;
   /** The review links' live pages (feedback.ts), told when a write on D1 changed their review. */
@@ -666,19 +670,21 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
         if (row.target.endsWith("/")) {
           if (!validPrefix(row.target) || row.target.split("/").length < 6 || !FOLDER_PREFIXES.some((prefix) => row.target.startsWith(prefix))) throw new Error("not a footage folder under edit/");
           const listed = await (await r2Fetch(r2, "GET", "", { "list-type": "2", prefix: row.target, "max-keys": String(Math.min(1000, RUN_DELETES - deleted)) })).text();
-          const keys = [...listed.matchAll(/<Key>([\s\S]*?)<\/Key>/g)].map(([, key]) => unescapeXml(key!)).filter((key) => key.startsWith(row.target) && validKey(key));
-          await atMost(R2_AT_ONCE, keys, (key) => r2Fetch(r2, "DELETE", key, {}, { allow404: true }));
-          deleted += keys.length;
-          if (keys.length === 0 && /<Contents>/.test(listed)) throw new Error("what's under it isn't Edit's footage");
-          // More under it: left due, not settled, so the next listing carries on.
-          if (xmlValue(listed, "IsTruncated") === "true") continue;
+          const entries = [...listed.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)].map(([, item]) => ({
+            key: unescapeXml(xmlValue(item!, "Key") ?? ""),
+            at: Date.parse(xmlValue(item!, "LastModified") ?? ""),
+            etag: unescapeXml(xmlValue(item!, "ETag") ?? ""),
+          }));
+          if (entries.some(({ key }) => !key.startsWith(row.target) || !validKey(key))) throw new Error("unexpected key in footage folder");
+          // A restored source may already have recreated the same folder.
+          // In that case leave it to a future plan, even on a retried page.
+          if (entries.every(({ at }) => at < Math.floor(row.createdAt / 1000) * 1000)) {
+            const removed = await atMost(R2_AT_ONCE, entries, ({ key, etag }) => removeGeneration(r2, key, etag));
+            deleted += removed.filter(Boolean).length;
+            if (removed.every(Boolean) && xmlValue(listed, "IsTruncated") === "true") continue;
+          }
         } else {
           if (!validKey(row.target)) throw new Error("not a key under edit/");
-          // The R2 sweep's (r2_sweep.ts): one written since it was planned (uploaded again: keys are their content's) stays.
-          if (isSweepKind(row.kind) && (await writtenLately(r2, row.target))) {
-            await backend.settleCleanup(row.id, null);
-            continue;
-          }
           // A review file a live version names again since it was queued stays (Dec 17: a re-share replaced in place wrote
           // `languages` without their `fullKey`s, which queued es/full.mp4 and de/full.mp4; Edit copied the new files to
           // the same keys minutes later and named them again, and this deleted them, so the page's Download found nothing).
@@ -686,8 +692,12 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
             await backend.settleCleanup(row.id, null);
             continue;
           }
-          await r2Fetch(r2, "DELETE", row.target, {}, { allow404: true });
-          deleted += 1;
+          if (row.kind === CLEANUP_KIND || isSweepKind(row.kind)) {
+            if (await removeOldCopy(r2, row.target, row.kind, row.createdAt)) deleted += 1;
+          } else {
+            await r2Fetch(r2, "DELETE", row.target, {}, { allow404: true });
+            deleted += 1;
+          }
         }
       } catch (thrown) {
         error = thrown instanceof Error ? thrown.message : String(thrown);
@@ -707,8 +717,7 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
       let error: string | null = null;
       try {
         if (row.kind !== SCRIPT_CLEANUP_KIND || !scriptFootageTarget(row.target)) throw new Error("not an archived script's footage");
-        await r2Fetch(r2, "DELETE", row.target, {}, { allow404: true });
-        deleted += 1;
+        if (await removeOldCopy(r2, row.target, row.kind, row.createdAt)) deleted += 1;
       } catch (thrown) {
         error = thrown instanceof Error ? thrown.message : String(thrown);
         failed += 1;
@@ -729,13 +738,22 @@ async function namedByLiveReview(db: D1, key: string): Promise<boolean> {
   return row !== null;
 }
 
-/** Whether `key` was written in the last `FRESH_MS` (null: it's gone already, nothing to keep). */
-async function writtenLately(r2: R2, key: string): Promise<boolean> {
+/** Compare against the original queue time, even after a long outage.
+ * R2 timestamps have second precision. Keep an ambiguous same-second upload. */
+async function removeOldCopy(r2: R2, key: string, kind: string, queued: number): Promise<boolean> {
   const head = await r2Fetch(r2, "HEAD", key, {}, { allow404: true });
   if (head.status === 404) return false;
   const at = Date.parse(head.headers.get("last-modified") ?? "");
-  // Not known when: kept, as one written lately would be.
-  return !Number.isFinite(at) || Date.now() - at < FRESH_MS;
+  if (!(at < Math.floor(queued / 1000) * 1000) || (isSweepKind(kind) && Date.now() - at < freshMs(kind))) return false;
+  return removeGeneration(r2, key, head.headers.get("etag"));
+}
+
+async function removeGeneration(r2: R2, key: string, etag: string | null): Promise<boolean> {
+  if (!etag) throw new Error("R2 returned no ETag for the queued file.");
+  const answer = await r2Fetch(r2, "DELETE", key, {}, {
+    allow404: true, allow412: true, signed: { "if-match": etag },
+  });
+  return answer.ok;
 }
 
 /** What the sweep may take under `edit/` (r2_sweep.ts `LISTED`) with when it was written, a listing page at a time. */
@@ -770,10 +788,12 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
   const r2 = r2Config(env);
   const db = env.DB;
   if (r2 === null || db === undefined) return null;
+  const stamp = await referenceStamp(db);
   const swept = plan(
     await gather(
       {
         objects: () => listEdit(r2),
+        canRestore: recoveryCheck(env),
         rows: async (sql) => (await db.prepare(sql).all<Record<string, unknown>>()).results,
         text: async (key) => {
           const answer = await r2Fetch(r2, "GET", key, {}, { allow404: true });
@@ -791,11 +811,30 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
     const some = queued.slice(at, at + SWEEP_BATCH);
     const keys = new Set(some.map((target) => target.key));
     const marks = swept.registry.filter((mark) => keys.has(mark.key));
-    await db.batch([
-      ...(await Promise.all(some.map((target) => queueCleanup(ctx, kindOf(target.class), target.key)))),
-      // By `_id` (the primary key) and still naming the key: never a scan of the whole table a mark.
-      ...marks.map((mark) => db.prepare(`UPDATE "editMedia" SET "${mark.field}" = 0, "updatedAt" = ? WHERE "_id" IN (SELECT "value" FROM json_each(?)) AND "${mark.field === "originalReady" ? "originalKey" : "proxyKey"}" = ?`).bind(now, JSON.stringify(mark.ids), mark.key)),
-    ]);
+    const owners = [...new Set(some.flatMap((target) => target.owners ?? []))];
+    const scriptIds = [...new Set(some.flatMap((target) => target.scriptIds ?? []))];
+    const retained = some.flatMap(({ backing: row, scriptIds }) => row ? [[row.id, row.originalKey, row.size, row.proxyKey, scriptIds ? row.updatedAt : null]] : []);
+    try {
+      await db.batch([
+        sameReferences(db, stamp),
+        ...(owners.length ? [idleOwners(db, "edit", owners, now - GRACE.intermediates, now)] : []),
+        ...(scriptIds.length ? [idleOwners(db, "script", scriptIds, now - SHARED_ORIGINAL_MS, now)] : []),
+        // The source must still be complete. Updating a neighbouring preview
+        // in an earlier queue batch can change updatedAt on the same row.
+        ...(retained.length ? [guard(db, `NOT EXISTS (SELECT 1 FROM json_each(?) j WHERE NOT EXISTS (
+          SELECT 1 FROM "editMedia" WHERE "_id" = json_extract(j.value, '$[0]') AND "originalReady" = 1
+            AND "originalKey" = json_extract(j.value, '$[1]') AND "size" = json_extract(j.value, '$[2]')
+            AND "proxyKey" IS json_extract(j.value, '$[3]')
+            AND (json_extract(j.value, '$[4]') IS NULL OR ("updatedAt" = json_extract(j.value, '$[4]') AND "proxyReady" = 0))))`, JSON.stringify(retained))] : []),
+        ...(await Promise.all(some.map((target) => queueCleanup(ctx, kindOf(target.class), target.key)))),
+        // By primary key and still naming the object, to avoid scanning all media for each mark.
+        ...marks.map((mark) => db.prepare(`UPDATE "editMedia" SET "${mark.field}" = 0, "updatedAt" = ? WHERE "_id" IN (SELECT "value" FROM json_each(?)) AND "${mark.field === "originalReady" ? "originalKey" : "proxyKey"}" = ?`).bind(now, JSON.stringify(mark.ids), mark.key)),
+      ]);
+    } catch (error) {
+      if (!isStale(error)) throw error;
+      console.log(`r2 sweep: references or activity changed. Queued ${at} objects, deferring the rest.`);
+      return swept;
+    }
   }
   if (queued.length > 0) console.log(`r2 sweep: ${queued.length} objects queued for deleting`);
   const changed = new Set<string>();
@@ -806,6 +845,8 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
       // plan refuses it: the next run plans again). Through D1's own writes, so the change log keeps the way back.
       try {
         await db.batch([
+          sameReferences(db, stamp),
+          idleOwners(db, "edit", [version.projectId], now - REVIEWS_DONE_DAYS * DAY, now),
           guard(db, 'EXISTS (SELECT 1 FROM "reviewVersions" AS "v" WHERE "_id" = ? AND "deletedAt" IS NULL AND "n" < (SELECT max("n") FROM "reviewVersions" WHERE "reviewId" = "v"."reviewId" AND "deletedAt" IS NULL))', version.id),
           db.prepare('UPDATE "reviewVersions" SET "deletedAt" = ?, "meta" = ? WHERE "_id" = ?').bind(now, stringify(null), version.id),
           ...(await Promise.all(version.keys.map((key) => queueCleanup(ctx, kindOf("versions"), key)))),
@@ -822,6 +863,8 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
       // live and its meta is still what the plan read (a share or a late full upload since refuses it: the next run plans again).
       try {
         await db.batch([
+          sameReferences(db, stamp),
+          idleOwners(db, "edit", [version.projectId], now - REVIEWS_DONE_DAYS * DAY, now),
           guard(db, 'EXISTS (SELECT 1 FROM "reviewVersions" WHERE "_id" = ? AND "deletedAt" IS NULL AND "meta" = ?)', version.id, version.meta),
           db.prepare('UPDATE "reviewVersions" SET "meta" = ? WHERE "_id" = ?').bind(version.next, version.id),
           await queueCleanup(ctx, kindOf("full"), version.key),
@@ -850,7 +893,7 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
  */
 export async function sweepFootage(env: CloudEnv): Promise<unknown> {
   const r2 = r2Config(env);
-  const backend = r2 === null ? null : await backendNow(env, fileStore(r2));
+  const backend = r2 === null ? null : await backendNow(env, { ...fileStore(r2), canRestore: recoveryCheck(env) });
   if (!r2 || backend === null) return null;
   const scripts = await backend.scripts();
   if (scripts === null) throw new Error("The scripts couldn't be listed");
@@ -863,7 +906,11 @@ export async function sweepFootage(env: CloudEnv): Promise<unknown> {
     }
   }
   // Read `R2_AT_ONCE` at a time (Dec 6: 148 of them, one after another), kept in the scripts' order.
-  const scriptShared = await atMost(R2_AT_ONCE, wanted, async ({ scriptId, key }) => ({ scriptId, text: (await (await r2Fetch(r2, "GET", key, {})).text()).slice(0, 200_000) }));
+  const scriptShared = await atMost(R2_AT_ONCE, wanted, async ({ scriptId, key }) => {
+    const text = await (await r2Fetch(r2, "GET", key, {})).text();
+    if (!Array.isArray(JSON.parse(text))) throw new Error("Unreadable shared footage list.");
+    return { scriptId, text };
+  });
   const answer = await backend.sweepFootage(scriptShared);
   if (answer === undefined) throw new Error("mamagi's footage:sweep didn't answer");
   return answer;
@@ -878,7 +925,7 @@ const ARCHIVE_KNOWN = `${SCRIPT_KEYS}archive/known.json`;
  */
 export async function archiveScripts(env: CloudEnv): Promise<unknown> {
   const r2 = r2Config(env);
-  const backend = r2 === null ? null : await backendNow(env, fileStore(r2));
+  const backend = r2 === null ? null : await backendNow(env, { ...fileStore(r2), canRestore: recoveryCheck(env) });
   if (!r2 || backend === null) return null;
   let known: unknown = [];
   try {

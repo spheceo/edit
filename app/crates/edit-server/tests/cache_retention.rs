@@ -100,7 +100,7 @@ async fn only_a_short_disk_can_release_an_idle_recording_after_exact_cloud_confi
         .unwrap();
         std::fs::File::open(project)
             .unwrap()
-            .set_modified(SystemTime::now() - DAY * 4)
+            .set_modified(SystemTime::now() - DAY * 6)
             .unwrap();
         path
     };

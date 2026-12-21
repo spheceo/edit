@@ -3020,14 +3020,14 @@ async fn cache_cleanup_frees_only_whole_confirmed_originals_and_unused_folders()
     let (queued, queued_path) = recording("queued-id", Some(b"whole recording"));
     let (held, held_path) = recording("held-id", Some(b"whole recording"));
     let (active, active_path) = recording("active-id", Some(b"whole recording"));
-    project("done", &done, None, 8);
-    project("short", &short, None, 8);
-    project("absent", &absent, None, 8);
+    project("done", &done, None, 10);
+    project("short", &short, None, 10);
+    project("absent", &absent, None, 10);
     project("resting", &resting, None, 0);
     project("recent", &recent, None, 0);
     project("active", &active, None, 0);
-    project("queued", &queued, None, 8);
-    project("held", &held, None, 8);
+    project("queued", &queued, None, 10);
+    project("held", &held, None, 10);
     file(
         &home.path().join("jobs.json"),
         &serde_json::to_vec(&json!([

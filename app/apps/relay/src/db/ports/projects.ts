@@ -20,8 +20,8 @@ import { anyArg, arg, ArgsError, callerOf, fail, idArg, newRowId, only, type Por
  *   (`insert` and `patch`): a first commit inserts, a later one updates.
  * - `acquireLock`: refused while another holder's lease is live, unless
  *   `force`; the same holder may take it again; a fresh token every time; a
- *   lease whose `until` is now has run out; `openedAt` is stamped even when
- *   refused (the footage sweep's "touched").
+ *   lease whose `until` is now has run out. A lease is never a visit, even
+ *   when acquired (sync and maintenance take leases, too).
  * - `renewLock` extends a lease whose token matches, run out or not, until a
  *   successor takes it; `releaseLock` deletes only the matching token's.
  * - `commitProject`: an existing project needs a live lease with the matching
@@ -59,11 +59,14 @@ type ProjectRow = {
   archived: string | null;
   restore: string | null;
   createdBy: string | null;
-  openedAt: number | null;
+  measuredOpen: number | null;
   footageCleared: string | null;
 };
 type LockRow = { _id: string; projectId: string; holder: string; token: string; until: number };
 
+// Expose only measured visits on cards. The old openedAt column on the
+// project row is a lease timestamp, retained for legacy cleanup alone.
+const MEASURED_OPEN = `(SELECT nullif("openedAt", 0) FROM "_activity" WHERE "key" = 'edit:' || "editProjects"."projectId") AS "measuredOpen"`;
 const PROJECT = 'SELECT * FROM "editProjects" WHERE "projectId" = ? ORDER BY "_creationTime" LIMIT 1';
 const LOCK = 'SELECT * FROM "editLocks" WHERE "projectId" = ? ORDER BY "_creationTime" LIMIT 1';
 /** What a decision about a project rests on: which row, at which rev (a commit moves it; nothing else changes its summary or body). */
@@ -79,7 +82,7 @@ async function read(db: D1, projectId: string, caller?: PortCaller, also: D1Stat
   const scriptId = caller && !caller.admin && projectId.startsWith(SCRIPT_LOCK_PREFIX) ? projectId.slice(SCRIPT_LOCK_PREFIX.length) : null;
   const script = `SELECT "summary", "createdBy", "_id" || '/' || "rev" AS version FROM "${SCRIPTS_TABLE}" WHERE "scriptId" = ? LIMIT 1`;
   const [project, lock, seen, ...rest] = await db.batch([
-    db.prepare(PROJECT).bind(projectId),
+    db.prepare(PROJECT.replace("*", `*, ${MEASURED_OPEN}`)).bind(projectId),
     db.prepare(LOCK).bind(projectId),
     db.prepare(`SELECT (${PROJECT_SEEN}) AS "project", (${LOCK_SEEN}) AS "lock"`).bind(projectId, projectId),
     ...also,
@@ -120,7 +123,7 @@ function card(row: ProjectRow, lock: LockRow | null) {
     restore: json(row.restore) ?? null,
     createdBy: shownCreator(json<Creator>(row.createdBy)),
     footageCleared: footageCleared ? { at: footageCleared.at, media: footageCleared.media } : null,
-    openedAt: row.openedAt ?? null,
+    openedAt: row.measuredOpen ?? null,
   };
 }
 
@@ -152,7 +155,7 @@ export async function projectCard(db: D1, projectId: string): Promise<Record<str
  */
 export async function projectCards(db: D1, caller?: PortCaller): Promise<Record<string, unknown>[]> {
   const order = (table: string) => `"${table}"."updatedAt" DESC, "${table}"."_creationTime" DESC, "${table}"."_id" DESC`;
-  const newest = `SELECT * FROM "editProjects" ORDER BY ${order("editProjects")} LIMIT ${LIST_LIMIT}`;
+  const newest = `SELECT *, ${MEASURED_OPEN} FROM "editProjects" ORDER BY ${order("editProjects")} LIMIT ${LIST_LIMIT}`;
   const leases = LOCK_COLUMNS.map((name) => `"l"."${name}" AS "lock.${name}"`).join(", ");
   const first = 'SELECT rowid FROM "editLocks" WHERE "projectId" = "p"."projectId" ORDER BY "_creationTime" LIMIT 1';
   const found = await db.prepare(`SELECT "p".*, ${leases} FROM (${newest}) AS "p" LEFT JOIN "editLocks" AS "l" ON "l".rowid = (${first}) ORDER BY ${order("p")}`).all<Record<string, unknown>>();
@@ -208,10 +211,7 @@ const acquireLock: Port = {
       const now = ctx.now();
       const { row, lock, guard } = await read(ctx.db, projectId, caller);
       needRow(caller, row);
-      // Opened (or worked on) here: what the footage sweep counts as touched, held by someone else or not.
-      const opened = row ? [ctx.db.prepare('UPDATE "editProjects" SET "openedAt" = ? WHERE "_id" = ?').bind(now, row._id)] : [];
       if (live(lock, now) && lock.holder !== holder && !given.force) {
-        if (opened.length > 0) await ctx.db.batch([unless(ctx.db, guard), ...opened]);
         return { acquired: false as const, heldBy: lock.holder, until: lock.until };
       }
       const token = newToken(ctx);
@@ -219,7 +219,7 @@ const acquireLock: Port = {
       const take = lock
         ? ctx.db.prepare('UPDATE "editLocks" SET "holder" = ?, "token" = ?, "until" = ? WHERE "_id" = ?').bind(holder, token, until, lock._id)
         : ctx.db.prepare('INSERT INTO "editLocks" ("_id", "_creationTime", "projectId", "holder", "token", "until") VALUES (?, ?, ?, ?, ?, ?)').bind(await newRowId(ctx, "editLocks"), now, projectId, holder, token, until);
-      await ctx.db.batch([unless(ctx.db, guard), ...opened, take]);
+      await ctx.db.batch([unless(ctx.db, guard), take]);
       return { acquired: true as const, token, until };
     });
   },

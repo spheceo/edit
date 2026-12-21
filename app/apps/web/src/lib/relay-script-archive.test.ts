@@ -1,5 +1,5 @@
 // Idle scripts archived beside the footage sweep (relay db/ports/script-archive.ts, script-archive-plan.ts): a script
-// untouched 15 days whose every recording can be told to come back has its footage queued for deletion, its row marked
+// past its inactivity window with all recordings available has its footage queued for deletion, its row marked
 // archived, and the archive stays until a Mac says the footage is back.
 
 import { describe, expect, it } from "vitest";
@@ -89,7 +89,8 @@ describe("which scripts the archive takes (Dec 16: untouched 15 days, nobody on 
     expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "youtube", files: [] }, none)).toBe("its edit-shared.json couldn't be read");
 
     const videos = (urls: string[], skipped: string[] = []) => JSON.stringify({ videos: urls.map((url) => ({ url, title: "v" })), skipped });
-    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: [] }, { ...none, videos: videos([YT, DRIVE, "https://drive.google.com/drive/folders/1FoLdErIdAbCdEfGh"]) })).toBeNull();
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: [] }, { ...none, videos: videos([YT, DRIVE]) })).toBeNull();
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: [] }, { ...none, videos: videos([YT, DRIVE, "https://drive.google.com/drive/folders/1FoLdErIdAbCdEfGh"]) })).toContain("Drive folder");
     expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: [] }, { ...none, videos: videos([YT, "https://vimeo.com/1"]) })).toBe("a video isn't a YouTube or Drive link");
     // A skipped video was never in the preview.
     expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: [] }, { ...none, videos: videos([YT, "https://vimeo.com/1"], ["1"]) })).toBeNull();
@@ -175,6 +176,7 @@ describe("footage:archiveScripts on D1", () => {
       delete: async () => {},
       url: async (k) => `https://r2.test/${k}`,
       exists: async (k) => !gone.has(k),
+      canRestore: async () => true,
     };
     const ctx: PortCtx = { db: d1.db, now: () => NOW, random: (n) => crypto.getRandomValues(new Uint8Array(n)), origin: "https://relay.test", files };
     const row = async (scriptId: string) =>
@@ -212,7 +214,8 @@ describe("footage:archiveScripts on D1", () => {
         byKind: { compilation: { scripts: 1, bytes: 7_000 }, youtube: { scripts: 1, bytes: 7_000 } },
         waiting: {
           "can't tell it would come back: a recording is listed with no size or hash, so Drive's file can't be told from another": 1,
-          "touched in the last 15 days": 2,
+          "touched in the last 15 days": 1,
+          "touched in the last 9 days": 1,
           "a file from someone's disk": 1,
           "someone has it open": 1,
         },
@@ -263,6 +266,29 @@ describe("footage:archiveScripts on D1", () => {
       await d1.db.prepare(`UPDATE "${SCRIPTS_TABLE}" SET "changedAt" = ? WHERE "scriptId" = ?`).bind(NOW - 16 * DAY, "dd02").run();
       await archiveScripts(ctx, true, second.known);
       expect(read.length).toBeGreaterThan(reads);
+    } finally {
+      await d1.dispose();
+    }
+  }, 60_000);
+
+  it("settles a visited script after nine days, restarts on reopen, and retries unconfirmed sources", async () => {
+    const { d1, putScript, ctx, queued, row } = await setUp();
+    try {
+      await putScript("ff01", "youtube", { "edit-shared.json": shared });
+      const mark = (at: number) => answerOf("edit:markActivity", "mutation", ctx, { key: "script:ff01", event: "open", at, caller: { sub: "owner", perms: ["use"], admin: true } });
+      expect(await mark(NOW - 9 * DAY)).toMatchObject({ status: "success", value: { recorded: true } });
+      expect(await archiveScripts({ ...ctx, now: () => NOW - 1 })).toMatchObject({ archived: 0 });
+      const offline = await archiveScripts({ ...ctx, files: { ...ctx.files!, canRestore: async () => false } });
+      expect(offline).toMatchObject({ archived: 0, known: [], waiting: { "source availability not confirmed": 1 } });
+      const during = await archiveScripts({ ...ctx, files: { ...ctx.files!, canRestore: async () => {
+        await mark(NOW);
+        return true;
+      } } });
+      expect(during).toMatchObject({ archived: 0, notArchived: { "changed since": 1 } });
+      expect((await row("ff01"))!.archived).toBeNull();
+      expect(await queued()).toEqual([]);
+      expect(await archiveScripts({ ...ctx, now: () => NOW + 9 * DAY })).toMatchObject({ archived: 1 });
+      expect(await queued()).toHaveLength(1);
     } finally {
       await d1.dispose();
     }

@@ -307,6 +307,7 @@ pub(crate) fn cache_activity(app: &App) -> (std::collections::HashSet<String>, b
     busy.extend(rendering.into_iter().flatten());
     busy.extend(app.agent.running_projects());
     let now = now_ms();
+    busy.extend(app.platform.cleaner.recent(now));
     busy.extend(
         app.jobs
             .list()

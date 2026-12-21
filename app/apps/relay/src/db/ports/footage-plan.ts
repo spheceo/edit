@@ -1,10 +1,10 @@
+import type { Activity } from "./activity";
+
 /**
- * Which footage the footage sweep (footage.ts) may clear, worked out from
- * what the deployment holds: pure, so the sweep and the read-only report
- * (scripts/footage-report.ts) decide alike (Sphe, Nov 15: "done projects
- * which have been inactive/not even opened for 30 days get their footage
- * deleted"; Dec 16, once cleared footage could be fetched back from Drive
- * and YouTube: 7 days, and a script's 15).
+ * A team project settles for storage only, without moving it to Done. An
+ * explicit visit or work starts the same nine-day grace period as Done.
+ * Leave unmeasured projects on their more conservative fifteen-day clock.
+ * The five-day pass handles only rebuildable intermediates (r2_sweep.ts).
  *
  * A project's footage is each medium Edit imported from a source and made a
  * proxy of (`cloud.proxy` isn't the file itself: a Drive or YouTube video,
@@ -23,14 +23,14 @@
 
 export const DAY = 86_400_000;
 const KEPT_SOURCE_DAYS = 30;
-/** Done and untouched (no commit, no open, no Done or undone) this long. */
-export const INACTIVE_DAYS = 7;
-/** A script made into an edit and untouched this long lets its footage go (`holds`). */
-export const SCRIPT_IDLE_DAYS = 15;
-/** Not Done but untouched this long counts as done (Sphe, Dec 16), for footage that can be fetched again only. */
+export const TEMPORARY_DAYS = 5;
+export const INACTIVE_DAYS = 9;
 export const UNTOUCHED_DAYS = 15;
-/** Footage that can't be fetched again (a disk's file, an import from before media kept its origin) waits this long, Done. */
-export const UNFETCHABLE_DAYS = 30;
+
+export function idleDays(record: Activity, done: boolean): number {
+  return done || record.activityAt != null ? INACTIVE_DAYS : UNTOUCHED_DAYS;
+}
+
 /** The cleanup queue's kind for footage the sweep cleared. */
 export const CLEANUP_KIND = "edit-footage";
 
@@ -55,12 +55,12 @@ export interface Footage {
   refs: Set<string>;
 }
 
-export interface SweepProject {
+export interface SweepProject extends Activity {
   projectId: string;
   name: string;
   rev: number;
   updatedAt: number;
-  /** When Edit last opened it (edit:acquireLock); null on rows from before. */
+  /** Legacy lease stamp, used only until the first measured visit. */
   openedAt: number | null;
   /** When it was marked Done on Home; null when it isn't Done. */
   doneAt: number | null;
@@ -113,28 +113,19 @@ export interface Planned {
   kept: Kept[];
 }
 
-/** When a project last mattered: its last commit, open, or Done. */
-export function lastActive(project: Pick<SweepProject, "updatedAt" | "openedAt" | "doneAt">): number {
-  return Math.max(project.updatedAt, project.openedAt ?? 0, project.doneAt ?? 0);
+/** Revisions and legacy lease stamps are a fallback, never evidence of a real visit. */
+export function lastActive(project: Activity & Pick<SweepProject, "updatedAt" | "openedAt" | "doneAt">): number {
+  return Math.max(project.activityAt ?? Math.max(project.updatedAt, project.openedAt ?? 0, project.legacySeenAt ?? 0), project.doneAt ?? 0, project.reviewAt ?? 0);
 }
 
-/**
- * Done and untouched for INACTIVE_DAYS, or not Done and untouched for UNTOUCHED_DAYS (then only what can be fetched
- * again goes: `plan`); nobody holding it, and not cleared or archived already.
- */
 export function due(project: SweepProject, now: number): boolean {
-  if (project.archived || project.cleared || (project.lockedUntil !== null && project.lockedUntil > now)) return false;
-  return now - lastActive(project) >= (project.doneAt !== null ? INACTIVE_DAYS : UNTOUCHED_DAYS) * DAY;
+  if (project.archived || (project.cleared && project.clearedRefs === undefined) || (project.openNotes ?? 0) > 0 || (project.lockedUntil ?? 0) > now) return false;
+  return now - lastActive(project) >= idleDays(project, project.doneAt !== null) * DAY;
 }
 
-function dueForKeptSource(project: SweepProject, now: number): boolean {
+export function dueForKeptSource(project: SweepProject, now: number): boolean {
   return project.doneAt !== null && now - lastActive(project) >= KEPT_SOURCE_DAYS * DAY
-    && due({ ...project, cleared: project.cleared && project.clearedRefs === undefined }, now);
-}
-
-/** Revisit a partially cleared project once its remaining masters can be swept. */
-export function dueForSweep(project: SweepProject, now: number): boolean {
-  return due(project, now) || dueForKeptSource(project, now);
+    && due(project, now);
 }
 
 export const baseOf = (source: string): string => source.split("#")[0]!;
@@ -149,12 +140,19 @@ export function kindOf(source: string): SourceKind {
 export function linkOf(source: string): string | undefined {
   const base = baseOf(source);
   const id = base.slice(base.indexOf(":") + 1);
+  if (source !== base) {
+    const cut = /^#(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)$/.exec(source.slice(base.length));
+    if (!cut || !Number.isFinite(Number(cut[2])) || Number(cut[2]) <= Number(cut[1])) return undefined;
+  }
   switch (kindOf(base)) {
     case "drive":
+      if (!/^[A-Za-z0-9_-]{10,200}$/.test(id)) return undefined;
       return `https://drive.google.com/file/d/${id}/view`;
     case "youtube":
+      if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return undefined;
       return `https://www.youtube.com/watch?v=${id}`;
     case "post":
+      if (!/^[A-Za-z0-9_-]+$/.test(id)) return undefined;
       try {
         const url = atob(id.replace(/-/g, "+").replace(/_/g, "/"));
         return /^https:\/\//.test(url) ? url : undefined;
@@ -217,6 +215,21 @@ const KEY = /\bedit\/(?:originals|excerpts|proxies|pieces|analysis)\/(?:v3\/)?(?
 const YOUTUBE = /(?:youtube\.com\/(?:watch\?v=|shorts\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/g;
 const DRIVE = /drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?(?:export=download&)?id=)([A-Za-z0-9_-]{20,})/g;
 
+// Large edit bodies contain entire timelines. Decode URLs in small sections,
+// cutting at a literal quote so a key or a percent escape is never split.
+// A V8 regexp capture can retain its whole input, even for a short key.
+const SECTION = 64 * 1024;
+export function* referenceParts(text: string) {
+  let start = 0;
+  while (start + SECTION < text.length) {
+    const end = text.indexOf('"', start + SECTION);
+    if (end < 0) break;
+    yield text.slice(start, end + 1);
+    start = end + 1;
+  }
+  yield text.slice(start);
+}
+
 /**
  * The footage sources a text names, in any of the ways Edit and script mode
  * write them: a registry source (`drive:<id>`, an excerpt's `#…` left
@@ -225,20 +238,49 @@ const DRIVE = /drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?(?:export=download
  * (`posts:<hash>`), its proxy by the post.
  */
 export function identities(text: string): Set<string> {
-  const all = `${text}\n${text.replace(/%2F/gi, "/").replace(/%3A/gi, ":").replace(/%23/g, "#")}`;
   const out = new Set<string>();
-  for (const [, scheme, id] of all.matchAll(TOKEN)) out.add(`${scheme}:${id}`);
-  for (const [, at] of all.matchAll(REVIEW)) out.add(`review:${at}`);
-  for (const [, scheme, id, version] of all.matchAll(KEY)) {
+  for (const part of referenceParts(text)) {
+    collect(part, out);
+    const decoded = part.replace(/%2F/gi, "/").replace(/%3A/gi, ":").replace(/%23/g, "#");
+    if (decoded !== part) collect(decoded, out);
+  }
+  return text.length > SECTION ? structuredClone(out) : out;
+}
+
+function collect(text: string, out: Set<string>) {
+  for (const [, scheme, id] of text.matchAll(TOKEN)) out.add(`${scheme}:${id}`);
+  for (const [, at] of text.matchAll(REVIEW)) out.add(`review:${at}`);
+  for (const [, scheme, id, version] of text.matchAll(KEY)) {
     if (scheme === "review") {
       if (version !== undefined) out.add(`review:${id}/${version}`);
     } else if (scheme === "posts") out.add(`posts:${id}`);
     // A piece's folder names an excerpt as `<id>_<from>-<to>`.
     else out.add(`${scheme}:${id!.replace(/_\d+-\d+$/, "")}`);
   }
-  for (const [, id] of all.matchAll(YOUTUBE)) out.add(`youtube:${id}`);
-  for (const [, id] of all.matchAll(DRIVE)) out.add(`drive:${id}`);
-  return out;
+  for (const [, id] of text.matchAll(YOUTUBE)) out.add(`youtube:${id}`);
+  for (const [, id] of text.matchAll(DRIVE)) out.add(`drive:${id}`);
+}
+
+/** The sources a footage sweep's `footageCleared` says went (its media's keys and sources, and its targets). */
+export function clearedIds(cleared: unknown): Set<string> {
+  if (cleared === null || cleared === undefined) return new Set();
+  let value = cleared;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return new Set();
+    }
+  }
+  if (value === null || typeof value !== "object") return new Set();
+  const { media, targets } = value as { media?: { key?: unknown; source?: { id?: unknown } }[]; targets?: unknown[] };
+  const named: string[] = [];
+  for (const one of Array.isArray(media) ? media : []) {
+    if (typeof one?.key === "string") named.push(one.key);
+    if (typeof one?.source?.id === "string") named.push(one.source.id);
+  }
+  for (const one of Array.isArray(targets) ? targets : []) if (typeof one === "string") named.push(one);
+  return identities(named.join("\n"));
 }
 
 /** A project body's footage (null when it isn't a project), and what it names. */
@@ -272,7 +314,8 @@ export function footageOf(text: string): Footage | null {
 }
 
 /** A live script as the sweep sees it. */
-export interface SweepScript {
+export interface SweepScript extends Activity {
+  lockedUntil?: number | null;
   scriptId: string;
   title: string;
   updatedAt: number;
@@ -286,19 +329,12 @@ export interface SweepScript {
   refs: Set<string>;
 }
 
-/**
- * Whether a live script still holds its footage (Sphe, Nov 15: "once the
- * edit is done, and script is done (its considered done when it has been
- * moved to an edit) so when both have been done and idle for 30 days we
- * then remove the footage"): it lets go once it's been made into an edit
- * (Sent to Edit, Done on Home, or an Edit project names some of the same
- * footage) and nobody has touched it (a save, its Done or undone) for
- * SCRIPT_IDLE_DAYS. The edit's own footage still waits for the edit's rule.
- */
+/** A script still in development can be the only thing protecting its shared footage. */
 export function holds(script: SweepScript, projectRefs: Set<string>, now: number): boolean {
+  if ((script.lockedUntil ?? 0) > now || (script.openNotes ?? 0) > 0) return true;
   const madeIntoEdit = script.handoff || script.done || [...script.refs].some((ref) => projectRefs.has(ref));
-  const idle = now - Math.max(script.updatedAt, script.laterAt ?? 0) >= SCRIPT_IDLE_DAYS * DAY;
-  return !(madeIntoEdit && idle);
+  const last = Math.max(script.activityAt ?? Math.max(script.updatedAt, script.legacySeenAt ?? 0), script.laterAt ?? 0, script.reviewAt ?? 0);
+  return !madeIntoEdit || now - last < idleDays(script, script.done) * DAY;
 }
 
 export interface PlanInput {
@@ -315,7 +351,7 @@ export interface PlanInput {
 export function registrySources(projects: SweepProject[], now: number): string[] {
   const out = new Set<string>();
   for (const project of projects) {
-    if (!dueForSweep(project, now) || project.footage === null) continue;
+    if (!due(project, now) || project.footage === null) continue;
     for (const media of project.footage.media) {
       out.add(media.source);
       const base = baseOf(media.source);
@@ -328,18 +364,17 @@ export function registrySources(projects: SweepProject[], now: number): string[]
 
 /** Each due project with the sources it would clear and the ones kept (and why). */
 export function plan(input: PlanInput): Planned[] {
+  const unrecoverable = new Set<string>();
   const users = new Map<string, Set<string>>();
-  const masterUsers = new Map<string, Set<string>>();
   for (const project of input.projects) {
     if (project.footage === null || (project.cleared && project.clearedRefs === undefined)) continue;
     const cleared = new Set(project.clearedRefs);
+    for (const medium of project.footage.media) {
+      const base = baseOf(medium.source);
+      if (!refetchable({ kind: kindOf(base), media: [medium] })) unrecoverable.add(base);
+    }
     for (const ref of project.footage.refs) {
       if (!cleared.has(ref)) {
-        const set = masterUsers.get(ref) ?? new Set<string>();
-        set.add(project.projectId);
-        masterUsers.set(ref, set);
-      }
-      if (!project.cleared) {
         const set = users.get(ref) ?? new Set<string>();
         set.add(project.projectId);
         users.set(ref, set);
@@ -355,15 +390,14 @@ export function plan(input: PlanInput): Planned[] {
     for (const ref of script.refs) if (!held.has(ref)) held.set(ref, `a script (${script.title})`);
   }
   // A project whose body couldn't be read may use anything: then nothing is cleared.
-  const unread = input.projects.filter((project) => project.footage === null && !project.cleared);
-  const unreadMasterUser = input.projects.find((project) => project.footage === null);
+  const unreadProject = input.projects.find((project) => project.footage === null);
   const dueIds = new Set(input.projects.filter((project) => project.footage !== null && due(project, input.now)).map((project) => project.projectId));
   const keptSourceDueIds = new Set(input.projects.filter((project) =>
     project.footage !== null && dueForKeptSource(project, input.now),
   ).map((project) => project.projectId));
   const out: Planned[] = [];
   for (const project of input.projects) {
-    if (!dueForSweep(project, input.now) || project.footage === null) continue;
+    if (!due(project, input.now) || project.footage === null) continue;
     const cleared = new Set(project.clearedRefs);
     const groups = new Map<string, FootageMedia[]>();
     for (const media of project.footage.media) groups.set(baseOf(media.source), [...(groups.get(baseOf(media.source)) ?? []), media]);
@@ -378,7 +412,6 @@ export function plan(input: PlanInput): Planned[] {
       const master = whole !== null && isMasterKey(base, whole.originalKey);
       const keepsSource = prefix !== null && (master || copy?.originalKey.startsWith(prefix) === true
         || media.some((one) => isMasterKey(base, one.original) || one.original.startsWith(prefix)));
-      if (project.cleared && !keepsSource) continue;
       const originals = new Map(media.map((one) => [one.original, one.size]));
       if (whole !== null && !originals.has(whole.originalKey)) originals.set(whole.originalKey, Math.max(0, whole.size));
       const bytes = [...originals.values()].reduce((sum, size) => sum + size, 0);
@@ -388,15 +421,13 @@ export function plan(input: PlanInput): Planned[] {
       else targets.add(piecesPrefix(base));
       const eligible = keepsSource ? keptSourceDueIds : dueIds;
       const named = identities([base, ...targets].join("\n"));
-      const holders = keepsSource ? masterUsers : users;
-      const unreadProject = keepsSource ? unreadMasterUser : unread[0];
       let why: string | null = kind === "other" ? "a kind of source the sweep doesn't know" : unreadProject !== undefined ? `a project the sweep couldn't read (${unreadProject.name})` : null;
       for (const ref of named) {
         if (why !== null) break;
         const holder = held.get(ref);
         if (holder !== undefined) why = holder;
         // Another project that's due too clears it with this one (Sphe, Nov 15: shared footage of finished projects goes together).
-        const other = [...(holders.get(ref) ?? [])].find((id) => id !== project.projectId && !eligible.has(id));
+        const other = [...(users.get(ref) ?? [])].find((id) => id !== project.projectId && !eligible.has(id));
         if (other !== undefined) why = `another project (${names.get(other) ?? other})`;
       }
       if (why === null && keepsSource) {
@@ -407,17 +438,11 @@ export function plan(input: PlanInput): Planned[] {
         planned.kept.push({ base, kind, bytes, why });
         continue;
       }
-      // What couldn't come back (a disk's file, or an import from before media kept its origin) goes only as it did
-      // before Dec 16: Done, and untouched UNFETCHABLE_DAYS.
-      if (!refetchable({ kind, media })) {
-        if (project.doneAt === null) {
-          planned.kept.push({ base, kind, bytes, why: "a file from someone's disk, in a project that isn't Done" });
-          continue;
-        }
-        if (input.now - lastActive(project) < UNFETCHABLE_DAYS * DAY) {
-          planned.kept.push({ base, kind, bytes, why: `a file that can't be fetched again, kept ${UNFETCHABLE_DAYS} days` });
-          continue;
-        }
+      // Never discard a sole copy, even if Done. All users of this source
+      // must have enough information to restore their own media.
+      if (unrecoverable.has(base) || !refetchable({ kind, media })) {
+        planned.kept.push({ base, kind, bytes, why: "no recoverable source link" });
+        continue;
       }
       const sources = new Set(media.map((one) => one.source));
       if (whole !== null) sources.add(base);
@@ -431,7 +456,11 @@ export function plan(input: PlanInput): Planned[] {
 
 /** Whether a unit's footage can be fetched again: from its source, or (a `sha256:` one) from where each medium came from. */
 export function refetchable(unit: Pick<Unit, "kind" | "media">): boolean {
-  return unit.kind !== "local" || (unit.media.length > 0 && unit.media.every((media) => media.origin !== undefined && linkOf(media.origin) !== undefined));
+  if (unit.kind === "review" || unit.kind === "other") return false;
+  return unit.media.length > 0 && unit.media.every((media) => {
+    const source = unit.kind === "local" ? media.origin : media.source;
+    return source !== undefined && linkOf(source) !== undefined;
+  });
 }
 
 /** What a project's row keeps of its cleared footage: each medium, where its original was, its source, and where it came from. */

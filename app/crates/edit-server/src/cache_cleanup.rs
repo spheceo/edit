@@ -3,21 +3,21 @@
 //! state, with no settings:
 //!
 //! - In work: open here in the last 10 minutes, an export running for it,
-//!   something of it not in R2 yet, or opened or saved here in the last 3
+//!   something of it not in R2 yet, or opened or saved here in the last 5
 //!   days. If room is short, a closed, fully uploaded edit can give back
 //!   old download blocks and render intermediates before any working copies.
-//! - Idle (not worked on in 3 days): retire rebuildable cache files that
-//!   are themselves at least 3 days old. Keep the project's actual playback
+//! - Idle (not worked on in 5 days): retire rebuildable cache files that
+//!   are themselves at least 5 days old. Keep the project's actual playback
 //!   keys and files. If space is short, work from the oldest idle edit first.
-//! - Done (marked on Home, archived, not worked on in 7 days, or let go by
+//! - Settled (archived, nine days idle or explicitly let go by
 //!   hand): its copies go at each pass, room needed or not.
 //! - Nobody's copies (no project here uses them): for room first; under
-//!   `<cache>/cloud/` a week after they were last written; at once when
+//!   `<cache>/cloud/` nine days after they were last written; at once when
 //!   asked by hand (`edit cache clean`).
 //!
 //! Wherever they are, half-written files a day old go (a writer's whose
 //! process is gone), as do an export's chunks, sound minutes and review
-//! pieces 3 days on, a clean's chunks a week on (never while a clean is on
+//! pieces and a clean's chunks after 5 days (never while a clean is on
 //! the table), and the cheap-to-make files (previews, thumbnails, peaks,
 //! loudness, censor) of media folders no project uses. What cost money to
 //! make (transcripts, analysis) stays. Nothing written in the last hours
@@ -64,10 +64,10 @@ const RECENT: u64 = 2 * DAY;
 /// A copy this new may be uploading or playing.
 const COPY_RECENT: u64 = 6 * 3600 * 1000;
 /// Downloads, chunks and review copies go this long after they were written.
-const DOWNLOADED: u64 = 3 * DAY;
-pub const IN_WORK_MS: u64 = 3 * DAY;
-pub const LET_GO_MS: u64 = 7 * DAY;
-pub const CLEAN_CHUNKS_KEEP_MS: u64 = 7 * DAY;
+const DOWNLOADED: u64 = IN_WORK_MS;
+pub const IN_WORK_MS: u64 = 5 * DAY;
+pub const LET_GO_MS: u64 = 9 * DAY;
+pub const CLEAN_CHUNKS_KEEP_MS: u64 = IN_WORK_MS;
 /// Opened in the editor this lately: kept even with the disk all but full.
 const OPEN_NOW: u64 = 10 * 60 * 1000;
 /// When the counting and the cleaning start, and how often the cleaning comes again.
@@ -234,7 +234,7 @@ fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Every project's last open here (`<home>/opened.json`).
+/// Every project's last deliberate open or work here (`<home>/opened.json`).
 pub fn opened_times(home: &Path) -> HashMap<String, u64> {
     let Ok(Some(Value::Object(saved))) = crate::files::read_state(&home.join("opened.json")) else {
         return HashMap::new();
@@ -744,7 +744,7 @@ pub struct Context {
     pub busy: HashSet<String>,
     /// A render registry was being updated when the pass looked.
     pub render_activity_unknown: bool,
-    /// Projects marked Done on Home at the start of this pass.
+    /// Projects whose Done mark has had the full grace period.
     pub done: HashSet<String>,
     /// Each project's name.
     pub names: HashMap<String, String>,
@@ -779,7 +779,7 @@ fn standings(
             let state = if active || project.unconfirmed {
                 State::Work
             } else if done.contains(id)
-                || ctx.done.contains(id)
+                || (ctx.done.contains(id) && now.saturating_sub(opened_at) >= LET_GO_MS)
                 || archived.contains(id)
                 || now.saturating_sub(last) >= LET_GO_MS
                 || old
@@ -803,12 +803,16 @@ fn standings(
         .collect()
 }
 
-fn done_edits(rows: &Value) -> HashSet<String> {
+fn done_edits(rows: &Value, now: u64) -> HashSet<String> {
     rows.as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| {
-            if row.get("done") != Some(&Value::Bool(true)) {
+            let at = row.get("at")?.as_f64()?;
+            if row.get("done") != Some(&Value::Bool(true))
+                || at <= 0.0
+                || now.saturating_sub(at as u64) < LET_GO_MS
+            {
                 return None;
             }
             let id = row.get("key")?.as_str()?.strip_prefix("edit:")?;
@@ -919,7 +923,7 @@ pub struct Limits {
     pub evict: HashSet<String>,
     /// A project not opened here this long is let go as a done one.
     pub let_go_ms: Option<u64>,
-    /// Nobody's copies go now, not a week after they were last written.
+    /// Nobody's copies go now, not nine days after they were last written.
     pub unused: bool,
 }
 
@@ -1592,12 +1596,26 @@ impl Pass<'_> {
                 self.remove(path);
             }
         }
-        // Chunks an export left, its sound minutes and a share's review pieces: a few days on.
+        // A recently reopened project still benefits from old export and clean
+        // chunks. Resolve shared folders against every owner before pruning.
+        let opened = opened_times(&self.ctx.home);
+        let ctx = self.ctx;
+        let working = |id: &str| {
+            ctx.render_activity_unknown
+                || ctx.busy.contains(id)
+                || opened
+                    .get(id)
+                    .is_some_and(|at| now.saturating_sub(*at) < IN_WORK_MS)
+                || used.is_none_or(|u| {
+                    u.projects
+                        .get(id)
+                        .is_some_and(|p| p.unconfirmed || now.saturating_sub(p.saved) < IN_WORK_MS)
+                })
+        };
+        // Chunks an export left, its sound minutes and a share's review pieces.
         let chunks = cache.join("export-chunks");
         for project in names_in(&chunks) {
-            if self.ctx.render_activity_unknown
-                || self.ctx.busy.contains(ledger::chunk_project(&project))
-            {
+            if working(ledger::chunk_project(&project)) {
                 continue;
             }
             let dir = chunks.join(&project);
@@ -1619,11 +1637,20 @@ impl Pass<'_> {
                 }
             }
         }
-        // A clean's chunks: a week after a clean last wrote there, never while one is on the table.
+        // Never clear a clean in progress or chunks shared with work in progress.
         let cleaning = clean_on_table(&self.ctx.home);
-        if !cleaning {
+        if let Some(known) =
+            used.filter(|u| !cleaning && u.missing == 0 && !ctx.render_activity_unknown)
+        {
             let clean_chunks = cache.join("clean-chunks");
             for name in names_in(&clean_chunks) {
+                if known
+                    .chunk_projects
+                    .get(&name)
+                    .is_some_and(|owners| owners.iter().any(|id| working(id)))
+                {
+                    continue;
+                }
                 let path = clean_chunks.join(name);
                 if age_of(&path, now) >= CLEAN_CHUNKS_KEEP_MS {
                     self.remove(&path);
@@ -1658,8 +1685,16 @@ impl Pass<'_> {
                 if age < if is_partial(&entry) { DAY } else { RECENT } {
                     continue;
                 }
-                let old_chunks =
-                    entry == "clean-chunks" && age >= CLEAN_CHUNKS_KEEP_MS && !cleaning;
+                let old_chunks = entry == "clean-chunks"
+                    && age >= CLEAN_CHUNKS_KEEP_MS
+                    && !cleaning
+                    && used.is_some_and(|u| {
+                        u.missing == 0
+                            && !ctx.render_activity_unknown
+                            && u.key_projects
+                                .get(name)
+                                .is_none_or(|owners| owners.iter().all(|id| !working(id)))
+                    });
                 if is_partial(&entry)
                     || (unused && is_rebuilt(&entry) && (entry != "clean-chunks" || !cleaning))
                     || old_chunks
@@ -1675,7 +1710,7 @@ impl Pass<'_> {
         // A review copy a share that failed left.
         let reviews = cache.join("reviews");
         for project in names_in(&reviews) {
-            if self.ctx.render_activity_unknown || self.ctx.busy.contains(&project) {
+            if working(&project) {
                 continue;
             }
             for entry in names_in(&reviews.join(&project))
@@ -1885,7 +1920,7 @@ impl Pass<'_> {
         if !self.short() {
             return;
         }
-        // A saved edit can be "in work" for three days without anyone using
+        // A saved edit can be "in work" for five days without anyone using
         // it here. Shed old blocks and chunks, oldest first, before paying
         // for another download of a full proxy or original. The recent-write,
         // pending-upload, running-clean and busy-project guards above apply.
@@ -2054,7 +2089,7 @@ impl Cleaner {
         else {
             return HashSet::new();
         };
-        done_edits(&rows)
+        done_edits(&rows, now_ms())
     }
 
     /// Editor heartbeats and tool calls give this project priority in the
@@ -2291,7 +2326,7 @@ impl Cleaner {
                         "no project here uses these, but none are copies Edit takes (its own state, or files brought in): kept".to_owned()
                     } else {
                         format!(
-                            "no project here uses it: goes when room is short, a week after it was last written, or now with edit cache clean{}",
+                            "no project here uses it: goes when room is short, nine days after it was last written, or now with edit cache clean{}",
                             if copies < held {
                                 " (the rest isn't Edit's to take: its own state, or files brought in)"
                             } else {
@@ -2468,15 +2503,15 @@ fn why_of(standing: &Standing, project: Option<&UsedProject>, now: u64) -> Strin
         return "open here now, or work running for it: kept".to_owned();
     }
     match standing.state {
-        State::Done => "done, or not worked on in a week: goes at the next pass (its originals once R2 holds them)".to_owned(),
-        State::Idle => "idle for 3 days, so old previews and temporary files go first. Low disk space can also release working copies and verified cloud recordings".to_owned(),
+        State::Done => "settled after 9 days or archived. Cached copies go on the next pass once R2 holds the originals".to_owned(),
+        State::Idle => "idle for 5 days, so old previews and temporary files go first. Low disk space can also release working copies and verified cloud recordings".to_owned(),
         State::Work if project.is_some_and(|project| project.unconfirmed) => {
             "some of its footage isn't in the cloud yet: kept until it is".to_owned()
         }
         State::Work if now.saturating_sub(standing.opened) < IN_WORK_MS => {
-            "opened here in the last 3 days: kept until the disk is all but full (what its exports left goes when room is short)".to_owned()
+            "opened here in the last 5 days: kept until the disk is all but full (what its exports left goes when room is short)".to_owned()
         }
-        State::Work => "saved here in the last 3 days (an agent's turn or the farm's), not opened: goes when room is short, after idle projects (its originals once R2 has them)".to_owned(),
+        State::Work => "saved here in the last 5 days (an agent's turn or the farm's), not opened: goes when room is short, after idle projects (its originals once R2 has them)".to_owned(),
     }
 }
 
@@ -2549,7 +2584,7 @@ mod tests {
             {"id":"direct","path":direct,"cloud":{"original":"edit/originals/youtube/clip/movie.mp4"}}
         ]});
         std::fs::write(&project, media.to_string()).unwrap();
-        age(&project, 4);
+        age(&project, 6);
         let cleaner = Cleaner::default();
         let (report, _, _) = cleaner.pass(&ctx, &Limits::default(), now_ms());
         assert_eq!(report.bytes, 15);
@@ -2612,7 +2647,7 @@ mod tests {
             "source":"youtube:clip"}}]});
         let old = fake_file(&ctx.home, "projects/idle.json");
         std::fs::write(&old, body.to_string()).unwrap();
-        age(&old, 4);
+        age(&old, 6);
         let recent = ctx.home.join("projects/current.json");
         std::fs::write(&recent, body.to_string()).unwrap();
         let file = fake_file(&ctx.cache, "cloud/pieces/v3/youtube/clip/joined/00.mp4");
@@ -2623,13 +2658,13 @@ mod tests {
                 ledger::clean_chunks_folder("youtube:clip")
             ),
         );
-        age(&chunk, 4);
+        age(&chunk, 6);
         let jobs = ctx.home.join("jobs.json");
         std::fs::write(&jobs, r#"[{"kind":"clean","state":"waiting"}]"#).unwrap();
         let cleaner = Cleaner::default();
         assert_eq!(cleaner.pass(&ctx, &Limits::default(), now_ms()).0.files, 0);
         assert!(file.exists());
-        age(&recent, 4);
+        age(&recent, 6);
         assert_eq!(cleaner.pass(&ctx, &Limits::default(), now_ms()).0.files, 1);
         assert!(chunk.exists());
         std::fs::write(&jobs, "[]").unwrap();

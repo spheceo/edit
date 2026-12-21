@@ -17,6 +17,7 @@ import { useConnection } from "./lib/api";
 import { hosted, selected, switchMachine } from "./lib/devices";
 import { watchPresence } from "./lib/presence";
 import { watchNotices } from "./lib/notices";
+import { retryActivity } from "./lib/activity";
 import { watchSeen } from "./lib/seen";
 import { connectEvents } from "./lib/store";
 import { useAccount, writesScripts } from "./lib/account";
@@ -40,6 +41,7 @@ function Workspace() {
   useEffect(() => watchPresence(), []);
   // What this person opens, and when, for Home's New and Changed (lib/seen.ts).
   useEffect(() => watchSeen(), []);
+  useEffect(retryActivity, []);
   // Told when work left running is done, on every screen (lib/notices.ts).
   useEffect(() => {
     connectEvents();

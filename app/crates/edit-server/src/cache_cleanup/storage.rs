@@ -288,6 +288,62 @@ mod tests {
         }
     }
 
+    // Simulate the same edit and one shared preview on the historical Mac
+    // profiles. Sparse files exercise the real ledger without writing GB.
+    #[test]
+    fn historical_disk_profiles_settle_in_two_stages() {
+        use super::super::{Cleaner, Context, DAY, IN_WORK_MS, LET_GO_MS};
+        use std::time::{Duration, SystemTime};
+        assert_eq!((IN_WORK_MS, LET_GO_MS), (5 * DAY, 9 * DAY));
+        for (machine, free) in [("JJ", 41), ("Marc", 113), ("Sphe", 17), ("kenobi", 24)] {
+            let home = tempfile::tempdir().unwrap();
+            let ctx = Context {
+                home: home.path().to_owned(),
+                cache: home.path().join("cache"),
+                free: Some(free * GB),
+                ..Context::default()
+            };
+            let projects = ctx.home.join("projects");
+            std::fs::create_dir_all(&projects).unwrap();
+            let media = serde_json::json!({"media":[{"id":"v", "kind":"video", "cloud":{
+                "original":"edit/originals/youtube/clip/v.mp4", "proxy":"edit/proxies/youtube/clip.mp4",
+                "source":"youtube:clip"
+            }}]});
+            std::fs::write(projects.join("p1.json"), media.to_string()).unwrap();
+            let start = now_ms() + 1_000;
+            std::fs::write(
+                ctx.home.join("opened.json"),
+                serde_json::json!({"p1":start}).to_string(),
+            )
+            .unwrap();
+            let proxy = ctx.cache.join("cloud/proxies/youtube/clip.mp4");
+            let piece = ctx.cache.join("cloud/pieces/v3/youtube/clip/joined/01.mp4");
+            for (path, bytes) in [(&proxy, 2 * GB), (&piece, GB)] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let file = std::fs::File::create(path).unwrap();
+                file.set_len(bytes).unwrap();
+                file.set_modified(SystemTime::now() - Duration::from_secs(86_400))
+                    .unwrap();
+            }
+            let cleaner = Cleaner::default();
+            let collect = |age| cleaner.pass(&ctx, &Limits::default(), start + age).0.bytes;
+            assert_eq!(collect(IN_WORK_MS - 1), 0, "{machine}");
+            let first = collect(IN_WORK_MS);
+            assert_eq!(first, GB, "{machine}");
+            assert!(proxy.exists() && !piece.exists());
+            assert_eq!(collect(LET_GO_MS - 1), 0, "{machine}");
+            let second = collect(LET_GO_MS);
+            assert_eq!(second, 2 * GB, "{machine}");
+            assert!(!proxy.exists());
+            assert_eq!(collect(LET_GO_MS), 0, "{machine}");
+            eprintln!(
+                "{machine} · {free} GB free · {} GB after 5 days · {} GB after 9 days",
+                free + first / GB,
+                free + (first + second) / GB
+            );
+        }
+    }
+
     // A remote file needs room for the whole import up front. Each part spends that room
     // once, even on a retry, and the completed file moves into place on the same volume.
     #[test]

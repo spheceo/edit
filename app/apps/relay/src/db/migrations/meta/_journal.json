@@ -57,6 +57,13 @@
       "when": 1796818908451,
       "tag": "0007_change_log",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1797858638964,
+      "tag": "0008_activity",
+      "breakpoints": true
     }
   ]
 }

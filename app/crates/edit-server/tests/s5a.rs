@@ -1308,6 +1308,7 @@ async fn the_lock_is_leased_renewed_taken_over_and_released_between_two_machines
         .await;
     assert_eq!(opened.status, StatusCode::OK, "{}", opened.text());
     let _page_b = view(&b, &id, "page-b");
+    assert!(!b.app.store.home().join("opened.json").exists());
     assert_eq!(project_of(&b, &id).unwrap().name, "Two Macs");
     let shown = b.get(&format!("/api/projects/{id}/cloud")).await.json();
     assert_eq!(shown["lock"], "elsewhere", "{shown}");

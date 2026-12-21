@@ -1,8 +1,9 @@
+import { activityColumns, activityOf, activityValues, sameActivity } from "./activity";
 import type { D1, D1Result, D1Statement } from "../d1";
 import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
 import { guard, setOf, v, validate } from "./rows";
-import { archivedOf, footageOf, smallOf, SCRIPT_CLEANUP_KIND, SMALL_NAMES, whyNotBack, whyNotYet, type ArchiveScript, type ArchiveSmall, type ScriptFile } from "./script-archive-plan";
+import { archivedOf, footageOf, smallOf, SCRIPT_CLEANUP_KIND, SMALL_NAMES, whyNotBack, whyNotYet, type ArchiveScript, type ArchiveSmall, type RestoreSource, type ScriptFile } from "./script-archive-plan";
 import { SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "../../script_names";
 
 /**
@@ -103,7 +104,7 @@ const counted = (db: D1, cost: Cost): D1 => ({
   },
 });
 
-type ScriptRow = { _id: string; scriptId: string; title: string; rev: number; updatedAt: number; changedAt: number | null; deletedAt: number | null; archived: unknown; files: unknown; summary: unknown };
+type ScriptRow = Record<string, unknown> & { _id: string; scriptId: string; title: string; rev: number; updatedAt: number; changedAt: number | null; deletedAt: number | null; archived: unknown; files: unknown; summary: unknown };
 
 const filesOf = (value: unknown): ScriptFile[] =>
   Array.isArray(value)
@@ -114,7 +115,7 @@ const filesOf = (value: unknown): ScriptFile[] =>
     : [];
 
 /** A row as the plan reads it. */
-function scriptOf(row: ScriptRow, laterAt: number | null, lockedUntil: number | null): ArchiveScript {
+function scriptOf(row: ScriptRow, laterAt: number | null, lockedUntil: number | null, done: boolean): ArchiveScript {
   const summary = (json(row.summary) ?? {}) as Record<string, unknown>;
   const missing = Array.isArray(summary.missing)
     ? summary.missing.flatMap((one) => {
@@ -123,6 +124,8 @@ function scriptOf(row: ScriptRow, laterAt: number | null, lockedUntil: number | 
       })
     : [];
   return {
+    ...activityOf(row),
+    done,
     scriptId: row.scriptId,
     title: row.title,
     rev: row.rev,
@@ -140,17 +143,17 @@ function scriptOf(row: ScriptRow, laterAt: number | null, lockedUntil: number | 
   };
 }
 
-const COLUMNS = '"_id", "scriptId", "title", "rev", "updatedAt", "changedAt", "deletedAt", "archived", "files", "summary"';
+const COLUMNS = `"_id", "scriptId", "title", "rev", "updatedAt", "changedAt", "deletedAt", "archived", "files", "summary", ${activityColumns("script")}`;
 
 /** Every script as the plan reads it, a page of rows at a time. */
 async function gather(ctx: PortCtx): Promise<ArchiveScript[]> {
-  const [later, locks] = await ctx.db.batch<{ key: string; at: number }>([
-    ctx.db.prepare(`SELECT "key", "at" FROM "editLater" WHERE "key" LIKE 'script:%' ORDER BY "_creationTime", rowid`),
+  const [later, locks] = await ctx.db.batch<{ key: string; at: number; done?: number }>([
+    ctx.db.prepare(`SELECT "key", "at", "done" FROM "editLater" WHERE "key" LIKE 'script:%' ORDER BY "_creationTime", rowid`),
     ctx.db.prepare(`SELECT "projectId" AS "key", "until" AS "at" FROM "editLocks" WHERE "projectId" LIKE '${SCRIPT_LOCK_PREFIX}%' ORDER BY "_creationTime", rowid`),
   ]);
-  const first = (rows: { key: string; at: number }[], prefix: string) => {
-    const out = new Map<string, number>();
-    for (const row of rows) if (!out.has(row.key.slice(prefix.length))) out.set(row.key.slice(prefix.length), row.at);
+  const first = (rows: { key: string; at: number; done?: number }[], prefix: string) => {
+    const out = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) if (!out.has(row.key.slice(prefix.length))) out.set(row.key.slice(prefix.length), row);
     return out;
   };
   const marks = first(later!.results, "script:");
@@ -158,7 +161,10 @@ async function gather(ctx: PortCtx): Promise<ArchiveScript[]> {
   const out: ArchiveScript[] = [];
   for (let after = -1; ; ) {
     const page = (await ctx.db.prepare(`SELECT rowid AS "r", ${COLUMNS} FROM "${SCRIPTS_TABLE}" WHERE rowid > ? ORDER BY rowid LIMIT ?`).bind(after, PAGE).all<ScriptRow & { r: number }>()).results;
-    for (const row of page) out.push(scriptOf(row, marks.get(row.scriptId) ?? null, leases.get(row.scriptId) ?? null));
+    for (const row of page) {
+      const mark = marks.get(row.scriptId);
+      out.push(scriptOf(row, mark?.at ?? null, leases.get(row.scriptId)?.at ?? null, mark?.done === 1));
+    }
     if (page.length < PAGE) return out;
     after = page[page.length - 1]!.r;
   }
@@ -172,7 +178,7 @@ async function archiveOne(ctx: PortCtx, planned: Planned): Promise<string | null
   const id = script.scriptId;
   const [rowRead, laterRead, lockRead] = await ctx.db.batch<Record<string, unknown> & { _id: string; version: number | null }>([
     ctx.db.prepare(firstWithVersion(SCRIPTS_TABLE, "scriptId", COLUMNS.replace('"_id", ', ""))).bind(id),
-    ctx.db.prepare(firstWithVersion("editLater", "key", '"at"')).bind(`script:${id}`),
+    ctx.db.prepare(firstWithVersion("editLater", "key", '"at", "done"')).bind(`script:${id}`),
     ctx.db.prepare(firstWithVersion("editLocks", "projectId", '"until"')).bind(`${SCRIPT_LOCK_PREFIX}${id}`),
   ]);
   const row = rowRead!.results[0] ?? null;
@@ -180,8 +186,8 @@ async function archiveOne(ctx: PortCtx, planned: Planned): Promise<string | null
   const lock = lockRead!.results[0] ?? null;
   if (row === null) return "gone since";
   const now = ctx.now();
-  const fresh = scriptOf(row as unknown as ScriptRow, (later?.at as number | undefined) ?? null, (lock?.until as number | undefined) ?? null);
-  const same = fresh.rev === script.rev && fresh.changedAt === script.changedAt && fresh.updatedAt === script.updatedAt && fresh.laterAt === script.laterAt && JSON.stringify(fresh.files) === JSON.stringify(script.files);
+  const fresh = scriptOf(row as unknown as ScriptRow, (later?.at as number | undefined) ?? null, (lock?.until as number | undefined) ?? null, later?.done === 1);
+  const same = fresh.rev === script.rev && fresh.changedAt === script.changedAt && fresh.updatedAt === script.updatedAt && fresh.laterAt === script.laterAt && fresh.done === script.done && fresh.activityAt === script.activityAt && JSON.stringify(fresh.files) === JSON.stringify(script.files);
   if (!same) return "changed since";
   const why = whyNotYet(fresh, now);
   if (why !== null) return why;
@@ -192,10 +198,11 @@ async function archiveOne(ctx: PortCtx, planned: Planned): Promise<string | null
     await ctx.db.batch([
       guard(
         ctx.db,
-        [sameFirst(SCRIPTS_TABLE, "scriptId"), sameFirst("editLater", "key"), sameFirst("editLocks", "projectId")].join(" AND "),
+        [sameFirst(SCRIPTS_TABLE, "scriptId"), sameFirst("editLater", "key"), sameFirst("editLocks", "projectId"), sameActivity].join(" AND "),
         ...[id, row._id, row._id, row.version],
         ...[`script:${id}`, later?._id ?? null, later?._id ?? null, later?.version ?? null],
         ...[`${SCRIPT_LOCK_PREFIX}${id}`, lock?._id ?? null, lock?._id ?? null, lock?.version ?? null],
+        ...activityValues("script", id, fresh),
       ),
       ...writes,
     ]);
@@ -267,9 +274,22 @@ export async function archiveScripts(given: PortCtx, on = SCRIPT_ARCHIVE.on, kno
         small[which] = null;
       }
     }
-    const why = whyNotBack(one.script, small);
+    const sources: RestoreSource[] = [];
+    const why = whyNotBack(one.script, small, sources);
     if (why !== null) {
       wait(one, `can't tell it would come back: ${why}`);
+      continue;
+    }
+    // A syntactically correct manifest can point to an unavailable recording.
+    // A temporary API failure shouldn't enter the unchanged-script cache.
+    let available = sources.length > 0;
+    for (let at = 0; at < sources.length && available; at += 6) {
+      const batch = await Promise.all(sources.slice(at, at + 6).map(({ source, size }) =>
+        files.canRestore?.(source, size, one.script.updatedAt).catch(() => false)));
+      available = batch.every(Boolean);
+    }
+    if (!available) {
+      count(waiting, "source availability not confirmed");
       continue;
     }
     // Only what R2 still holds: a key already deleted isn't freed again.

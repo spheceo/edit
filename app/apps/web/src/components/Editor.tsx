@@ -25,6 +25,7 @@ import { resetTimelineHeight as resetHeight, setTimelineHeight as setHeight, tog
 import { TopBar } from "./TopBar";
 import { PROBLEM_BUTTON, ProblemView } from "./ProblemView";
 import { ProjectPreparation } from "./ProjectPreparation";
+import { watchActivity } from "../lib/activity";
 import { navigate } from "../lib/route";
 import { cx } from "./ui";
 import { Loader } from "./Logo";
@@ -56,11 +57,14 @@ export function Editor({ id }: { id: string }) {
 
   useEffect(() => {
     let alive = true;
+    let stopActivity: (() => void) | undefined;
     setPreparation(null);
     connectEvents();
     const load = ({ rev, project }: Awaited<ReturnType<typeof api.project>>) => {
       if (!alive) return;
       useEditor.getState().load(rev, project);
+      stopActivity?.();
+      stopActivity = watchActivity(`edit:${id}`);
       setPreparation(null);
       // Coded effects play live once their workshop is loaded.
       void loadEffects(id).catch(() => {});
@@ -104,6 +108,7 @@ export function Editor({ id }: { id: string }) {
     }, HEARTBEAT_MS);
     return () => {
       alive = false;
+      stopActivity?.();
       clearInterval(heartbeat);
       preview.pause();
       // Leaving: a close that doesn't arrive is the same as one, once the beats stop (the lock goes after 75 s).

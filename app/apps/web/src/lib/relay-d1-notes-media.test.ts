@@ -11,7 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { d1Backend } from "../../../relay/src/backend/d1";
 import { emptyCleanups, sweepStorage, sweepUploads } from "../../../relay/src/cloud";
-import { SWEEP_ON } from "../../../relay/src/r2_sweep";
+import { gather, SWEEP_ON } from "../../../relay/src/r2_sweep";
 import { bodyKey, ORPHAN_MS, sweepBodies } from "../../../relay/src/db/bodies";
 import { stringify } from "../../../relay/src/db/cjson";
 import type { D1 } from "../../../relay/src/db/d1";
@@ -83,6 +83,30 @@ const valueOf = async (ctx: PortCtx, kind: string, path: string, args: Record<st
 };
 
 describe("D1's ports, as Convex runs them", () => {
+  it("protects references on later review pages and beyond the old 8,000 library row limit", async () => {
+    const d1 = await fresh();
+    try {
+      await d1.db.prepare(`WITH RECURSIVE items(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM items WHERE i < 8001)
+        INSERT INTO "editLibraryVersions" ("_id", "_creationTime", "key", "n", "text", "at", "by")
+        SELECT 'v'||i, 1, 'skill:guide', i, CASE WHEN i=8001 THEN 'drive:lateLibraryFile' ELSE 'text' END, 1, '{"sub":"","name":"Edit"}' FROM items`).run();
+      const state = await valueOf(ctxOn(d1.db), "query", "footage:state", {}, true);
+      expect(state.held).toContainEqual(["drive:lateLibraryFile", "a library version"]);
+      await d1.db.prepare(`WITH RECURSIVE items(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM items WHERE i < 26)
+        INSERT INTO "reviewVersions" ("_id", "_creationTime", "reviewId", "n", "kind", "key", "meta", "createdBy", "createdAt")
+        SELECT 'r'||i, 1, 'review', i, 'video', 'edit/reviews/r/v'||i, json_object('clipKey','edit/reviews/r/clip'||i), '{}', 1 FROM items`).run();
+      const scan = await gather({
+        rows: async (sql) => (await d1.db.prepare(sql).all()).results,
+        text: async () => null,
+        objects: async () => [],
+      }, NOW);
+      expect(scan.others.has("drive:lateLibraryFile")).toBe(true);
+      expect(scan.versions).toHaveLength(26);
+      expect(scan.versions.at(-1)?.keys).toContain("edit/reviews/r/clip26");
+    } finally {
+      await d1.dispose();
+    }
+  }, 60_000);
+
   it("refuse an internal function unless the relay itself asks, as Convex's HTTP API does", async () => {
     const d1 = await fresh();
     try {
@@ -137,6 +161,35 @@ describe("a write meeting another between its reads and its batch", () => {
     expect(await d1.db.prepare('SELECT "attempts", "lastError", "nextAt" FROM "cleanup" WHERE "_id" = ?').bind(id).first()).toEqual({ attempts: 2, lastError: "second", nextAt: NOW + 30 * 60_000 });
   });
 
+  it("separates genuine opens and work from listing, seen marks and even rejected or renewed leases", async () => {
+    const projectId = "p-measured";
+    const key = `edit:${projectId}`;
+    const caller = { sub: "user", admin: true, perms: ["use"] };
+    const ctx = ctxOn(d1.db);
+    const before = NOW - 30 * DAY;
+    await put(d1.db, "editProjects", { projectId, name: projectId, rev: 1, body: await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: "i-measured" }), bodySize: 2, updatedAt: before, openedAt: before, updatedBy: "Mac", summary: {} });
+    const activity = () => d1.db.prepare('SELECT "openedAt", "workedAt" FROM "_activity" WHERE "key" = ?').bind(key).first();
+    expect(await valueOf(ctx, "query", "edit:listProjects", { caller })).toContainEqual(expect.objectContaining({ projectId, openedAt: null }));
+    await valueOf(ctx, "mutation", "edit:markSeen", { caller, key, at: NOW });
+    const lease = await valueOf(ctx, "mutation", "edit:acquireLock", { caller, projectId, holder: "mac" });
+    await valueOf(ctx, "mutation", "edit:renewLock", { caller, projectId, lockToken: lease.token });
+    expect(await valueOf(ctx, "mutation", "edit:acquireLock", { caller, projectId, holder: "other" })).toMatchObject({ acquired: false });
+    expect(await activity()).toBeNull();
+    expect(await d1.db.prepare('SELECT "openedAt" FROM "editProjects" WHERE "projectId" = ?').bind(projectId).first()).toEqual({ openedAt: before });
+    const mark = (event: string, at: number) => valueOf(ctx, "mutation", "edit:markActivity", { caller, key, event, at });
+    expect(await mark("open", NOW - 100)).toEqual({ recorded: true });
+    expect(await mark("open", NOW - 200)).toEqual({ recorded: false });
+    await mark("work", NOW + DAY);
+    expect(await activity()).toEqual({ openedAt: NOW - 100, workedAt: NOW });
+    expect(await valueOf(ctx, "query", "edit:listProjects", { caller })).toContainEqual(expect.objectContaining({ projectId, openedAt: NOW - 100 }));
+    expect(await valueOf(ctx, "query", "edit:getProject", { projectId, caller })).toMatchObject({ openedAt: NOW - 100 });
+    const state = await valueOf(ctx, "query", "footage:state", {}, true);
+    expect(state.projects).toContainEqual(expect.objectContaining({ projectId, activityAt: NOW }));
+    for (const bad of [{ caller: undefined }, { caller: { sub: "outsider", admin: false, perms: [] } }, { key: "idea:1" }, { event: "idle" }]) {
+      expect(await call(ctx, "mutation", "edit:markActivity", { caller, key, event: "open", at: NOW, ...bad })).toMatchObject({ status: "error" });
+    }
+  });
+
   it("footage:clear: a project committed meanwhile isn't cleared, one left alone is", async () => {
     // footage:clear reads in one batch, then writes in another: the race lands between them (the second).
     const seed = async (projectId: string) => {
@@ -144,6 +197,10 @@ describe("a write meeting another between its reads and its batch", () => {
       await put(d1.db, "editLater", { key: `edit:${projectId}`, done: true, at: NOW - 40 * DAY, by: { sub: "person-s", name: "Sphe" } });
     };
     const planned = (projectId: string) => ({ projectId, rev: 3, lastActive: NOW - 40 * DAY, media: [], targets: [`edit/originals/drive/${projectId}.mp4`], sources: [`drive:${projectId}`], freedBytes: 5 });
+    await seed("p-clear-opened");
+    const visit = () => valueOf(ctxOn(d1.db), "mutation", "edit:markActivity", { caller: { sub: "person", admin: true, perms: ["use"] }, key: "edit:p-clear-opened", event: "open", at: NOW });
+    expect(await valueOf(ctxOn(racing(d1.db, visit, 2)), "mutation", "footage:clear", { projects: [planned("p-clear-opened")] }, true)).toEqual({ cleared: 0, why: "p-clear-opened is no longer due" });
+    expect(await d1.db.prepare('SELECT "footageCleared" FROM "editProjects" WHERE "projectId" = ?').bind("p-clear-opened").first()).toEqual({ footageCleared: null });
     await seed("p-clear-raced");
     await seed("p-clear-calm");
     const commit = () => d1.db.prepare('UPDATE "editProjects" SET "rev" = 4.0 WHERE "projectId" = ?').bind("p-clear-raced").run();
@@ -309,7 +366,7 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
   });
 
   it("the R2 sweep's targets: one written again since it was planned is settled and kept, an old one deleted (r2_sweep.ts)", async () => {
-    const queued = (target: string) => put(d1.db, "cleanup", { kind: "edit-sweep:footage", target, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const queued = (target: string) => put(d1.db, "cleanup", { kind: "edit-sweep:footage", target, attempts: 0, lastError: null, nextAt: 1, createdAt: Date.now() });
     const old = await queued("edit/originals/drive/oldOne1234/old.mp4");
     const again = await queued("edit/originals/drive/againOne12/again.mp4");
     const deleted: string[] = [];
@@ -317,7 +374,7 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
       const url = new URL(String(input));
       const key = decodeURIComponent(url.pathname.split("/").slice(2).join("/"));
       if (!url.hostname.endsWith("r2.cloudflarestorage.com")) throw new Error(`unexpected ${url}`);
-      if (init?.method === "HEAD") return new Response(null, { status: 200, headers: { "last-modified": new Date(key.includes("again") ? Date.now() - DAY : Date.now() - 40 * DAY).toUTCString() } });
+      if (init?.method === "HEAD") return new Response(null, { status: 200, headers: { "last-modified": new Date(key.includes("again") ? Date.now() - DAY : Date.now() - 40 * DAY).toUTCString(), etag: '"old"' } });
       if (init?.method !== "DELETE") throw new Error(`unexpected ${init?.method} ${url}`);
       deleted.push(key);
       return new Response(null, { status: 204 });
@@ -325,6 +382,27 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
     expect(await emptyCleanups(await withState("d1"))).toEqual({ deleted: 1, failed: 0 });
     expect(deleted).toEqual(["edit/originals/drive/oldOne1234/old.mp4"]);
     for (const id of [old, again]) expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(id).first()).toBeNull();
+  });
+
+  it("a delayed cleanup leaves a restored file, a rebuilt folder and a replacement between HEAD and DELETE alone", async () => {
+    const now = Date.now();
+    const old = now - 50 * DAY;
+    const restored = now - 20 * DAY;
+    const kept = ["edit/originals/drive/abc123/restored.mp4", "edit/pieces/v3/drive/abc123/", "edit/originals/drive/abc123/changed.mp4"];
+    for (const target of kept) await put(d1.db, "cleanup", { kind: "edit-footage", target, attempts: 2, lastError: "offline", nextAt: 1, createdAt: now - 30 * DAY });
+    const attempted: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const key = decodeURIComponent(url.pathname.split("/").slice(2).join("/"));
+      if (url.searchParams.get("list-type") === "2") return new Response(`<ListBucketResult><Contents><Key>${kept[1]}head.mp4</Key><LastModified>${new Date(restored).toISOString()}</LastModified></Contents></ListBucketResult>`);
+      if (init?.method === "HEAD") return new Response(null, { headers: { "last-modified": new Date(key === kept[0] ? restored : old).toUTCString(), etag: '"before"' } });
+      attempted.push(key);
+      expect(new Headers(init?.headers).get("if-match")).toBe('"before"');
+      return new Response(null, { status: 412 });
+    }));
+    expect(await emptyCleanups(await withState())).toEqual({ deleted: 0, failed: 0 });
+    expect(attempted).toEqual([kept[2]]);
+    expect(await d1.db.prepare('SELECT 1 FROM "cleanup"').first()).toBeNull();
   });
 
   it("the R2 sweep runs on D1 only: a dry run plans and queues nothing; a class switched on queues its targets and marks their registry rows not ready", async () => {
@@ -358,6 +436,57 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
     await d1.db.prepare('DELETE FROM "cleanup"').run();
   });
 
+  it("a visit through the HTTP relay cancels an in-flight preview cleanup, then five idle days release the preview alone", async () => {
+    const env = await withState("d1");
+    const now = Date.now();
+    const projectId = "p-visit-during-scan";
+    const saved = now - 40 * DAY;
+    const body = await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: "i-revisit" });
+    await put(d1.db, "editProjects", { projectId, name: "Away", rev: 1, body, bodySize: 2, updatedAt: saved, updatedBy: "mac", summary: {} });
+    const source = "drive:visitDuringScan";
+    const original = "edit/originals/drive/visitDuringScan/full.mp4";
+    const proxy = "edit/proxies/drive/visitDuringScan.mp4";
+    const mid = await put(d1.db, "editMedia", { source, name: "full.mp4", originalKey: original, proxyKey: proxy, originalReady: true, proxyReady: true, size: 50, createdAt: saved, updatedAt: saved });
+    const flags = () => d1.db.prepare('SELECT "originalReady", "proxyReady" FROM "editMedia" WHERE "_id" = ?').bind(mid).first();
+    const queue = async () => (await d1.db.prepare('SELECT "kind", "target" FROM "cleanup"').all()).results;
+    const deleted: string[] = [];
+    let opened = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const key = decodeURIComponent(url.pathname.split("/").slice(2).join("/"));
+      if (url.searchParams.get("list-type") === "2") {
+        const keys = [original, proxy].filter((k) => k.startsWith(url.searchParams.get("prefix")!));
+        return new Response(`<ListBucketResult><IsTruncated>false</IsTruncated>${keys.map((k) => `<Contents><Key>${k}</Key><Size>50</Size><LastModified>${new Date(saved).toISOString()}</LastModified></Contents>`).join("")}</ListBucketResult>`);
+      }
+      if (key === bodyKey(body)) {
+        if (!opened) {
+          const visit = await convexCall(env, "mutation", "edit:markActivity", { key: "edit:" + projectId, event: "open", at: now });
+          opened = (await visit.json() as { value: { recorded: boolean } }).value.recorded;
+        }
+        return Response.json({ media: [{ kind: "video", cloud: { source, original, proxy, size: 50 } }] });
+      }
+      if (init?.method === "HEAD") return new Response(null, { headers: { "last-modified": new Date(saved).toUTCString(), etag: '"preview"' } });
+      if (init?.method === "DELETE") { deleted.push(key); return new Response(null, { status: 204 }); }
+      throw new Error("Unexpected object");
+    }));
+    try {
+      const first = await sweepStorage(env, now);
+      expect(opened).toBe(true);
+      expect(first?.classes.intermediates.objects).toBe(1);
+      expect(await queue()).toEqual([]);
+      expect(await flags()).toEqual({ originalReady: 1, proxyReady: 1 });
+      expect((await sweepStorage(env, now + 5 * DAY - 1))?.classes.intermediates.objects).toBe(0);
+      expect((await sweepStorage(env, now + 5 * DAY))?.classes.intermediates.objects).toBe(1);
+      expect(await queue()).toEqual([{ kind: "edit-sweep:intermediates", target: proxy }]);
+      expect(await flags()).toEqual({ originalReady: 1, proxyReady: 0 });
+      expect(await emptyCleanups(env)).toEqual({ deleted: 1, failed: 0 });
+      expect(deleted).toEqual([proxy]);
+    } finally {
+      await d1.db.prepare('DELETE FROM "editProjects" WHERE "projectId" = ?').bind(projectId).run();
+      await d1.db.prepare('DELETE FROM "cleanup"').run();
+    }
+  });
+
   it("the R2 sweep retires a done project's older review versions as an approval does: row kept and marked, meta gone, notes kept, files queued; never one a share or approval made newest since the plan", async () => {
     const now = Date.now();
     await d1.db.prepare('DELETE FROM "cleanup"').run();
@@ -376,6 +505,12 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
       if (url.searchParams.get("list-type") === "2") return new Response(listing(url.searchParams.get("prefix") ?? ""));
       return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
     }));
+    // Even a much older unresolved note protects its review.
+    const blocked = await sweepStorage(await withState("d1"), now);
+    expect(blocked?.retire).toEqual([]);
+    expect(blocked?.unfull).toEqual([]);
+    await d1.db.prepare('UPDATE "reviews" SET "openCount" = 0 WHERE "_id" = ?').bind(review).run();
+    await d1.db.prepare('UPDATE "reviewNotes" SET "status" = ? WHERE "_id" = ?').bind("resolved", note).run();
     // v2 is approved between the plan and its retirement (v3 retired by that approval): v2 is the newest live then, so it stays whole.
     let batches = 0;
     const env = await withState("d1");

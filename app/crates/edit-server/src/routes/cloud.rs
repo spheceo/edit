@@ -98,33 +98,6 @@ fn client_of(body: &Body) -> ApiResult<(String, bool)> {
     ))
 }
 
-/// Notes a project's open here (`<home>/opened.json`), at most once a minute.
-fn mark_opened(app: &App, id: &str) {
-    if id.is_empty() {
-        return;
-    }
-    // Concurrent heartbeat requests must preserve each other's timestamps.
-    static OPENED: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    let _held = OPENED.lock();
-    let file = app.store.home().join("opened.json");
-    let mut times: Map<String, Value> = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    let now = crate::files::now_ms();
-    app.platform.cleaner.worked_on(id, now);
-    crate::cloud_media::open_heartbeat(app, id, now);
-    let last = times.get(id).and_then(Value::as_u64).unwrap_or(0);
-    if now.saturating_sub(last) < 60_000 {
-        return;
-    }
-    times.insert(id.to_owned(), json!(now));
-    let _ = crate::files::write_atomic(
-        &file,
-        serde_json::to_string(&times).unwrap_or_default().as_bytes(),
-    );
-}
-
 async fn open(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
@@ -132,10 +105,10 @@ async fn open(
 ) -> ApiResult<Response> {
     let body = Body::read(request).await?;
     let (client, heartbeat) = client_of(&body)?;
-    {
-        let (app, id) = (Arc::clone(&app), id.clone());
-        blocking(move || mark_opened(&app, &id)).await?;
-    }
+    // Keep a live editor pinned in memory. A heartbeat isn't a new visit.
+    let now = crate::files::now_ms();
+    app.platform.cleaner.worked_on(&id, now);
+    crate::cloud_media::open_heartbeat(&app, &id, now);
     if heartbeat {
         app.cloud_projects.viewing(&id, &client);
         return Ok(json_of(app.cloud_projects.status(&id)));

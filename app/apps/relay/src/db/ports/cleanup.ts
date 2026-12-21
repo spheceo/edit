@@ -54,7 +54,7 @@ const due: Port = {
     const take = (n: number) => ctx.db.prepare('SELECT * FROM "cleanup" WHERE "nextAt" <= ? ORDER BY "nextAt", "_creationTime", rowid LIMIT ?').bind(ctx.now(), Math.ceil(n)).all();
     const rows = docsOf<CleanupDoc>("cleanup", (await take(prefix === undefined ? limit : 500)).results);
     const picked = prefix === undefined ? rows : rows.filter((row) => row.target.startsWith(prefix)).slice(0, limit);
-    return picked.map((row) => ({ id: String(row._id), kind: row.kind, target: row.target, attempts: row.attempts }));
+    return picked.map((row) => ({ id: String(row._id), kind: row.kind, target: row.target, attempts: row.attempts, createdAt: row.createdAt }));
   },
 };
 

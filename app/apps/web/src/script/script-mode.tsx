@@ -10,6 +10,7 @@ import { Icon, startToastTimer } from "./ui";
 import { LitStyle } from "./comments";
 import { ImportScreen } from "./import-screen";
 import { lastOpened } from "./opened";
+import { useProjectActivity } from "../lib/activity";
 import { navigate, usePath } from "../lib/route";
 import "./script.css";
 import type { ImportProgress, Script } from "./types";
@@ -172,6 +173,7 @@ export function ScriptMode() {
   // into its file; the open copy follows it.
   const opened = open && open.id === route.id ? open : null;
   const needsPreparation = opened !== null && !opened.channel && !opened.archive && prepared !== opened.id;
+  useProjectActivity(opened && !needsPreparation ? `script:${opened.id}` : null);
   const shown = useRef(opened);
   shown.current = opened;
   useEffect(() => {

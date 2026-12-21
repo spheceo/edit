@@ -24,6 +24,7 @@
 //!   GET    /api/watermarks?project=     what the Export dialog offers
 //!   GET    /api/channels/{key}/watermark[/preview], POST …/watermark[/preview]
 //!   POST   /api/projects/{id}/prepare   {channel?} → {state}
+//!   POST   /api/activity                {key, event, at} → {ok}, deliberate visits and work
 //!   GET    /api/seen                    {on, seen};   POST {key, at?} → {ok}
 //!   GET    /api/later                   {entries};    POST {key, done | back}
 
@@ -82,6 +83,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/groups/{key}/move", post(move_into_group))
         .route("/api/watermarks", get(watermarks))
         .route("/api/projects/{id}/prepare", post(prepare))
+        .route("/api/activity", post(mark_activity))
         .route("/api/seen", get(seen).post(mark_seen))
         .route("/api/later", get(later).post(mark_later))
         .merge(crate::avatars::routes())
@@ -965,6 +967,52 @@ async fn seen(State(app): State<Arc<App>>) -> Response {
             ok(off)
         }
     }
+}
+
+/// Keep the local clock even without a connection. A late retry from another
+/// window can't shorten the grace period or move it to the time of reconnect.
+fn record_activity(home: &std::path::Path, id: &str, at: u64) -> Result<(), String> {
+    static OPENED: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _held = OPENED.lock();
+    let file = home.join("opened.json");
+    let mut times = match crate::files::read_state(&file)? {
+        Some(Value::Object(saved)) => saved,
+        None => Map::new(),
+        _ => return Err("Couldn't read the local project activity.".to_owned()),
+    };
+    if times.get(id).and_then(Value::as_u64).unwrap_or(0) >= at {
+        return Ok(());
+    }
+    times.insert(id.to_owned(), json!(at));
+    let bytes = serde_json::to_vec(&times).map_err(|e| e.to_string())?;
+    crate::files::write_atomic(&file, &bytes).map_err(|e| e.to_string())
+}
+
+async fn mark_activity(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+    let body = Body::read(request).await?;
+    let key = body
+        .string("key")?
+        .filter(|key| key_with(key, &["edit", "script"]))
+        .ok_or_else(|| bad("Expected an edit or script key."))?;
+    let event = body
+        .string("event")?
+        .filter(|event| matches!(event.as_str(), "open" | "work"))
+        .ok_or_else(|| bad("Expected open or work."))?;
+    let at = body
+        .u64("at")?
+        .filter(|at| *at > 0)
+        .ok_or_else(|| bad("Expected the time of the event."))?
+        .min(crate::files::now_ms());
+    if let Some(id) = key.strip_prefix("edit:") {
+        let (home, id) = (app.store.home().to_owned(), id.to_owned());
+        if let Err(error) = blocking(move || record_activity(&home, &id, at)).await? {
+            diag::warn("activity", &error);
+        }
+    }
+    let args = json!({ "key": key, "event": event, "at": at });
+    let marked =
+        !app.cloud.enabled() || app.cloud.mutation("edit:markActivity", &args).await.is_ok();
+    Ok(ok(json!({ "ok": marked })))
 }
 
 async fn mark_seen(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {

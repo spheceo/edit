@@ -35,12 +35,14 @@ it("offers the nightly across screens and reloads only when the new build answer
     "/api/exports/list": { exports: [], viewed_ms: 0 },
   };
   const install = vi.fn();
+  let offline = false;
   vi.stubGlobal("fetch", vi.fn(async (path: string, options?: RequestInit) => {
     if (path === "/api/update" && options?.method === "POST") {
       install();
       update.phase = "downloading";
       update.progress = 0.35;
     }
+    if (path === "/api/update" && offline) throw new TypeError("Restarting");
     return path in replies ? Response.json(replies[path]) : Response.json({ error: "Unavailable in this test" }, { status: 404 });
   }));
   Object.defineProperty(document, "fonts", {
@@ -100,6 +102,13 @@ it("offers the nightly across screens and reloads only when the new build answer
     expect(button()?.textContent).toBe("Restarting…");
     expect(reload).not.toHaveBeenCalled();
 
+    offline = true;
+    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    expect(button()?.textContent).toBe("Restarting…");
+    expect(reload).not.toHaveBeenCalled();
+    expect(install).toHaveBeenCalledTimes(1);
+
+    offline = false;
     update.current = "nightly-147";
     update.latest = null;
     update.phase = "idle";

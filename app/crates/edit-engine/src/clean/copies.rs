@@ -346,7 +346,7 @@ mod tests {
                 .unwrap();
             assert!(decoded.status.success());
             assert_eq!(decoded.stdout.len(), 128 * 72 * 60);
-            for p in decoded.stdout.chunks_exact(128 * 72) {
+            for p in decoded.stdout.as_chunks::<{ 128 * 72 }>().0 {
                 assert!(p[0].abs_diff(32 + 48 * part.ci as u8) <= 4);
             }
         }

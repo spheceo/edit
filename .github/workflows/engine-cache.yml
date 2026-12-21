@@ -7,7 +7,7 @@ on:
   push:
     # A compiler upgrade or eviction can leave even a UI-only push without its matching
     # programs. Discover that while Check runs, before an emergency nightly needs them.
-    branches: [main]
+    branches: [main, ci/faster-nightlies]
   workflow_dispatch:
 
 permissions:

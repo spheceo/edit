@@ -357,9 +357,9 @@ check-server part="all":
     set -euo pipefail
     test=(cargo test --no-fail-fast --config 'profile.dev.package.edit-server.opt-level=0')
     case "{{part}}" in
-        tests) "${test[@]}" -p edit-server -p edit-window --bins --test '*' ;;
-        ci|all|prepare)
+        ci|all|prepare|tests)
             if [ "{{part}}" = prepare ]; then test=(--prepare "${test[@]}"); fi
+            if [ "{{part}}" = tests ]; then test=(--separate "${test[@]}"); fi
             bun scripts/server-tests.ts "${test[@]}" -p edit-server -p edit-window --bins
             if [ "{{part}}" = all ]; then "${test[@]}" -p edit-server --lib; fi ;;
         unit) "${test[@]}" -p edit-server --lib ;;

@@ -420,17 +420,21 @@ async function pageChecks(id: string): Promise<void> {
   );
   slowHere("scrub settles where it stopped", scrub.last === scrub.wanted, `frame ${scrub.last} drawn (${scrub.wanted} asked, within 10 s)`);
   timing("scrub coverage", scrub.shown > 30, `${scrub.shown} of 60 positions drawn (over 30)`);
-  // Full screen (F) and back; the picture is still drawn after.
-  const key = async () => {
+  // Chrome can leave the test tab in the background on a hosted Mac. Focus it before sending F
+  // and wait for each full screen transition to finish before asking for the next one.
+  await page.send("Page.bringToFront");
+  const toggle = async (enter: boolean) => {
     for (const type of ["keyDown", "keyUp"]) await page.send("Input.dispatchKeyEvent", { type, key: "f", code: "KeyF", text: type === "keyDown" ? "f" : undefined, windowsVirtualKeyCode: 70 });
-    await sleep(600);
+    for (let tries = 0; tries < 50; tries++) {
+      await sleep(50);
+      if (await page.js("document.fullscreenElement !== null") === enter) return true;
+    }
+    return false;
   };
   await page.js("document.activeElement?.blur?.(), true");
-  await key();
-  const full = await page.js("document.fullscreenElement !== null");
+  const full = await toggle(true);
   await shot(page, "full-screen");
-  await key();
-  const back = await page.js("document.fullscreenElement === null");
+  const back = full && await toggle(false);
   await page.js(`${P}.seek(${frames(4)})`);
   let drawn = null;
   for (let tries = 0; tries < 200 && drawn !== frames(4); tries++) {

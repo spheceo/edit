@@ -1,10 +1,9 @@
-// Link the server and engine once for all integration tests. Build a temporary Cargo test root from
+// Link the server and engine once for all integration tests. Check the combined program against
 // Cargo's own list of targets. Run each suite in its own process as usual (some have process-wide locks)
 // with the same working directory, temporary homes, libtest defaults, watchdog and --no-fail-fast.
 // On the Mac, --prepare runs the binary tests here and sends the integration test executable
 // to the other runners. Each --shard selects its share from the same complete list of tests.
 // cargo test --test <name> and just check-server tests keep using each file directly.
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
 interface Program {
@@ -16,55 +15,28 @@ interface Program {
 
 interface Crate {
   name: string;
-  targets: { name: string; kind: string[]; src_path: string }[];
+  targets: { name: string; kind: string[] }[];
 }
 
 const { packages }: { packages: Crate[] } = await Bun.$`cargo metadata --no-deps --format-version 1`.json();
 function suites(crate: string) {
   return packages.find(pkg => pkg.name === crate)!.targets.filter(t => t.kind.includes("test"));
 }
-const server = suites("edit-server");
-const root = "crates/edit-server/tests/ci_suites.rs";
-const modules = server.map(t => {
-  if (!/^[a-zA-Z_]\w*$/.test(t.name) || !t.src_path.endsWith(`/tests/${t.name}.rs`)) {
-    throw new Error(`Unrecognised server test target: ${t.src_path}`);
-  }
-  return `#[path = "${t.name}.rs"]\nmod ${t.name};\n`;
-});
+const server = suites("edit-server").filter(t => t.name !== "ci_suites");
+const windowTests = suites("edit-window").flatMap(t => ["--test", t.name]);
+
+// Stop the compiler or the active suites on cancellation, including when only Bun got the signal.
+const stop = new AbortController();
+for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => stop.abort());
 
 async function compile(args: string[]) {
-  const source = modules.join("");
-  writeFileSync(root, source, { flag: "wx" });
-  try {
-    // Recreating an identical module list would make Cargo link the whole suite on every local
-    // run. Keep only that generated file's timestamp. Cargo still tracks each test source itself.
-    const previous = "target/ci_suites.rs";
-    if (existsSync(previous) && readFileSync(previous, "utf8") === source) {
-      const { mtime } = statSync(previous);
-      utimesSync(root, mtime, mtime);
-    } else {
-      mkdirSync("target", { recursive: true });
-      writeFileSync(previous, source);
-    }
-    const targets = ["--test", "ci_suites", ...suites("edit-window").flatMap(t => ["--test", t.name])];
-    const cargo = Bun.spawn([...args, ...targets, "--no-run", "--message-format=json-render-diagnostics"], {
-      stdout: "pipe", stderr: "inherit",
-    });
-    // A cancelled build must also remove the temporary target, or Cargo will discover it next time.
-    const cancel = () => cargo.kill();
-    process.once("SIGINT", cancel);
-    process.once("SIGTERM", cancel);
-    try {
-      const output = await new Response(cargo.stdout).text();
-      if (await cargo.exited !== 0) throw new Error("Could not build the server tests");
-      return output;
-    } finally {
-      process.off("SIGINT", cancel);
-      process.off("SIGTERM", cancel);
-    }
-  } finally {
-    unlinkSync(root);
-  }
+  const targets = ["--features", "edit-server/ci-suites", "--test", "ci_suites", ...windowTests];
+  const cargo = Bun.spawn([...args, ...targets, "--no-run", "--message-format=json-render-diagnostics"], {
+    stdout: "pipe", stderr: "inherit", signal: stop.signal,
+  });
+  const output = await new Response(cargo.stdout).text();
+  if (await cargo.exited !== 0) throw new Error("Could not build the server tests");
+  return output;
 }
 
 // Build disjoint, exact filters from libtest's list. A missing suite or an unassigned case fails CI.
@@ -113,6 +85,11 @@ async function programs(): Promise<Program[]> {
       return i % count === lane ? [test] : [];
     });
   }
+  if (args[0] === "--separate") {
+    const tests = server.flatMap(t => ["--test", t.name]);
+    const cargo = Bun.spawn([...args.slice(1), ...tests, ...windowTests], { stdout: "inherit", stderr: "inherit", signal: stop.signal });
+    process.exit(await cargo.exited);
+  }
   const prepare = args[0] === "--prepare";
   if (prepare) args.shift();
   const output = await compile(args);
@@ -139,11 +116,11 @@ if (!pending.length) throw new Error("No test programs selected");
 console.log(`Running ${pending.length} suites (${pending.reduce((n, t) => n + (t.cases?.length ?? 0), 0)} integration tests)`);
 const failed: string[] = [];
 async function run() {
-  for (let test = pending.shift(); test; test = pending.shift()) {
+  for (let test = pending.shift(); test && !stop.signal.aborted; test = pending.shift()) {
     const started = performance.now();
     console.log(`Starting ${test.name}`);
     const args = test.cases ? ["--exact", ...test.cases] : [];
-    const proc = Bun.spawn([test.path, ...args], { cwd: test.cwd, stdout: "pipe", stderr: "inherit" });
+    const proc = Bun.spawn([test.path, ...args], { cwd: test.cwd, stdout: "pipe", stderr: "inherit", signal: stop.signal });
     const log = await new Response(proc.stdout).text();
     const status = await proc.exited;
     console.log(`::group::${test.name} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
@@ -156,4 +133,5 @@ async function run() {
   }
 }
 await Promise.all([run(), run(), run()]);
+if (stop.signal.aborted) process.exit(1);
 if (failed.length) throw new Error(`Failed: ${failed.join(", ")}`);

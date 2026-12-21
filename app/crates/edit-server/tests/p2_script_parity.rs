@@ -2072,10 +2072,12 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         .post(&format!("/api/script/scripts/{id}/share"), json!({}))
         .await;
     assert_eq!(shared.status, StatusCode::OK, "{}", shared.text());
-    until("the share lands", || {
-        on_disk(&client, id)["review"]["reviewId"] == "review1"
+    // The review link can already be on disk while the job is still publishing.
+    until("the first share finishes", || {
+        client.app.script.share_state(id)["shared"]["version"] == 1
     })
     .await;
+    assert_eq!(on_disk(&client, id)["review"]["reviewId"], "review1");
     let detail = client
         .get(&format!("/api/script/scripts/{id}"))
         .await
@@ -2199,10 +2201,11 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         .post(&format!("/api/script/scripts/{id}/share"), json!({}))
         .await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.text());
-    until("v2 lands", || {
-        on_disk(&client, id)["review"]["version"] == 2
+    until("the second share finishes before compressing it", || {
+        client.app.script.share_state(id)["shared"]["version"] == 2
     })
     .await;
+    assert_eq!(on_disk(&client, id)["review"]["version"], 2);
     let compressed = client
         .post(
             &format!("/api/script/scripts/{id}/review/compress"),

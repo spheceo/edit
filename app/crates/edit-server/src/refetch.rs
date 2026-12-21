@@ -18,7 +18,12 @@
 //! within a quarter second, the same shape of picture) is taken only when someone is bringing the footage back: it
 //! goes up as a file of its own (new keys, never over the old), the media pointed at it, its analysis carried, and the
 //! job says so on its row (`note`). Anything else is refused with why. Edit's own work (not `asked`) takes only the
-//! same file: a different one waits for someone to bring it back.
+//! same file, with one exception: an excerpt cut again from the same Drive file (its size the registry's for the
+//! whole file, when it has one). A cut off a keyframe is encoded, and FFmpeg's bytes change between versions, so it
+//! rarely comes back byte for byte; it's the same footage, taken as a file of its own. Dec 21: five Drive files of a
+//! live project left out of a bring-back (Edit couldn't read their millisecond cuts then) were refused this way on
+//! every open, their clips 404ing with nobody left to bring them back. A copy taken keeps where it came from
+//! (`origin`, in seconds), so it can be fetched again later.
 //!
 //! `heal`: a 404 from R2 on a stream or an export's read (`lost`), a registry row not ready long after its upload
 //! should have landed (uploads keep theirs fresh while they run), or a proxy made again elsewhere (`look`, as a cloud
@@ -323,6 +328,47 @@ pub fn verdict(
     Verdict::Like
 }
 
+/// An excerpt of a Drive file: cut again from the same file, it's the same footage even when its bytes differ.
+fn drive_excerpt(origin: &Origin) -> bool {
+    matches!(origin.place, Place::Drive(_)) && origin.cut.is_some()
+}
+
+/// `origin` written as a media's `origin` (its cut in seconds); `None` for a post whose link Edit can't name.
+pub(crate) fn origin_text(origin: &Origin) -> Option<String> {
+    let base = match &origin.place {
+        Place::Drive(id) => format!("drive:{id}"),
+        Place::YouTube(id) => format!("youtube:{id}"),
+        Place::Post(url) => crate::script::preview::post_file(url)?,
+    };
+    Some(match origin.cut {
+        Some((from, to)) => format!("{base}#{from}-{to}"),
+        None => base,
+    })
+}
+
+/// Whether `whole`, an excerpt's Drive file downloaded again, is the file the registry knows for it (its size), when
+/// it knows one.
+async fn same_drive_file(app: &App, source: &str, whole: &Path) -> Result<bool, String> {
+    let base = source.split_once('#').map_or(source, |(base, _)| base);
+    if !base.starts_with("drive:") {
+        return Ok(true);
+    }
+    // A master (a smaller encoding of the file) says nothing of the Drive file's own size.
+    let Some(want) = cloud_media::get_record(app, base)
+        .await?
+        .filter(|record| !record.original_key.ends_with(".master.mp4"))
+        .map(|record| record.bytes())
+        .filter(|bytes| *bytes > 0)
+    else {
+        return Ok(true);
+    };
+    let got = tokio::fs::metadata(whole)
+        .await
+        .map_err(|why| why.to_string())?
+        .len();
+    Ok(got == want)
+}
+
 fn kind_word(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Video => "a video",
@@ -422,6 +468,8 @@ async fn bring_now(
         }
     }
     let want = cloud.source.strip_prefix("sha256:").map(str::to_owned);
+    // Where it was fetched from, when it was (not R2's, nor a copy here).
+    let mut fetched: Option<Origin> = None;
     // The original itself (R2's, or a copy here checked by its hash): no need to look at what it holds.
     let (file, own) = if original_there {
         // Only its proxy is gone: the original read from R2, never fetched again from where it came from.
@@ -462,10 +510,17 @@ async fn bring_now(
                 let whole = download(app, &origin.place, job).await?;
                 let file = match origin.cut {
                     Some((from, to)) => {
+                        if !asked && !same_drive_file(app, &cloud.source, &whole).await? {
+                            return Err(
+                                "Its Drive file changed since it was imported, so it waits for someone to bring it back."
+                                    .to_owned(),
+                            );
+                        }
                         crate::script_import::excerpt_again(&whole, from, to).await?
                     }
                     None => whole,
                 };
+                fetched = Some(origin);
                 (file, false)
             }
         }
@@ -506,17 +561,20 @@ async fn bring_now(
         Verdict::Unlike(why) => Err(format!(
             "It came back as a different file ({why}), so it wasn't put in its place."
         )),
-        Verdict::Like if !asked => Err(
+        Verdict::Like if !asked && !fetched.as_ref().is_some_and(drive_excerpt) => Err(
             "It came back as another file like it, not the same one: it waits for someone to bring it back."
                 .to_owned(),
         ),
         Verdict::Like => {
             // Only the Mac that may write the project sends a copy up: one that couldn't point the media at it would
             // leave it in R2 for nothing.
-            claim(app, id, true).await?;
+            confirm(app, id, asked).await?;
+            claim(app, id, asked).await?;
             let made = cloud_media::put_hashed(app, &file, &probe, &media.name, false).await?;
-            let origin = link.map(str::to_owned);
-            repoint(app, id, media, made, origin).await?;
+            let origin = link
+                .map(str::to_owned)
+                .or_else(|| fetched.as_ref().and_then(origin_text));
+            repoint(app, id, media, made, origin, asked).await?;
             let note = "It came back as a new copy: the same footage and length, not the same file.";
             diag::info(
                 "cloud",
@@ -696,13 +754,15 @@ async fn repoint_proxy(
     Ok(())
 }
 
-/// Points `media` of `id` at the copy that came back in its place (as the person's work), its analysis carried over.
+/// Points `media` of `id` at the copy that came back in its place (the person's work when `asked`, else Edit's own),
+/// its analysis carried over.
 async fn repoint(
     app: &Arc<App>,
     id: &str,
     media: &Media,
     made: cloud_media::Made,
     origin: Option<String>,
+    asked: bool,
 ) -> Result<(), String> {
     let (worker, id, media_id, old) = (
         Arc::clone(app),
@@ -716,7 +776,7 @@ async fn repoint(
         if worker.cloud_projects.is_cloud(&id) {
             worker
                 .cloud_projects
-                .may_write_blocking(&id, false, false)?;
+                .may_write_blocking(&id, !asked, false)?;
         }
         let (_, changed) = worker.store.update(&id, "cloud", move |project| {
             let Some(one) = project.media.iter_mut().find(|one| {
@@ -733,7 +793,7 @@ async fn repoint(
             Ok(Some(one.clone()))
         })?;
         if changed.is_some() {
-            worker.cloud_projects.wrote(&id, true);
+            worker.cloud_projects.wrote(&id, asked);
         }
         Ok(changed)
     })
@@ -966,7 +1026,8 @@ pub fn lost(app: &Arc<App>, key: &str) {
         cloud_media::repair_proxy(app, key);
         return;
     }
-    if !key.starts_with("edit/originals/") {
+    // An excerpt's original lives under `edit/excerpts/` (an export's cells of an original there match no media).
+    if !key.starts_with("edit/originals/") && !key.starts_with("edit/excerpts/") {
         return;
     }
     let now = now_ms();
@@ -1196,6 +1257,18 @@ mod tests {
 
     fn media(value: Value) -> Media {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn an_origin_written_reads_back_the_same() {
+        for text in [
+            "drive:LEFTfile00000001#1.5-3",
+            "drive:LEFTfile00000001",
+            "youtube:dQw4w9WgXcQ#0-12.25",
+        ] {
+            let origin = parse(text).unwrap();
+            assert_eq!(origin_text(&origin).as_deref(), Some(text));
+        }
     }
 
     fn probe(kind: MediaKind, duration: f64, size: (u32, u32), has_audio: bool) -> Probe {

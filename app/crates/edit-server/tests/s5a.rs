@@ -2822,6 +2822,99 @@ async fn a_legacy_drive_proxy_is_cut_again_when_its_original_is_also_missing() {
     assert!((probe.duration - duration).abs() < 0.25, "{probe:?}");
 }
 
+/// Dec 21: a live project's Drive excerpts were left out of a bring-back (their millisecond cuts unread then), and
+/// every fetch back by itself was refused: cut again, an excerpt is encoded anew, never the same bytes. It's the same
+/// footage of the same Drive file, so it goes up as a file of its own, and the clip keeps where it came from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_excerpt_cut_again_comes_back_by_itself_as_a_file_of_its_own() {
+    assert!(
+        common::ffmpeg().is_some(),
+        "this regression test needs FFmpeg"
+    );
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = &client.app;
+    refetch::attach(app);
+    let id = client.new_project("Left out").await;
+    app.cloud_projects.adopt(&id);
+    let from = video(home.path(), "recording.mp4", 4, 23);
+    // The excerpt the import made long ago: the same two seconds of footage, other bytes than a cut made now.
+    let then = video(home.path(), "then.mp4", 2, 31);
+    let (mut media, _) = cleared_media(&world, app.port(), "m1", &then, None);
+    let drive = "LEFTfile00000001";
+    let source = format!("drive:{drive}#1000-3000");
+    let original = format!("edit/excerpts/drive/{drive}/1000-3000.mp4");
+    let proxy = format!("edit/proxies/drive/{drive}/1000-3000.mp4");
+    let size = std::fs::metadata(&then).unwrap().len();
+    let cloud = media.cloud.as_mut().unwrap();
+    cloud.source = source.clone();
+    cloud.original = original.clone();
+    cloud.proxy = Some(proxy.clone());
+    media.path = cloud_media::playback_path(&proxy, app.port());
+    {
+        let mut world = world.lock().unwrap();
+        world.drive.insert(
+            drive.into(),
+            ("recording.mp4".into(), std::fs::read(&from).unwrap()),
+        );
+        world.media.insert(
+            source.clone(),
+            json!({
+                "source": source, "name": "recording 0h00m01s-0h00m03s.mp4", "originalKey": original,
+                "originalReady": true, "proxyKey": proxy, "proxyReady": true, "size": size,
+                "updatedAt": now_ms() - 7 * 3_600_000,
+            }),
+        );
+    }
+    change(&client, &id, move |project| project.media.push(media)).await;
+    app.cloud_projects.stop();
+    cloud_projects::start(app);
+    cloud_projects::run_step(app, &id, cloud_projects::Step::Acquire).await;
+    app.cloud_projects.with(&id, |entry| entry.worked_on());
+
+    // Reading its original finds R2 hasn't it.
+    let preview = format!(
+        "/api/cloud/preview?key={}",
+        cloud_media::encode_component(&original)
+    );
+    let gone = ranged(&client, &preview, "bytes=0-99").await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    let now = || {
+        project_of(&client, &id)
+            .unwrap()
+            .media("m1")
+            .cloned()
+            .unwrap()
+    };
+    until("the excerpt back as a file of its own", || {
+        now().cloud.as_ref().unwrap().source != source
+    })
+    .await;
+    let back = now();
+    let cloud = back.cloud.as_ref().unwrap();
+    assert!(cloud.source.starts_with("sha256:"), "{cloud:?}");
+    assert_eq!(back.origin.as_deref(), Some("drive:LEFTfile00000001#1-3"));
+    assert_eq!(
+        refetch::origin_of(&back, None),
+        Some(refetch::Origin {
+            place: refetch::Place::Drive(drive.into()),
+            cut: Some((1.0, 3.0)),
+        })
+    );
+    let world = world.lock().unwrap();
+    assert!(world.objects.contains_key(&cloud.original), "{cloud:?}");
+    assert!(
+        !world.objects.contains_key(&original),
+        "never over the old key"
+    );
+    let landed = home.path().join("landed.mp4");
+    std::fs::write(&landed, &world.objects[&cloud.original]).unwrap();
+    let probe = edit_engine::media::probe(&landed).unwrap();
+    assert!((probe.duration - 2.0).abs() < 0.25, "{probe:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
     if common::ffmpeg().is_none() {

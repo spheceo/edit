@@ -666,7 +666,7 @@ async fn uploaded_media_is_imported_and_other_kinds_converted() {
 // ── Footage that isn't here ──
 
 #[tokio::test]
-async fn footage_gone_from_this_machine_is_said_and_can_be_gone_without() {
+async fn footage_gone_from_this_machine_is_said_with_what_it_covers() {
     let home = Home::new();
     let Some(file) = footage(home.path(), "lost.mp4", 1) else {
         eprintln!("no FFmpeg with libx264: skipped");
@@ -692,6 +692,8 @@ async fn footage_gone_from_this_machine_is_said_and_can_be_gone_without() {
             "id": media_id,
             "name": "lost.mp4",
             "path": real.to_string_lossy(),
+            "clips": 1,
+            "at": [[0.0, 1.0]],
             "asked": true,
         }])
     );
@@ -699,31 +701,10 @@ async fn footage_gone_from_this_machine_is_said_and_can_be_gone_without() {
     assert_eq!(retried.status, StatusCode::OK);
     assert_eq!(retried.json()["missing"][0]["id"], json!(media_id));
 
-    let without = client
-        .post(&format!("{path}/{media_id}/without"), json!({}))
-        .await;
-    assert_eq!(without.status, StatusCode::OK, "{}", without.text());
-    assert_eq!(without.json(), json!({ "used": 1, "missing": [] }));
-    assert_eq!(
-        edit_server::missing_media::waived(home.path(), &id),
-        vec![media_id.clone()]
-    );
-
-    let no_media = client
-        .post(&format!("{path}/nothing/without"), json!({}))
-        .await;
-    assert_eq!(no_media.status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        no_media.json(),
-        json!({ "error": "That file isn't in this project." })
-    );
     for answer in [
         client.get("/api/projects/nope/missing").await,
         client
             .post("/api/projects/nope/missing/retry", json!({}))
-            .await,
-        client
-            .post("/api/projects/nope/missing/x/without", json!({}))
             .await,
     ] {
         assert_eq!(answer.status, StatusCode::NOT_FOUND);

@@ -348,14 +348,14 @@ export function Viewer() {
               <WaitingFiles project={project} job={job} />
             </div>
           )}
-          {/* An import's progress over an empty timeline; footage being brought back (FootageBack) over its clips, as black without it. */}
-          {!error && (empty || job?.back === true) && importing !== null && job?.state !== "waiting" && (
+          {/* An import's progress over an empty timeline. Footage being brought back is said at the top bar's cloud. */}
+          {!error && empty && job?.back !== true && importing !== null && job?.state !== "waiting" && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-[13px]">
               <span className={cx("text-muted", job?.state !== "failed" && "shimmer")}>{importing.line}</span>
               <span className="h-1 w-56 overflow-hidden rounded-full bg-white/10">
                 <span className={cx("block h-full rounded-full transition-[width] duration-500", job?.state === "failed" ? "bg-danger" : "bg-white/70")} style={{ width: `${Math.max(2, Math.round(importing.fraction * 100))}%` }} />
               </span>
-              <span className="text-[11px] text-faint tabular">{Math.round(importing.fraction * 100)}% · {job?.back === true ? "the edit plays as its footage comes back" : "the edit appears here as soon as it’s laid out"}</span>
+              <span className="text-[11px] text-faint tabular">{Math.round(importing.fraction * 100)}% · the edit appears here as soon as it’s laid out</span>
             </div>
           )}
           {!error && empty && importing === null && !benchShown && (

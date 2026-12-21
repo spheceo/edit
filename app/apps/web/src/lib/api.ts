@@ -285,8 +285,6 @@ export const api = {
   /** Footage the timeline uses that isn't here (missing_media.ts): Edit tries it again by itself meanwhile. */
   missingFootage: (id: string) => request<EditMissing>("GET", `/api/projects/${id}/missing`),
   retryMissingFootage: (id: string) => request<EditMissing>("POST", `/api/projects/${id}/missing/retry`),
-  /** Goes on without one file for good: never asked about again, and export no longer waits for it. */
-  goWithoutFootage: (id: string, media: string) => request<EditMissing>("POST", `/api/projects/${id}/missing/${encodeURIComponent(media)}/without`),
   /** A folder on the machine running Edit: its folders and media, or (`extensions`) its files with those extensions. */
   browse: (path?: string, extensions: string[] = []) => {
     const query = new URLSearchParams();
@@ -443,10 +441,8 @@ export const api = {
   restoreProject: (id: string) => request<{ started: boolean }>("POST", `/api/projects/${id}/restore`),
   /** Whether the footage sweep cleared the project's footage (Done and left untouched), and its bringing back if that's going here. */
   footageCleared: (id: string) => request<{ cleared: { at: number; media: { id: string; name: string }[] } | null; job: ScriptJob | null }>("GET", `/api/projects/${id}/footage`),
-  /** The cleared footage that can't be fetched again as it was: by source, its name and why. */
-  unfetchableFootage: (id: string) => request<{ missing: { source: string; name: string; why: string }[] }>("POST", `/api/projects/${id}/footage/check`),
-  /** Brings the cleared footage back from where it came from: a replacement link by source, and the sources to go on without. */
-  bringFootageBack: (id: string, replacements: Record<string, string>, leave: string[]) => request<{ started: boolean }>("POST", `/api/projects/${id}/footage/back`, { replacements, leave }),
+  /** Fetches footage gone from the cloud again, each source from where it came from or the link given for it. */
+  bringFootageBack: (id: string, replacements: Record<string, string> = {}) => request<{ started: boolean }>("POST", `/api/projects/${id}/footage/back`, { replacements }),
   /** script mode's scripts in the cloud, newest first, each with the project made from it here. */
   scriptRows: (machine?: Machine) => request<{ scripts: ScriptRow[] }>("GET", "/api/script/handoff", undefined, machine),
   /** Makes an Edit project from a script and starts its import: the channel's (V2) when one is given, else the script's own channel's while V2 is on. */

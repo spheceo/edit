@@ -66,7 +66,7 @@ async fn render(call: &ToolCall, sample: &Sample) -> Result<tempfile::TempDir, S
     let work = super::common::blocking(move || {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let scratch = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
-        let project = crate::export_footage::playable(app.store.home(), &project);
+        let project = crate::missing_media::playable(app.store.home(), &project);
         let project = crate::cloud_media::for_export_checked(&app, &project)?;
         let plan = edit_engine::render::export_plan(&project, &options)?;
         edit_engine::media::as_background(|| {

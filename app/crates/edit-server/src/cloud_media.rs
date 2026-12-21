@@ -4330,13 +4330,7 @@ pub fn footage_by_source(project: &Project) -> BTreeMap<String, Vec<Media>> {
         let Some(cloud) = &media.cloud else {
             continue;
         };
-        if cloud.proxy.is_none() || cloud.proxy.as_deref() == Some(cloud.original.as_str()) {
-            continue;
-        }
-        if media.library.is_some()
-            || media.effect.is_some()
-            || !matches!(media.kind, MediaKind::Video | MediaKind::Audio)
-        {
+        if !crate::refetch::footage(media) {
             continue;
         }
         let base = cloud
@@ -4348,54 +4342,6 @@ pub fn footage_by_source(project: &Project) -> BTreeMap<String, Vec<Media>> {
         out.entry(base).or_default().push(media.clone());
     }
     out
-}
-
-/// The footage that can't be fetched again as it was (asked before bringing it back): `{source, name, why}` each.
-pub async fn unfetchable(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
-    let project = app
-        .store
-        .get(id)
-        .map(|live| live.project)
-        .ok_or_else(|| "no such project".to_owned())?;
-    let groups = footage_by_source(&project);
-    let mut sources: Vec<String> = groups
-        .values()
-        .flatten()
-        .filter_map(|media| media.cloud.as_ref().map(|cloud| cloud.source.clone()))
-        .collect();
-    sources.extend(groups.keys().cloned());
-    let records: HashMap<String, Record> = if sources.is_empty() {
-        HashMap::new()
-    } else {
-        list_records(app, &sources)
-            .await?
-            .into_iter()
-            .map(|record| (record.source.clone(), record))
-            .collect()
-    };
-    let mut out = Vec::new();
-    for (base, media) in &groups {
-        let ready = media.iter().all(|one| {
-            one.cloud
-                .as_ref()
-                .is_some_and(|cloud| ready_original(records.get(&cloud.source)).is_some())
-        });
-        if ready || media.iter().all(crate::refetch::fetchable) {
-            continue;
-        }
-        let name = records
-            .get(base)
-            .map(|record| record.name.clone())
-            .or_else(|| media.first().map(|one| one.name.clone()))
-            .unwrap_or_default();
-        let why = if base.starts_with("sha256:") {
-            "It came from someone's disk, so it can't be downloaded again."
-        } else {
-            "Edit doesn't know where it came from."
-        };
-        out.push(json!({ "source": base, "name": name, "why": why }));
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

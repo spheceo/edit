@@ -859,6 +859,9 @@ export function connectEvents() {
     } else if (event.type === "notes" && project && event.id === project.id) {
       // The team's notes on this edit changed (left, sent, fixed): the row above the composer reloads (lib/notes.ts).
       window.dispatchEvent(new CustomEvent("edit:notes", { detail: event.id }));
+    } else if (event.type === "footage-missing" && project && event.id === project.id) {
+      // Footage the cloud lost, or that came back: the top bar's cloud asks again (MissingCloud.tsx).
+      window.dispatchEvent(new CustomEvent("edit:missing", { detail: event.id }));
     } else if (event.type === "agent") {
       applyAgentEvent(event);
     } else if (event.type === "account" && selected === null) {

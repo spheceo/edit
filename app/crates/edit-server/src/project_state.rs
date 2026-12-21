@@ -131,13 +131,47 @@ pub fn footage_label(project: &Project, file: &str) -> String {
     }
 }
 
-/// The files the import laid out without by itself, the person not answered yet: file, name, why.
+/// The black cards standing in for footage file `file`, those still on the timeline.
+pub fn cards_of<'a>(project: &'a Project, file: &str) -> HashSet<&'a str> {
+    project
+        .script
+        .iter()
+        .flat_map(|script| &script.blocks)
+        .filter_map(|block| match block {
+            ScriptBlock::Footage {
+                file: own,
+                clip: Some(clip),
+                ..
+            } if own == file => black_card(project, clip),
+            _ => None,
+        })
+        .collect()
+}
+
+fn black_card<'a>(project: &'a Project, clip: &str) -> Option<&'a str> {
+    project
+        .clip(clip)
+        .filter(|clip| matches!(clip.content, ClipContent::Solid { .. }))
+        .map(|clip| clip.id.as_str())
+}
+
+/// The files the import laid out without by itself, the person not answered yet: file, name, why. One whose cards were
+/// all taken out or covered with something else is answered.
 pub fn unanswered_files(project: &Project) -> Vec<(String, String, String)> {
     let mut out: Vec<(String, String, String)> = Vec::new();
     for block in project.script.iter().flat_map(|script| &script.blocks) {
-        let ScriptBlock::Footage { file, notes, .. } = block else {
+        let ScriptBlock::Footage {
+            file, notes, clip, ..
+        } = block
+        else {
             continue;
         };
+        if clip
+            .as_deref()
+            .is_some_and(|clip| black_card(project, clip).is_none())
+        {
+            continue;
+        }
         if out.iter().any(|(one, _, _)| one == file) {
             continue;
         }

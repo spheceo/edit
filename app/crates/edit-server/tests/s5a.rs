@@ -2097,11 +2097,6 @@ async fn an_archived_project_is_freed_here_and_restored() {
         .await
         .json();
     assert_eq!(footage, json!({ "cleared": null, "job": null }));
-    let check = client
-        .post(&format!("/api/projects/{id}/footage/check"), json!({}))
-        .await
-        .json();
-    assert_eq!(check, json!({ "missing": [] }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2406,6 +2401,24 @@ fn cleared_media(
     (one, source)
 }
 
+/// `media`, a second of each after the last, on a picture track.
+fn on_timeline(project: &mut Project, media: &[&str]) {
+    let fps = project.settings.fps;
+    project.tracks =
+        serde_json::from_value(json!([{ "id": "v1", "kind": "video", "name": "V1" }])).unwrap();
+    project.clips = media
+        .iter()
+        .enumerate()
+        .map(|(at, media)| {
+            serde_json::from_value(json!({
+                "id": format!("clip-{media}"), "track": "v1", "type": "video", "media": media, "source_in": 0.0,
+                "start": at as i64 * fps as i64, "duration": fps as i64,
+            }))
+            .unwrap()
+        })
+        .collect();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
     if common::ffmpeg().is_none() {
@@ -2466,7 +2479,11 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
     );
     let (m3, s3) = cleared_media(&world, port, "m3", &disk, None);
     let all = vec![m1.clone(), m2.clone(), m3.clone()];
-    change(&client, &id, move |project| project.media.extend(all)).await;
+    change(&client, &id, move |project| {
+        project.media.extend(all);
+        on_timeline(project, &["m1", "m2", "m3"]);
+    })
+    .await;
     world.lock().unwrap().projects.insert(
         id.clone(),
         Row {
@@ -2477,38 +2494,60 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
         },
     );
 
-    // Opened: cleared, and only the disk's file can't be fetched again as it was.
+    // Opened: cleared.
     let footage = client
         .get(&format!("/api/projects/{id}/footage"))
         .await
         .json();
     assert_eq!(footage["cleared"]["at"], 1, "{footage}");
-    let check = client
-        .post(&format!("/api/projects/{id}/footage/check"), json!({}))
-        .await
-        .json();
-    assert_eq!(
-        check,
-        json!({ "missing": [{
-            "source": s3, "name": "disk.mp4",
-            "why": "It came from someone's disk, so it can't be downloaded again.",
-        }] })
-    );
 
     // A link that names nothing Edit fetches from is refused at once.
     let odd = client
         .post(
             &format!("/api/projects/{id}/footage/back"),
-            json!({ "replacements": { s3.clone(): "https://example.com/a.mp4" }, "leave": [] }),
+            json!({ "replacements": { s3.clone(): "https://example.com/a.mp4" } }),
         )
         .await;
     assert_eq!(odd.status, StatusCode::BAD_REQUEST, "{}", odd.text());
+
+    // Brought back with nothing asked: the disk's file, which nothing has now, holds up neither of the others. It's said
+    // at the top bar's cloud, and the cloud's mark stays.
+    let started = client
+        .post(&format!("/api/projects/{id}/footage/back"), json!({}))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    until_within("the rest back", Duration::from_secs(120), || {
+        !archive::back_running(&app, &id)
+    })
+    .await;
+    let job = archive::back_job(&app, &id).unwrap();
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job.get("quiet"), None, "{job}");
+    {
+        let world = world.lock().unwrap();
+        for one in [&m1, &m2] {
+            let original = &one.cloud.as_ref().unwrap().original;
+            assert!(world.objects.contains_key(original), "{original}");
+        }
+    }
+    let missing = client
+        .get(&format!("/api/projects/{id}/missing"))
+        .await
+        .json();
+    assert_eq!(
+        missing["missing"],
+        json!([{
+            "id": format!("cloud:{s3}"), "name": "disk.mp4", "path": s3, "clips": 1, "at": [[2.0, 3.0]],
+            "link": true, "why": "It came from someone's disk, so it can't be downloaded again.",
+        }])
+    );
+    assert_eq!(called(&world, "edit:clearRestore"), 0);
 
     // A link to another video (longer): it doesn't stand in, it's said, and the cloud's mark stays.
     let started = client
         .post(
             &format!("/api/projects/{id}/footage/back"),
-            json!({ "replacements": { s3.clone(): "https://drive.google.com/file/d/LONGERfile000001/view" }, "leave": [] }),
+            json!({ "replacements": { s3.clone(): "https://drive.google.com/file/d/LONGERfile000001/view" } }),
         )
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.text());
@@ -2544,6 +2583,8 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
             && row["error"].as_str().unwrap().contains("5.0 s long"),
         "{row}"
     );
+    // Tried behind the edit, the person working on the rest.
+    assert_eq!(job["quiet"], true, "{job}");
     assert_eq!(called(&world, "edit:clearRestore"), 0);
     assert_eq!(project_of(&client, &id).unwrap().media(&m3.id), Some(&m3));
 
@@ -2560,7 +2601,7 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
     let started = client
         .post(
             &format!("/api/projects/{id}/footage/back"),
-            json!({ "replacements": { s3.clone(): "https://drive.google.com/file/d/LIKEfile00000001/view" }, "leave": [] }),
+            json!({ "replacements": { s3.clone(): "https://drive.google.com/file/d/LIKEfile00000001/view" } }),
         )
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.text());
@@ -2642,6 +2683,60 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
         .clone();
     assert!(row["note"].as_str().unwrap().contains("new copy"), "{row}");
     assert!(s1 != s2);
+    let missing = client
+        .get(&format!("/api/projects/{id}/missing"))
+        .await
+        .json();
+    assert_eq!(missing["missing"], json!([]), "{missing}");
+}
+
+/// Dec 21: footage is never left behind by an answer. What can't come back keeps the project's mark until no clip uses
+/// it any more (the agent took them out), and holds its export meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleared_footage_nothing_has_is_done_with_only_once_no_clip_uses_it() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let id = client.new_project("Nobody has it").await;
+    let source = format!("sha256:{}", "a".repeat(64));
+    let gone = media(json!({
+        "id": "m1", "name": "gone.mp4", "path": "http://127.0.0.1/gone", "kind": "video", "duration": 3.0,
+        "width": 320, "height": 240, "fps": 30.0, "has_audio": false,
+        "cloud": { "source": source, "original": "edit/originals/gone.mp4", "proxy": "edit/proxies/gone.mp4", "size": 9 },
+    }));
+    change(&client, &id, move |project| {
+        project.media.push(gone);
+        on_timeline(project, &["m1"]);
+    })
+    .await;
+    world.lock().unwrap().projects.insert(
+        id.clone(),
+        Row {
+            rev: 1,
+            name: "Nobody has it".into(),
+            footage_cleared: json!({ "at": 1, "media": [] }),
+            ..Row::default()
+        },
+    );
+    archive::bring_back(&app, &id, &std::collections::BTreeMap::new())
+        .await
+        .unwrap();
+    assert_eq!(called(&world, "edit:clearRestore"), 0);
+    let held = |app: &edit_server::App| {
+        let project = app.store.get(&id).unwrap().project;
+        edit_server::missing_media::held(app.store.home(), &project)
+    };
+    assert!(held(&app).unwrap().contains("gone.mp4"));
+
+    change(&client, &id, |project| project.clips.clear()).await;
+    assert_eq!(held(&app), None);
+    archive::bring_back(&app, &id, &std::collections::BTreeMap::new())
+        .await
+        .unwrap();
+    assert_eq!(called(&world, "edit:clearRestore"), 1);
+    assert!(archive::cleared_of(&app, &id).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2802,7 +2897,6 @@ async fn a_legacy_drive_proxy_is_cut_again_when_its_original_is_also_missing() {
     cloud_projects::start(app);
     cloud_projects::run_step(app, &id, cloud_projects::Step::Acquire).await;
     app.cloud_projects.with(&id, |entry| entry.worked_on());
-    assert!(cloud_media::unfetchable(app, &id).await.unwrap().is_empty());
     let miss = cloud_media::fetch_whole_copy(app, &proxy)
         .await
         .unwrap_err();
@@ -3000,7 +3094,11 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
         m7.clone(),
         m8.clone(),
     ];
-    change(&client, &id, move |project| project.media.extend(all)).await;
+    change(&client, &id, move |project| {
+        project.media.extend(all);
+        on_timeline(project, &["m4", "m6"]);
+    })
+    .await;
     let heals = |app: &Arc<edit_server::App>| -> Vec<edit_server::jobs::Job> {
         app.jobs
             .list()
@@ -3059,11 +3157,34 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
     );
 
     // m4 (nothing has it), m6 (YouTube never comes back the same) and m7 (another Mac edits the project): their losses
-    // are noted, and no job starts.
+    // are noted, and no job starts. The first two are said at the top bar's cloud, for a person to answer.
     for one in [&m4, &m6] {
         let gone = ranged(&client, &preview(&original_of(one)), "bytes=0-99").await;
         assert_eq!(gone.status, StatusCode::NOT_FOUND);
     }
+    let said = || {
+        edit_server::missing_media::state(&app, &id, false).unwrap()["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["name"].as_str().unwrap().to_owned(),
+                    row.get("asked").is_some(),
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    until("both said to be missing", || said().len() == 2).await;
+    // Pressing Retry downloads the YouTube one again as a new file; the disk's can't be.
+    assert_eq!(
+        said(),
+        [
+            ("disk.mp4".to_owned(), false),
+            ("tube.mp4".to_owned(), true)
+        ]
+        .into()
+    );
     app.cloud_projects.with(&id, |entry| {
         entry.lock = edit_server::cloud_projects::Lock::Elsewhere("Studio Mac".into());
     });

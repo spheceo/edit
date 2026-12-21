@@ -15,8 +15,7 @@
 //!   GET  /api/cloud/reader/{id}/{name}        the reader an export's FFmpeg cuts originals through
 //!   GET  /api/projects/status                 each project's line on Home
 //!   GET  /api/projects/{id}/footage           whether its footage was cleared, and its bringing back
-//!   POST /api/projects/{id}/footage/check     what can't be fetched again
-//!   POST /api/projects/{id}/footage/back      {leave}: bring it back
+//!   POST /api/projects/{id}/footage/back      {replacements}: bring it back, each source from a link given for it
 //!   POST /api/projects/{id}/restore           an archived project's footage back
 //!   GET  /api/footage/held                    what this machine holds of each project's footage
 //!   GET  /api/footage/idle[?fresh=1]          the cloud's report of footage nobody uses
@@ -24,7 +23,7 @@
 //!   POST /api/projects/{id}/footage/pull[?force=1]   its originals brought here
 //!   POST /api/projects/{id}/footage/evict     its footage here let go
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, Request, State};
@@ -57,7 +56,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/cloud/reader/{id}/{name}", get(reader))
         .route("/api/projects/status", get(statuses))
         .route("/api/projects/{id}/footage", get(footage))
-        .route("/api/projects/{id}/footage/check", post(footage_check))
         .route("/api/projects/{id}/footage/back", post(footage_back))
         .route("/api/projects/{id}/restore", post(restore))
         .route("/api/footage/held", get(footage_held))
@@ -396,14 +394,6 @@ async fn footage(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResu
     Ok(json_of(json!({ "cleared": cleared, "job": job })))
 }
 
-async fn footage_check(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
-    here_or_404(&app, &id).await?;
-    let missing = cloud_media::unfetchable(&app, &id)
-        .await
-        .map_err(|why| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, why))?;
-    Ok(json_of(json!({ "missing": missing })))
-}
-
 async fn footage_back(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
@@ -441,17 +431,10 @@ async fn footage_back(
             "{url} isn't a Google Drive file, a YouTube video or a post."
         )));
     }
-    let leave: HashSet<String> = body
-        .value("leave")?
-        .and_then(|leave| leave.as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|one| one.as_str().map(str::to_owned))
-        .collect();
     let worker =
         archive::reserve_back(&app, &id).map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
     tokio::spawn(async move {
-        if let Err(why) = worker.run(&leave, &replacements).await {
+        if let Err(why) = worker.run(&replacements).await {
             crate::diag::warn("cloud", &format!("{id}: bringing its footage back: {why}"));
         }
     });

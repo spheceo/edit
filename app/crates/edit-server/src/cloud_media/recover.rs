@@ -248,7 +248,7 @@ pub(crate) fn received(app: &Arc<App>, id: &str) {
     });
 }
 
-/// The hold ends when the copy lands or the missing file is waived. The caller can also cancel its job.
+/// The hold ends when the copy lands or no clip uses the missing file any more. The caller can also cancel its job.
 pub(crate) async fn wait(
     app: &Arc<App>,
     edit: &mut Project,
@@ -340,19 +340,23 @@ pub(crate) async fn check(app: &Arc<App>, edit: &mut Project) -> Option<String> 
         return None;
     }
     let (owner, timeline) = (Arc::clone(app), edit.clone());
-    let (hold, files) = tokio::task::spawn_blocking(move || {
+    let (hold, lost, files) = tokio::task::spawn_blocking(move || {
         let hold = crate::missing_media::drive_hold(&timeline);
-        let missing = crate::missing_media::missing_of(owner.store.home(), &timeline, false)
-            .1
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        (hold, missing)
+        // Footage the cloud lost has no copy on its way: its own fetch brings it back (missing_media.rs).
+        let (lost, missing): (Vec<Media>, Vec<Media>) =
+            crate::missing_media::missing_of(owner.store.home(), &timeline, false)
+                .1
+                .into_iter()
+                .cloned()
+                .partition(|media| media.cloud.is_some());
+        (hold, lost, missing)
     })
     .await
     .ok()?;
+    let lost: Vec<&str> = lost.iter().map(|media| media.name.as_str()).collect();
+    let waits = || (!lost.is_empty()).then(|| crate::missing_media::waits_for(&lost));
     if files.is_empty() {
-        return hold;
+        return hold.or_else(waits);
     }
     let id = &edit.id;
     let mut missing = Vec::new();
@@ -400,16 +404,14 @@ pub(crate) async fn check(app: &Arc<App>, edit: &mut Project) -> Option<String> 
     }
     if missing.is_empty() {
         app.cloud_projects.set_missing(id, None);
-        return None;
+        return waits();
     }
     let names = missing
         .iter()
         .map(|media| media.name.as_str())
         .collect::<Vec<_>>();
-    let line = format!(
-        "The export waits: {}. Retry it at the cloud in the top bar, or go on without it there.",
-        crate::missing_media::line(&names)
-    );
+    let every: Vec<&str> = names.iter().chain(&lost).copied().collect();
+    let line = crate::missing_media::waits_for(&every);
     let asked = ask(app, id, &missing).await;
     let append = |line: String| {
         if let Some(asked) = &asked {

@@ -7,6 +7,7 @@ import { api } from "../lib/api";
 import { leftWords, type StepRow } from "../lib/export-steps";
 import { THIS_MACHINE } from "../lib/platform";
 import { navigate } from "../lib/route";
+import type { ScriptJob } from "../lib/types";
 import { StepList } from "./ExportSteps";
 import { Button, escapeCloses, IconButton, Modal, ProgressRing } from "./ui";
 
@@ -246,12 +247,24 @@ export function footageShowing(answer: Ready | null): answer is Ready {
  * anywhere else or Escape and shown again only from the cloud.
  */
 export function FootageCloud({ answer }: { answer: Ready }) {
-  const [open, setOpen] = useState(true);
-  const box = useRef<HTMLDivElement>(null);
   const share = answer.bytes_total > 0 ? Math.min(1, answer.bytes_done / answer.bytes_total) : 0;
   const left = answer.files_total - answer.files_done;
   const title = answer.done ? "Not all the footage fits here" : "Getting the rest of the footage";
   const line = answer.done ? (answer.room ?? "") : [`${left} ${left === 1 ? "file" : "files"} left`, aboutWords(answer.left_s)].filter((one) => one !== null).join(" · ");
+  return <ComingCloud title={title} line={line} share={answer.done ? null : share} />;
+}
+
+/** Cleared footage being fetched again (archive.rs), said the same way. */
+export function BackCloud({ job }: { job: ScriptJob }) {
+  const done = job.files.filter((file) => file.state === "done" || file.state === "failed").length;
+  const all = job.files.length;
+  return <ComingCloud title="Bringing the footage back" line={all === 0 ? "Looking for it" : `${all - done} ${all - done === 1 ? "file" : "files"} left`} share={all === 0 ? 0 : done / all} />;
+}
+
+/** `share`: how much of it is here; null, no more of it is coming. */
+function ComingCloud({ title, line, share }: { title: string; line: string; share: number | null }) {
+  const [open, setOpen] = useState(true);
+  const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
     // A press anywhere else hides it and goes on to what was pressed (a play, a clip): nothing is swallowed.
@@ -269,7 +282,7 @@ export function FootageCloud({ answer }: { answer: Ready }) {
     <div ref={box} className="relative">
       <IconButton label={`${title} · ${line}`} active={open} aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen((was) => !was)}>
         <span className="relative flex size-[22px] items-center justify-center">
-          <ProgressRing value={share} size={22} />
+          <ProgressRing value={share ?? 1} size={22} />
           <CloudDownload size={11} strokeWidth={2.2} className="absolute" />
         </span>
       </IconButton>
@@ -287,7 +300,7 @@ export function FootageCloud({ answer }: { answer: Ready }) {
           >
             <b className="mb-[3px] block text-[13px] font-semibold">{title}</b>
             <span className="tabular text-muted">{line}</span>
-            {!answer.done && (
+            {share !== null && (
               <div className="mt-[9px] h-[3px] overflow-hidden rounded-full bg-active">
                 <div className="h-full bg-primary transition-[width] duration-500 ease-out" style={{ width: `${Math.round(share * 100)}%` }} />
               </div>

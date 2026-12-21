@@ -37,7 +37,7 @@ vi.mock("./AgentPanel", () => ({ AgentPanel: () => null }));
 vi.mock("./ChatDock", () => ({ ChatDock: () => null }));
 vi.mock("./CloudBanner", () => ({ CloudBanner: () => null }));
 vi.mock("./MissingBanner", () => ({ ImportProblems: () => null }));
-vi.mock("./FootageBack", () => ({ FootageBack: () => null }));
+vi.mock("../lib/footageBack", () => ({ useFootageBack: () => {} }));
 vi.mock("./FileBrowser", () => ({ FileBrowser: () => null }));
 vi.mock("./ShareDialog", () => ({ ShareDialog: () => null }));
 vi.mock("./FootageReady", () => ({ useFootage: () => ({ phase: "ready", card: null, answer: null, openNow: () => {} }), FootageDialog: () => null }));

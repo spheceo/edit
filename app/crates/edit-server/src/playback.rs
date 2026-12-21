@@ -1016,7 +1016,7 @@ fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result
     crate::cloud_media::restore_stills_blocking(app, project);
     let output = file(app, &project.id);
     let options = playback_options();
-    let mut own = crate::export_footage::playable(app.store.home(), project);
+    let mut own = crate::missing_media::playable(app.store.home(), project);
     own.id = format!("{}.playback", project.id);
     let mut plan = edit_engine::render::export_plan(&own, &options)?;
     if plan.end <= plan.start {

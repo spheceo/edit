@@ -2,7 +2,7 @@
 //! out, with the engine in-process (`edit_engine::render`'s own calls on threads of their own, never a job handed
 //! across a bridge).
 //!
-//! An export asked for is checked first (its footage here, `export_footage`; the room on the disks, `export_bar`;
+//! An export asked for is checked first (its footage here, `missing_media`; the room on the disks, `export_bar`;
 //! the file it writes isn't the footage it reads; no other export of the project or into the same file), its
 //! timeline kept (`<home>/jobs/export-<id>.json`) and its row written in the job table (`export:<project>`) before
 //! it waits its turn. As many render at once as this computer has encoders and room for (export_capacity.rs); the
@@ -1541,7 +1541,7 @@ async fn prepare(
     if crate::cloud_media::cloud_project(app, id) {
         let (home, project) = (app.store.home().to_path_buf(), Arc::clone(&live.project));
         if let Some(line) =
-            tokio::task::spawn_blocking(move || crate::export_footage::held(&home, &project))
+            tokio::task::spawn_blocking(move || crate::missing_media::held(&home, &project))
                 .await
                 .map_err(|error| error.to_string())?
         {
@@ -2202,7 +2202,7 @@ fn begin(
         None => project,
     };
     // Nothing final while footage is missing: the button's, the agent's and a retry's export wait alike.
-    if let Some(held) = crate::export_footage::held(&home, &project) {
+    if let Some(held) = crate::missing_media::held(&home, &project) {
         return Err(held);
     }
     let rev = extra.rev.or_else(|| {
@@ -2920,9 +2920,9 @@ fn render_all(
         if stop.load(Ordering::Acquire) {
             return Err(Failure::new("cancelled"));
         }
-        // Its renders read from where the edit has them now; footage gone on without plays nothing.
+        // Its renders read from where the edit has them now; footage once gone on without plays nothing.
         let live = app.store.get(id).map(|live| (*live.project).clone());
-        let reading = crate::export_footage::playable(&home, &located(project, live.as_ref()));
+        let reading = crate::missing_media::playable(&home, &located(project, live.as_ref()));
         // Cloud footage read at full quality: its original here, else through the loopback reader (cloud_media.rs).
         let mut reading =
             crate::cloud_media::for_export_checked(app, &reading).map_err(Failure::new)?;

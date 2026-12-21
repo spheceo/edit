@@ -9,6 +9,7 @@ import { loadEffects } from "../lib/effects";
 import { clientId, connectEvents, leave, settled, syncExport, syncScriptJob, useEditor } from "../lib/store";
 import { clearIn, clearInOut, clearOut, markIn, markOut } from "../lib/inOut";
 import { goToEnd, goToStart } from "../lib/timelineView";
+import { useFootageBack } from "../lib/footageBack";
 import { followNotes, toggleNote } from "../lib/notes";
 import { attachFiles } from "../lib/chatFiles";
 import { projectUploader } from "../lib/upload";
@@ -18,7 +19,6 @@ import { AgentPanel } from "./AgentPanel";
 import { ChatDock } from "./ChatDock";
 import { CloudBanner } from "./CloudBanner";
 import { ImportProblems } from "./MissingBanner";
-import { FootageBack } from "./FootageBack";
 import { FootageDialog, useFootage } from "./FootageReady";
 import { Timeline } from "./Timeline";
 import { resetTimelineHeight as resetHeight, setTimelineHeight as setHeight, toggleTimeline, useTimelineShown } from "../lib/timelineShown";
@@ -48,6 +48,8 @@ export function Editor({ id }: { id: string }) {
   // Try again after the project couldn't open: everything asked again.
   const [attempt, setAttempt] = useState(0);
   const [preparation, setPreparation] = useState<{ id: string; ready: () => Promise<void> } | null>(null);
+
+  useFootageBack();
 
   // The team's notes on this edit, for the player and the row above the composer.
   useEffect(() => {
@@ -186,7 +188,6 @@ export function Editor({ id }: { id: string }) {
       </div>
       <FileBrowser open={importing} onClose={() => setImporting(false)} />
       <ShareDialog open={sharing} onClose={() => setSharing(false)} />
-      <FootageBack />
       {footage.phase === "dialog" && footage.answer && <FootageDialog answer={footage.answer} onOpen={footage.openNow} />}
     </div>
   );

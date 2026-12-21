@@ -544,8 +544,7 @@ async fn brought_back(app: &Arc<App>, id: &str) -> Result<(), String> {
         LazyLock::new(Mutex::default);
     let turn = Arc::clone(TURNS.lock().entry(id.to_owned()).or_default());
     if let Ok(_mine) = turn.try_lock() {
-        let (leave, links) = (Default::default(), Default::default());
-        return crate::archive::bring_back(app, id, &leave, &links).await;
+        return crate::archive::bring_back(app, id, &Default::default()).await;
     }
     let _after = turn.lock().await;
     Ok(())

@@ -8,10 +8,11 @@ import { syncLabel } from "../lib/cloud";
 import { capitalize } from "../lib/export-face";
 import { copyDriveLink, openDrive, useDriveLink } from "../lib/drive";
 import { navigate } from "../lib/route";
+import { returnToComposer } from "../lib/sentNow";
 import { useEditor } from "../lib/store";
 import { AppMenu } from "./AppMenu";
-import { FootageCloud, footageShowing } from "./FootageReady";
-import { MissingCloud, useEditMissing } from "./MissingCloud";
+import { BackCloud, FootageCloud, footageShowing } from "./FootageReady";
+import { agentWords, MissingCloud, useEditMissing } from "./MissingCloud";
 import { DocChangesButton } from "./DocChangesBar";
 import { LanguageSwitch } from "./LanguageSwitch";
 import { toggleMenu } from "./ContextMenu";
@@ -104,31 +105,22 @@ export function ExportWords() {
   );
 }
 
-/** What going on without an edit's footage does: its clips stay, black and silent, and the edit plays and exports. */
-const editWithout = (it: "it" | "them") => `Export with ${it === "it" ? "its" : "their"} parts black`;
-const editOutcome = (it: "it" | "them") => `${it === "it" ? "its" : "their"} clips stay black and silent in what's exported, the rest plays and exports, and Edit keeps trying to bring ${it} in: ${it === "it" ? "it plays" : "they play"} again once ${it === "it" ? "it's" : "they're"} here.`;
-
-/** What keeping a laid-out edit's missing file black does: nothing moves, and the note goes. */
-const keepBlack = (it: "it" | "them") => `Keep ${it === "it" ? "its" : "their"} parts black`;
-const keptBlack = (it: "it" | "them") => `${it === "it" ? "its" : "their"} parts stay black in the edit and in what's exported, and this note goes.`;
-
 /**
  * A cloud project’s sync as an icon only (its words are its tooltip): saved, syncing, offline, read-only, a problem;
  * while its footage is still coming here, how far that has got instead (`FootageCloud`), back to the sync once it's here;
- * and before either, footage that didn't come in (`MissingCloud`), with Export with its parts black (and Retry now where the person can put it right).
+ * cleared footage being fetched again (`BackCloud`); and before any of them, footage that didn't come in (`MissingCloud`).
  */
 function SyncState({ footage }: { footage: Ready | null }) {
   const cloud = useEditor((state) => state.cloud);
   const label = syncLabel(cloud);
   const id = useEditor((state) => state.project?.id ?? "");
-  // Asked again when the media change (an import, a relink), and once cleared footage is back (FootageBack).
+  // Asked again when the media change (an import, a relink), and once cleared footage is back (lib/footageBack.ts).
   const mediaCount = useEditor((state) => state.project?.media.length ?? 0);
-  const back = useEditor((state) => (state.scriptJob?.back === true ? state.scriptJob.state : null));
-  const missing = useEditMissing(id, mediaCount, back);
-  // Footage that didn't come in comes first: export and share wait on it (missing_media.ts).
-  // Only a script's files laid out without (their parts black already): keeping them black is the answer.
-  const black = missing.items.every((item) => item.link === true);
-  if (missing.items.length > 0) return <MissingCloud items={missing.items} noun="file" onRetry={missing.retry} onWithout={missing.without} without={black ? keepBlack : editWithout} outcome={black ? keptBlack : editOutcome} onLink={missing.link} />;
+  const back = useEditor((state) => (state.scriptJob?.back === true && state.scriptJob.state !== "done" && state.scriptJob.state !== "failed" ? state.scriptJob : null));
+  const missing = useEditMissing(id, mediaCount, back === null);
+  // Footage that didn't come in comes first: export and share wait on it (missing_media.rs).
+  if (missing.items.length > 0) return <MissingCloud items={missing.items} noun="file" onRetry={missing.retry} onLink={missing.link} onAgent={(items) => returnToComposer(`project:${id}`, { words: agentWords(items), files: [], quotes: [] })} />;
+  if (back !== null) return <BackCloud job={back} />;
   if (missing.unavailable.length > 0) return (
     <span role="status" aria-label="Footage drive isn't answering" title={missing.unavailable.map((file) => file.why).join("\n")} className="flex size-7 items-center justify-center text-warning">
       <CloudAlert size={16} />

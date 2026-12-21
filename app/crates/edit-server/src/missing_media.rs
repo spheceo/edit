@@ -1,23 +1,31 @@
-//! An edit's footage that isn't here (apps/server/src/missing_media.ts): a file no longer on this machine with no
-//! cloud copy. The top bar's cloud says it with Retry now and Go on without it; Edit tries again by itself meanwhile
-//! (failure.rs's passing schedule, from one row a project in the job table, `media:<id>`); export waits for it.
-//! A silent drive appears under `unavailable` and is checked again when the
-//! page polls. Its files aren't candidates for a relink or for going on without.
-//! Going on without a file is remembered per file (`<home>/footage-gone-without.json`) and never asked again.
+//! An edit's footage that isn't here: a file no longer on this machine with no cloud copy, footage the cloud lost (or a
+//! sweep cleared) that couldn't be fetched back, and a script's file its import laid out without. The top bar's cloud
+//! says each with why, how many clips it covers and when (MissingCloud.tsx), and there are two ways on: a link to the
+//! same video, or asking the agent to close the gaps or cover them. Nothing goes on without footage: Edit tries again by
+//! itself meanwhile (failure.rs's passing schedule, from one row a project in the job table, `media:<id>`), and an
+//! export waits, until it's here or no clip uses it.
 //!
-//!   GET  /api/projects/{id}/missing                  {used, missing: [{id, name, path, asked?}]}
+//! Footage the cloud lost is noted as each fetch back fails (`<home>/cloud/footage-lost.json`, by its source: archive.rs
+//! `bring_back` for a cleared project or one a person answered, refetch.rs `heal` for a live one) and crossed off as one
+//! works. A note holds only for the copy it was made of, so one put right on another Mac is over here too. Dec 21: a
+//! project's five files gone from the cloud were nowhere on screen, only black clips and an export that failed.
+//!
+//! A silent drive appears under `unavailable` and is checked again when the page polls. Its files aren't candidates for
+//! a relink. Files gone on without before that answer was taken away (`<home>/footage-gone-without.json`) stay so.
+//!
+//!   GET  /api/projects/{id}/missing                  {used, missing: [{id, name, path, clips, at, asked?…}]}
 //!   POST /api/projects/{id}/missing/retry            the same, after trying again
-//!   POST /api/projects/{id}/missing/{media}/without  the same, `media` gone on without
 //!
-//! Footage streamed from the cloud whose files the cloud lost is fetched again from where it came from by refetch.rs
-//! (`heal`). Script placeholders are filled in place by project_script::refill.
+//! Script placeholders are filled in place by project_script::refill.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use edit_core::{ClipContent, Media, Project};
+use edit_core::{Clip, ClipContent, Media, Project};
+use parking_lot::Mutex;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::diag;
@@ -55,9 +63,158 @@ fn read_waived(home: &Path) -> HashMap<String, Vec<String>> {
         .unwrap_or_default()
 }
 
-/// The media of `id` the person went on without.
+/// The media of `id` a person went on without, when Edit still offered it.
 pub fn waived(home: &Path, id: &str) -> Vec<String> {
     read_waived(home).remove(id).unwrap_or_default()
+}
+
+/// Footage the cloud lost that didn't come back: why, and the copy that was gone.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+struct Lost {
+    why: String,
+    original: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy: Option<String>,
+}
+
+type LostBySource = BTreeMap<String, Lost>;
+
+static LOST: Mutex<()> = Mutex::new(());
+
+fn lost_file(home: &Path) -> std::path::PathBuf {
+    home.join("cloud").join("footage-lost.json")
+}
+
+fn read_lost(home: &Path) -> BTreeMap<String, LostBySource> {
+    std::fs::read(lost_file(home))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Notes how each of `media` came out of a fetch back: why it didn't, or `None`, it did (blocking). True when it's news.
+fn note(home: &Path, id: &str, outcomes: &[(Media, Option<String>)]) -> Result<bool, String> {
+    let _held = LOST.lock();
+    let mut all = read_lost(home);
+    let before = all.get(id).cloned().unwrap_or_default();
+    let mut now = before.clone();
+    for (media, why) in outcomes {
+        let Some(cloud) = &media.cloud else {
+            continue;
+        };
+        match why {
+            Some(why) => {
+                now.insert(
+                    cloud.source.clone(),
+                    Lost {
+                        why: why.clone(),
+                        original: cloud.original.clone(),
+                        proxy: cloud.proxy.clone(),
+                    },
+                );
+            }
+            None => {
+                now.remove(&cloud.source);
+            }
+        }
+    }
+    if now == before {
+        return Ok(false);
+    }
+    if now.is_empty() {
+        all.remove(id);
+    } else {
+        all.insert(id.to_owned(), now);
+    }
+    let path = lost_file(home);
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    }
+    let text = serde_json::to_string(&all).map_err(|error| error.to_string())?;
+    write_atomic(&path, text.as_bytes()).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+/// Keeps how a fetch back of `id`'s footage came out, tells the page, and tries again later what the edit still misses.
+pub(crate) async fn came_back(app: &Arc<App>, id: &str, outcomes: Vec<(Media, Option<String>)>) {
+    let (worker, own) = (Arc::clone(app), id.to_owned());
+    let noted = tokio::task::spawn_blocking(move || {
+        let news = note(worker.store.home(), &own, &outcomes)?;
+        if worker
+            .store
+            .get(&own)
+            .is_some_and(|live| !lost_media(worker.store.home(), &live.project).is_empty())
+        {
+            keep_trying(&worker, &own);
+        }
+        Ok::<bool, String>(news)
+    })
+    .await;
+    match noted {
+        Ok(Ok(true)) => app
+            .store
+            .events
+            .emit_value(&json!({ "type": "footage-missing", "id": id })),
+        Ok(Ok(false)) => {}
+        Ok(Err(why)) => diag::warn("cloud", &format!("{id}: noting its lost footage: {why}")),
+        Err(why) => diag::warn("cloud", &format!("{id}: noting its lost footage: {why}")),
+    }
+}
+
+/// The sources of `id` noted as lost.
+pub(crate) fn lost_sources(home: &Path, id: &str) -> HashSet<String> {
+    read_lost(home)
+        .remove(id)
+        .unwrap_or_default()
+        .into_keys()
+        .collect()
+}
+
+/// The timeline's footage the cloud lost that didn't come back, each with why.
+fn lost_media<'a>(home: &Path, project: &'a Project) -> Vec<(&'a Media, String)> {
+    let Some(lost) = read_lost(home).remove(&project.id) else {
+        return Vec::new();
+    };
+    let used = used_ids(project);
+    project
+        .media
+        .iter()
+        .filter(|media| used.contains(media.id.as_str()))
+        .filter_map(|media| {
+            let cloud = media.cloud.as_ref()?;
+            let found = lost.get(&cloud.source)?;
+            (found.original == cloud.original && found.proxy == cloud.proxy)
+                .then(|| (media, found.why.clone()))
+        })
+        .collect()
+}
+
+/// How many clips `ours` picks out, and the seconds of the edit they cover: its pictures', or its sounds' when it has
+/// none (a picture and its own sound are one clip to a person).
+fn covers(project: &Project, ours: impl Fn(&Clip) -> bool) -> (usize, Vec<[f64; 2]>) {
+    let found: Vec<&Clip> = project.clips.iter().filter(|clip| ours(clip)).collect();
+    let pictures: Vec<&Clip> = found
+        .iter()
+        .copied()
+        .filter(|clip| !matches!(clip.content, ClipContent::Audio { .. }))
+        .collect();
+    let mut clips = if pictures.is_empty() { found } else { pictures };
+    clips.sort_by_key(|clip| clip.start);
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    for clip in &clips {
+        match spans.last_mut() {
+            Some((_, end)) if clip.start <= *end => *end = (*end).max(clip.end()),
+            _ => spans.push((clip.start, clip.end())),
+        }
+    }
+    let seconds = |frame: i64| (frame as f64 / project.fps() * 1000.0).round() / 1000.0;
+    (
+        clips.len(),
+        spans
+            .into_iter()
+            .map(|(from, to)| [seconds(from), seconds(to)])
+            .collect(),
+    )
 }
 
 /// The media the timeline uses.
@@ -92,7 +249,7 @@ fn made_here(home: &Path, media: &Media) -> bool {
         .is_some_and(|rest| MADE_HERE.as_ref().is_some_and(|made| made.is_match(rest)))
 }
 
-/// What the timeline plays whose file isn't here and that the cloud can't bring back (store.ts `missingMedia`).
+/// What the timeline plays whose file isn't here and that was never in the cloud (store.ts `missingMedia`).
 pub fn missing_media(project: &Project) -> Vec<&Media> {
     let used = used_ids(project);
     project
@@ -106,7 +263,8 @@ pub fn missing_media(project: &Project) -> Vec<&Media> {
         .collect()
 }
 
-/// How many media the timeline uses, and those not here and not Edit's own (`all`: those gone on without too).
+/// How many media the timeline uses, and those not here and not Edit's own: files gone from this machine, then footage the
+/// cloud lost (`all`: those once gone on without too).
 pub fn missing_of<'a>(home: &Path, project: &'a Project, all: bool) -> (usize, Vec<&'a Media>) {
     let used = used_ids(project);
     let left: HashSet<String> = if all {
@@ -117,6 +275,11 @@ pub fn missing_of<'a>(home: &Path, project: &'a Project, all: bool) -> (usize, V
     let missing = missing_media(project)
         .into_iter()
         .filter(|media| !made_here(home, media) && !left.contains(&media.id))
+        .chain(
+            lost_media(home, project)
+                .into_iter()
+                .map(|(media, _)| media),
+        )
         .collect();
     let count = project
         .media
@@ -156,7 +319,15 @@ pub(crate) fn drive_hold(project: &Project) -> Option<String> {
         })
 }
 
-/// Why an export of `project` waits, or `None` when its footage is all here (or gone on without).
+/// What an export says while it waits for `names`.
+pub(crate) fn waits_for(names: &[&str]) -> String {
+    format!(
+        "The export waits: {}. The cloud in the top bar says why: give a link to the same video there, or ask the agent to fix it.",
+        line(names)
+    )
+}
+
+/// Why an export of `project` waits, or `None` when its footage is all here (or was gone on without).
 pub fn held(home: &Path, project: &Project) -> Option<String> {
     if let Some(why) = drive_hold(project) {
         return Some(format!("The export waits: {why}"));
@@ -166,14 +337,11 @@ pub fn held(home: &Path, project: &Project) -> Option<String> {
         return None;
     }
     let names: Vec<&str> = missing.iter().map(|media| media.name.as_str()).collect();
-    Some(format!(
-        "The export waits: {}. Retry it at the cloud in the top bar, or go on without it there.",
-        line(&names)
-    ))
+    Some(waits_for(&names))
 }
 
-/// `project` as an export reads it: footage gone on without plays nothing (missing_media.ts `playable`): each of its
-/// pictures an empty card of the same length, its sound left out.
+/// `project` as an export reads it: footage once gone on without plays nothing, each of its pictures an empty card of
+/// the same length, its sound left out.
 pub fn playable(home: &Path, project: &Project) -> Project {
     let without: HashSet<String> = waived(home, &project.id).into_iter().collect();
     let gone: HashSet<&str> = project
@@ -291,7 +459,10 @@ pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
             Ok(false) if media.cloud.is_none() && !made_here(home, media) => {
                 retry = true;
                 if !waived.contains(&media.id) {
-                    rows.push(json!({"id": media.id, "name": media.name, "path": media.path, "asked": true}));
+                    let (clips, at) = covers(&live.project, |clip| {
+                        clip.media_id() == Some(media.id.as_str())
+                    });
+                    rows.push(json!({"id": media.id, "name": media.name, "path": media.path, "clips": clips, "at": at, "asked": true}));
                 }
             }
             Err(why) => unavailable.push(json!({
@@ -300,6 +471,12 @@ pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
             _ => {}
         }
     }
+    let lost = lost_rows(app, id, &live.project);
+    // What cleared it isn't undone until its footage is back, or no clip uses what isn't (archive.rs).
+    let cleared =
+        crate::archive::cleared_of(app, id).is_some() && app.cloud_projects.holds_here(id);
+    retry |= cleared || !lost.is_empty();
+    rows.extend(lost);
     for (file, name, why) in crate::project_state::unanswered_files(&live.project) {
         let ref_id = format!("file:{file}");
         let path = Path::new(&file);
@@ -311,8 +488,9 @@ pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
             }
         }
         retry |= !broken(&why);
-        let mut row =
-            json!({"id":ref_id,"name":name,"path":file,"asked":true,"link":true,"why":why});
+        let cards = crate::project_state::cards_of(&live.project, &file);
+        let (clips, at) = covers(&live.project, |clip| cards.contains(clip.id.as_str()));
+        let mut row = json!({"id":ref_id,"name":name,"path":file,"clips":clips,"at":at,"asked":true,"link":true,"why":why});
         if let (true, Some(fields)) = (broken(&why), row.as_object_mut()) {
             fields.insert("same".into(), json!(true));
         }
@@ -328,11 +506,92 @@ pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
     Some(answer)
 }
 
-/// Tries `id`'s missing footage again: asked again, and tried later if anything is still missing.
-pub async fn try_again(app: &Arc<App>, id: &str) -> Option<Value> {
+/// The footage the cloud lost, a row a source (its excerpts together), as a link given for it names it. `coming`: it's
+/// being fetched now. `asked`: Edit knows where it came from, so Retry is worth pressing.
+fn lost_rows(app: &App, id: &str, project: &Project) -> Vec<Value> {
+    let mut by_source: BTreeMap<String, Vec<(&Media, String)>> = BTreeMap::new();
+    for (media, why) in lost_media(app.store.home(), project) {
+        let source = media.cloud.as_ref().map_or("", |cloud| &cloud.source);
+        let base = source.split('#').next().unwrap_or_default().to_owned();
+        by_source.entry(base).or_default().push((media, why));
+    }
+    let back = crate::archive::back_running(app, id);
+    by_source
+        .into_iter()
+        .filter_map(|(source, lost)| {
+            let (first, why) = lost.first()?;
+            let ids: HashSet<&str> = lost.iter().map(|(media, _)| media.id.as_str()).collect();
+            let (clips, at) = covers(project, |clip| {
+                clip.media_id().is_some_and(|media| ids.contains(media))
+            });
+            let mut row = json!({
+                "id": format!("cloud:{source}"), "name": first.name, "path": source,
+                "clips": clips, "at": at, "link": true, "why": why,
+            });
+            let coming = back
+                || lost.iter().any(|(media, _)| {
+                    media.cloud.as_ref().is_some_and(|cloud| {
+                        app.jobs
+                            .get(&crate::refetch::heal_key(id, &cloud.source))
+                            .is_some_and(|job| job.state == State::Running)
+                    })
+                });
+            let fields = row.as_object_mut()?;
+            if coming {
+                fields.insert("coming".to_owned(), json!(true));
+            }
+            if lost
+                .iter()
+                .any(|(media, _)| crate::refetch::fetchable(media))
+            {
+                fields.insert("asked".to_owned(), json!(true));
+            }
+            Some(row)
+        })
+        .collect()
+}
+
+/// Fetches again what the cloud lost of `id`, in the background: everything when a person asks (or a sweep cleared it),
+/// else by itself what can come back the same.
+async fn fetch_lost(app: &Arc<App>, id: &str, project: &Arc<Project>, asked: bool) {
+    let lost: Vec<Media> = {
+        let (app, project) = (Arc::clone(app), Arc::clone(project));
+        tokio::task::spawn_blocking(move || {
+            lost_media(app.store.home(), &project)
+                .into_iter()
+                .map(|(media, _)| media.clone())
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    };
+    let here = app.cloud_projects.holds_here(id);
+    let cleared = here && crate::archive::cleared_of(app, id).is_some();
+    if cleared || (asked && !lost.is_empty()) {
+        match crate::archive::reserve_back(app, id) {
+            Ok(worker) => {
+                let id = id.to_owned();
+                tokio::spawn(async move {
+                    if let Err(why) = worker.run(&BTreeMap::new()).await {
+                        diag::warn("cloud", &format!("{id}: bringing its footage back: {why}"));
+                    }
+                });
+            }
+            Err(why) => diag::info("cloud", &format!("{id}: {why}")),
+        }
+    } else if here {
+        for media in lost {
+            crate::refetch::again(app, id, &media).await;
+        }
+    }
+}
+
+/// Tries `id`'s missing footage again (`asked`: a person pressed Retry), and later if anything is still missing.
+pub async fn try_again(app: &Arc<App>, id: &str, asked: bool) -> Option<Value> {
     let live = app.store.get(id)?;
     let mut project = (*live.project).clone();
     crate::cloud_media::recover::check(app, &mut project).await;
+    fetch_lost(app, id, &live.project, asked).await;
     for (file, name, why) in crate::project_state::unanswered_files(&live.project) {
         if broken(&why) {
             continue;
@@ -368,7 +627,9 @@ fn after_retry(app: &App, id: &str) -> Option<Value> {
         .map_or_else(|| Arc::clone(&live.project), |live| live.project);
     let (_, still) = missing_of(app.store.home(), &project, true);
     let gone = crate::project_state::unanswered_files(&project);
-    if still.is_empty() && gone.iter().all(|(_, _, why)| broken(why)) {
+    let cleared =
+        crate::archive::cleared_of(app, id).is_some() && app.cloud_projects.holds_here(id);
+    if still.is_empty() && !cleared && gone.iter().all(|(_, _, why)| broken(why)) {
         app.jobs.end(&key_of(id));
         return Some(now);
     }
@@ -379,6 +640,9 @@ fn after_retry(app: &App, id: &str) -> Option<Value> {
         .map(|media| media.name.as_str())
         .chain(gone.iter().map(|(_, name, _)| name.as_str()))
         .collect();
+    if names.is_empty() {
+        return Some(now);
+    }
     diag::info(
         "cloud",
         &format!(
@@ -391,56 +655,6 @@ fn after_retry(app: &App, id: &str) -> Option<Value> {
         ),
     );
     Some(now)
-}
-
-/// Why going on without `media` was refused.
-pub enum Without {
-    NoProject,
-    NoMedia,
-    Failed(String),
-}
-
-/// Exports `id` with `media`'s parts black (the person's answer): the export stops waiting for it.
-pub fn go_without(app: &App, id: &str, media: &str) -> Result<(), Without> {
-    let live = app.store.get(id).ok_or(Without::NoProject)?;
-    if let Some(file) = media.strip_prefix("file:") {
-        if file == "*" {
-            return Err(Without::NoMedia);
-        }
-        let path = Path::new(file);
-        if crate::drives::drive_of(path).is_some() {
-            crate::drives::present_blocking(path)
-                .map_err(|why| Without::Failed(why.to_string()))?;
-        }
-        return crate::project_script::refill::keep_black(app, id, file).map_err(Without::Failed);
-    }
-    let Some(found) = live.project.media(media) else {
-        return Err(Without::NoMedia);
-    };
-    crate::drives::present_blocking(Path::new(&found.path))
-        .map_err(|why| Without::Failed(why.to_string()))?;
-    let home = app.store.home();
-    let mut all = read_waived(home);
-    let list = all.entry(id.to_owned()).or_default();
-    if !list.iter().any(|one| one == media) {
-        list.push(media.to_owned());
-    }
-    let ordered: Map<String, Value> = all
-        .into_iter()
-        .map(|(id, media)| (id, json!(media)))
-        .collect();
-    let text = serde_json::to_string_pretty(&ordered)
-        .map_err(|error| Without::Failed(error.to_string()))?;
-    write_atomic(&waived_file(home), text.as_bytes())
-        .map_err(|error| Without::Failed(error.to_string()))?;
-    diag::info(
-        "cloud",
-        &format!(
-            "{id}: exporting with {}'s parts black, as asked; still trying to bring it in",
-            found.name
-        ),
-    );
-    Ok(())
 }
 
 /// What starts a project's tries again after a restart, or when its wait falls due.
@@ -459,7 +673,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 if app.store.get(&project).is_none() {
                     return Err(Resume::Gone("the project is gone".into()));
                 }
-                try_again(&app, &project).await.ok_or_else(|| {
+                try_again(&app, &project, false).await.ok_or_else(|| {
                     Resume::from("Couldn't check the project's missing media.".to_owned())
                 })?;
                 Ok(())
@@ -471,6 +685,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
     #[test]
@@ -486,5 +701,74 @@ mod tests {
     fn map_stand_ins_are_edits_own() {
         assert!(is_map_stand_in("/x/map-12-first.jpg"));
         assert!(!is_map_stand_in("/x/map-12.jpg"));
+    }
+
+    #[test]
+    fn footage_not_here_holds_the_export_and_one_once_gone_on_without_stays_so() {
+        let home = tempfile::tempdir().unwrap();
+        let project: Project = serde_json::from_value(json!({
+            "version": 1, "id": "p", "name": "P", "settings": {"width": 320, "height": 180, "fps": 30},
+            "tracks": [{"id": "v1", "kind": "video", "name": "V1"}],
+            "media": [{"id": "m1", "name": "CH03.avi", "path": "/nowhere/CH03.avi", "kind": "video",
+                       "duration": 10.0, "width": 320, "height": 180, "fps": 30.0, "has_audio": false}],
+            "clips": [{"id": "c1", "track": "v1", "start": 0, "duration": 30, "type": "video",
+                       "media": "m1", "source_in": 0.0}]
+        }))
+        .unwrap();
+        assert_eq!(
+            held(home.path(), &project).as_deref(),
+            Some("The export waits: 1 file didn't come in: CH03.avi. The cloud in the top bar says why: give a link to the same video there, or ask the agent to fix it.")
+        );
+        std::fs::write(
+            home.path().join("footage-gone-without.json"),
+            r#"{"p": ["m1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(held(home.path(), &project), None);
+        let read = playable(home.path(), &project);
+        assert_eq!(read.clips.len(), 1);
+        assert!(read.clips[0].media_id().is_none());
+    }
+
+    #[test]
+    fn footage_the_cloud_lost_holds_the_export_until_it_is_back_or_no_clip_uses_it() {
+        let home = tempfile::tempdir().unwrap();
+        let project = |clips: Value, proxy: &str| -> Project {
+            serde_json::from_value(json!({
+                "version": 1, "id": "p", "name": "P", "settings": {"width": 320, "height": 180, "fps": 30},
+                "tracks": [{"id": "v1", "kind": "video", "name": "V1"}, {"id": "a1", "kind": "audio", "name": "A1"}],
+                "media": [{"id": "m1", "name": "Cell.mp4", "path": "http://127.0.0.1/x", "kind": "video",
+                           "duration": 10.0, "width": 320, "height": 180, "fps": 30.0, "has_audio": true,
+                           "cloud": {"source": "drive:A#0-10", "original": "o", "proxy": proxy, "size": 1}}],
+                "clips": clips
+            }))
+            .unwrap()
+        };
+        let clip = |id: &str, track: &str, start: i64, kind: &str| json!({"id": id, "track": track, "start": start, "duration": 30, "type": kind, "media": "m1", "source_in": 0.0});
+        let edit = project(
+            json!([
+                clip("c1", "v1", 0, "video"),
+                clip("s1", "a1", 0, "audio"),
+                clip("c2", "v1", 30, "video"),
+                clip("c3", "v1", 90, "video")
+            ]),
+            "x",
+        );
+        assert_eq!(held(home.path(), &edit), None);
+        let lost = |why: Option<&str>| vec![(edit.media[0].clone(), why.map(str::to_owned))];
+        assert!(note(home.path(), "p", &lost(Some("gone"))).unwrap());
+        assert!(!note(home.path(), "p", &lost(Some("gone"))).unwrap());
+        assert!(held(home.path(), &edit).unwrap().contains("Cell.mp4"));
+        // Its sound is the same clip to a person; the times it covers are run together.
+        assert_eq!(
+            covers(&edit, |clip| clip.media_id() == Some("m1")),
+            (3, vec![[0.0, 2.0], [3.0, 4.0]])
+        );
+        // No clip uses it, or another Mac made it a new copy: nothing's missing.
+        assert_eq!(held(home.path(), &project(json!([]), "x")), None);
+        let again = project(json!([clip("c1", "v1", 0, "video")]), "y");
+        assert_eq!(held(home.path(), &again), None);
+        assert!(note(home.path(), "p", &lost(None)).unwrap());
+        assert_eq!(held(home.path(), &edit), None);
     }
 }

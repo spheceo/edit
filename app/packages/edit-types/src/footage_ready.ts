@@ -59,20 +59,34 @@ export interface FootageComing {
 }
 
 /**
- * An edit's footage that isn't here and can't play (Sphe, Nov 18): files gone from this machine with no cloud copy, or
- * footage whose cloud proxy is gone. The top bar's cloud says it, with Retry now and Go on without it; export and share
- * wait for it. The server's `missing_media.ts`.
+ * An edit's footage that isn't here and can't play (Sphe, Nov 18): files gone from this machine with no cloud copy,
+ * footage the cloud lost that couldn't be fetched back, and a script's files its import laid out without. The top bar's
+ * cloud says it; an export waits until it's here or no clip uses it. The server's `missing_media.rs`.
  */
+export interface MissingFootage {
+  /** A media's id; `cloud:<source>` for footage the cloud lost; `file:<file>` for a script's file. */
+  id: string;
+  name: string;
+  path: string;
+  /** How many clips of the edit use it, and the seconds of the edit they cover. */
+  clips?: number;
+  at?: [number, number][];
+  /** Trying again now may bring it in (a file put back, shared since), so Retry is worth pressing. */
+  asked?: boolean;
+  /** A link to the same video fills its clips. */
+  link?: true;
+  /** It's being fetched now. */
+  coming?: true;
+  /** Why it isn't here. */
+  why?: string;
+  /** Its failure would be the same every time (#191): not tried again, and no Retry is offered for it. */
+  same?: true;
+}
+
 export interface EditMissing {
   /** Files the timeline uses. */
   used: number;
-  /**
-   * Those not here, less the ones the person went on without; `asked` when only the person can put it right (a file gone
-   * from this machine with no cloud copy), so Retry is worth pressing. `link`: a script's file the import laid out
-   * without by itself (its id `file:<file>`, `why` it didn't come), its parts black: another link fills them.
-   */
-  /** `same`: its failure would be the same every time (#191): not tried again, and no Retry is offered for it. */
-  missing: { id: string; name: string; path: string; asked?: boolean; link?: true; why?: string; same?: true }[];
+  missing: MissingFootage[];
   /** Files whose drives are temporarily silent. */
   unavailable?: { id: string; name: string; path: string; why: string }[];
 }

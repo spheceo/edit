@@ -562,7 +562,7 @@ fn render(
     end: i64,
     output: &Path,
 ) -> Result<(), String> {
-    let own = crate::export_footage::playable(app.store.home(), project);
+    let own = crate::missing_media::playable(app.store.home(), project);
     let mut options = options_for(start, end);
     let plan = edit_engine::render::export_plan(&own, &options)?;
     let fps = own.fps();

@@ -35,8 +35,8 @@
 //! failure.rs's schedule (a row still to do is never started over), a failure for good not tried for a day, a
 //! person's cancel kept for 30 days (`<home>/cloud/heal-stopped.json`), carried on after a restart. Whether the
 //! project's footage was cleared or archived is asked of the cloud as each fetch starts and again just before it marks
-//! anything ready: a project the sweep cleared is the person's to bring back (FootageBack), an archived one its
-//! restore's.
+//! anything ready: a project the sweep cleared comes back as a person opens it (archive.rs `bring_back`), an
+//! archived one by its restore. One that can't come back is said at the top bar's cloud (missing_media.rs).
 //!
 //! A proxy read's 404 also starts a smaller repair, once an hour per key on the Mac holding the edit lease.
 //! It rebuilds the proxy at the saved key from a local or cloud original or the recorded source. The proxy's ETag
@@ -161,8 +161,17 @@ pub fn of_link(url: &str) -> Option<String> {
 /// Drive and YouTube excerpts from older projects store their cut in milliseconds on the registry source.
 pub fn origin_of(media: &Media, link: Option<&str>) -> Option<Origin> {
     if let Some(link) = link {
-        return parse(link);
+        // A link is to the whole video, as the one it replaces was: an excerpt is the same seconds of it.
+        let cut = own_origin(media).and_then(|origin| origin.cut);
+        return parse(link).map(|given| Origin {
+            cut: given.cut.or(cut),
+            ..given
+        });
     }
+    own_origin(media)
+}
+
+fn own_origin(media: &Media) -> Option<Origin> {
     if let Some(origin) = media.origin.as_deref().and_then(parse) {
         return Some(origin);
     }
@@ -182,6 +191,23 @@ pub fn origin_of(media: &Media, link: Option<&str>) -> Option<Origin> {
 /// Whether a medium can be fetched again as it is (no link needed).
 pub fn fetchable(media: &Media) -> bool {
     origin_of(media, None).is_some()
+}
+
+/// Why footage gone from the cloud isn't fetched back by itself.
+fn waits_because(media: &Media) -> String {
+    match origin_of(media, None).map(|origin| origin.place) {
+        Some(Place::Drive(_)) => "Its copy in the cloud is gone.",
+        Some(_) => "Its copy in the cloud is gone, and downloaded again it's a new file.",
+        None if media
+            .cloud
+            .as_ref()
+            .is_some_and(|cloud| cloud.source.starts_with("sha256:")) =>
+        {
+            "It came from someone's disk, so it can't be downloaded again."
+        }
+        None => "Edit doesn't know where it came from.",
+    }
+    .to_owned()
 }
 
 fn short_hash(text: &str) -> String {
@@ -491,13 +517,7 @@ async fn bring_now(
         match here {
             Some(file) => (file, true),
             None => {
-                let origin = origin_of(media, link).ok_or_else(|| {
-                    if cloud.source.starts_with("sha256:") {
-                        "It came from someone's disk, so it can't be downloaded again.".to_owned()
-                    } else {
-                        "Edit doesn't know where it came from.".to_owned()
-                    }
-                })?;
+                let origin = origin_of(media, link).ok_or_else(|| waits_because(media))?;
                 if !asked && !matches!(origin.place, Place::Drive(_)) {
                     return Err(
                         "A YouTube video or a post downloaded again is never the same file, so it waits for someone to bring it back."
@@ -571,9 +591,10 @@ async fn bring_now(
             confirm(app, id, asked).await?;
             claim(app, id, asked).await?;
             let made = cloud_media::put_hashed(app, &file, &probe, &media.name, false).await?;
-            let origin = link
-                .map(str::to_owned)
-                .or_else(|| fetched.as_ref().and_then(origin_text));
+            let origin = fetched
+                .as_ref()
+                .and_then(origin_text)
+                .or_else(|| link.map(str::to_owned));
             repoint(app, id, media, made, origin, asked).await?;
             let note = "It came back as a new copy: the same footage and length, not the same file.";
             diag::info(
@@ -985,7 +1006,10 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
         }
     }
     match bring(app, id, &media, None, key, false).await {
-        Ok(_) => app.jobs.end(key),
+        Ok(_) => {
+            app.jobs.end(key);
+            crate::missing_media::came_back(app, id, vec![(media, None)]).await;
+        }
         Err(why) if !app.jobs.get(key).is_some_and(|job| job.live()) => {
             diag::info(
                 "cloud",
@@ -1015,6 +1039,43 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
                 );
                 app.jobs.settle(key, State::Failed, Some(&why), None);
             }
+            crate::missing_media::came_back(app, id, vec![(media, Some(why))]).await;
+        }
+    }
+}
+
+/// `media` of project `id` is gone from the cloud: fetched back by itself when it can come back the same, else said at
+/// the top bar's cloud, for a person to answer (missing_media.rs).
+async fn gone(app: &Arc<App>, id: &str, media: Media) {
+    if may_come_back(app, &media).await {
+        if let Some(cloud) = &media.cloud {
+            heal(app, id, &media.id, &cloud.source);
+        }
+    } else if footage(&media) {
+        let why = waits_because(&media);
+        crate::missing_media::came_back(app, id, vec![(media, Some(why))]).await;
+    }
+}
+
+/// Whether `media` is footage in the cloud (with a proxy of its own), which a link can stand in for.
+pub(crate) fn footage(media: &Media) -> bool {
+    media.library.is_none()
+        && media.effect.is_none()
+        && matches!(media.kind, MediaKind::Video | MediaKind::Audio)
+        && media.cloud.as_ref().is_some_and(|cloud| {
+            cloud
+                .proxy
+                .as_ref()
+                .is_some_and(|proxy| *proxy != cloud.original)
+        })
+}
+
+/// Footage noted as lost, looked at again: fetched back if it can come back the same now (another Mac may have put it
+/// back, its owner shared it again).
+pub(crate) async fn again(app: &Arc<App>, id: &str, media: &Media) {
+    if may_come_back(app, media).await {
+        if let Some(cloud) = &media.cloud {
+            heal(app, id, &media.id, &cloud.source);
         }
     }
 }
@@ -1082,9 +1143,8 @@ pub fn lost(app: &Arc<App>, key: &str) {
                 && !still_there(&app, &cloud, record.as_ref())
                     .await
                     .unwrap_or(true)
-                && may_come_back(&app, &media).await
             {
-                heal(&app, &id, &media.id, &cloud.source);
+                gone(&app, &id, media).await;
             }
         }
     });
@@ -1164,10 +1224,8 @@ pub async fn look(app: &Arc<App>, id: &str) {
         if !moved && !stuck {
             continue;
         }
-        if (moved || !still_there(app, &cloud, Some(record)).await.unwrap_or(true))
-            && may_come_back(app, &media).await
-        {
-            heal(app, id, &media.id, &cloud.source);
+        if moved || !still_there(app, &cloud, Some(record)).await.unwrap_or(true) {
+            gone(app, id, media).await;
         }
     }
 }

@@ -1,5 +1,5 @@
 // What followed an import that didn't go, said above the timeline. Footage that isn't here is said at the top bar's
-// cloud now (MissingCloud.tsx), with Retry now and Go on without it.
+// cloud (MissingCloud.tsx).
 
 import { TriangleAlert, X } from "lucide-react";
 import { useState } from "react";

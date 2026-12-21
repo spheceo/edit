@@ -63,7 +63,6 @@ pub mod events;
 pub mod export_bar;
 pub mod export_capacity;
 pub mod export_folder;
-pub mod export_footage;
 pub mod export_speeds;
 pub mod export_steps;
 pub mod exports;

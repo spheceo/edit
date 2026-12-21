@@ -6,16 +6,23 @@
 //! card's button) brings the footage back and tells the cloud it's back.
 //!
 //! Cleared footage: the footage sweep marks a project's row `footageCleared`
-//! once it's been done and untouched for a while. Opening it offers to bring
-//! the footage back (`/api/projects/{id}/footage`, `…/footage/check`,
-//! `…/footage/back`): each source checked, then fetched again from where it
-//! came from (refetch.rs), or from a link the person gave for one Edit can't
-//! fetch, the progress said as an import's (`{type: "script", id, job}`, a row
-//! a source, a copy that stands in for its file said on its row as `note`).
-//! It runs as a durable job (kind `back`, jobs.rs): a restart carries it on
-//! while the cloud still says the footage is cleared. A source that doesn't
-//! come back fails with why, so the cloud's mark stays and opening the project
-//! offers it again; once every one is back or left out, the mark goes.
+//! once it's been done and untouched for a while. Opening it brings the
+//! footage back at once with nothing asked (`/api/projects/{id}/footage`,
+//! `…/footage/back`): each source fetched again from where it came from
+//! (refetch.rs), or from a link the person gave for it, the progress said as
+//! an import's (`{type: "script", id, job}`, a row a source, a copy that stands
+//! in for its file said on its row as `note`). It runs as a durable job (kind
+//! `back`, jobs.rs): a restart carries it on.
+//!
+//! A source that doesn't come back holds up none of the others. It's said at
+//! the top bar's cloud with why and tried again by itself (missing_media.rs),
+//! without the progress over the picture (`quiet`). The cloud's mark stays
+//! until every source is back or no clip uses the ones that aren't: footage is
+//! never left behind by an answer (Dec 21: files a person went on without were
+//! gone for good, their clips black and the export failing).
+//!
+//! The same job brings back what a live project's cloud lost, when someone
+//! gives a link for it or presses Retry: those sources only.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -395,39 +402,36 @@ fn said(app: &App, id: &str, job: &Value) {
         .back_jobs
         .lock()
         .insert(id.to_owned(), job.clone());
+    if job.get("quiet") == Some(&json!(true)) {
+        return;
+    }
     app.store
         .events
         .emit_value(&json!({ "type": "script", "id": id, "job": job }));
 }
 
 /// Brings `id`'s cleared footage back (one at a time a project): each source fetched again from where it came from, or
-/// from the link in `replacements` given for it, those in `leave` left out. Once every one is back or left out, the
-/// cloud's mark goes.
+/// from the link in `replacements` given for it. Once every one a clip uses is back, the cloud's mark goes.
 pub async fn bring_back(
     app: &Arc<App>,
     id: &str,
-    leave: &HashSet<String>,
     replacements: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    reserve_back(app, id)?.run(leave, replacements).await
+    reserve_back(app, id)?.run(replacements).await
 }
 
 impl BringBack {
     pub(crate) async fn run(
         mut self,
-        leave: &HashSet<String>,
         replacements: &BTreeMap<String, String>,
     ) -> Result<(), String> {
         let app = &self.app;
         let id = self.id.as_str();
         let mut args = Map::new();
-        let mut left: Vec<&String> = leave.iter().collect();
-        left.sort();
-        args.insert("leave".to_owned(), json!(left));
         args.insert("replacements".to_owned(), json!(replacements));
         let key = app.jobs.begin(BACK, id, args, "", Some("fetching again"));
-        let result = bring_back_now(app, id, leave, replacements, &key).await;
-        // Ended either way: a source that didn't come back is the person's to answer, asked again as the project opens.
+        let result = bring_back_now(app, id, replacements, &key).await;
+        // Ended either way: a source that didn't come back is tried again by missing_media.rs's own row.
         app.jobs.end(&key);
         let terminal = match &result {
             Ok(job) => job.clone(),
@@ -440,6 +444,9 @@ impl BringBack {
         };
         self.ended = true;
         said(app, id, &terminal);
+        if result.is_err() && cleared_of(app, id).is_some() {
+            crate::missing_media::keep_trying(app, id);
+        }
         result.map(|_| ())
     }
 }
@@ -464,20 +471,35 @@ fn link_for(
 async fn bring_back_now(
     app: &Arc<App>,
     id: &str,
-    leave: &HashSet<String>,
     replacements: &BTreeMap<String, String>,
     key: &str,
 ) -> Result<Value, String> {
-    let project = {
+    let read = || {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || app.store.get(&id).map(|live| live.project))
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let lost = crate::missing_media::lost_sources(app.store.home(), &id);
+                app.store.get(&id).map(|live| (live.project, lost))
+            })
             .await
             .map_err(|error| error.to_string())?
-    }
-    .ok_or_else(|| "no such project".to_owned())?;
+            .ok_or_else(|| "no such project".to_owned())
+        }
+    };
+    let (project, lost) = read().await?;
+    // A cleared project's footage is all looked at; a live one's, only what's lost or has a link given for it.
+    let cleared = look_up(app, id).await.is_some();
     let groups: Vec<(String, Vec<edit_core::Media>)> = cloud_media::footage_by_source(&project)
         .into_iter()
-        .filter(|(source, _)| !leave.contains(source))
+        .filter(|(source, media)| {
+            cleared
+                || replacements.contains_key(source)
+                || media.iter().any(|one| {
+                    one.cloud
+                        .as_ref()
+                        .is_some_and(|cloud| lost.contains(&cloud.source))
+                })
+        })
         .collect();
     let files: Vec<Value> = groups
         .iter()
@@ -490,27 +512,34 @@ async fn bring_back_now(
         })
         .collect();
     let mut job = json!({ "state": "downloading", "back": true, "files": files });
+    // The rest came back already, and the person is working: tried again without covering the picture.
+    if !lost.is_empty() || !replacements.is_empty() {
+        set(&mut job, "quiet", json!(true));
+    }
     said(app, id, &job);
     let count = groups.len();
+    let mut outcomes: Vec<(edit_core::Media, Option<String>)> = Vec::new();
     for (at, (source, media)) in groups.iter().enumerate() {
         file_at(&mut job, at, "state", json!("downloading"));
         said(app, id, &job);
         let mut notes = Vec::new();
         let mut error = None;
-        match link_for(replacements, source) {
-            Err(why) => error = Some(why),
-            Ok(link) => {
-                for one in media {
-                    match crate::refetch::bring(app, id, one, link.as_deref(), key, true).await {
-                        Ok(crate::refetch::Back::Same) => {}
-                        Ok(crate::refetch::Back::New(note)) => notes.push(note),
-                        Err(why) => {
-                            error = Some(why);
-                            break;
-                        }
-                    }
+        let link = link_for(replacements, source);
+        for one in media {
+            let back = match &link {
+                Ok(link) => crate::refetch::bring(app, id, one, link.as_deref(), key, true).await,
+                Err(why) => Err(why.clone()),
+            };
+            let why = match back {
+                Ok(crate::refetch::Back::Same) => None,
+                Ok(crate::refetch::Back::New(note)) => {
+                    notes.push(note);
+                    None
                 }
-            }
+                Err(why) => Some(why),
+            };
+            error = error.or_else(|| why.clone());
+            outcomes.push((one.clone(), why));
         }
         app.jobs.progressed(key);
         match error {
@@ -528,48 +557,43 @@ async fn bring_back_now(
         }
         said(app, id, &job);
     }
-    let failed: Vec<Value> = files_of(&job)
-        .into_iter()
-        .filter(|file| file.get("state").and_then(Value::as_str) == Some("failed"))
+    // What no clip uses holds nothing up: the edit as it is now, not as it was when this began.
+    let (now, _) = read().await?;
+    let used: HashSet<&str> = now
+        .clips
+        .iter()
+        .filter_map(edit_core::Clip::media_id)
         .collect();
-    if let Some(first) = failed.first() {
+    let mut failed: Vec<(String, String)> = Vec::new();
+    for (media, why) in &mut outcomes {
+        if !used.contains(media.id.as_str()) {
+            *why = None;
+        }
+        if let Some(why) = why {
+            failed.push((media.name.clone(), why.clone()));
+        }
+    }
+    crate::missing_media::came_back(app, id, outcomes).await;
+    if let Some((name, why)) = failed.first() {
         let error = if failed.len() == 1 {
-            format!(
-                "{}: {}",
-                first
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                first
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("it couldn't be fetched")
-            )
+            format!("{name}: {why}")
         } else {
-            format!(
-                "{} files couldn't be fetched: open the project again to try them again.",
-                failed.len()
-            )
+            format!("{} files couldn't be fetched.", failed.len())
         };
         set(&mut job, "state", json!("failed"));
         set(&mut job, "error", json!(error));
         return Ok(job);
     }
-    app.cloud
-        .mutation("edit:clearRestore", &json!({ "projectId": id }))
-        .await
-        .map_err(|failure| failure.message())?;
-    app.archive.cleared.lock().remove(id);
+    if cleared {
+        app.cloud
+            .mutation("edit:clearRestore", &json!({ "projectId": id }))
+            .await
+            .map_err(|failure| failure.message())?;
+        app.archive.cleared.lock().remove(id);
+    }
     diag::info(
         "cloud",
-        &format!(
-            "{id}: its cleared footage is back ({count} sources{})",
-            if leave.is_empty() {
-                String::new()
-            } else {
-                format!(", {} left out", leave.len())
-            }
-        ),
+        &format!("{id}: its footage is back ({count} sources)"),
     );
     set(&mut job, "state", json!("done"));
     let (app, id) = (Arc::clone(app), id.to_owned());
@@ -595,7 +619,8 @@ fn file_at(job: &mut Value, at: usize, key: &str, to: Value) {
     }
 }
 
-/// A bring-back a restart cut short, carried on while the cloud still says the footage is cleared.
+/// A bring-back a restart cut short, carried on while the cloud still says the footage is cleared, or a person gave a
+/// link for some of it.
 pub fn resumers(app: &Arc<App>) -> Resumers {
     let mut out: Resumers = HashMap::new();
     let weak = Arc::downgrade(app);
@@ -611,17 +636,6 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 if app.store.get(&id).is_none() {
                     return Err(Resume::Gone("the project is gone".to_owned()));
                 }
-                if look_up(&app, &id).await.is_none() {
-                    return Err(Resume::Gone("its footage isn't cleared now".to_owned()));
-                }
-                let leave: HashSet<String> = job
-                    .args
-                    .get("leave")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|one| one.as_str().map(str::to_owned))
-                    .collect();
                 let replacements: BTreeMap<String, String> = job
                     .args
                     .get("replacements")
@@ -630,8 +644,11 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                     .flatten()
                     .filter_map(|(source, url)| Some((source.clone(), url.as_str()?.to_owned())))
                     .collect();
+                if replacements.is_empty() && look_up(&app, &id).await.is_none() {
+                    return Err(Resume::Gone("its footage isn't cleared now".to_owned()));
+                }
                 tokio::spawn(async move {
-                    if let Err(why) = bring_back(&app, &id, &leave, &replacements).await {
+                    if let Err(why) = bring_back(&app, &id, &replacements).await {
                         diag::warn(
                             "cloud",
                             &format!("{id}: bringing its footage back after a restart: {why}"),
@@ -643,13 +660,6 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
         }),
     );
     out
-}
-
-fn files_of(job: &Value) -> Vec<Value> {
-    job.get("files")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -665,7 +675,7 @@ mod tests {
         let first = reserve_back(&app, id).unwrap();
         assert!(back_running(&app, id));
         assert!(reserve_back(&app, id).is_err());
-        assert!(first.run(&HashSet::new(), &BTreeMap::new()).await.is_err());
+        assert!(first.run(&BTreeMap::new()).await.is_err());
         assert!(!back_running(&app, id));
         assert!(app.jobs.get(&crate::jobs::key_of(BACK, id, "")).is_none());
         let second = reserve_back(&app, id).unwrap();
@@ -673,9 +683,7 @@ mod tests {
         assert!(reserve_back(&app, id).is_err());
         drop(second);
         assert!(!back_running(&app, id));
-        assert!(bring_back(&app, id, &HashSet::new(), &BTreeMap::new())
-            .await
-            .is_err());
+        assert!(bring_back(&app, id, &BTreeMap::new()).await.is_err());
         assert_eq!(back_job(&app, id).unwrap()["state"], "failed");
         assert!(back_job(&app, id).is_none());
         app.jobs.stop();

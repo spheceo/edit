@@ -8,7 +8,6 @@
 //!   GET  /api/projects/{id}/native-sources             the native window's sources
 //!   GET  /api/projects/{id}/missing                    {used, missing, unavailable?}
 //!   POST /api/projects/{id}/missing/retry              {used, missing}
-//!   POST /api/projects/{id}/missing/{media}/without    {used, missing}
 //!   GET  /api/projects/{id}/footage/ready              progress and estimated readiness for playback
 //!   GET  /api/library?refresh=                          {sounds, guide}
 //!   POST /api/projects/{id}/library                    {sound, origin} → {media, project, rev}
@@ -31,7 +30,6 @@ use crate::http::error::{bad, bad_query, failed, not_found, ApiError, ApiResult}
 use crate::http::files::serve_file;
 use crate::http::host::query_param;
 use crate::media::{file_stamp, statuses_of, stream_key};
-use crate::missing_media::Without;
 use crate::routes::{blocking, live_or_404, raw_json};
 use crate::uploads::{self, Plan, Uploaded, LIMIT};
 use crate::{import, library, missing_media, timeline_media, App};
@@ -45,10 +43,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/projects/{id}/native-sources", get(native_sources))
         .route("/api/projects/{id}/missing", get(missing))
         .route("/api/projects/{id}/missing/retry", post(missing_retry))
-        .route(
-            "/api/projects/{id}/missing/{media}/without",
-            post(missing_without),
-        )
         .route("/api/projects/{id}/footage/ready", get(footage_ready))
         .route("/api/library", get(library_list))
         .route("/api/projects/{id}/library", post(library_import))
@@ -578,24 +572,8 @@ async fn missing(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResu
 }
 
 async fn missing_retry(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
-    let state = missing_media::try_again(&app, &id).await;
+    let state = missing_media::try_again(&app, &id, true).await;
     let state = state.ok_or_else(|| not_found("no such project"))?;
-    Ok(json_text(StatusCode::OK, &state))
-}
-
-async fn missing_without(
-    State(app): State<Arc<App>>,
-    Path((id, media)): Path<(String, String)>,
-) -> ApiResult<Response> {
-    let state = blocking(move || {
-        missing_media::go_without(&app, &id, &media).map_err(|why| match why {
-            Without::NoProject => not_found("no such project"),
-            Without::NoMedia => not_found("That file isn't in this project."),
-            Without::Failed(error) => failed(error),
-        })?;
-        missing_media::state(&app, &id, false).ok_or_else(|| not_found("no such project"))
-    })
-    .await??;
     Ok(json_text(StatusCode::OK, &state))
 }
 

@@ -462,15 +462,6 @@ impl TextRefusals {
 }
 
 impl TextReadReport {
-    pub(crate) fn add(&mut self, other: Self) {
-        self.sampled += other.sampled;
-        self.refused_frames += other.refused_frames;
-        self.refused_bands += other.refused_bands;
-        if self.reason.is_none() {
-            self.reason = other.reason;
-        }
-    }
-
     pub(crate) fn message(&self, label: impl std::fmt::Display) -> Option<String> {
         let reason = self.reason.as_deref()?;
         Some(format!(

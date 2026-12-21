@@ -26,6 +26,8 @@ serde_json = { workspace = true }
 # Catches an Objective-C exception in event handling (src/events.rs); already
 # in the build through tao, with this feature on.
 [target.'cfg(target_os = "macos")'.dependencies]
+# The window and the CLI must start the same launchd job, including a headless login.
+edit-cli = { path = "../edit-cli" }
 objc2 = { version = "0.6", features = ["exception"] }
 # The native preview (src/preview.rs): the engine draws the edit into a layer under the page.
 edit-engine = { path = "../edit-engine" }

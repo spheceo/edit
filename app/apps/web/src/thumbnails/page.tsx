@@ -6,6 +6,7 @@
 // sliders; every change is asked of Claude. Pictures dropped or pasted
 // anywhere go to Claude with the next message.
 
+import { machinePath } from "../lib/devices";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, MessageSquare } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -20,7 +21,7 @@ import { Draft, Pin, PIN_CURSOR } from "../components/CommentPins";
 import { Button, cx, IconButton, spring } from "../components/ui";
 import { conversationEntries, thumbActivity } from "../lib/agentTurns";
 import { copyImage, saveFile } from "../lib/files";
-import { useAccount } from "../lib/account";
+import { useAccount, workKey } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
 import { sourceUrl, thumbnailsApi, working, type Design, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
@@ -40,7 +41,7 @@ function addFonts(): void {
     ["Arabic-font-2013", "Arabic-font-2013.ttf"],
     ["ITC Avant Garde Gothic", "ITCAvantGardeGothic-Bold.otf"],
   ] as const) {
-    const face = new FontFace(family, `url("/api/thumbnails/fonts/${encodeURIComponent(file)}")`, { weight: "100 900" });
+    const face = new FontFace(family, `url("${machinePath("/api/thumbnails/fonts/" + encodeURIComponent(file))}")`, { weight: "100 900" });
     void face.load().then((loaded) => document.fonts.add(loaded), () => {});
   }
 }
@@ -799,7 +800,7 @@ function Chat({ id, thumb, upload, viewing, onSending, onAsked }: { id: string; 
         files,
         model: { name: "Opus 5.5" },
         placeholder: "Ask for a thumbnail, or a change…",
-        draft: `thumbnails.chat-draft.${id}`,
+        draft: workKey(`thumbnails.chat-draft.${id}`),
         thinking: quiet ? `On ${thumb.run?.holder}` : undefined,
         empty: <Empty title="Make a thumbnail with Claude" detail="Drop in a frame or a thumbnail and say what you want: “clean this base and put the REC overlay on”, “three versions of the mom at the door”, “add ‘he abused me’ in a black box”, “a touch brighter”." />,
       }}

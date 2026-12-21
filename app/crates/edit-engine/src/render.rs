@@ -6389,6 +6389,81 @@ mod tests {
         }
     }
 
+    fn export_cuts(
+        project: &Project,
+        options: &ExportOptions,
+        cache: &Path,
+        output: PathBuf,
+    ) -> PathBuf {
+        let plan = export_plan(project, options).unwrap();
+        export_file(
+            project,
+            options,
+            &plan,
+            &output,
+            cache,
+            &HashMap::new(),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        output
+    }
+
+    // Four tests start with exactly the same 3,000-frame export. Overlapping tests can read
+    // one real export and its source media. Each test gets a private copy of the chunk cache.
+    // A test that damages the output file itself makes its own export, as before.
+    struct FirstExport {
+        dir: PathBuf,
+        red: PathBuf,
+        blue: PathBuf,
+        output: PathBuf,
+    }
+
+    impl Drop for FirstExport {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    fn first_export(cache: &Path) -> Arc<FirstExport> {
+        use std::sync::Weak;
+        // Only readers keep this fixture alive, so it is removed even when running a single test.
+        static LAST: Mutex<Weak<FirstExport>> = Mutex::new(Weak::new());
+        let mut last = LAST.lock();
+        let first = last.upgrade().unwrap_or_else(|| {
+            let dir = temp_dir("first-export");
+            let red = source(&dir, "red.mp4", "red", 0.5);
+            let blue = source(&dir, "blue.mp4", "blue", 1.0);
+            let options = ExportOptions::default();
+            let project = cuts(&red, &blue, &[], 0);
+            let output = export_cuts(&project, &options, &dir.join("cache"), dir.join("one.mp4"));
+            let made = Arc::new(FirstExport {
+                dir,
+                red,
+                blue,
+                output,
+            });
+            *last = Arc::downgrade(&made);
+            made
+        });
+        drop(last);
+        fn copy_cache(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_cache(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        copy_cache(&first.dir.join("cache"), cache);
+        first
+    }
+
     /// A re-export whose copies out of the last export come out wrong (Nov 2,
     /// JJ's Mom Secretly v2: the join had 105 frames too many, twice) tries
     /// again rendering those chunks, not copying them again, and stays a
@@ -6400,22 +6475,8 @@ mod tests {
         let blue = source(&dir, "blue.mp4", "blue", 1.0);
         let options = ExportOptions::default();
         let cache = dir.join("cache");
-        let run = |project: &Project, name: &str| {
-            let plan = export_plan(project, &options).unwrap();
-            let output = dir.join(name);
-            export_file(
-                project,
-                &options,
-                &plan,
-                &output,
-                &cache,
-                &HashMap::new(),
-                &AtomicBool::new(false),
-                |_| {},
-            )
-            .unwrap();
-            output
-        };
+        let run =
+            |project: &Project, name: &str| export_cuts(project, &options, &cache, dir.join(name));
         let one = run(&cuts(&red, &blue, &[], 0), "one.mp4");
         // The last export spoilt where its manifest can't tell: the same size and time.
         let modified = std::fs::metadata(&one).unwrap().modified().unwrap();
@@ -6447,28 +6508,9 @@ mod tests {
     #[test]
     fn a_kept_chunk_short_of_its_frames_is_rendered_again() {
         let dir = temp_dir("chunks-kept-short");
-        let red = source(&dir, "red.mp4", "red", 0.5);
-        let blue = source(&dir, "blue.mp4", "blue", 1.0);
-        let options = ExportOptions::default();
         let cache = dir.join("cache");
-        let project = cuts(&red, &blue, &[], 0);
-        let run = |name: &str| {
-            let plan = export_plan(&project, &options).unwrap();
-            let output = dir.join(name);
-            export_file(
-                &project,
-                &options,
-                &plan,
-                &output,
-                &cache,
-                &HashMap::new(),
-                &AtomicBool::new(false),
-                |_| {},
-            )
-            .unwrap();
-            output
-        };
-        let one = run("one.mp4");
+        let first = first_export(&cache);
+        let one = first.output.clone();
         let made = manifest(&cache);
         assert!(made.chunks.len() >= 2, "{:?}", made.chunks);
         // The second chunk's file as a stopped run would have kept it, but a
@@ -6491,7 +6533,9 @@ mod tests {
         );
         // Nothing to copy from the last export: every chunk is rendered or kept.
         std::fs::remove_file(folder.join("manifest-v1.json")).unwrap();
-        let two = run("two.mp4");
+        let options = ExportOptions::default();
+        let project = cuts(&first.red, &first.blue, &[], 0);
+        let two = export_cuts(&project, &options, &cache, dir.join("two.mp4"));
         assert_eq!(
             manifest(&cache).output,
             two,
@@ -6535,24 +6579,9 @@ mod tests {
     fn a_join_off_by_frames_names_the_piece_that_is() {
         use crate::chunks::Piece;
         let dir = temp_dir("chunks-pieces-off");
-        let red = source(&dir, "red.mp4", "red", 0.5);
-        let blue = source(&dir, "blue.mp4", "blue", 1.0);
-        let options = ExportOptions::default();
         let cache = dir.join("cache");
-        let project = cuts(&red, &blue, &[], 0);
-        let plan = export_plan(&project, &options).unwrap();
-        let one = dir.join("one.mp4");
-        export_file(
-            &project,
-            &options,
-            &plan,
-            &one,
-            &cache,
-            &HashMap::new(),
-            &AtomicBool::new(false),
-            |_| {},
-        )
-        .unwrap();
+        let first = first_export(&cache);
+        let one = first.output.clone();
         let made = manifest(&cache);
         assert!(made.chunks.len() >= 3, "{:?}", made.chunks);
         let old = crate::chunks::old_file(&one).unwrap();
@@ -6868,27 +6897,9 @@ mod tests {
         // A Vertical export is chunked too now (framed on the GPU): in a folder of its own, it
         // left the record the next full-size re-export copies its chunks from as it was.
         let dir = temp_dir("vertical-chunks");
-        let red = source(&dir, "red.mp4", "red", 0.5);
-        let blue = source(&dir, "blue.mp4", "blue", 1.0);
         let cache = dir.join("cache");
-        let project = cuts(&red, &blue, &[], 0);
-        let run = |options: &ExportOptions, name: &str| {
-            let plan = export_plan(&project, options).unwrap();
-            let output = dir.join(name);
-            export_file(
-                &project,
-                options,
-                &plan,
-                &output,
-                &cache,
-                &HashMap::new(),
-                &AtomicBool::new(false),
-                |_| {},
-            )
-            .unwrap();
-            output
-        };
-        let full = run(&ExportOptions::default(), "full.mp4");
+        let first = first_export(&cache);
+        let full = first.output.clone();
         let made = manifest(&cache);
         assert_eq!(made.output, full);
         let vertical = ExportOptions {
@@ -6896,7 +6907,8 @@ mod tests {
             size: Some(180),
             ..ExportOptions::default()
         };
-        run(&vertical, "vertical.mp4");
+        let project = cuts(&first.red, &first.blue, &[], 0);
+        export_cuts(&project, &vertical, &cache, dir.join("vertical.mp4"));
         let kept = manifest(&cache);
         assert_eq!(
             kept.output, full,
@@ -6913,28 +6925,14 @@ mod tests {
     #[test]
     fn a_re_export_redoes_only_the_chunks_that_changed() {
         let dir = temp_dir("chunks");
-        let red = source(&dir, "red.mp4", "red", 0.5);
-        let blue = source(&dir, "blue.mp4", "blue", 1.0);
-        let options = ExportOptions::default();
         let cache = dir.join("cache");
-        let run = |project: &Project, name: &str| {
-            let plan = export_plan(project, &options).unwrap();
-            let output = dir.join(name);
-            export_file(
-                project,
-                &options,
-                &plan,
-                &output,
-                &cache,
-                &HashMap::new(),
-                &AtomicBool::new(false),
-                |_| {},
-            )
-            .unwrap();
-            output
-        };
-        let first = cuts(&red, &blue, &[], 0);
-        let one = run(&first, "one.mp4");
+        let first = first_export(&cache);
+        let red = &first.red;
+        let blue = &first.blue;
+        let options = ExportOptions::default();
+        let run =
+            |project: &Project, name: &str| export_cuts(project, &options, &cache, dir.join(name));
+        let one = first.output.clone();
         let made = manifest(&cache);
         assert!(made.chunks.len() >= 2, "{:?}", made.chunks);
         assert_eq!(made.output, one);
@@ -6942,7 +6940,7 @@ mod tests {
         // Clip 96 (frames 2880 to 2909) turns blue: the chunk it's in is new,
         // and every chunk that ends before it is copied as it was. (A chunk
         // may or may not end on its first frame now: content decides.)
-        let changed = cuts(&red, &blue, &[96], 0);
+        let changed = cuts(red, blue, &[96], 0);
         let two = run(&changed, "two.mp4");
         let again = manifest(&cache);
         assert_eq!(again.output, two);
@@ -7012,7 +7010,7 @@ mod tests {
         let removed = again.chunks[0].frames;
         assert_eq!(removed % 30, 0);
         let skipped = removed / 30;
-        let trimmed = cuts(&red, &blue, &[96], skipped);
+        let trimmed = cuts(red, blue, &[96], skipped);
         let three = run(&trimmed, "three.mp4");
         let last = manifest(&cache);
         assert!(

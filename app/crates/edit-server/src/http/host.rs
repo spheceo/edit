@@ -115,8 +115,13 @@ pub async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) ->
             allowed.push(host);
         }
     }
-    // The effects' files (effects/mod.rs): their addresses hold a key made anew each start, told only to Edit's page.
-    let keys = Some(app.effects.base());
+    // A local scene's key lasts for this run. For a remote scene, the dedicated GET
+    // handler checks the ticket for one folder and rechecks the signed-in owner.
+    let keys = if method == Method::GET && path.starts_with(crate::routes::devices::PREVIEWS) {
+        Some(crate::routes::devices::PREVIEWS)
+    } else {
+        Some(app.effects.base())
+    };
     let mut response = if let Some(refused) = check_host(&method, &path, &headers, &allowed, keys) {
         refused
     } else if let Some(preflight) = sibling_preflight(&method, &path, &headers) {

@@ -9,6 +9,7 @@
 // turns them back on after a "Don't Allow" (`permission`, `turnOn`, `sendTest`).
 
 import { iconUrl, useAppIcon } from "./appIcon";
+import { pageOn, selected, selection, switchMachine } from "./devices";
 import { navigate, onPath } from "./route";
 import { sendEvent, useEditor } from "./store";
 
@@ -39,9 +40,14 @@ const insecure = (): boolean => !inEditApp() && typeof window.isSecureContext ==
 /** Whether this page may show the system's notifications itself. */
 const mayShow = (): boolean => !inEditApp() && !insecure() && typeof Notification !== "undefined" && Notification.permission === "granted";
 
-/** Where this page is and whether it's in front, as the server takes it (`app`: Edit.app's own window). */
+/** Only a window on the same Mac takes notices through the server's native poll.
+ * A remote Mac takes them over the page socket and posts them in its own Notification Center. */
 export function attention(): { type: "attention"; focused: boolean; path: string; system: boolean; app: boolean } {
-  return { type: "attention", focused: document.visibilityState === "visible" && document.hasFocus(), path: location.pathname, system: mayShow(), app: inEditApp() };
+  const app = inEditApp();
+  return {
+    type: "attention", focused: document.visibilityState === "visible" && document.hasFocus(), path: location.pathname,
+    system: mayShow() || (app && selected !== null), app: app && selected === null,
+  };
 }
 
 /**
@@ -88,7 +94,7 @@ export async function turnOn(): Promise<TurnedOn> {
     window.dispatchEvent(new Event("edit:attention"));
     return { now: await permission(), then: "done" };
   }
-  if (Notification.permission === "denied" && inLinuxWindow()) {
+  if (Notification.permission === "denied" && selected === null && inLinuxWindow()) {
     const answer = (await fetch("/api/notifications/reopen", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: location.pathname }) })
       .then((response) => response.json())
       .catch(() => ({}))) as { reopening?: unknown };
@@ -101,7 +107,7 @@ export async function turnOn(): Promise<TurnedOn> {
 export async function sendTest(): Promise<boolean> {
   const calls = windowCalls();
   if (calls !== null) {
-    await calls("notices_test", { path: location.pathname });
+    await calls("notices_test", { path: pageOn(location.pathname) });
     return true;
   }
   return await show("system", { key: "test", title: "Notifications are on", body: "This is how Edit tells you a draft, a revision or a share is done.", path: location.pathname });
@@ -130,7 +136,17 @@ async function show(how: unknown, notice: Notice): Promise<boolean> {
     useEditor.getState().toast(`${notice.title} · ${notice.body}`, "agent", { label: "Open", run: () => navigate(notice.path) });
     return true;
   }
-  if (how !== "system" || !mayShow()) return false;
+  if (how !== "system") return false;
+  const calls = selected !== null && windowCalls();
+  if (calls) {
+    try {
+      await calls("notices_post", { notice: { ...notice, path: pageOn(notice.path) } });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (!mayShow()) return false;
   // Each its own tag: one tagged as another still in the list replaces it without a sound or a banner, so a project's
   // second "Changes are done", or a second test, seemed never to come (Nov 16).
   const options = { body: notice.body, tag: `${notice.key}:${Date.now()}`, icon: iconUrl(useAppIcon.getState().style, "180") };
@@ -138,7 +154,7 @@ async function show(how: unknown, notice: Notice): Promise<boolean> {
   const registration = await noticesWorker().catch(() => null);
   if (registration !== null) {
     try {
-      await registration.showNotification(notice.title, { ...options, data: { path: notice.path } });
+      await registration.showNotification(notice.title, { ...options, data: { path: pageOn(notice.path) } });
       return true;
     } catch {
       // Shown from the page below instead.
@@ -180,7 +196,11 @@ export function watchNotices(): () => void {
   // Edit.app's window: its notification was clicked.
   const opened = (event: Event) => {
     const path = (event as CustomEvent<unknown>).detail;
-    if (typeof path === "string" && path.startsWith("/")) open(path);
+    if (typeof path !== "string" || !/^\/(?![\\/])/u.test(path)) return;
+    const url = new URL(path, location.origin);
+    const machine = selection(url.search);
+    if (machine !== selected) switchMachine(machine, path);
+    else open(path);
   };
   // A browser asks once whether Edit may notify, on a click (it won't ask otherwise).
   const ask = () => {

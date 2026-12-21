@@ -12,7 +12,7 @@ node_modules/
 .DS_Store
 
 # Local caches (Wrangler's holds Cloudflare account details)
-/app/apps/relay/.wrangler/
+.wrangler/
 /app/apps/relay/.dev.vars
 *.tsbuildinfo
 

@@ -38,15 +38,9 @@ defaults:
 
 jobs:
   check:
-    # The Mac's parts and the TypeScript that's the same anywhere, side by side, on as few Macs as can be (GitHub gives
-    # five at a time, the release's build and engine-cache.yml use them too). Edit's server is compiled once, by
-    # `server`: its tests and the window's (`just check-server tests`), then acceptance with that very build. Its own
-    # unit tests compile it a second way (cfg(test)), so they're `server-unit`, beside it. Dec 17: the server was
-    # compiled five times a Check, by two halves of its tests, its unit tests, acceptance and the window's tests in
-    # `rust`, ~16 minutes each, and Check took 55 minutes with the Macs queued. The web app (`ts`: the generated
-    # types, its typecheck, tests and lint) is on a Linux runner. The Mac's other Rust (`just check-rust`) is the
-    # `rust` job below. Linux's own parts run only for a stable release (`parts: linux`, release.yml; Sphe, Nov 11).
-    # Nightlies build Linux too since Nov 30 but aren't held on these: the build's smoke test starts the Linux server.
+    # Every push checks native code on the Mac and the web app on Linux. Vitest splits the
+    # files across two machines. Stable releases call this again for the Linux native code.
+    # The Mac server starts its own tests as soon as it compiles, independently of the engine.
     strategy:
       fail-fast: false
       matrix:
@@ -54,59 +48,64 @@ jobs:
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"rust"},
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"server"},
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"server-unit"}]' || '[
-          {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server"},
+          {"os":"macos-latest","target":"aarch64-apple-darwin","part":"rust"},
           {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server-unit"},
-          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"ts"}]') }}
-    name: check (${{ matrix.os }}, ${{ matrix.part }})
+          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"ts","shard":"1/2"},
+          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"ts","shard":"2/2","name":"ts-2"}]') }}
+    name: check (${{ matrix.os }}, ${{ matrix.name || matrix.part }})
     runs-on: ${{ matrix.os }}
     # A hang fails the run, not the release waiting on it (Dec 17: a server test hung 70 minutes and nightly-144
     # took 2 h 13 min; scripts/watch-tests.sh now stops one in 8). The slowest that passed took 46 minutes (Dec 16).
     timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # A Rust part passed already for these very sources on this Rust (stable's release, by its manifest's hash):
-      # the tests can't say anything new, so they're skipped (Nov 16: most commits change no Rust). Beside crates/,
-      # the files the Rust builds in or its tests read. `server`'s also keeps the server it built, so acceptance on a
-      # commit that changes no Rust starts from it, not from 16 minutes of compiling.
-      - id: stable
-        if: matrix.part != 'ts'
-        run: echo "sha=$(curl -fsS --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - id: key
-        if: matrix.part != 'ts'
-        run: echo "key=${{ matrix.part }}-passed-${{ matrix.target }}-${{ steps.stable.outputs.sha }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/assets/**', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/scripts/watch-tests.sh', 'app/clippy.toml', 'app/Justfile') }}" >> "$GITHUB_OUTPUT"
+    steps: &checks
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: keys
+        run: |
+          scripts/ci-keys.sh ${{ matrix.part != 'ts' && matrix.target || '' }} >> "$GITHUB_OUTPUT"
+          echo "graph=${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          # Spread the large compiler snapshots over different pushes so they don't evict
+          # several GB of still-useful dependencies at once.
+          case "${{ matrix.part }}" in
+            server-unit) offset=7 ;;
+            rust) offset=14 ;;
+            *) offset=0 ;;
+          esac
+          echo "generation=$(((GITHUB_RUN_NUMBER + offset) / 20))" >> "$GITHUB_OUTPUT"
+          # PRs can read main's caches. Writing gigabytes under each PR or stable tag evicts main's builds.
+          echo "save=${{ github.event_name == 'push' && github.ref_type == 'branch' }}" >> "$GITHUB_OUTPUT"
+      # Only reuse passes on the same target, Rust release and inputs. The server pass includes the
+      # executable acceptance runs against, even when only the UI changed.
       - id: passed
         if: matrix.part != 'ts'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: |
-            app/.rust-passed
-            app/.server-bin
-          key: ${{ steps.key.outputs.key }}
-      - id: acceptance
-        run: echo "runs=${{ matrix.part == 'server' && runner.os == 'macOS' }}" >> "$GITHUB_OUTPUT"
-      # The web app (and acceptance's UI) needs the WASM preview engine (gitignored, built
-      # from Rust): engine-cache.yml's copy when there is one, else built.
+          path: app/.server-bin
+          key: ${{ matrix.part }}-passed-${{ steps.keys.outputs.rust }}
+      - id: engine
+        if: matrix.part == 'rust' && steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/.engine-passed
+          key: ${{ steps.keys.outputs.engine }}
+      # The browser preview is shared by web tests, acceptance and packaging.
       - id: wasm
-        if: steps.acceptance.outputs.runs == 'true' || matrix.part == 'ts'
+        if: matrix.part == 'ts'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/apps/web/src/engine/pkg
-          key: wasm-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/scripts/build-wasm.sh') }}
-      # The TS types generated from the Rust matched what's committed for these very Rust sources and types before:
-      # regenerating them (a Rust build, 48 s, and setting Rust up for it, ~45 s) can't say anything new.
-      - id: recipe
-        if: matrix.part == 'ts'
-        run: echo "hash=$(sed -n -e '/^types:/,/^$/p' -e '/^types-committed:/,/^$/p' Justfile | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          key: ${{ steps.keys.outputs.wasm }}
       - id: types
-        if: matrix.part == 'ts'
+        if: matrix.shard == '1/2'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/.types-matched
-          key: types-matched-${{ steps.recipe.outputs.hash }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/packages/edit-types/**', '!app/packages/edit-types/node_modules/**') }}
+          key: ${{ steps.keys.outputs.types }}
       # Rust only where something is compiled: a Rust part that didn't pass already, the TypeScript's generated
       # types (`just types`) when they're to be made again, or a WASM engine the cache above didn't have.
       - id: rust
-        run: echo "needed=${{ (matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true') || (matrix.part == 'ts' && steps.types.outputs.cache-hit != 'true') || ((steps.acceptance.outputs.runs == 'true' || matrix.part == 'ts') && steps.wasm.outputs.cache-hit != 'true') }}" >> "$GITHUB_OUTPUT"
+        run: echo "needed=${{ (matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true') || (matrix.shard == '1/2' && steps.types.outputs.cache-hit != 'true') || (matrix.part == 'ts' && steps.wasm.outputs.cache-hit != 'true') }}" >> "$GITHUB_OUTPUT"
       - if: steps.rust.outputs.needed == 'true'
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -116,13 +115,35 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: app
-          # Three caches: the Rust part's (clippy and the tests), the server's (its tests, its unit tests and
-          # acceptance's build), and the web app's (the types and the WASM engine).
-          key: ${{ matrix.part == 'rust' && 'rust' || (matrix.part == 'ts' && 'app' || 'server') }}
-      - if: (steps.acceptance.outputs.runs == 'true' || matrix.part == 'ts') && steps.wasm.outputs.cache-hit != 'true'
+          save-if: ${{ steps.keys.outputs.save == 'true' && matrix.shard != '2/2' }}
+          # shared-key replaces both the job name and key. Keep the part in it. The unit build
+          # lacks the window dependencies, so it must never fill the server's cache first.
+          shared-key: ${{ matrix.part == 'server' && 'server-window' || (matrix.part == 'ts' && 'bindings' || matrix.part) }}-check
+      # Keep the compiler's work for the two server builds and Clippy. Start with the most recent
+      # snapshot, then refresh it every 20 runs. Never refreshing repeats every change since the
+      # first build. Saving several GB per push would evict the dependencies. Cargo still runs.
+      - id: incremental
+        if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/target/debug/incremental/edit_server-*
+          key: incremental-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ steps.keys.outputs.graph }}-${{ steps.keys.outputs.generation }}
+          restore-keys: incremental-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ steps.keys.outputs.graph }}
+      # The optimised engine, command and integration suite change less often. Keep their compiler
+      # state separately, including the engine's test build on days when the engine changes.
+      - id: workspace
+        if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true' && steps.engine.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            app/target/debug/incremental/edit_*-*
+            !app/target/debug/incremental/edit_server-*
+            app/target/debug/incremental/ci_suites-*
+          key: workspace-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ steps.keys.outputs.graph }}
+      - if: matrix.part == 'ts' && steps.wasm.outputs.cache-hit != 'true'
         run: scripts/build-wasm.sh
       # Pinned, as in release.yml: what Edit is built and checked with.
-      - if: steps.passed.outputs.cache-hit != 'true' || steps.acceptance.outputs.runs == 'true'
+      - if: steps.passed.outputs.cache-hit != 'true'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.0
@@ -131,119 +152,150 @@ jobs:
       # cached folder so a Check installs nothing from a package mirror (Nov
       # 11: apt's mirror stopped resolving and failed six Checks in a row).
       - id: image
-        run: echo "version=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
-      - if: steps.passed.outputs.cache-hit != 'true' || steps.acceptance.outputs.runs == 'true'
+        run: |
+          echo "version=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "tools=ci-${{ matrix.part == 'ts' && 'just' || 'tools' }}-${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+      - if: steps.passed.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/ci-tools
-          key: ci-tools-${{ matrix.target }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh') }}
-          restore-keys: ci-tools-${{ matrix.target }}-
+          key: ${{ steps.image.outputs.tools }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh') }}
+          restore-keys: ${{ steps.image.outputs.tools }}-
       - name: Tools
-        if: steps.passed.outputs.cache-hit != 'true' || steps.acceptance.outputs.runs == 'true'
+        if: steps.passed.outputs.cache-hit != 'true'
         run: |
-          scripts/ci-tools.sh ${{ matrix.target }} ci-tools
+          scripts/ci-tools.sh ${{ matrix.target }} ci-tools ${{ matrix.part }}
           echo "$PWD/ci-tools/bin" >> "$GITHUB_PATH"
       # The window (crates/edit-window: clippy's workspace, and its tests in `server`) builds on Linux against WebKitGTK.
       - name: WebKitGTK
         if: runner.os == 'Linux' && (matrix.part == 'rust' || matrix.part == 'server') && steps.passed.outputs.cache-hit != 'true'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libxdo-dev
       - name: Dependencies
-        if: matrix.part == 'ts' || steps.acceptance.outputs.runs == 'true'
+        if: matrix.part == 'ts'
         run: bun install --frozen-lockfile
       # A test program that runs past 8 minutes is stopped with its threads' stacks (scripts/watch-tests.sh).
       - name: Check
         if: matrix.part == 'ts' || steps.passed.outputs.cache-hit != 'true'
+        env:
+          CARGO_INCREMENTAL: ${{ matrix.part == 'ts' && '0' || '1' }}
         run: |
+          set -euo pipefail
           case "${{ matrix.part }}" in
-            rust) scripts/watch-tests.sh just check-rust ;;
+            rust)
+              if [ "${{ steps.engine.outputs.cache-hit }}" = true ]; then
+                just check-lints
+              else
+                # Cargo serialises the builds. Once the engine tests start, Clippy can use the
+                # build directory while those tests render. Wait for both even when one fails.
+                scripts/watch-tests.sh just check-engine &
+                engine=$!
+                lint=0
+                just check-lints || lint=$?
+                wait "$engine"
+                if [ "$lint" -ne 0 ]; then exit "$lint"; fi
+                touch .engine-passed
+              fi ;;
             server)
-              scripts/watch-tests.sh just check-server tests
-              mkdir -p .server-bin && cp "${CARGO_TARGET_DIR:-target}/debug/edit-server" .server-bin/ ;;
+              if [ "$RUNNER_OS" = macOS ]; then
+                scripts/watch-tests.sh just check-server prepare
+                mkdir -p .server-bin
+                zstd -q -1 target/debug/edit-server -o .server-bin/edit-server.zst
+              else
+                scripts/watch-tests.sh just check-server ci
+              fi ;;
             server-unit) scripts/watch-tests.sh just check-server unit ;;
             ts)
-              if [ "${{ steps.types.outputs.cache-hit }}" != true ]; then just types-committed && touch .types-matched; fi
-              just check-web && just lint ;;
+              if [ "${{ matrix.shard }}" = 1/2 ]; then
+                if [ "${{ steps.types.outputs.cache-hit }}" != true ]; then
+                  just types-committed
+                  touch .types-matched
+                fi
+                bun run --cwd apps/web typecheck
+                just lint
+              fi
+              bun run --cwd apps/web test --shard="${{ matrix.shard }}" ;;
           esac
-          if [ "${{ matrix.part }}" != ts ]; then touch .rust-passed; fi
-      # Saved as soon as the tests pass, not at the job's end: acceptance failing after it (a flake) doesn't throw
-      # away a server that passed its tests, and its rerun starts from it.
-      - if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true'
+          if [ "${{ matrix.part }}" != ts ]; then
+            mkdir -p .server-bin
+            touch .server-bin/passed
+          fi
+      # The Mac server only earns a reusable pass after the integration jobs and acceptance finish.
+      - if: matrix.part != 'ts' && (matrix.part != 'server' || runner.os != 'macOS') && steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/.server-bin
+          key: ${{ matrix.part }}-passed-${{ steps.keys.outputs.rust }}
+      - if: steps.keys.outputs.save == 'true' && steps.incremental.outputs.cache-primary-key && steps.incremental.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/target/debug/incremental/edit_server-*
+          key: ${{ steps.incremental.outputs.cache-primary-key }}
+      - if: steps.keys.outputs.save == 'true' && steps.workspace.outputs.cache-primary-key && steps.workspace.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
-            app/.rust-passed
-            app/.server-bin
-          key: ${{ steps.key.outputs.key }}
-      # Acceptance on the Mac (Nov 8 audit, item I; scripts/acceptance.ts): the server from this commit (the debug
-      # build its tests just ran on, or the one kept for these Rust sources) serving the UI built here, a fixture
-      # project made with FFmpeg, the editor opened in headless Chrome (first frame, play, scrub, full screen, no
-      # decode error) and Home's layout at two widths. What a virtual Mac can't do is skipped and said in the run's
-      # summary. Run a second time when the first fails: the virtual Mac's player sometimes doesn't start (Dec 17:
-      # "play 3 s: the playhead didn't move", then passed), and a real break fails both.
-      - name: The UI, for acceptance
-        if: steps.acceptance.outputs.runs == 'true'
-        timeout-minutes: 10
-        run: bun run --cwd apps/web build
-      - name: Acceptance
-        if: steps.acceptance.outputs.runs == 'true'
-        timeout-minutes: 16
-        env:
-          OUT: ${{ runner.temp }}/acceptance
-          EDIT_BIN: ${{ github.workspace }}/app/.server-bin/edit-server
-        run: |
-          bun scripts/acceptance.ts && exit 0
-          echo "::warning::Acceptance failed once: running it again"
-          bun scripts/acceptance.ts
-      - if: failure() && steps.acceptance.outputs.runs == 'true'
+            app/target/debug/incremental/edit_*-*
+            !app/target/debug/incremental/edit_server-*
+            app/target/debug/incremental/ci_suites-*
+          key: ${{ steps.workspace.outputs.cache-primary-key }}
+      # Hand only the binaries to the Macs that need them. Attempt numbers keep a rerun from
+      # picking up a previous build and still let a single failed worker use its producer's files.
+      - if: matrix.part == 'server' && runner.os == 'macOS' && steps.passed.outputs.cache-hit != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: acceptance
-          path: ${{ runner.temp }}/acceptance
-          if-no-files-found: ignore
-
-  # Whether the Mac's Rust part (fmt, clippy, the tests but the server's) has anything to say: not when these very
-  # Rust sources passed it already on today's stable Rust (its release manifest's hash), which a marker in the cache
-  # says, saved only by a pass. Most commits change no Rust (Nov 16: 3-4 minutes of every Check). Looked up on Linux,
-  # so no Mac runner is held for it.
-  rust-passed:
-    if: inputs.parts != 'linux'
-    runs-on: ubuntu-24.04
-    outputs:
-      key: ${{ steps.key.outputs.key }}
-      passed: ${{ steps.passed.outputs.cache-hit }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # Of the Justfile, only what says what the Rust part runs: a recipe changed elsewhere in it (Nov 16) ran 12 minutes of cold Rust.
-      - id: key
-        run: |
-          recipe="$(sed -n -e '/^rust_crates :=/p' -e '/^check-rust:/,/^$/p' Justfile | shasum -a 256 | cut -c1-16)"
-          echo "key=rust-passed-aarch64-apple-darwin-$(curl -fsS --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 | cut -c1-16)-$recipe-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/assets/**', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/clippy.toml') }}" >> "$GITHUB_OUTPUT"
-      - id: passed
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+          name: suites-${{ github.run_attempt }}
+          path: app/target/ci_suites-*.zst
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - if: matrix.part == 'server' && runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          path: app/.rust-passed
-          key: ${{ steps.key.outputs.key }}
-          lookup-only: true
+          name: server-${{ github.run_attempt }}
+          path: app/.server-bin/edit-server.zst
+          include-hidden-files: true
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
 
-  rust:
-    needs: rust-passed
-    if: inputs.parts != 'linux' && needs.rust-passed.outputs.passed != 'true'
-    name: check (macos-latest, rust)
+  build-server:
+    if: inputs.parts != 'linux'
+    name: check (${{ matrix.os }}, server-build)
     runs-on: macos-latest
     timeout-minutes: 75
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            part: server
+            shard: ""
+    outputs:
+      cached: ${{ steps.passed.outputs.cache-hit }}
+      key: ${{ steps.passed.outputs.cache-primary-key }}
+      wasm: ${{ steps.keys.outputs.wasm }}
+      attempt: ${{ steps.keys.outputs.attempt }}
+    steps: *checks
+
+  mac:
+    needs: build-server
+    name: check (macos-latest, ${{ matrix.part == 'acceptance' && 'acceptance' || format('server-{0}', matrix.part) }})
+    runs-on: macos-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        # Always exercise the actual UI and server. Reuse only fully tested server builds.
+        part: ${{ fromJSON(needs.build-server.outputs.cached == 'true' && '["acceptance"]' || '["acceptance","1","2","3"]') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: aarch64-apple-darwin, wasm32-unknown-unknown
-          components: rustfmt, clippy
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: app
-          key: rust
+      - *checkout
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ matrix.part == 'acceptance' && 'server' || 'suites' }}-${{ needs.build-server.outputs.attempt }}
+          path: app/target
       - id: image
         run: echo "version=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -255,9 +307,91 @@ jobs:
         run: |
           scripts/ci-tools.sh aarch64-apple-darwin ci-tools
           echo "$PWD/ci-tools/bin" >> "$GITHUB_PATH"
-      - name: Check
-        run: scripts/watch-tests.sh just check-rust && touch .rust-passed
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+          bun install --frozen-lockfile
+      # Video frame seeks run in the same WebKit helper we ship. Rebuilding it on demand in the
+      # middle of the test takes longer than the seeks, and different suites can race to build it.
+      - if: matrix.part != 'acceptance'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: app/.rust-passed
-          key: ${{ needs.rust-passed.outputs.key }}
+          path: app/webkit
+          key: webkit-aarch64-apple-darwin-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/edit-webkit*','app/scripts/build-webkit.sh') }}
+      - name: Server integration tests
+        if: matrix.part != 'acceptance'
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug/deps target/tmp
+          if [ ! -x webkit/edit-webkit ]; then scripts/build-webkit.sh webkit/edit-webkit; fi
+          cp webkit/edit-webkit target/debug/deps/
+          file=(target/ci_suites-*.zst)
+          program="$PWD/target/debug/deps/$(basename "${file[0]}" .zst)"
+          zstd -dq "${file[0]}" -o "$program"
+          chmod +x "$program"
+          # One matrix entry is acceptance. Split every test over all the others.
+          scripts/watch-tests.sh bun scripts/server-tests.ts --shard "${{ matrix.part }}" "$((${{ strategy.job-total }} - 1))" "$program"
+      - id: wasm
+        if: matrix.part == 'acceptance'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/apps/web/src/engine/pkg
+          key: ${{ needs.build-server.outputs.wasm }}
+      - if: matrix.part == 'acceptance' && steps.wasm.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - if: matrix.part == 'acceptance' && steps.wasm.outputs.cache-hit != 'true'
+        run: scripts/build-wasm.sh
+      - if: matrix.part == 'acceptance'
+        run: |
+          test "${{ needs.build-server.outputs.cached }}" = true || test "${{ strategy.job-total }}" -gt 1
+          mkdir -p .server-bin
+          zstd -dq target/edit-server.zst -o .server-bin/edit-server
+          chmod +x .server-bin/edit-server
+
+      # Acceptance on the Mac (Nov 8 audit, item I; scripts/acceptance.ts): the server from this commit (the debug
+      # build its tests just ran on, or the one kept for these Rust sources) serving the UI built here, a fixture
+      # project made with FFmpeg, the editor opened in headless Chrome (first frame, play, scrub, full screen, no
+      # decode error) and Home's layout at two widths. What a virtual Mac can't do is skipped and said in the run's
+      # summary. Run a second time when the first fails: the virtual Mac's player sometimes doesn't start (Dec 17:
+      # "play 3 s: the playhead didn't move", then passed), and a real break fails both.
+      - name: The UI, for acceptance
+        if: matrix.part == 'acceptance'
+        timeout-minutes: 10
+        run: bun run --cwd apps/web build
+      - name: Acceptance
+        if: matrix.part == 'acceptance'
+        timeout-minutes: 16
+        env:
+          OUT: ${{ runner.temp }}/acceptance
+          EDIT_BIN: ${{ github.workspace }}/app/.server-bin/edit-server
+        run: |
+          bun scripts/acceptance.ts && exit 0
+          echo "::warning::Acceptance failed once: running it again"
+          bun scripts/acceptance.ts
+      - if: failure() && matrix.part == 'acceptance'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: acceptance
+          path: ${{ runner.temp }}/acceptance
+          if-no-files-found: ignore
+
+  server:
+    # A server is reusable only once every part of the Mac matrix passed. A failed or
+    # cancelled worker skips this job and the publish gate requires it by name.
+    needs: [build-server, mac]
+    name: check (macos-latest, server)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - if: needs.build-server.outputs.cached != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: server-${{ needs.build-server.outputs.attempt }}
+          path: app/.server-bin
+      - if: needs.build-server.outputs.cached != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/.server-bin
+          key: ${{ needs.build-server.outputs.key }}
+      - name: Confirm the Mac checks
+        working-directory: .
+        run: test "${{ needs.mac.result }}" = success && test "${{ needs.build-server.result }}" = success

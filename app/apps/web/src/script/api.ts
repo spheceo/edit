@@ -1,14 +1,16 @@
 import type { BuildStatus, ChatTurn, DocComment, DocFile, Choice, Focus, Kind, Research, ReviewApproval, ReviewBlock, ReviewNote, ImportProgress, Script, Snapshot, Summary, Version, VideoCheck, TrelloCard } from "./types";
 import type { CutSource } from "@edit/types/script_cut";
+import { machineFetch, machinePath, type Machine } from "../lib/devices";
 import { byPerson } from "../lib/api";
-import { kindOf, postFile, type Accept, type ChatFile, type Uploader } from "../lib/chatFiles";
+import { transferFile } from "../lib/transfer";
+import { kindOf, type Accept, type ChatFile, type Uploader } from "../lib/chatFiles";
 
 /** script mode's own replies are JSON. Anything else came from in between (Vite
  * while the app restarts, a dropped tailnet hop), and says so plainly. A
  * connection that drops outright still rejects with fetch's TypeError, which
  * callers treat as "still running on the Mac". */
-async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, init);
+async function http<T>(path: string, init?: RequestInit, machine?: Machine): Promise<T> {
+  const response = await machineFetch(path, init, machine);
   const text = await response.text();
   let body: unknown;
   try {
@@ -49,16 +51,16 @@ export const getScript = (id: string) =>
 /** A title given is kept in place of the video's own. */
 /** `build`: built as soon as the import is ready, with that note ("" for none). */
 /** `channel`: the channel it's for (its agent is taught that channel's Script lane); the same on the calls below. */
-export const importYoutube = (url: string, article?: string, title?: string, kind?: Kind, build?: string, channel?: string) =>
-  http<Script>("/api/script/scripts/youtube", json({ url, article, title, kind, build, ...(channel ? { channel } : {}), ...byPerson() }));
+export const importYoutube = (url: string, article?: string, title?: string, kind?: Kind, build?: string, channel?: string, machine?: Machine) =>
+  http<Script>("/api/script/scripts/youtube", json({ url, article, title, kind, build, ...(channel ? { channel } : {}), ...byPerson() }), machine);
 
 /** A title given (typed, or a Trello card's) is kept in place of the folder's name. */
-export const importDrive = (url: string, article?: string, title?: string, kind?: Kind, build?: string, channel?: string) =>
-  http<Script>("/api/script/scripts/drive", json({ url, article, title, kind, build, ...(channel ? { channel } : {}), ...byPerson() }));
+export const importDrive = (url: string, article?: string, title?: string, kind?: Kind, build?: string, channel?: string, machine?: Machine) =>
+  http<Script>("/api/script/scripts/drive", json({ url, article, title, kind, build, ...(channel ? { channel } : {}), ...byPerson() }), machine);
 
 /** The card a pasted Trello link names, read for its videos (any board Repack's Trello reads). */
-export const trelloCard = (link: string) =>
-  http<TrelloCard>("/api/script/trello/card", json({ link }));
+export const trelloCard = (link: string, machine?: Machine) =>
+  http<TrelloCard>("/api/script/trello/card", json({ link }), machine);
 
 export const renameScript = (id: string, title: string) =>
   http<Script>(`/api/script/scripts/${id}/title`, { ...json({ title }), method: "PUT" });
@@ -100,7 +102,7 @@ export interface AttachedFootage {
 export function footageUploader(id: string): Uploader {
   return async (file, progress, signal) => {
     const query = new URLSearchParams({ name: file.name, size: String(file.size) });
-    return (await postFile(`/api/script/scripts/${id}/upload?${query}`, file, progress, signal, { "content-type": "application/octet-stream" })) as AttachedFootage;
+    return (await transferFile(`/api/script/scripts/${id}`, query, file, progress, signal)) as AttachedFootage;
   };
 }
 
@@ -182,12 +184,12 @@ export const researchAgain = (id: string) =>
   http<Research>(`/api/script/scripts/${id}/research`, { method: "POST" });
 
 /** Videos joined in order: a compilation, one case each, or (`kase`) one Courtroom case across them. */
-export const importCompilation = (title: string, urls: string[], kase = false, kind?: Kind, build?: string, channel?: string) =>
-  http<Script>("/api/script/scripts/compilation", json({ title, urls, case: kase, kind, build, ...(channel ? { channel } : {}), ...byPerson() }));
+export const importCompilation = (title: string, urls: string[], kase = false, kind?: Kind, build?: string, channel?: string, machine?: Machine) =>
+  http<Script>("/api/script/scripts/compilation", json({ title, urls, case: kase, kind, build, ...(channel ? { channel } : {}), ...byPerson() }), machine);
 
 /** A compilation's lines checked before anything downloads, as Repack checks its videos. */
-export const checkVideos = (lines: string[]) =>
-  http<VideoCheck[]>("/api/script/videos/check", json({ lines }));
+export const checkVideos = (lines: string[], machine?: Machine) =>
+  http<VideoCheck[]>("/api/script/videos/check", json({ lines }), machine);
 
 export const buildStatus = (id: string) =>
   http<BuildStatus | null>(`/api/script/scripts/${id}/build`);
@@ -220,7 +222,7 @@ export function message(error: unknown) {
  * its footage. `v` changes the address when the footage does.
  */
 export const previewSrc = (id: string, v: number | string) =>
-  `/api/script/scripts/${id}/proxy?v=${v}`;
+  machinePath(`/api/script/scripts/${id}/proxy?v=${v}`);
 
 /**
  * The addresses a cut plays from as the files Edit.app's window player reads
@@ -268,10 +270,10 @@ export const leaveArchive = (id: string) =>
   http<unknown>(`/api/script/scripts/${id}/restore`, json({ leave: true }));
 
 /** A script starter's photo, kept on this Mac: a src for <img>, or null (show initials). */
-export const avatarSrc = async (_sub: string, picture: string): Promise<string | null> => `/api/avatar?url=${encodeURIComponent(picture)}`;
+export const avatarSrc = async (_sub: string, picture: string): Promise<string | null> => machinePath(`/api/avatar?url=${encodeURIComponent(picture)}`);
 
 
 /** Remembers the channel picked for a Trello card's board/list, so later cards propose it (#104). */
-export function rememberTrelloChannel(place: { channel: string; board?: string | null; boardName?: string | null; list?: string | null; listName?: string | null }): Promise<{ ok: boolean }> {
-  return http("/api/script/trello/remember", json(place));
+export function rememberTrelloChannel(place: { channel: string; board?: string | null; boardName?: string | null; list?: string | null; listName?: string | null }, machine?: Machine): Promise<{ ok: boolean }> {
+  return http("/api/script/trello/remember", json(place), machine);
 }

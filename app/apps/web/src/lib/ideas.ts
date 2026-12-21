@@ -2,6 +2,7 @@
 // idea page. An idea is the team's (mamagi, through the relay); this Mac's
 // server runs Claude on it and answers what it's doing as it goes.
 
+import { machineFetch, machinePath, type Machine } from "./devices";
 import type { Idea, IdeaImage, IdeaPlace, IdeasHome, Niche, Workspace } from "@edit/types/ideas";
 
 import { givenChannels, type Account } from "./account";
@@ -25,11 +26,11 @@ export type LengthStyle = { typicalWords: [number, number]; maxWords: number; ma
 /** `untaught`: a channel's idea whose ideas aren't taught yet (it waits to be told how); `board`: where its card goes, a channel's own or the workspace's. */
 export type IdeaPage = { idea: Idea; rev: number; place: IdeaPlace | null; problems: Record<string, string>; guideProblem: string | null; style: LengthStyle; untaught?: boolean; board?: { name: string; channel: string | null }; undone?: boolean };
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const response = await fetch(path, {
+async function call<T>(method: string, path: string, body?: unknown, machine?: Machine): Promise<T> {
+  const response = await machineFetch(path, {
     method,
     ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
-  });
+  }, machine);
   if (response.status === 204) return undefined as T;
   const text = await response.text();
   let parsed: unknown = null;
@@ -61,12 +62,12 @@ export type IdeaChange = {
 };
 
 export const ideasApi = {
-  home: () => call<IdeasHome>("GET", "/api/ideas"),
+  home: (machine?: Machine) => call<IdeasHome>("GET", "/api/ideas", undefined, machine),
   /** The kinds of idea this person works on. */
-  workspaces: () => call<{ workspaces: Workspace[] }>("GET", "/api/ideas/workspaces"),
-  create: (links: string, steer: string, summary: boolean, footage: string, workspace: Workspace, channel: string | null = null) => call<{ ideas: { id: string; link: string }[]; refused: { link: string; why: string; id?: string }[] }>("POST", "/api/ideas", { links, steer, summary, footage, workspace, ...(channel !== null ? { channel } : {}) }),
+  workspaces: (machine?: Machine) => call<{ workspaces: Workspace[] }>("GET", "/api/ideas/workspaces", undefined, machine),
+  create: (links: string, steer: string, summary: boolean, footage: string, workspace: Workspace, channel: string | null = null, machine?: Machine) => call<{ ideas: { id: string; link: string }[]; refused: { link: string; why: string; id?: string }[] }>("POST", "/api/ideas", { links, steer, summary, footage, workspace, ...(channel !== null ? { channel } : {}) }, machine),
   fromCard: (card: string, workspace: Workspace) => call<{ id: string }>("POST", "/api/ideas/from-card", { card, workspace }),
-  get: (id: string) => call<IdeaPage>("GET", `/api/ideas/${encodeURIComponent(id)}`),
+  get: (id: string, machine?: Machine) => call<IdeaPage>("GET", `/api/ideas/${encodeURIComponent(id)}`, undefined, machine),
   change: (id: string, change: IdeaChange) => call<{ idea: Idea; rev: number }>("PUT", `/api/ideas/${encodeURIComponent(id)}`, change),
   remove: (id: string) => call<void>("DELETE", `/api/ideas/${encodeURIComponent(id)}`),
   repackage: (id: string, options: { improve?: boolean; changes?: boolean; steer?: string } = {}) => call<{ ok: true }>("POST", `/api/ideas/${encodeURIComponent(id)}/repackage`, options),
@@ -76,7 +77,7 @@ export const ideasApi = {
   send: (id: string, lane: string, anyway = false) => call<{ idea: Idea }>("POST", `/api/ideas/${encodeURIComponent(id)}/send`, { lane, anyway }),
   updateCard: (id: string) => call<{ idea: Idea; labelled: boolean }>("POST", `/api/ideas/${encodeURIComponent(id)}/update-card`, {}),
   upload: async (id: string, file: File) => {
-    const response = await fetch(`/api/ideas/${encodeURIComponent(id)}/images?name=${encodeURIComponent(file.name)}`, { method: "POST", headers: { "content-type": file.type }, body: file });
+    const response = await machineFetch(`/api/ideas/${encodeURIComponent(id)}/images?name=${encodeURIComponent(file.name)}`, { method: "POST", headers: { "content-type": file.type }, body: file });
     const parsed = (await response.json().catch(() => null)) as { idea?: Idea; error?: string } | null;
     if (!response.ok || parsed?.idea === undefined) throw new Error(parsed?.error ?? `${response.status}`);
     return parsed.idea;
@@ -84,10 +85,10 @@ export const ideasApi = {
 };
 
 /** A picture attached to a chat message. */
-export const chatImageUrl = (id: string, image: string) => `/api/ideas/${encodeURIComponent(id)}/chat-images/${encodeURIComponent(image)}`;
+export const chatImageUrl = (id: string, image: string) => machinePath(`/api/ideas/${encodeURIComponent(id)}/chat-images/${encodeURIComponent(image)}`);
 
 /** A picture's address on this server. */
-export const imageUrl = (id: string, image: string) => `/api/ideas/${encodeURIComponent(id)}/images/${encodeURIComponent(image)}`;
+export const imageUrl = (id: string, image: string) => machinePath(`/api/ideas/${encodeURIComponent(id)}/images/${encodeURIComponent(image)}`);
 
 /** Views as the board writes them: 155K views. */
 export function viewsLabel(views: number | null): string {

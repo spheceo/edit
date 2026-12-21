@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::files::now_ms;
 use crate::{diag, App};
 
@@ -521,7 +521,8 @@ pub async fn report(app: &App, why: &str) -> String {
     let mut out = vec![
         why.to_owned(),
         format!(
-            "Edit {BUILD} · {} {} · up {}",
+            "Edit {} · {} {} · up {}",
+            current_build(),
             diag::os_name(),
             diag::arch_name(),
             diag::human(diag::uptime())
@@ -900,12 +901,15 @@ pub fn watch_idle(app: &Arc<App>) {
             let latest = status.get("latest").and_then(Value::as_str).unwrap_or("");
             if status.get("enabled") != Some(&Value::Bool(true))
                 || latest.is_empty()
-                || latest == BUILD
+                || latest == current_build()
             {
                 let _ = std::fs::remove_file(idle_intent(&app));
                 diag::info(
                     "remote",
-                    &format!("update when idle: nothing newer than {BUILD}; forgotten"),
+                    &format!(
+                        "update when idle: nothing newer than {}; forgotten",
+                        current_build()
+                    ),
                 );
                 continue;
             }

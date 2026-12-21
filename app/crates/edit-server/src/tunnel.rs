@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Notify};
 use tower_http::catch_panic::CatchPanicLayer;
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::files::now_ms;
 use crate::{diag, App};
 
@@ -102,6 +102,8 @@ pub struct Caller {
     pub name: Option<String>,
     pub email: Option<String>,
     until: u64,
+    /// The credential's own expiry bounds a personal live stream even after the HTTP upgrade.
+    pub(crate) expires: u64,
 }
 
 struct Running {
@@ -218,6 +220,7 @@ impl Tunnel {
                 name: None,
                 email: None,
                 until: now_ms() + CHECKED_MS,
+                expires: now_ms() + SESSION_MS,
             },
         );
     }
@@ -430,7 +433,7 @@ async fn ask(app: &Arc<App>) -> Result<(String, String), String> {
         "name": app.machine,
         "port": port,
         "persistent": persistent,
-        "build": BUILD,
+        "build": current_build(),
     });
     if let Some(object) = body.as_object_mut() {
         if let Some(kind) = kind {
@@ -1199,16 +1202,16 @@ async fn person_of(app: &App, token: &str) -> Option<Caller> {
         claims = verify(token, &keys_for(app, true).await, &issuer, "edit", now);
     }
     let claims = claims.ok()?;
+    let expires = claims.exp.map_or(now + SESSION_MS, |exp| {
+        exp.saturating_mul(1000).saturating_add(SLACK_MS)
+    });
     let caller = Caller {
         sub: claims.sub,
         admin: claims.admin,
         name: claims.name,
         email: claims.email,
-        until: (now + CHECKED_MS).min(
-            claims
-                .exp
-                .map_or(u64::MAX, |exp| exp.saturating_mul(1000) + SLACK_MS),
-        ),
+        until: (now + CHECKED_MS).min(expires),
+        expires,
     };
     let mut checked = app.tunnel.checked.lock();
     if checked.len() > 256 {
@@ -1269,7 +1272,7 @@ fn answered(value: Value) -> Response {
 }
 
 /// Every request through the tunnel: answered here (a refusal, `/remote/*`), or let in to the routes.
-pub async fn door(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     let owner = app
         .accounts
         .person()
@@ -1287,11 +1290,31 @@ pub async fn door(State(app): State<Arc<App>>, request: Request, next: Next) -> 
             "Sign in to Edit to reach this computer.",
         );
     };
-    if who.sub != owner && !who.admin {
+    // The personal picker always names its computer. Even an admin using it must match
+    // both the account and the machine. A stale tunnel must not accept somebody else's job.
+    let device = request.headers().get("x-edit-device");
+    if who.sub != owner && (!who.admin || device.is_some()) {
         return refuse(
             StatusCode::FORBIDDEN,
             "This computer's Edit is signed in to someone else.",
         );
+    }
+    if let Some(expected) = device {
+        let actual = tokio::task::spawn_blocking(crate::accounts::machine_id).await;
+        if !actual.is_ok_and(|id| expected.as_bytes() == id.as_bytes()) {
+            return refuse(StatusCode::FORBIDDEN, "This isn't the selected computer.");
+        }
+        if app
+            .accounts
+            .person()
+            .is_none_or(|person| person.sub != owner)
+        {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "The account on this computer has changed.",
+            );
+        }
+        request.extensions_mut().insert(who.clone());
     }
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
@@ -1301,7 +1324,7 @@ pub async fn door(State(app): State<Arc<App>>, request: Request, next: Next) -> 
             answered(json!({
                 "machine": crate::accounts::machine_id(),
                 "name": app.machine,
-                "build": BUILD,
+                "build": current_build(),
                 "persistent": host_on(app.store.home()).await,
                 "person": app.accounts.email(),
                 "kind": kind,
@@ -1331,6 +1354,7 @@ pub async fn door(State(app): State<Arc<App>>, request: Request, next: Next) -> 
                     id.clone(),
                     Caller {
                         until: now + SESSION_MS,
+                        expires: now + SESSION_MS,
                         ..who
                     },
                 );

@@ -403,7 +403,7 @@ fn mtime_ms(meta: &std::fs::Metadata) -> f64 {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, CloudError> {
-    tokio::task::spawn_blocking(work).await.map_err(|error| {
+    crate::spawn_blocking(work).await.map_err(|error| {
         CloudError::Local(format!("this crashed ({error}); this is a bug in Edit"))
     })
 }

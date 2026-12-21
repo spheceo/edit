@@ -9,6 +9,7 @@
 // (useChannelsNav), so Home's header can say where back goes and hold the
 // page's buttons.
 
+import { pageOn } from "../lib/devices";
 import { ArrowLeft, ArrowUpToLine, ChevronDown, Ellipsis, ExternalLink, FileText, Film, Image as ImageIcon, Layers, Lightbulb, Link2, Plus, Search, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -207,7 +208,7 @@ function useWork(work: ChannelWork[]): ChannelWork[] {
         setThumbs(
           thumbnails
             .filter((one) => one.summary.channel && (one.summary.run === "running" || one.summary.run === "queued"))
-            .map((one) => ({ id: `thumb-${one.id}`, title: one.summary.title || "Untitled thumbnail", kind: "thumbnail", channel: one.summary.channel!, open: () => window.location.assign(`/thumbnails/${one.id}`) })),
+            .map((one) => ({ id: `thumb-${one.id}`, title: one.summary.title || "Untitled thumbnail", kind: "thumbnail", channel: one.summary.channel!, open: () => window.location.assign(pageOn(`/thumbnails/${one.id}`)) })),
         ),
       () => undefined,
     );

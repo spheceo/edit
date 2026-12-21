@@ -1,72 +1,69 @@
 name: Engine cache
 
-# Builds what a release compiles once per change to the Rust, on main, so a
-# release compiles only Edit's own crates: the release programs' dependencies
-# (rust-cache, by target; release.yml restores them), and the UI's WASM engine
-# by a hash of its sources. It runs on main because GitHub lets a tag's run read
-# main's caches but not another tag's (each nightly used to compile from scratch
-# and save a 429 MB cache no later nightly could read). The programs themselves
-# are built by every release (scripts/build-release.sh): the UI and the build's
-# name are inside them.
-# Firecrawl Local (edit-firecrawl, the web page and PDF reader) is kept the
-# same way: it's compiled from its crate, about 7 minutes.
-
+# A tag can read main's caches, but not the preceding tag's. Build both nightly programs while Check
+# runs, then let a matching tag add its own UI and version. A miss in release.yml runs the same action.
+# This job has no signing credentials, publishing permissions or access to production.
 on:
   push:
+    # A compiler upgrade or eviction can leave even a UI-only push without its matching
+    # programs. Discover that while Check runs, before an emergency nightly needs them.
     branches: [main]
-    paths:
-      - "app/Cargo.toml"
-      - "app/Cargo.lock"
-      - "app/.cargo/**"
-      - "app/crates/**"
-      - "app/scripts/build-release.sh"
-      - "app/scripts/build-wasm.sh"
-      - "app/scripts/fetch-firecrawl.sh"
-      - ".github/workflows/engine-cache.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: engine-cache-${{ github.ref }}
+  cancel-in-progress: true
 
 defaults:
   run:
     working-directory: app
 
 jobs:
-  release-deps:
-    # On 22.04 for Linux, as the release builds it (glibc 2.35).
+  programs:
+    # Share one queue per commit and platform with release.yml. If a tag arrives just before
+    # this build saves its programs, packaging can reuse them instead of starting Cargo again.
+    concurrency:
+      group: nightly-programs-${{ github.sha }}-${{ matrix.target }}
+      queue: max
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
-            programs: -p edit-cli -p edit-window --features tauri/custom-protocol
+          # Match release.yml's glibc baseline.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
-            programs: -p edit-cli -p edit-server
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - id: keys
+        run: scripts/ci-keys.sh ${{ matrix.target }} >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/nightly-programs
         with:
-          targets: ${{ matrix.target }}
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          target: ${{ matrix.target }}
+          native: ${{ steps.keys.outputs.native }}
+          compiler: ${{ steps.keys.outputs.compiler }}
+          warm: ${{ github.ref_type == 'branch' }}
+      - uses: ./.github/actions/package-tools
         with:
-          key: ${{ matrix.target }}
-          workspaces: app
-      # As the release builds them, but without the UI inside (embed-web wants apps/web/dist) or a build's name:
-      # only the dependencies are kept, and those are the same.
-      - run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.programs }}
+          target: ${{ matrix.target }}
 
   wasm:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: keys
+        run: scripts/ci-keys.sh >> "$GITHUB_OUTPUT"
       - id: wasm
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/apps/web/src/engine/pkg
-          key: wasm-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/scripts/build-wasm.sh') }}
+          key: ${{ steps.keys.outputs.wasm }}
       - if: steps.wasm.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -77,26 +74,3 @@ jobs:
           workspaces: app
       - if: steps.wasm.outputs.cache-hit != 'true'
         run: scripts/build-wasm.sh
-
-  firecrawl:
-    strategy:
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - id: firecrawl
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: app/firecrawl
-          key: firecrawl-${{ matrix.target }}-${{ hashFiles('app/scripts/fetch-firecrawl.sh') }}
-      - if: steps.firecrawl.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: ${{ matrix.target }}
-      - if: steps.firecrawl.outputs.cache-hit != 'true'
-        run: scripts/fetch-firecrawl.sh ${{ matrix.target }} firecrawl

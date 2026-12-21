@@ -1,0 +1,37 @@
+# The same UI the desktop embeds. Only the web client talks to this Worker. Computers still
+# open their own Cloudflare Tunnel through edit-relay, which ships independently with nightlies.
+name = "edit-web"
+main = "worker/index.ts"
+compatibility_date = "2026-09-07"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "edit.spheceo.com", custom_domain = true }]
+
+[assets]
+directory = "dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api", "/api/*"]
+
+[[services]]
+binding = "ACCOUNTS"
+service = "accounts"
+
+[[services]]
+binding = "RELAY"
+service = "edit-relay"
+
+[[durable_objects.bindings]]
+name = "SESSIONS"
+class_name = "BrowserSession"
+
+[[migrations]]
+tag = "v1-browser-sessions"
+new_sqlite_classes = ["BrowserSession"]
+
+[[ratelimits]]
+name = "SIGN_IN"
+namespace_id = "8761"
+[ratelimits.simple]
+limit = 10
+period = 60

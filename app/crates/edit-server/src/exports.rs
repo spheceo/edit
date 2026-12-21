@@ -1672,8 +1672,12 @@ async fn prepare(
                 if cancelled {
                     app.jobs.end(&key);
                 } else {
-                    app.jobs
-                        .settle(&key, State::Failed, Some(why), Some(crate::config::BUILD));
+                    app.jobs.settle(
+                        &key,
+                        State::Failed,
+                        Some(why),
+                        Some(crate::config::current_build()),
+                    );
                 }
             }
         }
@@ -2761,7 +2765,7 @@ fn run(app: &Arc<App>, job: Render) {
                         State::Failed,
                         Settled {
                             error: Some(said.clone()),
-                            build: Some(crate::config::BUILD.to_owned()),
+                            build: Some(crate::config::current_build().to_owned()),
                             args,
                             ..Settled::default()
                         },
@@ -3392,7 +3396,7 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
             &job.key,
             State::Failed,
             Some("the share was interrupted and its request is missing, so please share it again"),
-            Some(crate::config::BUILD),
+            Some(crate::config::current_build()),
         );
         return Ok(());
     }

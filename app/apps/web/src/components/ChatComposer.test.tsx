@@ -1,10 +1,11 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { addQuote, inlineQuote, takeQuotes, type ChatQuote } from "../lib/chatQuotes";
-import { ChatComposer, type SendResult } from "./ChatComposer";
+import * as devices from "../lib/devices";
+import { ChatComposer, SentFiles, type SendResult } from "./ChatComposer";
 
 // happy-dom's Web Animations reject when cancelled; motion animates by itself without them.
 delete (Element.prototype as { animate?: unknown }).animate;
@@ -72,6 +73,20 @@ describe("the chat's composer", () => {
   afterEach(() => {
     act(() => root.unmount());
     document.body.replaceChildren();
+    vi.restoreAllMocks();
+  });
+
+  it("uses the selected computer for the image, its viewer and its open-in-tab link", () => {
+    const node = document.createElement("div");
+    root = createRoot(node);
+    const path = devices.machinePath;
+    vi.spyOn(devices, "machinePath").mockImplementation((url) => path(url, "mini-12345"));
+    const file = { name: "Still", kind: "image" as const, url: "/api/projects/p/media/m/proxy" };
+    act(() => root.render(<SentFiles files={[file]} />));
+    const src = "/api/devices/mini-12345" + file.url;
+    expect(node.querySelector("a")?.getAttribute("href")).toBe(src);
+    expect(node.querySelector("a")?.dataset.viewImage).toBe(src);
+    expect(node.querySelector("img")?.getAttribute("src")).toBe(src);
   });
 
   it("gives a chat that keeps its own words the words alone, the chip staying where it was put", () => {

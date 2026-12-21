@@ -1,3 +1,4 @@
+import { machinePath } from "../lib/devices";
 import { explain } from "@edit/types/problems";
 import { ArrowLeft, AudioLines, Check, ChevronRight, CircleSlash, Eye, FileInput, Image, FileText, FolderOpen, LayoutGrid, ListChecks, MousePointerClick, Music, RotateCcw, ScrollText, Scissors, Share, SlidersHorizontal, Spline, Square, SquarePlus, Star, Trash2, Type, Wrench, ScanEye, Pencil, type LucideIcon, Copy, Quote, SquareTerminal, FilePen, Search, Globe, BookOpen, ImagePlus, Hourglass, Minimize2, ArrowRight, Clapperboard } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -1155,6 +1156,7 @@ function ChatPicture({ src, alt }: { src?: string; alt?: string }) {
       </span>
     );
   }
+  src = machinePath(src);
   return (
     // Big in the app's image viewer (ImageViewer.tsx), with the chat's other pictures a step away.
     <button
@@ -1189,7 +1191,7 @@ const MARKDOWN: Components = {
     const time = timeOf(href);
     if (time !== null) return <TimeLink time={time}>{children}</TimeLink>;
     return (
-      <a href={href} target="_blank" rel="noreferrer" className="text-fg underline decoration-white/30 underline-offset-2 hover:decoration-white">
+      <a href={href && machinePath(href)} target="_blank" rel="noreferrer" className="text-fg underline decoration-white/30 underline-offset-2 hover:decoration-white">
         {children}
       </a>
     );

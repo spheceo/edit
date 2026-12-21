@@ -1,8 +1,9 @@
 // Who started a project (`Project::created_by`, the cloud’s `createdBy`), as the
 // spheceo kit draws a person (design/kit/components.css .sp-avatar): their
 // initials in their own hue, covered by their Google photo once it loads
-// (through the server, `/api/avatar`, which keeps it). Nothing for projects from before.
+// (through the server, machinePath(`/api/avatar`), which keeps it). Nothing for projects from before.
 
+import { machinePath } from "../lib/devices";
 import { useState } from "react";
 
 import type { Creator } from "../lib/types";
@@ -69,7 +70,7 @@ export function StartedBy({
       {initials(by.name)}
       {picture !== null && failed !== picture && (
         <img
-          src={`/api/avatar?url=${encodeURIComponent(picture)}`}
+          src={machinePath(`/api/avatar?url=${encodeURIComponent(picture)}`)}
           alt=""
           loading="lazy"
           className="absolute inset-0 size-full rounded-full object-cover"

@@ -1,8 +1,14 @@
-import { readSetting, writeSetting } from "../lib/storage";
-import { useEffect, useState } from "react";
+// The folder list and Drive jobs belong to the chosen computer. When working remotely
+// the native picker and drops send this client's files there in timeline order.
+import { useEffect, useRef, useState } from "react";
+import { Upload } from "lucide-react";
 
+import { workKey } from "../lib/account";
 import { api, useMachine, type FsListing } from "../lib/api";
+import { selected } from "../lib/devices";
+import { readSetting, writeSetting } from "../lib/storage";
 import { useEditor, clientId } from "../lib/store";
+import { projectUploader } from "../lib/upload";
 import { FolderBrowser } from "./FolderBrowser";
 import { Button, Modal } from "./ui";
 
@@ -14,13 +20,51 @@ export function FileBrowser({ open, onClose }: { open: boolean; onClose: () => v
   const [busy, setBusy] = useState(false);
   const [driveLink, setDriveLink] = useState("");
   const machine = useMachine();
+  const input = useRef<HTMLInputElement>(null);
+  const sending = useRef<AbortController | null>(null);
+  const [progress, setProgress] = useState("");
+  const folderKey = workKey("edit.lastFolder");
+
+  useEffect(() => () => sending.current?.abort(), []);
+
+  const close = () => {
+    sending.current?.abort();
+    onClose();
+  };
+
+  const importHere = async (files: File[]) => {
+    const project = useEditor.getState().project;
+    if (!project || !files.length || busy || sending.current) return;
+    const controller = new AbortController();
+    sending.current = controller;
+    setBusy(true);
+    const upload = projectUploader(project.id, { chat: false, place });
+    let missedPlacement = false;
+    try {
+      for (const [i, file] of files.entries()) {
+        const name = files.length > 1 ? `${i + 1}/${files.length} · ${file.name}` : file.name;
+        setProgress(name);
+        const result = await upload(file, (n) => setProgress(n < file.size ? `${Math.floor(100 * n / file.size)}% · ${name}` : "Importing " + name), controller.signal);
+        if (result.placed === false) missedPlacement = true;
+        controller.signal.throwIfAborted();
+      }
+      if (missedPlacement) useEditor.getState().toast("Imported to Media. Update Edit on the selected computer to add uploads to the timeline.");
+      onClose();
+    } catch (error) {
+      if (!controller.signal.aborted) useEditor.getState().toastError(error, "import from this computer");
+    } finally {
+      sending.current = null;
+      setBusy(false);
+      setProgress("");
+    }
+  };
 
   const go = (path?: string) =>
     api
-      .browse(path ?? (readSetting("edit.lastFolder") || undefined))
+      .browse(path ?? (readSetting(folderKey) || undefined))
       .then((next) => {
         setListing(next);
-        writeSetting("edit.lastFolder", next.path);
+        writeSetting(folderKey, next.path);
       })
       .catch((error) => {
         if (!path) return api.browse().then(setListing);
@@ -70,8 +114,19 @@ export function FileBrowser({ open, onClose }: { open: boolean; onClose: () => v
   };
 
   return (
-    <Modal open={open} onClose={onClose} width={720}>
-      <div className="flex h-[520px] flex-col">
+    <Modal open={open} onClose={close} width={720}>
+      <div
+        className="flex h-[520px] flex-col"
+        onDragOver={(event) => {
+          if (selected !== null && event.dataTransfer.types.includes("Files")) event.preventDefault();
+        }}
+        onDrop={(event) => {
+          if (selected === null || !event.dataTransfer.files.length) return;
+          event.preventDefault();
+          event.stopPropagation();
+          void importHere([...event.dataTransfer.files]);
+        }}
+      >
         <FolderBrowser
           listing={listing}
           onGo={(path) => void go(path)}
@@ -88,6 +143,18 @@ export function FileBrowser({ open, onClose }: { open: boolean; onClose: () => v
                 void importDrive();
               }}
             >
+              {selected !== null && (
+                <>
+                  <input ref={input} type="file" hidden multiple accept="video/*,audio/*,image/*" onChange={(event) => {
+                    const files = [...(event.target.files ?? [])];
+                    event.target.value = "";
+                    void importHere(files);
+                  }} />
+                  <Button type="button" size="sm" className="mb-2" onClick={() => input.current?.click()} disabled={busy}>
+                    <Upload size={13} />From this computer
+                  </Button>
+                </>
+              )}
               <label htmlFor="edit-drive-link" className="px-1 text-[13px] font-medium text-muted">
                 From Google Drive
               </label>
@@ -106,12 +173,16 @@ export function FileBrowser({ open, onClose }: { open: boolean; onClose: () => v
           }
         />
         <div className="flex h-14 shrink-0 items-center gap-3 border-t border-line px-4">
-          <label className="flex cursor-pointer items-center gap-2 text-[12px] text-muted">
-            <input type="checkbox" checked={place} onChange={(event) => setPlace(event.target.checked)} className="accent-white" />
-            Add to the end of the timeline
-          </label>
-          <div className="ml-auto flex gap-2">
-            <Button variant="ghost" onClick={onClose}>
+          {progress ? (
+            <span role="status" className="min-w-0 truncate text-[13px] text-secondary">{progress}</span>
+          ) : (
+            <label className="flex cursor-pointer items-center gap-2 text-[12px] text-muted">
+              <input type="checkbox" checked={place} onChange={(event) => setPlace(event.target.checked)} className="accent-white" />
+              Add to the end of the timeline
+            </label>
+          )}
+          <div className="ml-auto flex shrink-0 gap-2">
+            <Button variant="ghost" onClick={close}>
               Cancel
             </Button>
             <Button variant="primary" busy={busy} disabled={!picked.length} onClick={() => void importPaths(picked)}>

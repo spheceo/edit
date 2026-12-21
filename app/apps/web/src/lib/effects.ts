@@ -5,6 +5,7 @@
 // what the layer needs to know: which effects there are and when each last
 // changed (a changed page is loaded again), and which one the playhead is on.
 
+import { machinePath } from "./devices";
 import { create } from "zustand";
 
 import { request } from "./api";
@@ -47,7 +48,7 @@ if (typeof window !== "undefined") {
 
 /** An effect's page as the frame loads it. */
 export function effectAddress(effect: Pick<Effect, "page" | "changed">): string {
-  return `${effect.page}?v=${effect.changed}`;
+  return machinePath(`${effect.page}?v=${effect.changed}`);
 }
 
 export interface Playing {

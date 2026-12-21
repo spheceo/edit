@@ -9,6 +9,8 @@
  * itself if the window can't.
  */
 
+import { selected } from "./devices";
+
 type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 
 const invoke = (): Invoke | null => {
@@ -16,8 +18,16 @@ const invoke = (): Invoke | null => {
   return typeof internals?.invoke === "function" ? internals.invoke : null;
 };
 
-/** Whether this page is in Edit.app's window, which can draw the preview itself. */
-export const nativeAvailable = (): boolean => invoke() !== null && /Mac/.test(navigator.platform);
+const macWindow = () => invoke() !== null && /Mac/.test(navigator.platform);
+
+/** Only the local computer's file paths can be played by the native window. */
+export const nativeAvailable = (): boolean => selected === null && macWindow();
+
+/** The window outlives the page. A remote link can replace a playing local edit
+ * without unmounting its viewer, leaving the old layer and audio behind. */
+export function releaseLocalPreview() {
+  if (selected !== null && macWindow()) void nativePreview.close().catch(() => {});
+}
 
 /**
  * How long the window may take to answer before the page counts it as not answering (ms): a quick ask (where it is,

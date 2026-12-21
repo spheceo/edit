@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::config::{self, default_home, dev_home, Config, BUILD, DEFAULT_PORT};
+use crate::config::{self, current_build, default_home, dev_home, Config, DEFAULT_PORT};
 
 /// The first words that are the server program's (the window's `main` sends these here).
 pub const COMMANDS: [&str; 10] = [
@@ -88,7 +88,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
             }
         },
         Some("--version" | "-V" | "-v" | "version") => {
-            println!("edit {BUILD}");
+            println!("edit {}", current_build());
             ExitCode::SUCCESS
         }
         Some("--help" | "-h" | "help") => {
@@ -409,9 +409,9 @@ async fn update(args: Vec<String>) -> Result<(), String> {
     let say = |value: Value| println!("{value}");
     if !check && !installs {
         say(json!({
-            "current": BUILD,
+            "current": current_build(),
             "updated": false,
-            "says": format!("This build of Edit ({BUILD}) doesn't update itself; pull and rebuild."),
+            "says": format!("This build of Edit ({}) doesn't update itself; pull and rebuild.", current_build()),
         }));
         return Ok(());
     }
@@ -428,13 +428,13 @@ async fn update(args: Vec<String>) -> Result<(), String> {
     // A tag asked for is installed unless it's this one; a channel's newest only when it's ahead.
     let due = installs
         && release.as_ref().is_some_and(|release| match &to {
-            Some(_) => release.tag != BUILD,
+            Some(_) => release.tag != current_build(),
             None => crate::update::ahead_of_this(&release.tag),
         });
     let newest = release.as_ref().map(|release| release.tag.clone());
     if check || !due {
         say(
-            json!({ "current": BUILD, "newest": newest, "channel": channel, "update": due, "updated": false }),
+            json!({ "current": current_build(), "newest": newest, "channel": channel, "update": due, "updated": false }),
         );
         return Ok(());
     }
@@ -442,14 +442,14 @@ async fn update(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     };
     if !quiet {
-        eprintln!("edit: installing {} over {BUILD}…", release.tag);
+        eprintln!("edit: installing {} over {}…", release.tag, current_build());
     }
     let staged = home.join("updates");
     let exe = crate::update::install_here(&release, &staged).await?;
     let bundle = crate::update::app_bundle(&exe).filter(|_| cfg!(target_os = "macos"));
     say(json!({
         "current": release.tag,
-        "previous": BUILD,
+        "previous": current_build(),
         "channel": channel,
         "updated": true,
         "installed": exe,

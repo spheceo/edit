@@ -16,7 +16,7 @@ use crate::wait::{wait_and_say, Notify, Say};
 use crate::words::now_ms;
 use crate::{err, obj, out, Fail, Res};
 
-const USAGE: &str = "usage: edit new <script-url|script-link|script-id> [<url2> …] [--channel <name>] [--name \"…\"] [--start] [--wait] [--notify] [--hold-narration] [--json]";
+const USAGE: &str = "usage: edit new <script-url|script-link|script-id> [<url2> …] [--channel <name>] [--name \"…\"] [--start] [--wait] [--notify] [--hold-narration] [--machine <name|id>] [--json]\n       edit new --blank --name \"…\" [--channel <name>] [--machine <name|id>] [--json]";
 
 /// The first message `--start` gives a project: Home's, word for word (Home.tsx `create`).
 pub const START: &str = "Start the editing workflow.";
@@ -279,7 +279,7 @@ pub fn channel_from_card(card: Option<&J>) -> Option<String> {
 /// Whether `reference` could be a script review link or id (not a Doc, Trello, Drive, or YouTube URL).
 fn may_be_script_ref(reference: &str) -> bool {
     let trimmed = reference.trim();
-    if is_review_link(trimmed) {
+    if is_review_link(trimmed) || super::devices::linked_id(trimmed, "scripts").is_some() {
         return true;
     }
     let lower = trimmed.to_lowercase();
@@ -301,10 +301,35 @@ struct Made {
 }
 
 impl Made {
-    fn json(&self) -> J {
+    fn link(&self, client: &Client) -> Option<String> {
+        client.work_link(
+            if self.script.is_some() {
+                "scripts"
+            } else {
+                "p"
+            },
+            &self.id,
+        )
+    }
+
+    fn line(&self, client: &Client) -> String {
+        let mut line = format!("{}  {}  {}", self.id, self.short, self.name);
+        if self.script.is_some() {
+            line.push_str("  script started; its edit is made once the script is written");
+        }
+        if let Some(link) = self.link(client) {
+            line.push_str(&format!("  {link}"));
+        }
+        line
+    }
+
+    fn json(&self, client: &Client) -> J {
         let mut value = obj! { "url" => self.url.as_str(), "id" => self.id.as_str(), "short" => self.short.as_str(), "name" => self.name.as_str(), "channel" => self.channel.clone(), "started" => self.started };
         if let Some(script) = &self.script {
             value.set("script", J::from(script.as_str()));
+        }
+        if let Some(link) = self.link(client) {
+            value.set("link", J::from(link));
         }
         value
     }
@@ -360,7 +385,14 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
         }
     };
     if may_be_script_ref(url) {
-        if let Ok(found) = client.resolve_script(url).await {
+        let resolved = client.resolve_script(url).await;
+        // A link to Edit is unambiguous. Don't fall through to importing it as a Google Doc.
+        let found = if super::devices::linked_id(url, "scripts").is_some() {
+            Some(resolved?)
+        } else {
+            resolved.ok()
+        };
+        if let Some(found) = found {
             let status = found.get("status").text();
             if status != "ready" {
                 let why = match status {
@@ -590,10 +622,12 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             .await
     };
     if let Err(error) = attach.await {
-        // A script refused leaves no empty project behind (Home's rule).
-        let _ = client
-            .api("DELETE", &format!("/api/projects/{}", encode(&id)), None)
-            .await;
+        // A remote import may have started even if its reply didn't arrive.
+        if !client.remote() || error.status.is_some_and(|code| (400..500).contains(&code)) {
+            let _ = client
+                .api("DELETE", &format!("/api/projects/{}", encode(&id)), None)
+                .await;
+        }
         return Err(error);
     }
     if how.start {
@@ -626,6 +660,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     given.check(
         &[
             "channel",
+            "blank",
             "name",
             "start",
             "wait",
@@ -640,10 +675,16 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         .filter(|one| !one.trim().is_empty())
         .cloned()
         .collect();
-    if urls.is_empty() {
+    let blank = given.has("blank");
+    let name = given.get("name");
+    if blank {
+        given.check(&["blank", "name", "channel"], USAGE)?;
+        if !urls.is_empty() || name.as_deref().is_none_or(|name| name.trim().is_empty()) {
+            return Err(Fail::new(USAGE));
+        }
+    } else if urls.is_empty() {
         return Err(Fail::new(USAGE));
     }
-    let name = given.get("name");
     if name.is_some() && urls.len() > 1 {
         return Err(Fail::new("--name names one project: give it with one link (each of several is named from its script)"));
     }
@@ -661,9 +702,10 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         } else {
             let listed = client.api("GET", "/api/host/projects", None).await?;
             let picked = default_channel(&channels, listed.get("projects").arr());
-            let needs = urls
-                .iter()
-                .any(|url| !may_be_script_ref(url) && !url.contains("trello.com/c/"));
+            let needs = blank
+                || urls
+                    .iter()
+                    .any(|url| !may_be_script_ref(url) && !url.contains("trello.com/c/"));
             if picked.is_none() && needs {
                 return Err(Fail::new(format!(
                     "say which channel with --channel: {}",
@@ -686,6 +728,30 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             "no channel is given to you here (or channels are off): leave --channel out",
         ));
     }
+    if blank {
+        let title = name.as_deref().unwrap_or_default().trim();
+        let mut body = obj! { "name" => title, "person" => true };
+        if let Some(one) = &channel {
+            body.set("channel", one.get("key").clone());
+        }
+        let answer = client.api("POST", "/api/projects", Some(&body)).await?;
+        let id = answer.get("project").get("id").text().to_owned();
+        let made = Made {
+            url: String::new(),
+            short: short_id(&id),
+            id,
+            name: title.to_owned(),
+            channel: channel.map(|one| one.get("title").cell()),
+            started: false,
+            script: None,
+        };
+        crate::say(
+            given.json,
+            &obj! { "made" => J::Arr(vec![made.json(client)]), "failed" => J::Arr(vec![]) },
+            &made.line(client),
+        );
+        return Ok(());
+    }
     let start = given.has("start");
     let how = How {
         name: name.as_deref(),
@@ -705,13 +771,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             let result = make(client, url, how).await;
             if !json {
                 match &result {
-                    Ok(one) if one.script.is_none() => {
-                        out(&format!("{}  {}  {}", one.id, one.short, one.name))
-                    }
-                    Ok(one) => out(&format!(
-                        "{}  {}  {}  script started; its edit is made once the script is written",
-                        one.id, one.short, one.name
-                    )),
+                    Ok(one) => out(&one.line(client)),
                     Err(error) => err(&format!("edit: {url}: {}", error.message)),
                 }
             }
@@ -726,7 +786,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         }
     }
     if json {
-        out(&obj! { "made" => J::Arr(made.iter().map(Made::json).collect()), "failed" => J::Arr(failed.clone()) }.pretty());
+        out(&obj! { "made" => J::Arr(made.iter().map(|one| one.json(client)).collect()), "failed" => J::Arr(failed.clone()) }.pretty());
     }
     let mut code = if failed.is_empty() { 0 } else { 1 };
     let notify = given.has("notify");

@@ -98,7 +98,7 @@ pub async fn answer(client: &Client, args: &[String]) -> Res<()> {
 }
 
 const IMPORT_USAGE: &str =
-    "usage: edit import <project> <file|folder|Drive link>… [--place] [--json]";
+    "usage: edit import <project> <file|folder|Drive link>… [--place] [--machine <name|id>] [--json]";
 
 /// A Drive download of a whole folder can take long: the call waits this long for it.
 const IMPORT: Duration = Duration::from_secs(3 * 3600);
@@ -152,7 +152,7 @@ async fn import_given(client: &Client, args: &[String]) -> Res<()> {
     let at = format!("/api/projects/{}", encode(&found.id));
     let place = given.has("place");
     let mut calls: Vec<(String, J)> = Vec::new();
-    if !paths.is_empty() {
+    if !paths.is_empty() && !client.remote() {
         calls.push((
             format!("{at}/import"),
             obj! { "paths" => J::Arr(paths.iter().map(J::from).collect()), "place" => place },
@@ -167,6 +167,23 @@ async fn import_given(client: &Client, args: &[String]) -> Res<()> {
     let mut bar = Progress::new();
     let began = Instant::now();
     let mut done: Vec<J> = Vec::new();
+    if client.remote() {
+        for path in super::transfer::files(&paths)? {
+            let call = super::transfer::upload(client, &at, &path, place);
+            tokio::pin!(call);
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    answer = &mut call => {
+                        bar.end();
+                        done.push(answer?);
+                        break;
+                    }
+                    _ = tick.tick() => bar.say(None, &format!("sending {} · {} s", path.file_name().unwrap_or_default().to_string_lossy(), began.elapsed().as_secs())),
+                }
+            }
+        }
+    }
     let mut failed: Option<Fail> = None;
     for (path, body) in &calls {
         let call = client.api_wait("POST", path, Some(body), IMPORT);
@@ -210,12 +227,20 @@ async fn import_given(client: &Client, args: &[String]) -> Res<()> {
                 .map(|id| obj! { "id" => id.text(), "name" => name_of(id.text()) })
         })
         .collect();
+    let files: Vec<J> = done
+        .iter()
+        .filter_map(|one| one.get("file").str().map(J::from))
+        .collect();
     let errors: Vec<String> = done
         .iter()
         .flat_map(|one| one.get("errors").arr().iter().map(J::cell))
         .collect();
     if given.json {
-        out(&obj! { "project" => found.id.as_str(), "added" => J::Arr(added.clone()), "errors" => J::Arr(errors.iter().map(J::from).collect()) }.pretty());
+        let mut result = obj! { "project" => found.id.as_str(), "added" => J::Arr(added.clone()), "errors" => J::Arr(errors.iter().map(J::from).collect()) };
+        if !files.is_empty() {
+            result.set("files", J::Arr(files));
+        }
+        out(&result.pretty());
     } else {
         for one in &added {
             out(one.get("name").text());
@@ -223,7 +248,10 @@ async fn import_given(client: &Client, args: &[String]) -> Res<()> {
         for error in &errors {
             err(&format!("edit: {error}"));
         }
-        if added.is_empty() && errors.is_empty() {
+        for file in &files {
+            out(file.text());
+        }
+        if added.is_empty() && files.is_empty() && errors.is_empty() {
             err("edit: nothing new: it has these already");
         }
     }

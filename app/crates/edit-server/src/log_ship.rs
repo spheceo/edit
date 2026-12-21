@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use crate::cloud::Verb;
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::files::now_ms;
 use crate::jobs::iso;
 use crate::problem_reports::slug;
@@ -349,7 +349,8 @@ pub fn scrub_lines(text: &str) -> String {
 
 fn headed(kind: &str, machine: &str, at: u64, collected: &Collected) -> String {
     let mut said = vec![format!(
-        "# Edit's {kind} from {machine} · {BUILD} · sent {} · times UTC{}",
+        "# Edit's {kind} from {machine} · {} · sent {} · times UTC{}",
+        current_build(),
         iso(at),
         utc_offset(at)
     )];
@@ -440,8 +441,8 @@ pub fn stopped_text(machine: &str, run: &Stopped, now: u64) -> String {
             utc_offset(now)
         ),
         format!(
-            "That run: {build}, started {}. Now running {BUILD}.",
-            diag::stamp(run.started)
+            "That run: {build}, started {}. Now running {}.",
+            diag::stamp(run.started), current_build()
         ),
         "No crash report for it: stopped from outside, the computer shut down or restarted, or not a Mac."
             .to_owned(),
@@ -598,7 +599,7 @@ async fn put(app: &App, key: &str, text: &str) -> Result<(), String> {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
+    crate::spawn_blocking(work)
         .await
         .map_err(|error| error.to_string())
 }
@@ -718,8 +719,9 @@ async fn send_crashes(app: &App, here: &Place, dir: &Path) -> Result<(), String>
             app,
             &crash_key(&here.machine, written, &name),
             &format!(
-                "# {name} from {} · {BUILD} · written {}\n{}",
+                "# {name} from {} · {} · written {}\n{}",
                 here.machine,
+                current_build(),
                 iso(written),
                 scrub_lines(&text)
             ),

@@ -105,10 +105,10 @@ describe("New thumbnail", () => {
     fill(document.querySelector("textarea")!, "The officer at the door");
     await submit("Try again");
     expect(create).toHaveBeenCalledOnce();
-    expect(change).toHaveBeenCalledWith("t1", { title: "Cop's worst day", brief: "The officer at the door" });
+    expect(change).toHaveBeenCalledWith("t1", { title: "Cop's worst day", brief: "The officer at the door" }, null);
     expect(postFile).toHaveBeenCalledTimes(3);
     expect(postFile.mock.calls[2]![1].name).toBe("b.png");
-    expect(chat).toHaveBeenCalledWith("t1", "Make it from the guide, with these reference pictures.", ["i1", "i2"]);
+    expect(chat).toHaveBeenCalledWith("t1", "Make it from the guide, with these reference pictures.", ["i1", "i2"], undefined, null);
     expect(navigate).toHaveBeenCalledWith("/thumbnails/t1");
     expect(closed).toBe(1);
   });

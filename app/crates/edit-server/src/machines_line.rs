@@ -417,6 +417,7 @@ fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_default()
@@ -425,12 +426,20 @@ fn client() -> &'static reqwest::Client {
 
 /// The socket to `url` (http or https), the token in the Authorization header: an HTTP/1.1 upgrade over reqwest's
 /// connection (its TLS), the server's accept checked.
-async fn open_socket(url: String, token: String) -> Result<Socket, String> {
+pub(crate) async fn open_socket(
+    url: String,
+    token: String,
+    device: Option<&str>,
+) -> Result<Socket, String> {
     let mut key = [0_u8; 16];
     getrandom::fill(&mut key).map_err(|error| error.to_string())?;
     let key = base64::engine::general_purpose::STANDARD.encode(key);
-    let answer = client()
-        .get(&url)
+    let request = client().get(&url);
+    let request = match device {
+        Some(id) => request.header("x-edit-device", id),
+        None => request,
+    };
+    let answer = request
         .header("connection", "Upgrade")
         .header("upgrade", "websocket")
         .header("sec-websocket-version", "13")
@@ -761,7 +770,7 @@ impl Actor {
         self.connecting_at = now_ms();
         let limit = Duration::from_millis(self.times().connect.max(1));
         self.connecting = Some(Box::pin(async move {
-            match tokio::time::timeout(limit, open_socket(url, token)).await {
+            match tokio::time::timeout(limit, open_socket(url, token, None)).await {
                 Ok(opened) => opened,
                 Err(_) => Err(format!(
                     "the line didn't open in {} s; connecting again",

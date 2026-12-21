@@ -156,7 +156,10 @@ async fn the_command_finds_the_server_and_its_feed() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines[0]["hello"]["build"], edit_server::config::BUILD);
+    assert_eq!(
+        lines[0]["hello"]["build"],
+        edit_server::config::current_build()
+    );
     assert_eq!(lines[1]["event"]["text"], "kept from before");
     assert_eq!(lines.len(), 2);
 

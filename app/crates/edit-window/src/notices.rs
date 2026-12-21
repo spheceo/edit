@@ -228,6 +228,13 @@ pub async fn notices_allow() -> String {
         .to_owned()
 }
 
+/// Finished work on another computer arrives over the page's socket. A click opens
+/// the project on that computer even if this window has since switched machines.
+#[tauri::command]
+pub fn notices_post(notice: Notice) {
+    post(&notice);
+}
+
 /// A notification now, as one about finished work would come (shown even with Edit in front).
 #[tauri::command]
 pub fn notices_test(path: String) {

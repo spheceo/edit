@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::files::now_ms;
 use crate::jobs::iso;
 use crate::{diag, App};
@@ -78,9 +78,10 @@ fn from_line(app: &App) -> String {
 
 fn body(app: &App, report: &str, now: u64) -> String {
     cut(format!(
-        "From: {}\nMac: {}\nEdit: {BUILD}\nSent: {}\n\n{}",
+        "From: {}\nMac: {}\nEdit: {}\nSent: {}\n\n{}",
         from_line(app),
         app.machine,
+        current_build(),
         iso(now),
         report.trim()
     ))

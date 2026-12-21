@@ -1564,3 +1564,129 @@ async fn a_smoothed_render_is_marked_and_not_slowed_again() {
         })
     );
 }
+
+fn upload_part(client: &Client, endpoint: &str, offset: usize, bytes: Vec<u8>) -> Request<Body> {
+    Request::builder()
+        .method(Method::PUT)
+        .uri(format!("{endpoint}?offset={offset}"))
+        .header(header::HOST, HOST)
+        .header("x-edit-token", &client.token)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_tunnel_upload_retries_only_the_same_bytes_and_lands_once_on_one_project() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("From the laptop").await;
+    let other = client.new_project("Another edit").await;
+    let dir = client.app.store.uploads_dir(&id);
+    let start = format!("/api/projects/{id}/uploads");
+    let part = 8 * 1024 * 1024;
+    let size = part + 3;
+    let answer = client.post(&start, json!({"size": size})).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    let begun = answer.json();
+    assert_eq!(begun["chunk"], part);
+    let key = begun["transfer"].as_str().unwrap();
+    let put = format!("{start}/{key}");
+    let finish = format!("name=notes.txt&size={size}&transfer={key}");
+    let last = || upload_part(&client, &put, part, b"end".to_vec());
+    assert_eq!(client.send(last()).await.status, StatusCode::CONFLICT);
+    assert_eq!(
+        client
+            .send(upload_part(&client, &put, 0, vec![1, 2]))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .send(upload_part(&client, &put, 0, vec![0; part + 1]))
+            .await
+            .status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        client
+            .delete(&format!("/api/projects/{other}/uploads/{key}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .delete(&format!("/api/script/scripts/{id}/uploads/{key}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    for _ in 0..2 {
+        let receipt = client
+            .send(upload_part(&client, &put, 0, vec![b'x'; part]))
+            .await;
+        assert_eq!(receipt.json()["next"], part);
+    }
+    assert_eq!(
+        client
+            .send(upload_part(&client, &put, 0, vec![b'y'; part]))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        client
+            .send(upload(&client, &id, &finish, vec![]))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!dir.join("notes.txt").exists());
+    assert_eq!(client.send(last()).await.json()["next"], size);
+    assert_eq!(
+        client
+            .send(upload(&client, &other, &finish, vec![]))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let sent = client.send(upload(&client, &id, &finish, vec![])).await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert_eq!(sent.json()["file"], "notes.txt");
+    let result = std::fs::read(dir.join("files/notes.txt")).unwrap();
+    assert_eq!(result.len(), size);
+    assert!(result[..part].iter().all(|&byte| byte == b'x'));
+    assert_eq!(&result[part..], b"end");
+    assert_eq!(
+        client
+            .send(upload(&client, &id, &finish, vec![]))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(edit_server::uploads::list(&dir).len(), 1);
+    assert_eq!(
+        client
+            .post(&start, json!({"size": edit_server::uploads::LIMIT + 1}))
+            .await
+            .status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let next = client.post(&start, json!({"size": 3})).await.json();
+    let cancel = format!("{start}/{}", next["transfer"].as_str().unwrap());
+    assert_eq!(client.delete(&cancel).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        client
+            .send(upload_part(&client, &cancel, 0, b"end".to_vec()))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .contains(".partial-")));
+}

@@ -10,6 +10,7 @@
 // (an Edit V2 chat's waits on the server, which sends it: `editChat`).
 // Words quoted into the chat (chatQuotes.ts) sit in the island until sent.
 
+import { machinePath } from "../lib/devices";
 import { AnimatePresence, motion } from "motion/react";
 import { AlertCircle, ArrowUp, Check, FileText, Film, Image as ImageIcon, Music, Plus, Square, X } from "lucide-react";
 import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
@@ -747,10 +748,11 @@ export function SentFiles({ files }: { files: { name: string; kind: FileKind; ur
     <div className="mb-1 ml-8 flex max-w-[calc(100%-2rem)] flex-wrap justify-end gap-1.5 self-end">
       {files.map((one, index) => {
         if (one.url !== null) {
+          const src = machinePath(one.url);
           return (
             // Opens in the app's image viewer (ImageViewer.tsx); the address is only what ⌘-click takes to a tab.
-            <a key={index} href={one.url} target="_blank" rel="noreferrer" title={one.name} data-view-image={one.url} data-image-name={one.name} className="block cursor-zoom-in overflow-hidden rounded-xl ring-1 ring-line">
-              <img src={one.url} alt={one.name} className="h-24 max-w-[200px] object-cover" />
+            <a key={index} href={src} target="_blank" rel="noreferrer" title={one.name} data-view-image={src} data-image-name={one.name} className="block cursor-zoom-in overflow-hidden rounded-xl ring-1 ring-line">
+              <img src={src} alt={one.name} className="h-24 max-w-[200px] object-cover" />
             </a>
           );
         }

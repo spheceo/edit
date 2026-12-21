@@ -32,7 +32,7 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::files::now_ms;
 use crate::{diag, App};
 
@@ -147,11 +147,13 @@ pub fn release_build() -> bool {
 
 /// This build's version ("0.2.0"), and its nightly number when it's one.
 fn version() -> &'static str {
-    BUILD.strip_prefix('v').unwrap_or(env!("CARGO_PKG_VERSION"))
+    current_build()
+        .strip_prefix('v')
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 fn nightly() -> Option<u64> {
-    BUILD.strip_prefix("nightly-")?.parse().ok()
+    current_build().strip_prefix("nightly-")?.parse().ok()
 }
 
 /// The release archive for this machine, as the release workflow names it.
@@ -593,7 +595,7 @@ fn snapshot(app: &App) -> Value {
     let channel = channel_of(app);
     let state = app.updater.state.lock();
     json!({
-        "current": BUILD,
+        "current": current_build(),
         "latest": state.latest.as_ref().map(|release| release.tag.clone()),
         "channel": channel,
         "phase": state.phase,
@@ -1036,23 +1038,30 @@ fn sha256_of(path: &Path) -> Result<String, String> {
     Ok(crate::tunnel::hex(&hasher.finalize()))
 }
 
-/// The programs in an unpacked release besides the server itself: every executable file at its top, sorted.
+/// Check the archive before changing the installation. A stable or older build has no edit-ui,
+/// but silently skipping an unreadable entry in a new nightly could leave it with the old UI.
 fn programs(unpacked: &Path, server: &str) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(unpacked).map_err(|error| error.to_string())? {
-        let Ok(entry) = entry else { continue };
+        let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+        if name == server || name.starts_with('.') {
             continue;
-        };
-        if name == server || name.starts_with('.') || !meta.is_file() {
+        }
+        let meta = entry
+            .metadata()
+            .map_err(|error| format!("{name}: {error}"))?;
+        if !meta.is_file() {
+            if name == "edit-ui" {
+                return Err("the nightly's edit-ui is not a regular file".into());
+            }
             continue;
         }
         #[cfg(unix)]
         let executable = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
         #[cfg(not(unix))]
         let executable = false;
-        if executable || name == "edit-ffmpeg" || name == "edit-ffprobe" {
+        if executable || matches!(name.as_str(), "edit-ffmpeg" | "edit-ffprobe" | "edit-ui") {
             names.push(name);
         }
     }
@@ -1068,8 +1077,8 @@ fn legacy_layout(unpacked: &Path, running: &Path) -> bool {
         && unpacked.join("edit").is_file()
 }
 
-/// Swaps every program in `unpacked` in beside `running`: the others first, then the server itself over `running`,
-/// the one it replaces kept as `<running>.prev`. The binary to start again into.
+/// Swaps every program in `unpacked` in beside `running`: the others first, then the UI and server together.
+/// Keep the previous program and its UI as `<name>.prev`. Edit.app instead swaps the whole signed bundle.
 pub fn swap_all(unpacked: &Path, running: &Path) -> Result<PathBuf, String> {
     let name = running
         .file_name()
@@ -1085,8 +1094,13 @@ pub fn swap_all(unpacked: &Path, running: &Path) -> Result<PathBuf, String> {
         .map(|one| one.to_string_lossy().into_owned())
         .unwrap_or_default();
     let dir = running.parent().ok_or("the running binary has no folder")?;
+    let mut new_ui = false;
     for one in programs(unpacked, &server)? {
-        swap_in(&unpacked.join(&one), dir, &dir.join(&one), &one)?;
+        if one == "edit-ui" {
+            new_ui = true;
+        } else {
+            swap_in(&unpacked.join(&one), dir, &dir.join(&one), &one)?;
+        }
     }
     // Linux's slow-motion smoothing (slowed.rs), a folder beside the server: replaced whole.
     let rife = unpacked.join("rife");
@@ -1114,6 +1128,15 @@ pub fn swap_all(unpacked: &Path, running: &Path) -> Result<PathBuf, String> {
             );
         }
     }
+    let ui = dir.join("edit-ui");
+    let backup_ui = dir.join("edit-ui.prev");
+    let had_ui = ui.is_file();
+    if had_ui {
+        let _ = std::fs::remove_file(&backup_ui);
+        std::fs::hard_link(&ui, &backup_ui)
+            .or_else(|_| std::fs::copy(&ui, &backup_ui).map(|_| ()))
+            .map_err(|e| format!("couldn't keep the previous nightly UI: {e}"))?;
+    }
     // A single-program release must replace the CLI. Keep both halves of the previous install.
     if legacy_layout(unpacked, running) {
         let cli = dir.join("edit");
@@ -1132,13 +1155,37 @@ pub fn swap_all(unpacked: &Path, running: &Path) -> Result<PathBuf, String> {
         }
         return Ok(cli);
     }
-    swap_in(&binary, dir, running, &name)?;
+    // Do both copies before switching either file. A full disk must not strand the old program.
+    let staged = stage(&binary, dir, &name)?;
+    if new_ui {
+        if let Err(error) = swap_in(&unpacked.join("edit-ui"), dir, &ui, "edit-ui") {
+            let _ = std::fs::remove_file(&staged);
+            return Err(error);
+        }
+    }
+    if let Err(error) = replace(&staged, running) {
+        if new_ui {
+            if had_ui {
+                std::fs::rename(&backup_ui, &ui)
+                    .map_err(|e| format!("{error}, restoring the previous UI: {e}"))?;
+            } else {
+                let _ = std::fs::remove_file(&ui);
+            }
+        }
+        return Err(error);
+    }
     Ok(running.to_path_buf())
 }
 
 fn swap_in(fresh: &Path, dir: &Path, exe: &Path, name: &str) -> Result<(), String> {
+    replace(&stage(fresh, dir, name)?, exe)
+}
+
+fn stage(fresh: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
     let temp = dir.join(format!(".{name}-update"));
     let unwritable = |error: std::io::Error| {
+        // A failed copy can leave a large partial file on an already full disk.
+        let _ = std::fs::remove_file(&temp);
         format!(
             "can't write to {} ({error}); reinstall with the install script",
             dir.display()
@@ -1151,9 +1198,13 @@ fn swap_in(fresh: &Path, dir: &Path, exe: &Path, name: &str) -> Result<(), Strin
         std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))
             .map_err(unwritable)?;
     }
-    if let Err(error) = std::fs::rename(&temp, exe) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(unwritable(error));
+    Ok(temp)
+}
+
+fn replace(temp: &Path, exe: &Path) -> Result<(), String> {
+    if let Err(error) = std::fs::rename(temp, exe) {
+        let _ = std::fs::remove_file(temp);
+        return Err(format!("couldn't replace {}: {error}", exe.display()));
     }
     Ok(())
 }
@@ -1309,6 +1360,63 @@ mod tests {
         std::fs::write(&server, "new").unwrap();
         assert_eq!(installed_program(old).unwrap(), server);
         assert_eq!(installed_program(server.clone()).unwrap(), server);
+    }
+
+    #[test]
+    fn a_malformed_ui_stops_the_update_before_any_files_are_replaced() {
+        let bin = tempfile::tempdir().unwrap();
+        let update = tempfile::tempdir().unwrap();
+        let server = bin.path().join("edit-server");
+        std::fs::write(&server, "old server").unwrap();
+        std::fs::write(update.path().join("edit-server"), "new server").unwrap();
+        std::fs::write(update.path().join("edit-ffmpeg"), "new tool").unwrap();
+        std::fs::create_dir(update.path().join("edit-ui")).unwrap();
+        let error = swap_all(update.path(), &server).unwrap_err();
+        assert!(error.contains("edit-ui"));
+        assert_eq!(std::fs::read_to_string(&server).unwrap(), "old server");
+        assert!(!bin.path().join("edit-ffmpeg").exists());
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_no_partial_update() {
+        let bin = tempfile::tempdir().unwrap();
+        let partial = bin.path().join(".edit-ui-update");
+        std::fs::write(&partial, "unfinished").unwrap();
+        assert!(stage(&bin.path().join("missing"), bin.path(), "edit-ui").is_err());
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn a_nightly_keeps_the_previous_program_and_ui_together_even_if_the_swap_fails() {
+        let bin = tempfile::tempdir().unwrap();
+        let update = tempfile::tempdir().unwrap();
+        let server = bin.path().join("edit-server");
+        let ui = bin.path().join("edit-ui");
+        std::fs::write(&server, "old server").unwrap();
+        std::fs::write(&ui, "old UI").unwrap();
+        std::fs::write(update.path().join("edit-server"), "new server").unwrap();
+        std::fs::write(update.path().join("edit-ui"), "new UI").unwrap();
+        for name in [".edit-server-update", ".edit-ui-update"] {
+            let blocked = bin.path().join(name);
+            std::fs::create_dir(&blocked).unwrap();
+            assert!(swap_all(update.path(), &server).is_err());
+            assert_eq!(std::fs::read_to_string(&server).unwrap(), "old server");
+            assert_eq!(std::fs::read_to_string(&ui).unwrap(), "old UI");
+            std::fs::remove_dir(blocked).unwrap();
+            assert!(!bin.path().join(".edit-server-update").exists());
+        }
+        swap_all(update.path(), &server).unwrap();
+        for (file, expected) in [
+            ("edit-server", "new server"),
+            ("edit-ui", "new UI"),
+            ("edit-server.prev", "old server"),
+            ("edit-ui.prev", "old UI"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(bin.path().join(file)).unwrap(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

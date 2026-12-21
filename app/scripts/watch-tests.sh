@@ -24,7 +24,11 @@ seconds() {
 main=$!
 stopped=0
 while kill -0 "$main" 2>/dev/null; do
-    sleep 10
+    # Check for hangs every ten seconds, but return promptly when the last suite finishes.
+    for _ in {1..10}; do
+        sleep 1
+        kill -0 "$main" 2>/dev/null || break 2
+    done
     while read -r pid elapsed run _; do
         [[ "$run" =~ $program ]] || continue
         [ "$(seconds "$elapsed")" -gt "$limit" ] || continue

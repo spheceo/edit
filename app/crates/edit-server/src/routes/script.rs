@@ -1164,6 +1164,8 @@ async fn upload(
     let query = query.unwrap_or_default();
     let name = crate::http::host::query_param(&query, "name").unwrap_or_default();
     let size = crate::http::host::query_param(&query, "size");
+    let transfer = crate::http::host::query_param(&query, "transfer");
+    let staged = transfer.is_some();
     let prepared = {
         let id = id.clone();
         run(&app, move |app, data| {
@@ -1183,7 +1185,8 @@ async fn upload(
             };
             let dir = store::script_dir(data, &id)?;
             let (upload, name, folder) =
-                script::work::prepare_upload(&dir, &name, size).map_err(bad)?;
+                // A staged file already occupies its space on this volume.
+                script::work::prepare_upload(&dir, &name, if staged { None } else { size }).map_err(bad)?;
             Ok((upload, name, folder, size))
         })
         .await
@@ -1200,12 +1203,26 @@ async fn upload(
             .into_data_stream()
             .map(|piece| piece.map_err(|error| error.to_string()))
     };
-    if let Err(error) = crate::uploads::stream_to_file(pieces, &partial, size, u64::MAX).await {
-        let _ = std::fs::remove_dir_all(&folder);
+    let received = if let Some(key) = transfer {
+        let path = partial.clone();
+        super::blocking(move || {
+            app.transfers
+                .finish(super::transfers::Lane::Script, &id, &key, size, &path)
+        })
+        .await
+        .and_then(|answer| answer)
+        .map_err(|error| error.message)
+    } else {
+        crate::uploads::stream_to_file(pieces, &partial, size, u64::MAX)
+            .await
+            .map(|_| ())
+    };
+    if let Err(error) = received {
+        let _ = tokio::fs::remove_dir_all(&folder).await;
         return said(format!("{name} didn't come through: {error}"));
     }
-    if let Err(error) = std::fs::rename(&partial, folder.join(&name)) {
-        let _ = std::fs::remove_dir_all(&folder);
+    if let Err(error) = tokio::fs::rename(&partial, folder.join(&name)).await {
+        let _ = tokio::fs::remove_dir_all(&folder).await;
         return said(error.to_string());
     }
     match script::work::check_upload(&folder, &name).await {

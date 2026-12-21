@@ -127,14 +127,14 @@ describe("New edit on a channel: long form or short form", () => {
     await newEdit("ch-ted");
     expect([has("Long form"), has("Short form")]).toEqual([false, false]);
     await create();
-    expect(mocks.createProject).toHaveBeenCalledWith({ name: "Suspect Chase", channel: "ch-ted" });
+    expect(mocks.createProject).toHaveBeenCalledWith({ name: "Suspect Chase", channel: "ch-ted" }, null);
   });
 
   it("a channel making Shorts alone shows no choice either: the server makes the Short", async () => {
     await newEdit("ch-shorts");
     expect([has("Long form"), has("Short form")]).toEqual([false, false]);
     await create();
-    expect(mocks.createProject).toHaveBeenCalledWith({ name: "Suspect Chase", channel: "ch-shorts" });
+    expect(mocks.createProject).toHaveBeenCalledWith({ name: "Suspect Chase", channel: "ch-shorts" }, null);
   });
 
   it('a channel set to "both" shows the two, long form first, and sends the one picked', async () => {
@@ -142,7 +142,7 @@ describe("New edit on a channel: long form or short form", () => {
     expect(findButton("Long form").className).toContain("bg-raised");
     expect(findButton("Short form").className).not.toContain("bg-raised");
     await create();
-    expect(mocks.createProject).toHaveBeenLastCalledWith({ name: "Suspect Chase", channel: "ch-both", form: "long" });
+    expect(mocks.createProject).toHaveBeenLastCalledWith({ name: "Suspect Chase", channel: "ch-both", form: "long" }, null);
     act(() => root?.unmount());
     document.body.innerHTML = "";
     await newEdit("ch-both");
@@ -151,7 +151,7 @@ describe("New edit on a channel: long form or short form", () => {
     });
     expect(findButton("Short form").className).toContain("bg-raised");
     await create();
-    expect(mocks.createProject).toHaveBeenLastCalledWith({ name: "Suspect Chase", channel: "ch-both", form: "short" });
+    expect(mocks.createProject).toHaveBeenLastCalledWith({ name: "Suspect Chase", channel: "ch-both", form: "short" }, null);
   });
 
   it("goes when another channel is picked, and the choice starts over at long form", async () => {
@@ -183,6 +183,6 @@ describe("New edit on a channel: long form or short form", () => {
       findButton("Start the edit").click();
     });
     await flush();
-    expect(mocks.importScript).toHaveBeenCalledWith("s-1", { channel: "ch-both", form: "short" });
+    expect(mocks.importScript).toHaveBeenCalledWith("s-1", { channel: "ch-both", form: "short" }, null);
   });
 });

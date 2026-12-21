@@ -353,6 +353,14 @@ impl Live {
         .await
     }
 
+    // The command can answer before the agent's background writer has replaced the file.
+    async fn flush(&self) {
+        let app = Arc::clone(&self.app);
+        tokio::task::spawn_blocking(move || app.agent.flush())
+            .await
+            .unwrap();
+    }
+
     async fn socket(
         &self,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
@@ -411,6 +419,67 @@ fn running(chat: &Value) -> bool {
 }
 
 // ── A turn, end to end ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_sent_through_a_personal_tunnel_uses_only_that_computers_project_and_tools() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home, |_| {}).await;
+    // Startup can finish restoring the empty test home after the server starts listening.
+    tokio::time::timeout(PATIENCE, async {
+        while live.app.accounts.status_json()["restoring"] == true {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("account restoration to finish before installing the test owner");
+    live.app.relay.set_url("http://127.0.0.1:1");
+    live.app
+        .accounts
+        .signed_in_for_tests(&["use", "edit.bodycam"], false);
+    live.app
+        .tunnel
+        .trust_for_tests("personal-test", "person-test", false);
+    let id = live.project("On the Mini").await;
+    let door = edit_server::tunnel::door_router(Arc::clone(&live.app));
+    let instruction = "[tool] check this project";
+    let send = |machine: &str| {
+        let request = Request::post(format!("/api/projects/{id}/agent"))
+            .header("authorization", "Bearer personal-test")
+            .header("x-edit-device", machine)
+            .header("x-edit-from-afar", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"text": instruction}).to_string()))
+            .unwrap();
+        door.clone().oneshot(request)
+    };
+    assert_eq!(send("other-computer").await.unwrap().status(), 403);
+    assert!(live.log().is_empty());
+    let machine = edit_server::accounts::machine_id();
+    assert_eq!(send(&machine).await.unwrap().status(), 200);
+    let chat = live.idle(&id).await;
+    assert_eq!(user_texts(&chat), [instruction]);
+    let log = live.log();
+    let calls: Vec<_> = log
+        .iter()
+        .filter(|row| row["mcp"] == "get_project")
+        .collect();
+    assert_eq!(calls.len(), 1, "{chat:#}");
+    assert_eq!(calls[0]["error"], false);
+    assert!(calls[0]["text"].as_str().unwrap().contains("On the Mini"));
+    assert_eq!(
+        calls[0]["url"],
+        format!(
+            "http://127.0.0.1:{}/mcp?project={id}&by=edit",
+            live.server.addr.port()
+        )
+    );
+    live.stop().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_turn_streams_over_the_socket_calls_edit_and_is_kept_in_the_chat_file() {
@@ -744,6 +813,7 @@ async fn pause_resume_cancel_and_stop() {
     assert_eq!(paused, json!({ "ok": true, "paused": true }));
     live.idle(&id).await;
     assert!(live.log().iter().any(|line| line["interrupt"] == true));
+    live.flush().await;
     let kept: Value =
         serde_json::from_str(&std::fs::read_to_string(home.path().join("paused.json")).unwrap())
             .unwrap();
@@ -770,6 +840,7 @@ async fn pause_resume_cancel_and_stop() {
         .find_map(|line| line["session"].as_str())
         .unwrap();
     assert_eq!(flag(&starts(&log)[1], "--resume"), Some(first));
+    live.flush().await;
     let kept: Value =
         serde_json::from_str(&std::fs::read_to_string(home.path().join("paused.json")).unwrap())
             .unwrap();
@@ -1000,17 +1071,8 @@ async fn models_status_and_what_a_message_may_ask_for() {
         json!(["low", "medium", "high"])
     );
     assert_eq!(models["provider"], "claude");
-    assert!(
-        home.path().join("agent/claude-models.json").exists() || {
-            tokio::task::spawn_blocking({
-                let app = Arc::clone(&live.app);
-                move || app.agent.flush()
-            })
-            .await
-            .unwrap();
-            home.path().join("agent/claude-models.json").exists()
-        }
-    );
+    live.flush().await;
+    assert!(home.path().join("agent/claude-models.json").exists());
 
     // The person's pick, and a project's own.
     let choice = live.get("/api/models").await;

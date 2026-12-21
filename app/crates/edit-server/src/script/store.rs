@@ -430,7 +430,9 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     if let Some(built) = script.get("builtAt") {
         row.insert("builtAt".to_owned(), built.clone());
     }
-    if text(script, "status") == "error" && text(script, "stuckOn") == crate::config::BUILD {
+    if text(script, "status") == "error"
+        && text(script, "stuckOn") == crate::config::current_build()
+    {
         row.insert("retryHelps".to_owned(), json!(false));
     }
     row.insert(

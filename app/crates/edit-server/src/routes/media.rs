@@ -182,6 +182,8 @@ async fn upload_media(
         .transpose()?;
     let origin = query_param(&query, "origin").unwrap_or_default();
     let chat = query_param(&query, "chat").as_deref() == Some("true");
+    let transfer = query_param(&query, "transfer");
+    let place = query_param(&query, "place").as_deref() == Some("true");
     {
         let app = Arc::clone(&app);
         let id = id.clone();
@@ -222,19 +224,26 @@ async fn upload_media(
             .into_data_stream()
             .map(|piece| piece.map_err(|error| error.to_string()))
     };
-    if let Err(error) = uploads::stream_to_file(pieces, &partial, size, LIMIT).await {
-        let (partial, target) = (partial.clone(), target.clone());
-        let _ = blocking(move || {
-            let _ = std::fs::remove_file(partial);
-            let _ = std::fs::remove_file(target);
-        })
-        .await;
-        return Err(bad(format!("upload of {name} failed: {error}")));
+    if transfer.is_none() {
+        if let Err(error) = uploads::stream_to_file(pieces, &partial, size, LIMIT).await {
+            let (partial, target) = (partial.clone(), target.clone());
+            let _ = blocking(move || {
+                let _ = std::fs::remove_file(partial);
+                let _ = std::fs::remove_file(target);
+            })
+            .await;
+            return Err(bad(format!("upload of {name} failed: {error}")));
+        }
     }
     let answer = blocking(move || {
         let kept_target = std::cell::Cell::new(false);
         let result = (|| {
-            std::fs::rename(&partial, &target).map_err(|error| bad(error.to_string()))?;
+            if let Some(key) = transfer {
+                app.transfers
+                    .finish(super::transfers::Lane::Edit, &id, &key, size, &target)?;
+            } else {
+                std::fs::rename(&partial, &target).map_err(|error| bad(error.to_string()))?;
+            }
             // Any file: media as it is or converted (a HEIC a PNG, a WMV an MP4), anything else kept as the project's
             // file.
             match uploads::plan(&target, &dir.join("converted")) {
@@ -260,7 +269,7 @@ async fn upload_media(
                         &app,
                         &id,
                         &[path.to_string_lossy().into_owned()],
-                        false,
+                        place,
                         origin,
                     )
                     .map_err(bad)?;

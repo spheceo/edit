@@ -22,6 +22,7 @@ import { Button, ConfirmDialog, cx, DialogActions, DialogTitle, IconButton, Moda
 import { conversationEntries } from "../lib/agentTurns";
 import { footageIn, footageLine, WORKSPACE_NAMES, type IdeaFootage, type IdeaImage } from "@edit/types/ideas";
 import { chatImageUrl, ideasApi, imageUrl, NICHE, viewsLabel, working, type Idea, type IdeaChange, type IdeaPage as Page } from "../lib/ideas";
+import { workKey } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
 import { Loader as EditLoader } from "../components/Logo";
@@ -624,7 +625,7 @@ export function scriptStart(idea: Idea): NewProjectStart {
 
 /** New project on Home, opened as `scriptStart` says. */
 function startScript(idea: Idea): void {
-  sessionStorage.setItem("edit.newProject", JSON.stringify(scriptStart(idea)));
+  sessionStorage.setItem(workKey("edit.newProject"), JSON.stringify(scriptStart(idea)));
   navigate("/");
 }
 
@@ -928,7 +929,7 @@ function Chat({ id, idea, untaught = false, onAsked }: { id: string; idea: Idea;
         files,
         model: { revising: ideaBuilt(idea) },
         placeholder: untaught ? "Tell the agent how this channel's ideas should be written…" : "Ask for another angle, or a change…",
-        draft: `ideas.chat-draft.${id}`,
+        draft: workKey(`ideas.chat-draft.${id}`),
         thinking: running ? (step ?? other) : undefined,
         empty: <Empty title="Ask for a change" detail="Another angle, punchier titles, one more title, a different place in the thumbnail. Claude changes the idea as you watch." />,
       }}

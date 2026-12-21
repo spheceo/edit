@@ -5,6 +5,7 @@
 
 import { create } from "zustand";
 
+import { hosted } from "./devices";
 import { request } from "./api";
 import { readSetting, writeSetting } from "./storage";
 
@@ -47,7 +48,8 @@ function show(style: IconStyle) {
 /** At start: the kept style at once, then the server's. */
 export function startAppIcon() {
   show(useAppIcon.getState().style);
-  void request<{ style: string }>("GET", "/api/icon")
+  if (hosted) return;
+  void request<{ style: string }>("GET", "/api/icon", undefined, null)
     .then((answer) => {
       const style = known(answer.style);
       if (style) show(style);
@@ -60,7 +62,7 @@ export async function chooseAppIcon(style: IconStyle): Promise<void> {
   const was = useAppIcon.getState().style;
   show(style);
   try {
-    await request("PUT", "/api/icon", { style });
+    await request("PUT", "/api/icon", { style }, null);
   } catch (error) {
     show(was);
     throw error;

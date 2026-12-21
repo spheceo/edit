@@ -105,6 +105,21 @@ describe("automatic settling and the legacy fallback", () => {
     expect(plans).toHaveLength(2);
     expect(plans.flatMap((one) => one.units)).toEqual([]);
   });
+
+  it("keeps an original another project plays directly, even when one owner could fetch it again", () => {
+    const direct = JSON.stringify({
+      media: [{
+        id: "d1",
+        name: "bodycam.mp4",
+        kind: "video",
+        cloud: { source: `sha256:${HEX}`, original: `edit/originals/sha256/${HEX}/bodycam.mp4`, proxy: `edit/originals/sha256/${HEX}/bodycam.mp4`, size: 900 },
+      }],
+    });
+    const other = { ...at(10, true), projectId: "other", footage: footageOf(direct) };
+    const plans = plan({ now: NOW, projects: [at(10, true), other], scripts: [], held: new Map(), registry: new Map() });
+    expect(plans.flatMap((one) => one.units)).toEqual([]);
+    expect(plans[0]!.kept).toContainEqual(expect.objectContaining({ base: `sha256:${HEX}`, why: "no recoverable source link" }));
+  });
 });
 
 describe("the footage sweep keeps where footage came from", () => {

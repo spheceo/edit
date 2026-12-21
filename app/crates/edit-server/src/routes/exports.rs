@@ -491,6 +491,12 @@ async fn exported_file(
         let path = path.clone();
         blocking(move || {
             let rec = app.exports.record_of(app.store.home(), &path);
+            if rec
+                .as_ref()
+                .is_some_and(|(id, _)| !crate::routes::export_allowed(&app, id))
+            {
+                return (false, None);
+            }
             (
                 rec.is_some() || app.exports.exported(app.store.home(), &path),
                 rec.and_then(|(id, r)| r.cloud_key.map(|key| (id, key))),
@@ -543,6 +549,9 @@ pub(super) fn exports_here(app: &App) -> Vec<Value> {
         let Value::Array(own) = own else {
             continue;
         };
+        if !crate::routes::export_allowed(app, &project) {
+            continue;
+        }
         let live = app.store.get(&project);
         let fps = live.as_ref().map_or(30.0, |live| live.project.fps());
         for record in own {
@@ -612,7 +621,12 @@ async fn copy_export(State(app): State<Arc<App>>, request: Request) -> ApiResult
     };
     reach(&app, &[&folder]).await?;
     let to = blocking(move || {
-        if !app.exports.exported(app.store.home(), &path) {
+        if !app.exports.exported(app.store.home(), &path)
+            || app
+                .exports
+                .record_of(app.store.home(), &path)
+                .is_some_and(|(id, _)| !crate::routes::export_allowed(&app, &id))
+        {
             return Err(bad("not one of Edit's exports"));
         }
         let folder = PathBuf::from(&folder);
@@ -673,6 +687,16 @@ fn stored_exports(app: &App) -> Vec<Stored> {
         let Value::Array(own) = own else {
             continue;
         };
+        // A hidden project's exports aren't theirs to see or delete, and
+        // aren't listed as loose files in the export folder either.
+        if !crate::routes::export_allowed(app, project) {
+            seen.extend(
+                own.iter()
+                    .filter_map(|record| record.get("path").and_then(Value::as_str))
+                    .map(str::to_owned),
+            );
+            continue;
+        }
         let at = |record: &Value| {
             record
                 .get("finished_ms")

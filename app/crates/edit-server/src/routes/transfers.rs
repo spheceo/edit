@@ -2,6 +2,10 @@
 //! repeat the same offset, never append it twice. The ordinary upload route consumes a
 //! finished transfer once, without copying it, and does all the usual conversion and import.
 //! Until then the file is private to this project and disappears on cancel, idle or shutdown.
+//! A remote client asks for that import in the background (`background=true`): converting
+//! can outlast the remote proxy's read timeout, so the finish answers `{job}` at once and
+//! `GET …/uploads/{key}` answers 202 until the import's own answer is ready. Asking to
+//! finish the same transfer again returns the same job, never a second import.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -33,7 +37,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
             .route(&format!("{base}/{{id}}/uploads"), post(begin))
             .route(
                 &format!("{base}/{{id}}/uploads/{{key}}"),
-                put(append).delete(cancel),
+                put(append).delete(cancel).get(landed),
             )
             .layer(Extension(lane))
     };
@@ -72,7 +76,25 @@ struct Upload {
 }
 
 #[derive(Default)]
-pub(crate) struct Transfers(Mutex<HashMap<String, Arc<Mutex<Upload>>>>);
+pub(crate) struct Transfers(
+    Mutex<HashMap<String, Arc<Mutex<Upload>>>>,
+    Mutex<HashMap<String, Landing>>,
+);
+
+/// A finished transfer's import running in the background, then its answer for a while.
+struct Landing {
+    project: String,
+    answer: Option<Result<String, ApiError>>,
+    at: Instant,
+}
+
+/// What finishing a transfer in the background found.
+pub(super) enum Begun {
+    /// Already importing (or imported): the same job.
+    Same,
+    /// Start it now.
+    New,
+}
 
 fn expired() -> ApiError {
     not_found("This transfer is no longer open. Send the file again.")
@@ -91,6 +113,36 @@ impl Transfers {
         }
         drop(upload);
         Ok(entry)
+    }
+
+    /// Claims `key`'s background import for project `id`, unless it was claimed before.
+    pub(super) fn begin_landing(&self, id: &str, key: &str) -> ApiResult<Begun> {
+        let mut landings = self.1.lock();
+        landings.retain(|_, one| one.answer.is_none() || one.at.elapsed() < ABANDONED);
+        if let Some(one) = landings.get(key) {
+            return if one.project == id {
+                Ok(Begun::Same)
+            } else {
+                Err(expired())
+            };
+        }
+        landings.insert(
+            key.to_owned(),
+            Landing {
+                project: id.to_owned(),
+                answer: None,
+                at: Instant::now(),
+            },
+        );
+        Ok(Begun::New)
+    }
+
+    /// `key`'s background import ended with `answer`.
+    pub(super) fn landed(&self, key: &str, answer: Result<String, ApiError>) {
+        if let Some(one) = self.1.lock().get_mut(key) {
+            one.answer = Some(answer);
+            one.at = Instant::now();
+        }
     }
 
     pub(super) fn finish(
@@ -265,4 +317,29 @@ async fn cancel(
         Ok::<_, ApiError>(StatusCode::NO_CONTENT)
     })
     .await?
+}
+
+/// A background import's state: 202 while it runs, then its own answer (or refusal).
+async fn landed(
+    State(app): State<Arc<App>>,
+    Extension(lane): Extension<Lane>,
+    Path((id, key)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    if lane != Lane::Edit {
+        return Err(expired());
+    }
+    let landings = app.transfers.1.lock();
+    let one = landings
+        .get(&key)
+        .filter(|one| one.project == id)
+        .ok_or_else(expired)?;
+    match &one.answer {
+        None => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({ "job": key, "state": "importing" })),
+        )
+            .into_response()),
+        Some(Ok(text)) => Ok(crate::routes::raw_json(StatusCode::OK, text.clone())),
+        Some(Err(error)) => Err(ApiError::new(error.status, error.message.clone())),
+    }
 }

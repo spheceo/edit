@@ -110,9 +110,28 @@ pub async fn upload(client: &Client, project: &str, path: &Path, place: bool) ->
                 )));
             }
         }
-        client
-            .api("POST", &format!("{finish}&transfer={key}"), None)
-            .await
+        // Converting can outlast a remote computer's proxy: the import runs in the
+        // background there and is followed here until it answers.
+        let mut answer = client
+            .api(
+                "POST",
+                &format!("{finish}&transfer={key}&background=true"),
+                None,
+            )
+            .await?;
+        let mut misses = 0;
+        while answer.get("job").text() == key {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            answer = match client.api("GET", &endpoint, None).await {
+                Ok(answer) => answer,
+                Err(error) if error.status.is_none_or(|status| status >= 500) && misses < 30 => {
+                    misses += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+        }
+        Ok(answer)
     }
     .await;
     if result.is_err() {

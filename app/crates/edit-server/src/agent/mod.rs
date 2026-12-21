@@ -2628,7 +2628,23 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
     let key = run.key.clone();
     let mut turn = ClaudeTurn::new(now_ms());
     let mut result: Option<Value> = None;
+    // OpenCode holds its step limit itself; the dollar budget is held here, between steps.
+    let mut over: Option<String> = None;
     while let Some(message) = session.next().await {
+        if let Some(cap) = run
+            .cap
+            .filter(|cap| over.is_none() && session.spent() >= *cap)
+        {
+            over = Some(limit_reached(&format!("its ${cap:.2} budget")));
+            diag::warn(
+                "agent",
+                &format!("{key}: OpenCode reached its ${cap:.2} budget; stopping the turn"),
+            );
+            let (session, grace) = (Arc::clone(&session), app.agent.timing().stop_grace);
+            tokio::spawn(async move {
+                let _ = session.interrupt(grace).await;
+            });
+        }
         if message.get("type").and_then(Value::as_str) == Some("result") {
             result = Some(message.clone());
         }
@@ -2738,6 +2754,9 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
                 "OpenCode stopped before the turn finished; send your message again.".to_owned(),
             );
         }
+    }
+    if over.is_some() {
+        error = over;
     }
     let (on, halted, steering) = {
         let mut state = app.agent.state.lock();
@@ -2860,7 +2879,11 @@ async fn codex_turn(
         .await
         .ok_or_else(|| codex::NOT_INSTALLED.to_owned())?;
     let code = workshop(app, &project).await;
-    let (_max_turns, cap) = app.mcp.review_guard.limits(&project, budget);
+    let (max_turns, cap) = app.mcp.review_guard.limits(&project, budget);
+    // Codex reports no spending, so it can't hold a dollar limit: refuse rather than run unbounded.
+    if let Some(cap) = cap {
+        return Err(format!("Codex can't keep this turn within ${cap:.2}: it reports no spending. Pick a Claude or OpenCode model for it."));
+    }
     tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
     let system = instructions::agent_instructions_for(app, &live.project, "codex");
     let mcp_url = format!(
@@ -2957,7 +2980,14 @@ async fn codex_turn(
                 format!("(Edit, automatically) Where the edit stands now:\n{brief}\n\n{prompt}");
         }
     }
-    run_codex(app, key, generation, prompt, options, scratch, model)
+    run_codex(
+        app, key, generation, prompt, options, scratch, model, max_turns,
+    )
+}
+
+/// Why a turn was stopped at one of its limits.
+fn limit_reached(what: &str) -> String {
+    format!("Stopped at {what}. Send a message to continue.")
 }
 
 /// What a Codex turn's follower needs to start it again.
@@ -2968,9 +2998,12 @@ struct CodexFollow {
     options: codex::Options,
     scratch: Option<crate::effects::Scratch>,
     model: String,
+    /// The most model calls the turn may make.
+    max_turns: u32,
 }
 
 /// Starts a Codex turn, sends its prompt and follows it in the background.
+#[allow(clippy::too_many_arguments)]
 fn run_codex(
     app: &Arc<App>,
     key: &str,
@@ -2979,6 +3012,7 @@ fn run_codex(
     options: codex::Options,
     scratch: Option<crate::effects::Scratch>,
     model: String,
+    max_turns: u32,
 ) -> Result<(), String> {
     let session = codex::Session::start(&options)
         .map_err(|error| format!("Codex couldn't start: {error}"))?;
@@ -3005,6 +3039,7 @@ fn run_codex(
         options,
         scratch,
         model,
+        max_turns,
     };
     tokio::spawn(follow_codex(Arc::clone(app), follow, Arc::clone(&session)));
     if !still_on(app, key, generation) {
@@ -3021,7 +3056,23 @@ async fn follow_codex(app: Arc<App>, mut run: CodexFollow, session: Arc<codex::S
     let key = run.key.clone();
     let mut turn = ClaudeTurn::new(now_ms());
     let mut result: Option<Value> = None;
+    // Codex has no turn limit of its own: count its model calls here.
+    let mut over: Option<String> = None;
     while let Some(message) = session.next().await {
+        if over.is_none() && turn.calls > u64::from(run.max_turns) {
+            over = Some(limit_reached(&format!("{} model calls", run.max_turns)));
+            diag::warn(
+                "agent",
+                &format!(
+                    "{key}: Codex reached {} model calls; stopping the turn",
+                    run.max_turns
+                ),
+            );
+            let (session, grace) = (Arc::clone(&session), app.agent.timing().stop_grace);
+            tokio::spawn(async move {
+                let _ = session.interrupt(grace).await;
+            });
+        }
         if message.get("type").and_then(Value::as_str) == Some("result") {
             result = Some(message.clone());
         }
@@ -3134,6 +3185,9 @@ async fn follow_codex(app: Arc<App>, mut run: CodexFollow, session: Arc<codex::S
                 Some("Codex stopped before the turn finished; send your message again.".to_owned());
         }
     }
+    if over.is_some() {
+        error = over;
+    }
     let (on, halted, steering) = {
         let mut state = app.agent.state.lock();
         let steering = state.steering.contains(&key);
@@ -3202,6 +3256,7 @@ async fn follow_codex(app: Arc<App>, mut run: CodexFollow, session: Arc<codex::S
                     options,
                     run.scratch.take(),
                     run.model.clone(),
+                    run.max_turns,
                 ) {
                     Ok(()) => return,
                     Err(failed) => error = Some(failed),

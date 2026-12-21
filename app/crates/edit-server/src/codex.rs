@@ -398,7 +398,19 @@ impl Session {
                 fields.insert("bearer_token_env_var".into(), json!("EDIT_CODEX_TOKEN"));
             }
         }
-        let config = json!({ "mcp_servers": { "edit": edit } });
+        let config = if self.media.is_none() {
+            // Only Edit's own server runs in Edit's sessions: switch off every
+            // other MCP server and app the person configured for coding.
+            let inherited = self
+                .request("config/read", json!({"cwd": self.options.cwd}))
+                .await
+                .ok()
+                .and_then(|settings| settings.get("config").cloned())
+                .unwrap_or(Value::Null);
+            edit_only(&inherited, edit)
+        } else {
+            json!({ "mcp_servers": { "edit": edit } })
+        };
         let thread = if let Some(tools) = &self.media {
             let settings = self
                 .request("config/read", json!({"cwd": self.options.cwd}))
@@ -732,7 +744,27 @@ async fn read_events(
     let _ = sender.send(json!({ "method": "edit/eof" }));
 }
 
-/// The answer to a server request: Edit's own MCP tool calls are approved, everything else that asks is declined.
+/// A thread's config with Edit's server on and every other MCP server and app off (`inherited` is `config/read`'s).
+fn edit_only(inherited: &Value, edit: Value) -> Value {
+    let mut servers = serde_json::Map::new();
+    if let Some(entries) = inherited.get("mcp_servers").and_then(Value::as_object) {
+        for name in entries.keys().filter(|name| *name != "edit") {
+            servers.insert(name.clone(), json!({ "enabled": false }));
+        }
+    }
+    servers.insert("edit".into(), edit);
+    let mut apps = serde_json::Map::new();
+    if let Some(entries) = inherited.get("apps").and_then(Value::as_object) {
+        for name in entries.keys() {
+            apps.insert(name.clone(), json!({ "enabled": false }));
+        }
+    }
+    apps.insert("_default".into(), json!({ "enabled": false }));
+    json!({ "mcp_servers": servers, "apps": apps })
+}
+
+/// The answer to a server request: only a tool-call approval from Edit's own MCP server is accepted (it also runs
+/// unattended), everything else that asks is declined.
 fn server_response(method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "mcpServer/elicitation/request" => {
@@ -744,7 +776,7 @@ fn server_response(method: &str, params: &Value) -> Result<Value, String> {
                 .get("serverName")
                 .and_then(Value::as_str)
                 .is_some_and(|server| server == "edit");
-            if approval == Some("mcp_tool_call") || edit {
+            if approval == Some("mcp_tool_call") && edit {
                 Ok(json!({ "action": "accept", "content": null, "_meta": null }))
             } else {
                 Ok(json!({ "action": "decline", "content": null, "_meta": null }))
@@ -1565,6 +1597,34 @@ mod tests {
         let mut stopped = translator();
         let done = stopped.finish(true, "", 10);
         assert_eq!(done[0]["errors"][0], "Codex stopped.");
+    }
+
+    #[test]
+    fn only_edits_own_tool_approvals_are_accepted() {
+        let ask = |kind: Option<&str>, server: &str| {
+            let mut params = json!({ "serverName": server });
+            if let Some(kind) = kind {
+                params["_meta"] = json!({ "codex_approval_kind": kind });
+            }
+            server_response("mcpServer/elicitation/request", &params).unwrap()["action"].clone()
+        };
+        assert_eq!(ask(Some("mcp_tool_call"), "edit"), "accept");
+        assert_eq!(ask(Some("mcp_tool_call"), "github"), "decline");
+        assert_eq!(ask(None, "edit"), "decline");
+        assert_eq!(ask(Some("other"), "edit"), "decline");
+    }
+
+    #[test]
+    fn edits_sessions_switch_off_other_servers_and_apps() {
+        let inherited = json!({
+            "mcp_servers": { "github": {}, "edit": {} },
+            "apps": { "drive": { "enabled": true } },
+        });
+        let config = edit_only(&inherited, json!({ "url": "http://x" }));
+        assert_eq!(config["mcp_servers"]["github"]["enabled"], false);
+        assert_eq!(config["mcp_servers"]["edit"]["url"], "http://x");
+        assert_eq!(config["apps"]["drive"]["enabled"], false);
+        assert_eq!(config["apps"]["_default"]["enabled"], false);
     }
 
     #[test]

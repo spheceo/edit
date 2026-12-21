@@ -72,11 +72,11 @@ fn stem_of(given: &str) -> String {
 
 /// FFmpeg's copy of a media file's masks (effects.ts `footageMaskFilter`): the same boxes and strength, applied while
 /// the stretch is transcoded.
-fn mask_filter(media: &Media, start: f64, end: f64, out_width: f64) -> Option<String> {
+pub(crate) fn mask_filter(media: &Media, start: f64, end: f64, out_width: f64) -> Option<String> {
     let masks: Vec<_> = media
         .masks
         .iter()
-        .filter(|mask| mask.from.unwrap_or(0.0) < end && mask.to.unwrap_or(media.duration) > start)
+        .filter(|mask| mask.from.unwrap_or(0.0) < end && mask.to.is_none_or(|to| to > start))
         .collect();
     if masks.is_empty() {
         return None;
@@ -100,7 +100,7 @@ fn mask_filter(media: &Media, start: f64, end: f64, out_width: f64) -> Option<St
         );
         let radius = fixed((f64::from(mask.radius) * scale).max(1.0), 2);
         let from = start.max(mask.from.unwrap_or(0.0));
-        let to = end.min(mask.to.unwrap_or(media.duration));
+        let to = mask.to.map_or(end, |to| end.min(to));
         let enable = if from <= start && to >= end {
             String::new()
         } else {
@@ -882,6 +882,39 @@ async fn track(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_still_keeps_the_masks_hiding_its_moment() {
+        let media: Media = serde_json::from_value(json!({
+            "id": "m1", "name": "cam.mp4", "path": "/cam.mp4", "kind": "video",
+            "duration": 30.0, "width": 1920, "height": 1080,
+            "masks": [
+                {"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2, "radius": 20.0, "feather": 0.0, "mosaic": 0.0, "from": 4.0, "to": 6.0},
+                {"x": 0.5, "y": 0.5, "width": 0.2, "height": 0.2, "radius": 20.0, "feather": 0.0, "mosaic": 0.0, "from": 20.0},
+            ],
+        }))
+        .unwrap_or_else(|error| panic!("{error}"));
+        let at = |time: f64| mask_filter(&media, time, time + 0.001, 1920.0);
+        let five = at(5.0).unwrap_or_default();
+        assert!(
+            five.contains("iw*0.100000")
+                && !five.contains("iw*0.500000")
+                && !five.contains("enable")
+        );
+        assert!(at(10.0).is_none());
+        assert!(at(25.0).unwrap_or_default().contains("iw*0.500000"));
+        // A picture's masks have no end: its duration is 0.
+        let mut picture = media.clone();
+        picture.duration = 0.0;
+        picture.masks.truncate(1);
+        for mask in &mut picture.masks {
+            mask.from = None;
+            mask.to = None;
+        }
+        assert!(
+            mask_filter(&picture, 0.0, 0.001, 1920.0).is_some_and(|one| !one.contains("enable"))
+        );
+    }
 
     #[test]
     fn levels_and_waves_read_a_tone() {

@@ -53,6 +53,8 @@ export interface FootageMedia {
 export interface Footage {
   media: FootageMedia[];
   refs: Set<string>;
+  /** Footage this project plays straight from its stored file (uploaded as itself): it has no copy to fetch again. */
+  direct?: Set<string>;
 }
 
 export interface SweepProject extends Activity {
@@ -294,11 +296,17 @@ export function footageOf(text: string): Footage | null {
   const media = (body as { media?: unknown } | null)?.media;
   if (!Array.isArray(media)) return null;
   const out: FootageMedia[] = [];
+  const direct = new Set<string>();
   for (const one of media as Record<string, unknown>[]) {
     const cloud = one?.cloud as Record<string, unknown> | undefined;
     if (!cloud || typeof cloud.source !== "string" || typeof cloud.original !== "string" || typeof cloud.proxy !== "string") continue;
-    // Uploaded as itself (a render, a sound, a picture): no source to fetch it from again.
-    if (cloud.proxy === cloud.original || one.library != null || one.effect != null) continue;
+    // Uploaded as itself (a render, a sound, a picture): no source to fetch it from again,
+    // so another project sharing the same original must never release it.
+    if (cloud.proxy === cloud.original || one.library != null || one.effect != null) {
+      direct.add(baseOf(cloud.source));
+      for (const ref of identities(cloud.original)) direct.add(ref);
+      continue;
+    }
     if (one.kind !== "video" && one.kind !== "audio") continue;
     out.push({
       id: String(one.id ?? ""),
@@ -310,7 +318,7 @@ export function footageOf(text: string): Footage | null {
       ...(typeof one.origin === "string" && one.origin !== "" ? { origin: one.origin } : {}),
     });
   }
-  return { media: out, refs: identities(text) };
+  return { media: out, refs: identities(text), direct };
 }
 
 /** A live script as the sweep sees it. */
@@ -373,6 +381,8 @@ export function plan(input: PlanInput): Planned[] {
       const base = baseOf(medium.source);
       if (!refetchable({ kind: kindOf(base), media: [medium] })) unrecoverable.add(base);
     }
+    // Every owner of an original must be able to restore it: one that plays it directly cannot.
+    for (const ref of project.footage.direct ?? []) if (!cleared.has(ref)) unrecoverable.add(ref);
     for (const ref of project.footage.refs) {
       if (!cleared.has(ref)) {
         const set = users.get(ref) ?? new Set<string>();
@@ -440,7 +450,7 @@ export function plan(input: PlanInput): Planned[] {
       }
       // Never discard a sole copy, even if Done. All users of this source
       // must have enough information to restore their own media.
-      if (unrecoverable.has(base) || !refetchable({ kind, media })) {
+      if (unrecoverable.has(base) || [...named].some((ref) => unrecoverable.has(ref)) || !refetchable({ kind, media })) {
         planned.kept.push({ base, kind, bytes, why: "no recoverable source link" });
         continue;
       }

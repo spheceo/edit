@@ -122,6 +122,51 @@ pub fn live_or_404(app: &App, id: &str) -> ApiResult<Live> {
     Ok(live)
 }
 
+/// Before every `/api/projects/{id}/…` route: a project the signed-in person
+/// may not work on (kinds.rs) is refused here, in one place, so a chat, its
+/// playback or its exports never answer for a project hidden from them, even
+/// one cached here from before their permissions changed.
+pub async fn project_guard(
+    axum::extract::State(app): axum::extract::State<Arc<App>>,
+    matched: Option<axum::extract::MatchedPath>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let pattern = matched
+        .as_ref()
+        .map_or("", axum::extract::MatchedPath::as_str);
+    if !pattern.starts_with("/api/projects/{id}") || !app.store.restricted() {
+        return next.run(request).await;
+    }
+    let id = request
+        .uri()
+        .path()
+        .strip_prefix("/api/projects/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("")
+        .to_owned();
+    let live = match app.store.cached(&id) {
+        Some(live) => Some(live),
+        None => {
+            let store_app = Arc::clone(&app);
+            tokio::task::spawn_blocking(move || store_app.store.get(&id))
+                .await
+                .ok()
+                .flatten()
+        }
+    };
+    if let Some(why) = live.and_then(|live| app.store.unavailable_of(&live.project)) {
+        return crate::http::error::ApiError::new(StatusCode::FORBIDDEN, why).into_response();
+    }
+    next.run(request).await
+}
+
+/// Whether an export of `project` (from exports.json) may be shown, fetched,
+/// copied or deleted by the signed-in person: never one of a hidden project.
+pub fn export_allowed(app: &App, project: &str) -> bool {
+    !app.store.restricted() || app.store.unavailable(project).is_none()
+}
+
 /// A five-letter name for a project id that's easy to type (short_id.ts): the first 25 bits of its sha256, base32.
 pub fn short_id(id: &str) -> String {
     use sha2::{Digest, Sha256};

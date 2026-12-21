@@ -569,3 +569,72 @@ async fn a_route_asked_with_the_wrong_method_says_which_it_takes() {
         "{allowed}"
     );
 }
+
+#[tokio::test]
+async fn creator_only_projects_hide_their_chat_playback_and_exports() {
+    use edit_core::{Creator, Project, Settings};
+    let home = Home::new();
+    let client = Client::open(&home);
+    let person = |sub: &str| Creator {
+        sub: sub.into(),
+        name: "Same name".into(),
+        picture: None,
+    };
+    for id in ["p1-mine", "p1-theirs"] {
+        let mut project = Project::new(id.into(), "Cut".into(), Settings::default());
+        project.channel = Some("ted".into());
+        project.created_by = Some(person(id));
+        client.app.store.put(project, "test").unwrap();
+    }
+    let file = home.path().join("theirs.mp4");
+    std::fs::write(&file, b"video").unwrap();
+    let path = file.to_string_lossy().into_owned();
+    let record = json!({"path": path, "name": "theirs.mp4", "finished_ms": 1, "seconds": 1.0, "bytes": 5, "frames": 30, "format": "mp4"});
+    std::fs::write(
+        home.path().join("exports.json"),
+        json!({ "p1-theirs": [record] }).to_string(),
+    )
+    .unwrap();
+    // Seen before the permissions narrowed.
+    assert_eq!(
+        client.get("/api/exports/list").await.json()["exports"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    client.app.store.signed.set(
+        Some(["channel.ted", "own.ted.edit"].map(String::from).into()),
+        Some(person("p1-mine")),
+    );
+    for route in [
+        "/api/projects/p1-theirs/agent",
+        "/api/projects/p1-theirs/playback",
+        "/api/projects/p1-theirs/exports",
+    ] {
+        assert_eq!(
+            client.get(route).await.status,
+            StatusCode::FORBIDDEN,
+            "{route}"
+        );
+    }
+    assert_ne!(
+        client.get("/api/projects/p1-mine/agent").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client.get("/api/exports/list").await.json()["exports"],
+        json!([])
+    );
+    let stored = client.get("/api/storage/exports").await.json();
+    assert_eq!(stored["exports"], json!([]));
+    let query = format!("/api/exports/file?path={}", path.replace('/', "%2F"));
+    assert_eq!(client.get(&query).await.status, StatusCode::NOT_FOUND);
+    let deleted = client
+        .post("/api/storage/exports/delete", json!({ "paths": [path] }))
+        .await
+        .json();
+    assert_eq!(deleted["files"], 0);
+    assert!(file.is_file());
+}

@@ -184,11 +184,14 @@ async fn upload_media(
     let chat = query_param(&query, "chat").as_deref() == Some("true");
     let transfer = query_param(&query, "transfer");
     let place = query_param(&query, "place").as_deref() == Some("true");
+    let background =
+        transfer.is_some() && query_param(&query, "background").as_deref() == Some("true");
     {
         let app = Arc::clone(&app);
         let id = id.clone();
         blocking(move || live_or_404(&app, &id).map(|_| ())).await??;
     }
+
     let name = std::path::Path::new(&given)
         .file_name()
         .map(|name| name.to_string_lossy().trim().to_owned())
@@ -214,6 +217,16 @@ async fn upload_media(
         .await?
         .map_err(|error| bad(error.to_string()))?
     };
+    if let Some(key) = transfer.as_deref().filter(|_| background) {
+        // A repeated finish (its first answer lost) follows the import already under way.
+        let claimed = app.transfers.begin_landing(&id, key);
+        if !matches!(claimed, Ok(super::transfers::Begun::New)) {
+            let reserved = target.clone();
+            let _ = blocking(move || std::fs::remove_file(reserved)).await;
+            claimed?;
+            return Ok(job_started(key));
+        }
+    }
     let mut partial = target.clone().into_os_string();
     partial.push(".uploading");
     let partial = PathBuf::from(partial);
@@ -235,7 +248,9 @@ async fn upload_media(
             return Err(bad(format!("upload of {name} failed: {error}")));
         }
     }
-    let answer = blocking(move || {
+    let job = transfer.clone().filter(|_| background);
+    let app_now = Arc::clone(&app);
+    let work = move || {
         let kept_target = std::cell::Cell::new(false);
         let result = (|| {
             if let Some(key) = transfer {
@@ -314,9 +329,31 @@ async fn upload_media(
             let _ = std::fs::remove_file(&target);
         }
         result
-    })
-    .await??;
+    };
+    if let Some(key) = job {
+        let job_key = key.clone();
+        tokio::spawn(async move {
+            let answer = match blocking(work).await {
+                Ok(answer) => answer,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = &answer {
+                crate::diag::warn(
+                    "upload",
+                    &format!("a background import failed: {}", error.message),
+                );
+            }
+            app_now.transfers.landed(&job_key, answer);
+        });
+        return Ok(job_started(&key));
+    }
+    let answer = blocking(work).await??;
     Ok(raw_json(StatusCode::OK, answer))
+}
+
+/// A transfer's import is under way: follow it at `…/uploads/{job}`.
+fn job_started(key: &str) -> Response {
+    (StatusCode::ACCEPTED, Json(json!({ "job": key }))).into_response()
 }
 
 // ---------------------------------------------------------------------------

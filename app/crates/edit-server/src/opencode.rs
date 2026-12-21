@@ -305,6 +305,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// What the turn has cost so far at API prices (its finished steps').
+    pub fn spent(&self) -> f64 {
+        self.translator.lock().cost
+    }
+
     /// Starts OpenCode with `options`; its prompt is sent once through `send`.
     pub fn start(options: &Options) -> std::io::Result<Arc<Self>> {
         let _ = std::fs::create_dir_all(&options.cwd);

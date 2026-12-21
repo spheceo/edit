@@ -1708,6 +1708,10 @@ pub fn door_router(app: Arc<App>) -> Router {
             Arc::clone(&app),
             crate::folder_access::before_route,
         ))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&app),
+            crate::routes::project_guard,
+        ))
         .fallback(crate::http::assets::fallback)
         .layer(CatchPanicLayer::new())
         .layer(middleware::from_fn_with_state(Arc::clone(&app), door))

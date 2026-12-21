@@ -753,7 +753,16 @@ fn picture_into(
     }
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let stem = stem_of(as_name.unwrap_or(&media.name));
-    if media.kind == edit_core::MediaKind::Image {
+    // The source's masks hide what the timeline hides: a still taken for a
+    // graphic must never show a face or name the cut keeps covered.
+    let still = time.unwrap_or(0.0);
+    let masks = crate::effect_inputs::mask_filter(
+        media,
+        still,
+        still + 0.001,
+        f64::from(media.width.max(1)),
+    );
+    if media.kind == edit_core::MediaKind::Image && masks.is_none() {
         let extension = Path::new(&media.path).extension().map_or_else(
             || "png".to_owned(),
             |extension| extension.to_string_lossy().to_lowercase(),
@@ -762,14 +771,19 @@ fn picture_into(
         std::fs::copy(&media.path, dir.join(&file)).map_err(|error| error.to_string())?;
         return Ok((file, media.width, media.height));
     }
-    let Some(time) = time.filter(|time| *time >= 0.0 && *time <= media.duration) else {
+    let time = if media.kind == edit_core::MediaKind::Image {
+        Some(0.0)
+    } else {
+        time
+    };
+    let Some(time) = time.filter(|time| *time >= 0.0 && *time <= media.duration.max(0.0)) else {
         return Err(format!(
             "{media_id} is a video: give the second of the frame to take (0 to {})",
             fixed(media.duration, 2)
         ));
     };
     let file = format!("{stem}.png");
-    let argv: Vec<String> = vec![
+    let mut argv: Vec<String> = vec![
         crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
         "-v".into(),
         "error".into(),
@@ -780,8 +794,11 @@ fn picture_into(
         media.path.clone(),
         "-frames:v".into(),
         "1".into(),
-        dir.join(&file).to_string_lossy().into_owned(),
     ];
+    if let Some(masks) = masks {
+        argv.extend(["-filter_complex".into(), masks]);
+    }
+    argv.push(dir.join(&file).to_string_lossy().into_owned());
     let done = crate::process::run(&argv, Duration::from_secs(120))
         .map_err(|error| format!("ffmpeg: {error}"))?;
     if !done.status.success() || !dir.join(&file).is_file() {

@@ -492,11 +492,20 @@ impl Store {
 
     /// `None` when the signed-in person may work on project `id` (or it isn't here); else why not.
     pub fn unavailable(&self, id: &str) -> Option<String> {
-        let live = self.get(id)?;
-        let shape = shape_of(&live.project);
-        let sub = live.project.created_by.as_ref().map(|by| by.sub.as_str());
+        self.unavailable_of(&self.get(id)?.project)
+    }
+
+    /// `unavailable` for a project already read.
+    pub fn unavailable_of(&self, project: &Project) -> Option<String> {
+        let shape = shape_of(project);
+        let sub = project.created_by.as_ref().map(|by| by.sub.as_str());
         (!self.signed.snapshot().sees_edit(&shape, sub))
             .then(|| crate::kinds::UNAVAILABLE.to_owned())
+    }
+
+    /// Whether someone is signed in whose grants can hide projects (not an admin, not signed out).
+    pub fn restricted(&self) -> bool {
+        self.signed.snapshot().granted.is_some()
     }
 
     /// A change the signed-in person may not make to a project (kinds.rs `refusal_of`).

@@ -62,7 +62,7 @@ describe("files on the client", () => {
       [endpoint + "?offset=0", chunk, machine, "PUT"],
       [endpoint + "?offset=0", chunk, machine, "PUT"],
       [endpoint + "?offset=" + chunk, 4, machine, "PUT"],
-      [root + "/upload?" + params + "&transfer=" + key, 0, machine, undefined],
+      [root + "/upload?" + params + "&transfer=" + key + "&background=true", 0, machine, undefined],
     ]);
     expect(await xhr.mock.calls[2][1].text()).toBe("tail");
   });
@@ -87,11 +87,25 @@ describe("files on the client", () => {
     expect(xhr).toHaveBeenCalledOnce();
   });
 
-  it("never replays the final import when its response is lost", async () => {
+  it("asks again for a lost final reply and follows the one background import to its answer", async () => {
     xhr.mockResolvedValueOnce({ next: chunk }).mockResolvedValueOnce({ next: file.size })
-      .mockRejectedValueOnce(new UploadError("Connection lost.", 0));
-    await expect(transferFile(root, params, file, vi.fn(), new AbortController().signal, machine)).rejects.toThrow("Connection lost");
-    expect(xhr.mock.calls.filter(([path]) => path.includes("/upload?"))).toHaveLength(1);
-    expect(request.mock.calls[1][1]?.method).toBe("DELETE");
+      .mockRejectedValueOnce(new UploadError("Connection lost.", 0))
+      .mockResolvedValueOnce({ job: key });
+    request.mockResolvedValueOnce(Response.json({ job: key }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ rev: 2, added: ["clip"], project: null }));
+    const sent = transferFile(root, params, file, vi.fn(), new AbortController().signal, machine);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await sent).toEqual({ rev: 2, added: ["clip"], project: null });
+    expect(xhr.mock.calls.filter(([path]) => path.includes("/upload?"))).toHaveLength(2);
+    expect(request.mock.calls.slice(1).map(([url, init]) => [url, init?.method])).toEqual([
+      [target + "/uploads/" + key, undefined],
+      [target + "/uploads/" + key, undefined],
+    ]);
+  });
+
+  it("reports the background import's refusal", async () => {
+    xhr.mockResolvedValueOnce({ next: chunk }).mockResolvedValueOnce({ next: file.size }).mockResolvedValueOnce({ job: key });
+    request.mockResolvedValueOnce(Response.json({ error: "unreadable video" }, { status: 400 }));
+    await expect(transferFile(root, params, file, vi.fn(), new AbortController().signal, machine)).rejects.toThrow("unreadable video");
   });
 });

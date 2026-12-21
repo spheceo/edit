@@ -100,6 +100,10 @@ pub fn router(app: Arc<App>) -> Router {
             Arc::clone(&app),
             crate::folder_access::before_route,
         ))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&app),
+            crate::routes::project_guard,
+        ))
         // Only the local client may choose another device. Never chain tunnels.
         .merge(crate::routes::devices::routes())
         .fallback(assets::fallback)

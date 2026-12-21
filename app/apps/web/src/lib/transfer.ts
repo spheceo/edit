@@ -65,9 +65,48 @@ export async function transferFile(
       }, signal, machine);
       if (receipt?.next !== end) throw new Error("The computer didn’t confirm the upload.");
     }
-    return await postFile(finish + "&transfer=" + transfer, new Blob(), () => {}, signal, BINARY, machine);
+    // The import runs in the background on that computer: converting can outlast the
+    // proxy's read timeout. Finishing again follows the same job, so a lost reply is retried.
+    let landing: unknown;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        landing = await postFile(finish + "&transfer=" + transfer + "&background=true", new Blob(), () => {}, signal, BINARY, machine);
+        break;
+      } catch (error) {
+        if (!(error instanceof UploadError) || attempt >= 3 || (error.status > 0 && error.status < 500 && error.status !== 429)) throw error;
+        await pause(1000 * 2 ** attempt, signal);
+      }
+    }
+    const job = (landing as { job?: unknown } | null)?.job;
+    // An older computer answers with the import itself.
+    return typeof job === "string" ? await follow(url, signal, machine) : landing;
   } catch (error) {
     void machineFetch(url, { method: "DELETE", signal: AbortSignal.timeout(5000) }, machine).catch(() => {});
     throw error;
+  }
+}
+
+/** Waits for a transfer's background import: its answer, or its refusal. Ends when the computer answers, refuses, or the signal aborts. */
+async function follow(url: string, signal: AbortSignal, machine: Machine) {
+  let misses = 0;
+  for (;;) {
+    let response: Response;
+    try {
+      response = await machineFetch(url, { signal }, machine);
+    } catch (error) {
+      signal.throwIfAborted();
+      // The tunnel can drop for a moment while the import goes on.
+      if (++misses > 30) throw error;
+      await pause(2000, signal);
+      continue;
+    }
+    if (response.status === 202 || response.status >= 500) {
+      if (response.status >= 500 && ++misses > 30) throw new Error("The computer stopped answering about the import.");
+      await pause(1000, signal);
+      continue;
+    }
+    const body = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(body?.error || "The computer couldn’t import the file.");
+    return body;
   }
 }

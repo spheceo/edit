@@ -329,6 +329,8 @@ struct Cache {
     jobs: Vec<Job>,
     /// Rows with a key that this server can't read: written back as they were.
     unread: Vec<Value>,
+    /// The file is there but couldn't be read just now: never written over until it is.
+    blocked: bool,
 }
 
 /// A hold on a row while it's live (`while_live`).
@@ -478,10 +480,14 @@ impl Inner {
             }
             Ok(_) => (Vec::new(), Vec::new()),
             Err(error) => {
+                // Read again next time; until then nothing writes over the jobs it holds.
                 diag::warn("jobs", &error);
-                (Vec::new(), Vec::new())
+                cache.stamp = None;
+                cache.blocked = true;
+                return;
             }
         };
+        cache.blocked = false;
         // Stamped after the read: a write between the stat and the read is read again next time.
         cache.stamp = Some(stamp);
         cache.jobs = jobs;
@@ -491,7 +497,7 @@ impl Inner {
     fn write(&self, cache: &mut Cache, jobs: Vec<Job>) {
         // Before the freeze's early out: what a row held is this run's memory, let go of however the table is kept.
         self.end_holds(&jobs);
-        if self.frozen.load(Ordering::Acquire) {
+        if self.frozen.load(Ordering::Acquire) || cache.blocked {
             return;
         }
         let now = now_ms();

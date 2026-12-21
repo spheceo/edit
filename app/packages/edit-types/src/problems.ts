@@ -132,6 +132,11 @@ const RULES: Rule[] = [
     title: "Edit isn't allowed to use that file or folder",
     fix: "Use a folder in your home folder, or allow Edit in System Settings → Privacy & Security → Files and Folders.",
   })],
+  [/EMFILE|ENFILE|Too many open files|os error 24\b/i, () => ({
+    title: "Your Mac ran out of room for open files",
+    fix: "Quit Edit and open it again, then try again.",
+    action: "retry",
+  })],
   [/ENOENT|No such file or directory/i, () => ({
     title: "A file Edit needs is missing",
     fix: "Import the file again.",

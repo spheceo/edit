@@ -114,6 +114,7 @@ pub mod music_removal;
 pub mod names;
 pub mod native_sources;
 pub mod old_copies;
+pub mod open_files;
 pub mod opencode;
 pub mod other_projects;
 pub mod outages;
@@ -517,7 +518,12 @@ fn trial_servers_skip_real_work() {
 
 /// Starts a server for `config` on the caller's Tokio runtime.
 pub async fn serve(config: Config) -> std::io::Result<Server> {
+    // Before anything opens a file or starts a child, which inherits it (open_files.rs).
+    let files = open_files::raise();
     let app = App::open(&config)?;
+    if let Some((before, after)) = files.filter(|(before, after)| after > before) {
+        diag::info("server", &format!("open files allowed: {before} → {after}"));
+    }
     let host = config
         .host
         .clone()

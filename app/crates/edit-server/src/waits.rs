@@ -1538,23 +1538,30 @@ static WATCHES_FILE: Mutex<()> = Mutex::new(());
 
 /// The watches held here.
 pub fn read_watches(home: &Path) -> Vec<Watch> {
+    held_watches(home).unwrap_or_default()
+}
+
+/// The watches held here, or `None` when the file couldn't be read just now: nothing may write over it then.
+fn held_watches(home: &Path) -> Option<Vec<Watch>> {
     let value = match crate::files::read_state(&watches_file(home)) {
         Ok(value) => value,
         Err(error) => {
             crate::diag::warn("events", &error);
-            None
+            return None;
         }
     };
     let Some(Value::Array(all)) = value else {
-        return Vec::new();
+        return Some(Vec::new());
     };
-    all.into_iter()
-        .filter(|one| {
-            one.get("id").is_some_and(Value::is_string)
-                && one.pointer("/spec/what").is_some_and(Value::is_string)
-        })
-        .filter_map(|one| serde_json::from_value(one).ok())
-        .collect()
+    Some(
+        all.into_iter()
+            .filter(|one| {
+                one.get("id").is_some_and(Value::is_string)
+                    && one.pointer("/spec/what").is_some_and(Value::is_string)
+            })
+            .filter_map(|one| serde_json::from_value(one).ok())
+            .collect(),
+    )
 }
 
 fn write_watches(home: &Path, watches: &[Watch]) {
@@ -1637,9 +1644,10 @@ pub fn add_watch(app: &App, spec: Spec, notify: bool, until: Option<u64>) -> Wat
     };
     let home = app.store.home();
     let _file = WATCHES_FILE.lock();
-    let mut all = read_watches(home);
-    all.push(watch.clone());
-    write_watches(home, &all);
+    if let Some(mut all) = held_watches(home) {
+        all.push(watch.clone());
+        write_watches(home, &all);
+    }
     watch
 }
 
@@ -1647,7 +1655,7 @@ pub fn add_watch(app: &App, spec: Spec, notify: bool, until: Option<u64>) -> Wat
 pub fn remove_watch(app: &App, id: &str) -> Result<String, String> {
     let home = app.store.home();
     let _file = WATCHES_FILE.lock();
-    let all = read_watches(home);
+    let all = held_watches(home).ok_or("Edit couldn't read its watches just now; try again")?;
     let found: Vec<&Watch> = all
         .iter()
         .filter(|watch| {
@@ -1699,7 +1707,10 @@ pub fn look_at_watches(app: &App, only: Option<&HashSet<String>>) {
         let title = watch_title(app, &watch.spec);
         {
             let _file = WATCHES_FILE.lock();
-            let mut kept = read_watches(home);
+            let Some(mut kept) = held_watches(home) else {
+                app.waits.looking.lock().remove(&watch.id);
+                continue;
+            };
             // The owner may have removed this watch while we checked the
             // cloud. In that case neither resurrect it nor notify them.
             let Some(one) = kept.iter_mut().find(|other| other.id == watch.id) else {

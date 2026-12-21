@@ -48,16 +48,23 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// A JSON state file: `None` when it isn't there. One that can't be read or
-/// isn't JSON is renamed to `<path>.broken-<ms>` (and `None` returned), so
-/// the next write starts it again without losing it; `Err` only when it
-/// can't even be set aside (nothing may then write over it).
+/// A JSON state file: `None` when it isn't there. One that isn't JSON (or
+/// UTF-8) is renamed to `<path>.broken-<ms>` (and `None` returned), so the
+/// next write starts it again without losing it. `Err` when it couldn't be
+/// read just now (too many open files, a disk not answering) or can't be set
+/// aside: nothing may then write over it, and the next read tries again.
 pub fn read_state(path: &Path) -> Result<Option<Value>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            return set_aside(path, &format!("isn't text ({error})")).map(|()| None)
+        }
         Err(error) => {
-            return set_aside(path, &format!("couldn't be read ({error})")).map(|()| None)
+            return Err(format!(
+                "{} couldn't be read just now ({error}): left as it is, read again later",
+                path.display()
+            ))
         }
     };
     match serde_json::from_str(&text) {
@@ -131,5 +138,19 @@ mod tests {
             .any(|name| name.starts_with("jobs.json.broken-")));
         write_atomic(&path, b"[1]").unwrap();
         assert_eq!(read_state(&path).unwrap(), Some(serde_json::json!([1])));
+    }
+
+    #[test]
+    fn a_state_file_that_cant_be_opened_just_now_is_left_alone() {
+        // A read that fails for the machine's reasons (here: a folder in its place; on a Mac out of file handles,
+        // EMFILE) says nothing of the file: it stays, and the caller writes nothing over it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(read_state(&path)
+            .unwrap_err()
+            .contains("couldn't be read just now"));
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

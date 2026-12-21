@@ -61,17 +61,29 @@ async fn font(Path(file): Path<String>) -> ApiResult<Response> {
         .into_response())
 }
 
-/// Whether `argv` runs and exits 0 within the check's time (blocking).
-fn runs(argv: &[&str]) -> bool {
-    let argv: Vec<String> = argv.iter().map(|one| (*one).to_owned()).collect();
-    crate::process::run(&argv, CHECK_TIME).is_ok_and(|output| output.status.success())
+/// Whether FFmpeg is there. Only a missing or unrunnable file says so: a check that
+/// couldn't start it for another reason (too many open files, a busy machine) isn't
+/// proof it's gone, and the work that needs it says that reason itself.
+fn ffmpeg_present() -> bool {
+    let tool = crate::config::tool("ffmpeg").to_string_lossy().into_owned();
+    present(crate::process::run(
+        &[tool, "-version".to_owned()],
+        CHECK_TIME,
+    ))
+}
+
+fn present(ran: std::io::Result<crate::process::Output>) -> bool {
+    match ran {
+        Ok(output) => output.status.success(),
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        ),
+    }
 }
 
 async fn setup(State(app): State<Arc<App>>) -> ApiResult<Response> {
-    let ffmpeg = tokio::task::spawn_blocking(|| {
-        let tool = crate::config::tool("ffmpeg").to_string_lossy().into_owned();
-        runs(&[&tool, "-version"])
-    });
+    let ffmpeg = tokio::task::spawn_blocking(ffmpeg_present);
     // Research and map shots can also use Edit's signed Headless Shell on macOS.
     let browsers = Arc::clone(&app.effects.browsers);
     let chrome = tokio::task::spawn_blocking(move || browsers.has_chrome());
@@ -208,6 +220,19 @@ async fn memory_record(State(app): State<Arc<App>>) -> ApiResult<Response> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_a_missing_ffmpeg_reads_as_missing() {
+        use std::io::{Error, ErrorKind};
+        assert!(!super::present(Err(Error::from(ErrorKind::NotFound))));
+        assert!(!super::present(Err(Error::from(
+            ErrorKind::PermissionDenied
+        ))));
+        // EMFILE: the check couldn't start it, which says nothing of FFmpeg.
+        assert!(super::present(Err(Error::from_raw_os_error(24))));
+        assert!(super::present(Err(Error::from(ErrorKind::TimedOut))));
+    }
+
     use super::*;
 
     #[tokio::test]

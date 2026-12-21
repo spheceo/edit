@@ -36,6 +36,12 @@ describe("explain", () => {
     expect(said.title.length).toBeLessThan(60);
   });
 
+  it("says a Mac out of open files plainly instead of the generic fallback", () => {
+    // Dec 21 on Mathias's Mac: an export's sound mix shown as "Something unexpected got in the way".
+    const said = explain("the chunked export failed: ffmpeg: Too many open files (os error 24); then the whole export: ffmpeg: Too many open files (os error 24)", "export it");
+    expect(said).toMatchObject({ title: "Your Mac ran out of room for open files", known: true });
+  });
+
   it("falls back to what was being done for anything technical it doesn't know", () => {
     const said = explain("downloading edit/originals/drive/1abc/x.mp4 (000): undefined is not an object", "open the footage");
     expect(said.title).toBe("Couldn't open the footage");

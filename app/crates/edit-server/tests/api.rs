@@ -12,7 +12,7 @@ mod common;
 
 use axum::http::{Method, StatusCode};
 use common::{bare, Client, Home, HOST};
-use edit_server::config::BUILD;
+use edit_server::config::current_build;
 use edit_server::http::host::INTERNAL_API_REFUSAL;
 use serde_json::{json, Map, Value};
 
@@ -27,7 +27,7 @@ async fn health_says_who_answers() {
     assert_eq!(answer.status, StatusCode::OK);
     let health = answer.json();
     assert_eq!(health["name"], "edit");
-    assert_eq!(health["version"], BUILD);
+    assert_eq!(health["version"], current_build());
     assert_eq!(health["busy"], json!([]));
     assert!(health["machine"].is_string());
     assert_eq!(answer.header("x-content-type-options"), Some("nosniff"));
@@ -528,7 +528,7 @@ async fn the_job_table_outlives_a_restart() {
     assert_eq!(listed["jobs"][0]["key"], key.as_str());
     let status = client.get("/api/host/status").await.json();
     assert_eq!(status["jobs"], 1);
-    assert_eq!(status["build"], BUILD);
+    assert_eq!(status["build"], current_build());
     assert_eq!(status["pid"], std::process::id());
 
     // Cancelled from the command: crossed off, and said so once more if asked again.

@@ -21,7 +21,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::http::error::{not_found, ApiResult};
 use crate::http::host::query_param;
 use crate::routes::blocking;
@@ -121,12 +121,15 @@ async fn window_next(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> 
     };
     // Answered at once when the server stops, so the stop doesn't wait out the poll.
     let answer = tokio::select! {
-        answer = app.platform.window.next(asking, BUILD) => answer,
+        answer = app.platform.window.next(asking, current_build()) => answer,
         () = app.platform.closing() => crate::window::Answer::default(),
     };
     let mut value = serde_json::to_value(answer).unwrap_or_else(|_| json!({}));
     if let Value::Object(map) = &mut value {
-        map.insert("build".to_owned(), Value::String(BUILD.to_owned()));
+        map.insert(
+            "build".to_owned(),
+            Value::String(current_build().to_owned()),
+        );
     }
     Json(value).into_response()
 }

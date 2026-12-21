@@ -1,0 +1,66 @@
+name: Package tools
+description: Keep the exact programs shipped beside Edit available to main and tags.
+inputs:
+  target:
+    required: true
+    description: Rust target triple
+runs:
+  using: composite
+  steps:
+    - id: firecrawl
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: app/firecrawl
+        key: firecrawl-${{ inputs.target }}-${{ hashFiles('app/scripts/fetch-firecrawl.sh') }}
+    - if: steps.firecrawl.outputs.cache-hit != 'true'
+      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      with:
+        targets: ${{ inputs.target }}
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          app/ffmpeg
+          app/quickjs
+        key: ffmpeg-${{ inputs.target }}-${{ hashFiles('app/scripts/ffmpeg.sh', 'app/scripts/fetch-quickjs.sh') }}
+    - if: runner.os == 'Linux'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: app/rife
+        key: rife-${{ inputs.target }}-${{ hashFiles('app/scripts/rife.sh') }}
+    - id: image
+      shell: bash
+      run: echo "version=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: app/webkit
+        key: webkit-${{ inputs.target }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/edit-webkit*','app/scripts/build-webkit.sh') }}
+    - if: runner.os == 'macOS'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          app/speech
+          ~/Library/Caches/edit/dmgbuild
+        key: mac-tools-${{ inputs.target }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/edit-speech.swift', 'app/scripts/build-speech.sh', 'app/scripts/make-dmg.sh', 'app/scripts/dmg/background.swift') }}
+    - name: Prepare tools
+      shell: bash
+      working-directory: app
+      run: |
+        set -euo pipefail
+        target="${{ inputs.target }}"
+        scripts/ffmpeg.sh "$target" ffmpeg
+        scripts/fetch-quickjs.sh "$target" quickjs
+        scripts/fetch-firecrawl.sh "$target" firecrawl
+        if [[ "$target" == *-apple-* ]]; then
+          [ -x speech/edit-speech ] || scripts/build-speech.sh speech/edit-speech
+          [ -x webkit/edit-webkit ] || scripts/build-webkit.sh webkit/edit-webkit
+          scripts/make-dmg.sh --prepare
+        else
+          scripts/rife.sh "$target" rife
+          # Like the installed server, fall back to Chrome on Linux if WebKitGTK isn't available.
+          if [ ! -x webkit/edit-webkit ]; then
+            if ! { sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev && scripts/build-webkit.sh webkit/edit-webkit; } > webkit.log 2>&1; then
+              echo "::warning::edit-webkit didn't build, so Linux draws effects in Chrome: $(tail -n 1 webkit.log)"
+              rm -rf webkit
+            fi
+          fi
+        fi

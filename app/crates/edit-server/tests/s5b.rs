@@ -2020,8 +2020,11 @@ async fn the_update_is_found_per_channel_checked_and_swapped_in() {
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(package.join("edit"), "#!/bin/sh\necho new\n").unwrap();
     std::fs::write(package.join("edit-helper"), "#!/bin/sh\necho helper\n").unwrap();
+    // The existing updater installs the nightly UI through the executable bit in the tarball.
+    let ui = b"#!/usr/bin/false\nnew UI";
+    std::fs::write(package.join("edit-ui"), ui).unwrap();
     #[cfg(unix)]
-    for name in ["edit", "edit-helper"] {
+    for name in ["edit", "edit-helper", "edit-ui"] {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(package.join(name), std::fs::Permissions::from_mode(0o755))
             .unwrap();
@@ -2032,7 +2035,7 @@ async fn the_update_is_found_per_channel_checked_and_swapped_in() {
         .arg(&tarball)
         .arg("-C")
         .arg(&package)
-        .args(["edit", "edit-helper"])
+        .args(["edit", "edit-helper", "edit-ui"])
         .status()
         .unwrap();
     assert!(made.success());
@@ -2170,6 +2173,7 @@ async fn the_update_is_found_per_channel_checked_and_swapped_in() {
         std::fs::read_to_string(bin.join("edit-helper")).unwrap(),
         "#!/bin/sh\necho helper\n"
     );
+    assert_eq!(std::fs::read(bin.join("edit-ui")).unwrap(), ui);
     until("the restart is asked for", edit_server::update::restarting).await;
 }
 
@@ -3223,7 +3227,12 @@ async fn devices_only_names_this_persons_computers_and_never_falls_back_to_local
     assert_eq!(found["devices"].as_array().unwrap().len(), 2);
     assert_eq!(found["devices"][0]["machine"], found["local"]);
     assert_eq!(found["devices"][0]["online"], true);
+    assert_eq!(
+        found["devices"][0]["build"],
+        edit_server::config::current_build()
+    );
     assert_eq!(found["devices"][1]["machine"], "mini-12345");
+    assert_eq!(found["devices"][1]["build"], "1");
     for private in [
         "hostname",
         "person-test",

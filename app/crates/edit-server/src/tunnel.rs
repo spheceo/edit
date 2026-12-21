@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Notify};
 use tower_http::catch_panic::CatchPanicLayer;
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::files::now_ms;
 use crate::{diag, App};
 
@@ -433,7 +433,7 @@ async fn ask(app: &Arc<App>) -> Result<(String, String), String> {
         "name": app.machine,
         "port": port,
         "persistent": persistent,
-        "build": BUILD,
+        "build": current_build(),
     });
     if let Some(object) = body.as_object_mut() {
         if let Some(kind) = kind {
@@ -1324,7 +1324,7 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
             answered(json!({
                 "machine": crate::accounts::machine_id(),
                 "name": app.machine,
-                "build": BUILD,
+                "build": current_build(),
                 "persistent": host_on(app.store.home()).await,
                 "person": app.accounts.email(),
                 "kind": kind,

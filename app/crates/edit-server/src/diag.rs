@@ -175,7 +175,7 @@ pub fn open(home: &Path) {
         "edit",
         &format!(
             "started {} ({} {})",
-            crate::config::BUILD,
+            crate::config::current_build(),
             os_name(),
             arch_name()
         ),

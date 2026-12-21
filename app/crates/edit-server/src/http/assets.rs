@@ -4,9 +4,8 @@
 //! checked each time. The web build compresses large UI assets so a cold
 //! preview never waits for Brotli. Edit's own page gets a session cookie with the shell.
 //!
-//! What ships carries the UI inside the binary (the `embed-web` feature, build.rs; MIGRATION.md S10), served from
-//! memory unless a server is given a folder (`--web`, tests). A build without it (`cargo run`, the dev server)
-//! serves the checkout's apps/web/dist from disk, so `just web` shows at the next reload.
+//! Nightlies load the signed UI once (package.rs). Stable releases embed it (build.rs). Both serve
+//! from memory unless given a folder (`--web`, tests). Source builds use the checkout's apps/web/dist.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -57,9 +56,9 @@ pub fn mime_of(path: &str) -> &'static str {
 /// `embed-web`.
 static EMBEDDED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/web.rs"));
 
-/// Whether this binary carries the UI.
+/// Whether the UI is available in memory.
 pub fn embedded() -> bool {
-    !EMBEDDED.is_empty()
+    !EMBEDDED.is_empty() || crate::package::build().is_some()
 }
 
 /// The built-in file `path` names (relative, from a URL), or `None`.
@@ -73,6 +72,9 @@ fn embedded_file(path: &str) -> Option<&'static [u8]> {
         }
     }
     let wanted = parts.join("/");
+    if EMBEDDED.is_empty() {
+        return crate::package::file(&wanted);
+    }
     let at = EMBEDDED
         .binary_search_by(|(served, _)| (*served).cmp(wanted.as_str()))
         .ok()?;

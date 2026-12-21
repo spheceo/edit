@@ -307,7 +307,7 @@ async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
             persistent,
             kind: kind.map(str::to_owned),
             model,
-            build: Some(crate::config::BUILD.to_owned()),
+            build: Some(crate::config::current_build().to_owned()),
             origin: String::new(),
             sub: None,
         },

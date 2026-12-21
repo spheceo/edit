@@ -7,10 +7,17 @@ publish.workspace = true
 description = "Edit's server in Rust: the HTTP API, the project store, events and jobs, with edit-core and edit-engine in-process"
 build = "build.rs"
 
-# The built web UI (apps/web/dist, `just web`) inside the binary, for what ships (the window, a release's
-# edit-server). Off for `cargo check`/`cargo test` and the dev server, which serve apps/web/dist from disk.
+# Stable releases embed the built web UI. Nightlies read the sealed edit-ui and dev serves apps/web/dist.
 [features]
 embed-web = []
+ci-suites = []
+
+# Only the parallel runner asks for the combined executable. Keep Cargo's individual test targets.
+[[test]]
+name = "ci_suites"
+path = "tests/ci/suites.rs"
+test = false
+required-features = ["ci-suites"]
 
 [lib]
 path = "src/lib.rs"

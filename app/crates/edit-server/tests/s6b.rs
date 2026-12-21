@@ -353,16 +353,12 @@ impl Live {
         .await
     }
 
-    /// Turns can start or end before the agent's background writer has saved the pause state.
-    async fn saved_pauses(&self) -> Value {
+    // The command can answer before the agent's background writer has replaced the file.
+    async fn flush(&self) {
         let app = Arc::clone(&self.app);
-        tokio::task::spawn_blocking(move || {
-            app.agent.flush();
-            let saved = std::fs::read(app.store.home().join("paused.json")).unwrap();
-            serde_json::from_slice(&saved).unwrap()
-        })
-        .await
-        .unwrap()
+        tokio::task::spawn_blocking(move || app.agent.flush())
+            .await
+            .unwrap();
     }
 
     async fn socket(
@@ -817,7 +813,11 @@ async fn pause_resume_cancel_and_stop() {
     assert_eq!(paused, json!({ "ok": true, "paused": true }));
     live.idle(&id).await;
     assert!(live.log().iter().any(|line| line["interrupt"] == true));
-    assert_eq!(live.saved_pauses().await, json!([id]));
+    live.flush().await;
+    let kept: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.path().join("paused.json")).unwrap())
+            .unwrap();
+    assert_eq!(kept, json!([id]));
 
     // Resume: a new turn on the same conversation, told what it was doing.
     let resumed = live
@@ -840,7 +840,11 @@ async fn pause_resume_cancel_and_stop() {
         .find_map(|line| line["session"].as_str())
         .unwrap();
     assert_eq!(flag(&starts(&log)[1], "--resume"), Some(first));
-    assert_eq!(live.saved_pauses().await, json!([]));
+    live.flush().await;
+    let kept: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.path().join("paused.json")).unwrap())
+            .unwrap();
+    assert_eq!(kept, json!([]));
 
     // Stop: the turn ends now, its queue dropped.
     live.until_chat(&id, "the resumed turn to run", running)
@@ -1067,17 +1071,8 @@ async fn models_status_and_what_a_message_may_ask_for() {
         json!(["low", "medium", "high"])
     );
     assert_eq!(models["provider"], "claude");
-    assert!(
-        home.path().join("agent/claude-models.json").exists() || {
-            tokio::task::spawn_blocking({
-                let app = Arc::clone(&live.app);
-                move || app.agent.flush()
-            })
-            .await
-            .unwrap();
-            home.path().join("agent/claude-models.json").exists()
-        }
-    );
+    live.flush().await;
+    assert!(home.path().join("agent/claude-models.json").exists());
 
     // The person's pick, and a project's own.
     let choice = live.get("/api/models").await;

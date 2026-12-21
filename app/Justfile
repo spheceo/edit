@@ -17,10 +17,16 @@ wasm:
 types:
     #!/usr/bin/env bash
     set -euo pipefail
+    # These tests only emit type declarations. Skip optimising the renderer and its dependencies
+    # for this command, without changing the profiles used by the engine tests or the app.
+    bindings=()
+    for package in '"*"' edit-core edit-clean edit-render edit-engine; do
+        bindings+=(--config "profile.test.package.$package.opt-level=0")
+    done
     out="$PWD/packages/edit-types/src/generated"
     rm -rf "$out"
-    TS_RS_EXPORT_DIR="$out" TS_RS_LARGE_INT=number \
-        cargo test -q -p edit-core -p edit-engine --features edit-core/ts,edit-engine/ts export_bindings >/dev/null
+    TS_RS_EXPORT_DIR="$out" TS_RS_LARGE_INT=number CARGO_PROFILE_TEST_DEBUG=0 \
+        cargo test -q "${bindings[@]}" -p edit-core -p edit-engine --features edit-core/ts,edit-engine/ts export_bindings >/dev/null
     bun packages/edit-types/scripts/index.ts
 
 # Every icon Edit ships, from the four styles in assets/brand/icons (scripts/icons.ts); `just icons --mac` on a Mac
@@ -33,7 +39,7 @@ web-install:
     @if [ ! -d apps/web/node_modules ]; then bun install; fi
     @git config core.hooksPath .githooks
 
-# Build the UI into apps/web/dist (embedded into the binaries that ship)
+# Build the UI into apps/web/dist (packaged with nightlies, embedded in stable releases)
 web: wasm web-install
     bun run --cwd apps/web build
 
@@ -278,7 +284,7 @@ nightly *args:
     if [ -n "$forced" ]; then message="$(printf '%s\n\nForced: %s' "$tag" "$forced")"; fi
     git tag -a "$tag" -m "$message"
     git push origin main "$tag"
-    echo "Pushed $tag. GitHub Actions waits for Check on it (Mac and Linux), then builds and publishes it (~10 min after):"
+    echo "Pushed $tag. GitHub Actions publishes it once Check and packaging pass."
     echo "  https://github.com/spheceo/edit/actions/workflows/release.yml"
 
 # Edit's Rust server on :7700 (built again and restarted on a Rust change) plus Vite with hot reload on :5173. Over Tailscale, open http://<machine>:5173 (redirects to HTTPS).
@@ -330,33 +336,38 @@ check-web: web-install
     bun run --cwd apps/web typecheck
     bun run --cwd apps/web test
 
-# Check's parts, which CI runs as jobs side by side on each platform (Nov 11: Check in ~5 minutes).
-check-rust:
+# Check runs the workspace lints on any Rust change. The tests below have no dependency on the server or
+# window apart from the CLI's tool declarations, so they can keep a pass when only the server changes.
+check-rust: check-lints check-engine
+
+check-lints:
     cargo fmt --all --check
     cargo clippy {{rust_crates}} --all-targets -- -D warnings
+    cargo clippy -p edit-wasm --target wasm32-unknown-unknown -- -D warnings
+
+check-engine:
     # Uncaptured: CI's Mac stopped the engine's tests four times on Nov 11 with SIGTRAP and nothing else, what an
     # abort prints first (a panic that can't unwind, a failed unsafe check) gone with the harness's captured
     # output. Not reproduced in 20 runs under lldb since; uncaptured, the next one says what it was. One run for
     # the workspace: `-p edit-engine` on its own unifies features differently and compiled it again (3 min 54 s).
     # The server's tests and the window's (built on the server) are check-server's, so this never compiles the server.
     cargo test {{rust_crates}} --exclude edit-server --exclude edit-window -- --nocapture
-    cargo clippy -p edit-wasm --target wasm32-unknown-unknown -- -D warnings
 
-# Edit's server's tests (crates/edit-server). `tests`: its test files and its programs', and the window's
-# (crates/edit-window, built on the server), all on one build of the server, which CI's acceptance then runs (`server`).
-# `unit`: its own unit tests, which compile it a second way (cfg(test)), so CI runs them beside it (`server-unit`).
-# `all`: both. Dec 17: dealt out in halves, with acceptance and the window's tests elsewhere, the server was compiled
-# five times a Check, ~16 minutes each on CI's Mac. The server's own code unoptimised for its tests (what it depends
-# on, the engine with it, stays as the dev profile has it): Dec 18 on mandalorian, 161 s to compile it, not 871.
+# Link the server integration suites once, then run each in its own process. `all` runs both CI
+# parts locally. `tests` keeps Cargo's separate binaries available for comparison and debugging.
+# The server alone is unoptimised for tests. The engine keeps its normal dev optimisations.
 check-server part="all":
     #!/usr/bin/env bash
     set -euo pipefail
     test=(cargo test --no-fail-fast --config 'profile.dev.package.edit-server.opt-level=0')
     case "{{part}}" in
-        tests) "${test[@]}" -p edit-server -p edit-window --bins --test '*' ;;
+        ci|all|prepare|tests)
+            if [ "{{part}}" = prepare ]; then test=(--prepare "${test[@]}"); fi
+            if [ "{{part}}" = tests ]; then test=(--separate "${test[@]}"); fi
+            bun scripts/server-tests.ts "${test[@]}" -p edit-server -p edit-window --bins
+            if [ "{{part}}" = all ]; then "${test[@]}" -p edit-server --lib; fi ;;
         unit) "${test[@]}" -p edit-server --lib ;;
-        all) "${test[@]}" -p edit-server -p edit-window --bins --test '*' && "${test[@]}" -p edit-server --lib ;;
-        *) echo "just check-server [tests|unit|all]"; exit 1 ;;
+        *) echo "just check-server [tests|unit|all|ci|prepare]"; exit 1 ;;
     esac
 
 # The generated TS types are committed: they must match the Rust.

@@ -2,7 +2,7 @@
 //! Take one per idle minute, shares first. Check the cloud without acquiring a lock,
 //! and never replace a newer request while waiting for those checks.
 use crate::{
-    config::BUILD,
+    config::current_build,
     exports, failure,
     files::{now_ms, write_atomic},
     jobs::{Job, Jobs, State},
@@ -154,7 +154,7 @@ async fn allowed(app: &App, j: &Job) -> Result<(), String> {
 }
 
 async fn step(app: &Arc<App>) -> Result<(), String> {
-    let Some(job) = next(&app.jobs, BUILD) else {
+    let Some(job) = next(&app.jobs, current_build()) else {
         return Ok(());
     };
     if !app.cloud.enabled() || busy(app) {
@@ -196,7 +196,7 @@ async fn step(app: &Arc<App>) -> Result<(), String> {
                 &job.key,
                 State::Failed,
                 Some("couldn't resume sharing"),
-                Some(BUILD),
+                Some(current_build()),
             );
         }
     }
@@ -204,7 +204,7 @@ async fn step(app: &Arc<App>) -> Result<(), String> {
 }
 
 pub fn start(app: &Arc<App>) {
-    if let Err(e) = note(&app.jobs, BUILD, now_ms()) {
+    if let Err(e) = note(&app.jobs, current_build(), now_ms()) {
         crate::diag::warn("update", &e.to_string());
         return;
     }
@@ -213,7 +213,7 @@ pub fn start(app: &Arc<App>) {
         // Give the startup resumers their first turn before checking for idle time.
         tokio::time::sleep(Duration::from_secs(90)).await;
         while let Some(app) = weak.upgrade() {
-            if next(&app.jobs, BUILD).is_none() {
+            if next(&app.jobs, current_build()).is_none() {
                 break;
             }
             if let Err(e) = step(&app).await {

@@ -599,7 +599,7 @@ async fn put(app: &App, key: &str, text: &str) -> Result<(), String> {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
+    crate::spawn_blocking(work)
         .await
         .map_err(|error| error.to_string())
 }

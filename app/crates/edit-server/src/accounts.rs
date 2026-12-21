@@ -621,7 +621,7 @@ fn release_lock(home: &Path, tag: &str) {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
+    crate::spawn_blocking(work)
         .await
         .map_err(|error| format!("this crashed ({error}); this is a bug in Edit"))
 }

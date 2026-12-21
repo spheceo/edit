@@ -83,7 +83,7 @@ pub fn routes() -> Router<Arc<App>> {
 pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> ApiResult<T> {
-    tokio::task::spawn_blocking(work).await.map_err(|error| {
+    crate::spawn_blocking(work).await.map_err(|error| {
         failed(format!(
             "this request crashed ({error}); this is a bug in Edit"
         ))

@@ -9,13 +9,9 @@ jobs:
     uses: ./.github/workflows/check.yml
 
   compiler:
-    if: startsWith(github.event.head_commit.message, 'Queue matching')
-    runs-on: ubuntu-22.04
-    timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [current, shared, all]
+    if: startsWith(github.event.head_commit.message, 'Compare server')
+    runs-on: macos-latest
+    timeout-minutes: 65
     defaults:
       run:
         working-directory: app
@@ -26,24 +22,24 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
-          targets: x86_64-unknown-linux-gnu
+          targets: aarch64-apple-darwin
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: app
-          shared-key: nightly-x86_64-unknown-linux-gnu
+          shared-key: nightly-aarch64-apple-darwin
           save-if: 'false'
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: app/target/x86_64-unknown-linux-gnu/nightly/incremental/edit_*-*
+          path: app/target/aarch64-apple-darwin/nightly/incremental/edit_*-*
           key: trial-${{ github.run_id }}
-          restore-keys: incremental-x86_64-unknown-linux-gnu-nightly-
+          restore-keys: incremental-aarch64-apple-darwin-nightly-
       # No results cached, signed, transferred or published. Check out both sides of an actual
       # server fix, plus a change in a request handler, for each alternative.
       - name: Compare compilation on the same edits
         env:
           CARGO_INCREMENTAL: '1'
-          VARIANT: ${{ matrix.variant }}
-          TARGET: x86_64-unknown-linux-gnu
+          VARIANT: current
+          TARGET: aarch64-apple-darwin
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/trial.py" <<'PY'
@@ -60,24 +56,15 @@ jobs:
           if variant=='current':sys.exit()
           for f in src.rglob('*.rs'):
               code=f.read_text()
-              if variant=='shared':
-                  new=code.replace('tokio::task::spawn_blocking(work)', 'crate::trial::blocking(work)')
-              else:
-                  new=code.replace('tokio::task::spawn_blocking(', 'crate::trial::blocking(').replace('tokio::spawn(', 'crate::trial::spawn(')
+              new=code.replace('tokio::task::spawn_blocking(work)', 'crate::trial::blocking(work)')
               if new!=code:f.write_text(new)
           with (src/'lib.rs').open('a') as f:
               f.write('''
           mod trial {
-              use std::future::Future;
-              use std::pin::Pin;
               use tokio::task::JoinHandle;
               #[track_caller]
               pub fn blocking<R: Send + 'static>(task: impl FnOnce() -> R + Send + 'static) -> JoinHandle<R> {
                   tokio::task::spawn_blocking(Box::new(task) as Box<dyn FnOnce() -> R + Send>)
-              }
-              #[track_caller]
-              pub fn spawn<R: Send + 'static>(task: impl Future<Output=R> + Send + 'static) -> JoinHandle<R> {
-                  tokio::spawn(Box::pin(task) as Pin<Box<dyn Future<Output=R> + Send>>)
               }
           }
           ''')
@@ -108,9 +95,9 @@ jobs:
             python3 "$RUNNER_TEMP/trial.py" "$VARIANT" "$step"
             export EDIT_BUILD="packaged-$TARGET-$step"
             touch "$RUNNER_TEMP/stamp"
-            time cargo build --profile nightly --locked --target "$TARGET" -p edit-cli -p edit-server
+            time cargo build --profile nightly --locked --target "$TARGET" -p edit-cli -p edit-window --features tauri/custom-protocol
             python3 "$RUNNER_TEMP/count.py" "target/$TARGET/nightly/incremental" "$RUNNER_TEMP/stamp"
-            ls -l "target/$TARGET/nightly/edit-server"
+            ls -l "target/$TARGET/nightly/edit-window"
             echo "::endgroup::"
           }
           build_candidate seed
@@ -118,61 +105,8 @@ jobs:
           build_candidate route
           build_candidate revert
 
-  playback:
-    needs: check
-    if: startsWith(github.event.head_commit.message, 'Queue matching')
-    runs-on: macos-latest
-    timeout-minutes: 16
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: edit-aarch64-apple-darwin.tar.gz
-          run-id: 50713207005
-          github-token: ${{ github.token }}
-          path: candidate
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
-        with:
-          bun-version: 1.4.0
-      - name: Exercise the full screen shortcut against the signed app
-        working-directory: app
-        env:
-          EDIT_BIN: ${{ github.workspace }}/candidate/Edit.app/Contents/Resources/edit
-          EDIT_FFMPEG: ${{ github.workspace }}/candidate/Edit.app/Contents/Resources/edit-ffmpeg
-          EDIT_RELAY_URL: http://127.0.0.1:9
-          EDIT_ACCOUNTS_URL: http://127.0.0.1:9
-          EDIT_KEYCHAIN_FILE: ${{ runner.temp }}/playback-keychain.json
-          EDIT_CLAUDE_MAINTENANCE: '0'
-          OUT: ${{ runner.temp }}/playback
-        run: |
-          set -euo pipefail
-          (cd ../candidate; shasum -a 256 -c Edit-*.sha256; ditto -x -k Edit-aarch64-apple-darwin.zip .; codesign --verify --strict --deep Edit.app)
-          bun install --frozen-lockfile
-          python3 - <<'PY'
-          from pathlib import Path
-          path=Path('scripts/acceptance.ts')
-          code=path.read_text()
-          start=code.index('  const key = async () => {')
-          code=code[:start]+'''
-            await page.send("Page.bringToFront");
-            await page.js("(window.trialKeys=[], ['keydown','fullscreenchange','fullscreenerror'].forEach(type=>window.addEventListener(type,e=>window.trialKeys.push([type,e.key,e.defaultPrevented,navigator.userActivation.isActive,performance.now(),document.visibilityState,document.activeElement?.nodeName,document.hasFocus(),document.fullscreenEnabled,!!document.fullscreenElement,!!document.querySelector('[role=dialog], [data-menu]')]))), true)");
-          '''+code[start:]
-          code=code.replace('    await sleep(600);\n  };', '''    for (let n=0; n<6; n++) {
-                await sleep(350);
-                console.log("F state",await page.js("JSON.stringify([window.trialKeys,document.fullscreenElement!==null,performance.now()])"));
-              }
-            };''')
-          assert 'F state' in code
-          path.write_text(code)
-          PY
-          bun scripts/acceptance.ts
-          if swift -e 'import Metal; import Foundation; guard let device = MTLCreateSystemDefaultDevice() else {exit(1)}; print(device.name)'; then
-            OUT="$RUNNER_TEMP/native" bun scripts/acceptance.ts --native "$GITHUB_WORKSPACE/candidate/Edit.app/Contents/MacOS/edit-window"
-          else
-            echo 'No Metal device on this hosted Mac'
-          fi
+          VARIANT=shared
+          build_candidate seed
+          build_candidate fix
+          build_candidate route
+          build_candidate revert

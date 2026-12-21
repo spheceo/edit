@@ -6,7 +6,7 @@
  * A Convex snapshot writes a number by its type: `234586.0` is a float64 (a
  * JavaScript number, `v.number()`), `234586` an int64 (`v.int64()`). A JSON
  * round trip turns the first into the second, which is what broke the import
- * of Oct 30 (accounts' docs/mamagi.md). So:
+ * of Oct 30. So:
  *
  * - the loader keeps each field's text as the snapshot wrote it (`read` gives
  *   every value's span), never parsed and written again;

@@ -32,16 +32,20 @@ export function shapeOf({ kind, reused, title, picked, may, channel = null }: { 
 const CASE = /^\W*case\s*(?:#|no\.?|number)?\s*(\d{1,2})\b/i;
 const LINK = /https?:\/\/\S+/gi;
 const REUSE = /\bre-?use[ds]?\b/i;
+/** Where a reused case was: said beside its video, never a video itself. */
+const EARLIER = /trello\.com\/c\/|docs\.google\.com\/document\//i;
 
 /**
  * The cases a paste numbers and gives no link for, as it titles them, so a compilation missing one is known before its
  * footage comes in (the server's script/ready.rs; a Trello card's are read the same way, trello.rs `unlinked_cases`).
  * A case's links are on its own line or below it, up to the next case. Links outside the cases (above them, or after
  * the whole list of them) are for the cases without their own, whichever: only as many as they fall short are missing.
+ * A case that says it's reused needs no link; the word anywhere else is only a word.
  */
 export function unlinkedCases(lines: string[]): string[] {
-  const cases = new Map<string, { title: string; links: number }>();
-  let open: { title: string; links: number } | null = null;
+  type Case = { title: string; links: number; reused: boolean };
+  const cases = new Map<string, Case>();
+  let open: Case | null = null;
   let loose = 0;
   let headings = 0;
   /** How many were named before the first link on a line of its own; a case's own line says whose its link is. */
@@ -50,10 +54,11 @@ export function unlinkedCases(lines: string[]): string[] {
     const number = line.match(CASE)?.[1];
     if (number !== undefined) {
       headings++;
-      open = cases.get(String(Number(number))) ?? { title: line, links: 0 };
+      open = cases.get(String(Number(number))) ?? { title: line, links: 0, reused: false };
       cases.set(String(Number(number)), open);
     }
-    const links = REUSE.test(line) ? 1 : new Set(line.match(LINK)).size;
+    if (open !== null && REUSE.test(line)) open.reused = true;
+    const links = new Set((line.match(LINK) ?? []).filter((url) => !EARLIER.test(url))).size;
     if (links === 0) continue;
     if (open === null) loose += links;
     else {
@@ -65,8 +70,9 @@ export function unlinkedCases(lines: string[]): string[] {
   if (headings > 1 && before === headings && open !== null) {
     loose += open.links;
     open.links = 0;
+    open.reused = false;
   }
-  const without = all.filter((one) => one.links === 0).map((one) => one.title);
+  const without = all.filter((one) => one.links === 0 && !one.reused).map((one) => one.title);
   const short = Math.max(0, without.length - loose);
   if (short === without.length) return without;
   const which = `${without.slice(0, -1).join(", ")} and ${without.at(-1)}`;

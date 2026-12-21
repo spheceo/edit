@@ -809,21 +809,22 @@ fn card_sections(description: &str, more: &[String]) -> Vec<(Option<u32>, String
 pub fn unlinked_cases(description: &str, more: &[String]) -> Vec<String> {
     let sections = card_sections(description, more);
     let mut loose = 0;
-    // Each case once: its number, its title and how many links it has.
-    let mut cases: Vec<(u32, String, usize)> = Vec::new();
+    // Each case once: its number, its title, how many links it has, and whether it says it's reused (which needs none).
+    let mut cases: Vec<(u32, String, usize, bool)> = Vec::new();
     for (number, body) in &sections {
         let links = links_in(body).len();
         let Some(number) = *number else {
             loose += links;
             continue;
         };
-        let links = links.max(usize::from(says_reuse(body)));
-        if let Some(known) = cases.iter_mut().find(|(known, _, _)| *known == number) {
+        let reused = says_reuse(body);
+        if let Some(known) = cases.iter_mut().find(|known| known.0 == number) {
             known.2 += links;
+            known.3 |= reused;
         } else {
             let title = body.lines().next().unwrap_or("");
             let title = clip(lead_word(title).trim_matches(['*', '_', ':', ' ']), 180);
-            cases.push((number, title, links));
+            cases.push((number, title, links, reused));
         }
     }
     // All of them listed first, then the links: the last one's are everyone's, unless its own line has one.
@@ -833,20 +834,23 @@ pub fn unlinked_cases(description: &str, more: &[String]) -> Vec<String> {
             .lines()
             .any(|row| case_line(row) && (!links_in(row).is_empty() || says_reuse(row)))
     });
-    if let Some(((last, _, links), others)) = cases.split_last_mut() {
+    if let Some(((last, _, links, reused), others)) = cases.split_last_mut() {
         let its_own = sections
             .iter()
             .filter(|(number, _)| *number == Some(*last))
             .count()
             == 1;
         if listed_first && its_own && !others.is_empty() && others.iter().all(|one| one.2 == 0) {
+            if *links > 0 {
+                *reused = false;
+            }
             loose += std::mem::take(links);
         }
     }
     let without: Vec<String> = cases
         .into_iter()
-        .filter(|(_, _, links)| *links == 0)
-        .map(|(_, title, _)| title)
+        .filter(|(_, _, links, reused)| *links == 0 && !reused)
+        .map(|(_, title, _, _)| title)
         .collect();
     let short = without.len().saturating_sub(loose);
     if short == without.len() {
@@ -1289,6 +1293,9 @@ mod tests {
             ["One of Case 1: The arrest, Case 2: The park and Case 3: The diner"]
         );
         assert!(unlinked_cases(listed, &loose).is_empty());
+        // "Reuse" in a note after the list is no link.
+        let noted = listed.replace("The diner\n", "The diner\nNotes: we reuse the B-roll\n");
+        assert_eq!(unlinked_cases(&noted, &[]).len(), 1);
         // The last one's own line has its link: it's the others that have none.
         let own = "Case 1: The arrest\nCase 2: The park https://youtu.be/aaaaaaaaaaa";
         assert_eq!(unlinked_cases(own, &[]), ["Case 1: The arrest"]);

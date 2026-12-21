@@ -64,6 +64,10 @@ describe("the cases a paste names without a link", () => {
     expect(unlinkedCases([...listed, A, B])).toEqual([`One ${which}`]);
     expect(unlinkedCases([...listed, A])).toEqual([`One ${which}`, `Another ${which}`]);
     expect(unlinkedCases([A, ...listed])).toEqual([`One ${which}`, `Another ${which}`]);
+    // "Reuse" in a note, or beside links, is no link of its own.
+    expect(unlinkedCases([...listed, "Notes: we reuse the B-roll", A, B])).toEqual([`One ${which}`]);
+    expect(unlinkedCases(["We reuse the B-roll", ...listed, A, B])).toEqual([`One ${which}`]);
+    expect(unlinkedCases([...listed, A, `REUSE ${B} https://trello.com/c/AbCdEf12`])).toEqual([`One ${which}`]);
     expect(unlinkedCases([...listed, `${A} ${B}`, "https://youtu.be/ccccccccccc"])).toEqual([]);
     expect(unlinkedCases(["Case 1: The arrest", "Case 2: The park", A, B])).toEqual([]);
     expect(unlinkedCases([A, B, "Case 1: The arrest"])).toEqual([]);

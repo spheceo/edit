@@ -7,6 +7,7 @@ pub mod agent;
 pub mod channels;
 pub mod clean;
 pub mod cloud;
+pub(crate) mod devices;
 pub mod effects;
 pub mod exports;
 pub mod hearing;
@@ -24,6 +25,7 @@ pub mod scripts;
 pub mod shell;
 pub mod streams;
 pub mod thumbnails;
+pub(crate) mod transfers;
 pub mod waits;
 pub mod youtube;
 
@@ -54,6 +56,7 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(channels::routes())
         .merge(youtube::routes())
         .merge(media::routes())
+        .merge(transfers::routes())
         .merge(clean::routes())
         .merge(effects::routes())
         .merge(cloud::routes())

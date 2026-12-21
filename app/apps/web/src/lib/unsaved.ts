@@ -7,6 +7,7 @@
 // Storage that's blocked or full answers false or null, never throws.
 
 import type { Patch } from "@edit/types/patch";
+import { workKey } from "./account";
 
 export interface Unsaved {
   id: string;
@@ -29,7 +30,7 @@ let opening: Promise<IDBDatabase> | null = null;
 
 function open(): Promise<IDBDatabase> {
   opening ??= new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DB, 1);
+    const request = indexedDB.open(workKey(DB), 1);
     request.onupgradeneeded = () => request.result.createObjectStore(STORE, { keyPath: "id" });
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);

@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { accountAskAgainMs, accountGate, makesVideos, writesScripts, type Account } from "./account";
+import { accountAskAgainMs, accountGate, loadAccount, makesVideos, signInWithCode, useAccount, writesScripts, type Account } from "./account";
 
 const signedIn = (perms: string[], admin = false) => ({ person: { email: "a@b.c", name: "A", image: null }, perms, admin }) as unknown as Account;
 
@@ -41,6 +41,37 @@ describe("the sign-in gate", () => {
     expect(accountGate(out, true)).toBe("sign-in");
     expect(accountAskAgainMs("sign-in", out)).toBe(2000);
     expect(accountAskAgainMs("app", answer({ signed_in: true }))).toBeNull();
+  });
+  it("leaves web approval to the gate and keeps an earlier poll from clearing the code or reloading the directory", async () => {
+    const out = answer({ hosted: true, person: null, perms: [] });
+    const code = { ...out, signing_in: true, device: { user_code: "ABC-123" } };
+    const approved = { ...out, ...signedIn(["use"]), signed_in: true };
+    const reload = vi.fn();
+    let who: string | null = null;
+    let finish!: (response: Response) => void;
+    const request = vi.fn()
+      .mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(Response.json(code))
+      .mockResolvedValueOnce(Response.json(approved));
+    vi.stubGlobal("fetch", request);
+    vi.stubGlobal("window", { location: { reload } });
+    vi.stubGlobal("sessionStorage", { getItem: () => who, setItem: (_key: string, value: string) => { who = value; } });
+    try {
+      useAccount.setState({ account: out });
+      const earlier = loadAccount();
+      await signInWithCode();
+      expect(useAccount.getState().waiting).toBe(false);
+      finish(Response.json(out));
+      expect(await earlier).toEqual(code);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(await loadAccount()).toEqual(approved);
+      expect(reload).not.toHaveBeenCalled();
+      useAccount.setState({ account: out });
+      expect(reload).toHaveBeenCalledOnce();
+    } finally {
+      useAccount.setState({ account: null });
+      vi.unstubAllGlobals();
+    }
   });
   it("lets the app say it can't reach Edit when the server didn't answer, and waits for its first answer", () => {
     expect(accountGate(null, false)).toBe("waiting");

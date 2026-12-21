@@ -25,6 +25,123 @@ fn channels() -> serde_json::Value {
     j!({ "channels": [{ "key": "ch-1", "title": "Female Felons", "handle": "femalefelons" }] })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn login_enables_the_host_only_after_sign_in() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let mut cases = vec![(false, false, false), (true, false, false)];
+    if cfg!(target_os = "macos") {
+        cases.extend([(true, true, false), (true, true, true)]);
+    }
+    for (signed_in, no_desktop, refused) in cases {
+        let server = mock(move |req| match req.route() {
+            "/api/account" => Some(json(j!({
+                "signed_in": signed_in, "person": {"email": "test@example.com"}
+            }))),
+            "/api/account/device" => Some(json(j!({"problem": "Sign-in unavailable"}))),
+            _ => None,
+        });
+        let home = running_home(server.port);
+        let dir = home.path();
+        // Both service managers and their config live entirely inside this test's home.
+        for name in ["edit-server", "systemctl", "loginctl", "launchctl"] {
+            let path = dir.join(name);
+            fs::write(
+                &path,
+                r#"#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$*" in
+    "print gui/"*/*) test "$NO_DESKTOP" != true && test "$USER_JOB" != true ;;
+    "print gui/"*) test "$NO_DESKTOP" != true ;;
+    "print user/"*) test "$NO_JOB" != true ;;
+    "bootstrap "*) test "$REFUSE_SERVICE" != true ;;
+    *) exit 0 ;;
+esac
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edit"));
+        command
+            .args(["login", "--host", "--json", "--home"])
+            .arg(dir)
+            .args(["--port", &server.port.to_string()])
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir)
+            .env("PATH", dir)
+            .env("SSH_TTY", "test")
+            .env("NO_DESKTOP", no_desktop.to_string())
+            .env("REFUSE_SERVICE", refused.to_string());
+        let ran = command.output().unwrap();
+        let calls = dir.join("calls");
+        if !signed_in {
+            assert!(!ran.status.success());
+            assert!(String::from_utf8_lossy(&ran.stderr).contains("Sign-in unavailable"));
+            assert!(!calls.exists());
+            continue;
+        }
+        if no_desktop {
+            let registered = fs::read_to_string(&calls).unwrap();
+            assert!(registered.contains("bootstrap user/"));
+            assert!(!registered.contains("bootstrap gui/"));
+            let agent = fs::read_dir(dir.join("Library/LaunchAgents"))
+                .unwrap()
+                .next();
+            if refused {
+                assert!(!ran.status.success());
+                assert!(String::from_utf8_lossy(&ran.stderr).contains("enable host mode"));
+                assert!(agent.is_none(), "a later login must retry registration");
+
+                // Replacing an existing plist can fail after the old job was removed.
+                let service = edit_cli::host::service(dir.to_str().unwrap()).unwrap();
+                let plist = dir
+                    .join("Library/LaunchAgents")
+                    .join(format!("{}.plist", service.name));
+                fs::write(&plist, "old service").unwrap();
+                command.env("NO_JOB", "true");
+                assert!(!command.output().unwrap().status.success());
+                assert!(plist.is_file());
+                fs::write(&calls, "").unwrap();
+                command.env("REFUSE_SERVICE", "false");
+                assert!(command.output().unwrap().status.success());
+                assert!(fs::read_to_string(&calls)
+                    .unwrap()
+                    .contains("bootstrap user/"));
+
+                // A second login from the desktop must leave that user-domain job alone.
+                fs::write(&calls, "").unwrap();
+                command
+                    .env("NO_JOB", "false")
+                    .env("NO_DESKTOP", "false")
+                    .env("USER_JOB", "true");
+                assert!(command.output().unwrap().status.success());
+                assert!(!fs::read_to_string(&calls).unwrap().contains("bootstrap "));
+                continue;
+            }
+            let plist = fs::read_to_string(agent.unwrap().unwrap().path()).unwrap();
+            assert!(plist.contains("<string>Background</string>"));
+            assert!(plist.contains("<string>Aqua</string>"));
+        }
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let data: serde_json::Value = serde_json::from_slice(&ran.stdout).unwrap();
+        assert_eq!(data["host"], true);
+        let calls = fs::read_to_string(calls).unwrap();
+        assert!(calls.contains(if no_desktop {
+            "bootstrap user/"
+        } else if cfg!(target_os = "macos") {
+            "bootstrap gui/"
+        } else {
+            "--user enable --now edit-"
+        }));
+    }
+}
+
 #[test]
 fn projects_lists_them_with_their_channels() {
     let server = mock(|req| match req.route() {
@@ -248,5 +365,277 @@ fn do_sends_the_turn_with_its_budget_and_model() {
             .filter(|one| one.route().ends_with("/agent"))
             .count(),
         1
+    );
+}
+
+fn personal_devices() -> serde_json::Value {
+    j!({"local":"local-123", "devices":[
+        {"machine":"local-123","name":"Laptop","online":true,"persistent":false},
+        {"machine":"mini-12345","name":"Studio","online":true,"persistent":true},
+        {"machine":"asleep-123","name":"Offline","online":false,"persistent":true}
+    ]})
+}
+
+#[test]
+fn an_explicit_computer_gets_the_project_the_files_and_the_agent_turn() {
+    let server = mock(|req| {
+        if req.route() == "/api/devices" {
+            return Some(json(personal_devices()));
+        }
+        let path = req.route().strip_prefix("/api/devices/mini-12345")?;
+        match (req.method.as_str(), path) {
+            ("GET", "/api/host/projects") => Some(json(projects())),
+            ("GET", "/api/channels") => Some(json(channels())),
+            ("POST", "/api/projects") => Some(json(j!({"project":{"id": ID}}))),
+            ("POST", "/api/projects/proj-0001-alpha/upload") => {
+                Some(json(j!({"file":"shot.txt","added":[]})))
+            }
+            ("POST", "/api/projects/proj-0001-alpha/agent") => {
+                Some(json(j!({"ok": true, "taskId": "t-3"})))
+            }
+            _ => None,
+        }
+    });
+    let home = running_home(server.port);
+    let local_file = home.path().join("shot.txt");
+    std::fs::write(&local_file, b"shot notes").unwrap();
+    for args in [
+        vec!["devices", "--json"],
+        vec![
+            "--machine",
+            "Studio",
+            "new",
+            "--blank",
+            "--name",
+            "Bodycam One",
+            "--channel",
+            "ch-1",
+        ],
+        vec![
+            "import",
+            ID,
+            local_file.to_str().unwrap(),
+            "--machine=mini-12345",
+        ],
+        vec!["do", "--machine", "studio", ID, "check this shot"],
+    ] {
+        let ran = edit(home.path(), server.port, &args);
+        assert_eq!(ran.code, 0, "{args:?} {}", ran.stderr);
+        if args[0] == "devices" {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&ran.stdout).unwrap(),
+                personal_devices()
+            );
+        }
+        if args[0] == "import" {
+            assert_eq!(ran.stdout.trim(), "shot.txt");
+        }
+        if args.contains(&"new") {
+            assert!(ran.stdout.contains(&format!(
+                "http://127.0.0.1:{}/p/{ID}?machine=mini-12345",
+                server.port
+            )));
+        }
+    }
+    let base = "/api/devices/mini-12345/api/projects";
+    assert_eq!(
+        server.find("POST", base).unwrap().json(),
+        j!({"name":"Bodycam One","channel":"ch-1","person":true})
+    );
+    let posted = server.find("POST", &format!("{base}/{ID}/upload")).unwrap();
+    assert_eq!(posted.body, "shot notes");
+    assert_eq!(posted.query("name").as_deref(), Some("shot.txt"));
+    assert!(!posted.path.contains(home.path().to_str().unwrap()));
+    let turn = server.find("POST", &format!("{base}/{ID}/agent")).unwrap();
+    assert_eq!(turn.json()["text"], "check this shot");
+    for request in server.requests() {
+        assert!(
+            matches!(request.route(), "/api/devices" | "/api/health")
+                || request.route().starts_with("/api/devices/mini-12345/api/"),
+            "{}",
+            request.path
+        );
+    }
+}
+
+#[test]
+fn a_pinned_script_link_creates_the_edit_on_that_computer() {
+    let server = mock(|req| {
+        if req.route() == "/api/devices" {
+            return Some(json(personal_devices()));
+        }
+        let path = req.route().strip_prefix("/api/devices/mini-12345/api/")?;
+        match (req.method.as_str(), path) {
+            ("GET", "channels") => Some(json(channels())),
+            ("GET", "host/scripts/resolve") if req.query("ref").as_deref() == Some("s42") => Some(
+                json(j!({"id": "s42", "title": "Bodycam One", "status": "ready"})),
+            ),
+            ("POST", "script/handoff/s42/import") => Some(json(j!({"project":ID}))),
+            _ => None,
+        }
+    });
+    let home = running_home(server.port);
+    let link = "https://edit.spheceo.com/scripts/s42?machine=mini-12345";
+    let ran = edit(
+        home.path(),
+        server.port,
+        &["new", link, "--channel", "ch-1", "--json"],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let data: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(
+        data["made"][0]["link"],
+        format!("http://127.0.0.1:{}/p/{ID}?machine=mini-12345", server.port)
+    );
+    let refused = edit(
+        home.path(),
+        server.port,
+        &["new", link, "--machine", "Laptop"],
+    );
+    assert_ne!(refused.code, 0);
+    assert!(refused.stderr.contains("another computer"));
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|req| req.method == "POST")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unreachable_machines_and_dangerous_local_commands_never_fall_back() {
+    let server = mock(|req| (req.route() == "/api/devices").then(|| json(personal_devices())));
+    let home = running_home(server.port);
+    for args in [
+        vec![
+            "new",
+            "--blank",
+            "--name",
+            "Never here",
+            "--machine",
+            "Offline",
+        ],
+        vec!["do", ID, "edit this", "--machine", "unknown"],
+        vec![
+            "do",
+            "https://edit.spheceo.com/p/p1?machine=mini-12345",
+            "test",
+            "--machine",
+            "Laptop",
+        ],
+        vec!["import", "/p/p1?machine=asleep-123", "shot.txt"],
+        vec!["open", "/p/p1?machine=mini-12345&machine=local-123"],
+        vec!["--machine", "Studio", "logout"],
+        vec!["stop", "--machine=Studio"],
+        vec!["--machine", "Studio", "host", "on"],
+    ] {
+        let ran = edit(home.path(), server.port, &args);
+        assert_ne!(ran.code, 0, "{args:?}");
+    }
+    assert!(server
+        .requests()
+        .iter()
+        .all(|one| matches!(one.route(), "/api/devices" | "/api/health")));
+}
+
+#[test]
+fn a_lost_part_retries_at_the_same_offset_and_finalizes_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const KEY: &str = "12345678123456781234567812345678";
+    let count = AtomicUsize::new(0);
+    let server = mock(move |req| {
+        if req.route() == "/api/devices" {
+            return Some(json(personal_devices()));
+        }
+        let path = req.route().strip_prefix("/api/devices/mini-12345/api/")?;
+        match (req.method.as_str(), path) {
+            ("GET", "host/projects") => Some(json(projects())),
+            ("POST", "projects/proj-0001-alpha/uploads") => {
+                Some(json(j!({"transfer":KEY,"chunk":4})))
+            }
+            ("PUT", _) if path.ends_with(KEY) => {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Some(common::status(502, j!({"error":"connection lost"})));
+                }
+                let offset: usize = req.query("offset")?.parse().ok()?;
+                Some(json(j!({"next":offset + req.body.len()})))
+            }
+            ("POST", "projects/proj-0001-alpha/upload") => Some(json(j!({"added":["m1"]}))),
+            _ => None,
+        }
+    });
+    let home = running_home(server.port);
+    let path = home.path().join("footage.mp4");
+    std::fs::write(&path, b"abcdefghij").unwrap();
+    let ran = edit(
+        home.path(),
+        server.port,
+        &[
+            "import",
+            ID,
+            "--place",
+            path.to_str().unwrap(),
+            "--machine",
+            "Studio",
+        ],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let requests = server.requests();
+    let parts = requests
+        .iter()
+        .filter(|one| one.method == "PUT")
+        .map(|one| (one.query("offset").unwrap(), one.body.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        parts,
+        vec![
+            ("0".into(), "abcd"),
+            ("0".into(), "abcd"),
+            ("4".into(), "efgh"),
+            ("8".into(), "ij")
+        ]
+    );
+    let finishes = requests
+        .iter()
+        .filter(|one| one.route().ends_with("/upload"))
+        .collect::<Vec<_>>();
+    assert_eq!(finishes.len(), 1);
+    assert_eq!(finishes[0].query("transfer").as_deref(), Some(KEY));
+    assert_eq!(finishes[0].query("place").as_deref(), Some("true"));
+    assert!(finishes[0].body.is_empty());
+}
+
+#[test]
+fn opening_a_remote_project_opens_the_local_window_onto_that_computer() {
+    let server = mock(|req| match req.route() {
+        "/api/devices" => Some(json(personal_devices())),
+        "/api/devices/mini-12345/api/host/projects" => Some(json(projects())),
+        "/api/host/open" => Some(json(j!({"shown":true}))),
+        _ => None,
+    });
+    let home = running_home(server.port);
+    let link = format!("https://edit.spheceo.com/p/{ID}?machine=mini-12345");
+    for args in [
+        vec!["open", ID, "--machine", "Studio"],
+        vec!["open", &link],
+        vec!["open", &link, "--machine", "Studio"],
+    ] {
+        let ran = edit(home.path(), server.port, &args);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+    }
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.route() == "/api/host/open")
+            .count(),
+        3
+    );
+    let request = server.find("POST", "/api/host/open").unwrap();
+    assert_eq!(
+        request.json()["path"],
+        format!("/p/{ID}?machine=mini-12345")
     );
 }

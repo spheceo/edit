@@ -2397,7 +2397,10 @@ async fn the_door_takes_good_tokens_keeps_a_session_and_answers_remote() {
         StatusCode::SERVICE_UNAVAILABLE,
         "nobody signed in here"
     );
-    client.app.accounts.signed_in_for_tests(&[], false);
+    client
+        .app
+        .accounts
+        .signed_in_for_tests(&["use", "edit.bodycam"], false);
     let unsigned = knock(&door, Method::GET, hello, &[], None).await;
     assert_eq!(unsigned.status, StatusCode::UNAUTHORIZED);
     assert_eq!(unsigned.header("cache-control"), Some("no-store"));
@@ -2444,6 +2447,33 @@ async fn the_door_takes_good_tokens_keeps_a_session_and_answers_remote() {
 
     // The owner: hello, then a session cookie that stands for the token.
     let owner = bearer(&good);
+    let this = edit_server::accounts::machine_id();
+    let admin = bearer(&jwt(&key, "k1", &claims("another-person", true)));
+    for (auth, machine, expected) in [
+        (owner.as_str(), this.as_str(), StatusCode::OK),
+        (owner.as_str(), "some-other-machine", StatusCode::FORBIDDEN),
+        (admin.as_str(), this.as_str(), StatusCode::FORBIDDEN),
+    ] {
+        let answer = knock(
+            &door,
+            Method::POST,
+            "/api/projects",
+            &[
+                ("authorization", auth),
+                ("x-edit-device", machine),
+                ("x-edit-from-afar", "1"),
+            ],
+            Some(json!({"name":"On the Mini"})),
+        )
+        .await;
+        assert_eq!(answer.status, expected, "{}", answer.text());
+    }
+    // Only the selected computer, on the owner's request, accepted the job.
+    let found = client.get("/api/projects").await.json();
+    let projects = found["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1, "{found}");
+    assert_eq!(projects[0]["name"], "On the Mini");
+    assert_ne!(projects[0]["test"], true);
     let said = knock(
         &door,
         Method::GET,
@@ -3154,4 +3184,87 @@ async fn check_in_reports_a_cloud_import_as_busy() {
     let calls = called(&mock, "reviews:checkIn");
     assert_eq!(calls[0]["busy"], false);
     assert_eq!(calls[1]["busy"], true);
+}
+
+#[tokio::test]
+async fn devices_only_names_this_persons_computers_and_never_falls_back_to_local() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    let route = "/api/devices";
+    let personal = |id: &str| {
+        let hash = format!("{:x}", Sha256::digest(format!("edit-dev:person-test:{id}")));
+        json!({"machine": id, "name":"Mini", "hostname":format!("edit-dev-{:.16}.spheceo.com",hash),
+              "persistent":true, "online":false, "build":"1"})
+    };
+    let mut stranger = personal("other-1234");
+    stranger["sub"] = json!("someone-else");
+    let mut injection = personal("typo-12345");
+    injection["hostname"] = json!("elsewhere.example");
+    let directory = json!({"devices":[personal("mini-12345"), stranger, injection]});
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let relay = Router::new().route(
+        "/v1/devices",
+        get(move |headers: HeaderMap| async move {
+            assert_eq!(
+                headers.get(header::AUTHORIZATION).unwrap(),
+                "Bearer device-test"
+            );
+            Json(directory)
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, relay).await.unwrap();
+    });
+    client.app.relay.set_url(&base);
+    assert_eq!(client.get(route).await.status, StatusCode::UNAUTHORIZED);
+    client.app.accounts.signed_in_for_tests(&["use"], true);
+    client.app.accounts.hold_token_for_tests("device-test");
+    let answer = client.get(route).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    let found = answer.json();
+    assert_eq!(found["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(found["devices"][0]["machine"], found["local"]);
+    assert_eq!(found["devices"][0]["online"], true);
+    assert_eq!(
+        found["devices"][0]["build"],
+        edit_server::config::current_build()
+    );
+    assert_eq!(found["devices"][1]["machine"], "mini-12345");
+    assert_eq!(found["devices"][1]["build"], "1");
+    for private in [
+        "hostname",
+        "person-test",
+        "device-test",
+        "other-1234",
+        "typo-12345",
+    ] {
+        assert!(!answer.text().contains(private));
+    }
+    for path in [
+        "other-1234/api/projects",
+        "typo-12345/api/projects",
+        "mini-12345/api/account/sign-out",
+        "mini-12345/api/devices/other-1234/api/projects",
+        "mini-12345/remote/admin",
+        "mini-12345/api/update",
+    ] {
+        assert_eq!(
+            client.get(&format!("{route}/{path}")).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let made = client
+        .post(
+            "/api/devices/mini-12345/api/projects",
+            json!({"name":"Wrong place"}),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(client.get("/api/projects").await.json()["projects"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }

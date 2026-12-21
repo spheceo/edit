@@ -3,6 +3,7 @@ import type { EditMissing, FootageComing, FootageReady } from "@edit/types/foota
 import { useEffect, useState } from "react";
 import { create } from "zustand";
 
+import { machineFetch, machinePath, selected, type Machine } from "./devices";
 import { note, routeOf } from "./diagnostics";
 import type { ExportOptions } from "./exporting";
 import type { Patch } from "@edit/types/patch";
@@ -24,6 +25,7 @@ export const useConnection = create<{ down: boolean }>(() => ({ down: false }));
 
 const restarting = async (response: Response) =>
   response.status === 502 ||
+  (selected !== null && response.status === 503) ||
   response.status === 504 ||
   (response.status === 503 && Boolean(await response.clone().json().then((body) => body?.restarting).catch(() => false)));
 
@@ -31,17 +33,18 @@ const restarting = async (response: Response) =>
  * Retry reads while the server restarts. A failed network response cannot
  * tell us whether a mutation landed, so mutations are never replayed here.
  */
-export async function fetchRetrying(url: string, init?: RequestInit, patienceMs = 120_000): Promise<Response> {
+export async function fetchRetrying(url: string, init?: RequestInit, patienceMs = 120_000, machine?: Machine): Promise<Response> {
   const started = Date.now();
+  const active = machine === undefined || machine === selected;
   const retryable = !init?.method || ["GET", "HEAD", "OPTIONS"].includes(init.method.toUpperCase());
   for (let attempt = 0; ; attempt++) {
     let response: Response | null = null;
     const route = routeOf(init?.method ?? "GET", url);
     try {
-      response = await fetch(url, init);
+      response = await machineFetch(url, init, machine);
       if (!retryable) return response;
       if (!(await restarting(response))) {
-        if (useConnection.getState().down) useConnection.setState({ down: false });
+        if (active && useConnection.getState().down) useConnection.setState({ down: false });
         return response;
       }
     } catch (error) {
@@ -54,7 +57,7 @@ export async function fetchRetrying(url: string, init?: RequestInit, patienceMs 
       if (response) return response;
       throw new Error("Can't reach Edit's server");
     }
-    if (attempt > 0) useConnection.setState({ down: true });
+    if (active && attempt > 0) useConnection.setState({ down: true });
     await new Promise((resolve) => setTimeout(resolve, Math.min(2000, 250 * 2 ** attempt)));
   }
 }
@@ -85,12 +88,12 @@ export interface ScriptChanges {
   recut?: unknown[];
 }
 
-export async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
+export async function request<T>(method: string, url: string, body?: unknown, machine?: Machine): Promise<T> {
   const response = await fetchRetrying(url, {
     method,
     headers: body === undefined ? undefined : { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  }, undefined, machine);
   const data = response.headers.get("content-type")?.includes("json") ? await response.json() : await response.text();
   if (!response.ok) {
     const message = typeof data === "object" && data && "error" in data ? String(data.error) : String(data);
@@ -251,15 +254,15 @@ export const api = {
   projects: () => request<{ projects: ProjectSummary[] }>("GET", "/api/projects"),
   /** Home's New project: a person's (`byPerson`). */
   /** On a channel, its frame is the server's to decide (its add-ons), from `form` where it offers both; no frame is sent. */
-  createProject: (body: { name: string; style?: Style; channel?: string; compilation?: boolean; form?: "long" | "short"; width?: number; height?: number; fps?: number }) =>
-    request<Live>("POST", "/api/projects", { ...body, ...byPerson() }),
+  createProject: (body: { name: string; style?: Style; channel?: string; compilation?: boolean; form?: "long" | "short"; width?: number; height?: number; fps?: number }, machine?: Machine) =>
+    request<Live>("POST", "/api/projects", { ...body, ...byPerson() }, machine),
   project: (id: string) => request<Live>("GET", `/api/projects/${id}`),
   saveProject: (id: string, baseRev: number, project: Project, origin: string) =>
     request<{ rev: number }>("PUT", `/api/projects/${id}`, { base_rev: baseRev, project, origin }),
   /** Saves only what changed since `baseRev` (patch.ts). */
   saveChanges: (id: string, baseRev: number, patch: Patch, origin: string) =>
     request<{ rev: number }>("PUT", `/api/projects/${id}`, { base_rev: baseRev, patch, origin }),
-  deleteProject: (id: string) => request<{ ok: boolean }>("DELETE", `/api/projects/${id}`),
+  deleteProject: (id: string, machine?: Machine) => request<{ ok: boolean }>("DELETE", `/api/projects/${id}`, undefined, machine),
   importMedia: (id: string, paths: string[], place: boolean, origin: string) =>
     request<{ rev: number; added: string[]; errors: string[]; project: Project }>("POST", `/api/projects/${id}/import`, {
       paths,
@@ -373,7 +376,7 @@ export const api = {
   /** `frame`: the playhead, whose chunk is rendered first. */
   renderPlayback: (id: string, frame?: number) => request<PlaybackStatus>("POST", `/api/projects/${id}/playback`, frame === undefined ? undefined : { frame }),
   /** Reads a Google Doc script (on the server, as its public link) without importing it. */
-  scriptPreview: (url: string) =>
+  scriptPreview: (url: string, machine?: Machine) =>
     request<{
       title: string;
       footage: number;
@@ -391,9 +394,9 @@ export const api = {
       finished?: string[];
       /** A Trello card's own script, followed: its name and how many of the card's cases it covers. */
       cardScript?: { title: string; covered: number; cases: number };
-    }>("POST", "/api/scripts/preview", { url }),
+    }>("POST", "/api/scripts/preview", { url }, machine),
   /** Attaches a Doc's script to a project and starts downloading its footage. */
-  attachScript: (id: string, url: string, recordingError?: string) => request<{ rev: number; project: Project; job: ScriptJob | null }>("POST", `/api/projects/${id}/script`, { url, recording_error: recordingError }),
+  attachScript: (id: string, url: string, recordingError?: string, machine?: Machine) => request<{ rev: number; project: Project; job: ScriptJob | null }>("POST", `/api/projects/${id}/script`, { url, recording_error: recordingError }, machine),
   scriptJob: (id: string) => request<{ job: ScriptJob | null; unfinished: boolean }>("GET", `/api/projects/${id}/script/job`),
   /** Picks up a stopped import; `recut` lays the script out again from fresh transcript cuts. */
   /** Footage the import couldn't fetch: another link for it, or go on without it. */
@@ -403,7 +406,7 @@ export const api = {
   /** Per project: open review notes, a finished edit, and whether what it is now is exported. */
   projectStatus: () => request<Record<string, ProjectStatus>>("GET", "/api/projects/status"),
   /** A new project's first message to its agent, sent when its import is done. */
-  firstPrompt: (id: string, text: string) => request<{ ok: boolean }>("POST", `/api/projects/${id}/first-prompt`, { text }),
+  firstPrompt: (id: string, text: string, machine?: Machine) => request<{ ok: boolean }>("POST", `/api/projects/${id}/first-prompt`, { text }, machine),
   /** The team's own notes on the edit, left at the playhead (never on the review), with where each is now. */
   notes: (id: string) => request<AppNote[]>("GET", `/api/projects/${id}/notes`),
   /** Leaves a note at `frame` (the In–Out span when the frame is in it), queued for the agent. */
@@ -445,9 +448,9 @@ export const api = {
   /** Brings the cleared footage back from where it came from: a replacement link by source, and the sources to go on without. */
   bringFootageBack: (id: string, replacements: Record<string, string>, leave: string[]) => request<{ started: boolean }>("POST", `/api/projects/${id}/footage/back`, { replacements, leave }),
   /** script mode's scripts in the cloud, newest first, each with the project made from it here. */
-  scriptRows: () => request<{ scripts: ScriptRow[] }>("GET", "/api/script/handoff"),
+  scriptRows: (machine?: Machine) => request<{ scripts: ScriptRow[] }>("GET", "/api/script/handoff", undefined, machine),
   /** Makes an Edit project from a script and starts its import: the channel's (V2) when one is given, else the script's own channel's while V2 is on. */
-  importScript: (id: string, made: { channel?: string; compilation?: boolean; form?: "long" | "short" } = {}) => request<{ project: string }>("POST", `/api/script/handoff/${id}/import`, made),
+  importScript: (id: string, made: { channel?: string; compilation?: boolean; form?: "long" | "short" } = {}, machine?: Machine) => request<{ project: string }>("POST", `/api/script/handoff/${id}/import`, made, machine),
 };
 
 export interface ScriptRow {
@@ -597,6 +600,7 @@ export function mediaHostFor(path: string, hostname: string, port: string): stri
 
 /** `path` on the media host (above), when this page has one. */
 export function mediaHost(path: string): string {
+  if (selected !== null) return machinePath(path);
   if (typeof location === "undefined") return path;
   return mediaHostFor(path, location.hostname, location.port);
 }
@@ -607,7 +611,7 @@ export const mediaUrl = (project: string, media: string, kind: "proxy" | "light"
 let machine: Promise<string> | null = null;
 
 /** The page is open on the machine running Edit (the desktop app, or a browser there). */
-export const isLocal = typeof location !== "undefined" && ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname);
+export const isLocal = selected === null && typeof location !== "undefined" && ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname);
 
 /** Name of the computer running Edit (e.g. "kenobi"), for labels like "Files on kenobi". */
 export function useMachine() {

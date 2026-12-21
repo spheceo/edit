@@ -3,6 +3,7 @@ import { produce, type Draft } from "immer";
 import { create } from "zustand";
 
 import { useAccount, type Account } from "./account";
+import { machinePath, selected } from "./devices";
 import { applyAgentEvent, openAgent } from "./agent";
 import { api, ApiError, request, useConnection } from "./api";
 import { readOnly, type CloudStatus } from "./cloud";
@@ -754,7 +755,7 @@ export function sendEvent(text: string): void {
 export function connectEvents() {
   if (socket && socket.readyState <= WebSocket.OPEN) return;
   const desktop = location.hostname === "edit.localhost";
-  const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws?patches=1${desktop ? "&desktop=1" : ""}`;
+  const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${machinePath("/api/ws")}?patches=1${desktop ? "&desktop=1" : ""}`;
   socket = new WebSocket(url);
   socket.onopen = () => {
     heardAt = Date.now();
@@ -860,7 +861,7 @@ export function connectEvents() {
       window.dispatchEvent(new CustomEvent("edit:notes", { detail: event.id }));
     } else if (event.type === "agent") {
       applyAgentEvent(event);
-    } else if (event.type === "account") {
+    } else if (event.type === "account" && selected === null) {
       // The account as the server has it now: a sign-in that landed, was turned down or ran out, wherever it began.
       useAccount.setState({ account: event.account as Account });
     } else if (event.type === "reset" && project && event.id === project.id) {

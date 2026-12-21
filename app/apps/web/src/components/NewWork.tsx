@@ -11,6 +11,9 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { useChannels, type Channel, type Lane } from "../lib/channels";
+import { selected, switchMachine, type Machine } from "../lib/devices";
+import { navigate } from "../lib/route";
+import { ComputerPicker } from "./Devices";
 import { ChannelPicker, ChannelsFailed } from "./Channels";
 import { Button, cx, Modal, spring } from "./ui";
 
@@ -26,13 +29,32 @@ const KINDS: Record<WorkKind, { title: string; icon: LucideIcon; lane: Lane }> =
 export const FIELD = "h-9 w-full rounded-lg border border-line bg-black px-3 text-[13px] outline-none transition-colors placeholder:text-faint focus:border-muted";
 export const AREA = "w-full resize-none rounded-lg border border-line bg-black px-3 py-2.5 text-[13px] leading-relaxed outline-none transition-colors placeholder:text-faint focus:border-muted";
 
+/** Keep the draft in this tab. Once work exists, retries stay on the computer that owns it. */
+export function useNewComputer(open: boolean, locked: boolean, reset?: () => void) {
+  const [machine, setMachine] = useState<Machine>(selected);
+  useEffect(() => {
+    if (open) setMachine(selected);
+  }, [open]);
+  const choose = (next: Machine) => {
+    if (locked) return;
+    reset?.();
+    setMachine(next);
+  };
+  const show = (path: string) => {
+    if (machine === selected) navigate(path);
+    else switchMachine(machine, path);
+  };
+  return { machine, show, picker: <ComputerPicker value={machine} onChoose={choose} disabled={locked} /> };
+}
+
 /**
  * The frame: the kind's name, its fields, and the footer (a way in of its
  * own on the left when there is one, Cancel and the button on the right).
  * Enter in a one-line field sends it.
  */
-export function NewShell({ kind, open, onClose, onSubmit, ready, busy, action, error, aside, width = 560, children, after }: {
+export function NewShell({ kind, computer, open, onClose, onSubmit, ready, busy, action, error, aside, width = 560, children, after }: {
   kind: WorkKind;
+  computer?: ReactNode;
   open: boolean;
   onClose: () => void;
   onSubmit: () => void;
@@ -64,6 +86,7 @@ export function NewShell({ kind, open, onClose, onSubmit, ready, busy, action, e
             <Icon size={15} strokeWidth={2} />
           </span>
           <h2 className="text-[16px] font-semibold tracking-[-0.2px]">{title}</h2>
+          {computer}
         </header>
         <div className="flex min-h-0 flex-col gap-4 overflow-y-auto px-6 pt-3 pb-1">{children}</div>
         <div className="px-6">{error}</div>

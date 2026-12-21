@@ -1805,6 +1805,49 @@ async fn a_drive_import_runs_through_to_ready_with_its_recordings_joined() {
 
     // A file attached to the chat: kept until its message adds it; one that isn't video or sound refused.
     let video = std::fs::read(scratch.path().join("one.mp4")).unwrap();
+    // A client's staged file must take the same validation and storage path as a direct attachment.
+    let root = format!("/api/script/scripts/{id}");
+    let start = client
+        .post(&format!("{root}/uploads"), json!({ "size": video.len() }))
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let started = start.json();
+    let key = started["transfer"].as_str().unwrap();
+    let part = started["chunk"].as_u64().unwrap() as usize;
+    for (n, piece) in video.chunks(part).enumerate() {
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("{root}/uploads/{key}?offset={}", n * part))
+            .header(header::HOST, HOST)
+            .header("x-edit-token", &client.token)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(piece.to_vec()))
+            .unwrap();
+        let received = client.send(request).await;
+        assert_eq!(
+            received.json()["next"],
+            n * part + piece.len(),
+            "{}",
+            received.text()
+        );
+    }
+    let transfer = client
+        .post(
+            &format!(
+                "{root}/upload?name=remote.mp4&size={}&transfer={key}",
+                video.len()
+            ),
+            json!({}),
+        )
+        .await;
+    assert_eq!(transfer.status, StatusCode::OK, "{}", transfer.text());
+    let transfer = transfer.json();
+    assert_eq!(transfer["name"], "remote.mp4");
+    let path = script_dir(&client, &id)
+        .join(".added/uploads")
+        .join(transfer["upload"].as_str().unwrap())
+        .join("remote.mp4");
+    assert_eq!(std::fs::read(path).unwrap(), video);
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
@@ -2029,10 +2072,12 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         .post(&format!("/api/script/scripts/{id}/share"), json!({}))
         .await;
     assert_eq!(shared.status, StatusCode::OK, "{}", shared.text());
-    until("the share lands", || {
-        on_disk(&client, id)["review"]["reviewId"] == "review1"
+    // The review link can already be on disk while the job is still publishing.
+    until("the first share finishes", || {
+        client.app.script.share_state(id)["shared"]["version"] == 1
     })
     .await;
+    assert_eq!(on_disk(&client, id)["review"]["reviewId"], "review1");
     let detail = client
         .get(&format!("/api/script/scripts/{id}"))
         .await
@@ -2156,10 +2201,11 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         .post(&format!("/api/script/scripts/{id}/share"), json!({}))
         .await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.text());
-    until("v2 lands", || {
-        on_disk(&client, id)["review"]["version"] == 2
+    until("the second share finishes before compressing it", || {
+        client.app.script.share_state(id)["shared"]["version"] == 2
     })
     .await;
+    assert_eq!(on_disk(&client, id)["review"]["version"], 2);
     let compressed = client
         .post(
             &format!("/api/script/scripts/{id}/review/compress"),

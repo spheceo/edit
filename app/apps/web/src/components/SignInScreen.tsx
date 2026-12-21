@@ -12,6 +12,7 @@ import { ExternalLink } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { accountAskAgainMs, accountGate, checkAccountsSite, loadAccount, onThisMac, signIn, signInWithCode, useAccount } from "../lib/account";
+import { hosted, selected } from "../lib/devices";
 import { Loader, Mark } from "./Logo";
 import { UpdateButton } from "./UpdateButton";
 
@@ -24,11 +25,20 @@ export function SignInGate({ children }: { children: ReactNode }) {
   }, []);
   const gate = accountGate(account, loaded);
   // Asked again while it's still being restored, and on the sign-in screen, so a sign-in that comes good shows by itself.
-  const again = accountAskAgainMs(gate, account);
+  const reconnecting = (hosted || selected !== null) && loaded && account === null;
+  const again = reconnecting ? 3000 : accountAskAgainMs(gate, account);
   useEffect(() => {
     if (again === null) return;
-    const timer = window.setInterval(() => void loadAccount(), again);
-    return () => window.clearInterval(timer);
+    let gone = false;
+    const check = async () => {
+      await loadAccount();
+      if (!gone) timer = window.setTimeout(check, again);
+    };
+    let timer = window.setTimeout(check, again);
+    return () => {
+      gone = true;
+      window.clearTimeout(timer);
+    };
   }, [again]);
   // The network back: the accounts site is looked at now, not at the server's next look.
   const signingIn = gate === "sign-in";
@@ -39,6 +49,7 @@ export function SignInGate({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("online", back);
   }, [signingIn]);
   // Who's signed in still coming: Edit's loader, as the page shows before the app's code is in.
+  if (reconnecting) return <div role="status" className="grid h-full place-items-center text-[14px] text-muted">Can’t reach Edit. Reconnecting…</div>;
   if (gate === "waiting")
     return (
       <div className="fixed inset-0 grid place-items-center">

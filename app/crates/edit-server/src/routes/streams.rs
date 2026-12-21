@@ -22,7 +22,7 @@ use axum::extract::{Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
+use axum::{Extension, Router};
 use futures_util::StreamExt;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
@@ -45,21 +45,72 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/events", get(events))
 }
 
-async fn websocket(
-    State(app): State<Arc<App>>,
-    Query(query): Query<HashMap<String, String>>,
-    headers: axum::http::HeaderMap,
-    upgrade: WebSocketUpgrade,
-) -> Response {
-    let patches = query.get("patches").map(String::as_str) == Some("1");
-    let desktop = cfg!(target_os = "linux")
+/// A personal stream stays with the same signed-in account, through routine renewals, until
+/// sign-out or the end of the caller's grant. Reconnection goes through the door again.
+async fn session_ended(app: Arc<App>, caller: Option<Extension<crate::tunnel::Caller>>) {
+    let Some(Extension(caller)) = caller else {
+        return std::future::pending().await;
+    };
+    let mut changes = app.accounts.subscribe();
+    if app
+        .accounts
+        .person()
+        .is_none_or(|person| person.sub != caller.sub)
+    {
+        return;
+    }
+    let renewed = async {
+        while matches!(
+            changes.recv().await,
+            Ok(crate::accounts::SessionChange::Renewed)
+        ) {}
+    };
+    tokio::select! {
+        () = renewed => {},
+        () = tokio::time::sleep(Duration::from_millis(caller.expires.saturating_sub(now_ms()))) => {},
+    }
+}
+
+pub(super) fn desktop(query: &HashMap<String, String>, headers: &axum::http::HeaderMap) -> bool {
+    cfg!(target_os = "linux")
         && query.get("desktop").is_some_and(|value| value == "1")
         && headers
             .get(header::ORIGIN)
             .and_then(|h| h.to_str().ok())
             .and_then(|origin| origin.parse::<axum::http::Uri>().ok())
-            .is_some_and(|uri| uri.host() == Some("edit.localhost"));
-    upgrade.on_upgrade(move |socket| page(app, socket, patches, desktop))
+            .is_some_and(|uri| uri.host() == Some("edit.localhost"))
+}
+
+pub(super) async fn desktop_open(
+    requests: &mut Option<tokio::sync::watch::Receiver<String>>,
+) -> String {
+    if let Some(receiver) = requests {
+        if receiver.changed().await.is_ok() {
+            return json!({ "type": "desktop-open", "path": receiver.borrow_and_update().clone() })
+                .to_string();
+        }
+    }
+    // A regular tab or superseded window only listens for normal events.
+    std::future::pending().await
+}
+
+async fn websocket(
+    State(app): State<Arc<App>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
+    caller: Option<Extension<crate::tunnel::Caller>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let patches = query.get("patches").map(String::as_str) == Some("1");
+    let desktop = desktop(&query, &headers);
+    let end = session_ended(Arc::clone(&app), caller);
+    upgrade.on_upgrade(move |socket| async move {
+        tokio::select! {
+            biased;
+            () = end => {},
+            () = page(app, socket, patches, desktop) => {},
+        }
+    })
 }
 
 /// The text a connection is sent for `event`: a save as its patch when it takes patches (made off the async workers, once).
@@ -81,15 +132,7 @@ async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool, desktop: bool
     let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     loop {
         let text = tokio::select! {
-            path = async {
-                if let Some(receiver) = &mut requests {
-                    if receiver.changed().await.is_ok() {
-                        return receiver.borrow_and_update().clone();
-                    }
-                }
-                // A regular tab or superseded window only listens for normal events.
-                std::future::pending().await
-            }, if requests.is_some() => json!({ "type": "desktop-open", "path": path }).to_string(),
+            text = desktop_open(&mut requests), if requests.is_some() => text,
             Some(notice) = viewer.inbox.recv() => notice,
             event = heard.recv() => match event {
                 Ok(event) => text_for(event, patches).await,
@@ -120,7 +163,9 @@ async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool, desktop: bool
 async fn events(
     State(app): State<Arc<App>>,
     Query(query): Query<HashMap<String, String>>,
+    caller: Option<Extension<crate::tunnel::Caller>>,
 ) -> Response {
+    let end = session_ended(Arc::clone(&app), caller);
     let project = query
         .get("project")
         .filter(|project| !project.is_empty())
@@ -184,7 +229,7 @@ async fn events(
             (header::CACHE_CONTROL, "no-store"),
         ],
         // The body may be polled again after EOF, when an unfused unfold would panic.
-        Body::from_stream(stream.fuse()),
+        Body::from_stream(stream.take_until(end).fuse()),
     )
         .into_response()
 }

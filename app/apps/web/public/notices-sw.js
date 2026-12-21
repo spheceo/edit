@@ -12,7 +12,12 @@ self.addEventListener("notificationclick", (event) => {
   event.waitUntil(
     (async () => {
       const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-      const tab = open.find((one) => new URL(one.url).origin === self.location.origin);
+      const target = new URL(path, self.location.origin);
+      if (target.origin !== self.location.origin) return;
+      const tab = open.find((one) => {
+        const url = new URL(one.url);
+        return url.origin === target.origin && url.searchParams.get("machine") === target.searchParams.get("machine");
+      });
       if (tab !== undefined) {
         await tab.focus();
         tab.postMessage({ type: "edit:open", path });

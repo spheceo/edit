@@ -4,6 +4,7 @@
 // One brought forth when asked for (`shown`) is listed, marked Test; a
 // project can be promoted from its ⋯.
 
+import { machineFetch } from "../lib/devices";
 import { BadgeCheck } from "lucide-react";
 
 import { useEditor } from "../lib/store";
@@ -29,7 +30,7 @@ export function promoteItem(project: ProjectSummary, onChanged: () => void): Men
   if (project.dev !== true) return [];
   const promote = async () => {
     try {
-      const answer = await fetch(`/api/projects/${project.id}/promote`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      const answer = await machineFetch(`/api/projects/${project.id}/promote`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
       const given = (await answer.json().catch(() => ({}))) as { error?: unknown };
       if (!answer.ok) throw new Error(typeof given.error === "string" ? given.error : `${answer.status}`);
       useEditor.getState().toast(`“${project.name}” is a real project now`, "info");

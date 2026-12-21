@@ -21,6 +21,7 @@
  * the editors stay as they are.
  */
 
+import { machinePath } from "../lib/devices";
 import { ChevronLeft, ChevronRight, Copy, Download, ImageDown, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
@@ -63,8 +64,8 @@ export function editImage(href: string | null | undefined): string | null {
   // This server, as localhost or 127.0.0.1 alike (an agent may write either).
   const here = url.origin === location.origin || (LOOPBACK.has(url.hostname) && LOOPBACK.has(location.hostname) && url.port === location.port && url.protocol === location.protocol);
   if (!here) return null;
-  if (!IMAGE_ROUTE.test(url.pathname) && !IMAGE_FILE.test(url.pathname)) return null;
-  return url.pathname + url.search;
+  if (!IMAGE_ROUTE.test(url.pathname.replace(/^\/api\/devices\/[^/]+\//u, "/")) && !IMAGE_FILE.test(url.pathname)) return null;
+  return machinePath(url.pathname + url.search);
 }
 
 /** One address for one picture however it's written (a link's path, an <img>'s full address). */

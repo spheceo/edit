@@ -7,6 +7,7 @@
 // waits until they're in. Kept per chat (`key`), so a chat's files never ride
 // along with another's.
 
+import { machinePath, selected, type Machine } from "./devices";
 import { create } from "zustand";
 
 export type FileKind = "image" | "video" | "audio" | "file";
@@ -133,10 +134,17 @@ export function uploading(list: ChatFile[]): boolean {
 export const picturesOnly: Accept = (file) => (kindOf(file) === "image" ? null : "only pictures can be attached here");
 
 /** An upload by XHR (fetch can't say how much is sent), its JSON answer back. */
-export function postFile(url: string, file: File, progress: (loaded: number) => void, signal: AbortSignal, headers: Record<string, string> = {}): Promise<unknown> {
+export function postFile(
+  url: string, file: Blob, progress: (loaded: number) => void, signal: AbortSignal,
+  headers: Record<string, string> = {}, machine: Machine = selected, method: "POST" | "PUT" = "POST",
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", url);
+    signal.throwIfAborted();
+    xhr.open(method, machinePath(url, machine));
+    const abort = () => xhr.abort();
+    xhr.onloadend = () => signal.removeEventListener("abort", abort);
+    if (method === "PUT") xhr.timeout = 5 * 60_000;
     for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
     xhr.upload.onprogress = (event) => progress(event.loaded);
     xhr.upload.onload = () => progress(file.size);
@@ -148,13 +156,22 @@ export function postFile(url: string, file: File, progress: (loaded: number) => 
         body = { error: xhr.responseText };
       }
       if (xhr.status >= 200 && xhr.status < 300) resolve(body);
-      else reject(new Error((body as { error?: string } | null)?.error ?? `the upload failed (${xhr.status})`));
+      else {
+        const message = xhr.status === 413 ? "That file is too large to send." : (body as { error?: string } | null)?.error;
+        reject(new UploadError(message || `The upload failed (${xhr.status}).`, xhr.status));
+      }
     };
-    xhr.onerror = () => reject(new Error("connection lost"));
+    xhr.onerror = xhr.ontimeout = () => reject(new UploadError("Connection lost.", 0));
     xhr.onabort = () => reject(new Error("cancelled"));
-    signal.addEventListener("abort", () => xhr.abort());
+    signal.addEventListener("abort", abort, { once: true });
     xhr.send(file);
   });
+}
+
+export class UploadError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
 }
 
 /** Files taken for a message that didn't go: back on the composer, ahead of any attached since. */

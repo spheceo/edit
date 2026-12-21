@@ -24,8 +24,15 @@ USAGE
                           serving with its window closed (Quit, edit stop or host off stop it);
                           any install, Edit.app or a lone edit binary. On Linux it's an enabled
                           systemd user unit with lingering (a stale one of its name is replaced)
-  edit login | logout | whoami
-                          The sign-in, shared with the app
+  edit login [--host] | logout | whoami
+                          Sign in here. --host also keeps Edit serving after login with the window closed.
+  edit devices            Your signed-in computers and whether they are online
+  --machine <name|id>     Run a command on one of those computers. Omit for this computer.
+                          Works with new, import, do, export, projects, project, jobs, wait and scripts.
+                          edit new --machine studio --blank --name "Rough cut" --channel <name>
+                          edit import --machine studio <id> ./footage.mov ./logo.png
+                          edit open --machine studio <id>
+                          A project link from Edit web carries the computer it was opened on.
   edit projects [--channel "<name|id>"]
                           id · name · channel · cloud · machines · locked by · last change; --channel
                           keeps one channel's (its name in any case, or its id)
@@ -195,8 +202,8 @@ USAGE
       server inside it, or the login service's in host mode).
   edit serve [--port N] [--host ADDR] [--home DIR]
       Serve the editor in this terminal. Binds 127.0.0.1 only.
-      Open http://localhost:7700 (WebGPU needs localhost or HTTPS; for other
-      devices use `tailscale serve --bg http://127.0.0.1:7700`).
+      Open http://localhost:7700 here, or sign in at https://edit.spheceo.com
+      on another computer and choose this one.
   edit mcp [--project <id>]
       Print how to connect Codex / Claude Code / another MCP client to the editor
       (--project pins the URL to one project).

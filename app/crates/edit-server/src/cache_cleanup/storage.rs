@@ -224,6 +224,50 @@ mod tests {
         }
     }
 
+    // A remote file needs room for the whole import up front. Each part spends that room
+    // once, even on a retry, and the completed file moves into place on the same volume.
+    #[test]
+    fn tunnel_uploads_keep_the_work_reserve_on_each_mac() {
+        let part = crate::routes::transfers::PART as u64;
+        let files = [2 * GB, 11 * GB / 2, 12 * GB, 53 * GB, crate::uploads::LIMIT];
+        for (machine, free, count) in [
+            ("JJ", 41, 3),
+            ("Marc", 113, 5),
+            ("Sphe", 17, 3),
+            ("kenobi", 24, 3),
+        ] {
+            for ram in [8 << 30, 16 << 30] {
+                let mut fit = 0;
+                for size in files {
+                    let available = free * GB;
+                    let (minimum, _) = targets(size, 0, ram);
+                    if !may_fit(available, minimum, Some(0)) {
+                        continue;
+                    }
+                    fit += 1;
+                    let last = (size - 1) / part * part;
+                    for written in [0, last] {
+                        let (next, _) = targets((size - written).min(part), 0, ram);
+                        assert!(available - written >= next, "{machine}");
+                    }
+                    assert!(available - size >= work_floor(ram), "{machine}");
+                    assert!(
+                        !may_fit(
+                            available,
+                            targets(size, available - minimum + 1, ram).0,
+                            Some(0)
+                        ),
+                        "{machine}"
+                    );
+                }
+                assert_eq!(fit, count, "{machine}");
+            }
+            eprintln!(
+                "{machine} · {free} GB free · {count}/5 tunnel uploads fit on 8 and 16 GiB RAM"
+            );
+        }
+    }
+
     #[test]
     fn background_room_requests_share_a_five_minute_limit() {
         let mut last = None;

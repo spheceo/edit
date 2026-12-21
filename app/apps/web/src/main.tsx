@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { startAppIcon } from "./lib/appIcon";
 import { installDiagnostics, reactErrors } from "./lib/diagnostics";
+import { releaseLocalPreview } from "./lib/nativePreview";
 import { installQuietInputs } from "./lib/quietInputs";
 import { startScrollbars } from "./lib/scrollbars";
 import { moveOldStoredNames } from "./lib/storedNames";
@@ -13,6 +14,7 @@ import { watchForFreezes } from "./lib/watchdog";
 import "./index.css";
 
 installDiagnostics();
+releaseLocalPreview();
 moveOldStoredNames();
 installQuietInputs();
 watchForFreezes();

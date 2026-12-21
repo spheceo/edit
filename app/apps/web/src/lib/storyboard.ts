@@ -1,3 +1,4 @@
+import { machinePath } from "./devices";
 // The frames the progress bar shows as the pointer moves over it (Sphe, Nov
 // 11: "when you're hovering over the playback thing, we should be able to
 // instantly get the frames of where you are"): as a video site does, small
@@ -44,7 +45,7 @@ export function subscribe(listener: () => void): () => void {
 }
 
 function address(project: string, frame: number): string {
-  return `/api/projects/${project}/frame/${frame}.png?max=${WIDTH}`;
+  return machinePath(`/api/projects/${project}/frame/${frame}.png?max=${WIDTH}`);
 }
 
 async function picture(project: string, frame: number): Promise<string | null> {
@@ -173,7 +174,7 @@ function ensureSprites(project: string, stamp: string): Sprites {
   const mine = sprites;
   if (!mine.asked) {
     mine.asked = true;
-    const base = `/api/projects/${project}/storyboard`;
+    const base = machinePath(`/api/projects/${project}/storyboard`);
     const ask = async (): Promise<void> => {
       let failed = 0;
       for (let tries = 0; tries < 300 && sprites === mine; tries++) {

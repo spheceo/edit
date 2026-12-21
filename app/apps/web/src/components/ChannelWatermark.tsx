@@ -7,6 +7,7 @@
 // it's let go. Linked to the channel, never its name. Nobody else sees any of
 // this: the page shows it only to a teacher who sees the channel in full.
 
+import { machinePath } from "../lib/devices";
 import { Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -139,7 +140,7 @@ function Preview({ channel, picture, look, still, onFile }: { channel: Channel; 
 
   useEffect(() => {
     let live = true;
-    const frame = still === undefined ? null : `/api/projects/${encodeURIComponent(still)}/frame/300.png?max=640`;
+    const frame = still === undefined ? null : machinePath(`/api/projects/${encodeURIComponent(still)}/frame/300.png?max=640`);
     if (channel.youtubeId === null || channel.masked === true) setBackdrop(frame);
     else
       void channelApi.latestStill(channel.key).then(

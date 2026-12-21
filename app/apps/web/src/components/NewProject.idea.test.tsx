@@ -133,7 +133,7 @@ describe("New script from an idea", () => {
       findButton("Write the script").click();
     });
     await flush();
-    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Suspect Chase", undefined, "", "ch-ted");
+    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Suspect Chase", undefined, "", "ch-ted", null);
   });
 
   it("can still be changed to another channel", async () => {
@@ -146,7 +146,7 @@ describe("New script from an idea", () => {
       findButton("Write the script").click();
     });
     await flush();
-    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Suspect Chase", undefined, "", "ch-snax");
+    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Suspect Chase", undefined, "", "ch-snax", null);
   });
 
   it("an idea with no channel starts on none, as before", async () => {

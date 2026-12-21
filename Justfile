@@ -61,6 +61,9 @@ wasm *args:
 web *args:
     @just --justfile app/Justfile web {{args}}
 
+deploy-web:
+    @just --justfile app/Justfile deploy-web
+
 web-install *args:
     @just --justfile app/Justfile web-install {{args}}
 

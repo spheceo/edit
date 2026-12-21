@@ -193,6 +193,8 @@ pub fn pick<'a>(reference: &str, rows: &'a [J]) -> Vec<&'a J> {
 }
 
 async fn resolve(client: &Client, reference: &str, what: &str) -> Res<J> {
+    let id = super::devices::linked_id(reference, what);
+    let reference = id.as_deref().unwrap_or(reference);
     let rows = client
         .api("GET", &format!("/api/{what}"), None)
         .await?

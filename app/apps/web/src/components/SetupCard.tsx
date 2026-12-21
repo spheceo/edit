@@ -2,6 +2,7 @@
 // once it's all there (the user, Oct 30: "make this a lot cleaner and a lot
 // shorter").
 
+import { machineFetch } from "../lib/devices";
 import { Check, Copy } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -25,7 +26,7 @@ export function SetupCard() {
 
   const check = async () => {
     try {
-      const response = await fetch("/api/setup");
+      const response = await machineFetch("/api/setup");
       if (response.ok) setChecks(((await response.json()) as { checks: SetupCheck[] }).checks);
     } catch {
       // The project list already reports an unreachable server.

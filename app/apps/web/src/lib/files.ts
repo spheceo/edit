@@ -5,11 +5,12 @@
 // From another device it's that device's own download.
 
 import { api } from "./api";
+import { selected } from "./devices";
 import { useEditor } from "./store";
 import { FILE_MANAGER } from "./platform";
 
 /** Whether this page runs on the Mac that holds Edit's files (its window, or a browser there). */
-export const onThisMac = (): boolean => ["localhost", "127.0.0.1", "::1", "[::1]"].includes(location.hostname);
+export const onThisMac = (): boolean => selected === null && ["localhost", "127.0.0.1", "::1", "[::1]"].includes(location.hostname);
 
 /** Shows a file Edit made on this Mac in Finder, saying so when it can't. */
 export function showInFinder(path: string): void {

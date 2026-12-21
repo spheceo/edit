@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 
 import { AppDialogs } from "./components/AppMenu";
 import { ContextMenuHost } from "./components/ContextMenu";
+import { Devices } from "./components/Devices";
 import { Editor } from "./components/Editor";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Home } from "./components/Home";
@@ -13,6 +14,7 @@ import { SignInGate } from "./components/SignInScreen";
 import { Toasts } from "./components/Toasts";
 import { ImageViewer } from "./components/ImageViewer";
 import { useConnection } from "./lib/api";
+import { hosted, selected, switchMachine } from "./lib/devices";
 import { watchPresence } from "./lib/presence";
 import { watchNotices } from "./lib/notices";
 import { watchSeen } from "./lib/seen";
@@ -22,6 +24,16 @@ import { makesIdeas } from "./lib/ideas";
 import { navigate, usePath } from "./lib/route";
 
 export function App() {
+  return (
+    <ErrorBoundary>
+      <SignInGate>
+        <Devices><Workspace /></Devices>
+      </SignInGate>
+    </ErrorBoundary>
+  );
+}
+
+function Workspace() {
   const path = usePath();
   const account = useAccount((state) => state.account);
   // How long the window has been idle, for diagnostics (lib/presence.ts).
@@ -60,9 +72,7 @@ export function App() {
           transition={{ duration: 0.16 }}
         >
           <ErrorBoundary key={screen}>
-            <SignInGate>
-              {projectId ? <Editor id={projectId} /> : scripts ? <ScriptMode /> : ideaId !== undefined ? <IdeaScreen id={ideaId} /> : thumbId !== undefined ? <ThumbnailScreen id={thumbId} /> : <Home />}
-            </SignInGate>
+            {projectId ? <Editor id={projectId} /> : scripts ? <ScriptMode /> : ideaId !== undefined ? <IdeaScreen id={ideaId} /> : thumbId !== undefined ? <ThumbnailScreen id={thumbId} /> : <Home />}
           </ErrorBoundary>
         </motion.div>
       </AnimatePresence>
@@ -106,7 +116,9 @@ function ServerDown() {
         >
           <p className="font-medium text-fg">Edit's server isn't answering</p>
           <p className="mt-1 leading-relaxed text-muted">
-            {import.meta.env.DEV ? (
+            {selected !== null ? (
+              <>Reconnecting to the same computer. <button className="text-fg underline" onClick={() => switchMachine(null)}>{hosted ? "Choose a computer" : "Back to this computer"}</button></>
+            ) : import.meta.env.DEV ? (
               <>
                 Still trying. If it doesn't come back, it has stopped: run <code className="rounded bg-white/[0.06] px-1 py-0.5 text-fg">just dev</code> again.
               </>

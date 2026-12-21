@@ -1038,16 +1038,23 @@ fn sha256_of(path: &Path) -> Result<String, String> {
     Ok(crate::tunnel::hex(&hasher.finalize()))
 }
 
-/// The programs in an unpacked release besides the server itself: every executable file at its top, sorted.
+/// Check the archive before changing the installation. A stable or older build has no edit-ui,
+/// but silently skipping an unreadable entry in a new nightly could leave it with the old UI.
 fn programs(unpacked: &Path, server: &str) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(unpacked).map_err(|error| error.to_string())? {
-        let Ok(entry) = entry else { continue };
+        let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+        if name == server || name.starts_with('.') {
             continue;
-        };
-        if name == server || name.starts_with('.') || !meta.is_file() {
+        }
+        let meta = entry
+            .metadata()
+            .map_err(|error| format!("{name}: {error}"))?;
+        if !meta.is_file() {
+            if name == "edit-ui" {
+                return Err("the nightly's edit-ui is not a regular file".into());
+            }
             continue;
         }
         #[cfg(unix)]
@@ -1354,6 +1361,21 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_ui_stops_the_update_before_any_files_are_replaced() {
+        let bin = tempfile::tempdir().unwrap();
+        let update = tempfile::tempdir().unwrap();
+        let server = bin.path().join("edit-server");
+        std::fs::write(&server, "old server").unwrap();
+        std::fs::write(update.path().join("edit-server"), "new server").unwrap();
+        std::fs::write(update.path().join("edit-ffmpeg"), "new tool").unwrap();
+        std::fs::create_dir(update.path().join("edit-ui")).unwrap();
+        let error = swap_all(update.path(), &server).unwrap_err();
+        assert!(error.contains("edit-ui"));
+        assert_eq!(std::fs::read_to_string(&server).unwrap(), "old server");
+        assert!(!bin.path().join("edit-ffmpeg").exists());
+    }
+
+    #[test]
     fn a_nightly_keeps_the_previous_program_and_ui_together_even_if_the_swap_fails() {
         let bin = tempfile::tempdir().unwrap();
         let update = tempfile::tempdir().unwrap();
@@ -1363,12 +1385,15 @@ mod tests {
         std::fs::write(&ui, "old UI").unwrap();
         std::fs::write(update.path().join("edit-server"), "new server").unwrap();
         std::fs::write(update.path().join("edit-ui"), "new UI").unwrap();
-        let blocked = bin.path().join(".edit-server-update");
-        std::fs::create_dir(&blocked).unwrap();
-        assert!(swap_all(update.path(), &server).is_err());
-        assert_eq!(std::fs::read_to_string(&server).unwrap(), "old server");
-        assert_eq!(std::fs::read_to_string(&ui).unwrap(), "old UI");
-        std::fs::remove_dir(blocked).unwrap();
+        for name in [".edit-server-update", ".edit-ui-update"] {
+            let blocked = bin.path().join(name);
+            std::fs::create_dir(&blocked).unwrap();
+            assert!(swap_all(update.path(), &server).is_err());
+            assert_eq!(std::fs::read_to_string(&server).unwrap(), "old server");
+            assert_eq!(std::fs::read_to_string(&ui).unwrap(), "old UI");
+            std::fs::remove_dir(blocked).unwrap();
+            assert!(!bin.path().join(".edit-server-update").exists());
+        }
         swap_all(update.path(), &server).unwrap();
         for (file, expected) in [
             ("edit-server", "new server"),

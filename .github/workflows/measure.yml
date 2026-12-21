@@ -4,17 +4,16 @@ on:
     branches: [ci/faster-nightlies]
 permissions:
   contents: read
+  actions: read
 jobs:
-  check:
-    uses: ./.github/workflows/check.yml
-
-  upgrade:
-    if: startsWith(github.event.head_commit.message, 'Verify updating between')
+  native:
+    if: startsWith(github.event.head_commit.message, 'Compare signed playback')
     runs-on: macos-latest
-    timeout-minutes: 40
-    permissions:
-      contents: read
-      actions: read
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        first: [old, candidate]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -22,151 +21,56 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: edit-aarch64-apple-darwin.tar.gz
-          run-id: 50713207005
-          github-token: ${{ github.token }}
-          path: old
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: edit-aarch64-apple-darwin.tar.gz
           run-id: 50725185293
           github-token: ${{ github.token }}
-          path: next
-      - name: Prepare two signed test applications in disposable directories
-        run: |
-          set -euo pipefail
-          for folder in old next; do (cd "$folder"; shasum -a 256 -c ./*.sha256); done
-          ditto -x -k old/Edit-aarch64-apple-darwin.zip installed
-          codesign --verify --strict --deep installed/Edit.app
-          LC_ALL=C grep -aFq 'nightly update rehearsal' installed/Edit.app/Contents/Resources/edit-ui
-          ditto -x -k next/Edit-aarch64-apple-darwin.zip altered
-          printf x >> altered/Edit.app/Contents/Resources/edit-ui
-          ditto -c -k --keepParent altered/Edit.app altered.zip
-          mkdir cli incoming
-          tar -xzf old/edit-aarch64-apple-darwin.tar.gz -C cli
-          tar -xzf next/edit-aarch64-apple-darwin.tar.gz -C incoming
-          for p in installed/Edit.app/Contents/MacOS/edit-window cli/edit; do
-            [ "$("$p" --version)" = 'edit nightly-0' ]
-          done
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          targets: aarch64-apple-darwin, wasm32-unknown-unknown
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: app
-          shared-key: server-window-check
-          save-if: false
-      - id: keys
-        working-directory: app
-        run: scripts/ci-keys.sh aarch64-apple-darwin >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: app/target/debug/incremental/edit_server-*
-          key: install-test-${{ github.run_id }}
-          restore-keys: incremental-aarch64-apple-darwin-server-${{ steps.keys.outputs.compiler }}-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            app/target/debug/incremental/edit_*-*
-            !app/target/debug/incremental/edit_server-*
-            app/target/debug/incremental/ci_suites-*
-          key: install-workspace-${{ github.run_id }}
-          restore-keys: workspace-aarch64-apple-darwin-server-${{ steps.keys.outputs.compiler }}-
-      - name: Reject a damaged app and then update a signed test installation through Edit's API
+          path: candidate
+      - name: Unpack and verify the two signed applications
         env:
-          CARGO_INCREMENTAL: 1
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cat >app/crates/edit-server/tests/upgrade.rs <<'RS'
-          mod common;
-          use axum::{Router, Json, routing::get};
-          use common::{Client,Home};
-          use edit_server::update;
-          use serde_json::json;
-          use std::path::PathBuf;
-          use std::time::Duration;
-          #[tokio::test(flavor="multi_thread", worker_threads=3)]
-          async fn signed_app_update() {
-              let root = PathBuf::from(std::env::var("GITHUB_WORKSPACE").unwrap());
-              let exe = root.join("installed/Edit.app/Contents/MacOS/edit-window");
-              let bundle = root.join("installed/Edit.app");
-              let ui = bundle.join("Contents/Resources/edit-ui");
-              let old = std::fs::read(&ui).unwrap();
-              let bad = update::install_app(&root.join("altered.zip"), &bundle).unwrap_err();
-              assert!(bad.contains("signature"), "{bad}");
-              assert_eq!(std::fs::read(&ui).unwrap(),old);
-              println!("Damaged UI rejected before replacement");
-              let asset = "Edit-aarch64-apple-darwin.zip";
-              let dir = root.join("next");
-              let bytes = std::fs::read(dir.join(asset)).unwrap();
-              let digest = std::fs::read_to_string(dir.join(format!("{asset}.sha256"))).unwrap();
-              let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-              let base = format!("http://{}",listener.local_addr().unwrap());
-              let data = json!([{"tag_name":"nightly-99999","draft":false,"published_at":"2026-12-21T00:00:00Z",
-                  "assets":[{"name":asset,"browser_download_url":format!("{base}/download"),"size":bytes.len(),
-                  "digest":format!("sha256:{}",digest.split_whitespace().next().unwrap())}]}]);
-              let api = Router::new().route("/releases", get(move || async move { Json(data) }))
-                  .route("/download", get(move || async move { bytes }));
-              tokio::spawn(async move { axum::serve(listener,api).await.unwrap() });
-              let home=Home::new();
-              let client=Client::open(&home);
-              client.app.updater.use_sources(|s| {
-                  s.api=format!("{base}/releases"); s.feed=None; s.enabled=Some(true); s.exe=Some(exe.clone());
-              });
-              let status=client.get("/api/update").await.json();
-              println!("Offered signed fixture {status}");
-              assert_eq!(status["latest"],"nightly-99999");
-              assert_eq!(client.post("/api/update",json!({})).await.json()["phase"],"downloading");
-              tokio::time::timeout(Duration::from_secs(90),async {
-                  while !update::restarting() {
-                      let now=client.get("/api/update").await.json();
-                      assert!(now["error"].is_null(),"{now}");
-                      tokio::time::sleep(Duration::from_millis(100)).await;
-                  }
-              }).await.expect("restart into signed app");
-              assert_eq!(update::take_restart().unwrap(),exe);
-              assert_ne!(old, std::fs::read(&ui).unwrap());
-              let live=root.join("cli/edit-window");
-              assert_eq!(update::swap_all(&root.join("incoming"),&live).unwrap(),live);
-          }
-          RS
-          cd app
-          time cargo test -p edit-server -p edit-window --features edit-server/ci-suites --bins --test upgrade --config 'profile.dev.package.edit-server.opt-level=0' --no-run --message-format json-render-diagnostics >report.json
-          exe="$(jq -r 'select(.target.name=="upgrade" and .executable!=null) | .executable' report.json)"
-          cd ..
-          mkdir -p Runner.app/Contents/MacOS
-          cp "$exe" Runner.app/Contents/MacOS/test
-          Runner.app/Contents/MacOS/test --nocapture
-          codesign --verify --strict --deep installed/Edit.app
-          cmp cli/edit-ui installed/Edit.app/Contents/Resources/edit-ui
-          cmp incoming/edit-ui cli/edit-ui
-          cmp incoming/edit-window cli/edit-window
-          test -f cli/edit-ui.prev
-          test -f cli/edit-window.prev
-          for p in installed/Edit.app/Contents/MacOS/edit-window installed/Edit.app/Contents/Resources/edit cli/edit cli/edit-window; do
-            echo "$p $("$p" --version)"
-            [ "$("$p" --version)" = 'edit nightly-0' ]
+          gh release download nightly-150 --dir old -p 'Edit-aarch64-apple-darwin.zip*'
+          for folder in old candidate; do
+            (cd "$folder" && shasum -a 256 -c Edit-aarch64-apple-darwin.zip.sha256 && ditto -x -k Edit-aarch64-apple-darwin.zip . && codesign --verify --strict --deep Edit.app)
           done
-
-          xcrun stapler validate installed/Edit.app
-          test "$(cli/edit-window.prev --version)" = 'edit nightly-0'
-          LC_ALL=C grep -aFq 'nightly update rehearsal' cli/edit-ui.prev
-          if LC_ALL=C grep -aFq 'nightly update rehearsal' cli/edit-ui; then exit 1; fi
-          echo "Signed app and command line updated. Previous server started with its own UI."
+          test "$(old/Edit.app/Contents/MacOS/edit-window --version)" = 'edit nightly-150'
+          test "$(candidate/Edit.app/Contents/MacOS/edit-window --version)" = 'edit nightly-0'
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version: 1.4.0
-      - name: Run the editor and layout checks on the updated signed app
+      - name: Exercise initial and warm playback on the same runner in both applications
         working-directory: app
         env:
-          EDIT_BIN: ${{ github.workspace }}/installed/Edit.app/Contents/Resources/edit
-          EDIT_FFMPEG: ${{ github.workspace }}/installed/Edit.app/Contents/Resources/edit-ffmpeg
           EDIT_RELAY_URL: http://127.0.0.1:9
           EDIT_ACCOUNTS_URL: http://127.0.0.1:9
-          EDIT_KEYCHAIN_FILE: ${{ runner.temp }}/playback-keychain.json
           EDIT_CLAUDE_MAINTENANCE: '0'
-          OUT: ${{ runner.temp }}/updated
+          FIRST: ${{ matrix.first }}
         run: |
           set -euo pipefail
           bun install --frozen-lockfile
-          bun scripts/acceptance.ts
-          OUT="$RUNNER_TEMP/native" bun scripts/acceptance.ts --native "$GITHUB_WORKSPACE/installed/Edit.app/Contents/MacOS/edit-window"
+          result=0
+          order=(old candidate)
+          if [ "$FIRST" = candidate ]; then order=(candidate old); fi
+          for folder in "${order[@]}"; do
+            echo "==> Native checks for $folder"
+            base="$GITHUB_WORKSPACE/$folder/Edit.app/Contents"
+            export EDIT_BIN="$base/Resources/edit" EDIT_FFMPEG="$base/Resources/edit-ffmpeg"
+            export EDIT_KEYCHAIN_FILE="$RUNNER_TEMP/$folder-keychain.json" OUT="$RUNNER_TEMP/$folder-out"
+            bun scripts/acceptance.ts --native "$base/MacOS/edit-window" --native-warm || result=1
+            python3 - "$OUT" "$folder" <<'PY'
+          import sys, re
+          from pathlib import Path
+          for sub in ['','warm']:
+              f=Path(sys.argv[1])/sub/'window.log'
+              if not f.exists(): continue
+              lines=f.read_text(errors="replace").splitlines()
+              rows=[m.groups() for l in lines if (m:=re.search(r'frame (-?\d+) in ([\d.]+) ms: Ok,.* present ([\d.]+)',l))]
+              if not rows: continue
+              cuts=[(int(n),float(a),float(b)) for n,a,b in rows]
+              times=sorted(a for n,a,b in cuts)
+              misses=[r for r in cuts if r[1]>100]
+              print("Draws",sys.argv[2],sub or 'first',len(rows),times[len(rows)//2],times[int(len(rows)*.95)],times[-1],len(misses),misses[:5])
+              print("Frame 178", [c for c in cuts if c[0]==178][:4])
+          PY
+          done
+          exit "$result"

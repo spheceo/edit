@@ -539,6 +539,35 @@ describe("NewProject auto-start after import", () => {
     expect(mocks.importCompilation.mock.calls.at(-1)?.at(-1)).toEqual(["Case 3: The park", "Case 4: The diner"]);
   });
 
+  it.each([
+    ["one linked case beside one that isn't is a compilation missing it", "Case 1: The arrest\nhttps://youtu.be/vid1\nCase 2: The park", ["Case 2: The park"]],
+    ["a heading over its link isn't missing it", "Case 1: The arrest\nhttps://youtu.be/vid1\nCase 2: The park\nhttps://youtu.be/vid2", []],
+    ["one video under its heading is its own case", "Case 1: The arrest\nhttps://youtu.be/vid1", null],
+  ])("%s", async (_, paste, unlinked) => {
+    mocks.checkVideos.mockImplementation((lines: string[]) => Promise.resolve(lines.map((url) => ({ url, title: url.slice(-4), durationMs: 600_000, reuse: false, problem: null, warning: null }))));
+    mocks.importCompilation.mockClear();
+    mocks.importYoutube.mockClear();
+    await renderDialog({ work: "script" });
+    await act(async () => {
+      setInputValue(document.querySelector("textarea")!, paste);
+      setInputValue(document.querySelector<HTMLInputElement>("input[type=text], input:not([type])")!, "Cops");
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(550);
+    });
+    await flush();
+    await flush();
+    await act(async () => {
+      [...document.querySelectorAll("button")].find((one) => one.textContent?.includes(channel.title))?.click();
+    });
+    await act(async () => {
+      findButton("Write the script").click();
+    });
+    await flush();
+    expect(mocks.importCompilation.mock.calls.at(-1)?.at(-1) ?? null).toEqual(unlinked);
+    expect(mocks.importYoutube).toHaveBeenCalledTimes(unlinked === null ? 1 : 0);
+  });
+
   it("picks a pasted Trello card's channel when none is picked yet (#104)", async () => {
     useChannels.setState({ channels: [channel, { ...channel, key: "ch-other", title: "Other Channel" } as Channel] });
     mocks.trelloCard.mockResolvedValue({ name: "Teacher Lies to Detectives", lines: ["https://youtu.be/abc123"], channel: "ch-test" });

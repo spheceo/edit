@@ -364,13 +364,13 @@ pub fn lines_in(given: &[String]) -> Result<Lines, String> {
 }
 
 /// The same lines for a compilation, or (`one_case`) one Courtroom case across several videos.
-pub fn lines_for(given: &[String], one_case: bool) -> Result<Lines, String> {
+pub fn lines_for(given: &[String], one_case: bool, unlinked: usize) -> Result<Lines, String> {
     let lines = lines_in(given)?;
     if one_case && !lines.reuses.is_empty() {
         return Err("A reused case belongs in a compilation, not one Courtroom case.".to_owned());
     }
     let (new, reused) = (lines.urls.len(), lines.reuses.len());
-    if new == 0 || new > 20 || new + reused < 2 {
+    if new == 0 || new > 20 || new + reused + unlinked < 2 {
         return Err(if one_case {
             "One case across videos takes 2 to 20 links; for one video, use YouTube."
         } else {
@@ -640,25 +640,27 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
         })
         .unwrap_or_default();
     let one_case = body.get("case") == Some(&json!(true));
-    let lines = lines_for(&given, one_case).map_err(bad)?;
+    // The cases it names without a link (one case has none of its own).
+    let unlinked: Vec<String> = body
+        .get("unlinked")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|_| !one_case)
+        .filter_map(Value::as_str)
+        .map(|one| crate::diag::gist(one, 180))
+        .filter(|one| !one.is_empty())
+        .take(20)
+        .collect();
+    let lines = lines_for(&given, one_case, unlinked.len()).map_err(bad)?;
     let mut script = new_script(app, &title, "compilation", &lines.urls.join("\n"));
     {
         let fields = store::object(&mut script);
         fields.insert("compilation".to_owned(), json!(!one_case));
         // What it's asked to cover, kept before anything downloads (ready.rs).
-        let unlinked: Vec<String> = body
-            .get("unlinked")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|one| crate::diag::gist(one, 180))
-            .filter(|one| !one.is_empty())
-            .take(20)
-            .collect();
         fields.insert(
             "brief".to_owned(),
-            super::ready::asked(&lines.urls, if one_case { &[] } else { &unlinked }),
+            super::ready::asked(&lines.urls, &unlinked),
         );
         if one_case {
             fields.insert("kind".to_owned(), json!("courtroom"));
@@ -2752,10 +2754,14 @@ mod tests {
             "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp".to_owned(),
             "https://youtu.be/dQw4w9WgXcQ".to_owned(),
         ];
-        let lines = lines_for(&given, false).unwrap();
+        let lines = lines_for(&given, false, 0).unwrap();
         assert_eq!(lines.urls.len(), 2, "{lines:?}");
         assert_eq!(lines.dropped.len(), 2);
-        assert!(lines_for(&["https://example.com/v".to_owned()], false)
+        // One link is a compilation beside a case named without its own.
+        let alone = ["https://youtu.be/aaaaaaaaaaa".to_owned()];
+        assert!(lines_for(&alone, false, 0).is_err());
+        assert_eq!(lines_for(&alone, false, 1).unwrap().urls.len(), 1);
+        assert!(lines_for(&["https://example.com/v".to_owned()], false, 0)
             .unwrap_err()
             .starts_with("Unsupported compilation source"));
     }

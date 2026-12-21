@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { shapeOf } from "./several";
+import { shapeOf, unlinkedCases } from "./several";
 
 const both = { single: true, compilation: true };
 
@@ -42,5 +42,28 @@ describe("what several videos in New project make", () => {
     expect(shapeOf({ kind: undefined, reused: false, title: "When cops", picked: null, may, channel: { compilation: false } }).shape).toBe("case");
     expect(shapeOf({ kind: undefined, reused: false, title: "A case", picked: "case", may, channel: { compilation: true } }).shape).toBe("compilation");
     expect(shapeOf({ kind: undefined, reused: true, title: "A case", picked: null, may, channel: { compilation: false } }).shape).toBe("compilation");
+  });
+});
+
+describe("the cases a paste names without a link", () => {
+  const A = "https://youtu.be/aaaaaaaaaaa";
+  const B = "https://youtu.be/bbbbbbbbbbb";
+  it("a case's link is on its line or below it, up to the next case", () => {
+    expect(unlinkedCases(["Case 1: The arrest", A, "Case 2: The park", "Notes on it", B])).toEqual([]);
+    expect(unlinkedCases([`Case 1: The arrest ${A}`, "Case 2: The park", `Case 3: The diner ${B}`])).toEqual(["Case 2: The park"]);
+    expect(unlinkedCases(["Case 1: The arrest", A, "Case 2: The park"])).toEqual(["Case 2: The park"]);
+    expect(unlinkedCases(["Case 1: The arrest", `Case 2: The park ${A}`])).toEqual(["Case 1: The arrest"]);
+    expect(unlinkedCases(["Case 1: The arrest", A, "Case 2: The park", "Reuse this one"])).toEqual([]);
+  });
+  it("a case listed first and linked further down is linked", () => {
+    expect(unlinkedCases(["Case 1", "Case 2", "Case 1: The arrest", A, "Case 2: The park", B])).toEqual([]);
+  });
+  it("links outside the cases may be theirs, so none is said to be missing", () => {
+    expect(unlinkedCases(["Case 1: The arrest", "Case 2: The park", A, B])).toEqual([]);
+    expect(unlinkedCases([A, B, "Case 1: The arrest"])).toEqual([]);
+    expect(unlinkedCases([A, B])).toEqual([]);
+  });
+  it("cases with no links at all are all missing theirs", () => {
+    expect(unlinkedCases(["Case 4: The diner"])).toEqual(["Case 4: The diner"]);
   });
 });

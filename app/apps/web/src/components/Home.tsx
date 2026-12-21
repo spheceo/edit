@@ -25,7 +25,7 @@ import { makesIdeas } from "../lib/ideas";
 import { creeping, elapsed, STEPS, stepOf, stillLine } from "../script/import-steps";
 import { prefetchScript } from "../script/opened";
 import { useGrants } from "../script/can";
-import { SHAPES, type Shape, shapeOf } from "../script/several";
+import { SHAPES, type Shape, shapeOf, unlinkedCases } from "../script/several";
 import type { Choice, Decision, ShareFailed, Sharing } from "../script/types";
 import { nowWords, stoppedWords } from "../script/share-steps";
 import { useKept } from "../lib/kept";
@@ -2064,8 +2064,6 @@ const DOC = /docs\.google\.com\/document\//i;
 const TRELLO = /trello\.com\/c\//i;
 const DRIVE = /drive\.google\.com/i;
 const LINK = /https?:\/\/\S+/gi;
-/** A line that names a numbered case: "Case 3: the park". */
-const CASE = /^\W*case\s*(?:#|no\.?|number)?\s*\d{1,2}\b/i;
 const RECORDING_FILE = /\.(wav|mp3|m4a|aac|aiff|flac)$/i;
 
 
@@ -2221,6 +2219,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         if (!alive) return;
         const lines: string[] = [];
         const named: string[] = [];
+        const pasted: string[] = [];
         for (const line of input.split(/\n+/).map((one) => one.trim()).filter(Boolean)) {
           if (TRELLO.test(line)) {
             const card = await scriptApi.trelloCard(line.match(LINK)?.[0] ?? line, machine);
@@ -2234,10 +2233,10 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
             named.push(...(card.unlinked ?? []));
           } else {
             lines.push(line);
-            if (CASE.test(line) && line.match(LINK) === null) named.push(line);
+            pasted.push(line);
           }
         }
-        unlinked.current = named;
+        unlinked.current = [...named, ...unlinkedCases(pasted)];
         // The links at once; what each is (YouTube takes a few seconds a video) as it comes. A line already checked in this
         // dialog keeps its answer, so taking a link out (or adding one) checks only what's new (Nov 8, Marius: "it would be
         // good if it doesn't have to recheck all just because you remove one link").
@@ -2416,7 +2415,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         // The script workflow starts once the footage is in when `build` is given; omitted, the import stops ready to script.
         const buildNote = autoStart ? extra : undefined;
         const work =
-          footage.length === 1 && footage.length === sources!.length
+          // One link beside cases named without theirs is a compilation still missing them.
+          footage.length === 1 && footage.length === sources!.length && (videos.shape === "case" || unlinked.current.length === 0)
             ? DRIVE.test(footage[0]!.url)
               ? scriptApi.importDrive(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key, machine)
               : scriptApi.importYoutube(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key, machine)

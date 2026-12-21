@@ -363,6 +363,12 @@ pub fn fillable(gap: &Value) -> bool {
         && gap.get("source").is_some_and(Value::is_u64)
 }
 
+/// Whether a blocker says a case is missing something, as a gap does. A wrong fact in a case with no footage is another
+/// matter: filling the footage doesn't settle it, and it doesn't stand for the footage.
+fn lacking(one: &Value) -> bool {
+    text(one, "type").starts_with("missing_")
+}
+
 /// What the script lacks now: what Rust sees, and what the last check left.
 pub fn standing(script: &Value) -> Vec<Value> {
     let gaps = gaps(script);
@@ -385,7 +391,7 @@ pub fn standing(script: &Value) -> Vec<Value> {
             gap.get("source").is_none_or(Value::is_null)
                 || !kept
                     .iter()
-                    .any(|one| one.get("source") == gap.get("source"))
+                    .any(|one| lacking(one) && one.get("source") == gap.get("source"))
         })
         .cloned()
         .collect();
@@ -442,7 +448,8 @@ pub fn set(script: &mut Value, blockers: Vec<Value>, pending: bool) {
         .into_iter()
         .map(|mut one| {
             let gap = gaps.iter().find(|gap| {
-                gap.get("source").is_some_and(Value::is_u64)
+                lacking(&one)
+                    && gap.get("source").is_some_and(Value::is_u64)
                     && gap.get("source") == one.get("source")
             });
             let fields = store::object(&mut one);
@@ -768,6 +775,21 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_fact_outlasts_its_cases_missing_footage() {
+        let mut script = compilation(2);
+        let whole = script["clips"].clone();
+        script["clips"].as_array_mut().unwrap().truncate(2);
+        let wrong = blocker("correction", Some(2), "The date is wrong.");
+        set(&mut script, vec![wrong.clone()], false);
+        // Both are said, and the footage is still Edit's to fill.
+        assert!(standing(&script).iter().any(fillable));
+        assert!(standing(&script).contains(&wrong));
+        script["clips"] = whole;
+        assert_eq!(standing(&script), [wrong]);
+        assert_eq!(state(&script).0, "attention");
+    }
+
+    #[test]
     fn a_check_still_running_says_writing_until_its_computer_is_long_gone() {
         let mut script = compilation(2);
         set(&mut script, Vec::new(), true);
@@ -776,6 +798,21 @@ mod tests {
         let later = shown(&row, now_ms() + PENDING_MS + 1);
         assert_eq!(later["reasons"], json!([CUT_OFF]), "{later}");
         assert_eq!(later["state"], "attention");
+        // A copy of it on another computer is listed the same way, whatever it was saved as.
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let data = super::super::data_of(&app);
+        let mut listed = |id: &str, at: u64| {
+            store::object(&mut script).insert("id".to_owned(), json!(id));
+            script["check"]["at"] = json!(at);
+            let dir = store::script_dir(&data, id).unwrap();
+            app.script.write(&dir, &script).unwrap();
+            let rows = app.script.lists.list(&data, &|_| None);
+            let row = rows.iter().find(|row| row["id"] == id).unwrap();
+            row["readiness"]["state"].clone()
+        };
+        assert_eq!(listed("aa11", now_ms()), "writing");
+        assert_eq!(listed("aa12", now_ms() - PENDING_MS - 1), "attention");
         // A script from before there were checks says nothing, and so stays as it was.
         store::object(&mut script).remove("check");
         assert!(shown(&store::summary(&script, None), now_ms()).is_null());

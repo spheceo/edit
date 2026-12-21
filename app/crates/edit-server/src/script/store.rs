@@ -711,6 +711,11 @@ impl Lists {
                 continue;
             };
             let mut row = listed.row;
+            // As the cloud's list shows it: a check another computer started and never finished isn't still running.
+            let readiness = super::ready::shown(&row, now_ms());
+            if let Some(kept) = row.get_mut("readiness") {
+                *kept = readiness;
+            }
             if let Some(archive) = archived(text(&row, "id")) {
                 if let Some(fields) = row.as_object_mut() {
                     fields.insert("archive".to_owned(), archive);

@@ -28,6 +28,37 @@ export function shapeOf({ kind, reused, title, picked, may, channel = null }: { 
   return { shape: /^\s*["“'‘]?when\b/i.test(title) ? "compilation" : "case", fixed: null };
 }
 
+/** A line that names a numbered case: "Case 3: the park". */
+const CASE = /^\W*case\s*(?:#|no\.?|number)?\s*(\d{1,2})\b/i;
+const LINKED = /https?:\/\/|\bre-?use[ds]?\b/i;
+
+/**
+ * The cases a paste numbers and gives no link for, as it titles them, so a compilation missing one is known before its
+ * footage comes in (the server's script/ready.rs). A case's links are on its own line or below it, up to the next
+ * case. None when links stand outside the cases (above them, or all listed after them): they may be theirs.
+ */
+export function unlinkedCases(lines: string[]): string[] {
+  const cases = new Map<string, { title: string; linked: boolean }>();
+  let open: { title: string; linked: boolean } | null = null;
+  let headings = 0;
+  /** How many were named before the first link on a line of its own; a case's own line says whose its link is. */
+  let before: number | null = null;
+  for (const line of lines) {
+    const number = line.match(CASE)?.[1];
+    if (number !== undefined) {
+      headings++;
+      open = cases.get(String(Number(number))) ?? { title: line, linked: false };
+      cases.set(String(Number(number)), open);
+    }
+    if (!LINKED.test(line)) continue;
+    if (open === null) return [];
+    before ??= number === undefined ? headings : 0;
+    open.linked = true;
+  }
+  if (headings > 1 && before === headings) return [];
+  return [...cases.values()].filter((one) => !one.linked).map((one) => one.title);
+}
+
 /** The two shapes as New project offers them: the value, the chip's words, and what it makes (the chip's tooltip). */
 export const SHAPES: readonly [Shape, string, string][] = [
   ["case", "One case, several videos", "One hearing filmed as several videos (its angles, its parts), joined in order and written as one case"],

@@ -4,6 +4,7 @@
 // On the Mac, --prepare runs the binary tests here and sends the integration test executable
 // to the other runners. Each --shard selects its share from the same complete list of tests.
 // cargo test --test <name> and just check-server tests keep using each file directly.
+import { availableParallelism } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 
 interface Program {
@@ -113,6 +114,13 @@ async function programs(): Promise<Program[]> {
 
 const pending = await programs();
 if (!pending.length) throw new Error("No test programs selected");
+// The hosted workers are dedicated to these suites. On a developer machine, share Cargo's usual
+// thread budget between programs, including when someone asked for a single test thread.
+const threads = Number(process.env.RUST_TEST_THREADS ?? availableParallelism());
+if (!Number.isSafeInteger(threads) || threads < 1) throw new Error("Invalid RUST_TEST_THREADS");
+const dedicated = process.env.GITHUB_ACTIONS === "true" && !process.env.RUST_TEST_THREADS;
+const workers = dedicated ? 3 : Math.min(3, threads);
+const env = dedicated ? process.env : { ...process.env, RUST_TEST_THREADS: String(Math.floor(threads / workers)) };
 console.log(`Running ${pending.length} suites (${pending.reduce((n, t) => n + (t.cases?.length ?? 0), 0)} integration tests)`);
 const failed: string[] = [];
 async function run() {
@@ -120,7 +128,7 @@ async function run() {
     const started = performance.now();
     console.log(`Starting ${test.name}`);
     const args = test.cases ? ["--exact", ...test.cases] : [];
-    const proc = Bun.spawn([test.path, ...args], { cwd: test.cwd, stdout: "pipe", stderr: "inherit", signal: stop.signal });
+    const proc = Bun.spawn([test.path, ...args], { cwd: test.cwd, env, stdout: "pipe", stderr: "inherit", signal: stop.signal });
     const log = await new Response(proc.stdout).text();
     const status = await proc.exited;
     console.log(`::group::${test.name} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
@@ -132,6 +140,6 @@ async function run() {
     }
   }
 }
-await Promise.all([run(), run(), run()]);
+await Promise.all(Array.from({ length: workers }, run));
 if (stop.signal.aborted) process.exit(1);
 if (failed.length) throw new Error(`Failed: ${failed.join(", ")}`);

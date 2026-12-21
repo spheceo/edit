@@ -1,9 +1,11 @@
 // Link the server and engine once for all integration tests. Build a temporary Cargo test root from
 // Cargo's own list of targets. Run each suite in its own process as usual (some have process-wide locks)
 // with the same working directory, temporary homes, libtest defaults, watchdog and --no-fail-fast.
+// On the Mac, --prepare runs the binary tests here and sends the integration test executable
+// to the other runners. Each --shard selects its share from the same complete list of tests.
 // cargo test --test <name> and just check-server tests keep using each file directly.
 import { unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 
 interface Program {
   name: string;
@@ -30,11 +32,11 @@ const modules = server.map(t => {
   return `#[path = "${t.name}.rs"]\nmod ${t.name};\n`;
 });
 
-async function compile() {
+async function compile(args: string[]) {
   writeFileSync(root, modules.join(""), { flag: "wx" });
   try {
     const targets = ["--test", "ci_suites", ...suites("edit-window").flatMap(t => ["--test", t.name])];
-    const cargo = Bun.spawn([...process.argv.slice(2), ...targets, "--no-run", "--message-format=json-render-diagnostics"], {
+    const cargo = Bun.spawn([...args, ...targets, "--no-run", "--message-format=json-render-diagnostics"], {
       stdout: "pipe", stderr: "inherit",
     });
     // A cancelled build must also remove the temporary target, or Cargo will discover it next time.
@@ -71,7 +73,38 @@ function split(program: Program): Program[] {
   });
 }
 
-function programs(output: string): Program[] {
+// Keep the slower suites first. Ties (including new suites) have the same order on all Macs.
+function ordered(tests: Program[]) {
+  const long = [
+    "s5a", "p2_script_parity", "s5b", "s6c", "subtitled", "s7a", "p3_footage_search", "s3a",
+    "p1_host_issues", "s7b", "s3b", "s6b", "s6a5", "s8", "s6a4",
+  ];
+  const priority = (name: string) => long.includes(name) ? long.indexOf(name) : long.length;
+  return tests.sort((a, b) => priority(a.name) - priority(b.name) || a.name.localeCompare(b.name, "en"));
+}
+
+async function programs(): Promise<Program[]> {
+  const args = process.argv.slice(2);
+  if (args[0] === "--shard") {
+    const [, part, total, path] = args;
+    const lane = Number(part) - 1;
+    const count = Number(total);
+    if (!path || args.length !== 4 || !Number.isInteger(lane) || !Number.isInteger(count) || lane < 0 || lane >= count) {
+      throw new Error("Expected --shard <number> <total> <test program>");
+    }
+    const all = split({ name: "ci_suites", path: resolve(path), cwd: "crates/edit-server" });
+    return ordered(all).flatMap((test, i) => {
+      // The cloud tests share a lock within each process. Each Mac runs its share in its own process.
+      if (test.name === "s5a") {
+        const cases = test.cases!.sort().filter((_, j) => j % count === lane);
+        return cases.length ? [{ ...test, cases }] : [];
+      }
+      return i % count === lane ? [test] : [];
+    });
+  }
+  const prepare = args[0] === "--prepare";
+  if (prepare) args.shift();
+  const output = await compile(args);
   const tests: Program[] = [];
   for (const line of output.trim().split("\n")) {
     const message = JSON.parse(line);
@@ -81,15 +114,18 @@ function programs(output: string): Program[] {
   if (!["edit-window", "edit-server", "ci_suites"].every(name => tests.some(test => test.name === name))) {
     throw new Error("Cargo did not build the server, window and integration test programs");
   }
-  // Start the longer suites first. New tests need no entry here.
-  const long = ["s5a", "p2_script_parity", "s6c", "subtitled", "s3b", "s5b", "s7a", "s6a5", "p1_host_issues", "s3a", "p3_footage_search", "s7b"];
-  const priority = (name: string) => long.includes(name) ? long.indexOf(name) : long.length;
-  return tests.flatMap(test => test.name === "ci_suites" ? split(test) : [test])
-    .sort((a, b) => priority(a.name) - priority(b.name));
+  if (prepare) {
+    // Keep the name Cargo gave it so the test watchdog recognises it on the other runners.
+    const program = tests.find(test => test.name === "ci_suites")!;
+    await Bun.$`zstd -q -f -1 ${program.path} -o target/${basename(program.path)}.zst`;
+    return tests.filter(test => test !== program);
+  }
+  return ordered(tests.flatMap(test => test.name === "ci_suites" ? split(test) : [test]));
 }
 
-const pending = programs(await compile());
-console.log(`Running ${pending.length} suites (${pending.reduce((n, t) => n + (t.cases?.length ?? 0), 0)} integration tests, plus the binaries' tests)`);
+const pending = await programs();
+if (!pending.length) throw new Error("No test programs selected");
+console.log(`Running ${pending.length} suites (${pending.reduce((n, t) => n + (t.cases?.length ?? 0), 0)} integration tests)`);
 const failed: string[] = [];
 async function run() {
   for (let test = pending.shift(); test; test = pending.shift()) {

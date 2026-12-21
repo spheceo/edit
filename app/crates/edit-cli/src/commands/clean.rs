@@ -4,9 +4,6 @@
 //! Edit restarting under it (an update carries the clean on under the same ticket, #72). `--add-file <path>` (alias
 //! `--boxes`, #65) loads timed regions from a file: one `--add` a line (`#` comments), or a JSON array of those or of
 //! `{box, start, end, method, id, kind}` objects; an error names the file and its line.
-//!
-//! A standalone video file (not a project) is cleaned by edit-native's decoders in-process: that needs the native
-//! engine this command doesn't link, so it says to use the installed Edit's `edit clean` for one (S10 brings it).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -21,9 +18,10 @@ use crate::{err, obj, out, Fail, Res};
 pub const USAGE: &str = "edit clean — detect and remove burned-in subtitles, logos, and watermarks
 
 USAGE
-  edit clean detect <video|project> [--media <id|name>] [--force] [--json]
-  edit clean remove <video|project> [flags] [--on <machine> | --anywhere] [--wait for a project]
-  edit clean verify <video|project> [--media <id|name>] [-o <sheet.png>] [--json]
+  edit clean detect <project> [--media <id|name>] [--force] [--json]
+      Check the parts in the edit. --force rescans the entire original, including unused footage.
+  edit clean remove <project> [flags] [--on <machine> | --anywhere] [--wait]
+  edit clean verify <project> [--media <id|name>] [-o <sheet.png>] [--json]
   edit clean watermark <project> --media <id|name> --range a-b [--astra] [--json]
       Preview a fixed watermark removal on up to 30 seconds, without changing the project.
   edit clean overlays <project> --media <id|name> --range a-b [--astra] [--json]
@@ -38,7 +36,7 @@ REMOVE FLAGS
   --media <id|name>            (project) Clean only this footage item
   --only <ids>                 Remove only these selectors (comma-separated: logo1,a3f9,subs, boxes)
   --keep <ids>                 Keep these selectors untouched
-  --method <mode>              auto (scene-adaptive), texture, smooth, math, inpaint, keep (default: auto)
+  --method <mode>              auto (local math), texture, smooth, math, keep (default: auto)
   --use <sel:method>           Per-detection override (repeatable: logo:math, subs:texture)
   --range <[sel@]a-b=method>   Time-range override (repeatable: 0:48-0:55=smooth, subs1@0:50-0:55=keep)
   --add <box[@a-b][=method]>   Manual region (repeatable: 0.1,0.8,0.9,0.95@0:48-0:55=smooth);
@@ -47,25 +45,26 @@ REMOVE FLAGS
   --track <box[@a[-b]]>        Moving-logo seed, followed through the video into timed boxes
   --add-file <path>            Manual regions from a file (alias --boxes): one --add per line (# comments),
                                or a JSON array of them or of {box, start, end, method} objects
-  --model <name|path>          Neural model name (a1-lumen) or .aksin file path
-  --subs-expand <px>           Extra outward expansion (px) on subtitle span boxes (default: auto plate)
+  --guide <json>               Check a missed logo or subtitle. Same shape as overlays, in source seconds.
+                               Requires --media. Repeat for more marks. Never fills a whole search box.
+  --remove-timestamp           Request removal of the top-right clock on the named media
+  --keep-timestamp             Restore default camera clock protection on the named media
+  --subs-expand <px>           Expand subtitle boxes for explicit smooth or texture fills
   --smooth-expand <px>         Fill mask expansion at 540p ref (default: 3)
   --smooth-feather <px>        Fill edge feather width at 540p ref (default: 16)
   --smooth-border-blur <px>    Fill border pre-blur radius at 540p ref (default: 3)
   --smooth-temporal <frames>   Fill temporal radius, 0 = off (default: 2)
   --texture-radius <px>        Texture-transfer detail radius at 540p ref (default: 8)
   --texture-strength <0..100>  Texture-transfer strength percentage (default: 90)
-  --chunk-seconds <secs>       Chunk length for cached re-cleaning (default: 15)
+  --chunk-seconds <secs>       Chunk length for cached re-cleaning (default: 10)
   --threads <n>                Worker threads, 0 = auto (default: 0)
-  --device <mode>              Compute backend: auto (GPU default), gpu, or cpu (default: auto)
+  --device <mode>              Codec preference: auto, gpu, or cpu. Repairs always run locally on CPU.
   --encoder <profile>          Chunk encoder: hw-nvenc, hw-videotoolbox, or sw-x264
   --reset                      (project) Replace previously saved overrides instead of merging
   --preview                    Clean only the simple --range a-b stretch into a copy, with a before/after sheet;
                                the original media is never replaced
   --on <machine>               (project) Clean on that machine of yours (the farm), imported here as it ends
   --anywhere                   (project) Clean on whichever free machine of yours finishes first
-  -o, --output <file>          (standalone file) Output path (default: <video>.clean.mp4)
-  -y, --yes                    (standalone file) Overwrite existing output
   --json                       Print JSON output";
 
 /// How long a detect (or a preview, or a verify) waits for the server's answer: detection runs in the call (#69).
@@ -82,11 +81,10 @@ pub fn parse_method(raw: &str) -> Res<&'static str> {
         "math" => "math",
         "texture" | "tex" | "textured" => "texture",
         "smooth" | "soft-fill" | "blur" | "fill" => "smooth",
-        "inpaint" | "neural" => "inpaint",
         "keep" | "off" | "none" | "skip" => "keep",
         _ => {
             return Err(Fail::new(format!(
-                "unknown method '{raw}' (expected auto, math, texture, smooth, inpaint, or keep)"
+                "unknown method '{raw}' (expected auto, math, texture, smooth, or keep)"
             )))
         }
     })
@@ -565,14 +563,14 @@ pub fn status_line(job: &J) -> String {
     )
 }
 
-/// One line per overlay: how its frames were filled ("logo1: inpaint=40 smooth=1200") (#68).
+/// One line per overlay: how its frames were filled ("logo1: math=1200") (#68).
 pub fn region_lines(stats: &J) -> Vec<String> {
     stats
         .get("regions")
         .entries()
         .iter()
         .map(|(id, counts)| {
-            let parts: Vec<String> = ["inpaint", "texture", "smooth", "math"]
+            let parts: Vec<String> = ["texture", "smooth", "math"]
                 .iter()
                 .filter(|kind| counts.get(kind).num().unwrap_or(0.0) > 0.0)
                 .map(|kind| format!("{kind}={}", counts.get(kind).cell()))
@@ -624,7 +622,6 @@ struct Asked {
     target: Option<String>,
     media: Option<String>,
     output: Option<String>,
-    model: Option<String>,
     force: bool,
     reset: bool,
     wait: bool,
@@ -635,6 +632,7 @@ struct Asked {
     astra: bool,
     guides: Vec<J>,
     remove_timestamp: bool,
+    keep_timestamp: bool,
     chunk_seconds: Option<f64>,
     subs_expand: Option<f64>,
     threads: Option<f64>,
@@ -675,6 +673,7 @@ fn read(args: &[String]) -> Res<Option<Asked>> {
             _ => None,
         };
         let overlays = args.first().is_some_and(|s| s == "overlays");
+        let remove = args.first().is_some_and(|s| s == "remove");
         let watermark = overlays || args.first().is_some_and(|s| s == "watermark");
         if watermark
             && flag.starts_with('-')
@@ -689,8 +688,9 @@ fn read(args: &[String]) -> Res<Option<Asked>> {
         match flag {
             "-h" | "--help" => return Ok(None),
             "--astra" if watermark => asked.astra = true,
-            "--remove-timestamp" if overlays => asked.remove_timestamp = true,
-            "--guide" if overlays => {
+            "--remove-timestamp" if overlays || remove => asked.remove_timestamp = true,
+            "--keep-timestamp" if remove => asked.keep_timestamp = true,
+            "--guide" if overlays || remove => {
                 let guide = J::parse(&value()?)
                     .map_err(|e| Fail::new(format!("Invalid guide JSON. {e}")))?;
                 asked.guides.push(guide);
@@ -701,11 +701,9 @@ fn read(args: &[String]) -> Res<Option<Asked>> {
             "--json" => asked.json = true,
             "--preview" => asked.preview = true,
             "--force" => asked.force = true,
-            "-y" | "--yes" => {}
             "--reset" => asked.reset = true,
             "--media" => asked.media = Some(value()?),
             "-o" | "--output" => asked.output = Some(value()?),
-            "--model" => asked.model = Some(value()?),
             "--only" => asked.only.extend(split_comma(&value()?)),
             "--keep" => asked.keep.extend(split_comma(&value()?)),
             "--method" => asked.method = Some(parse_method(&value()?)?),
@@ -841,9 +839,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         return Ok(());
     };
     let Some(target) = asked.target.clone() else {
-        return Err(Fail::new(format!(
-            "usage: edit clean {sub} <video|project>"
-        )));
+        return Err(Fail::new(format!("usage: edit clean {sub} <project>")));
     };
     let mut preview_spans: Vec<(f64, f64)> = Vec::new();
     let mut ranges: Vec<J> = Vec::new();
@@ -882,7 +878,9 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         ));
     }
     if local {
-        return Err(Fail::new(format!("a video file's clean runs edit-native's decoders in-process, which isn't in this edit yet (S10): use the installed Edit's edit clean {sub} {target}, or import it into a project")));
+        return Err(Fail::new(format!(
+            "Import {target} into a project, then run edit clean {sub} <project> --media <id>."
+        )));
     }
     let project = client.resolve_project(&target).await?;
     let route = format!("/api/projects/{}/clean", encode(&project.id));
@@ -928,6 +926,9 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
                     item.get("height").cell(),
                     to_fixed(item.get("duration").num().unwrap_or(0.0), 1)
                 ));
+                if !item.get("playedRanges").arr().is_empty() {
+                    out("Showing the parts of this recording used in the edit.");
+                }
                 out(&detections_text(item.get("detections").arr()));
             }
         }
@@ -974,8 +975,21 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             body.set(key, J::Num(value));
         }
     }
-    if let Some(model) = &asked.model {
-        body.set("model", J::from(model.as_str()));
+    if asked.remove_timestamp || asked.keep_timestamp || !asked.guides.is_empty() {
+        if asked.media.is_none() {
+            return Err(Fail::new(
+                "Give --media for timed guides or a camera clock change",
+            ));
+        }
+        if asked.remove_timestamp && asked.keep_timestamp {
+            return Err(Fail::new("Choose one camera clock option"));
+        }
+        if asked.remove_timestamp || asked.keep_timestamp {
+            body.set("removeTimestamp", J::Bool(asked.remove_timestamp));
+        }
+        if !asked.guides.is_empty() {
+            body.set("guides", J::Arr(asked.guides.clone()));
+        }
     }
     if let Some(device) = asked.device {
         body.set("device", J::from(device));
@@ -1085,7 +1099,7 @@ pub fn removed_line(item: &J) -> String {
         })
         .unwrap_or_default();
     format!(
-        "✓ {} -> {} ({} clip{} updated | {} chunks: {} cleaned, {} cached, {} untouched{unused} | inpaint={} texture={} smooth={} math={} kept={})",
+        "✓ {} -> {} ({} clip{} updated | {} chunks: {} cleaned, {} cached, {} untouched{unused} | texture={} smooth={} math={} kept={})",
         item.get("name").text(),
         item.get("cleanedMediaId").text(),
         J::number_text(clips),
@@ -1094,7 +1108,6 @@ pub fn removed_line(item: &J) -> String {
         item.get("chunksCleaned").cell(),
         item.get("chunksReused").cell(),
         item.get("chunksCopied").cell(),
-        stats.get("inpaint").cell(),
         stats.get("texture").cell(),
         stats.get("smooth").cell(),
         stats.get("math").cell(),
@@ -1194,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn the_overlay_preview_alone_accepts_timed_hints_and_explicit_timestamp_removal() {
+    fn preview_and_project_removal_accept_timed_hints_and_explicit_clock_changes() {
         let guide = r#"{"kind":"subtitle","bounds":[0.2,0.7,0.9,0.9],"start":1,"end":2}"#;
         let request = |args: &[&str]| read(&args.iter().map(|x| x.to_string()).collect::<Vec<_>>());
         let automatic = request(&["overlays", "p", "--range", "6-16", "--media", "m"])
@@ -1215,7 +1228,21 @@ mod tests {
         assert!(manual.remove_timestamp);
         assert_eq!(manual.guides.len(), 2);
         assert!(request(&["overlays", "p", "--guide", "bad"]).is_err());
-        for mode in ["watermark", "remove", "detect"] {
+        let project = request(&[
+            "remove",
+            "p",
+            "--media",
+            "m",
+            "--guide",
+            guide,
+            "--remove-timestamp",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(project.remove_timestamp && project.guides.len() == 1);
+        assert!(request(&["remove", "p", "--model", "old"]).is_err());
+        assert!(request(&["remove", "p", "--method", "inpaint"]).is_err());
+        for mode in ["watermark", "detect"] {
             assert!(request(&[mode, "p", "--remove-timestamp"]).is_err());
             assert!(request(&[mode, "p", "--guide", guide]).is_err());
         }

@@ -1,22 +1,12 @@
-//! Removal strategy types and resolution (`Method`, `SmoothOptions`, `TimeRangeOverride`, `RemovePlan`).
-//!
-//! Shared between the `aks` Rust SDK and CLI so both expose the exact same removal options:
-//! - a default [`Method`] (`auto`, `math`, `smooth`, or `inpaint`);
-//! - per-detection / per-kind overrides (`logo:math`, `subs:smooth`, `logo1:inpaint`);
-//! - time-range overrides (`0:00-1:00=inpaint`, `subs@1:00-end=smooth`).
+//! Select what to repair and when. Only affected chunks change identity.
+//! Auto and math both use the fitted overlay masks. Smooth and texture
+//! are explicit requests for a particular fill on a hand box or region.
 
 use std::fmt;
 use std::str::FromStr;
 
-/// The removal code's version, in every chunk's fingerprint: bump it when what a chunk's frames come
-/// out as changes, so chunks cleaned by older code are cleaned again (Dec 2: a fix to where logos
-/// are removed was never seen, the old chunks reused as they were). 7 (Dec 4): Dec 3–4's fills
-/// (letters, kept scenes, hand boxes) went out without it, and pieces nightly-113 had left
-/// untouched came back in nightly-115's cleans (5z2se m9, 260 s). 8 (Dec 5): hand boxes over a
-/// see-through mark are undone (`remove/tracked.rs`), `math` on a hand box is no longer a no-op.
-/// 10 (Dec 8): explicit inpaint reuses a still shot's model fill instead of running the model on
-/// every frame (#62).
-pub const CHUNK_VERSION: u32 = 13;
+/// Bump together with the removal-code pin when rendered pixels can change.
+pub const CHUNK_VERSION: u32 = 14;
 
 use serde::{Deserialize, Serialize};
 
@@ -26,25 +16,18 @@ use crate::{Detection, Kind, Result, Span};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Method {
-    /// Pick automatically per overlay and scene: pure-math un-blending for see-through logos,
-    /// `a1-lumen` neural inpainting for dark/indoor/interrogation/in-car scenes, and Option 5
-    /// [`Method::Texture`] for bright high-detail outdoor scenes or giant tall captions.
+    /// Estimate the ink, invert blends and reconstruct opaque strokes locally.
     #[default]
+    #[serde(alias = "inpaint", alias = "neural")] // Previously saved projects and jobs.
     Auto,
-    /// Pure-math un-blending (for see-through logos, and a see-through mark that moves under hand
-    /// boxes, learned across them) and before/after view alignment + patch fill (for
-    /// static-camera subtitles). Uses no neural model.
+    /// Historical spelling for the local mathematical repair.
     Math,
-    /// Instant pure-math texture-preserving fill: smooth low-frequency pull-push color stabilized
-    /// across frames + real high-frequency surface texture mirrored from clean pixels immediately
-    /// above and below the mask. Uses no neural model.
+    /// Explicit texture-preserving fill.
     Texture,
     /// Instant pure-math soft smooth fill (no texture transfer): erases the masked pixels completely,
     /// fills via pull-push pyramid with wide rounded feathering and temporal stabilization. Ideal
-    /// for masks or sections where you specifically want a clean soft blur. Uses no neural model.
+    /// for masks or sections where you specifically want a clean soft blur.
     Smooth,
-    /// Neural patch-inpainter (e.g. `a1-lumen`, built-in or loaded from a `.aksin` weight file).
-    Inpaint,
     /// Leave the original pixels untouched (skip this detection or time range).
     Keep,
 }
@@ -57,7 +40,6 @@ impl Method {
             Method::Math => "math",
             Method::Texture => "texture",
             Method::Smooth => "smooth",
-            Method::Inpaint => "inpaint",
             Method::Keep => "keep",
         }
     }
@@ -78,26 +60,21 @@ impl FromStr for Method {
             "math" => Ok(Method::Math),
             "texture" | "tex" | "textured" => Ok(Method::Texture),
             "smooth" | "soft-fill" | "blur" | "fill" => Ok(Method::Smooth),
-            "inpaint" | "neural" => Ok(Method::Inpaint),
             "keep" | "off" | "none" | "skip" => Ok(Method::Keep),
             other => Err(format!(
-                "unknown method '{other}' (expected auto, math, texture, smooth, inpaint, or keep)"
+                "unknown method '{other}' (expected auto, math, texture, smooth, or keep)"
             )),
         }
     }
 }
 
-/// Execution backend for neural inpainting (`a1-lumen`) and chunk decode/encode.
+/// Decode and encode preference. This does not change the pixel math.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputeDevice {
-    /// Use hardware GPU (`wgpu` compute + hardware decode/encode) when available,
-    /// falling back automatically to pure-Rust CPU when only a software adapter exists.
     #[default]
     Auto,
-    /// Require hardware GPU (`wgpu` compute).
     Gpu,
-    /// Pure-Rust CPU (`gemm`), no GPU device opened. Ideal for headless CPU farm workers.
     Cpu,
 }
 
@@ -204,13 +181,18 @@ pub struct TimeRangeOverride {
     /// Inclusive start timestamp, in seconds.
     pub start: f64,
     /// Exclusive end timestamp, in seconds (`f64::INFINITY` means through the end of the video).
-    #[serde(default = "inf_end")]
+    #[serde(default = "inf_end", deserialize_with = "optional_end")]
     pub end: f64,
     /// Optional detection selector (`id`, `hash`, or `kind`). `None` applies to all selected detections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<String>,
     /// Removal method to use inside this time window.
     pub method: Method,
+}
+
+// JSON represents an open end as null when persisted or passed by the CLI.
+fn optional_end<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or_else(inf_end))
 }
 
 fn inf_end() -> f64 {
@@ -274,12 +256,14 @@ impl CustomRegion {
         let spans = match (self.start, self.end) {
             // Subtitles are a timed span even over the whole video: that's what's filled letter by letter.
             (None, None) if self.subs => vec![Span {
+                opaque: false,
                 start: 0.0,
                 end: f64::INFINITY,
                 bbox,
             }],
             (None, None) => vec![],
             (s, e) => vec![Span {
+                opaque: false,
                 start: s.unwrap_or(0.0).max(0.0),
                 end: e.unwrap_or(f64::INFINITY),
                 bbox,
@@ -337,7 +321,7 @@ impl CustomRegion {
 }
 
 /// Parse a custom region spec: `x0,y0,x1,y1[@<start>-<end>][=<method>|=subs|=track]`
-/// (e.g. `100,800,600,900@0:48-0:55=smooth`, `0.1,0.8,0.9,0.95=inpaint`, `…@1:02-1:05=subs`
+/// (e.g. `100,800,600,900@0:48-0:55=smooth`, `0.1,0.8,0.9,0.95=texture`, `…@1:02-1:05=subs`
 /// for subtitles filled letter by letter, #70, or `…@1:02=track` / `…@1:02-2:00=track` for a
 /// moving logo seed, #65). A track with one time follows the whole video from that seed; with a
 /// span it seeds at the span's start and follows it to the span's end.
@@ -465,7 +449,7 @@ pub fn parse_time(raw: &str) -> std::result::Result<f64, String> {
 }
 
 /// Parse a per-detection override: `<selector>:<method>` or `<selector>=<method>`
-/// (e.g. `logo:math`, `subs:smooth`, `logo1=inpaint`).
+/// (e.g. `logo:math`, `subs:smooth`, `logo1=texture`).
 pub fn parse_override(raw: &str) -> std::result::Result<(String, Method), String> {
     let (sel, meth) = raw
         .split_once(':')
@@ -481,7 +465,7 @@ pub fn parse_override(raw: &str) -> std::result::Result<(String, Method), String
 }
 
 /// Parse a time-range override: `[<selector>@]<start>-<end>=<method>`
-/// (e.g. `0:00-1:00=inpaint`, `1:00-end=smooth`, `subs@0:00-1:00=inpaint`).
+/// (e.g. `0:00-1:00=texture`, `1:00-end=smooth`, `subs@0:00-1:00=texture`).
 pub fn parse_range_override(raw: &str) -> std::result::Result<TimeRangeOverride, String> {
     let (lhs, meth_str) = raw.rsplit_once('=').ok_or_else(|| {
         format!("invalid range '{raw}' (expected [selector@]<start>-<end>=<method>)")
@@ -651,7 +635,14 @@ impl RemovePlan {
                 d.spans
                     .iter()
                     .filter(|s| s.end + MARGIN >= chunk_start && s.start - MARGIN <= chunk_end)
-                    .map(|s| format!("{:.3}-{:.3}:{:?}", s.start, s.end, s.bbox))
+                    .map(|s| {
+                        format!(
+                            "{}-{}:{:?}",
+                            s.start.max(chunk_start - MARGIN).to_bits(),
+                            s.end.min(chunk_end + MARGIN).to_bits(),
+                            s.bbox
+                        )
+                    })
                     .collect()
             };
             if overlapping_spans.is_empty() {
@@ -715,6 +706,17 @@ impl RemovePlan {
             .unwrap_or_else(|| self.base_method(idx))
     }
 
+    pub(crate) fn has_fill(&self, index: usize, d: &Detection, start: f64, end: f64) -> bool {
+        let fill = |m: Method| matches!(m, Method::Smooth | Method::Texture);
+        fill(self.base_method(index))
+            || self.ranges.iter().any(|r| {
+                r.start < end
+                    && r.end > start
+                    && fill(r.method)
+                    && r.selector.as_deref().is_none_or(|s| d.matches(s))
+            })
+    }
+
     /// Whether any selected detection or time range explicitly asks for `target` (or `Auto`).
     pub fn may_use(&self, target: Method) -> bool {
         self.base_methods
@@ -724,12 +726,6 @@ impl RemovePlan {
                 .ranges
                 .iter()
                 .any(|r| r.method == target || r.method == Method::Auto)
-    }
-
-    /// Whether any selected detection or time range *explicitly* requests [`Method::Inpaint`].
-    pub fn requires_inpaint(&self) -> bool {
-        self.base_methods.contains(&Method::Inpaint)
-            || self.ranges.iter().any(|r| r.method == Method::Inpaint)
     }
 
     /// Stable text summary for job fingerprinting.
@@ -797,7 +793,11 @@ mod tests {
     fn parses_methods_times_and_overrides() {
         assert_eq!("smooth".parse::<Method>().unwrap(), Method::Smooth);
         assert_eq!("soft-fill".parse::<Method>().unwrap(), Method::Smooth);
-        assert_eq!("inpaint".parse::<Method>().unwrap(), Method::Inpaint);
+        assert!("inpaint".parse::<Method>().is_err());
+        assert_eq!(
+            serde_json::from_str::<Method>(r#""inpaint""#).unwrap(),
+            Method::Auto
+        );
         assert_eq!("math".parse::<Method>().unwrap(), Method::Math);
         assert_eq!("auto".parse::<Method>().unwrap(), Method::Auto);
         assert!("bogus".parse::<Method>().is_err());
@@ -812,15 +812,15 @@ mod tests {
             ("subs".into(), Method::Smooth)
         );
         assert_eq!(
-            parse_override("logo1=inpaint").unwrap(),
-            ("logo1".into(), Method::Inpaint)
+            parse_override("logo1=texture").unwrap(),
+            ("logo1".into(), Method::Texture)
         );
 
-        let r = parse_range_override("subs@0:00-1:00=inpaint").unwrap();
+        let r = parse_range_override("subs@0:00-1:00=texture").unwrap();
         assert_eq!(r.selector.as_deref(), Some("subs"));
         assert_eq!(r.start, 0.0);
         assert_eq!(r.end, 60.0);
-        assert_eq!(r.method, Method::Inpaint);
+        assert_eq!(r.method, Method::Texture);
 
         let r2 = parse_range_override("1:00-end=smooth").unwrap();
         assert!(r2.selector.is_none());
@@ -849,23 +849,23 @@ mod tests {
             Method::Smooth,
             &[
                 ("logo".into(), Method::Math),
-                ("logo2".into(), Method::Inpaint),
+                ("logo2".into(), Method::Texture),
             ],
             &[
-                TimeRangeOverride::new(0.0, 60.0, Method::Inpaint),
+                TimeRangeOverride::new(0.0, 60.0, Method::Texture),
                 TimeRangeOverride::for_selector("logo1", 0.0, 60.0, Method::Math),
             ],
         )
         .unwrap();
 
-        // Inside 0..60: logo1's scoped range wins over unscoped range; subs1 gets unscoped Inpaint.
+        // Inside 0..60: logo1's scoped range wins over unscoped range; subs1 gets unscoped Texture.
         assert_eq!(plan.method_at(0, &d_logo1, 10.0), Method::Math);
-        assert_eq!(plan.method_at(1, &d_logo2, 10.0), Method::Inpaint);
-        assert_eq!(plan.method_at(2, &d_subs1, 10.0), Method::Inpaint);
+        assert_eq!(plan.method_at(1, &d_logo2, 10.0), Method::Texture);
+        assert_eq!(plan.method_at(2, &d_subs1, 10.0), Method::Texture);
 
         // Outside 0..60: falls back to per-detection overrides (specific id beats kind) then default.
         assert_eq!(plan.method_at(0, &d_logo1, 90.0), Method::Math);
-        assert_eq!(plan.method_at(1, &d_logo2, 90.0), Method::Inpaint);
+        assert_eq!(plan.method_at(1, &d_logo2, 90.0), Method::Texture);
         assert_eq!(plan.method_at(2, &d_subs1, 90.0), Method::Smooth);
 
         // Unknown selector fails loudly.

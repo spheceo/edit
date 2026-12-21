@@ -1,59 +1,26 @@
-//! Overlay, subtitle, and watermark detection and removal engine for Edit.
-//!
-//! Pure Rust, zero `unsafe` code, platform-free: operates on decoded NV12 frames
-//! and ships with the built-in `a1-lumen` temporal neural inpainter embedded.
-//!
-//! Supported removal methods (all selectable globally, per-detection, or per
-//! time range):
-//! - [`Method::Auto`] — scene-adaptive default: pure-math un-blending for
-//!   translucent static watermarks, `a1-lumen` neural inpainting for dark,
-//!   night, indoor, interrogation, and in-car scenes, and Option 5 texture
-//!   transfer for bright high-detail outdoor scenes or giant tall captions,
-//!   locked per subtitle span with hysteresis so it never flickers.
-//! - [`Method::Math`] — pure-math alpha un-blending / temporal plate fill.
-//! - [`Method::Texture`] — vertical high-frequency mirrored texture transfer
-//!   over a soft feathered border fill.
-//! - [`Method::Smooth`] — soft feathered border-inward smooth fill.
-//! - [`Method::Inpaint`] — temporal neural inpainting (`a1-lumen`).
-//! - [`Method::Keep`] — explicitly skip a detection (or time range), leaving
-//!   original pixels untouched.
+//! Mathematical overlay repair on NV12 frames, shared by local previews,
+//! project cleans, standalone files and farm jobs. No network or model runtime.
 
 #![deny(unsafe_code)]
-// Dense image/tensor pixel loops index pre-validated (w*h, c*h*w) buffers checked at every entry point.
+// Pixel loops operate on validated frame dimensions.
 #![allow(clippy::indexing_slicing)]
 
 pub mod detect;
 pub mod fixed;
 pub mod frame;
-pub mod inpaint;
-#[cfg(feature = "gpu")]
-pub mod inpaint_gpu;
 mod mask;
 pub mod overlays;
-pub mod pipeline;
+mod pipeline;
 pub mod remove;
 
-pub use detect::{
-    camera_stamp_lines, detect, detect_text, detect_text_with_options, detect_with_ignored,
-    detect_with_ignored_color, drop_changing_statics, is_camera_stamp, is_corner_hud_candidate,
-    Detection, Kind, Span, TextBox,
-};
+pub use detect::{Detection, Kind, Span};
 pub use frame::{Frame, Gray, Time};
-pub use inpaint::{Inpainter, Scratch, BUILTIN_MODELS};
-#[cfg(feature = "gpu")]
-pub use inpaint_gpu::GpuInpainter;
-pub use pipeline::{
-    expand_subtitle_plate, load_model_for_plan, measure_scene_metrics, prefer_texture_in_auto,
-    FramePipeline, PipelineStats, RegionStats, SceneMetrics, DEFAULT_MODEL_NAME,
-};
+pub use pipeline::{PipelineStats, RegionStats, Repair, Searches};
 pub use remove::{
     parse_custom_region, parse_override, parse_range_override, parse_time, smooth_fill_region,
     smooth_fill_temporal, texture_fill_region, texture_fill_temporal, ComputeDevice, CustomRegion,
-    Method, RemovePlan, Remover, SmoothOptions, SmoothQueue, SmoothRemover, Subtitles,
-    TimeRangeOverride, TrackedMark,
+    Method, RemovePlan, SmoothOptions, SmoothQueue, SmoothRemover, TimeRangeOverride, TrackedMark,
 };
-
-use std::path::PathBuf;
 
 /// Any error, with a human-readable message.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -87,13 +54,16 @@ pub struct RemoveOptions {
     /// box (useful when a subtitle sits inside an unusually wide background plate or border).
     #[serde(default)]
     pub subs_expand: usize,
-    /// Optional neural model name (`a1-lumen`) or `.aksin` path.
+    /// Source-relative measurements for missed overlays. Never blanket erase a search box.
     #[serde(default)]
-    pub model: Option<PathBuf>,
+    pub guides: Vec<overlays::Guide>,
+    /// The top-right camera clock requires an explicit request.
+    #[serde(default)]
+    pub remove_timestamp: bool,
     /// Worker threads (`0` = auto).
     #[serde(default)]
     pub threads: usize,
-    /// Compute device (`auto` = GPU by default with CPU fallback, `gpu` = require GPU, `cpu` = pure CPU).
+    /// Hardware preference for decoding and encoding.
     #[serde(default)]
     pub device: ComputeDevice,
 }
@@ -149,7 +119,7 @@ impl RemoveOptions {
         if self.subs_expand > 0 {
             let (fw, fh) = (frame_size.0.max(2), frame_size.1.max(2));
             for d in &mut combined {
-                if d.spans.is_empty() {
+                if d.kind != Kind::Subs || d.spans.is_empty() {
                     continue;
                 }
                 let (dw, dh) = if d.frame.0 > 0 && d.frame.1 > 0 {
@@ -163,8 +133,8 @@ impl RemoveOptions {
                     (
                         r.0.saturating_sub(ex),
                         r.1.saturating_sub(ey),
-                        (r.2 + ex).min(dw),
-                        (r.3 + ey).min(dh),
+                        r.2.saturating_add(ex).min(dw),
+                        r.3.saturating_add(ey).min(dh),
                     )
                 };
                 d.bbox = grow_rect(d.bbox);
@@ -273,6 +243,7 @@ fn merge_touching(
                 let into = &mut out[k].0;
                 let (start, end) = time(d);
                 into.spans.push(Span {
+                    opaque: false,
                     start,
                     end,
                     bbox: d.bbox,
@@ -301,6 +272,7 @@ fn share_overlaps(dets: &mut [Detection]) {
         .map(|d| {
             if d.spans.is_empty() {
                 vec![Span {
+                    opaque: false,
                     start: 0.0,
                     end: f64::INFINITY,
                     bbox: d.bbox,
@@ -326,6 +298,7 @@ fn share_overlaps(dets: &mut [Detection]) {
                     let (start, end) = (mine.start.max(o.start), mine.end.min(o.end));
                     if start < end && overlap(mine.bbox, o.bbox) {
                         d.spans.push(Span {
+                            opaque: false,
                             start,
                             end,
                             bbox: o.bbox,
@@ -395,11 +368,13 @@ mod tests {
             pixels: vec![],
             spans: vec![
                 Span {
+                    opaque: false,
                     start: 5.0,
                     end: 12.0,
                     bbox: (40, 120, 200, 144),
                 },
                 Span {
+                    opaque: false,
                     start: 48.0,
                     end: 55.0,
                     bbox: (40, 120, 200, 144),

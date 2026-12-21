@@ -40,10 +40,18 @@ pub(super) fn contrast(f: &Frame, x: usize, y: usize, mode: usize) -> bool {
         if mode == 1 {
             return f.y[j] < 112 && f.y[p].saturating_sub(f.y[j]) > 62;
         }
-        if f.y[j] > 60 && f.y[j].saturating_add(80) > f.y[p] {
-            return false;
-        }
         let c = y / 2 * f.w + ((j % f.w) & !1);
+        if f.y[j] > 60 && f.y[j].saturating_add(80) > f.y[p] {
+            // Purple lettering on neutral grey can be invisible in luma.
+            // Require a strong chroma transition on BOTH sides of the stroke.
+            let ink = y / 2 * f.w + (x & !1);
+            return f.y[j].abs_diff(f.y[p]) <= 20
+                && f.uv[c].abs_diff(128).max(f.uv[c + 1].abs_diff(128)) < 14
+                && f.uv[ink]
+                    .abs_diff(f.uv[c])
+                    .max(f.uv[ink + 1].abs_diff(f.uv[c + 1]))
+                    >= 56;
+        }
         f.uv[c].abs_diff(128).max(f.uv[c + 1].abs_diff(128)) < 26
     };
     (1..=5).any(|i| dark(p - i * d)) && (1..=5).any(|i| dark(p + i * d))
@@ -78,7 +86,12 @@ pub(super) fn rows(f: &Frame, guide: Option<Rect>, exclude: &[Rect]) -> Vec<Row>
             }
             let mut xs = points.to_vec();
             xs.sort_unstable_by_key(|j| *j % w);
-            for words in xs.chunk_by(|a, b| b % w - a % w < h / 15) {
+            // A monospace caption can leave a space as wide as one letter
+            // plus both bearings. Keep those words together before testing
+            // whether the line, as a whole, is centred.
+            let height = (points[points.len() - 1] / w - points[0] / w) + step;
+            let space = (height * 3 / 2).clamp(h / 15, h / 10);
+            for words in xs.chunk_by(|a, b| b % w - a % w < space) {
                 let n = words.len();
                 if n < 34 {
                     continue;

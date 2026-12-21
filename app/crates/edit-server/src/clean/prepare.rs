@@ -1,7 +1,8 @@
 //! Scan local originals ahead of scheduled edits only. No downloads, no
 //! masks and no coordinates derived from a Writer proxy. A foreground
-//! request shares the scan through detect_file and its saved state.
-use super::{detect_file, state_path_of, target_project_media};
+//! request shares the cached opening window and extends it on demand. Avoid
+//! blocking a foreground job on a scan of an entire unused recording.
+use super::{scan_file, state_path_of, target_project_media};
 use crate::{
     script::{imports, sources, store, streamed},
     App,
@@ -207,7 +208,7 @@ async fn originals(app: &Arc<App>, project: &str, paths: Vec<PathBuf>, stop: imp
             continue;
         }
         let path = path.to_string_lossy().into_owned();
-        if super::read_state(app, &path).is_some() {
+        if super::read_state(app, &path).is_some_and(|s| s.version == super::SCAN_VERSION) {
             continue;
         }
         let turn = loop {
@@ -221,13 +222,15 @@ async fn originals(app: &Arc<App>, project: &str, paths: Vec<PathBuf>, stop: imp
         };
         let worker = Arc::clone(app);
         let scanning = tokio::task::spawn_blocking(move || {
-            detect_file(
+            scan_file(
                 &worker,
                 &path,
                 false,
                 Some(&worker.cloud_media.stopping),
+                Some(&[[0., 1.]]),
                 |progress| turn.progress(progress),
             )
+            .map(|_| ())
         });
         // Finishing an in-flight scan is useful even when the queued edit
         // starts during it: a foreground request may already be waiting.

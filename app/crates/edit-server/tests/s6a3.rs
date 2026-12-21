@@ -847,6 +847,14 @@ async fn an_export_in_a_language_not_made_yet_makes_it_first() {
         })
     })
     .await;
+    // Translation completes before the renderer. Keep the temporary home
+    // and GPU alive until the export thread has finished using them.
+    until("the language export has ended", || {
+        app.exports
+            .now(&id)
+            .is_some_and(|a| matches!(a.state, "done" | "failed" | "cancelled"))
+    })
+    .await;
     // A language not known is still refused at once.
     let unknown = client
         .post(

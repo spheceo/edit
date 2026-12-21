@@ -144,7 +144,7 @@ pub struct WebKitPage {
     gone: Arc<AtomicBool>,
     pub loads: Arc<super::chrome::Loads>,
     group: Mutex<Option<Group>>,
-    held: Arc<Mutex<Option<super::Held>>>,
+    pub(super) held: Arc<Mutex<Option<super::Held>>>,
 }
 
 /// The page in a new edit-webkit at `opening`'s size (blocking); `card`: its slot of the machine's card; `cpu`: drawn

@@ -578,7 +578,7 @@ async fn the_cleans_arguments_are_read_as_the_bun_server_reads_them() {
     .await;
     assert_eq!(
         said,
-        "unknown method 'sparkle' (expected auto, math, texture, smooth, inpaint, or keep)"
+        "unknown method 'sparkle' (expected auto, math, texture, smooth, or keep)"
     );
     let said = refused(
         &client,
@@ -603,6 +603,21 @@ async fn the_cleans_arguments_are_read_as_the_bun_server_reads_them() {
     assert_eq!(said, "each add entry needs box: [x0, y0, x1, y1]");
     let said = refused(&client, &id, "clean_footage", json!({ "encoder": "gpu9" })).await;
     assert!(said.starts_with("unknown encoder 'gpu9'"), "{said}");
+    for (args, reason) in [
+        (json!({"model":"old"}), "retired"),
+        (json!({"removeTimestamp":true}), "Name one media"),
+        (
+            json!({"media":"m1","guides":[{"kind":"logo","bounds":[0.7,0.,0.94,0.08],"start":1.,"end":5.}]}),
+            "Camera information",
+        ),
+        (
+            json!({"media":"m1","guides":[{"kind":"subtitle","bounds":[0.03,0.5,0.9,0.9],"start":1.,"end":5.}]}),
+            "normalized",
+        ),
+    ] {
+        let said = refused(&client, &id, "clean_footage", args).await;
+        assert!(said.contains(reason), "{said}");
+    }
     // Nothing to clean in an empty edit: its items are none.
     let done = ok(&client, &id, "clean_footage", json!({})).await;
     let value: Value = serde_json::from_str(&done).unwrap();

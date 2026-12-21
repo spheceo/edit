@@ -1,11 +1,12 @@
-//! An opt-in preview on an isolated excerpt. The only context from outside
-//! the excerpt is a bounded set of local source keyframes to separate static
-//! publisher graphics from signs, people and nearly stationary backgrounds.
-//! No other part of the original is rendered or exposed to the reviewer.
+//! Shared NV12 sampling and ordered repair. A preview supplies a trim and
+//! optional independent source. Production uses the same renderer on bounded
+//! windows, with explicit source-time selections and a frame budget.
 
 use super::{run_with_cancel, stream_samples, watermark, EncoderProfile, Frame, Time};
 use crate::util::check_cancel;
 pub use edit_clean::overlays::{Guide, Options, Plan, Region};
+use edit_clean::{PipelineStats, Repair};
+use std::ops::Range;
 use std::{
     io::{Read, Write},
     path::Path,
@@ -13,7 +14,7 @@ use std::{
     thread,
 };
 
-fn capacity(w: usize, h: usize) -> Result<usize, String> {
+pub(super) fn capacity(w: usize, h: usize) -> Result<usize, String> {
     if w < 96
         || h < 96
         || w > 4096
@@ -37,7 +38,7 @@ fn samples(
 ) -> Result<Vec<Frame>, String> {
     let count = capacity(size.0, size.1)?;
     let mut out = Vec::with_capacity(count);
-    stream_samples(path, size, fps, source, Some(cancel), |_, f, _| {
+    stream_samples(path, size, fps, source, None, Some(cancel), |_, f| {
         out.push(f);
         out.len() < count
     })?;
@@ -45,23 +46,21 @@ fn samples(
     Ok(out)
 }
 
-fn reference(path: &Path, cancel: &AtomicBool) -> Result<Vec<Frame>, String> {
+pub(super) fn reference(
+    path: &Path,
+    (w, h): (usize, usize),
+    duration: f64,
+    cancel: &AtomicBool,
+) -> Result<Vec<Frame>, String> {
     check_cancel()?;
-    let info = crate::media::probe(path)?;
-    if info.duration < 45. || !info.duration.is_finite() {
+    if duration < 45. || !duration.is_finite() {
         return Ok(vec![]);
     }
-    let (w, h) = (
-        (info.width as usize).next_multiple_of(2),
-        (info.height as usize).next_multiple_of(2),
-    );
     let count = capacity(w, h)?;
-    // Avoid reading an entire long recording to see just a few keyframes.
-    // On short material a single demux is cheaper than many process starts.
-    if info.duration / count as f64 > 30. {
-        return super::decode_nv12_seek_samples(path, w, h, info.duration, count, Some(cancel));
+    if duration / count as f64 > 30. {
+        return super::decode_nv12_seek_samples(path, w, h, duration, count, Some(cancel));
     }
-    samples(path, (w, h), count as f64 / info.duration, true, cancel)
+    samples(path, (w, h), count as f64 / duration, true, cancel)
 }
 
 pub fn fit(
@@ -83,8 +82,16 @@ pub fn fit_while_preparing(
     prepare: impl FnOnce() -> Result<(), String>,
 ) -> Result<Plan, String> {
     let (shot, refs, duration, count) = thread::scope(|scope| {
-        let source_frames =
-            scope.spawn(|| run_with_cancel(Some(cancel), || reference(source, cancel)));
+        let source_frames = scope.spawn(|| {
+            run_with_cancel(Some(cancel), || {
+                let info = crate::media::probe(source)?;
+                let size = (
+                    (info.width as usize).next_multiple_of(2),
+                    (info.height as usize).next_multiple_of(2),
+                );
+                reference(source, size, info.duration, cancel)
+            })
+        });
         prepare()?;
         let info = crate::media::probe(input)?;
         let size = (info.width as usize, info.height as usize);
@@ -143,37 +150,60 @@ pub fn render(
         return Err("Overlay analysis belongs to a different picture size".into());
     }
     watermark::render_pipe(input, output, &info, None, cancel, |frames, pipe| {
-        process(frames, pipe, plan, fps)
+        let n = thread::available_parallelism()
+            .map_or(2, usize::from)
+            .div_ceil(2)
+            .min(if w * h > 2560 * 1440 { 2 } else { 6 });
+        process(
+            frames,
+            pipe,
+            plan,
+            fps,
+            None,
+            n,
+            0..usize::MAX,
+            0..usize::MAX,
+        )
+        .map(|(n, _)| n as i64)
     })
 }
 
 // One frame in flight per worker. An ordered ring keeps a slow frame from
 // growing an unbounded queue. Dropping the channels also ends every worker
 // on cancellation or an encoder error. Geometry is shared across workers.
-fn process(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process(
     mut input: impl Read,
     mut output: impl Write,
     plan: &Plan,
     fps: f64,
-) -> Result<i64, String> {
+    policy: Option<Repair<'_>>,
+    n: usize,
+    decoded: Range<usize>,
+    emit: Range<usize>,
+) -> Result<(usize, PipelineStats), String> {
     let (w, h) = plan.size();
-    let n = thread::available_parallelism()
-        .map_or(2, usize::from)
-        .div_ceil(2)
-        .min(if w * h > 2560 * 1440 { 2 } else { 6 });
     thread::scope(|scope| {
+        let mut joins = vec![];
         let mut ring = Vec::new();
         for _ in 0..n {
-            let (tx, work) = mpsc::sync_channel::<edit_clean::overlays::Picture>(1);
+            let (tx, work) = mpsc::sync_channel::<(edit_clean::overlays::Picture, bool)>(1);
             let (done, rx) = mpsc::sync_channel(1);
             let mut worker = plan.clone();
-            scope.spawn(move || {
-                while let Ok(input) = work.recv() {
-                    if done.send(worker.repair(input)).is_err() {
+            let mut policy = policy.clone();
+            joins.push(scope.spawn(move || {
+                while let Ok((input, use_frame)) = work.recv() {
+                    let result = match (use_frame, policy.as_mut()) {
+                        (false, _) => Ok(input.original()),
+                        (true, Some(p)) => worker.repair_selected(input, p),
+                        (true, None) => worker.repair(input),
+                    };
+                    if done.send(result).is_err() {
                         break;
                     }
                 }
-            });
+                policy.map_or_else(PipelineStats::default, |p| p.stats)
+            }));
             ring.push((tx, rx));
         }
         let mut window = plan.window(fps);
@@ -186,15 +216,20 @@ fn process(
             let reuse = if sent - written == n || (eof && sent == read) {
                 let (_, rx) = ring.get(written % n).ok_or("Missing overlay worker")?;
                 let frame = rx.recv().map_err(|_| "Overlay worker stopped")??;
-                output
-                    .write_all(&frame.y)
-                    .and_then(|_| output.write_all(&frame.uv))
-                    .map_err(|e| e.to_string())?;
+                if emit.contains(&(decoded.start + written)) {
+                    output
+                        .write_all(&frame.y)
+                        .and_then(|_| output.write_all(&frame.uv))
+                        .map_err(|e| e.to_string())?;
+                }
                 written += 1;
                 Some(frame)
             } else {
                 None
             };
+            if decoded.start + read >= decoded.end {
+                eof = true;
+            }
             if !eof {
                 let mut frame = reuse.unwrap_or_else(|| Frame {
                     w,
@@ -214,17 +249,27 @@ fn process(
                         .read_exact(tail)
                         .and_then(|_| input.read_exact(&mut frame.uv))
                         .map_err(|_| "Incomplete overlay frame")?;
-                    frame.pts.value = (1_000_000. * read as f64 / fps).round() as i64;
+                    frame.pts.value =
+                        (1_000_000. * (decoded.start + read) as f64 / fps).round() as i64;
                     window.push(frame)?;
                     read += 1;
                 }
             }
             if let Some(job) = window.pop(eof) {
                 let (tx, _) = ring.get(sent % n).ok_or("Missing overlay worker")?;
-                tx.send(job).map_err(|_| "Overlay worker stopped")?;
+                tx.send((job, emit.contains(&(decoded.start + sent))))
+                    .map_err(|_| "Overlay worker stopped")?;
                 sent += 1;
             }
         }
-        Ok(written as i64)
+        drop(ring);
+        let mut stats = PipelineStats::default();
+        for join in joins {
+            stats.add(&join.join().map_err(|_| "Overlay worker stopped")?);
+        }
+        let sent = (decoded.start + written)
+            .min(emit.end)
+            .saturating_sub(decoded.start.max(emit.start));
+        Ok((sent, stats))
     })
 }

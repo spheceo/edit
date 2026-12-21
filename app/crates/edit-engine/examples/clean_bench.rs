@@ -1,7 +1,7 @@
 //! Times `edit clean` on one video the way a project clean runs it: detection, then removal of
 //! every chunk from a cold chunk cache. Prints wall seconds, × realtime and how each overlay fill
 //! was made. A measurement, not a test: `cargo run -p edit-engine --release --example clean_bench
-//! -- <video> <out dir> [auto|math|texture|smooth|inpaint] [auto|gpu|cpu]`. Detections are kept in
+//! -- <video> <out dir> [auto|math|texture|smooth] [auto|gpu|cpu]`. Detections are kept in
 //! `<out dir>/<video>.detections.json` so later runs time removal alone.
 
 // A measurement run by hand: a bad input should stop it loudly.
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use edit_clean::{ComputeDevice, Detection, Method, RemoveOptions};
-use edit_engine::clean::{clean_video, detect_video, CleanRequest};
+use edit_engine::clean::{clean_prepared, detect_ranges, CleanRequest, CHUNK_VERSION};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -28,12 +28,17 @@ fn main() {
     );
     let stem = input.file_stem().unwrap().to_string_lossy().into_owned();
 
-    let det_path = out_dir.join(format!("{stem}.detections.json"));
+    let det_path = out_dir.join(format!(
+        "{stem}.v{CHUNK_VERSION}.{}.detections.json",
+        edit_engine::media::media_key(&input)
+    ));
+    let mut masks = None;
     let detections: Vec<Detection> = if det_path.is_file() {
         serde_json::from_slice(&std::fs::read(&det_path).unwrap()).unwrap()
     } else {
         let t = Instant::now();
-        let d = detect_video(&input, None, |_| {}).unwrap();
+        let (d, prepared, _) = detect_ranges(&input, None, None, None, |_| {}).unwrap();
+        masks = Some(prepared);
         let secs = t.elapsed().as_secs_f64();
         println!(
             "detect   {:>7.1} s  {:>6.1}× realtime  {} overlays",
@@ -73,7 +78,7 @@ fn main() {
         source_id: None,
     };
     let t = Instant::now();
-    let out = clean_video(&req, None, |_| {}).unwrap();
+    let out = clean_prepared(&req, masks.as_ref(), None, |_| {}).unwrap();
     let secs = t.elapsed().as_secs_f64();
     println!(
         "remove   {:>7.1} s  {:>6.1}× realtime  {}x{} {:.0} s  method {method}  backend {}  encoder {}",
@@ -86,8 +91,8 @@ fn main() {
         out.encoder
     );
     println!(
-        "  fills: math {} texture {} smooth {} inpaint {} kept {}",
-        out.stats.math, out.stats.texture, out.stats.smooth, out.stats.inpaint, out.stats.kept
+        "  fills: math {} texture {} smooth {} kept {}",
+        out.stats.math, out.stats.texture, out.stats.smooth, out.stats.kept
     );
     println!("  {}", output.display());
 }

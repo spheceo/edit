@@ -6,7 +6,7 @@
 //!   `CLEAN_QUICK_MS` and otherwise with its job and how far it is; `wait {for: ["clean"]}` follows it. The same ask
 //!   joins the clean under way; another replaces it (its finished chunks are reused).
 //! - `preview_overlays` tests an isolated original excerpt, optionally narrowing the search
-//!   to a missed logo or line of text. Only the user-facing preview can opt out of clock protection.
+//!   to a missed logo or line of text. The user's explicit clock option is separate from any guide.
 //! - `set_loudness` brings clips to a loudness (by default the footage's own, measured over the timeline), and
 //!   `level_footage` brings each footage clip's speech (first word to last, by its transcript) to the voice-overs'.
 //! - `smooth_slow_motion` renders a slowed clip's stretch with new frames between the real ones (S3a's
@@ -544,11 +544,10 @@ pub fn clean_method(raw: &str) -> Result<&'static str, String> {
         "math" => "math",
         "texture" | "tex" | "textured" => "texture",
         "smooth" | "soft-fill" | "blur" | "fill" => "smooth",
-        "inpaint" | "neural" => "inpaint",
         "keep" | "off" | "none" | "skip" => "keep",
         _ => {
             return Err(format!(
-                "unknown method '{raw}' (expected auto, math, texture, smooth, inpaint, or keep)"
+                "unknown method '{raw}' (expected auto, math, texture, smooth, or keep)"
             ))
         }
     })
@@ -898,8 +897,27 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
     if let Some(expand) = number("subs_expand").filter(|n| n.is_finite() && *n >= 0.0) {
         out.insert("subsExpand".to_owned(), json!(js_round(expand)));
     }
-    if let Some(model) = string("model") {
-        out.insert("model".to_owned(), json!(model));
+    if args.get("model").is_some() {
+        return Err("Footage cleaning is local. Omit the retired model option.".into());
+    }
+    if args.get("guides").is_some() || args.get("removeTimestamp").is_some() {
+        let options: edit_engine::clean::overlays::Options = serde_json::from_value(json!({
+            "guides":args.get("guides").cloned().unwrap_or_else(||json!([])),
+            "removeTimestamp":args.get("removeTimestamp").cloned().unwrap_or(json!(false))
+        }))
+        .map_err(|e| format!("Invalid overlay settings. {e}"))?;
+        options.validate_source(f64::MAX)?;
+        if !options.guides.is_empty() || args.get("removeTimestamp").is_some() {
+            string("media")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Name one media item for guides or a camera clock change")?;
+        }
+        if !options.guides.is_empty() {
+            out.insert("guides".into(), json!(options.guides));
+        }
+        if args.get("removeTimestamp").is_some() {
+            out.insert("removeTimestamp".into(), json!(options.remove_timestamp));
+        }
     }
     if let Some(threads) = args.get("threads").filter(|value| value.is_number()) {
         out.insert("threads".to_owned(), threads.clone());

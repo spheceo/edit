@@ -193,14 +193,135 @@ impl Layer {
             })
             .collect::<Vec<_>>();
         let grids = [
-            Grid::new(w, h, y, false),
-            Grid::new(w / 2, h / 2, channel(1, Some(&gain)), true),
-            Grid::new(w / 2, h / 2, channel(2, Some(&gain)), true),
+            Grid::new(w, h, y, false, 16),
+            Grid::new(w / 2, h / 2, channel(1, Some(&gain)), true, 8),
+            Grid::new(w / 2, h / 2, channel(2, Some(&gain)), true, 8),
         ];
         Self {
             grids,
             rect: (x0, y0, x1, y1),
         }
+    }
+    /// In a dark shot with little motion, the gain and offset of a
+    /// translucent mark are poorly conditioned. A recurring, nearly uniform
+    /// shadow provides a black level independent of the logo. Estimate the
+    /// tint from the same instants in all three planes, then invert it while
+    /// retaining each frame's deviations from that level. No temporal average
+    /// is substituted for a frame. Refuse bright plates and busy borders.
+    pub(super) fn on_shadows(frames: &[Frame], (l, t, r, b): Rect) -> Option<Self> {
+        if frames.len() < 20 {
+            return None;
+        }
+        let (fw, fh) = (frames[0].w, frames[0].h);
+        let pad = (fh / 27).max(6);
+        let (x0, y0) = (l.saturating_sub(pad) & !1, t.saturating_sub(pad) & !1);
+        let (w, h) = (((r + pad).min(fw) & !1) - x0, ((b + pad).min(fh) & !1) - y0);
+        let mut border: [Vec<u8>; 3] = Default::default();
+        for y in (y0..y0 + h).step_by(6) {
+            for x in (x0..x0 + w).step_by(6) {
+                if (l..r).contains(&x) && (t..b).contains(&y) {
+                    continue;
+                }
+                for f in frames.iter().step_by(4) {
+                    let c = y / 2 * fw + x;
+                    border[0].push(f.y[y * fw + x]);
+                    border[1].push(f.uv[c]);
+                    border[2].push(f.uv[c + 1]);
+                }
+            }
+        }
+        let n = border[0].len();
+        if n < 64 {
+            return None;
+        }
+        let mut zero = [0.; 3];
+        for (channel, samples) in border.iter_mut().enumerate() {
+            samples.sort_unstable();
+            if samples[n * 4 / 5] - samples[n / 5] > 18 {
+                return None;
+            }
+            zero[channel] = f32::from(samples[n / 2]);
+        }
+        if zero[0] > 65. {
+            return None;
+        }
+        let mut coeff = [
+            vec![Field::default(); w * h],
+            vec![Field::default(); w * h / 4],
+            vec![Field::default(); w * h / 4],
+        ];
+        let mut order = [(0u8, 0usize); 64];
+        let (mut tinted, mut light) = (0, 0);
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let (px, py) = (x + x0, y + y0);
+                let dist = l
+                    .saturating_sub(px)
+                    .max(px.saturating_sub(r))
+                    .max(t.saturating_sub(py))
+                    .max(py.saturating_sub(b));
+                if dist >= pad {
+                    continue;
+                }
+                let mix = 1. - dist as f32 / pad as f32;
+                let pos = py * fw + px;
+                let c = py / 2 * fw + px;
+                for (k, f) in frames.iter().enumerate() {
+                    order[k] = (f.y[pos], k);
+                }
+                let block = &mut order[..frames.len()];
+                block.sort_unstable();
+                let count = frames.len() / 6;
+                let mut yuv = [0.; 3];
+                let mut luma = [0.; 4];
+                for &(_, k) in &block[count / 3..count + count / 3] {
+                    let f = &frames[k];
+                    for (p, delta) in luma.iter_mut().zip([0, 1, fw, fw + 1]) {
+                        *p += f32::from(f.y[pos + delta]) / count as f32;
+                    }
+                    yuv[1] += f32::from(f.uv[c]) / count as f32;
+                    yuv[2] += f32::from(f.uv[c + 1]) / count as f32;
+                }
+                yuv[0] = luma.iter().sum::<f32>() / 4.;
+                let tint = (yuv[1] - zero[1]).abs().max((yuv[2] - zero[2]).abs());
+                if dist == 0 {
+                    tinted += usize::from(tint >= 16.);
+                    light += usize::from(yuv[0] > 165.);
+                }
+                let gain = (1.
+                    + mix * (((yuv[0] - zero[0]).max(0.) / 150.).max(tint / 92.)).min(0.72))
+                .ln();
+                let field = |level: f32, channel: usize| {
+                    let base = if channel == 0 { 100. } else { 128. };
+                    Field {
+                        gain,
+                        offset: mix * (zero[channel] - level) + (base - level) * (gain.exp() - 1.),
+                    }
+                };
+                for (i, level) in luma.into_iter().enumerate() {
+                    coeff[0][(y + i / 2) * w + x + i % 2] = field(level, 0);
+                }
+                for channel in 1..=2 {
+                    coeff[channel][y / 2 * (w / 2) + x / 2] = field(yuv[channel], channel);
+                }
+            }
+        }
+        let area = (r - l) * (b - t) / 4;
+        if tinted * 30 < area || light * 50 > area {
+            return None;
+        }
+        let [y, u, v] = coeff;
+        let scale = (fh / 128).clamp(2, 16);
+        Some(Self {
+            rect: (x0, y0, x0 + w, y0 + h),
+            // Scale the stencil with image height. On smaller pictures a
+            // coarse pass can erase the moving light under the lettering.
+            grids: [
+                Grid::new(w, h, y, false, scale),
+                Grid::new(w / 2, h / 2, u, true, scale.min(8)),
+                Grid::new(w / 2, h / 2, v, true, scale.min(8)),
+            ],
+        })
     }
     pub(super) fn apply(&mut self, f: &mut Frame) {
         let (x0, y0, _, _) = self.rect;
@@ -256,10 +377,10 @@ struct Grid {
     tmp: Vec<f32>,
 }
 impl Grid {
-    fn new(w: usize, h: usize, mut coeff: Vec<Field>, chroma: bool) -> Self {
+    fn new(w: usize, h: usize, mut coeff: Vec<Field>, chroma: bool, max_scale: usize) -> Self {
         let mut levels = vec![];
         for s in SCALES {
-            if (chroma && s > 8) || s * 2 >= h.min(w) {
+            if s > max_scale || s * 2 >= h.min(w) {
                 continue;
             }
             let cols = w.div_ceil(s);

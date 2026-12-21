@@ -126,9 +126,9 @@ USAGE
   edit footage where|pull|evict <id>
                           Which machines hold its footage; bring it here (--wait); let this copy go
   edit footage idle       Admins: R2 footage nobody has read in 14 days (a report; nothing is deleted)
-  edit clean detect|remove <video|project> [--method auto|texture|smooth|math|inpaint|keep] [--range a-b=method] [--add box@a-b=method]
-                          Detect and remove burned-in subtitles, logos, and watermarks (on a standalone
-                          file or a project's footage; run `edit clean --help` for all flags)
+  edit clean detect|remove <project> [--method auto|texture|smooth|math|keep] [--range a-b=method] [--add box@a-b=method]
+                          Find or remove burned-in subtitles and watermarks in project footage.
+                          Point to a missed mark with --media <id> --guide JSON. See edit clean --help.
   edit clean watermark <project> --media <id|name> --range a-b [--astra] [--json]
   edit clean overlays <project> --media <id|name> --range a-b [--guide JSON] [--remove-timestamp] [--astra] [--json]
                           Preview up to 30 seconds with an optional Codex video and audio review

@@ -570,7 +570,7 @@ pub struct ChromePage {
     group: Mutex<Option<Group>>,
     profile: PathBuf,
     /// The machine's budget and the card's slot, given back as Chrome ends.
-    held: Arc<Mutex<Option<super::Held>>>,
+    pub(super) held: Arc<Mutex<Option<super::Held>>>,
 }
 
 /// A Chrome with one blank page, ready for commands (blocking).

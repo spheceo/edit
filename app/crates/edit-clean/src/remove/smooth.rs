@@ -1335,6 +1335,7 @@ mod tests {
             frame: (w, h),
             pixels: vec![],
             spans: vec![Span {
+                opaque: false,
                 start: 0.5,
                 end: 2.0,
                 bbox: (100, 130, 220, 150),

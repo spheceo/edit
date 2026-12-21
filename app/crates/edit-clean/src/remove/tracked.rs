@@ -3,7 +3,7 @@
 //! second. Every fill left a patch the size of the logo (the model a dark smear, smooth a soft
 //! block, texture a tiled pattern) and `=math` did nothing on a hand box. The picture is still
 //! there under a see-through mark, so it can be taken back exactly as for a static logo
-//! (`overlay.rs`): `seen = (1 - a) * real + a * colour`, undone per pixel.
+//! (`overlays/alpha.rs`): `seen = (1 - a) * real + a * colour`, undone per pixel.
 //!
 //! Learning `a` (the mark's opacity, per pixel of the mark) and its colour needs the mark at the
 //! same place in many frames with different scenes behind it. A moving mark gives exactly that:
@@ -19,7 +19,7 @@
 //! A frame where the mark isn't clearly there (faded, off its box) is left alone: undoing a mark
 //! that isn't there would darken the scene in its shape. A mark that's nearly opaque (`OPAQUE`),
 //! or a fit that doesn't take it out of the crops it learned from, isn't `confident`: the
-//! pipeline fills those with the model as before.
+//! hand box uses its explicit fill instead.
 
 use crate::{Frame, Gray};
 
@@ -27,7 +27,7 @@ type Rect = (usize, usize, usize, usize);
 
 /// Fewest crops to learn a mark from.
 const MIN_CROPS: usize = 10;
-/// Opacity above which a pixel is filled rather than undone (as `overlay.rs`).
+/// Opacity above which a pixel is filled rather than undone (as `overlays/alpha.rs`).
 const MAX_ALPHA: f32 = 0.85;
 /// A mark whose most opaque tenth reaches this is solid, not see-through.
 const OPAQUE: f32 = 0.8;
@@ -38,6 +38,12 @@ const DETAIL_R: usize = 3;
 /// How well a frame's detail must match the mark's to count as the mark being there, against
 /// how well it matched in the crops it was learned from.
 const PRESENT: f32 = 0.35;
+
+struct Edge {
+    pixel: u32,
+    free: [u32; 8],
+    count: u8,
+}
 
 /// A learned moving mark.
 pub struct TrackedMark {
@@ -56,12 +62,24 @@ pub struct TrackedMark {
     pub confident: bool,
     /// Whether applying the mark below a pixel measured better than whole-pixel alignment.
     subpixel: bool,
+    // Offsets into the original frame, relative to the registered template.
+    edges: Vec<Edge>,
 }
 
 impl TrackedMark {
     /// Learn a mark from `frames` (sampled across the video) and the hand boxes it was in:
     /// `(start, end, box)` in these frames' pixels. `None` when too few frames fall in a box.
     pub fn fit(frames: &[Frame], boxes: &[(f64, f64, Rect)]) -> Option<TrackedMark> {
+        Self::from_boxes(frames, boxes, false)
+    }
+
+    /// The automatic detector supplies corner-aligned boxes and has already
+    /// verified that the bright ink varies with the scene beneath it.
+    pub(crate) fn fit_strokes(frames: &[Frame], boxes: &[(f64, f64, Rect)]) -> Option<Self> {
+        Self::from_boxes(frames, boxes, true)
+    }
+
+    fn from_boxes(frames: &[Frame], boxes: &[(f64, f64, Rect)], registered: bool) -> Option<Self> {
         let first = frames.first()?;
         let (w, h) = (first.w, first.h);
         if boxes.is_empty() {
@@ -76,7 +94,7 @@ impl TrackedMark {
         if tw < 12 || th < 12 {
             return None;
         }
-        let base = search_base(tw, th);
+        let base = if registered { 3 } else { search_base(tw, th) };
         // Crops of each sampled frame in a box: (frame, where the mark would be were it
         // centred in its box, how far off it may be).
         let mut crops: Vec<(&Frame, (isize, isize), usize)> = vec![];
@@ -98,6 +116,7 @@ impl TrackedMark {
             typical_match: 0.0,
             confident: false,
             subpixel: false,
+            edges: vec![],
         };
         // First from the tight boxes alone (their mark is about where its box is), then every
         // crop lined up on what that learned, and again.
@@ -112,8 +131,8 @@ impl TrackedMark {
         } else {
             crops.iter().map(|c| (c.0, as_float(c.1))).collect()
         };
-        for _ in 0..4 {
-            mark.learn(&lined, w, h);
+        for _ in 0..if registered { 2 } else { 4 } {
+            mark.learn(&lined, w, h, registered);
             lined = crops
                 .iter()
                 .map(|c| {
@@ -125,7 +144,10 @@ impl TrackedMark {
                 })
                 .collect();
         }
-        mark.learn(&lined, w, h);
+        mark.learn(&lined, w, h, registered);
+        if registered {
+            mark.edges = mark.edge_samples(w);
+        }
         // How well lined-up crops match, and whether undoing takes the mark out of them. Learn
         // at whole pixels first: that is the reliable alignment under compression noise. Then
         // compare whole- and sub-pixel undoing and use the finer placement only when it really
@@ -135,7 +157,7 @@ impl TrackedMark {
         let mut before = 0f64;
         for &(f, o) in &lined {
             let nearest = (o.0.round() as isize, o.1.round() as isize);
-            let seen = mark.score(&detail_of(f), w, nearest);
+            let seen = mark.score_at(f, nearest);
             matches.push(seen);
             before += f64::from(seen.max(0.0));
         }
@@ -155,16 +177,27 @@ impl TrackedMark {
                 let nearest = (o.0.round() as isize, o.1.round() as isize);
                 let mut g = (*f).clone();
                 mark.undo(&mut g, o);
-                total += f64::from(mark.score(&detail_of(&g), w, nearest).max(0.0));
+                let remaining = mark.score_at(&g, nearest);
+                total += f64::from(if registered {
+                    remaining.abs()
+                } else {
+                    remaining.max(0.)
+                });
             }
             total
         };
-        let after_whole = residual(false);
         let after_sub = residual(true);
-        let (after, subpixel) = if after_sub < after_whole * 0.9 {
+        let (after, subpixel) = if registered {
+            // Even small fractional shifts of a sharp stroke leave opposite
+            // light and dark outlines when the template is snapped to pixels.
             (after_sub, true)
         } else {
-            (after_whole, false)
+            let after_whole = residual(false);
+            if after_sub < after_whole * 0.9 {
+                (after_sub, true)
+            } else {
+                (after_whole, false)
+            }
         };
         mark.subpixel = subpixel;
         let mut sorted = mark.alpha.clone();
@@ -172,6 +205,7 @@ impl TrackedMark {
         let p90 = sorted[sorted.len() * 9 / 10];
         let p99 = sorted[sorted.len() * 99 / 100];
         mark.confident = mark.typical_match > 0.0
+            && (!registered || (mark.typical_match >= 0.25 && p99 < OPAQUE))
             && p99 >= 0.12
             && p90 < OPAQUE
             && before > 0.0
@@ -179,8 +213,8 @@ impl TrackedMark {
         Some(mark)
     }
 
-    /// Learn opacity and colour from the crops at `offsets`.
-    fn learn(&mut self, crops: &[(&Frame, (f32, f32))], w: usize, h: usize) {
+    /// Learn opacity and colour from loose tracked boxes.
+    fn learn_box(&mut self, crops: &[(&Frame, (f32, f32))], w: usize, h: usize) -> Vec<f32> {
         let (tw, th) = (self.tw, self.th);
         let n = crops.len() as f32;
         let mut sum = vec![0f32; tw * th];
@@ -224,7 +258,7 @@ impl TrackedMark {
         // The scene's own spread and average: the pixels that vary most are the mark-free ones.
         let mut by_spread: Vec<usize> = (0..tw * th).filter(|&j| cnt[j] >= n * 0.8).collect();
         if by_spread.len() < 16 {
-            return;
+            return vec![0.; tw * th];
         }
         by_spread.sort_by(|&a, &b| spread[b].total_cmp(&spread[a]));
         let top = &by_spread[..(by_spread.len() / 5).max(8)];
@@ -237,7 +271,7 @@ impl TrackedMark {
                 / top.len() as f32
         });
         if scene_spread < 4.0 {
-            return;
+            return vec![0.; tw * th];
         }
         let by_spread_alpha: Vec<f32> = spread
             .iter()
@@ -324,7 +358,81 @@ impl TrackedMark {
                 settled[ty * tw + tx] = if v[4] < FLOOR { 0.0 } else { v[4] };
             }
         }
-        self.alpha = settled;
+        settled
+    }
+
+    /// Aligned lettering can move between a dark interior and a bright sky.
+    /// Use nearby opposite pixels across each stroke as a background estimate.
+    /// Use the median implied opacity across independent views to reject
+    /// scene edges. White is 235 in the video range.
+    fn strokes(&self, crops: &[(&Frame, (f32, f32))], w: usize, h: usize) -> Vec<f32> {
+        let d = (self.th / 8).clamp(3, 18);
+        const LIMIT: usize = 32;
+        let mut samples = vec![[0u8; LIMIT]; self.tw * self.th];
+        let mut counts = vec![0u8; self.tw * self.th];
+        let n = crops.len().min(LIMIT);
+        for i in 0..n {
+            let (f, (x0, y0)) = crops[i * crops.len() / n];
+            for ty in 0..self.th {
+                let y = (y0.round() as isize + ty as isize) as usize;
+                if y < d || y >= h - d {
+                    continue;
+                }
+                for tx in 0..self.tw {
+                    let x = (x0.round() as isize + tx as isize) as usize;
+                    if x < d || x >= w - d {
+                        continue;
+                    }
+                    let p = y * w + x;
+                    // A single spacing can put the opposite pixel on the
+                    // next letter. Use a range of spacings, ignoring a lone
+                    // unusually dark pair (common on textured surfaces).
+                    let (mut first, mut bg) = (255u8, 255u8);
+                    for r in [d / 2, d, d * 3 / 2, d * 2, d * 3] {
+                        if x < r || y < r || x >= w - r || y >= h - r {
+                            continue;
+                        }
+                        for off in [r, r * w, r * (w - 1), r * (w + 1)] {
+                            let v = f.y[p - off].max(f.y[p + off]);
+                            bg = bg.min(first.max(v));
+                            first = first.min(v);
+                        }
+                    }
+                    if bg < 211 {
+                        let j = ty * self.tw + tx;
+                        samples[j][counts[j] as usize] =
+                            (u16::from(f.y[p].saturating_sub(bg)) * 255 / u16::from(235 - bg))
+                                .min(242) as u8;
+                        counts[j] += 1;
+                    }
+                }
+            }
+        }
+        samples
+            .iter_mut()
+            .zip(counts)
+            .map(|(values, count)| {
+                let len = count as usize;
+                if len * 2 < n {
+                    return 0.;
+                }
+                let a = *values[..len].select_nth_unstable(len / 2).1;
+                if a < 17 {
+                    0.
+                } else {
+                    f32::from(a) / 255.
+                }
+            })
+            .collect()
+    }
+
+    fn learn(&mut self, crops: &[(&Frame, (f32, f32))], w: usize, h: usize, registered: bool) {
+        let (tw, th) = (self.tw, self.th);
+        self.alpha = if registered {
+            self.strokes(crops, w, h)
+        } else {
+            self.learn_box(crops, w, h)
+        };
         // Its fine detail, to line frames up on.
         let g = Gray {
             w: tw,
@@ -339,6 +447,13 @@ impl TrackedMark {
             .filter(|&j| d[j].abs() >= cut)
             .map(|j| (j % tw, j / tw, d[j]))
             .collect();
+        if registered && self.detail.len() > 1200 {
+            // Spread the registration work across the whole template. This
+            // limits the search cost only. The undo uses the full-resolution mask.
+            self.detail = (0..1200)
+                .map(|i| self.detail[i * self.detail.len() / 1200])
+                .collect();
+        }
     }
 
     /// How well `detail` (a frame's, `w` wide) matches the mark's with its top-left at `o`:
@@ -360,6 +475,13 @@ impl TrackedMark {
             return 0.0;
         }
         sxy / (sxx * syy).sqrt()
+    }
+
+    // The score at one pose only needs the crop and its detail halo, even
+    // when the containing frame is 4K.
+    fn score_at(&self, f: &Frame, at: (isize, isize)) -> f32 {
+        self.locate_parts(f, at, 0)
+            .map_or(0., |(_, score, _, _, _)| score)
     }
 
     /// The integer search's pieces, kept for sub-pixel refinement: best absolute top-left, its
@@ -396,6 +518,10 @@ impl TrackedMark {
             g.px[y * cw..(y + 1) * cw].copy_from_slice(&f.y[row..row + cw]);
         }
         let d = detail_gray(&g);
+        if search == 0 {
+            let score = self.score(&d, cw, (at.0 - x0, at.1 - y0));
+            return Some((at, score, d, cw, (x0, y0)));
+        }
         let mut best = ((at.0, at.1), f32::MIN);
         // Every other place first, then around the best.
         for dy in (-s..=s).step_by(2) {
@@ -471,6 +597,91 @@ impl TrackedMark {
         top * (1.0 - fy) + bottom * fy
     }
 
+    /// Anti-aliased letter edges can leave light and dark fringes in flat
+    /// areas after video compression. Find independent samples beyond the
+    /// ink and its one-pixel edge, once per template. These samples are
+    /// never themselves adjusted, so the pass is order-independent.
+    fn edge_samples(&self, stride: usize) -> Vec<Edge> {
+        let (w, h) = (self.tw, self.th);
+        let mut adjacent = vec![0_f32; w * h];
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let i = y * w + x;
+                adjacent[i] = [i, i - 1, i + 1, i - w, i + w]
+                    .into_iter()
+                    .map(|j| self.alpha[j])
+                    .fold(0., f32::max);
+            }
+        }
+        let mut out = vec![];
+        let reach = (h / 5).clamp(6, 24);
+        for (p, &v) in adjacent.iter().enumerate() {
+            if v < 0.09 {
+                continue;
+            }
+            let (x, y) = (p % w, p / w);
+            let mut edge = Edge {
+                pixel: (y * stride + x) as u32,
+                free: [0; 8],
+                count: 0,
+            };
+            for (dx, dy) in [
+                (-1, -1),
+                (-1, 0),
+                (-1, 1),
+                (0, -1),
+                (0, 1),
+                (1, -1),
+                (1, 0),
+                (1, 1),
+            ] {
+                for r in 2..=reach as isize {
+                    let (a, b) = (x as isize + dx * r, y as isize + dy * r);
+                    if a < 1 || b < 1 || a >= w as isize - 1 || b >= h as isize - 1 {
+                        break;
+                    }
+                    let (a, b) = (a as usize, b as usize);
+                    if adjacent[b * w + a] == 0. {
+                        edge.free[edge.count as usize] = (b * stride + a) as u32;
+                        edge.count += 1;
+                        break;
+                    }
+                }
+            }
+            if edge.count >= 5 {
+                out.push(edge);
+            }
+        }
+        out
+    }
+
+    fn limit_fringes(&self, f: &mut Frame, (x, y): (f32, f32)) {
+        if self.edges.is_empty() || x < 0. || y < 0. {
+            return;
+        }
+        let (x, y) = (x.round() as usize, y.round() as usize);
+        if x + self.tw > f.w || y + self.th > f.h {
+            return;
+        }
+        let origin = y * f.w + x;
+        for edge in &self.edges {
+            let mut values = [0u8; 8];
+            let len = edge.count as usize;
+            for (v, &index) in values[..len].iter_mut().zip(&edge.free) {
+                *v = f.y[origin + index as usize];
+            }
+            values[..len].sort_unstable();
+            // Do not smooth competing colours or impose a flat patch on
+            // textured detail. Only limit outliers when the samples agree.
+            let trim = len / 6;
+            let (lo, hi) = (values[trim], values[len - 1 - trim]);
+            if hi - lo <= 12 {
+                let v = &mut f.y[origin + edge.pixel as usize];
+                *v = (*v).clamp(lo, hi);
+            }
+        }
+    }
+
     /// Undo the mark in `f` with its top-left at sub-pixel offset `o`.
     fn undo(&self, f: &mut Frame, o: (f32, f32)) {
         let (w, h) = (f.w, f.h);
@@ -491,6 +702,7 @@ impl TrackedMark {
                     .clamp(0.0, 255.0) as u8;
             }
         }
+        self.limit_fringes(f, o);
         // Chroma at half size: each pair's opacity is its 2×2 luma pixels' average, sampled at
         // the same sub-pixel place rather than snapped to the nearest whole pixel.
         let cx0 = (x0 & !1).max(0);
@@ -545,7 +757,14 @@ impl TrackedMark {
     /// Take the mark out of `f`, looked for around its hand box `bbox`. False (and `f` left as
     /// it is) when the mark isn't clearly there.
     pub fn apply(&self, f: &mut Frame, bbox: Rect) -> bool {
-        let base = search_base(self.tw, self.th);
+        self.apply_near(f, bbox, search_base(self.tw, self.th))
+    }
+
+    pub(crate) fn apply_strokes(&self, f: &mut Frame, bbox: Rect) -> bool {
+        self.apply_near(f, bbox, (self.th / 11).clamp(6, 14))
+    }
+
+    fn apply_near(&self, f: &mut Frame, bbox: Rect, base: usize) -> bool {
         let search = slack(bbox, self.tw, self.th) + base;
         let at = centred(bbox, self.tw, self.th);
         let Some((o, sc)) = (if self.subpixel {
@@ -636,15 +855,6 @@ fn slack(b: Rect, tw: usize, th: usize) -> usize {
     ((b.2 - b.0).saturating_sub(tw) / 2).max((b.3 - b.1).saturating_sub(th) / 2)
 }
 
-/// A frame's fine luma detail: each pixel less the average around it.
-fn detail_of(f: &Frame) -> Vec<f32> {
-    detail_gray(&Gray {
-        w: f.w,
-        h: f.h,
-        px: f.y.clone(),
-    })
-}
-
 fn detail_gray(g: &Gray) -> Vec<f32> {
     let (w, h) = (g.w, g.h);
     let r = DETAIL_R;
@@ -697,6 +907,7 @@ mod tests {
             typical_match: 1.0,
             confident: true,
             subpixel: true,
+            edges: vec![],
         };
         let (w, h) = (24, 16);
         let mut f = Frame {

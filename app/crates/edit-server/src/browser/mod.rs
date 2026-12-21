@@ -214,6 +214,16 @@ pub fn open(browsers: &Arc<Browsers>, opening: &Opening) -> Result<Page, OpenErr
 }
 
 impl Page {
+    /// Closing a CPU page or one whose browser already exited cannot
+    /// free a hardware encoder slot.
+    pub(crate) fn holds_gpu_slot(&self) -> bool {
+        let held = match self {
+            Self::Chrome(page) => &page.held,
+            Self::WebKit(page) => &page.held,
+        };
+        held.lock().as_ref().is_some_and(|(_, gpu)| gpu.is_some())
+    }
+
     pub fn call(&self, method: &str, params: Value, wait: Duration) -> Result<Value, String> {
         match self {
             Self::Chrome(page) => page.call(method, params, wait),

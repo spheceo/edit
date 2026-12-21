@@ -23,6 +23,7 @@ struct Cue {
     pub ink: Yuv,
     pub probe: Vec<usize>,
     pub white: bool,
+    plain: bool,
     pub strength: usize,
 }
 fn quantile(v: &mut [u8]) -> u8 {
@@ -30,7 +31,75 @@ fn quantile(v: &mut [u8]) -> u8 {
     *v.select_nth_unstable(n / 2).1
 }
 impl Cue {
+    // A pointed line may have a soft glow and no dark border. Require
+    // narrow strokes with repeated gaps, one tight colour cluster and a
+    // second frame voting for the same shape. Uniform boards fail here.
+    fn pointed(f: &Frame, area: Rect) -> Option<Self> {
+        let (l, t, r, b) = area;
+        let mut pts: [Vec<usize>; 6] = Default::default();
+        for y in (t..b).step_by(2) {
+            for x in (l..r).step_by(2) {
+                let i = y * f.w + x;
+                let [a, u, v] = yuv(f, i);
+                if a > 214 || u.abs_diff(128).max(v.abs_diff(128)) > 50 {
+                    let c = glyph::color(f, x, y);
+                    if c != 0 {
+                        pts[c].push(i);
+                    }
+                }
+            }
+        }
+        let (class, mut points) = pts.into_iter().enumerate().max_by_key(|(_, p)| p.len())?;
+        if points.len() < 40 {
+            return None;
+        }
+        let ink = std::array::from_fn(|i| {
+            quantile(&mut points.iter().map(|&p| yuv(f, p)[i]).collect::<Vec<_>>())
+        });
+        points.retain(|&p| {
+            yuv(f, p)
+                .into_iter()
+                .zip(ink)
+                .all(|(a, b)| a.abs_diff(b) < 13)
+        });
+        let rect = patch::bounds(&points, f.w)?;
+        let (w, h) = (rect.2 - rect.0, rect.3 - rect.1);
+        if w < h * 3
+            || h < (f.h / 80).max(4)
+            || h > f.h / 7
+            || points.len() * 7 > w * h
+            || points.len() * 48 < w * h
+        {
+            return None;
+        }
+        let mut edges = 0;
+        for a in points.windows(2) {
+            if a[1] > a[0] + 2 {
+                edges += 1;
+            }
+        }
+        if edges < 2 * h {
+            return None;
+        }
+        let probe = points
+            .iter()
+            .step_by(points.len().div_ceil(200))
+            .copied()
+            .collect();
+        Some(Self {
+            rect,
+            ink,
+            probe,
+            white: class == 1,
+            strength: points.len(),
+            plain: true,
+        })
+    }
     fn find(f: &Frame, guide: Option<Rect>, exclude: &[Rect]) -> Option<Self> {
+        if let Some(cue) = guide.and_then(|a| Self::pointed(f, a)) {
+            return Some(cue);
+        }
+
         let rows = glyph::rows(f, guide, exclude);
         let Row {
             mut rect,
@@ -86,11 +155,15 @@ impl Cue {
             ink: med,
             probe,
             white: class == 1,
+            plain: false,
             strength: hits,
         })
     }
     fn like(&self, [y, u, v]: Yuv) -> bool {
         let [c, d, e] = self.ink;
+        if self.plain {
+            return y.abs_diff(c) < 23 && u.abs_diff(d).max(v.abs_diff(e)) < 22;
+        }
         if self.white {
             y > 141 && u.abs_diff(128).max(v.abs_diff(128)) <= 36
         } else {
@@ -101,7 +174,8 @@ impl Cue {
         self.probe
             .iter()
             .filter(|&&p| {
-                self.like(yuv(f, p)) && (!self.white || glyph::contrast(f, p % f.w, p / f.w, 1))
+                self.like(yuv(f, p))
+                    && (self.plain || !self.white || glyph::contrast(f, p % f.w, p / f.w, 1))
             })
             .count()
             * 100
@@ -144,7 +218,8 @@ fn static_ink(samples: &[Frame], cue: &Cue, plate: Option<&Plate>) -> Option<Pat
             if opaque
                 || (x - l).min(r - x - 1).min(y - t).min(b - y - 1) < border
                 || (cue.like(yuv(f, p))
-                    && (plate.is_some()
+                    && (cue.plain
+                        || plate.is_some()
                         || (x >= (f.h / 230).max(2) * 5
                             && x + (f.h / 230).max(2) * 5 < f.w
                             && glyph::contrast(f, x, y, 1))))
@@ -153,7 +228,9 @@ fn static_ink(samples: &[Frame], cue: &Cue, plate: Option<&Plate>) -> Option<Pat
             }
         }
     }
-    let d = if opaque {
+    let d = if cue.plain {
+        (f.h / 55).max(4)
+    } else if opaque {
         (f.h / 300).max(3)
     } else if b - t > f.h / 12 {
         (f.h / 400).max(2)
@@ -171,19 +248,31 @@ impl Captions {
         guides: &[Guide],
         duration: f64,
         regions: &mut Vec<Region>,
+        strict: bool,
     ) -> Result<Self, String> {
         let mut out = Self::default();
         // Guides add independent rows. A left-aligned translation must not
         // replace the regular captions above it or extend into the next cue.
         let tracks = guides
             .iter()
-            .filter(|g| g.kind == Target::Subtitle)
+            .enumerate()
+            .filter(|(_, g)| g.kind == Target::Subtitle)
             .map(Some)
             .chain([None]);
         for (track, guide) in tracks.enumerate() {
             let first = out.entries.len();
-            out.scan(shot, exclude, guide, duration, track, regions)?;
-            if guide.is_some() && out.entries.len() == first {
+            out.scan(
+                shot,
+                exclude,
+                guide.map(|(_, g)| g),
+                duration,
+                track,
+                regions,
+            )?;
+            for region in regions.iter_mut().rev().take(out.entries.len() - first) {
+                region.guide = guide.map(|(index, _)| index);
+            }
+            if strict && guide.is_some() && out.entries.len() == first {
                 return Err("Couldn't verify any lettering inside the timed subtitle guide".into());
             }
         }
@@ -220,7 +309,7 @@ impl Captions {
             {
                 j += 1;
             }
-            if j - i < 2 && (cue.white || cue.strength < 260) && guide.is_none() {
+            if j - i < 2 && (cue.plain || ((cue.white || cue.strength < 260) && guide.is_none())) {
                 i += 1;
                 continue;
             }
@@ -264,7 +353,7 @@ impl Captions {
                         && p.rect.1 + pad <= cue.rect.1
                         && p.rect.3 >= cue.rect.3 + pad)
             });
-            let fixed = cue.white || backing.is_some();
+            let fixed = cue.plain || cue.white || backing.is_some();
             if cue.white
                 && backing.is_none()
                 && guide.is_none()
@@ -310,6 +399,7 @@ impl Captions {
             };
             regions.push(Region {
                 kind: "subtitle",
+                guide: None,
                 method,
                 bounds,
                 span: [
@@ -329,18 +419,28 @@ impl Captions {
         }
         Ok(())
     }
-    pub fn apply(&mut self, f: &mut Frame) -> Result<Vec<Rect>, String> {
+    pub fn apply(
+        &mut self,
+        f: &mut Frame,
+        offset: usize,
+        policy: &mut Option<&mut crate::Repair>,
+    ) -> Result<Vec<Rect>, String> {
         let at = f.pts.seconds();
         let mut choices = self
             .entries
             .iter_mut()
-            .filter(|e| at >= e.span[0] && at < e.span[1])
-            .map(|e| (e.cue.score(f), e))
+            .enumerate()
+            .filter(|(i, e)| {
+                at >= e.span[0]
+                    && at < e.span[1]
+                    && policy.as_ref().is_none_or(|p| p.automatic(offset + *i, at))
+            })
+            .map(|(i, e)| (e.cue.score(f), i, e))
             .collect::<Vec<_>>();
-        choices.sort_unstable_by_key(|(score, e)| (e.track, std::cmp::Reverse(*score)));
+        choices.sort_unstable_by_key(|(score, _, e)| (e.track, std::cmp::Reverse(*score)));
         let mut placed = Vec::new();
         let mut plates = Vec::new();
-        for (score, e) in choices {
+        for (score, index, e) in choices {
             if placed
                 .iter()
                 .any(|&(track, rect)| track == e.track || crate::mask::overlaps(rect, e.cue.rect))
@@ -363,6 +463,9 @@ impl Captions {
                 .repair(f, e.search, e.cue.ink, (score >= 85).then_some(e.cue.rect))
             {
                 continue;
+            }
+            if let Some(p) = policy.as_mut() {
+                p.applied(offset + index);
             }
             placed.push((e.track, e.cue.rect));
         }

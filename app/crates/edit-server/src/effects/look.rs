@@ -85,6 +85,30 @@ impl Looks {
         self.freed.notify_all();
     }
 
+    /// An encoder only needs one slot. Recycle the oldest unused GPU
+    /// preview, leaving active draws and all other cached pages alone.
+    pub(crate) fn release_gpu_page(&self) {
+        self.close_one_free(|slot| slot.page.as_ref().is_some_and(Page::holds_gpu_slot));
+    }
+
+    fn close_one_free(&self, eligible: impl Fn(&Slot) -> bool) {
+        let closed = {
+            let mut kept = self.kept.lock();
+            let Some(i) = kept
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| !slot.busy && eligible(slot))
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(i, _)| i)
+            else {
+                return;
+            };
+            kept.swap_remove(i)
+        };
+        drop(closed);
+        self.freed.notify_all();
+    }
+
     /// Those nobody has used for five minutes.
     pub fn close_idle(&self) {
         let closed: Vec<Slot> = {
@@ -915,6 +939,29 @@ pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_encoder_can_reclaim_only_one_unused_gpu_preview() {
+        let looks = Looks {
+            most: 4,
+            ..Looks::default()
+        };
+        looks.take("drawing");
+        for name in ["cpu", "oldest", "recent"] {
+            looks.take(name);
+            looks.give_back(name, None, None, false, 640, 360, 0.);
+        }
+        // No real browser (or GPU lease) in this test.
+        looks.release_gpu_page();
+        assert_eq!(looks.count(), 4);
+        looks.close_one_free(|slot| slot.owner != "cpu");
+        let kept = looks.kept.lock();
+        assert_eq!(
+            kept.iter().map(|s| s.owner.as_str()).collect::<Vec<_>>(),
+            ["drawing", "cpu", "recent"]
+        );
+        assert!(kept.iter().any(|slot| slot.owner == "drawing" && slot.busy));
+    }
 
     #[test]
     fn the_clear_picture_is_a_png() {

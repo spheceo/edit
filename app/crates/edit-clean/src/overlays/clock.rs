@@ -54,11 +54,26 @@ pub(super) struct Camera {
     header: Vec<u8>,
     bottom: Vec<Rect>,
     pub top: Option<Patch>,
+    anchors: Vec<usize>,
 }
 
-// AXON prints the date and time above its device ID. Split the rows before
-// growing the mask. Require both a wide line of close-set white strokes and
-// some changing digits, so a stationary device label alone isn't a clock.
+// Count registered bright strokes beside darker pixels. A bright sky or a
+// blurred transition should not match merely because the row got brighter.
+fn hits(f: &Frame, anchors: &[usize]) -> usize {
+    let d = (f.h / 240).max(2);
+    anchors
+        .iter()
+        .filter(|&&p| {
+            ink(f, p)
+                && [p - d, p + d, p - d * f.w, p + d * f.w]
+                    .iter()
+                    .any(|&q| f.y[p].saturating_sub(f.y[q]) > 45)
+        })
+        .count()
+}
+
+// AXON places a unit ID below the date. Other cameras put the ID beside
+// the time. Separate those fields before looking for changing digits.
 fn timestamp(shot: &[Frame]) -> Option<Vec<usize>> {
     let (w, h) = (shot[0].w, shot[0].h);
     let points = stable(shot, (w / 2, 0, w, h / 7));
@@ -66,12 +81,24 @@ fn timestamp(shot: &[Frame]) -> Option<Vec<usize>> {
     for &i in &points {
         rows[i / w] += 1;
     }
-    let dense = |&n: &usize| n >= (w / 90).max(4);
-    let start = rows.iter().position(dense)?;
-    let height = rows[start..].iter().take_while(|&n| dense(n)).count();
-    if height < (h / 90).max(4) || height > h / 18 {
-        return None;
-    }
+    // A flare behind the clock can join both lines or add a few dense
+    // pixels above them. Measure the line against its own peak.
+    let threshold = (w / 90).max(4).max(*rows.iter().max()? / 4);
+    let mut start = 0;
+    let height = loop {
+        start += rows.get(start..)?.iter().position(|&n| n >= threshold)?;
+        let h1 = rows[start..]
+            .iter()
+            .take_while(|&&n| n >= threshold)
+            .count();
+        if h1 >= (h / 90).max(4) {
+            if h1 > h / 18 {
+                return None;
+            }
+            break h1;
+        }
+        start += h1;
+    };
     let mut strokes = points
         .into_iter()
         .filter(|p| (start..start + height).contains(&(p / w)))
@@ -80,34 +107,55 @@ fn timestamp(shot: &[Frame]) -> Option<Vec<usize>> {
     if r - l < w / 8 || strokes.len() < w / 2 {
         return None;
     }
-    let mut changed = 0;
-    let mut last_digit = l;
+    // A device number is a long, separate field. A shorter UTC offset
+    // after a normal space belongs to the time. Split independently of
+    // motion because the unit itself can change during a cut.
     let mut columns = vec![false; w];
     for &p in &strokes {
         columns[p % w] = true;
-        if shot.iter().any(|f| f.y[p] < 110) {
-            changed += 1;
-            last_digit = last_digit.max(p % w);
-        }
     }
-    // Some cameras place the unit ID beside the clock on one banner.
-    // Stop at the wide field separator after the ticking seconds. A
-    // regular space before a timezone belongs to the timestamp.
-    let mut prev = last_digit;
-    for (x, &ink) in columns.iter().enumerate().take(r).skip(last_digit + 1) {
-        if !ink {
+    let mut prev = l;
+    for (x, &marked) in columns.iter().enumerate().take(r).skip(l + 1) {
+        if !marked {
             continue;
         }
-        if (x - prev) * 2 >= height * 3 {
+        let gap = x - prev;
+        if prev - l >= w / 8
+            && (2 * gap >= 3 * height || (5 * gap >= 4 * height && r - x >= 6 * height))
+        {
             strokes.retain(|p| p % w < x);
             break;
         }
         prev = x;
     }
+    // A missing or partially obscured banner must not count as all the
+    // digits ticking at once, or turn static text into a working clock.
+    let visible: Vec<_> = shot
+        .iter()
+        .filter(|f| 5 * hits(f, &strokes) >= 4 * strokes.len())
+        .collect();
+    if visible.len() < 2 {
+        return None;
+    }
+    let changed = strokes
+        .iter()
+        .filter(|&&p| visible.iter().any(|f| f.y[p] < 110))
+        .count();
     (changed >= height && changed * 3 < strokes.len()).then_some(strokes)
 }
 
 impl Camera {
+    // Repeated edges in a short shot can join a changing caption to
+    // the stationary camera readout. Classifying the union as a publisher
+    // logo would hide half the line from the subtitle detector.
+    pub fn includes_readout(&self, (x, y, r, b): Rect) -> bool {
+        r - x >= 4 * (b - y)
+            && self.bottom.iter().any(|&(l, t, right, foot)| {
+                2 * right.min(r).saturating_sub(l.max(x)) >= right - l
+                    && 2 * foot.min(b).saturating_sub(t.max(y)) >= foot - t
+            })
+    }
+
     pub fn clear_bottom(&self) -> bool {
         self.bottom.is_empty()
     }
@@ -126,6 +174,7 @@ impl Camera {
         if remove_timestamp {
             camera.top = timestamp(shot).and_then(|mut points| {
                 let (l, t, r, b) = patch::bounds(&points, w)?;
+                camera.anchors.clone_from(&points);
                 // Include all positions taken by changing seconds. Keep the
                 // vertical limits on the first line and skip coloured emblems.
                 for y in t..b {
@@ -146,7 +195,7 @@ impl Camera {
         }
         camera
     }
-    pub fn save(&mut self, f: &Frame) -> Vec<(usize, u8, u8)> {
+    pub fn save(&mut self, f: &Frame) -> Vec<(usize, u8, [u8; 2])> {
         // The feather around an otherwise valid guide can cross into the
         // header. Restore both planes before any explicit timestamp repair.
         let n = f.h.div_ceil(12) * f.w;
@@ -158,25 +207,56 @@ impl Camera {
             for y in t..b {
                 for x in l..r {
                     let p = y * f.w + x;
-                    if ink(f, p) || [p - 1, p + 1, p - f.w, p + f.w].iter().any(|&q| ink(f, q)) {
-                        out.push((p, f.y[p], f.uv[(y / 2) * f.w + x]));
+                    if ink(f, p)
+                        || (x > 0 && ink(f, p - 1))
+                        || (x + 1 < f.w && ink(f, p + 1))
+                        || (y > 0 && ink(f, p - f.w))
+                        || (y + 1 < f.h && ink(f, p + f.w))
+                    {
+                        let c = (y / 2) * f.w + (x & !1);
+                        out.push((p, f.y[p], [f.uv[c], f.uv[c + 1]]));
                     }
                 }
             }
         }
         out
     }
-    pub fn restore(&mut self, f: &mut Frame, points: &[(usize, u8, u8)]) -> Result<(), String> {
+    pub fn restore(
+        &mut self,
+        f: &mut Frame,
+        points: &[(usize, u8, [u8; 2])],
+        explicit: Option<&mut crate::Repair>,
+    ) -> Result<bool, String> {
         let n = self.header.len() / 3;
         f.y[..2 * n].copy_from_slice(&self.header[..2 * n]);
         f.uv[..n].copy_from_slice(&self.header[2 * n..]);
+        if let Some(repair) = explicit {
+            // A manually drawn fill can target the upper left. Guard the
+            // camera clock and ID even if the box's feather overlaps them.
+            if repair.has_explicit() {
+                repair.explicit(f);
+                let left = (f.w / 2) & !1;
+                for (plane, saved) in [
+                    (&mut f.y[..2 * n], &self.header[..2 * n]),
+                    (&mut f.uv[..n], &self.header[2 * n..]),
+                ] {
+                    for (row, before) in plane.chunks_exact_mut(f.w).zip(saved.chunks_exact(f.w)) {
+                        row[left..].copy_from_slice(&before[left..]);
+                    }
+                }
+            }
+        }
         for &(p, y, c) in points {
             f.y[p] = y;
-            f.uv[(p / f.w / 2) * f.w + p % f.w] = c;
+            let i = (p / f.w / 2) * f.w + ((p % f.w) & !1);
+            f.uv[i..i + 2].copy_from_slice(&c);
         }
         if let Some(top) = &mut self.top {
-            top.apply(f)?;
+            if 3 * hits(f, &self.anchors) >= self.anchors.len() {
+                top.apply(f)?;
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
 }

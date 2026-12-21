@@ -26,7 +26,7 @@ pub fn detect(path: &Path, cancel: &AtomicBool) -> Result<Detection, String> {
     let rate = (24.0 / info.duration).min(info.fps);
     run_with_cancel(Some(cancel), || {
         let mut samples = Vec::with_capacity(24);
-        stream_nv12_sampled(path, w, h, rate, Some(cancel), |_, frame, _| {
+        stream_nv12_sampled(path, w, h, rate, Some(cancel), |_, frame| {
             samples.push(frame);
             samples.len() < 24
         })?;

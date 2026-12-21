@@ -1,13 +1,14 @@
-//! A non-generative short preview. Learn repeated publisher ink from sparse
-//! source keyframes, then check it against this excerpt. The render uses the
-//! excerpt's NV12 samples. No OCR, model or online calls.
-//! Timed guides are excerpt-relative. They narrow what to measure, never
-//! authorize wiping the camera clock or filling a whole search box.
+//! Fit the same mathematical repair to a preview or a window of a long recording.
+//! Use independent source keyframes for the publisher ink, then measure the
+//! actual shot. Test the ink again at render time, including at scene changes.
+//! A guide bounds the search and never authorizes erasing a rectangle.
 
 mod alpha;
 mod band;
 mod captions;
 mod clock;
+mod drift;
+mod faint;
 mod glyph;
 mod logos;
 mod motion;
@@ -16,6 +17,7 @@ mod plate;
 mod texture;
 
 use crate::{mask::Rect, Frame};
+pub use logos::Reference;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc};
 
@@ -37,7 +39,7 @@ pub struct Guide {
 }
 
 impl Guide {
-    fn rect(&self, w: usize, h: usize) -> Rect {
+    pub(crate) fn rect(&self, w: usize, h: usize) -> Rect {
         let [l, t, r, b] = self.bounds;
         (
             (l * w as f64).floor() as usize,
@@ -60,7 +62,18 @@ impl Options {
         if duration <= 0. || !duration.is_finite() || duration > 30.2 || self.guides.len() > 8 {
             return Err("Use a short excerpt and at most eight timed overlay guides".into());
         }
-        for g in &self.guides {
+        self.validate_source(duration)
+    }
+
+    /// Production guides use source seconds and are clipped to each analysis
+    /// window. A long source need not fit the preview duration limit.
+    pub fn validate_source(&self, duration: f64) -> Result<(), String> {
+        if !duration.is_finite() || duration <= 0. || self.guides.len() > 128 {
+            return Err(
+                "Use a positive source duration and at most 128 timed overlay guides".into(),
+            );
+        }
+        for (i, g) in self.guides.iter().enumerate() {
             let [l, t, r, b] = g.bounds;
             if !g.bounds.iter().all(|x| (0.0..=1.0).contains(x))
                 || l >= r
@@ -73,7 +86,17 @@ impl Options {
                 || g.end > duration + 1e-6
                 || g.start >= g.end
             {
-                return Err("Use normalized left, top, right, bottom bounds and increasing seconds within this excerpt".into());
+                return Err("Use normalized left, top, right, bottom bounds and increasing seconds within the video".into());
+            }
+            if g.kind == Target::Logo
+                && self.guides[..i].iter().any(|other| {
+                    other.kind == Target::Logo
+                        && other.start < g.end
+                        && g.start < other.end
+                        && crate::mask::overlaps(g.rect(1920, 1080), other.rect(1920, 1080))
+                })
+            {
+                return Err("Combine overlapping logo guides for the same time range".into());
             }
             if clock::protected(g.rect(1920, 1080), (1920, 1080)) {
                 return Err("Camera information is protected. Only the separate timestamp option can request a clock repair.".into());
@@ -89,6 +112,8 @@ pub struct Region {
     pub method: &'static str,
     pub bounds: Rect,
     pub span: [f64; 2],
+    #[serde(skip)]
+    pub(crate) guide: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -98,6 +123,8 @@ pub struct Plan {
     captions: captions::Captions,
     logos: Vec<logos::Logo>,
     motion: Option<motion::Motion>,
+    drift: Option<drift::Track>,
+    faint: Option<faint::Track>,
     pub regions: Vec<Region>,
 }
 
@@ -115,6 +142,13 @@ pub struct Window {
 pub struct Picture {
     frame: Frame,
     nearby: Vec<Arc<motion::View>>,
+}
+
+impl Picture {
+    /// Padding supplies motion context but is neither emitted nor repaired.
+    pub fn original(self) -> Frame {
+        self.frame
+    }
 }
 
 impl Window {
@@ -170,7 +204,35 @@ impl Plan {
         options: &Options,
     ) -> Result<Self, String> {
         options.validate(duration)?;
-        let refs = reference.unwrap_or(shot);
+        Self::analyze(
+            reference.map(Reference::new).as_ref(),
+            shot,
+            duration,
+            options,
+            true,
+        )
+    }
+
+    /// A guide or a camera clock can span many scenes. A window with no
+    /// verified ink stays unchanged. Never relax the evidence threshold.
+    pub fn fit_window(
+        reference: Option<&Reference<'_>>,
+        shot: &[Frame],
+        duration: f64,
+        options: &Options,
+    ) -> Result<Self, String> {
+        options.validate_source(duration)?;
+        Self::analyze(reference, shot, duration, options, false)
+    }
+
+    fn analyze(
+        reference: Option<&Reference<'_>>,
+        shot: &[Frame],
+        duration: f64,
+        options: &Options,
+        strict: bool,
+    ) -> Result<Self, String> {
+        let refs = reference.map_or(shot, |r| &*r.frames);
         let f = shot.first().ok_or("No overlay samples")?;
         let (w, h) = (f.w, f.h);
         if !(96..=4096).contains(&w)
@@ -189,22 +251,29 @@ impl Plan {
             return Err("Overlay analysis needs ordered, matching NV12 samples".into());
         }
         let camera = clock::Camera::find(shot, options.remove_timestamp);
-        if options.remove_timestamp && camera.top.is_none() {
+        if strict && options.remove_timestamp && camera.top.is_none() {
             return Err("Couldn't isolate a top-right camera timestamp".into());
         }
-        let logos = logos::locate(reference, shot, &options.guides, duration)?;
+        let logos = logos::locate(reference, shot, &options.guides, &camera, duration, strict)?;
         let mut regions = logos
             .iter()
             .map(|l| Region {
                 kind: "logo",
+                guide: l.guide,
                 method: l.method(),
                 bounds: l.rect,
                 span: l.span,
             })
             .collect::<Vec<_>>();
         let exclude = logos.iter().map(|m| m.rect).collect::<Vec<_>>();
-        let captions =
-            captions::Captions::fit(shot, &exclude, &options.guides, duration, &mut regions)?;
+        let captions = captions::Captions::fit(
+            shot,
+            &exclude,
+            &options.guides,
+            duration,
+            &mut regions,
+            strict,
+        )?;
         let motion = if let ([logo], [region]) = (logos.as_slice(), regions.as_mut_slice()) {
             if camera.clear_bottom() && options.guides.is_empty() {
                 logo.block().map(|rect| {
@@ -217,9 +286,18 @@ impl Plan {
         } else {
             None
         };
+        // An unrelated caption guide must not disable moving logos. The
+        // tracker excludes the regions that have already been identified.
+        let drift = drift::Track::fit(shot, duration, &mut regions);
+        let faint = if drift.is_none() && camera.top.is_none() {
+            faint::Track::fit(shot, duration, &mut regions)
+        } else {
+            None
+        };
         if let Some(p) = &camera.top {
             regions.push(Region {
                 kind: "timestamp",
+                guide: None,
                 method: "strokes",
                 bounds: p.rect,
                 span: [0., duration],
@@ -229,16 +307,50 @@ impl Plan {
             size: (w, h),
             logos,
             motion,
+            drift,
+            faint,
             camera,
             captions,
             regions,
         })
     }
+    /// For explicit boxes on tiny clips where no automatic analysis is possible.
+    pub fn empty(size: (usize, usize)) -> Self {
+        Self {
+            size,
+            camera: clock::Camera::default(),
+            captions: captions::Captions::default(),
+            logos: vec![],
+            motion: None,
+            drift: None,
+            faint: None,
+            regions: vec![],
+        }
+    }
+
+    // Fixed marks occupy the first slots in the render plan. A slot can
+    // occur on either side of a cutaway, with no mark in between. Report
+    // each run independently without allocating a second render mask.
+    pub(crate) fn measured_regions(&self) -> impl Iterator<Item = Region> + '_ {
+        self.regions.iter().enumerate().flat_map(|(index, region)| {
+            let spans = self
+                .logos
+                .get(index)
+                .map_or(std::slice::from_ref(&region.span), |logo| {
+                    logo.appearances.as_slice()
+                });
+            spans.iter().map(move |&span| Region {
+                span,
+                ..region.clone()
+            })
+        })
+    }
+
     pub fn window(&self, fps: f64) -> Window {
         let rect = self.motion.as_ref().map(|m| m.rect);
         let (w, h) = self.size;
         // Cap the extra full-resolution buffers at 32 MiB even on 4K video.
-        let max = (32 * 1024 * 1024 / (w * h * 3 / 2)).min(7);
+        let max = (32 * 1024 * 1024 / (w * h * 3 / 2).max(1)).min(7);
         let radius = if rect.is_some() {
             ((fps * 0.23).round() as usize).min(max)
         } else {
@@ -253,25 +365,65 @@ impl Plan {
         }
     }
     pub fn repair(&mut self, mut input: Picture) -> Result<Frame, String> {
-        self.apply_with(&mut input.frame, &input.nearby)?;
+        self.apply_with(&mut input.frame, &input.nearby, None)?;
+        Ok(input.frame)
+    }
+    pub fn repair_selected(
+        &mut self,
+        mut input: Picture,
+        policy: &mut crate::Repair,
+    ) -> Result<Frame, String> {
+        let source_pts = input.frame.pts;
+        input.frame.pts = crate::Time {
+            value: ((source_pts.seconds() - policy.start()) * 1_000_000.).round() as i64,
+            scale: 1_000_000,
+        };
+        self.apply_with(&mut input.frame, &input.nearby, Some(policy))?;
+        input.frame.pts = source_pts;
         Ok(input.frame)
     }
     pub fn apply(&mut self, f: &mut Frame) -> Result<(), String> {
-        self.apply_with(f, &[])
+        self.apply_with(f, &[], None)
     }
-    fn apply_with(&mut self, f: &mut Frame, nearby: &[Arc<motion::View>]) -> Result<(), String> {
+    fn apply_with(
+        &mut self,
+        f: &mut Frame,
+        nearby: &[Arc<motion::View>],
+        mut policy: Option<&mut crate::Repair>,
+    ) -> Result<(), String> {
         if !valid(f, self.size) || f.pts.scale <= 0 {
             return Err("Invalid overlay frame".into());
         }
         let protected = self.camera.save(f);
-        let plates = self.captions.apply(f)?;
-        for logo in &mut self.logos {
-            logo.apply(f, &plates, self.motion.as_ref(), nearby)?;
+        let plates = self.captions.apply(f, self.logos.len(), &mut policy)?;
+        for (index, logo) in self.logos.iter_mut().enumerate() {
+            if policy
+                .as_ref()
+                .is_some_and(|p| !p.automatic(index, f.pts.seconds()))
+            {
+                continue;
+            }
+            if logo.apply(f, &plates, self.motion.as_ref(), nearby)? {
+                if let Some(p) = &mut policy {
+                    p.applied(index);
+                }
+            }
+        }
+        if let Some(track) = &self.drift {
+            track.apply(f, &self.regions, &mut policy);
         }
         for rect in plates {
             texture::apply(f, rect, true, |_, _| true);
         }
-        self.camera.restore(f, &protected)
+        if self.camera.restore(f, &protected, policy.as_deref_mut())? {
+            if let Some(p) = &mut policy {
+                p.applied(self.regions.len() - 1);
+            }
+        }
+        if let Some(faint) = &mut self.faint {
+            faint.apply(f, &self.regions, &mut policy)?;
+        }
+        Ok(())
     }
 }
 

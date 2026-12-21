@@ -255,6 +255,54 @@ fn the_camera_number_next_to_a_ticking_clock_is_a_separate_field() {
 }
 
 #[test]
+fn a_caption_across_a_bottom_camera_readout_is_not_one_large_publisher_mark() {
+    let mut shot = frames();
+    for f in &mut shot {
+        paint(f, (404, 332, 640, 360), [31, 128, 128]);
+        for x in (448..626).step_by(5) {
+            paint(f, (x, 344, x + 2, 352), [235, 128, 128]);
+        }
+    }
+    let camera = clock::Camera::find(&shot, false);
+    assert!(camera.includes_readout((385, 322, 636, 359)));
+    assert!(!camera.includes_readout((466, 289, 610, 324)));
+    assert!(!camera.includes_readout((411, 296, 505, 355)));
+}
+
+#[test]
+fn a_cut_can_interrupt_a_ticking_banner_and_change_the_camera_id() {
+    let mut shot = frames();
+    for (n, f) in shot.iter_mut().enumerate() {
+        paint(f, (318, 2, 636, 56), [31, 128, 128]);
+        if n == 4 || n == 5 {
+            continue;
+        }
+        // A narrow space, then a new device on the second shot.
+        for x in (338..514).step_by(6).chain((524..626).step_by(6)) {
+            let moving = (498..514).contains(&x) && n % 2 != 0;
+            let new_id = x >= 524 && n >= 6;
+            let at = x + usize::from(moving || new_id) * 2;
+            paint(f, (at, 12, at + 2, 22), [235, 128, 128]);
+        }
+    }
+    let opt = Options {
+        remove_timestamp: true,
+        ..Options::default()
+    };
+    let mut plan = Plan::fit(None, &shot, 3., &opt).unwrap();
+    let mut after = shot[7].clone();
+    plan.apply(&mut after).unwrap();
+    assert_eq!(after.y[15 * 640 + 338], 31);
+    assert_eq!(after.y[15 * 640 + 526], 235);
+    let mut blank = shot[4].clone();
+    // An unrelated flash underneath a missing banner stays intact.
+    paint(&mut blank, (349, 11, 356, 23), [231, 128, 128]);
+    let original = blank.y[..60 * 640].to_vec();
+    plan.apply(&mut blank).unwrap();
+    assert_eq!(blank.y[..60 * 640], original);
+}
+
+#[test]
 fn reject_invalid_media_or_guides_including_attempts_to_change_the_camera_stamp() {
     let mut frames = frames();
     let opts = Options::default();
@@ -552,4 +600,304 @@ fn edges_repeated_in_the_same_place_with_opposite_contrast_do_not_form_one_logo(
     let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
     assert!(plan.regions.is_empty());
     unchanged(&mut plan, &shot[4]);
+}
+
+#[test]
+fn a_dim_moving_surface_can_anchor_a_coloured_mark_but_a_static_or_bright_one_cannot() {
+    // A passing flashlight on the same dark surface. A fitted tint should
+    // leave both the dark background and the moving patch of light visible.
+    let shots: Vec<_> = (0..30)
+        .map(|i| {
+            let mut f = frame(i, 35);
+            let lit = i % 3 == 0;
+            if lit {
+                paint(&mut f, (208, 222, 278, 268), [75, 128, 128]);
+            }
+            for x in (170..322).step_by(10) {
+                let surface = f.y[242 * 640 + x];
+                let y = (surface as f32 * 0.70 + 65.) as u8;
+                paint(&mut f, (x, 226, x + 6, 264), [y, 155, 145]);
+            }
+            f
+        })
+        .collect();
+    let rect = (164, 222, 334, 268);
+    let mut layer = alpha::Layer::on_shadows(&shots, rect).unwrap();
+    let mut lit = shots[0].clone();
+    let mut dark = shots[1].clone();
+    layer.apply(&mut lit);
+    layer.apply(&mut dark);
+    let p = 244 * 640 + 242;
+    assert!(dark.y[p].abs_diff(35) < 5, "{}", dark.y[p]);
+    assert!(lit.y[p].abs_diff(75) < 8, "{}", lit.y[p]);
+    assert!(dark.uv[122 * 640 + 242].abs_diff(128) < 4);
+    let still = vec![shots[0].clone(); 30];
+    let mut p = Plan::fit(None, &still, 5., &Options::default()).unwrap();
+    unchanged(&mut p, &still[0]);
+    let bright = vec![frame(0, 195); 30];
+    assert!(alpha::Layer::on_shadows(&bright, rect).is_none());
+}
+
+#[test]
+fn verification_never_reports_a_logo_found_only_beyond_the_cut() {
+    let mut marked = frames();
+    for f in &mut marked {
+        stripes(f, [225, 128, 128]);
+    }
+    let mut sequence = marked.clone();
+    for (i, f) in sequence.iter_mut().enumerate().take(12).skip(6) {
+        *f = frame(i as i64, 92);
+    }
+    let source = Reference::new(marked.as_slice());
+    let plan = Plan::fit_window(Some(&source), &sequence, 3., &Options::default()).unwrap();
+    let mut detections = vec![];
+    crate::detect::record(&mut detections, &plan, 20., [21., 21.8]);
+    assert!(detections.is_empty());
+    crate::detect::record(&mut detections, &plan, 20., [20., 23.]);
+    assert_eq!(detections.len(), 1);
+    let spans = &detections[0].spans;
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].start, 20.);
+    assert!((20.8..21.).contains(&spans[0].end));
+    assert!((21.8..22.).contains(&spans[1].start));
+    assert_eq!(spans[1].end, 23.);
+}
+
+#[test]
+fn recording_windows_out_of_order_keeps_earlier_and_disjoint_appearances() {
+    let mut plan = Plan::empty((640, 360));
+    let mut detected = vec![];
+    plan.regions.push(Region {
+        kind: "logo",
+        method: "strokes",
+        bounds: (24, 260, 136, 308),
+        span: [0., 10.],
+        guide: None,
+    });
+    for t in [80., 0., 10.] {
+        crate::detect::record(&mut detected, &plan, t, [t, t + 10.]);
+    }
+    assert_eq!(detected.len(), 1);
+    let spans = &detected[0].spans;
+    assert_eq!(spans.len(), 2);
+    assert_eq!((spans[0].start, spans[0].end), (80., 90.));
+    assert_eq!((spans[1].start, spans[1].end), (0., 20.));
+}
+
+#[test]
+fn a_timed_search_in_a_later_window_only_repairs_source_frames_in_the_guide() {
+    let mut samples = frames();
+    for f in &mut samples {
+        caption(f, 160, 480, 272, [193, 40, 155]);
+    }
+    let ask = crate::RemoveOptions {
+        guides: vec![Guide {
+            kind: Target::Subtitle,
+            bounds: [0.2, 0.7, 0.8, 0.85],
+            start: 121.,
+            end: 122.,
+        }],
+        only: vec!["boxes".into()],
+        ..Default::default()
+    };
+    let (selected, methods) = ask.resolve(&[], (640, 360)).unwrap();
+    let searches = crate::Searches::new(&ask, &selected, 120., 123.);
+    let mut plan = Plan::fit_window(None, &samples, 3., &searches.options).unwrap();
+    let mut repair = crate::Repair::new(
+        120.,
+        123.,
+        &plan.regions,
+        &searches,
+        &selected,
+        &methods,
+        &[],
+        ask.smooth,
+    );
+    for (i, original) in samples.into_iter().enumerate() {
+        let mut frame = original.clone();
+        frame.pts.value += 720;
+        let expected_pts = frame.pts.value;
+        let out = plan
+            .repair_selected(
+                Picture {
+                    frame,
+                    nearby: vec![],
+                },
+                &mut repair,
+            )
+            .unwrap();
+        assert_eq!(out.pts.value, expected_pts);
+        if (6..12).contains(&i) {
+            assert!(out.y[285 * 640 + 162].abs_diff(original.y[0]) < 6);
+        } else {
+            assert!(out.y == original.y && out.uv == original.uv);
+        }
+    }
+    assert!(repair.stats.verified.contains(&1));
+    assert_eq!(repair.stats.math, 6);
+}
+
+#[test]
+fn explicit_boxes_can_reach_the_left_corner_but_never_the_camera_clock() {
+    let mut frame = frame(0, 51);
+    paint(&mut frame, (22, 18, 50, 34), [222, 141, 143]);
+    paint(&mut frame, (474, 18, 502, 34), [222, 141, 143]);
+    let mut plan = Plan::empty((frame.w, frame.h));
+    let ask = crate::RemoveOptions {
+        method: crate::Method::Smooth,
+        custom_regions: [20., 472.]
+            .map(|l| crate::CustomRegion {
+                bbox: [l, 16., l + 32., 38.],
+                start: None,
+                end: None,
+                method: None,
+                id: None,
+                subs: false,
+                track: false,
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let (selected, methods) = ask.resolve(&[], (640, 360)).unwrap();
+    let searches = crate::Searches::new(&ask, &selected, 0., 3.);
+    let mut repair = crate::Repair::new(
+        0.,
+        3.,
+        &plan.regions,
+        &searches,
+        &selected,
+        &methods,
+        &[],
+        ask.smooth,
+    );
+    let out = plan
+        .repair_selected(
+            Picture {
+                frame,
+                nearby: vec![],
+            },
+            &mut repair,
+        )
+        .unwrap();
+    assert!(out.y[26 * 640 + 33] < 100);
+    assert_eq!(out.y[26 * 640 + 482], 222);
+    assert_eq!(out.uv[13 * 640 + 482], 141);
+}
+
+#[test]
+fn reusing_source_evidence_does_not_reuse_the_shots_decision() {
+    let mut marked = frames();
+    for f in &mut marked {
+        stripes(f, [225, 128, 128]);
+    }
+    let source = Reference::new(marked.as_slice());
+    let first = Plan::fit_window(Some(&source), &marked, 3., &Options::default()).unwrap();
+    assert!(first.regions.iter().any(|r| r.kind == "logo"));
+    let plain = frames();
+    let mut cut = Plan::fit_window(Some(&source), &plain, 3., &Options::default()).unwrap();
+    assert!(cut.regions.is_empty());
+    unchanged(&mut cut, &plain[4]);
+    let mut resumed = Plan::fit_window(Some(&source), &marked, 3., &Options::default()).unwrap();
+    let mut preview = Plan::fit(Some(&marked), &marked, 3., &Options::default()).unwrap();
+    for original in &marked {
+        let mut a = original.clone();
+        let mut b = original.clone();
+        resumed.apply(&mut a).unwrap();
+        preview.apply(&mut b).unwrap();
+        assert!(a.y == b.y && a.uv == b.uv);
+    }
+}
+
+#[test]
+fn a_change_in_opacity_keeps_the_same_logo_but_a_separate_review_span() {
+    let mut plan = Plan::empty((640, 360));
+    plan.regions.push(Region {
+        kind: "logo",
+        method: "motion-fill",
+        bounds: (10, 215, 115, 320),
+        span: [0., 1.],
+        guide: None,
+    });
+    let mut detections = vec![];
+    crate::detect::record(&mut detections, &plan, 0., [0., 1.]);
+    plan.regions[0].method = "strokes";
+    crate::detect::record(&mut detections, &plan, 1., [1., 2.]);
+    assert_eq!(detections.len(), 1);
+    let spans = &detections[0].spans;
+    assert_eq!(spans.len(), 2);
+    assert!(spans[0].opaque);
+    assert!(!spans[1].opaque);
+}
+
+#[test]
+fn a_slate_without_the_logo_cannot_cut_holes_in_its_white_strokes() {
+    let mut shot = frames();
+    for f in &mut shot {
+        stripes(f, [108, 190, 68]);
+        paint(f, (74, 248, 98, 261), [234, 128, 128]);
+    }
+    // In the source-wide sample a grey end slate resembles the coloured
+    // stroke's luma but has none of the taller, white part of the same mark.
+    let mut reference = shot.clone();
+    for (i, f) in reference.iter_mut().enumerate().skip(14) {
+        *f = frame(i as i64, 108);
+    }
+    let mut plan = Plan::fit(Some(&reference), &shot, 3., &Options::default()).unwrap();
+    assert_eq!(plan.regions[0].method, "strokes");
+    let mut cleaned = shot[8].clone();
+    plan.apply(&mut cleaned).unwrap();
+    assert_eq!(cleaned.y[251 * 640 + 86], 122);
+    unchanged(&mut plan, &reference[16]);
+}
+
+fn faint_header(moving: bool) -> Vec<Frame> {
+    (0..30)
+        .map(|i| {
+            let y = 55 + ((i * 11) % 100) as u8;
+            let mut f = frame(i, y);
+            let left = 360 + if moving { 2 * i as usize } else { 0 };
+            let pale = y + ((235 - y) as f32 * 0.12).round() as u8;
+            for x in (left..left + 104).step_by(8) {
+                paint(&mut f, (x, 26, x + 4, 40), [y + 2, 128, 137]);
+                paint(&mut f, (x, 60, x + 4, 78), [pale, 128, 128]);
+            }
+            caption(&mut f, 540, 624, 6, [230, 128, 128]);
+            f
+        })
+        .collect()
+}
+
+#[test]
+fn faint_moving_ink_on_an_obscured_header_never_erases_a_visible_clock() {
+    let shot = faint_header(true);
+    let mut plan = Plan::fit(None, &shot, 5., &Options::default()).unwrap();
+    assert!(plan.faint.is_some());
+    for (i, source) in shot.iter().enumerate() {
+        let mut cleaned = source.clone();
+        plan.apply(&mut cleaned).unwrap();
+        let p = 68 * 640 + 360 + 2 * i + 2;
+        assert!(cleaned.y[p].abs_diff(source.y[0]) <= 2, "sample {i}");
+        for y in 0..100 {
+            let clock = y * 640 + 530..(y + 1) * 640;
+            assert_eq!(cleaned.y[clock.clone()], source.y[clock]);
+        }
+    }
+    unchanged(&mut plan, &frame(7, 94));
+    // A cut to a similar line pattern without the coloured word.
+    let mut monochrome = shot[7].clone();
+    monochrome.uv.fill(128);
+    unchanged(&mut plan, &monochrome);
+    let mut visible = shot[7].clone();
+    caption(&mut visible, 394, 498, 22, [235, 128, 128]);
+    unchanged(&mut plan, &visible);
+    let mut chroma = shot[7].clone();
+    let value = chroma.y[0];
+    paint(&mut chroma, (396, 32, 400, 38), [value, 128, 212]);
+    unchanged(&mut plan, &chroma);
+}
+
+#[test]
+fn faint_stationary_header_is_protected() {
+    let shot = faint_header(false);
+    assert!(faint::Track::fit(&shot, 5., &mut vec![]).is_none());
 }

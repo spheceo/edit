@@ -1175,6 +1175,10 @@ async fn footage_is_detected_cleaned_adopted_and_verified() {
     assert_eq!(items[0]["height"], 240);
     assert!((items[0]["duration"].as_f64().unwrap() - 3.0).abs() < 0.2);
     assert!(items[0]["detections"].is_array());
+    let played = items[0]["playedRanges"].as_array().unwrap();
+    assert_eq!(played.len(), 1);
+    assert_eq!(played[0][0].as_f64(), Some(0.0));
+    assert!((played[0][1].as_f64().unwrap() - 3.0).abs() < 0.2);
     let job = client
         .app
         .jobs
@@ -1238,8 +1242,7 @@ async fn footage_is_detected_cleaned_adopted_and_verified() {
     assert_eq!(verified["cleanedMediaId"], json!(cleaned));
     assert!(Path::new(verified["sheet"].as_str().unwrap()).is_file());
 
-    // Asked again in the background (`/clean/start`): it answers at once with its ticket, reuses what's made, and
-    // the newest copy replaces the last.
+    // An identical background request keeps the same master without moving any clips.
     let started = client
         .post(
             &format!("{base}/start"),
@@ -1261,6 +1264,8 @@ async fn footage_is_detected_cleaned_adopted_and_verified() {
     let items = finished["args"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 1, "{finished}");
     let newest = items[0]["cleanedMediaId"].as_str().unwrap();
+    assert_eq!(newest, cleaned);
+    assert_eq!(items[0]["clipsUpdated"], 0);
     assert!(
         items[0]["chunksReused"].as_u64().unwrap() >= 1,
         "{finished}"
@@ -1272,8 +1277,36 @@ async fn footage_is_detected_cleaned_adopted_and_verified() {
         .iter()
         .filter(|one| one["cleaned_from"] == json!(original))
         .collect();
-    assert_eq!(copies.len(), 1, "the obsolete copy is dropped: {copies:?}");
+    assert_eq!(
+        copies.len(),
+        1,
+        "the clean was needlessly duplicated: {copies:?}"
+    );
     assert_eq!(copies[0]["id"], json!(newest));
+
+    // A receipt must never claim a missing local master is ready to play.
+    // Reassemble its surviving chunks and move only the picture again.
+    std::fs::remove_file(path).unwrap();
+    let rebuilt = client
+        .post(
+            &format!("{base}/remove"),
+            json!({ "media": original, "encoder": "sw-x264" }),
+        )
+        .await;
+    assert_eq!(rebuilt.status, StatusCode::OK, "{}", rebuilt.text());
+    let item = rebuilt.json()["items"][0].clone();
+    assert_ne!(item["cleanedMediaId"], json!(newest));
+    assert_eq!(item["clipsUpdated"], 1);
+    assert_eq!(item["chunksReused"], item["chunksTotal"]);
+    let project = self::project(&client, &id).await;
+    let restored = project["media"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == item["cleanedMediaId"])
+        .unwrap();
+    assert!(Path::new(restored["path"].as_str().unwrap()).is_file());
+    assert!(file.is_file());
 }
 
 // ── Smooth slow motion ──

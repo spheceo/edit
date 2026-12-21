@@ -15,10 +15,10 @@ use std::path::Path;
 use edit_clean::remove::plan::CHUNK_VERSION;
 
 /// The version and the removal code it was pinned with.
-const PINNED: (u32, &str) = (13, "dfd9ac7062bc4888");
+const PINNED: (u32, &str) = (14, "ba2118426775b035");
 
-/// What makes a chunk's frames: every source of edit-clean but detection, and the engine's chunk
-/// making (`clean_chunk` onwards in its clean.rs; detection and planning come before it).
+/// Window fitting and detection now decide which pixels every frame can
+/// change, even if a cached region's outer bounds haven't changed.
 fn removal_code() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
@@ -28,7 +28,9 @@ fn removal_code() -> Vec<(String, String)> {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.file_name().is_some_and(|n| n != "detect.rs") {
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && path.file_name().is_some_and(|n| n != "tests.rs")
+            {
                 files.push(path);
             }
         }
@@ -38,15 +40,18 @@ fn removal_code() -> Vec<(String, String)> {
         .iter()
         .map(|path| (relative(root, path), std::fs::read_to_string(path).unwrap()))
         .collect();
-    let engine = std::fs::read_to_string(root.join("../edit-engine/src/clean.rs")).unwrap();
-    let from = engine
-        .find("\nfn clean_chunk(")
-        .expect("the engine's clean_chunk");
-    out.push(("edit-engine/src/clean.rs".into(), engine[from..].to_owned()));
-    out.push((
-        "edit-engine/src/master_encode.rs".into(),
-        std::fs::read_to_string(root.join("../edit-engine/src/master_encode.rs")).unwrap(),
-    ));
+    for source in [
+        "clean.rs",
+        "clean/analysis.rs",
+        "clean/overlays.rs",
+        "master_encode.rs",
+    ] {
+        let name = format!("edit-engine/src/{source}");
+        out.push((
+            name.clone(),
+            std::fs::read_to_string(root.join("..").join(name)).unwrap(),
+        ));
+    }
     out
 }
 

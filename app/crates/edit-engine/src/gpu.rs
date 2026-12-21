@@ -319,6 +319,12 @@ fn held() -> Vec<String> {
     names
 }
 
+/// A full session budget is temporary. A disabled or unavailable encoder
+/// should go directly to software instead of waiting on a slot.
+pub(crate) fn budget_full() -> bool {
+    nvenc() && held().len() >= cap()
+}
+
 fn claim(label: &str, over: bool) -> Option<Slot> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let limit = cap();

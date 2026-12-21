@@ -4519,7 +4519,7 @@
   },
   {
     "name": "clean_detect",
-    "description": "Detect burned-in subtitles, channel logos, and watermarks in the project's footage (or one named media). Returns detection IDs (e.g. logo1, subs1), hashes, boxes, time spans, and any saved removal plan or routing stats.",
+    "description": "Measure burned-in subtitles and publisher marks in the played parts of the project's footage. Unplaced media is checked in full. Returns IDs, hashes, boxes, source time spans, played ranges and saved cleanup settings.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4533,7 +4533,7 @@
         },
         "force": {
           "type": "boolean",
-          "description": "Re-run detection instead of reading cached clean-v2.json."
+          "description": "Rescan the entire original, including unused stretches, ignoring cached detections."
         }
       },
       "required": []
@@ -4576,7 +4576,7 @@
   },
   {
     "name": "clean_footage",
-    "description": "Remove burned-in subtitles, channel labels, and watermarks using edit-clean (authentic bodycam camera stamps like BODYCAM, AXON, timestamps, and GPS are automatically left alone). Defaults to scene-adaptive method 'auto' (pure-math un-blending for cleanly translucent logos, a1-lumen neural inpainting for solid labels, central watermarks, dark/indoor/in-car scenes, and multi-line captions, plus fast texture-preserving fill for thin bright outdoor subtitles). Subsequent calls merge targeted overrides (e.g. ranges: ['subs1@0:48-0:55=smooth'] or ['subs1@0:50-0:55=keep'] or add: [{box:[0.1,0.8,0.9,0.95], from:48, to:55, method:'smooth'}]) and only re-render the single changed chunk from the untouched original. Only what the timeline plays is cleaned; after cutting in more of a footage, call it again (what's already clean is reused). A short clean answers with its results; a long one answers with the job it runs as (carried on through a restart): wait {for: ['clean']} gives its results as it ends. Calling it again while one runs joins it when the ask is the same, else replaces it (its finished chunks reused).",
+    "description": "Remove burned-in subtitles and publisher marks from played footage using local mathematics. Protect camera timestamps, device IDs and GPS by default. Start with auto, then check transitions and moving detail. Use preview_overlays on a short excerpt to verify a missed mark. Give clean_footage a tight guide on the named media in original source seconds. Guides seek visible ink and never erase a whole box. Use a timed keep for false detections. Settings merge on the untouched original and unchanged chunks are reused. After new cuts call again. For a long job wait with clean to get its final results.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4595,10 +4595,9 @@
             "texture",
             "smooth",
             "math",
-            "inpaint",
             "keep"
           ],
-          "description": "Default removal method (default: auto)."
+          "description": "Use auto for verified strokes, inverse blending and motion fill. Smooth and texture explicitly fill a box."
         },
         "only": {
           "type": "array",
@@ -4626,11 +4625,11 @@
           "items": {
             "type": "string"
           },
-          "description": "Time-range overrides like '0:48-0:55=smooth', 'subs1@0:50-0:55=keep', or '1:00-end=inpaint'."
+          "description": "Time-range overrides like '0:48-0:55=smooth', 'subs1@0:50-0:55=keep', or '1:00-end=math'."
         },
         "add": {
           "type": "array",
-          "description": "Manual regions the detector missed: string 'x0,y0,x1,y1[@start-end][=method]' or object {box:[x0,y0,x1,y1], from?, to?, method?, kind?}. Values <= 1.0 are normalized frame shares. Subtitles the detector missed: kind 'subs' (or '=subs' in the string) finds the letters in the box and fills them one by one, as for detected subtitles, instead of filling the whole box.",
+          "description": "Explicit fill boxes. For a missed logo or subtitle prefer guides. string 'x0,y0,x1,y1[@start-end][=method]' or object {box:[x0,y0,x1,y1], from?, to?, method?, kind?}. Values <= 1.0 are normalized frame shares. Subtitles the detector missed: kind 'subs' (or '=subs' in the string) finds the letters in the box and fills them one by one, as for detected subtitles, instead of filling the whole box.",
           "items": {
             "type": [
               "string",
@@ -4640,7 +4639,7 @@
         },
         "subs_expand": {
           "type": "number",
-          "description": "Optional extra outward expansion in source pixels applied to every subtitle span box (default: automatic background-box plate detection)."
+          "description": "Expand the subtitle boxes by this many source pixels for explicit smooth or texture fills. Auto follows the lettering and any measured backing plate."
         },
         "smooth": {
           "type": "object",
@@ -4666,9 +4665,29 @@
             }
           }
         },
-        "model": {
-          "type": "string",
-          "description": "Optional neural model name (a1-lumen) or .aksin file path."
+        "guides": {
+          "type": "array",
+          "description": "For missed marks, name one media item. Use absolute seconds on its original footage, adding the excerpt start to any preview guide times.",
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": { "type": "string", "enum": ["logo", "subtitle"] },
+              "bounds": {
+                "type": "array", "minItems": 4, "maxItems": 4,
+                "items": { "type": "number", "minimum": 0, "maximum": 1 },
+                "description": "Left, top, right, bottom as fractions of the full frame. Keep height within a quarter of the frame."
+              },
+              "start": { "type": "number", "minimum": 0 },
+              "end": { "type": "number", "minimum": 0 }
+            },
+            "required": ["kind", "bounds", "start", "end"],
+            "additionalProperties": false
+          }
+        },
+        "removeTimestamp": {
+          "type": "boolean",
+          "description": "Only when the user explicitly asks to remove the top-right camera clock on this named media. Leave out by default. Set false to restore protection. Never affects camera ID or badge."
         },
         "reset": {
           "type": "boolean",

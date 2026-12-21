@@ -93,7 +93,20 @@ impl Patch {
         })
     }
     pub fn apply(&mut self, f: &mut Frame) -> Result<(), String> {
+        self.apply_at(f, (0, 0))
+    }
+    pub(super) fn apply_at(
+        &mut self,
+        f: &mut Frame,
+        (dx, dy): (isize, isize),
+    ) -> Result<(), String> {
         let (x, y, w, h) = self.brush.crop();
+        let (Some(x), Some(y)) = (x.checked_add_signed(dx), y.checked_add_signed(dy)) else {
+            return Err("Patch outside the picture".into());
+        };
+        if x + w > f.w || y + h > f.h || !(x | y).is_multiple_of(2) {
+            return Err("Patch needs a valid NV12 origin".into());
+        }
         self.data.resize(w * h * 3 / 2, 0);
         let (luma, chroma) = self.data.split_at_mut(w * h);
         for (plane, row, dst) in [(&f.y, y, luma), (&f.uv, y / 2, chroma)] {

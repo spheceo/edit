@@ -32,9 +32,13 @@
 //!
 //! Source files and reusable chunks are pinned through the job and counted
 //! before detection. File-level room checks run again before the encoder.
-//! A project's clean or detection job logs the total Vision refusals across its files.
+//! Detections are local measurements. A partial scan records its source windows,
+//! so a trim into an unexamined part extends the scan before any clip moves.
+//! Keep the cache filename for cloud transfer. Version 3 discards old OCR boxes
+//! and inherits the user's cleanup settings without loading an old model.
 
 pub(crate) mod prepare;
+mod reuse;
 mod room;
 pub(crate) mod watermark;
 
@@ -53,7 +57,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::clean_view::{
-    covers_of, pieces_of, share_of, unseen, views_of, Rect, Unseen, View, WHOLE,
+    covers_of, pieces_of, share_of, unseen, views_of, Rect, Seen, Unseen, View, WHOLE,
 };
 use crate::events::Severity;
 use crate::files::now_ms;
@@ -73,6 +77,7 @@ impl Drop for CancelOnDrop {
 }
 
 const STATE_FILE: &str = "clean-v2.json";
+const SCAN_VERSION: u32 = 3;
 const CHUNKS_DIR: &str = "clean-chunks";
 /// `only`'s manual-regions selector: hand boxes are always added beside selected detections.
 pub const BOXES_SELECTOR: &str = "boxes";
@@ -88,7 +93,7 @@ const SHEET_SIDE: u32 = 320;
 
 /// A removal's options (`CleanRemoveOptions`), as JSON: what's given is kept as given, and saved so.
 pub type Options = Map<String, Value>;
-/// A clean's ask (`CleanProjectArgs`): media, only, keep, method, overrides, ranges, add, smooth, subsExpand, model,
+/// A clean's ask (`CleanProjectArgs`): media, only, keep, method, overrides, ranges, add, smooth, subsExpand, guides, removeTimestamp,
 /// threads, device, encoder, reset, chunkSeconds.
 pub type Args = Map<String, Value>;
 
@@ -195,6 +200,8 @@ pub struct Det {
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct DetSpan {
+    #[serde(default)]
+    pub opaque: bool,
     pub start: f64,
     pub end: f64,
     pub bbox: [f64; 4],
@@ -317,13 +324,18 @@ fn regions(options: &Options) -> Vec<(Region, Value)> {
 /// Why `options`' selectors don't hold against `detections` (`None`: they do), before a clean starts. `boxes` is valid
 /// only in `only` and names every manual region; detection selectors are matched exactly as the engine matches them.
 pub fn selector_refusal(options: &Options, detections: &[Det]) -> Option<String> {
+    if arg_true(options, "reselect") {
+        return selector_shape_refusal(options);
+    }
     let choices = selector_choices(detections);
     let valid = format!(" (valid selectors: {})", choices.join(", "));
     let matches = |selector: &str| detections.iter().any(|one| selector_matches(one, selector));
     for selector in strings(options, "only") {
         if selector.trim().to_lowercase() == BOXES_SELECTOR {
-            if arr(options, "custom_regions").is_empty() {
-                return Some("'boxes' names manual regions, and none were given: add one with --add or --add-file".to_owned());
+            if !has_requests(options)
+                && options.get("remove_timestamp") != Some(&Value::Bool(false))
+            {
+                return Some("'boxes' names manual regions, and none were given: add one with --add, --guide or --add-file".to_owned());
             }
             continue;
         }
@@ -365,6 +377,9 @@ pub fn selector_refusal(options: &Options, detections: &[Det]) -> Option<String>
 
 /// A selector that can't name anything whatever is found ("none", a typo), or `None` (#168).
 pub fn selector_shape_refusal(options: &Options) -> Option<String> {
+    if arg_true(options, "reselect") {
+        return Some("A saved overlay ID changed. Run clean detect again, then use reset with the new selections. Your existing edit hasn't changed.".to_owned());
+    }
     let own: HashSet<String> = regions(options)
         .into_iter()
         .filter_map(|(region, _)| region.id.map(|id| id.trim().to_lowercase()))
@@ -430,6 +445,9 @@ fn joined(a: &[Value], b: &[Value]) -> Value {
 pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
     let mut out = Map::new();
     let reset = arg_true(next, "reset");
+    if !reset && prev.is_some_and(|p| arg_true(p, "reselect")) {
+        out.insert("reselect".into(), json!(true));
+    }
     match prev {
         Some(prev) if !reset => {
             for key in ["only", "keep"] {
@@ -473,13 +491,6 @@ pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
                 out.insert("subs_expand".to_owned(), value.clone());
             }
             out.insert(
-                "model".to_owned(),
-                match next.get("model") {
-                    Some(value) => value.clone(),
-                    None => given(prev, "model").unwrap_or(Value::Null),
-                },
-            );
-            out.insert(
                 "threads".to_owned(),
                 match next.get("threads") {
                     Some(value) => value.clone(),
@@ -520,7 +531,6 @@ pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
             }
             for (from, to) in [
                 ("subsExpand", "subs_expand"),
-                ("model", "model"),
                 ("threads", "threads"),
                 ("device", "device"),
             ] {
@@ -530,7 +540,99 @@ pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
             }
         }
     }
+    let prior = prev.filter(|_| !reset);
+    let mut guides = prior.map_or_else(Vec::new, |p| arr(p, "guides").to_vec());
+    for guide in arr(next, "guides") {
+        if !guides.contains(guide) {
+            guides.push(guide.clone());
+        }
+    }
+    if !guides.is_empty() {
+        out.insert("guides".into(), Value::Array(guides));
+    }
+    if let Some(v) = next
+        .get("removeTimestamp")
+        .or_else(|| prior.and_then(|p| p.get("remove_timestamp")))
+    {
+        out.insert("remove_timestamp".into(), v.clone());
+    }
+    normalize_methods(&mut out);
     out
+}
+
+fn validate_guidance(args: &Args, targets: &[Media]) -> Result<(), String> {
+    if !args.contains_key("guides") && !args.contains_key("removeTimestamp") {
+        return Ok(());
+    }
+    let settings: engine::overlays::Options = serde_json::from_value(json!({
+        "guides": args.get("guides").cloned().unwrap_or_else(|| json!([])),
+        "removeTimestamp": args.get("removeTimestamp").cloned().unwrap_or(json!(false))
+    }))
+    .map_err(|err| format!("Invalid overlay settings. {err}"))?;
+    if settings.guides.is_empty() && !args.contains_key("removeTimestamp") {
+        return Ok(());
+    }
+    let [media] = targets else {
+        return Err("Name one media item for guides or a camera clock change".into());
+    };
+    if arg_str(args, "media").is_none_or(|s| s.trim().is_empty()) {
+        return Err("Name one media item for guides or a camera clock change".into());
+    }
+    settings.validate_source(if media.duration > 0. {
+        media.duration
+    } else {
+        f64::MAX
+    })
+}
+
+/// Migrate the method everywhere it could be saved, including an interrupted
+/// job's per-source settings. Preserve explicit keeps, timing and hand boxes.
+fn normalize_methods(options: &mut Options) {
+    options.remove("model");
+    let upgrade = |v: &mut Value| {
+        if matches!(v.as_str(), Some("inpaint" | "neural")) {
+            *v = json!("auto");
+        }
+    };
+    if let Some(method) = options.get_mut("method") {
+        upgrade(method);
+    }
+    for key in ["overrides", "range_overrides", "custom_regions"] {
+        if let Some(rows) = options.get_mut(key).and_then(Value::as_array_mut) {
+            for row in rows {
+                let method = if key == "overrides" {
+                    row.get_mut(1)
+                } else {
+                    row.get_mut("method")
+                };
+                if let Some(m) = method {
+                    upgrade(m);
+                }
+            }
+        }
+    }
+}
+
+/// A numeric ID or short hash can refer to entirely different ink after
+/// replacing the detector. Retain the old settings for inspection and require
+/// a new selection before changing footage. Kinds and hand boxes still work.
+fn migrate_selectors(options: &mut Options) {
+    let mut names = strings(options, "only");
+    names.extend(strings(options, "keep"));
+    names.extend(overrides(options).into_iter().map(|(s, _)| s));
+    names.extend(
+        range_overrides(options)
+            .into_iter()
+            .filter_map(|r| r.selector),
+    );
+    if names.iter().any(|s| {
+        !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "boxes" | "logo" | "subs" | "text" | "moving_logo"
+        )
+    }) {
+        options.insert("reselect".into(), json!(true));
+    }
 }
 
 /// A follow-up pass's ask: only how its chunks are made.
@@ -551,6 +653,8 @@ fn follow_up(args: &Args) -> Args {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CleanState {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: engine::Coverage,
     pub width: u32,
     pub height: u32,
     pub fps: f64,
@@ -558,8 +662,19 @@ pub struct CleanState {
     pub detections: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Options>,
+    /// A shared recording may appear in several edits. Share measured
+    /// strokes and chunks, never permission to erase a clock in another edit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, Options>,
     #[serde(default, rename = "lastStats", skip_serializing_if = "Option::is_none")]
     pub last_stats: Option<Value>,
+}
+
+impl CleanState {
+    fn settings(&self, project: &str) -> Option<&Options> {
+        // Prior releases kept one selection for the recording.
+        self.projects.get(project).or(self.options.as_ref())
+    }
 }
 
 fn state_path(app: &App, source: &str) -> PathBuf {
@@ -569,8 +684,14 @@ fn state_path(app: &App, source: &str) -> PathBuf {
 /// The saved clean of `source` (a file here), or `None`.
 pub fn read_state(app: &App, source: &str) -> Option<CleanState> {
     let text = std::fs::read_to_string(state_path(app, source)).ok()?;
-    let state: CleanState = serde_json::from_str(&text).ok()?;
-    (state.version == 2).then_some(state)
+    let mut state: CleanState = serde_json::from_str(&text).ok()?;
+    for options in state.options.iter_mut().chain(state.projects.values_mut()) {
+        normalize_methods(options);
+        if state.version == 2 {
+            migrate_selectors(options);
+        }
+    }
+    matches!(state.version, 2 | SCAN_VERSION).then_some(state)
 }
 
 pub fn write_state(app: &App, source: &str, state: &CleanState) {
@@ -638,25 +759,89 @@ pub struct Detected {
     pub detections: Vec<Value>,
 }
 
-/// Detects overlays in `path` (blocking): its saved detections unless `force`, else the engine's, saved.
-pub fn detect_file(
+/// The cache can cover a different cut in another project. Only report spans
+/// in this edit, without trimming the cache or changing selector identities.
+/// A forced detection and an unplaced original still examine the whole file.
+fn inspect_file(
     app: &App,
     path: &str,
     force: bool,
     cancel: Option<&AtomicBool>,
+    ranges: Option<&[[f64; 2]]>,
     progress: impl Fn(f64) + Sync,
 ) -> Result<Detected, String> {
-    detect_file_with_refusals(app, path, force, cancel, None, progress)
+    let (mut found, _) = scan_file(app, path, force, cancel, ranges, progress)?;
+    if let Some(ranges) = ranges {
+        found.detections.retain_mut(|item| {
+            let Ok(det) = Det::deserialize(&*item) else {
+                return false;
+            };
+            let spans = intersections(&det, ranges);
+            let Some(mut bounds) = spans.first().map(|s| s.bbox) else {
+                return false;
+            };
+            for s in &spans {
+                let [l, t, r, b] = s.bbox;
+                bounds = [
+                    bounds[0].min(l),
+                    bounds[1].min(t),
+                    bounds[2].max(r),
+                    bounds[3].max(b),
+                ];
+            }
+            // Keep the pixel coordinates integral, as in the original detection.
+            let pixels = |b: [f64; 4]| b.map(|x| x as usize);
+            item["bbox"] = json!(pixels(bounds));
+            item["spans"] = Value::Array(
+                spans
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "start": s.start, "end": s.end, "bbox": pixels(s.bbox), "opaque": s.opaque
+                        })
+                    })
+                    .collect(),
+            );
+            true
+        });
+    }
+    Ok(found)
 }
 
-fn detect_file_with_refusals(
+fn intersections(det: &Det, ranges: &[[f64; 2]]) -> Vec<DetSpan> {
+    let mut out = Vec::new();
+    for &[from, to] in ranges {
+        if det.spans.is_empty() && to > from {
+            out.push(DetSpan {
+                opaque: false,
+                start: from,
+                end: to,
+                bbox: det.bbox,
+            });
+        }
+        for span in &det.spans {
+            let (start, end) = (from.max(span.start), to.min(span.end));
+            if end > start {
+                out.push(DetSpan {
+                    start,
+                    end,
+                    ..*span
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+
+fn scan_file(
     app: &App,
     path: &str,
     force: bool,
     cancel: Option<&AtomicBool>,
-    refusals: Option<&mut engine::VisionRefusals>,
+    used: Option<&[[f64; 2]]>,
     progress: impl Fn(f64) + Sync,
-) -> Result<Detected, String> {
+) -> Result<(Detected, Option<engine::Prepared>), String> {
     let scan = app.cleans.scan(state_path(app, path));
     let _guard = loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -666,57 +851,93 @@ fn detect_file_with_refusals(
             break guard;
         }
     };
-    if !force {
-        if let Some(cached) = read_state(app, path) {
-            return Ok(Detected {
+    let mut existing = read_state(app, path);
+    let previous = existing
+        .as_ref()
+        .filter(|state| !force && state.version == SCAN_VERSION);
+    if let Some(cached) =
+        previous.filter(|s| engine::Prepared::covered(&s.coverage, s.fps, s.duration, used))
+    {
+        return Ok((
+            Detected {
                 width: cached.width,
                 height: cached.height,
                 fps: cached.fps,
                 duration: cached.duration,
-                detections: cached.detections,
-            });
-        }
+                detections: cached.detections.clone(),
+            },
+            None,
+        ));
     }
-    let out = edit_engine::util::catch("detecting overlays", || {
-        if let Some(refusals) = refusals {
-            engine::detect_video_counting_refusals(Path::new(path), cancel, progress, refusals)
-        } else {
-            engine::detect_video(Path::new(path), cancel, progress)
-        }
+    let previous = previous.and_then(|state| {
+        Some((
+            serde_json::from_value(Value::Array(state.detections.clone())).ok()?,
+            state.coverage.clone()?,
+        ))
+    });
+    let (out, prepared, coverage) = edit_engine::util::catch("detecting overlays", || {
+        engine::detect_ranges(Path::new(path), used, previous, cancel, progress)
     })
     .and_then(|done| done)?;
     let detections = match serde_json::to_value(&out.detections) {
         Ok(Value::Array(all)) => all,
         _ => Vec::new(),
     };
-    let existing = read_state(app, path);
+    // A forced scan starts in source order. A partial scan may originally
+    // have seen the lower-right mark first. Never silently move a keep or
+    // method override onto another mark when the IDs change.
+    if let Some(old) = existing
+        .as_mut()
+        .filter(|s| force && s.version == SCAN_VERSION)
+    {
+        let changed = old.detections.iter().any(|d| {
+            !detections
+                .iter()
+                .any(|found| d["id"] == found["id"] && d["hash"] == found["hash"])
+        });
+        if changed {
+            for settings in old.options.iter_mut().chain(old.projects.values_mut()) {
+                migrate_selectors(settings);
+            }
+        }
+    }
     write_state(
         app,
         path,
         &CleanState {
-            version: 2,
+            version: SCAN_VERSION,
+            coverage,
             width: out.width,
             height: out.height,
             fps: out.fps,
             duration: out.duration,
             detections: detections.clone(),
+            projects: existing
+                .as_ref()
+                .map(|one| one.projects.clone())
+                .unwrap_or_default(),
             options: existing.as_ref().and_then(|one| one.options.clone()),
             last_stats: existing.and_then(|one| one.last_stats),
         },
     );
-    Ok(Detected {
-        width: out.width,
-        height: out.height,
-        fps: out.fps,
-        duration: out.duration,
-        detections,
-    })
+    Ok((
+        Detected {
+            width: out.width,
+            height: out.height,
+            fps: out.fps,
+            duration: out.duration,
+            detections,
+        },
+        Some(prepared),
+    ))
 }
 
 /// How a clean of a file runs beside its options (`cleanFile`'s `extra`).
 #[derive(Default)]
 pub struct CleanExtra<'a> {
+    pub project: Option<&'a str>,
     pub detections: Option<Vec<Value>>,
+    pub prepared: Option<&'a engine::Prepared>,
     pub work_dir: Option<PathBuf>,
     /// What the source is, whichever copy is read (`chunk_dir_of`): its chunks are named by it.
     pub source_id: Option<String>,
@@ -739,22 +960,26 @@ pub fn clean_file(
     extra: CleanExtra<'_>,
     progress: impl Fn(f64, Option<(usize, usize)>) + Sync,
 ) -> Result<CleanOutput, String> {
-    let mut cached = extra
+    let scan = if extra.detections.is_none() {
+        Some(scan_file(
+            app,
+            input,
+            false,
+            extra.cancel,
+            extra.used.as_deref(),
+            |p| progress(p * 0.1, None),
+        )?)
+    } else {
+        None
+    };
+    let cached = extra
         .detections
-        .clone()
-        .or_else(|| read_state(app, input).map(|state| state.detections));
-    let asked = strings(options, "only").len()
-        + strings(options, "keep").len()
-        + overrides(options).len()
-        + range_overrides(options)
-            .iter()
-            .filter(|range| range.selector.is_some())
-            .count()
-        > 0;
-    if cached.is_none() && asked {
-        cached = Some(detect_file(app, input, false, extra.cancel, |_| {})?.detections);
-    }
-    if let Some(found) = &cached {
+        .as_ref()
+        .or_else(|| scan.as_ref().map(|(d, _)| &d.detections));
+    let prepared = extra
+        .prepared
+        .or_else(|| scan.as_ref().and_then(|(_, p)| p.as_ref()));
+    if let Some(found) = cached {
         if let Some(refused) = selector_refusal(options, &dets(found)) {
             return Err(refused);
         }
@@ -767,7 +992,7 @@ pub fn clean_file(
         "input": input,
         "output": output,
         "work_dir": work_dir,
-        "detections": cached.map_or(Value::Null, Value::Array),
+        "detections": cached,
         "options": options,
         "chunk_seconds": extra.chunk_seconds,
     }));
@@ -783,34 +1008,45 @@ pub fn clean_file(
     let request: CleanRequest = serde_json::from_value(Value::Object(request))
         .map_err(|error| format!("clean request: {error}"))?;
     let out = edit_engine::util::catch("cleaning video", || {
-        engine::clean_video(&request, extra.cancel, |at| {
-            progress(at.fraction, Some((at.chunks_done, at.chunks_total)));
+        engine::clean_prepared(&request, prepared, extra.cancel, |at| {
+            if at.waiting_for_encoder {
+                // A cached effect page can outlive the entire hardware wait.
+                // Only release it under actual contention for the first slot.
+                app.effects.looks.release_gpu_page();
+            }
+            progress(
+                at.fraction,
+                (!at.waiting_for_encoder).then_some((at.chunks_done, at.chunks_total)),
+            );
         })
     })
     .and_then(|done| done)?;
-    let before = read_state(app, input);
-    let remembered = if extra.preview {
-        before.and_then(|state| state.options)
-    } else {
-        Some(extra.saved.clone().unwrap_or_else(|| options.clone()))
-    };
-    write_state(
-        app,
-        input,
-        &CleanState {
-            version: 2,
+    if !extra.preview {
+        // A scan can have covered additional windows during encoding. Update
+        // only our settings and stats, leaving that newer measurement intact.
+        let scan = app.cleans.scan(state_path(app, input));
+        let _guard = scan.lock();
+        let mut state = read_state(app, input).unwrap_or_else(|| CleanState {
+            version: SCAN_VERSION,
+            coverage: Some(Vec::new()),
             width: out.width,
             height: out.height,
             fps: out.fps,
             duration: out.duration,
-            detections: match serde_json::to_value(&out.detections) {
-                Ok(Value::Array(all)) => all,
-                _ => Vec::new(),
-            },
-            options: remembered,
-            last_stats: serde_json::to_value(&out.stats).ok(),
-        },
-    );
+            detections: Vec::new(),
+            options: None,
+            projects: BTreeMap::new(),
+            last_stats: None,
+        });
+        let settings = extra.saved.unwrap_or_else(|| options.clone());
+        if let Some(project) = extra.project {
+            state.projects.insert(project.to_owned(), settings);
+        } else {
+            state.options = Some(settings);
+        }
+        state.last_stats = serde_json::to_value(&out.stats).ok();
+        write_state(app, input, &state);
+    }
     Ok(out)
 }
 
@@ -942,10 +1178,10 @@ pub fn verify_files(
     detections: &[Det],
     scan: bool,
     info: Option<(u32, u32, f64)>,
-    within: Option<[f64; 2]>,
+    ranges: Option<&[[f64; 2]]>,
 ) -> Result<Verification, String> {
     let after = if scan {
-        detect_file(app, cleaned, true, None, |_| {})?
+        inspect_file(app, cleaned, true, None, ranges, |_| {})?
     } else {
         let (width, height, duration) = info.ok_or(
             "verifyFiles without a detector scan needs the cleaned copy's size and duration",
@@ -958,7 +1194,27 @@ pub fn verify_files(
             detections: Vec::new(),
         }
     };
-    let times = verification_times(detections, after.duration, within);
+    let times = match ranges {
+        Some(ranges) if !ranges.is_empty() => {
+            // First show a sample from each cut. Use remaining space for
+            // additional examples in those cuts, never an uncleaned stretch.
+            let cuts = ranges
+                .iter()
+                .filter(|r| r[0] < after.duration && r[1] > r[0])
+                .take(4)
+                .map(|&r| verification_times(detections, after.duration, Some(r)))
+                .collect::<Vec<_>>();
+            let times = (0..4)
+                .flat_map(|i| cuts.iter().filter_map(move |c| c.get(i).copied()))
+                .take(4)
+                .collect::<Vec<_>>();
+            if times.is_empty() {
+                return Err("No readable cleaned interval to verify".into());
+            }
+            times
+        }
+        _ => verification_times(detections, after.duration, None),
+    };
     let mut images = Vec::new();
     let mut labels = Vec::new();
     for time in times {
@@ -1022,6 +1278,16 @@ pub fn verify_project_media(
     let targets = target_project_media(&live.project, selector)?;
     let mut out = Vec::new();
     for original in targets {
+        let played = inspection_ranges(&live.project, &original.id, false);
+        if played.as_ref().is_some_and(Vec::is_empty) {
+            if selector.is_some() {
+                return Err(format!(
+                    "{} is completely covered in the edit",
+                    original.name
+                ));
+            }
+            continue;
+        }
         let copy = live
             .project
             .media
@@ -1040,7 +1306,24 @@ pub fn verify_project_media(
         let detections = read_state(app, &before)
             .map(|state| dets(&state.detections))
             .unwrap_or_default();
-        let verified = verify_files(app, &before, &after, &sheet, &detections, true, None, None)?;
+        let ranges = if let Some(played) = &played {
+            if played.iter().any(|[a, b]| !clean_through(copy, *a, *b)) {
+                return Err(format!("{} has new cuts outside the cleaned ranges. Clean this footage again to verify them.", original.name));
+            }
+            Some(played.as_slice())
+        } else {
+            copy.cleaned_ranges.as_deref()
+        };
+        let verified = verify_files(
+            app,
+            &before,
+            &after,
+            &sheet,
+            &detections,
+            true,
+            None,
+            ranges,
+        )?;
         out.push(json!({
             "sheet": verified.sheet,
             "windows": verified.windows,
@@ -1073,12 +1356,9 @@ pub fn preview_project_clean(
         ));
     }
     let input = local_original_path(app, original)?;
-    let options = merge_options(
-        read_state(app, &input)
-            .and_then(|state| state.options)
-            .as_ref(),
-        args,
-    );
+    validate_guidance(args, &targets)?;
+    let state = read_state(app, &input);
+    let options = merge_options(state.as_ref().and_then(|s| s.settings(id)), args);
     let dir = app.store.cache_dir().join("clean-preview").join(id);
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     // Only the newest preview of a footage is kept: nothing else reads them.
@@ -1121,7 +1401,7 @@ pub fn preview_project_clean(
         &detections,
         false,
         Some((cleaned.width, cleaned.height, cleaned.duration)),
-        Some(span),
+        Some(&[span]),
     )?;
     Ok(json!({
         "mediaId": original.id,
@@ -1262,6 +1542,8 @@ pub fn local_original_path(app: &App, media: &Media) -> Result<String, String> {
 pub struct DetectSummary {
     pub media_id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub played_ranges: Vec<[f64; 2]>,
     pub width: u32,
     pub height: u32,
     pub duration: f64,
@@ -1292,7 +1574,6 @@ pub fn detect_project_media(
     let flag = Arc::new(AtomicBool::new(false));
     let run = uuid();
     app.cleans.register(&key, &run, &flag);
-    let mut vision = engine::VisionRefusals::default();
     let result = (|| -> Result<Vec<DetectSummary>, String> {
         let mut out = Vec::new();
         for (at, media) in targets.iter().enumerate() {
@@ -1308,39 +1589,34 @@ pub fn detect_project_media(
             );
             let source = local_original_path(app, media)?;
             let said = Mutex::new(-1_i64);
-            let found = detect_file_with_refusals(
-                app,
-                &source,
-                force,
-                Some(&flag),
-                Some(&mut vision),
-                |fraction| {
-                    let percent =
-                        (((at as f64 + fraction) / count.max(1) as f64) * 100.0).floor() as i64;
-                    let mut last = said.lock();
-                    if percent != *last {
-                        *last = percent;
-                        app.jobs
-                            .patch(&key, obj(json!({"fraction": fraction, "percent": percent})));
-                    }
-                    app.jobs.progressed(&key);
-                },
-            )?;
+            let played_ranges = inspection_ranges(&live.project, &media.id, force);
+            let scope = played_ranges.as_deref();
+            let found = inspect_file(app, &source, force, Some(&flag), scope, |fraction| {
+                let percent =
+                    (((at as f64 + fraction) / count.max(1) as f64) * 100.0).floor() as i64;
+                let mut last = said.lock();
+                if percent != *last {
+                    *last = percent;
+                    app.jobs
+                        .patch(&key, obj(json!({"fraction": fraction, "percent": percent})));
+                }
+                app.jobs.progressed(&key);
+            })?;
             let state = read_state(app, &source);
             out.push(DetectSummary {
                 media_id: media.id.clone(),
+                played_ranges: played_ranges.unwrap_or_default(),
                 name: media.name.clone(),
                 width: found.width,
                 height: found.height,
                 duration: found.duration,
                 detections: found.detections,
-                saved_options: state.as_ref().and_then(|one| one.options.clone()),
+                saved_options: state.as_ref().and_then(|one| one.settings(id)).cloned(),
                 last_stats: state.and_then(|one| one.last_stats),
             });
         }
         Ok(out)
     })();
-    vision.warn(&key);
     app.cleans.unregister(&key, &run);
     match &result {
         Ok(_) => app.jobs.settle_with(
@@ -1372,11 +1648,25 @@ fn ids_of(project: &Project, media: &str) -> HashSet<String> {
     out
 }
 
+/// A named source with no clips can be inspected in full. A clip hidden
+/// entirely beneath another has no frames to scan, even on a long original.
+fn inspection_ranges(project: &Project, media: &str, force: bool) -> Option<Vec<[f64; 2]>> {
+    if force {
+        return None;
+    }
+    let seen = views_of(project, &ids_of(project, media), &covers_of(project));
+    (seen.clips > 0).then(|| visible_ranges(&seen, &[]))
+}
+
 /// The source seconds of `media` (or a cleaned copy of it) the timeline's picture shows, merged and in the order they
 /// first play (#61), then `extra` (what was made from it). Empty when no clip plays it.
 pub fn used_ranges(project: &Project, media: &str, extra: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let covers = covers_of(project);
-    let mut played: Vec<(f64, f64, f64)> = views_of(project, &ids_of(project, media), &covers)
+    let seen = views_of(project, &ids_of(project, media), &covers_of(project));
+    visible_ranges(&seen, extra)
+}
+
+fn visible_ranges(seen: &Seen, extra: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut played: Vec<(f64, f64, f64)> = seen
         .pieces
         .iter()
         .map(|piece| (piece.from, piece.to, piece.at))
@@ -1560,7 +1850,11 @@ pub fn unshown(
             None => kept_regions.push(raw),
         }
     }
-    if left.is_empty() && kept_regions.len() == count {
+    if left.is_empty()
+        && kept_regions.len() == count
+        && arr(options, "guides").is_empty()
+        && !arg_true(options, "remove_timestamp")
+    {
         return options.clone();
     }
     let mut out = options.clone();
@@ -1572,12 +1866,53 @@ pub fn unshown(
     }
     out.insert("keep".to_owned(), json!(keep_all));
     out.insert("custom_regions".to_owned(), Value::Array(kept_regions));
+    if let Some(Value::Array(guides)) = out.get_mut("guides") {
+        guides.retain(|raw| {
+            let Ok(g) = serde_json::from_value::<engine::overlays::Guide>(raw.clone()) else {
+                return true; // Let validation report a malformed request.
+            };
+            if let Some(reason) = unseen(views, g.bounds, g.start, g.end) {
+                notes.push(format!(
+                    "Guided region at {} skipped ({})",
+                    clock(g.start),
+                    why(reason)
+                ));
+                return false;
+            }
+            true
+        });
+    }
+    if arg_true(&out, "remove_timestamp")
+        && unseen(views, [0.5, 0., 1., 1. / 6.], 0., f64::INFINITY).is_some()
+    {
+        out.remove("remove_timestamp");
+        notes.push("Camera clock outside the visible edit, skipped".into());
+    }
     out
 }
 
-/// Whether `options` leave nothing of `detections` to remove and add no box.
+/// A guide retained from a previous cut may now be off screen. Check only
+/// what this call explicitly requested, before skipping an empty selection.
+fn require_visible_requests(given: &Args, visible: &Options) -> Result<(), String> {
+    if arr(given, "guides")
+        .iter()
+        .any(|g| !arr(visible, "guides").contains(g))
+        || arg_true(given, "removeTimestamp") && !arg_true(visible, "remove_timestamp")
+    {
+        return Err("The requested overlay is outside the visible edit. Choose a visible region and source time.".into());
+    }
+    Ok(())
+}
+
+fn has_requests(options: &Options) -> bool {
+    !arr(options, "custom_regions").is_empty()
+        || !arr(options, "guides").is_empty()
+        || arg_true(options, "remove_timestamp")
+}
+
+/// Whether the selected detections and additional requests leave anything to remove.
 pub fn nothing_left(options: &Options, detections: &[Det]) -> bool {
-    if !arr(options, "custom_regions").is_empty() {
+    if has_requests(options) {
         return false;
     }
     let only = strings(options, "only");
@@ -1834,6 +2169,14 @@ fn rgb_frame(path: &str, width: usize, height: usize, time: f64) -> Option<Vec<u
     (out.stdout.len() >= width * height * 3).then_some(out.stdout)
 }
 
+/// A shared scan may include unused footage or cuts from an earlier version.
+/// Neither a quality warning nor a still for comparison should refer to them.
+fn review_spans(one: &Det, options: &Options, used: &[[f64; 2]]) -> Vec<DetSpan> {
+    let mut spans = intersections(one, used);
+    spans.retain(|s| clean_method_at(options, one, (s.start + s.end) * 0.5) != "keep");
+    spans
+}
+
 /// After a clean, the removed detections sampled against the original at their times: where the removed pixels are
 /// still there (#63). At most eight samples.
 #[allow(clippy::too_many_arguments)]
@@ -1849,6 +2192,9 @@ pub fn reappeared_notes(
 ) -> Vec<String> {
     let (w, h) = (width as usize, height as usize);
     let mut samples: Vec<(String, f64, [f64; 4])> = Vec::new();
+    let mut notes = Vec::new();
+    let whole = [[0., duration]];
+    let scope = if used.is_empty() { &whole[..] } else { used };
     for one in removed_detections(options, detections) {
         let (fw, fh) = if one.frame[0] > 0.0 && one.frame[1] > 0.0 {
             (one.frame[0], one.frame[1])
@@ -1863,34 +2209,28 @@ pub fn reappeared_notes(
                 area[3] / fh * f64::from(height),
             ]
         };
-        if one.spans.is_empty() {
-            let [from, to] = used.first().copied().unwrap_or([0.0, duration]);
-            let time = ((from + to) / 2.0).max(0.0);
-            if clean_method_at(options, one, time) != "keep" {
-                samples.push((one.id.clone(), time, scale(one.bbox)));
-            }
+        let spans = review_spans(one, options, scope);
+        let Some(last) = spans.len().checked_sub(1) else {
             continue;
+        };
+        if let Some(span) = spans.iter().find(|s| s.opaque) {
+            notes.push(format!(
+                "Check motion and edges around {} at source time {}. An opaque overlay hid the scene, so the repair is an estimate.",
+                one.id, clock((span.start + span.end) * 0.5)
+            ));
         }
-        let last = one.spans.len() - 1;
         let mut picked = vec![0, last / 2, last];
         picked.dedup();
-        let mut unique: Vec<usize> = Vec::new();
         for index in picked {
-            if !unique.contains(&index) {
-                unique.push(index);
-            }
-        }
-        for index in unique {
-            let Some(span) = one.spans.get(index).copied() else {
-                continue;
-            };
-            let time = (span.start + span.end) / 2.0;
-            if clean_method_at(options, one, time) != "keep" {
-                samples.push((one.id.clone(), time, scale(span.bbox)));
+            if let Some(span) = spans.get(index) {
+                samples.push((
+                    one.id.clone(),
+                    (span.start + span.end) * 0.5,
+                    scale(span.bbox),
+                ));
             }
         }
     }
-    let mut notes = Vec::new();
     for (id, time, area) in samples.into_iter().take(8) {
         let (before, after) = std::thread::scope(|scope| {
             let before = scope.spawn(|| rgb_frame(input, w, h, time));
@@ -2523,14 +2863,52 @@ impl Run<'_> {
 }
 
 fn options_of(plan: &Map<String, Value>, id: &str) -> Options {
-    plan.get(id)
+    let mut options = plan
+        .get(id)
         .and_then(Value::as_object)
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    normalize_methods(&mut options);
+    options
+}
+
+/// A queued job carries unverified guides across restarts. Only successful
+/// repairs can make those guides or an opt-in clock request persistent.
+fn remember_selection(app: &App, src: &str, id: &str, merged: &Options, given: &Args) {
+    if !arr(given, "guides").is_empty() || arg_true(given, "removeTimestamp") {
+        return;
+    }
+    let scan = app.cleans.scan(state_path(app, src));
+    let _guard = scan.lock();
+    if let Some(mut state) = read_state(app, src) {
+        if state.settings(id) != Some(merged) {
+            state.projects.insert(id.to_owned(), merged.clone());
+            write_state(app, src, &state);
+        }
+    }
+}
+
+fn skipped(original: &Media, detections: Vec<Value>, notes: Vec<String>) -> Item {
+    Item {
+        original_media_id: original.id.clone(),
+        cleaned_media_id: original.id.clone(),
+        name: original.name.clone(),
+        clips_updated: 0,
+        detections,
+        stats: zero_stats(),
+        chunks_total: 0,
+        chunks_reused: 0,
+        chunks_cleaned: 0,
+        chunks_copied: 0,
+        chunks_unused: 0,
+        backend: None,
+        encoder: None,
+        notes: Some(notes),
+    }
 }
 
 fn zero_stats() -> Value {
-    json!({"math": 0, "texture": 0, "smooth": 0, "inpaint": 0, "kept": 0})
+    json!({"math": 0, "texture": 0, "smooth": 0, "kept": 0})
 }
 
 /// Cleans the project's footage (blocking), under its job row `clean:<project>`: each footage detected, its options
@@ -2543,6 +2921,7 @@ pub fn clean_project_media(
 ) -> Result<Vec<Item>, String> {
     let live = app.store.get(project_id).ok_or("no such project")?;
     let targets = target_project_media(&live.project, arg_str(args, "media").as_deref())?;
+    validate_guidance(args, &targets)?;
     if targets.is_empty() {
         return Ok(Vec::new());
     }
@@ -2570,22 +2949,32 @@ pub fn clean_project_media(
             .as_ref()
             .is_some_and(|one| one.again.contains(&original.id));
         let initial = if followup { &follow_args } else { args };
-        let saved = read_state(app, &state_path_of(app, original)).and_then(|state| state.options);
+        let state = read_state(app, &state_path_of(app, original));
+        let saved = state.as_ref().and_then(|s| s.settings(project_id));
         if carried.is_some() && saved.is_none() && !arg_true(args, "reset") {
             return Err(format!("can't carry on the clean: {} has no saved settings from before the restart. Ask for the clean again with the settings to use.", original.name));
         }
         plan.insert(
             original.id.clone(),
-            Value::Object(merge_options(saved.as_ref(), initial)),
+            Value::Object(merge_options(saved, initial)),
         );
     }
     // Selectors are checked for the whole job before any of it runs (#168).
     for original in &targets {
-        let options = options_of(&plan, &original.id);
+        let mut options = options_of(&plan, &original.id);
+        if carried
+            .as_ref()
+            .is_some_and(|ask| ask.plan.contains_key(&original.id))
+            && read_state(app, &state_path_of(app, original)).is_some_and(|s| s.version == 2)
+        {
+            migrate_selectors(&mut options);
+        }
         if let Some(shape) = selector_shape_refusal(&options) {
             return Err(shape);
         }
-        if let Some(state) = read_state(app, &state_path_of(app, original)) {
+        if let Some(state) = read_state(app, &state_path_of(app, original))
+            .filter(|s| s.version == SCAN_VERSION && s.coverage.is_none())
+        {
             if let Some(refused) = selector_refusal(&options, &dets(&state.detections)) {
                 return Err(format!("{}: {refused}", original.name));
             }
@@ -2650,7 +3039,6 @@ pub fn clean_project_media(
     });
     let aborted = || flag.load(Ordering::Acquire);
 
-    let mut vision = engine::VisionRefusals::default();
     let outcome = (|| -> Result<Vec<Item>, String> {
         let mut results: Vec<Item> = carried.items.clone();
         // A second run under this key replaces the one before it.
@@ -2736,32 +3124,54 @@ pub fn clean_project_media(
                     "percent": run.percent_at(100.0 * (before + i) as f64 / total as f64),
                 })),
             );
-            // Detections exist before deciding whether there's anything to clean.
-            let detections = match prev_state.as_ref() {
-                Some(state) => state.detections.clone(),
-                None => {
-                    let said = Mutex::new(-1_i64);
-                    detect_file_with_refusals(
-                        app,
-                        &src,
-                        false,
-                        Some(&flag),
-                        Some(&mut vision),
-                        |fraction| {
-                            let percent = run.percent_at(
-                                100.0 * ((before + i) as f64 + fraction / 10.0) / total as f64,
-                            );
-                            let mut last = said.lock();
-                            if percent as i64 != *last {
-                                *last = percent as i64;
-                                run.note(obj(json!({"fraction": fraction, "percent": percent})));
-                            }
-                            run.progressed();
-                        },
-                    )?
-                    .detections
-                }
-            };
+            // What the edit shows of it, and what was made from it (see the top).
+            let now = app
+                .store
+                .get(project_id)
+                .map_or_else(|| Arc::clone(&live.project), |one| one.project);
+            let ids = ids_of(&now, &original.id);
+            let derived = derived_of(app, project_id, &now, &ids);
+            let seen = views_of(&now, &ids, &covers_of(&now));
+            let extra: Vec<[f64; 2]> = derived
+                .made
+                .iter()
+                .map(|one| [one.start, one.end])
+                .collect();
+            let used = visible_ranges(&seen, &extra);
+
+            // Empty used ranges normally mean "whole source" for an
+            // explicitly named media item. Fully occluded clips are different.
+            if seen.clips > 0 && used.is_empty() {
+                require_visible_requests(&given, &Options::new())?;
+                remember_selection(app, &src, project_id, &merged, &given);
+                results.push(skipped(
+                    &original,
+                    vec![],
+                    vec!["Every clip is covered by another clip. Nothing was cleaned.".into()],
+                ));
+                finish(&mut done, &original.id, total);
+                i += 1;
+                continue;
+            }
+            let said = Mutex::new(-1_i64);
+            let (detected, prepared) = scan_file(
+                app,
+                &src,
+                false,
+                Some(&flag),
+                (!used.is_empty()).then_some(used.as_slice()),
+                |fraction| {
+                    let percent = run
+                        .percent_at(100. * ((before + i) as f64 + fraction / 10.) / total as f64);
+                    let mut last = said.lock();
+                    if percent as i64 != *last {
+                        *last = percent as i64;
+                        run.note(obj(json!({"fraction":fraction,"percent":percent})));
+                    }
+                    run.progressed();
+                },
+            )?;
+            let detections = detected.detections;
             run.step(
                 &format!(
                     "cleaning file {} of {}: {}",
@@ -2776,44 +3186,26 @@ pub fn clean_project_media(
                 return Err(refused);
             }
             // What's asked is saved as it starts, not only as it ends (#90).
-            if let Some(state) = read_state(app, &src) {
-                if state.options.as_ref() != Some(&merged) {
-                    write_state(
-                        app,
-                        &src,
-                        &CleanState {
-                            options: Some(merged.clone()),
-                            ..state
-                        },
-                    );
-                }
-            }
-            if selected_detections(&merged, &found).is_empty()
-                && arr(&merged, "custom_regions").is_empty()
+            // Save a new guide or clock opt-in only once it has matched.
+            // The job itself already carries the request across restarts.
+            // Keeping the last mark or clearing a guide or clock can be the sole change. Build
+            // from the original even if no automatic mark remains in this cut.
+            let restore = (!arr(&given, "keep").is_empty()
+                || merged.get("remove_timestamp") == Some(&Value::Bool(false))
+                || arg_true(&given, "reset"))
+                && now
+                    .clips
+                    .iter()
+                    .filter_map(video_media)
+                    .any(|id| id != original.id && ids.contains(id));
+            if selected_detections(&merged, &found).is_empty() && !has_requests(&merged) && !restore
             {
+                remember_selection(app, &src, project_id, &merged, &given);
                 finish(&mut done, &original.id, total);
                 i += 1;
                 continue;
             }
 
-            // What the edit shows of it, and what was made from it (see the top).
-            let now = app
-                .store
-                .get(project_id)
-                .map_or_else(|| Arc::clone(&live.project), |one| one.project);
-            let ids = ids_of(&now, &original.id);
-            let derived = derived_of(app, project_id, &now, &ids);
-            let seen = views_of(&now, &ids, &covers_of(&now));
-            let extra: Vec<[f64; 2]> = derived
-                .made
-                .iter()
-                .map(|one| [one.start, one.end])
-                .collect();
-            let used = if seen.clips > 0 || !derived.made.is_empty() {
-                used_ranges(&now, &original.id, &extra)
-            } else {
-                Vec::new()
-            };
             let mut notes: Vec<String> = Vec::new();
             let mut run_options = merged.clone();
             if seen.clips > 0 {
@@ -2828,7 +3220,9 @@ pub fn clean_project_media(
                     |state| (f64::from(state.width), f64::from(state.height)),
                 );
                 run_options = unshown(&merged, &found, &views, size, &mut notes);
-                if nothing_left(&run_options, &found) {
+                require_visible_requests(&given, &run_options)?;
+                if nothing_left(&run_options, &found) && !restore {
+                    remember_selection(app, &src, project_id, &merged, &given);
                     notes.push(
                         if views.is_empty() {
                             "nothing of it shows in the edit (every clip is covered by one above): not cleaned"
@@ -2840,30 +3234,43 @@ pub fn clean_project_media(
                     for note in &notes {
                         diag::info("clean", &format!("{project_id} {}: {note}", original.id));
                     }
-                    results.push(Item {
-                        original_media_id: original.id.clone(),
-                        cleaned_media_id: original.id.clone(),
-                        name: original.name.clone(),
-                        clips_updated: 0,
-                        detections: detections.clone(),
-                        stats: zero_stats(),
-                        chunks_total: 0,
-                        chunks_reused: 0,
-                        chunks_cleaned: 0,
-                        chunks_copied: 0,
-                        chunks_unused: 0,
-                        backend: None,
-                        encoder: None,
-                        notes: Some(notes),
-                    });
+                    results.push(skipped(&original, detections, notes));
                     finish(&mut done, &original.id, total);
                     i += 1;
                     continue;
                 }
             }
 
+            remember_selection(app, &src, project_id, &merged, &given);
             let (work_dir, source_id) = chunk_dir_of(app, &original, &src);
             let _pinned = crate::file_pins::pin([Path::new(&src), work_dir.as_path()]);
+            let receipt = if derived.made.is_empty() && derived.unknown.is_empty() {
+                reuse::Receipt::for_request(
+                    &work_dir,
+                    project_id,
+                    &original,
+                    Path::new(&src),
+                    &given,
+                    &run_options,
+                    &detections,
+                    &used,
+                )
+            } else {
+                None
+            };
+            if let Some(item) = receipt
+                .as_ref()
+                .and_then(|r| r.current(&now, &original, &ids, &used, &detections))
+            {
+                results.push(item);
+                again.retain(|id| id != &original.id);
+                if ticket.is_some() {
+                    run.note(obj(json!({"items":results,"again":again})));
+                }
+                finish(&mut done, &original.id, total);
+                i += 1;
+                continue;
+            }
             room::check(app, &original, &src, &work_dir, &used)?;
             // Its chunk folder marked used now, so a run that only reuses chunks counts as a clean writing there.
             let _ = std::fs::create_dir_all(&work_dir);
@@ -2889,14 +3296,17 @@ pub fn clean_project_media(
                 "chunks_from": null,
             })));
             let said = Mutex::new((-1_i64, -1_i64, false));
+            let waiting = AtomicBool::new(false);
             let cleaned = clean_file(
                 app,
                 &src,
                 &out_path,
                 &run_options,
                 CleanExtra {
+                    project: Some(project_id),
                     saved: (run_options != merged).then(|| merged.clone()),
                     detections: Some(detections.clone()),
+                    prepared: prepared.as_ref(),
                     work_dir: Some(work_dir),
                     source_id,
                     chunk_seconds: arg_f64(&given, "chunkSeconds"),
@@ -2906,6 +3316,26 @@ pub fn clean_project_media(
                     preview: false,
                 },
                 |fraction, chunks| {
+                    // Detection has already finished here. A pulse with no
+                    // counters means an export still holds the encoder.
+                    if chunks.is_none() {
+                        if !waiting.swap(true, Ordering::Relaxed) {
+                            run.step("Waiting for a video encoder. Switching to CPU if still busy after at most 90s.",Map::new());
+                        }
+                        run.progressed();
+                        return;
+                    }
+                    if waiting.swap(false, Ordering::Relaxed) {
+                        run.step(
+                            &format!(
+                                "cleaning file {} of {}: {}",
+                                i + 1,
+                                queue.len(),
+                                original.name
+                            ),
+                            Map::new(),
+                        );
+                    }
                     let percent =
                         run.percent_at(100.0 * ((before + i) as f64 + fraction) / total as f64);
                     let mut fields = Map::new();
@@ -2952,12 +3382,6 @@ pub fn clean_project_media(
                         return Err(error);
                     }
                 };
-            notes.extend(moved_notes(
-                &original.id,
-                &adopted.imported_id,
-                &adopted.moved,
-                &adopted.stayed,
-            ));
             notes.extend(reappeared_notes(
                 &src,
                 &cleaned.output.to_string_lossy(),
@@ -2994,6 +3418,17 @@ pub fn clean_project_media(
                 again.push(original.id.clone());
                 queue.push((original.clone(), follow_up(&given)));
             }
+            if let Some(receipt) =
+                receipt.filter(|_| adopted.not_covered == 0 && adopted.stayed.is_empty())
+            {
+                receipt.save(&adopted.imported_id, &cleaned, &notes);
+            }
+            notes.extend(moved_notes(
+                &original.id,
+                &adopted.imported_id,
+                &adopted.moved,
+                &adopted.stayed,
+            ));
             results.push(Item {
                 original_media_id: original.id.clone(),
                 cleaned_media_id: adopted.imported_id.clone(),
@@ -3050,7 +3485,6 @@ pub fn clean_project_media(
         }
         Ok(results)
     })();
-    vision.warn(&key);
 
     let outcome = outcome.map_err(|said| {
         // A cancel says why (a newer ask, or a person's Stop), never a bare "cancelled" (#90).
@@ -3276,21 +3710,31 @@ pub fn start(app: &Arc<App>, id: &str, mut args: Args) -> Result<Value, String> 
     args.remove("anywhere");
     let key = key_of("clean", id, "");
     let ticket = uuid();
+    let live = app.store.get(id).ok_or("no such project")?;
+    let targets = target_project_media(&live.project, arg_str(&args, "media").as_deref())?;
+    validate_guidance(&args, &targets)?;
     if queue_clean(app, id, &args, &ticket) {
         return Ok(json!({"key": key, "ticket": ticket, "queued": true}));
     }
-    let live = app.store.get(id).ok_or("no such project")?;
-    let targets = target_project_media(&live.project, arg_str(&args, "media").as_deref())?;
     if targets.is_empty() {
         return Ok(json!({"key": key, "items": []}));
     }
     let options: Vec<Value> = targets
         .iter()
         .map(|media| {
-            let saved = read_state(app, &state_path_of(app, media)).and_then(|state| state.options);
-            json!({"media": media.id, "options": merge_options(saved.as_ref(), &args)})
+            let state = read_state(app, &state_path_of(app, media));
+            let options = merge_options(state.as_ref().and_then(|s| s.settings(id)), &args);
+            if let Some(reason) = selector_shape_refusal(&options) {
+                return Err(reason);
+            }
+            if let Some(s) = state.filter(|s| s.version == SCAN_VERSION && s.coverage.is_none()) {
+                if let Some(reason) = selector_refusal(&options, &dets(&s.detections)) {
+                    return Err(reason);
+                }
+            }
+            Ok(json!({"media":media.id, "options":options}))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     let app_for = Arc::clone(app);
     let (project, run_ticket) = (id.to_owned(), ticket.clone());
     // The run records its outcome in its job row, begun before this answers.
@@ -3516,6 +3960,7 @@ mod tests {
             bbox: [100.0, 900.0, 1800.0, 1000.0],
             frame: [1920.0, 1080.0],
             spans: vec![DetSpan {
+                opaque: false,
                 start: 1.0,
                 end: 3.0,
                 bbox: [100.0, 900.0, 1800.0, 1000.0],
@@ -3579,7 +4024,7 @@ mod tests {
         assert_eq!(merged["method"], json!("smooth"));
         assert_eq!(
             merged["overrides"],
-            json!([["subs1", "inpaint"], ["subs2", "keep"]])
+            json!([["subs1", "auto"], ["subs2", "keep"]])
         );
         assert_eq!(merged["smooth"], json!({"radius": 3, "feather": 2}));
         assert_eq!(merged["threads"], json!(0));
@@ -3589,6 +4034,106 @@ mod tests {
             Value::Object(reset),
             json!({"only": [], "keep": [], "method": "math", "overrides": [], "range_overrides": [], "custom_regions": []})
         );
+    }
+
+    #[test]
+    fn saved_requests_belong_to_the_edit_that_approved_them() {
+        let mut state: CleanState = serde_json::from_value(json!({
+            "version":SCAN_VERSION, "width":1920, "height":1080, "fps":30.,
+            "duration":300., "detections":[], "options":{"keep":["logo"]}
+        }))
+        .unwrap();
+        let guide = json!({"kind":"subtitle","bounds":[0.1,0.6,0.9,0.7],"start":61.0,"end":64.0});
+        let next = obj(json!({"guides":[guide],"removeTimestamp":true}));
+        let merged = merge_options(state.settings("a"), &next);
+        state.projects.insert("a".into(), merged);
+        let restored: CleanState = serde_json::from_value(json!(state)).unwrap();
+        let again = merge_options(restored.settings("a"), &next);
+        assert_eq!(arr(&again, "guides").len(), 1);
+        assert!(arg_true(&again, "remove_timestamp"));
+        let other = merge_options(restored.settings("b"), &Args::new());
+        assert!(!has_requests(&other));
+        assert_eq!(other["keep"], json!(["logo"]));
+        let reset = merge_options(Some(&again), &obj(json!({"reset":true})));
+        assert!(!has_requests(&reset));
+        let kept = merge_options(Some(&again), &obj(json!({"removeTimestamp":false})));
+        assert!(!arg_true(&kept, "remove_timestamp"));
+        assert_eq!(arr(&kept, "guides").len(), 1);
+    }
+
+    #[test]
+    fn detector_upgrade_never_retargets_a_saved_selector_or_loses_an_explicit_keep() {
+        let mut old = options(
+            json!({"method":"neural", "model":"retired", "keep":["logo"],
+            "range_overrides":[{"start":0,"end":2,"selector":"subs","method":"inpaint"}],
+            "custom_regions":[{"method":"inpaint"}]}),
+        );
+        normalize_methods(&mut old);
+        migrate_selectors(&mut old);
+        assert_eq!(old["method"], "auto");
+        assert_eq!(old["range_overrides"][0]["method"], "auto");
+        assert_eq!(old["custom_regions"][0]["method"], "auto");
+        assert_eq!(old["keep"], json!(["logo"]));
+        assert!(!old.contains_key("model"));
+        assert!(selector_shape_refusal(&old).is_none());
+        old.insert("keep".into(), json!(["logo1", "abcd"]));
+        migrate_selectors(&mut old);
+        assert!(selector_shape_refusal(&merge_options(Some(&old), &Args::new())).is_some());
+        assert!(
+            selector_shape_refusal(&merge_options(Some(&old), &obj(json!({"reset":true}))))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_off_screen_guide_is_skipped_even_with_no_other_boxes() {
+        let views = [View {
+            from: 10.,
+            to: 25.,
+            rect: WHOLE,
+        }];
+        let asked = obj(json!({"guides":[
+            {"kind":"subtitle","bounds":[0.1,0.6,0.9,0.7],"start":61.0,"end":64.0},
+            {"kind":"subtitle","bounds":[0.1,0.6,0.9,0.7],"start":11.0,"end":14.0}
+        ]}));
+        let mut notes = Vec::new();
+        let run = unshown(&asked, &[], &views, (1920., 1080.), &mut notes);
+        assert_eq!(arr(&run, "guides").len(), 1);
+        assert_eq!(run["guides"][0]["start"], 11.);
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn a_detection_report_does_not_include_frames_outside_the_cut() {
+        let mut one = det("subs1", "subs", "e9a3");
+        let shown = [[2.6, 5.], [0., 0.45], [1.5, 1.95]];
+        let times = |d: &Det| {
+            intersections(d, &shown)
+                .into_iter()
+                .map(|s| [s.start, s.end])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(&one), vec![[1.5, 1.95], [2.6, 3.]]);
+        assert!(intersections(&one, &[[0., 1.], [3., 4.]]).is_empty());
+        assert_eq!(one.spans.len(), 1);
+        one.spans.clear();
+        assert_eq!(times(&one), vec![[0., 0.45], [1.5, 1.95], [2.6, 5.]]);
+    }
+
+    #[test]
+    fn review_checks_only_played_repairs_and_flags_opaque_spans() {
+        let mut one = det("logo1", "logo", "a1b2");
+        one.spans[0].opaque = true;
+        let scope = [[2.0, 2.5], [5.0, 9.0]];
+        let shown = review_spans(&one, &Options::new(), &scope);
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].opaque);
+        assert_eq!((shown[0].start, shown[0].end), (2.0, 2.5));
+        assert!(review_spans(&one, &Options::new(), &scope[1..]).is_empty());
+        let kept = options(
+            json!({"range_overrides": [{"selector":"logo", "start":2.0, "end":3.0,"method":"keep"}]}),
+        );
+        assert!(review_spans(&one, &kept, &scope).is_empty());
     }
 
     #[test]
@@ -3622,6 +4167,30 @@ mod tests {
         let changed = frame_reappears(&original, &cleaned, w, h, [0.0, 0.0, 40.0, 20.0]);
         assert!(!changed.reappears);
         assert!((changed.changed_share - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_new_guide_must_be_visible_even_if_an_older_guide_was_trimmed_out() {
+        let hint = |start: f64| {
+            obj(
+                json!({"guides":[{"kind":"logo", "start":start, "end":start+2.,
+                  "bounds":[0.1,0.7,0.2,0.8]}]}),
+            )
+        };
+        let old = hint(12.);
+        let next = hint(2.);
+        let merged = merge_options(Some(&old), &next);
+        let views = [View {
+            from: 0.,
+            to: 6.,
+            rect: WHOLE,
+        }];
+        let visible = unshown(&merged, &[], &views, (1920., 1080.), &mut vec![]);
+        assert!(require_visible_requests(&next, &visible).is_ok());
+        assert!(require_visible_requests(&old, &visible).is_err());
+        assert!(require_visible_requests(&next, &Options::new()).is_err());
+        assert!(require_visible_requests(&obj(json!({"removeTimestamp":true})), &visible).is_err());
+        assert!(require_visible_requests(&Args::new(), &Options::new()).is_ok());
     }
 
     #[test]
@@ -3665,6 +4234,36 @@ mod tests {
 
     fn project(value: Value) -> Project {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn inspections_distinguish_hidden_footage_from_a_whole_source_request() {
+        let mut p = project(json!({
+            "version": 1, "id": "p1", "name": "test",
+            "settings": {"width": 1920, "height": 1080, "fps": 30},
+            "tracks": [{"id":"v1","kind":"video"},{"id":"v2","kind":"video"}],
+            "media": [
+                {"id":"m1","name":"a.mp4","path":"/a.mp4","kind":"video","duration":600,"width":1920,"height":1080,"fps":30},
+                {"id":"m2","name":"b.mp4","path":"/b.mp4","kind":"video","duration":60,"width":1920,"height":1080,"fps":30}
+            ],
+            "clips": [
+                {"id":"v","track":"v1","type":"video","media":"m1","start":0,"duration":150},
+                {"id":"h","track":"v2","type":"video","media":"m2","start":0,"duration":150}
+            ]
+        }));
+        // covers_of keeps a frame either side of a cut. An equal-length
+        // overlap must inspect both edges, while an inset clip is hidden.
+        assert_eq!(
+            inspection_ranges(&p, "m1", false),
+            Some(vec![[0., 1. / 30.], [149. / 30., 5.]])
+        );
+        let behind = p.clips.first_mut().unwrap();
+        behind.start = 1;
+        behind.duration = 148;
+        assert_eq!(inspection_ranges(&p, "m1", false), Some(vec![]));
+        assert_eq!(inspection_ranges(&p, "m2", false), Some(vec![[0., 5.]]));
+        assert_eq!(inspection_ranges(&p, "m1", true), None);
+        assert_eq!(inspection_ranges(&p, "unplaced", false), None);
     }
 
     #[test]

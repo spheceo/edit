@@ -1,37 +1,13 @@
-//! Video overlay, subtitle, and watermark detection and chunked removal driven
-//! by `edit-clean` and Edit's bundled FFmpeg, Vision/PaddleOCR, `wgpu` compute,
-//! and hardware decoders/encoders.
-//!
-//! Works identically for standalone CLI files (`edit clean detect|remove`) and
-//! Edit project footage (server + in-app agent MCP tools):
-//! - Detection streams sampled frames with O(1) RAM (2 fps up to 10 min, 1 fps on
-//!   long 1–4 hour episodes so short 1–3 s subtitles are never missed), running
-//!   Apple Vision (macOS) or bundled PaddleOCR (Linux) in parallel alongside decode.
-//!   On macOS, refused OCR reads are empty and summarized once per job. Only
-//!   a majority of refused sample frames makes text detection fail the clean.
-//! - Removal splits the video into short cached chunks (default 15 s), hashing
-//!   each chunk by ONLY the detections and plan overrides overlapping that chunk.
-//!   By default locally, `a1-lumen` neural inpainting runs batched on the GPU via
-//!   `wgpu` compute shaders (sharing Edit's `render::gpu()` device on Linux NVIDIA
-//!   and Metal on macOS) alongside hardware decode/encode (`NVDEC`/`NVENC`,
-//!   `VideoToolbox`). Opting into `--device cpu` (or running on a headless CPU farm
-//!   node without a hardware GPU) uses pure-Rust CPU (`gemm`) + `sw-x265` chunks.
-//! - A project's footage is cleaned only where its timeline plays it (#61:
-//!   `CleanRequest::used`, the source seconds its clips play, in the order they
-//!   play): chunks outside them are copied as they are, so the cleaned file keeps
-//!   the source's clock at a fraction of the work, and the chunks played first
-//!   are cleaned first. A clip later trimmed out into footage not yet cleaned is
-//!   cleaned by the next run, every chunk already made reused.
-//! - A chunk is named by what it was made from and how (#72): the source (`CleanRequest::source_id`,
-//!   what it is rather than which copy, so a cloud original fetched again keeps its chunks), its
-//!   frames, size and encoder, the fingerprint of what's removed in it (`CHUNK_VERSION` included)
-//!   and the model; its name starts `chunk-v<CHUNK_VERSION>-`, and chunks of another version go as
-//!   a run starts. A run cut off keeps every chunk it finished (each written beside and renamed
-//!   into place), and the next run with the same request reuses them. Pruning chunks no longer
-//!   asked for waits for a run's end.
-//! - Both cleaned and untouched chunks are encoded straight to HEVC. Supply the source's
-//!   colour tags even when the cleaner pipes raw frames so the final hvc1 MP4 can use the
-//!   same decoder configuration across chunk joins. Copy the original audio.
+//! Local overlay and subtitle removal. Detection fits the same source-sized
+//! masks as the preview. The CPU repairs only verified ink. Hardware video
+//! encoding shares Edit's existing session budget with effects and exports.
+//! Reuse the fitted geometry in the first render and source-keyed HEVC chunks
+//! on later runs. Keep the original audio, picture clock and colour metadata.
+//! Only played chunks and a small trim margin get repaired. Unused chunks
+//! use the cheaper copy path. Cache publication is atomic and resumable.
+
+mod analysis;
+pub use analysis::{detect_ranges, Coverage, Prepared};
 
 pub mod overlays;
 pub mod watermark;
@@ -39,48 +15,23 @@ pub mod watermark;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+pub use edit_clean::{remove::plan::CHUNK_VERSION, RemoveOptions};
 use edit_clean::{
-    detect_text_with_options, detect_with_ignored_color, drop_changing_statics, is_camera_stamp,
-    is_corner_hud_candidate, load_model_for_plan, ComputeDevice, Detection, Frame, FramePipeline,
-    GpuInpainter, Inpainter, Kind, PipelineStats, RemoveOptions, RemovePlan, Remover, TextBox,
-    Time,
+    ComputeDevice, Detection, Frame, PipelineStats, RemovePlan, Repair, Searches, Time,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{export::EncoderProfile, master_encode::MasterEncoder as ChunkEncoder};
-
-/// Default chunk length in seconds for cached incremental cleaning on long videos.
-pub const DEFAULT_CHUNK_SECONDS: f64 = 15.0;
-/// Maximum width used while sampling frames for static overlay detection & OCR.
-const DETECT_MAX_WIDTH: u32 = 960;
-/// Maximum width used for fast per-frame timed subtitle box detection (`text_model::boxes`).
-const SCAN_BOX_MAX_WIDTH: usize = 768;
-/// Slightly tighter scan width on long (> 15 min) videos (~30% faster box scans, subtitles stay crisp).
-const SCAN_BOX_LONG_WIDTH: usize = 640;
-/// Target sample frames for static watermark/logo detection.
+pub const DEFAULT_CHUNK_SECONDS: f64 = 10.;
 const STATIC_SAMPLES: usize = 48;
-/// Target scan rate (fps) for short/medium clips (<= 10 min): catches 0.5–1 s subtitles cleanly.
-const TEXT_SCAN_FPS_SHORT: f64 = 2.0;
-/// Target scan rate (fps) for long episodes (> 10 min, e.g. 2-hour bodycam): catches 1–3 s subtitles.
-const TEXT_SCAN_FPS_LONG: f64 = 1.0;
-/// Duration threshold (seconds) where scan cadence switches from 2 fps to 1 fps.
-const LONG_VIDEO_SECONDS: f64 = 600.0;
-/// Soft cap on total scanned frames (~4 hours at 1 fps) to guard against malformed headers.
-const MAX_TEXT_SCANS: usize = 14_400;
-/// Mean strided luma difference below which a consecutive scanned frame is treated as still.
-const STILL_FRAME_MAD: f32 = 1.2;
-/// Temporal pre-roll / post-roll frames decoded around each chunk so 7-frame inpainting and
-/// 5-frame temporal smooth fills are seamless across chunk joins.
-const CHUNK_PAD_FRAMES: usize = 6;
-/// The most video decoded before a chunk to see the scene behind a subtitle on at its start.
-const MAX_HISTORY_SECONDS: f64 = 3.0;
+const CHUNK_PAD_FRAMES: usize = 7;
 /// Seconds either side of a played range still cleaned (`CleanRequest::used`): a small trim
 /// outward never shows footage that wasn't cleaned.
 const USED_MARGIN_SECONDS: f64 = 2.0;
@@ -107,7 +58,7 @@ pub struct CleanRequest {
     pub work_dir: PathBuf,
     /// Pre-computed detections (if `None`, [`detect_video`] runs automatically).
     pub detections: Option<Vec<Detection>>,
-    /// Removal options (`method`, `only`, `keep`, `overrides`, `range_overrides`, `custom_regions`, `smooth`, `model`, `threads`, `device`).
+    /// Removal options (`method`, `only`, `keep`, `overrides`, `range_overrides`, `custom_regions`, `smooth`, `guides`, `remove_timestamp`, `threads`, `device`).
     pub options: RemoveOptions,
     /// Optional chunk length in seconds (defaults to [`DEFAULT_CHUNK_SECONDS`]).
     pub chunk_seconds: Option<f64>,
@@ -131,6 +82,8 @@ pub struct CleanRequest {
 /// need cleaning (not cached, overlapping what's played), how many are done.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct CleanProgress {
+    /// Existing renders own all encoder slots. No chunk timer is running yet.
+    pub waiting_for_encoder: bool,
     pub fraction: f64,
     pub chunks_done: usize,
     pub chunks_total: usize,
@@ -153,7 +106,7 @@ pub struct CleanOutput {
     /// Chunks with something to remove left as they are because nothing plays them (`CleanRequest::used`).
     #[serde(default)]
     pub chunks_unused: usize,
-    /// Active compute backend used for neural inpainting (`"gpu (<adapter>)"` or `"cpu"`).
+    /// Local pixel processing, independent of the hardware video encoder.
     #[serde(default)]
     pub backend: String,
     /// Chunk encoder used (`"hw-nvenc"`, `"hw-videotoolbox"`, or `"sw-x265"`).
@@ -161,23 +114,6 @@ pub struct CleanOutput {
     pub encoder: String,
 }
 
-/// Choose the timed subtitle scan rate and expected frame count for `duration` seconds.
-fn scan_cadence(duration: f64, fps: f64) -> (f64, usize) {
-    let base_fps = if duration > LONG_VIDEO_SECONDS {
-        TEXT_SCAN_FPS_LONG
-    } else {
-        TEXT_SCAN_FPS_SHORT
-    };
-    let target = ((duration * base_fps).ceil() as usize).clamp(8, MAX_TEXT_SCANS);
-    let scan_fps = (target as f64 / duration).min(fps).max(0.05);
-    let expected = ((duration * scan_fps).ceil() as usize).clamp(1, MAX_TEXT_SCANS);
-    (scan_fps, expected)
-}
-
-/// Detect static logos/watermarks and timed subtitles/text in `path`.
-///
-/// Streams sampled NV12 frames through a bounded channel so RAM stays O(1) (~50 MB)
-/// even on 2–4 hour episodes while overlapping decode and parallel text-box scans.
 /// Serializes concurrent in-process clean runs targeting the same chunk cache directory so two
 /// runs never race on chunk files or pruning (#58).
 fn work_dir_lock(work_dir: &Path) -> Arc<parking_lot::Mutex<()>> {
@@ -244,349 +180,8 @@ pub fn detect_video(
     cancel: Option<&AtomicBool>,
     progress: impl Fn(f64) + Sync,
 ) -> Result<DetectOutput, String> {
-    run_with_cancel(cancel, || {
-        detect_video_inner(path, cancel, progress, ocr_nv12_boxes, None)
-    })
+    detect_ranges(path, None, None, cancel, progress).map(|(found, _, _)| found)
 }
-
-/// Accumulates OCR refusals for a job that detects more than one file.
-#[derive(Default)]
-pub struct VisionRefusals {
-    #[cfg(target_os = "macos")]
-    report: crate::mac_media::TextReadReport,
-}
-
-impl VisionRefusals {
-    pub fn warn(&self, _job: &str) {
-        #[cfg(target_os = "macos")]
-        self.report.warn("clean", _job);
-    }
-}
-
-pub fn detect_video_counting_refusals(
-    path: &Path,
-    cancel: Option<&AtomicBool>,
-    progress: impl Fn(f64) + Sync,
-    refusals: &mut VisionRefusals,
-) -> Result<DetectOutput, String> {
-    run_with_cancel(cancel, || {
-        detect_video_inner(path, cancel, progress, ocr_nv12_boxes, Some(refusals))
-    })
-}
-
-fn detect_video_inner(
-    path: &Path,
-    cancel: Option<&AtomicBool>,
-    progress: impl Fn(f64) + Sync,
-    scan_frame: impl Fn(&Frame, usize, usize) -> Result<Vec<TextBox>, String> + Sync,
-    _job_refusals: Option<&mut VisionRefusals>,
-) -> Result<DetectOutput, String> {
-    let info = crate::media::probe(path)?;
-    let (src_w, src_h) = (info.width.max(2), info.height.max(2));
-    let fps = if info.fps > 0.1 { info.fps } else { 30.0 };
-    let duration = info.duration.max(0.0);
-    if duration <= 0.0 {
-        return Err(format!("{} has zero duration", path.display()));
-    }
-
-    let det_w = (DETECT_MAX_WIDTH.min(src_w) & !1).max(2);
-    let det_h =
-        ((f64::from(det_w) * f64::from(src_h) / f64::from(src_w)).round() as u32 & !1).max(2);
-
-    let (scan_fps, expected_scans) = scan_cadence(duration, fps);
-    let max_scan_w = if duration > 900.0 {
-        SCAN_BOX_LONG_WIDTH
-    } else {
-        SCAN_BOX_MAX_WIDTH
-    };
-    let (scan_w, scan_h) = scan_box_dims(det_w as usize, det_h as usize, max_scan_w);
-    progress(0.05);
-
-    #[cfg(not(target_os = "macos"))]
-    crate::text_model::warm_finder(scan_w as u32, scan_h as u32)?;
-
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let scan_workers = (cores * 3 / 4).clamp(2, 12).min(expected_scans.max(1));
-    let static_stride = (expected_scans / STATIC_SAMPLES).max(1);
-
-    let (tx, rx) = mpsc::sync_channel::<(usize, Frame)>(scan_workers * 2);
-    let rx = parking_lot::Mutex::new(rx);
-    let done_scan = AtomicUsize::new(0);
-    let decoded_count = AtomicUsize::new(0);
-    type ScanItem = (usize, f64, Option<Vec<TextBox>>);
-    let scan_results: parking_lot::Mutex<Vec<ScanItem>> =
-        parking_lot::Mutex::new(Vec::with_capacity(expected_scans));
-    let static_frames: parking_lot::Mutex<Vec<Frame>> =
-        parking_lot::Mutex::new(Vec::with_capacity(STATIC_SAMPLES));
-    let scan_err: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
-    let corner_reads = CornerReads::default();
-    let ocr = DetectionOcr::default();
-
-    let active_decoders = crate::util::decoders();
-    // Stream sampled NV12 frames from FFmpeg while worker threads scan text boxes in parallel.
-    std::thread::scope(|scope| {
-        for _ in 0..scan_workers {
-            let rx = &rx;
-            let done_scan = &done_scan;
-            let scan_results = &scan_results;
-            let scan_err = &scan_err;
-            let progress = &progress;
-            let corner_reads = &corner_reads;
-            let ocr = &ocr;
-            let scan_frame = &scan_frame;
-            let active_decoders = active_decoders.clone();
-            scope.spawn(move || {
-                crate::util::with_decoders(active_decoders, || {
-                    if let Err(err) = crate::util::catch("clean detect worker", || loop {
-                        if is_cancelled(cancel) || scan_err.lock().is_some() {
-                            break;
-                        }
-                        let item = rx.lock().recv();
-                        let Ok((i, frame)) = item else {
-                            break;
-                        };
-                        match ocr.read(scan_frame(&frame, scan_w, scan_h), true) {
-                            Ok(mut boxes) => {
-                                corner_reads.name(
-                                    &frame,
-                                    &mut boxes,
-                                    det_w as usize,
-                                    det_h as usize,
-                                );
-                                scan_results
-                                    .lock()
-                                    .push((i, frame.pts.seconds(), Some(boxes)));
-                                let d = done_scan.fetch_add(1, Ordering::Relaxed) + 1;
-                                progress(0.05 + 0.75 * (d as f64 / expected_scans as f64).min(1.0));
-                            }
-                            Err(err) => {
-                                let mut guard = scan_err.lock();
-                                if guard.is_none() {
-                                    *guard = Some(err);
-                                }
-                                break;
-                            }
-                        }
-                    }) {
-                        let mut guard = scan_err.lock();
-                        if guard.is_none() {
-                            *guard = Some(err);
-                        }
-                    }
-                });
-            });
-        }
-
-        // Producer: decode sampled frames on this thread so peak RAM stays O(scan_workers).
-        let stream_res = stream_nv12_sampled(
-            path,
-            det_w as usize,
-            det_h as usize,
-            scan_fps,
-            cancel,
-            |idx, frame, prev_probe| {
-                if scan_err.lock().is_some() {
-                    return false;
-                }
-                decoded_count.fetch_add(1, Ordering::Relaxed);
-                // Keep evenly spaced frames for static watermark analysis.
-                if idx.is_multiple_of(static_stride) {
-                    let mut sf = static_frames.lock();
-                    if sf.len() < STATIC_SAMPLES {
-                        sf.push(frame.clone());
-                    }
-                }
-                // On near-frozen consecutive frames, skip duplicate OCR and inherit prior boxes.
-                let probe = luma_probe(&frame);
-                let is_still = prev_probe
-                    .as_ref()
-                    .is_some_and(|p| probe_mad(p, &probe) < STILL_FRAME_MAD);
-                *prev_probe = Some(probe);
-                if is_still && idx > 0 {
-                    scan_results.lock().push((idx, frame.pts.seconds(), None));
-                    let d = done_scan.fetch_add(1, Ordering::Relaxed) + 1;
-                    progress(0.05 + 0.75 * (d as f64 / expected_scans as f64).min(1.0));
-                    return true;
-                }
-                tx.send((idx, frame)).is_ok()
-            },
-        );
-        drop(tx);
-        if let Err(err) = stream_res {
-            let mut guard = scan_err.lock();
-            if guard.is_none() {
-                *guard = Some(err);
-            }
-        }
-    });
-
-    if let Some(err) = scan_err.into_inner() {
-        return Err(err);
-    }
-    if is_cancelled(cancel) {
-        return Err("cancelled".into());
-    }
-
-    let static_frames = static_frames.into_inner();
-    if static_frames.is_empty() || decoded_count.load(Ordering::Relaxed) == 0 {
-        return Err(format!(
-            "could not decode any frames from {}",
-            path.display()
-        ));
-    }
-
-    let (mut found, ignored) = detect_with_ignored_color(&static_frames, |median| {
-        ocr.read(ocr_nv12_color(median), false)
-            .map_err(|e| -> edit_clean::Error { e.into() })
-    })
-    .map_err(|e| e.to_string())?;
-    progress(0.92);
-
-    let mut ordered_scans = scan_results.into_inner();
-    ordered_scans.sort_by_key(|(i, _, _)| *i);
-    let mut scans: Vec<(f64, Vec<TextBox>)> = Vec::with_capacity(ordered_scans.len());
-    let mut last_boxes: Vec<TextBox> = Vec::new();
-    for (_, t, maybe_boxes) in ordered_scans {
-        let boxes = match maybe_boxes {
-            Some(b) => {
-                last_boxes = b.clone();
-                b
-            }
-            None => last_boxes.clone(),
-        };
-        scans.push((t, boxes));
-    }
-
-    let step = 1.0 / scan_fps;
-    let det_frame = (det_w as usize, det_h as usize);
-    let dropped = drop_changing_statics(&mut found, &scans, det_frame);
-    if !dropped.is_empty() {
-        crate::log::info(
-            "clean",
-            format!(
-                "{} came and went: subtitles, not a logo",
-                dropped.join(", ")
-            ),
-        );
-        let mut n = 0;
-        for d in found.iter_mut().filter(|d| d.kind == Kind::Logo) {
-            n += 1;
-            d.id = format!("logo{n}");
-        }
-    }
-    let mut timed = detect_text_with_options(&scans, step, duration, det_frame, &found, &ignored);
-    // Ticking camera timestamps (e.g. a bottom-left interrogation clock) blur in the median frame
-    // and have empty text during fast box scans on Linux. Verify any corner-anchored persistent
-    // subtitle candidate against a sharp sampled frame and drop authentic camera timestamps.
-    if let Some(sharp) = static_frames.get(static_frames.len() / 2) {
-        let before_len = timed.len();
-        timed.retain(|d| !is_corner_camera_timestamp(d, sharp, duration, det_frame, &ocr));
-        if timed.len() != before_len {
-            let mut subs_n = 0usize;
-            let mut text_n = 0usize;
-            for d in &mut timed {
-                match d.kind {
-                    Kind::Subs => {
-                        subs_n += 1;
-                        d.id = format!("subs{subs_n}");
-                    }
-                    Kind::Text => {
-                        text_n += 1;
-                        d.id = format!("text{text_n}");
-                    }
-                    Kind::Logo | Kind::MovingLogo => {}
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(job) = _job_refusals {
-        let report = ocr.refusals.report();
-        let checked = report.check(path);
-        job.report.add(report);
-        checked?;
-    } else {
-        ocr.refusals.finish("clean", path)?;
-    }
-    found.extend(timed);
-    progress(1.0);
-
-    Ok(DetectOutput {
-        width: src_w,
-        height: src_h,
-        fps,
-        duration,
-        detections: found,
-    })
-}
-
-/// Initialize the GPU neural inpainter according to `device_pref`:
-/// - `Cpu`: never touches `wgpu`, returns `Ok((None, "cpu"))`.
-/// - `Auto`: uses Edit's shared hardware GPU (`render::gpu()`), falling back to CPU when only a
-///   software adapter (`DeviceType::Cpu`, e.g. headless farm VMs) or no GPU is available.
-/// - `Gpu`: requires a hardware GPU and fails clearly if none is present.
-fn init_gpu_inpainter(
-    inpainter: Option<&Inpainter>,
-    device_pref: ComputeDevice,
-) -> Result<(Option<Arc<GpuInpainter>>, String), String> {
-    if device_pref == ComputeDevice::Cpu {
-        return Ok((None, "cpu".into()));
-    }
-    let Some(model) = inpainter else {
-        return Ok((None, "cpu".into()));
-    };
-    match crate::render::gpu() {
-        Ok((device, queue)) => {
-            let info = device.adapter_info();
-            if info.device_type == edit_render::wgpu::DeviceType::Cpu {
-                if device_pref == ComputeDevice::Gpu {
-                    return Err(format!(
-                        "GPU requested (--device gpu), but only software adapter '{}' is available",
-                        info.name
-                    ));
-                }
-                crate::log::info(
-                    "clean",
-                    format!(
-                        "software GPU adapter '{}' detected; running a1-lumen on CPU",
-                        info.name
-                    ),
-                );
-                return Ok((None, "cpu".into()));
-            }
-            match GpuInpainter::new(model, device, queue) {
-                Ok(gpu) => {
-                    let label = format!("gpu ({})", gpu.adapter_name());
-                    crate::log::info("clean", format!("a1-lumen running on {label}"));
-                    Ok((Some(Arc::new(gpu)), label))
-                }
-                Err(err) => {
-                    if device_pref == ComputeDevice::Gpu {
-                        Err(format!("failed to initialize GPU inpainter: {err}"))
-                    } else {
-                        crate::log::warn(
-                            "clean",
-                            format!("GPU inpainter init failed ({err}); falling back to CPU"),
-                        );
-                        Ok((None, "cpu".into()))
-                    }
-                }
-            }
-        }
-        Err(err) => {
-            if device_pref == ComputeDevice::Gpu {
-                Err(format!("GPU requested (--device gpu): {err}"))
-            } else {
-                crate::log::info(
-                    "clean",
-                    format!("no hardware GPU ({err}); running a1-lumen on CPU"),
-                );
-                Ok((None, "cpu".into()))
-            }
-        }
-    }
-}
-
 /// Evenly spread `target` sample times over the active spans, as if the spans were one continuous
 /// piece of tape. A 5 s moving-mark track in a two-hour video then gets as many learning frames
 /// as a whole-video track instead of one or two of the 48 whole-video samples (#80).
@@ -785,7 +380,12 @@ fn expand_track_seed_regions(
                 bbox: *bbox,
                 start: Some(*start),
                 end: Some(end.min(range_end)),
-                method: seed.method,
+                // A tracker predicts where to look. Missing evidence must
+                // never turn its entire path into a moving blur.
+                method: match seed.method.unwrap_or(options.method) {
+                    edit_clean::Method::Auto => Some(edit_clean::Method::Math),
+                    _ => seed.method,
+                },
                 id: seed.id.clone(),
                 subs: false,
                 track: false,
@@ -797,13 +397,12 @@ fn expand_track_seed_regions(
     Ok(())
 }
 
-/// Times inside the boxes of moving see-through marks learned by `edit-clean`: hand boxes, and
-/// automatically split moving-logo detections. Only the spans whose method can use reverse-alpha
-/// unblending count.
+/// Hand-tracked regions need independent samples. Automatically followed
+/// marks already have a fitted moving mask in each analysis window.
 fn moving_mark_sample_times(selected: &[Detection], plan: &RemovePlan, duration: f64) -> Vec<f64> {
     let mut times = Vec::new();
     for (i, d) in selected.iter().enumerate() {
-        if !(d.manual || d.kind == edit_clean::Kind::MovingLogo) {
+        if !d.manual {
             continue;
         }
         let spans: Vec<edit_clean::Span> = d
@@ -811,7 +410,7 @@ fn moving_mark_sample_times(selected: &[Detection], plan: &RemovePlan, duration:
             .iter()
             .filter(|s| {
                 matches!(
-                    plan.method_at(i, d, (s.start + s.end) * 0.5),
+                    plan.method_at(i, d, (s.start + s.end.min(duration)) * 0.5),
                     edit_clean::Method::Auto | edit_clean::Method::Math
                 )
             })
@@ -820,6 +419,15 @@ fn moving_mark_sample_times(selected: &[Detection], plan: &RemovePlan, duration:
         if spans.is_empty() {
             continue;
         }
+        // A whole-video manual box can have an open end. Clip it before
+        // calculating the midpoint, otherwise every sample is infinite.
+        let spans: Vec<_> = spans
+            .into_iter()
+            .filter_map(|mut span| {
+                span.end = span.end.min(duration);
+                (span.start < span.end).then_some(span)
+            })
+            .collect();
         times.extend(active_span_sample_times(&spans, STATIC_SAMPLES / 2));
     }
     times.retain(|t| *t >= 0.0 && *t < duration);
@@ -827,7 +435,12 @@ fn moving_mark_sample_times(selected: &[Detection], plan: &RemovePlan, duration:
     times.dedup_by(|a, b| (*a - *b).abs() < 0.001);
     // Targeted accurate seeks cost more than the keyframe-only whole-video samples. Keep the
     // total bounded even when several separate moving marks were boxed; one mark still gets 24.
-    times.truncate(STATIC_SAMPLES * 2);
+    let limit = STATIC_SAMPLES * 2;
+    if times.len() > limit {
+        return (0..limit)
+            .filter_map(|i| times.get((2 * i + 1) * times.len() / (2 * limit)).copied())
+            .collect();
+    }
     times
 }
 
@@ -837,19 +450,56 @@ pub fn clean_video(
     cancel: Option<&AtomicBool>,
     progress: impl Fn(CleanProgress) + Sync,
 ) -> Result<CleanOutput, String> {
-    run_with_cancel(cancel, || {
-        clean_video_inner(req, cancel, progress, ocr_nv12_boxes)
-    })
+    clean_prepared(req, None, cancel, progress)
 }
 
+/// Reuse the masks from a preceding scan of the same original.
+pub fn clean_prepared(
+    req: &CleanRequest,
+    prepared: Option<&Prepared>,
+    cancel: Option<&AtomicBool>,
+    progress: impl Fn(CleanProgress) + Sync,
+) -> Result<CleanOutput, String> {
+    run_with_cancel(cancel, || {
+        let mut request = req.clone();
+        let detected = if request.detections.is_none() {
+            let (found, source, _) = detect_ranges(
+                &request.input,
+                request.used.as_deref(),
+                None,
+                cancel,
+                |fraction| {
+                    progress(CleanProgress {
+                        fraction: fraction * 0.25,
+                        ..CleanProgress::default()
+                    })
+                },
+            )?;
+            request.detections = Some(found.detections);
+            Some(source)
+        } else {
+            None
+        };
+        let base = if detected.is_some() { 0.25 } else { 0. };
+        clean_video_inner(
+            &request,
+            cancel,
+            |mut p| {
+                p.fraction = base + (1. - base) * p.fraction;
+                progress(p);
+            },
+            detected.as_ref().or(prepared),
+        )
+    })
+}
 fn clean_video_inner(
     req: &CleanRequest,
     cancel: Option<&AtomicBool>,
     progress: impl Fn(CleanProgress) + Sync,
-    scan_frame: impl Fn(&Frame, usize, usize) -> Result<Vec<TextBox>, String> + Sync,
+    prepared: Option<&Prepared>,
 ) -> Result<CleanOutput, String> {
     let encoder = pick_encoder(req.encoder, req.options.device)?;
-    match clean_video_with_encoder(req, cancel, &progress, &scan_frame, encoder) {
+    match clean_video_with_encoder(req, cancel, &progress, prepared, encoder) {
         Err(error)
             if encoder != ChunkEncoder::Libx265
                 && !is_cancelled(cancel)
@@ -860,7 +510,7 @@ fn clean_video_inner(
             // A concatenated hvc1 file has one decoder configuration. Restart with
             // software-only chunks if hardware fails so all chunks use the same encoder.
             crate::log::warn("clean", format!("{error}: retrying the clean with libx265"));
-            clean_video_with_encoder(req, cancel, &progress, &scan_frame, ChunkEncoder::Libx265)
+            clean_video_with_encoder(req, cancel, &progress, prepared, ChunkEncoder::Libx265)
         }
         result => result,
     }
@@ -869,11 +519,59 @@ fn clean_video_inner(
 const CLEAN_ENCODER_BUSY: &str = "the machine's hardware-encoder budget is full";
 const CLEAN_NVENC_FALLBACK: &str = "CUDA couldn't encode the clean";
 
+// If an export was just started, don't commit the entire recording to a
+// software encode because the first hardware slot is briefly busy. Only
+// wait for the first slot, never for extra parallelism. Cancellation, an
+// unavailable encoder, or expiry of the budget all end this wait.
+fn first_encoder<T>(
+    budget: Duration,
+    cancel: Option<&AtomicBool>,
+    mut claim: impl FnMut() -> Option<T>,
+    busy: impl Fn() -> bool,
+    mut waiting: impl FnMut(),
+) -> Result<T, String> {
+    let started = Instant::now();
+    let mut last = None;
+    loop {
+        if is_cancelled(cancel) {
+            return Err("cancelled".into());
+        }
+        if let Some(slot) = claim() {
+            return Ok(slot);
+        }
+        let left = budget.saturating_sub(started.elapsed());
+        if left.is_zero() || !busy() {
+            return Err(CLEAN_ENCODER_BUSY.into());
+        }
+        if last.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(2)) {
+            waiting();
+            last = Some(Instant::now());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(200)));
+    }
+}
+
+/// Write variable-rate material on its native frame grid where practical.
+/// A switch from 15 to 30 fps averages to a rate that drops motion from
+/// the faster section. Ignore implausible time bases and tiny container
+/// rounding differences on otherwise constant-rate recordings.
+fn picture_rate(average: f64, stream: Option<&crate::probe::Stream>) -> f64 {
+    let average = if average.is_finite() && average > 0.1 {
+        average
+    } else {
+        30.
+    };
+    stream
+        .and_then(|s| s.r_frame_rate.value())
+        .filter(|&nominal| nominal > average * 1.01 && nominal <= (2. * average).min(120.))
+        .unwrap_or(average)
+}
+
 fn clean_video_with_encoder(
     req: &CleanRequest,
     cancel: Option<&AtomicBool>,
     progress: impl Fn(CleanProgress) + Sync,
-    scan_frame: impl Fn(&Frame, usize, usize) -> Result<Vec<TextBox>, String> + Sync,
+    prepared: Option<&Prepared>,
     enc_profile: ChunkEncoder,
 ) -> Result<CleanOutput, String> {
     if is_cancelled(cancel) {
@@ -882,12 +580,12 @@ fn clean_video_with_encoder(
     let info = crate::media::probe(&req.input)?;
     let (src_w, src_h) = ((info.width & !1).max(2), (info.height & !1).max(2));
     let exact_src_size = src_w == info.width && src_h == info.height;
-    let fps = if info.fps > 0.1 { info.fps } else { 30.0 };
     let picture = crate::probe::info(&req.input).ok().and_then(|info| {
         info.streams
             .into_iter()
             .find(|stream| stream.kind == crate::probe::Kind::Video && !stream.attached_pic)
     });
+    let fps = picture_rate(info.fps, picture.as_ref());
     let duration = picture
         .as_ref()
         .and_then(|video| video.duration)
@@ -898,37 +596,31 @@ fn clean_video_with_encoder(
         return Err(format!("{} has zero duration", req.input.display()));
     }
 
-    let detections = match &req.detections {
-        Some(d) => d.clone(),
-        None => {
-            detect_video_inner(
-                &req.input,
-                cancel,
-                |p| {
-                    progress(CleanProgress {
-                        fraction: p * 0.25,
-                        ..CleanProgress::default()
-                    })
-                },
-                scan_frame,
-                None,
-            )?
-            .detections
-        }
-    };
-    let base_progress = if req.detections.is_some() { 0.0 } else { 0.25 };
-
+    let detections = req.detections.clone().unwrap_or_default();
+    let base_progress = 0.;
     let mut options = req.options.clone();
+    let (w, h) = (src_w as usize, src_h as usize);
+    let local;
+    let prepared = if let Some(source) = prepared.filter(|s| {
+        s.input == req.input
+            && s.size == (w, h)
+            && s.fps == fps
+            && s.total == (duration * fps).round().max(1.) as usize
+    }) {
+        source
+    } else {
+        local = Prepared::new(&req.input, (w, h), fps, duration);
+        &local
+    };
+    overlays::Options {
+        guides: options.guides.clone(),
+        remove_timestamp: options.remove_timestamp,
+    }
+    .validate_source(duration)?;
     expand_track_seed_regions(&req.input, &mut options, (src_w, src_h), fps, duration)?;
     let (selected, plan) = options
-        .resolve(&detections, (src_w as usize, src_h as usize))
+        .resolve(&detections, (w, h))
         .map_err(|e| e.to_string())?;
-    let loaded =
-        load_model_for_plan(&plan, req.options.model.as_deref()).map_err(|e| e.to_string())?;
-    let (model_key, inpainter): (String, Option<Arc<Inpainter>>) = match loaded {
-        Some((p, m)) => (p.to_string_lossy().into_owned(), Some(m)),
-        None => (String::new(), None),
-    };
 
     std::fs::create_dir_all(&req.work_dir)
         .map_err(|e| format!("create work dir {}: {e}", req.work_dir.display()))?;
@@ -939,15 +631,7 @@ fn clean_video_with_encoder(
         return Err("cancelled".into());
     }
 
-    // Deterministic chunk length: shorter on short clips so workers stay busy,
-    // longer on full episodes so chunk counts stay modest.
-    let default_chunk = if duration <= 60.0 {
-        5.0
-    } else if duration <= 180.0 {
-        10.0
-    } else {
-        DEFAULT_CHUNK_SECONDS
-    };
+    let default_chunk = DEFAULT_CHUNK_SECONDS;
     let chunk_len = req.chunk_seconds.unwrap_or(default_chunk).clamp(4.0, 120.0);
 
     // Partition by exact integer frame indices so chunk concatenation never drifts from audio.
@@ -980,8 +664,7 @@ fn clean_video_with_encoder(
         && enc_profile == ChunkEncoder::Nvenc
         && picture.is_some_and(|video| video.pix_fmt.as_deref() == Some("yuv420p"));
 
-    // Precompute cache paths up front so we skip GPU init and sample decoding whenever
-    // all chunks are already cached (or when uncached tweaks don't use math/inpaint).
+    // Key the chunk by the verified detections and requests that affect it.
     struct PlannedChunk {
         ci: usize,
         f_start: usize,
@@ -989,6 +672,7 @@ fn clean_video_with_encoder(
         has_work: bool,
         chunk_path: PathBuf,
         cached: bool,
+        guided: bool,
         /// Where in `req.used` it's first played (`usize::MAX` when it isn't, or there's no `used`).
         first_played: usize,
     }
@@ -1004,7 +688,24 @@ fn clean_video_with_encoder(
                     from - USED_MARGIN_SECONDS < c_end && to + USED_MARGIN_SECONDS > c_start
                 })
             });
-            let has_work = plan.chunk_has_work(&selected, c_start, c_end);
+            let hints: Vec<_> = options
+                .guides
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.start < c_end && g.end > c_start)
+                .map(|(index, g)| {
+                    (
+                        index,
+                        g.kind as u8,
+                        g.start.to_bits(),
+                        g.end.to_bits(),
+                        g.bounds.map(f64::to_bits),
+                    )
+                })
+                .collect();
+            let has_work = plan.chunk_has_work(&selected, c_start, c_end)
+                || options.remove_timestamp
+                || !hints.is_empty();
             let path_for = |work: bool| {
                 let key = hash_hex(&(
                     "clean-v3",
@@ -1017,7 +718,7 @@ fn clean_video_with_encoder(
                     enc_profile.profile_name(),
                     work,
                     if work { &chunk_fp } else { "" },
-                    if work { &model_key } else { "" },
+                    work.then_some((&hints, options.remove_timestamp)),
                 ));
                 req.work_dir
                     .join(format!("{}{ci:04}-{key}.mp4", chunk_prefix()))
@@ -1034,8 +735,13 @@ fn clean_video_with_encoder(
             } else {
                 cleaned_path
             };
-            let cached = chunk_path.is_file();
+            // Guided cache hits must prove at least one requested frame
+            // actually matched. Never turn a failed guide into success on retry.
+            let guided = has_work && (options.remove_timestamp || !hints.is_empty());
+            let cached = valid_chunk(&chunk_path, f_end - f_start)
+                && (!guided || matches_in(&chunk_path).is_some());
             PlannedChunk {
+                guided,
                 ci,
                 f_start,
                 f_end,
@@ -1064,148 +770,94 @@ fn clean_video_with_encoder(
         .count();
 
     let any_uncached_work = planned_chunks.iter().any(|c| c.has_work && !c.cached);
-    let (gpu_inpainter, backend_label) = if any_uncached_work {
-        init_gpu_inpainter(inpainter.as_deref(), req.options.device)?
+
+    let backend_label = if any_uncached_work { "cpu" } else { "cached" }.to_owned();
+    let times = if any_uncached_work {
+        moving_mark_sample_times(&selected, &plan, duration)
     } else {
-        (None, "cached".into())
+        vec![]
+    };
+    let tracked = if times.is_empty() {
+        vec![None; selected.len()]
+    } else {
+        let limit = (200 * 1024 * 1024 / (w * h * 3 / 2)).clamp(4, 96);
+        let times: Vec<_> = times
+            .iter()
+            .step_by(times.len().div_ceil(limit))
+            .copied()
+            .collect();
+        let frames = decode_nv12_at_times(&req.input, w, h, &times, true, cancel)?;
+        Repair::fit_tracked_marks((w, h), &frames, &selected.iter().collect::<Vec<_>>(), &plan)
     };
 
-    // Sample frames ONLY when an uncached chunk actually needs static math un-blending
-    // or explicit `Method::Math` subtitles (using fast keyframe seeks on > 60 s videos so
-    // a 2-hour video never decodes all 216,000 frames just to pull 48 samples).
-    let need_samples = planned_chunks.iter().any(|c| {
-        if !c.has_work || c.cached {
-            return false;
-        }
-        let c_start = c.f_start as f64 / fps;
-        let c_end = c.f_end as f64 / fps;
-        let probes = [
-            c_start + 0.01,
-            (c_start + c_end) * 0.5,
-            (c_end - 0.01).max(c_start),
-        ];
-        selected.iter().enumerate().any(|(i, d)| {
-            probes.iter().any(|&t| {
-                let m = plan.method_at(i, d, t);
-                let static_math = d.spans.is_empty()
-                    && !d.pixels.is_empty()
-                    && matches!(m, edit_clean::Method::Auto | edit_clean::Method::Math);
-                let sub_math = !d.spans.is_empty() && m == edit_clean::Method::Math;
-                // A moving mark under hand boxes is learned from the samples (#80).
-                let hand_mark = d.manual
-                    && !d.spans.is_empty()
-                    && matches!(m, edit_clean::Method::Auto | edit_clean::Method::Math);
-                static_math || sub_math || hand_mark
-            })
-        })
-    });
-    let sample_frames = if need_samples {
-        let mut frames = if duration > 60.0 {
-            decode_nv12_seek_samples(
-                &req.input,
-                src_w as usize,
-                src_h as usize,
-                duration,
-                STATIC_SAMPLES,
-                cancel,
-            )?
-        } else {
-            let s_fps = (STATIC_SAMPLES as f64 / duration).min(fps).max(0.05);
-            decode_nv12_sampled(&req.input, src_w as usize, src_h as usize, s_fps, cancel)?
-        };
-        // Plus frames inside the tracked boxes' active times, accurately seeked: a short track
-        // in a long video can otherwise see none of the evenly spaced whole-video samples (#80).
-        let active_times = moving_mark_sample_times(&selected, &plan, duration);
-        if !active_times.is_empty() {
-            frames.extend(decode_nv12_at_times(
-                &req.input,
-                src_w as usize,
-                src_h as usize,
-                &active_times,
-                true,
-                cancel,
-            )?);
-            frames.sort_by_key(|f| (f.pts.value as f64 / f64::from(f.pts.scale) * 1000.0) as i64);
-        }
-        frames
-    } else {
-        Vec::new()
-    };
-    let sample_frames = Arc::new(sample_frames);
-
-    // Pre-fit static math removers ONCE for the entire video instead of refitting per chunk.
-    let sel_refs_top: Vec<&Detection> = selected.iter().collect();
-    let math_statics = FramePipeline::fit_static_removers(
-        (src_w as usize, src_h as usize),
-        &sample_frames,
-        &sel_refs_top,
-    );
-    // …and the moving see-through marks under hand boxes, once (`remove/tracked.rs`).
-    let tracked = FramePipeline::fit_tracked_marks(
-        (src_w as usize, src_h as usize),
-        &sample_frames,
-        &sel_refs_top,
-        &plan,
-    );
-    {
-        let mut said: Vec<*const edit_clean::TrackedMark> = vec![];
-        for (d, mark) in selected.iter().zip(&tracked) {
-            if let Some(mark) = mark {
-                if !said.contains(&Arc::as_ptr(mark)) {
-                    said.push(Arc::as_ptr(mark));
-                    crate::log::info(
-                        "clean",
-                        format!("hand boxes from {}: {}", d.id, mark.describe()),
-                    );
-                }
+    if any_uncached_work {
+        for (i, (d, mark)) in selected.iter().zip(&tracked).enumerate() {
+            if !d.manual || mark.as_ref().is_some_and(|m| m.confident) {
+                continue;
+            }
+            let required = d.spans.iter().any(|s| {
+                let end = s.end.min(duration);
+                s.start < end
+                    && plan.method_at(i, d, (s.start + end) * 0.5) == edit_clean::Method::Math
+                    && req
+                        .used
+                        .as_ref()
+                        .is_none_or(|ranges| ranges.iter().any(|[a, b]| s.start < *b && end > *a))
+            });
+            if required {
+                return Err(format!("Could not verify the moving or hand-boxed mark {}. Use a tighter timed guide. The timeline is unchanged for this source.",d.id));
             }
         }
     }
-    let tracked = &tracked;
 
-    // Concurrency: with the model on every frame (`inpaint` asked for), 4 workers overlap hw
-    // decode + CPU prep + batched GPU inpaint + hw encode without blowing VRAM; otherwise (`auto`
-    // runs the model on a frame now and then) fan out across cores, within the hardware
-    // encoder's sessions.
-    let mut workers = if req.options.threads > 0 {
-        req.options.threads
-    } else if gpu_inpainter.is_some() && plan.requires_inpaint() {
-        // The model on every frame (asked for by name): stay inside BAR1/VRAM headroom.
-        crate::gpu::cap().min(3)
+    // Limit simultaneous full-resolution decoders on shared-memory Macs.
+    // Split a fixed CPU budget between active chunks and ordered frame workers.
+    let cores = std::thread::available_parallelism().map_or(2, usize::from);
+    let concurrency = match enc_profile {
+        // Keep headroom for an export that starts during an existing clean.
+        ChunkEncoder::Nvenc => crate::gpu::cap().saturating_sub(1).clamp(1, 3),
+        ChunkEncoder::VideoToolbox => 2,
+        ChunkEncoder::Libx265 => 2,
+    };
+    let mut workers = if options.threads > 0 {
+        options.threads
     } else {
-        let max_auto = match enc_profile {
-            // Each worker holds 1 CUDA context; stay safely within BAR1/NVENC headroom
-            // (<= 3 on 256 MiB BAR1 cards without Resizable BAR, <= 4 with Resizable BAR).
-            ChunkEncoder::Nvenc => {
-                let cap = crate::gpu::cap().min(4);
-                if gpu_inpainter.is_some() && cap <= crate::gpu::SMALL_BAR1_CAP {
-                    2
-                } else {
-                    cap
-                }
-            }
-            ChunkEncoder::VideoToolbox | ChunkEncoder::Libx265 => 10,
-        };
-        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        (cores * 3 / 4).clamp(2, max_auto)
+        cores.div_ceil(3)
     }
+    .clamp(1, concurrency.max(1))
+    .min(if w * h > 2560 * 1440 { 1 } else { 3 })
     .min(chunks_total.max(1));
 
-    // One machine-wide encoder session slot per worker (#75), the same budget effects and exports
-    // hold slots in. Before, the whole clean counted as one whatever its fan-out, so eight NVENC
+    // Effects and exports share these hardware slots. Before, the whole clean counted as one whatever its fan-out, so eight NVENC
     // chunk encoders could open beside renders and exports until the driver refused one 24 minutes
     // in. With no slots, restart with the software encoder's own chunk cache.
     let mut _encoder_slots: Vec<crate::gpu::Slot> = Vec::new();
     if enc_profile == ChunkEncoder::Nvenc && planned_chunks.iter().any(|chunk| !chunk.cached) {
-        for _ in 0..workers {
+        let frames = planned_chunks
+            .iter()
+            .filter(|c| !c.cached)
+            .map(|c| c.f_end - c.f_start)
+            .sum::<usize>();
+        let budget = Duration::from_secs_f64((frames as f64 / fps * 0.25).min(90.));
+        _encoder_slots.push(first_encoder(
+            budget,
+            cancel,
+            || crate::gpu::take("a clean encoder"),
+            crate::gpu::budget_full,
+            || {
+                progress(CleanProgress {
+                    waiting_for_encoder: true,
+                    ..CleanProgress::default()
+                })
+            },
+        )?);
+        for _ in 1..workers {
             match crate::gpu::take("a clean encoder") {
                 Some(slot) => _encoder_slots.push(slot),
                 None => break,
             }
         }
-        if _encoder_slots.is_empty() {
-            return Err(CLEAN_ENCODER_BUSY.into());
-        } else if _encoder_slots.len() < workers {
+        if _encoder_slots.len() < workers {
             crate::log::info(
                 "clean",
                 format!(
@@ -1236,8 +888,16 @@ fn clean_video_with_encoder(
         None
     };
 
-    // Chunks start now (the model, GPU and samples ready): time left is measured from here.
+    let frame_workers = if options.threads > 0 {
+        1
+    } else {
+        cores
+            .div_ceil(2)
+            .div_ceil(workers.min(to_clean.max(1)))
+            .clamp(1, if w * h > 2560 * 1440 { 2 } else { 6 })
+    };
     progress(CleanProgress {
+        waiting_for_encoder: false,
         fraction: base_progress,
         chunks_done: 0,
         chunks_total: to_clean,
@@ -1275,7 +935,14 @@ fn clean_video_with_encoder(
             let chunk_path = pc.chunk_path.clone();
             let st = if pc.cached {
                 reused_count.fetch_add(1, Ordering::Relaxed);
-                PipelineStats::default()
+                PipelineStats {
+                    verified: if pc.guided {
+                        matches_in(&chunk_path).unwrap_or_default()
+                    } else {
+                        Default::default()
+                    },
+                    ..PipelineStats::default()
+                }
             } else if !pc.has_work {
                 encode_untouched_chunk(
                     &req.input,
@@ -1304,20 +971,25 @@ fn clean_video_with_encoder(
                     (src_w as usize, src_h as usize),
                     exact_src_size,
                     fps,
-                    &sample_frames,
-                    &math_statics,
-                    tracked,
-                    &selected,
-                    &plan,
-                    req.options.smooth,
-                    inpainter.clone(),
-                    gpu_inpainter.clone(),
+                    &ChunkRepair {
+                        prepared,
+                        tracked: &tracked,
+                        selected: &selected,
+                        methods: &plan,
+                        options: &options,
+                        threads: frame_workers,
+                    },
                     enc_profile,
                     &frame_tags,
                     clean_hw_decode,
                     cancel,
                 )
                 .map_err(chunk_error)?;
+                if pc.guided {
+                    if let Ok(data) = serde_json::to_vec(&st.verified) {
+                        let _ = std::fs::write(chunk_path.with_extension("matches"), data);
+                    }
+                }
                 cleaned_count.fetch_add(1, Ordering::Relaxed);
                 st
             };
@@ -1330,6 +1002,7 @@ fn clean_video_with_encoder(
                 1.0
             };
             progress(CleanProgress {
+                waiting_for_encoder: false,
                 fraction: base_progress + (0.95 - base_progress) * frac,
                 chunks_done: cleaned_count.load(Ordering::Relaxed),
                 chunks_total: to_clean,
@@ -1358,16 +1031,32 @@ fn clean_video_with_encoder(
         chunk_files.push(path);
     }
 
+    if options.remove_timestamp && !total_stats.verified.contains(&0) {
+        return Err("Couldn't isolate a top-right camera timestamp. The timeline is unchanged for this source.".into());
+    }
+    for (i, guide) in options.guides.iter().enumerate() {
+        let shown = req.used.as_ref().is_none_or(|ranges| {
+            ranges
+                .iter()
+                .any(|[from, to]| guide.start < *to && guide.end > *from)
+        });
+        if shown && !total_stats.verified.contains(&(i + 1)) {
+            return Err(format!("Couldn't verify guide {} at {:.2}–{:.2}s. Tighten the bounds or adjust the times. The timeline is unchanged for this source.", i+1, guide.start, guide.end));
+        }
+    }
+
     concat_chunks_with_audio(
         &chunk_files,
         &req.input,
         &req.output,
         &req.work_dir,
-        total_frames as f64 / fps,
+        total_frames,
+        fps,
         cancel,
     )?;
     prune_stale_chunks(&req.work_dir, &chunk_files);
     progress(CleanProgress {
+        waiting_for_encoder: false,
         fraction: 1.0,
         chunks_done: to_clean,
         chunks_total: to_clean,
@@ -1607,8 +1296,17 @@ fn stderr_tail(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHan
     })
 }
 
-/// Clean a single `[f_start, f_end)` frame chunk via NV12 FFmpeg decode → `FramePipeline` → FFmpeg encode,
-/// with a small temporal pre-roll / post-roll so chunk seams are invisible and frame counts stay exact.
+struct ChunkRepair<'a> {
+    prepared: &'a Prepared,
+    tracked: &'a [Option<Arc<edit_clean::TrackedMark>>],
+    selected: &'a [Detection],
+    methods: &'a RemovePlan,
+    options: &'a RemoveOptions,
+    threads: usize,
+}
+
+/// Decode a few unmodified neighbours beside each chunk for moving backgrounds.
+/// Only the exact requested frame interval is emitted to the encoder.
 #[allow(clippy::too_many_arguments)]
 fn clean_chunk(
     input: &Path,
@@ -1616,82 +1314,44 @@ fn clean_chunk(
     f_start: usize,
     f_end: usize,
     total_frames: usize,
-    (w, h): (usize, usize),
+    size: (usize, usize),
     exact_src_size: bool,
     fps: f64,
-    sample_frames: &[Frame],
-    math_statics: &[Option<Arc<Remover>>],
-    tracked: &[Option<Arc<edit_clean::TrackedMark>>],
-    selected: &[Detection],
-    plan: &RemovePlan,
-    smooth_opts: edit_clean::SmoothOptions,
-    inpainter: Option<Arc<Inpainter>>,
-    gpu_inpainter: Option<Arc<GpuInpainter>>,
+    repair: &ChunkRepair<'_>,
     enc_profile: ChunkEncoder,
     frame_tags: &str,
     use_hw_decode: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<PipelineStats, String> {
-    // Try hardware decode first when enabled; if the codec isn't supported by hardware decode
-    // and fails before producing any frames, fall back cleanly to software decode.
-    if use_hw_decode {
-        match clean_chunk_once(
+    let attempt = |hardware| {
+        clean_chunk_once(
             input,
             chunk_path,
             f_start,
             f_end,
             total_frames,
-            (w, h),
+            size,
             exact_src_size,
             fps,
-            sample_frames,
-            math_statics,
-            tracked,
-            selected,
-            plan,
-            smooth_opts,
-            inpainter.clone(),
-            gpu_inpainter.clone(),
+            repair,
             enc_profile,
             frame_tags,
-            true,
+            hardware,
             cancel,
-        ) {
-            Ok(stats) => return Ok(stats),
-            // A cancel kills the FFmpegs first, so the read fails with a broken pipe rather than
-            // "cancelled": without this check the software retry started a new decode after it.
-            Err(_) if is_cancelled(cancel) => return Err("cancelled".into()),
-            Err(err) if err == "cancelled" || is_cuda_oom(&err) => return Err(err),
-            Err(err) => {
-                crate::log::warn(
-                    "clean",
-                    format!("hw decode chunk {f_start}..{f_end} failed ({err}); retrying software decode"),
-                );
-            }
+        )
+    };
+    match attempt(use_hw_decode) {
+        Err(err)
+            if use_hw_decode
+                && !is_cancelled(cancel)
+                && err.starts_with("ffmpeg decode failed")
+                && !is_cuda_oom(&err) =>
+        {
+            crate::log::warn("clean", format!("{err}, retrying software decode"));
+            attempt(false)
         }
+        result => result,
     }
-    clean_chunk_once(
-        input,
-        chunk_path,
-        f_start,
-        f_end,
-        total_frames,
-        (w, h),
-        exact_src_size,
-        fps,
-        sample_frames,
-        math_statics,
-        tracked,
-        selected,
-        plan,
-        smooth_opts,
-        inpainter,
-        gpu_inpainter,
-        enc_profile,
-        frame_tags,
-        false,
-        cancel,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1704,46 +1364,17 @@ fn clean_chunk_once(
     (w, h): (usize, usize),
     exact_src_size: bool,
     fps: f64,
-    sample_frames: &[Frame],
-    math_statics: &[Option<Arc<Remover>>],
-    tracked: &[Option<Arc<edit_clean::TrackedMark>>],
-    selected: &[Detection],
-    plan: &RemovePlan,
-    smooth_opts: edit_clean::SmoothOptions,
-    inpainter: Option<Arc<Inpainter>>,
-    gpu_inpainter: Option<Arc<GpuInpainter>>,
+    repair: &ChunkRepair<'_>,
     enc_profile: ChunkEncoder,
     frame_tags: &str,
     use_hw_decode: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<PipelineStats, String> {
-    let sel_refs: Vec<&Detection> = selected.iter().collect();
-    let mut pipeline = FramePipeline::new_with_statics(
-        (w, h),
-        sample_frames,
-        &sel_refs,
-        plan.clone(),
-        smooth_opts,
-        inpainter,
-        math_statics.to_vec(),
-    )
-    .map_err(|e| e.to_string())?
-    .with_gpu_inpainter(gpu_inpainter)
-    .with_tracked_marks(tracked.to_vec());
-
-    let target_frames = f_end.saturating_sub(f_start).max(1);
-    // Back far enough to have seen the scene behind a subtitle already on at the chunk's start
-    // (`Method::Auto` fills it with the real pixels when the shot is still).
-    let history = pipeline.history_wanted(f_start as f64 / fps, MAX_HISTORY_SECONDS);
-    let pre_frames = f_start.min(CHUNK_PAD_FRAMES.max((history * fps).ceil() as usize));
-    // The ones before the pad are only looked at, not cleaned.
-    let pad_frames = pre_frames.min(CHUNK_PAD_FRAMES);
-    let look_frames = pre_frames - pad_frames;
-    let post_frames = total_frames.saturating_sub(f_end).min(CHUNK_PAD_FRAMES);
-    let dec_start_frame = f_start - pre_frames;
-    let dec_frames = target_frames + pre_frames + post_frames;
+    let target_frames = f_end - f_start;
+    let dec_start_frame = f_start.saturating_sub(CHUNK_PAD_FRAMES);
+    let dec_end = (f_end + CHUNK_PAD_FRAMES).min(total_frames);
+    let dec_frames = dec_end - dec_start_frame;
     let dec_start_s = dec_start_frame as f64 / fps;
-
     let vf = if exact_src_size {
         format!("fps={fps:.6}")
     } else {
@@ -1802,123 +1433,75 @@ fn clean_chunk_once(
     };
     let enc_errors = stderr_tail(enc_child.child.stderr.take());
 
-    // Reading the decoder, cleaning and writing the encoder overlap: each on its own thread,
-    // a few frames apart, so a chunk goes at the pace of the slowest rather than all three
-    // added up (a 1080p frame is 3 MB through each pipe).
-    let (y_len, uv_len) = (w * h, w * h / 2);
-    let timescale = 1000i32;
-    let (frames_tx, frames_rx) = mpsc::sync_channel::<(Vec<u8>, Vec<u8>)>(4);
-    let (clean_tx, clean_rx) = mpsc::sync_channel::<Frame>(4);
-    // Written frames' buffers go back to the reader: a 3 MB frame allocated fresh for each read
-    // costs page faults that, with eight chunks at once, add up to more than the cleaning.
-    let (free_tx, free_rx) = mpsc::channel::<(Vec<u8>, Vec<u8>)>();
-    let free_back = free_tx.clone();
-    let mut written = 0usize;
-    let mut cancelled = false;
-    let wrote = std::thread::scope(|scope| {
-        scope.spawn(move || loop {
-            let (mut y, mut uv) = free_rx
-                .try_recv()
-                .unwrap_or_else(|_| (vec![0u8; y_len], vec![0u8; uv_len]));
-            if dec_out.read_exact(&mut y).is_err() || dec_out.read_exact(&mut uv).is_err() {
-                break;
-            }
-            if frames_tx.send((y, uv)).is_err() {
-                break;
-            }
-        });
-        let writer = scope.spawn(move || -> Result<(), String> {
-            for clean in clean_rx {
-                write_nv12(&mut enc_in, &clean)?;
-                let _ = free_tx.send((clean.y, clean.uv));
-            }
-            drop(enc_in);
-            Ok(())
-        });
-
-        let mut dec_idx = 0usize;
-        let mut emitted_idx = 0usize;
-        let mut ready_batch: Vec<Frame> = Vec::with_capacity(24);
-        let mut send = |ready: &mut Vec<Frame>, emitted_idx: &mut usize| -> bool {
-            for clean in ready.drain(..) {
-                if *emitted_idx >= pad_frames && written < target_frames {
-                    if clean_tx.send(clean).is_err() {
-                        return false;
-                    }
-                    written += 1;
-                } else {
-                    let _ = free_back.send((clean.y, clean.uv));
-                }
-                *emitted_idx += 1;
-            }
-            true
+    let mut at = f_start;
+    let mut written = 0;
+    let mut stats = PipelineStats::default();
+    while at < f_end {
+        if is_cancelled(cancel) {
+            return Err("cancelled".into());
+        }
+        let section = repair.prepared.section(at);
+        let last = section.last.min(f_end);
+        let searches = Searches::new(repair.options, repair.selected, section.offset, section.end);
+        let plan = if !searches.options.remove_timestamp
+            && searches.options.guides.is_empty()
+            && repair.selected.iter().all(|d| d.manual)
+        {
+            Arc::new(overlays::Plan::empty((w, h)))
+        } else {
+            repair.prepared.fit(section, &searches.options, cancel)?
         };
-        for (y, uv) in &frames_rx {
-            if is_cancelled(cancel) {
-                cancelled = true;
-                break;
+        let policy = Repair::new(
+            section.offset,
+            section.end,
+            &plan.regions,
+            &searches,
+            repair.selected,
+            repair.methods,
+            repair.tracked,
+            repair.options.smooth,
+        );
+        let range = (if at == f_start { dec_start_frame } else { at })..(if last == f_end {
+            dec_end
+        } else {
+            last
+        });
+        match overlays::process(
+            &mut dec_out,
+            &mut enc_in,
+            &plan,
+            fps,
+            Some(policy),
+            repair.threads,
+            range,
+            at..last,
+        ) {
+            Ok((count, part)) => {
+                written += count;
+                stats.add(&part);
             }
-            let t_s = (dec_start_frame + dec_idx) as f64 / fps;
-            let frame = Frame {
-                pts: Time {
-                    value: (t_s * f64::from(timescale)).round() as i64,
-                    scale: timescale,
-                },
-                w,
-                h,
-                y,
-                uv,
-            };
-            dec_idx += 1;
-            if dec_idx <= look_frames {
-                pipeline.observe(&frame);
-                let _ = free_back.send((frame.y, frame.uv));
-                continue;
-            }
-            pipeline.push_batched(frame, &mut ready_batch);
-            if !send(&mut ready_batch, &mut emitted_idx) {
-                break;
+            Err(_) if is_cancelled(cancel) => return Err("cancelled".into()),
+            Err(err) => {
+                dec_child.stop();
+                drop(enc_in);
+                let _ = enc_child.wait();
+                let said = enc_errors.join().unwrap_or_default();
+                if let Some(details) = crate::util::ffmpeg_said(&said) {
+                    return Err(format!("ffmpeg encode failed for chunk frames {f_start}..{f_end}: {details} ({err})"));
+                }
+                return Err(err);
             }
         }
-        if !cancelled && !is_cancelled(cancel) {
-            pipeline.flush_batched(&mut ready_batch);
-            send(&mut ready_batch, &mut emitted_idx);
-        }
-        drop(send);
-        drop(clean_tx);
-        // Stop the decoder before waiting on the reader, which may sit in a full pipe.
-        if cancelled || is_cancelled(cancel) {
-            dec_child.stop();
-            enc_child.stop();
-        }
-        drop(frames_rx);
-        writer
-            .join()
-            .unwrap_or_else(|_| Err("encoder writer panicked".into()))
-    });
-    if cancelled || is_cancelled(cancel) {
-        dec_child.stop();
-        enc_child.stop();
-        return Err("cancelled".into());
+        at = last;
     }
-    if let Err(write_err) = wrote {
-        // The encoder went away under the frames (it never opened: NVENC's sessions all taken, or
-        // the GPU out of memory, #75/#90): its own words, not only "Broken pipe".
-        dec_child.stop();
-        let _ = enc_child.wait();
-        let said = enc_errors.join().unwrap_or_default();
-        return Err(format!(
-            "ffmpeg encode failed for chunk frames {f_start}..{f_end}: {} ({write_err})",
-            crate::util::ffmpeg_said(&said).unwrap_or_else(|| "no details".into())
-        ));
-    }
-
+    drop(enc_in);
+    drop(dec_out);
     let dec_status = dec_child.wait().map_err(|e| format!("decoder wait: {e}"))?;
     let enc_status = enc_child.wait().map_err(|e| format!("encoder wait: {e}"))?;
     if is_cancelled(cancel) {
         return Err("cancelled".into());
     }
-    if !dec_status.success() || written == 0 {
+    if !dec_status.success() || written != target_frames {
         return Err(format!(
             "ffmpeg decode failed for chunk frames {f_start}..{f_end} (written {written}): {}",
             dec_errors.join().unwrap_or_default()
@@ -1930,10 +1513,16 @@ fn clean_chunk_once(
             enc_errors.join().unwrap_or_default()
         ));
     }
+    if !valid_chunk(tmp_guard.path(), target_frames) {
+        return Err(format!(
+            "Encoded chunk is missing frames at {f_start}..{f_end}"
+        ));
+    }
     std::fs::rename(tmp_guard.path(), chunk_path)
         .map_err(|e| format!("rename chunk {}: {e}", chunk_path.display()))?;
     tmp_guard.disarm();
-    Ok(pipeline.stats())
+
+    Ok(stats)
 }
 
 /// Encode an untouched chunk (zero active detections) with matching codec/fps/timebase so concat is seamless.
@@ -2010,6 +1599,11 @@ fn encode_untouched_chunk(
                 errors.join().unwrap_or_default()
             ));
         }
+        if !valid_chunk(tmp_guard.path(), target_frames) {
+            return Err(format!(
+                "Untouched chunk at frame {f_start} is missing frames"
+            ));
+        }
         std::fs::rename(tmp_guard.path(), chunk_path)
             .map_err(|e| format!("rename chunk {}: {e}", chunk_path.display()))?;
         tmp_guard.disarm();
@@ -2024,6 +1618,16 @@ fn encode_untouched_chunk(
         }
     }
     run(false)
+}
+
+// A cancelled write, truncated cache download or incomplete tail must never
+// shorten a master. This reads the MP4 index without decoding the picture.
+fn valid_chunk(path: &Path, frames: usize) -> bool {
+    path.is_file() && crate::probe::indexed_picture_count(path).is_ok_and(|n| n == frames as i64)
+}
+
+fn matches_in(path: &Path) -> Option<std::collections::BTreeSet<usize>> {
+    serde_json::from_slice(&std::fs::read(path.with_extension("matches")).ok()?).ok()
 }
 
 /// What this build's chunk names start with: `chunk-v<CHUNK_VERSION>-`.
@@ -2067,7 +1671,17 @@ fn prune_stale_chunks(work_dir: &Path, keep: &[PathBuf]) {
         if !s.starts_with("chunk-") || kept.contains(name.as_os_str()) {
             continue;
         }
-        if s.ends_with(".tmp.mp4") {
+        if s.ends_with(".matches")
+            && !kept.contains(
+                entry
+                    .path()
+                    .with_extension("mp4")
+                    .file_name()
+                    .unwrap_or_default(),
+            )
+        {
+            let _ = std::fs::remove_file(entry.path());
+        } else if s.ends_with(".tmp.mp4") {
             let stale = s.contains(&own_tag)
                 || entry
                     .metadata()
@@ -2084,14 +1698,17 @@ fn prune_stale_chunks(work_dir: &Path, keep: &[PathBuf]) {
     }
 }
 
-/// Stream-copy all video frames. Limit the original audio on input so a short audio
-/// track cannot end the picture early, and a long one cannot extend the copy's clock.
+/// Keep the complete picture even if the audio ends early. Real camera and
+/// web sources have up to several AAC or Opus packets past the final frame
+/// (65 ms on a 29.97 fps source). Allow that padding while bounding a stray
+/// audio track that would otherwise extend the master by seconds.
 fn concat_chunks_with_audio(
     chunks: &[PathBuf],
     original: &Path,
     output: &Path,
     work_dir: &Path,
-    video_seconds: f64,
+    total_frames: usize,
+    fps: f64,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     if is_cancelled(cancel) {
@@ -2125,7 +1742,7 @@ fn concat_chunks_with_audio(
         "-i",
     ])
     .arg(list_guard.path())
-    .args(["-t", &format!("{video_seconds:.6}")])
+    .args(["-t", &format!("{:.9}", total_frames as f64 / fps + 0.100)])
     .arg("-i")
     .arg(original)
     .args([
@@ -2164,16 +1781,15 @@ fn concat_chunks_with_audio(
             errors.join().unwrap_or_default()
         ));
     }
+    if !valid_chunk(tmp_out.path(), total_frames) {
+        return Err(format!(
+            "The cleaned master has an incomplete picture index ({total_frames} frames expected)"
+        ));
+    }
     std::fs::rename(tmp_out.path(), output)
         .map_err(|e| format!("rename output {}: {e}", output.display()))?;
     tmp_out.disarm();
     Ok(())
-}
-
-fn write_nv12(w: &mut impl Write, f: &Frame) -> Result<(), String> {
-    w.write_all(&f.y)
-        .and_then(|()| w.write_all(&f.uv))
-        .map_err(|e| format!("write nv12 frame to encoder: {e}"))
 }
 
 impl ChunkEncoder {
@@ -2297,9 +1913,9 @@ fn stream_nv12_sampled(
     h: usize,
     sample_fps: f64,
     cancel: Option<&AtomicBool>,
-    on_frame: impl FnMut(usize, Frame, &mut Option<Vec<u8>>) -> bool,
+    on_frame: impl FnMut(usize, Frame) -> bool,
 ) -> Result<(), String> {
-    stream_samples(path, (w, h), sample_fps, false, cancel, on_frame)
+    stream_samples(path, (w, h), sample_fps, false, None, cancel, on_frame)
 }
 
 fn stream_samples(
@@ -2307,8 +1923,9 @@ fn stream_samples(
     (w, h): (usize, usize),
     sample_fps: f64,
     keyframes: bool,
+    start: Option<f64>,
     cancel: Option<&AtomicBool>,
-    mut on_frame: impl FnMut(usize, Frame, &mut Option<Vec<u8>>) -> bool,
+    mut on_frame: impl FnMut(usize, Frame) -> bool,
 ) -> Result<(), String> {
     let mut cmd = crate::util::ffmpeg_command();
     cmd.args(["-hide_banner", "-loglevel", "error"]);
@@ -2325,6 +1942,9 @@ fn stream_samples(
         ]);
     } else if cfg!(target_os = "macos") {
         cmd.args(hw_decode_args(hw_decodes(path)));
+    }
+    if let Some(at) = start {
+        cmd.args(["-ss", &format!("{at:.9}")]);
     }
     cmd.arg("-i")
         .arg(path)
@@ -2350,42 +1970,52 @@ fn stream_samples(
         child.stop();
         return Err("sample decoder had no stdout".into());
     };
-    let y_len = w * h;
-    let uv_len = w * h / 2;
-    let mut y_buf = vec![0u8; y_len];
-    let mut uv_buf = vec![0u8; uv_len];
-    let mut idx = 0usize;
-    let mut prev_probe: Option<Vec<u8>> = None;
-    while stdout.read_exact(&mut y_buf).is_ok() && stdout.read_exact(&mut uv_buf).is_ok() {
+    let mut idx = 0;
+    loop {
+        let mut y = vec![0; w * h];
+        let mut uv = vec![0; w * h / 2];
+        let Some((first, tail)) = y.split_first_mut() else {
+            return Err("Empty sample".into());
+        };
+        if stdout
+            .read(std::slice::from_mut(first))
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            break;
+        }
+        stdout
+            .read_exact(tail)
+            .and_then(|_| stdout.read_exact(&mut uv))
+            .map_err(|_| "Incomplete video sample")?;
         if is_cancelled(cancel) {
-            child.stop();
             return Err("cancelled".into());
         }
-        let t_s = idx as f64 / sample_fps;
         let frame = Frame {
-            pts: Time {
-                value: (t_s * 1000.0).round() as i64,
-                scale: 1000,
-            },
             w,
             h,
-            y: y_buf.clone(),
-            uv: uv_buf.clone(),
+            y,
+            uv,
+            pts: Time {
+                value: (1_000_000. * idx as f64 / sample_fps).round() as i64,
+                scale: 1_000_000,
+            },
         };
-        if !on_frame(idx, frame, &mut prev_probe) {
+        if !on_frame(idx, frame) {
             child.stop();
-            break;
+            return Ok(());
         }
         idx += 1;
     }
     if is_cancelled(cancel) {
-        child.stop();
         return Err("cancelled".into());
     }
-    let _ = child.wait();
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("Unable to decode overlay samples".into());
+    }
     Ok(())
 }
-
 /// Decode `count` evenly spaced full-res NV12 frames via fast keyframe seeks (`-ss` before `-i`)
 /// in parallel, so a 2-hour video pulls 48 samples in ~1 s instead of decoding all 216,000 frames.
 fn decode_nv12_seek_samples(
@@ -2522,6 +2152,7 @@ fn decode_nv12_at_times(
     Ok(frames.into_iter().map(|(_, f)| f).collect())
 }
 
+#[cfg(test)]
 /// Decode a small batch of sampled NV12 frames into memory (used only for <= 48 static math samples).
 fn decode_nv12_sampled(
     path: &Path,
@@ -2531,328 +2162,11 @@ fn decode_nv12_sampled(
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Frame>, String> {
     let mut frames = Vec::new();
-    stream_nv12_sampled(path, w, h, sample_fps, cancel, |_, f, _| {
+    stream_nv12_sampled(path, w, h, sample_fps, cancel, |_, f| {
         frames.push(f);
         true
     })?;
     Ok(frames)
-}
-
-/// Tiny 32×18 strided luma probe used to skip duplicate OCR on still/frozen consecutive frames.
-fn luma_probe(frame: &Frame) -> Vec<u8> {
-    const PW: usize = 32;
-    const PH: usize = 18;
-    let mut out = Vec::with_capacity(PW * PH);
-    for py in 0..PH {
-        let y = (py * frame.h / PH).min(frame.h.saturating_sub(1));
-        let row = y * frame.w;
-        for px in 0..PW {
-            let x = (px * frame.w / PW).min(frame.w.saturating_sub(1));
-            out.push(frame.y.get(row + x).copied().unwrap_or(0));
-        }
-    }
-    out
-}
-
-fn probe_mad(a: &[u8], b: &[u8]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return f32::INFINITY;
-    }
-    let sum: u32 = a
-        .iter()
-        .zip(b)
-        .map(|(&x, &y)| u32::from(x.abs_diff(y)))
-        .sum();
-    sum as f32 / a.len() as f32
-}
-
-fn scan_box_dims(det_w: usize, det_h: usize, max_w: usize) -> (usize, usize) {
-    if det_w <= max_w {
-        return (det_w, det_h);
-    }
-    let sw = max_w & !1;
-    let sh = ((det_h as f64 * sw as f64 / det_w as f64).round() as usize & !1).max(2);
-    (sw, sh)
-}
-
-/// Convert an NV12 region `[x0..x1, y0..y1]` into BGRA so OCR sees colored marks (like a
-/// solid red channel logo on a mid-gray wall) in full color instead of low-contrast grayscale.
-fn nv12_crop_to_bgra(frame: &Frame, x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
-    let (w, h) = (frame.w, frame.h);
-    let has_uv = frame.uv.len() >= w * (h / 2);
-    let mut bgra = Vec::with_capacity(x1.saturating_sub(x0) * y1.saturating_sub(y0) * 4);
-    for y in y0..y1 {
-        let y_row = y * w;
-        let uv_row = (y / 2) * w;
-        for x in x0..x1 {
-            let yv = f32::from(frame.y.get(y_row + x).copied().unwrap_or(0));
-            let (cb, cr) = if has_uv {
-                let c = uv_row + (x / 2) * 2;
-                (
-                    f32::from(frame.uv.get(c).copied().unwrap_or(128)) - 128.0,
-                    f32::from(frame.uv.get(c + 1).copied().unwrap_or(128)) - 128.0,
-                )
-            } else {
-                (0.0, 0.0)
-            };
-            let r = (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
-            let g = (yv - 0.344136 * cb - 0.714136 * cr)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let b = (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
-            bgra.extend_from_slice(&[b, g, r, 255]);
-        }
-    }
-    bgra
-}
-
-fn ocr_nv12_color(frame: &Frame) -> Result<Vec<TextBox>, String> {
-    let bgra = nv12_crop_to_bgra(frame, 0, 0, frame.w, frame.h);
-    ocr_bgra(&bgra, frame.w as u32, frame.h as u32)
-}
-
-#[derive(Default)]
-struct DetectionOcr {
-    #[cfg(target_os = "macos")]
-    refusals: crate::mac_media::TextRefusals,
-}
-
-impl DetectionOcr {
-    fn read(
-        &self,
-        result: Result<Vec<TextBox>, String>,
-        _frame: bool,
-    ) -> Result<Vec<TextBox>, String> {
-        #[cfg(target_os = "macos")]
-        return Ok(self.refusals.read(result, _frame).unwrap_or_default());
-        #[cfg(not(target_os = "macos"))]
-        return result;
-    }
-}
-
-/// Crop `d.bbox` from a sharp sampled frame and verify whether a persistent corner-anchored
-/// timed detection is actually a ticking camera/interrogation timestamp.
-fn is_corner_camera_timestamp(
-    d: &Detection,
-    sharp: &Frame,
-    duration: f64,
-    det_frame: (usize, usize),
-    ocr: &DetectionOcr,
-) -> bool {
-    if d.spans.is_empty() || !is_corner_hud_candidate(d.bbox, det_frame) {
-        return false;
-    }
-    let covered: f64 = d.spans.iter().map(|s| (s.end - s.start).max(0.0)).sum();
-    if duration > 0.0 && covered < duration * 0.45 {
-        return false;
-    }
-    let (w, h) = (sharp.w, sharp.h);
-    let pad = 8usize;
-    let x0 = d.bbox.0.saturating_sub(pad);
-    let y0 = d.bbox.1.saturating_sub(pad);
-    let x1 = (d.bbox.2 + pad).min(w);
-    let y1 = (d.bbox.3 + pad).min(h);
-    let (cw, ch) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-    if cw < 8 || ch < 8 {
-        return false;
-    }
-    let bgra = nv12_crop_to_bgra(sharp, x0, y0, x1, y1);
-    let Ok(boxes) = ocr.read(ocr_bgra(&bgra, cw as u32, ch as u32), false) else {
-        return false;
-    };
-    if boxes.is_empty() {
-        return false;
-    }
-    let joined = boxes
-        .iter()
-        .map(|b| b.text.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    is_camera_stamp(&joined, d.bbox, det_frame)
-        || boxes
-            .iter()
-            .any(|b| is_camera_stamp(&b.text, d.bbox, det_frame))
-}
-
-/// What the corner boxes of the timed scans say. The scans find boxes without reading them on
-/// Linux (fast), so a camera's label in a corner ("CAM 3", on for one case of a compilation and
-/// gone with it) came and went like a caption and was removed (#92, Dec 5, case 2 of czs45).
-/// Corner boxes are read once per place and `CORNER_READ_SECONDS`, then the stamp check sees
-/// their words as it does on a Mac (Vision reads every box).
-#[derive(Default)]
-struct CornerReads {
-    /// (box rounded to 16 px, when read, what it said).
-    seen: parking_lot::Mutex<Vec<(Rect4, f64, String)>>,
-}
-
-type Rect4 = (usize, usize, usize, usize);
-
-/// Seconds a corner box's reading stands for the same place.
-const CORNER_READ_SECONDS: f64 = 20.0;
-
-impl CornerReads {
-    fn name(&self, frame: &Frame, boxes: &mut [TextBox], w: usize, h: usize) {
-        if cfg!(target_os = "macos") {
-            return;
-        }
-        let t = frame.pts.seconds();
-        for b in boxes.iter_mut() {
-            let r = (b.x0, b.y0, b.x1, b.y1);
-            if !b.text.is_empty() || !is_corner_hud_candidate(r, (w, h)) {
-                continue;
-            }
-            let key = (r.0 / 16, r.1 / 16, r.2 / 16, r.3 / 16);
-            let known = self
-                .seen
-                .lock()
-                .iter()
-                .find(|(k, at, _)| *k == key && (t - at).abs() < CORNER_READ_SECONDS)
-                .map(|(_, _, text)| text.clone());
-            let text = match known {
-                Some(text) => text,
-                None => {
-                    let pad = 4;
-                    let (x0, y0) = (r.0.saturating_sub(pad), r.1.saturating_sub(pad));
-                    let (x1, y1) = ((r.2 + pad).min(frame.w), (r.3 + pad).min(frame.h));
-                    if x1 <= x0 + 8 || y1 <= y0 + 8 {
-                        continue;
-                    }
-                    let bgra = nv12_crop_to_bgra(frame, x0, y0, x1, y1);
-                    let text = ocr_bgra(&bgra, (x1 - x0) as u32, (y1 - y0) as u32)
-                        .map(|found| {
-                            found
-                                .iter()
-                                .map(|f| f.text.trim())
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        })
-                        .unwrap_or_default();
-                    let mut seen = self.seen.lock();
-                    seen.retain(|(_, at, _)| (t - at).abs() < CORNER_READ_SECONDS * 4.0);
-                    seen.push((key, t, text.clone()));
-                    text
-                }
-            };
-            b.text = text;
-        }
-    }
-}
-
-/// `frame` at `scan_w`×`scan_h` in colour, for the text finder. It was given the luma alone,
-/// where a purple or magenta caption over a mid-toned scene is the scene's grey: such captions
-/// were found in some frames and not others, short of their letters, and what was left was
-/// pulled into the fill as a coloured smear (#92, Dec 5: czs45 1:43, 1:50, zegcy 1:00–1:20).
-fn nv12_scaled_bgra(frame: &Frame, scan_w: usize, scan_h: usize) -> Vec<u8> {
-    let (w, h) = (frame.w, frame.h);
-    let has_uv = frame.uv.len() >= w * (h / 2);
-    let mut bgra = Vec::with_capacity(scan_w * scan_h * 4);
-    for sy in 0..scan_h {
-        let fy = (sy * h / scan_h.max(1)).min(h.saturating_sub(1));
-        for sx in 0..scan_w {
-            let fx = (sx * w / scan_w.max(1)).min(w.saturating_sub(1));
-            let yv = f32::from(frame.y.get(fy * w + fx).copied().unwrap_or(0));
-            let (cb, cr) = if has_uv {
-                let c = (fy / 2) * w + (fx & !1);
-                (
-                    f32::from(frame.uv.get(c).copied().unwrap_or(128)) - 128.0,
-                    f32::from(frame.uv.get(c + 1).copied().unwrap_or(128)) - 128.0,
-                )
-            } else {
-                (0.0, 0.0)
-            };
-            let r = (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
-            let g = (yv - 0.344_136 * cb - 0.714_136 * cr)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let b = (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
-            bgra.extend_from_slice(&[b, g, r, 255]);
-        }
-    }
-    bgra
-}
-
-/// Text-box detection for timed subtitle scans (skips character recognition on Linux,
-/// uses accurate Vision on macOS), mapped back to `frame`'s pixel coordinates.
-fn ocr_nv12_boxes(frame: &Frame, scan_w: usize, scan_h: usize) -> Result<Vec<TextBox>, String> {
-    let bgra = nv12_scaled_bgra(frame, scan_w, scan_h);
-    let (fw, fh) = (frame.w as f32, frame.h as f32);
-    let mut out = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
-        let raw = crate::mac_media::text(&bgra, scan_w as u32, scan_h as u32, true)?;
-        for ([nx0, ny0, nx1, ny1], confidence, text) in raw {
-            if confidence < 0.25 || text.trim().is_empty() {
-                continue;
-            }
-            let x0 = (nx0.clamp(0.0, 1.0) * fw).floor() as usize;
-            let y0 = (ny0.clamp(0.0, 1.0) * fh).floor() as usize;
-            let x1 = (nx1.clamp(0.0, 1.0) * fw).ceil().min(fw) as usize;
-            let y1 = (ny1.clamp(0.0, 1.0) * fh).ceil().min(fh) as usize;
-            if x1 > x0 && y1 > y0 {
-                out.push(TextBox {
-                    text,
-                    confidence,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                });
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let raw = crate::text_model::boxes(&bgra, scan_w as u32, scan_h as u32)?;
-        for [nx0, ny0, nx1, ny1] in raw {
-            let x0 = (nx0.clamp(0.0, 1.0) * fw).floor() as usize;
-            let y0 = (ny0.clamp(0.0, 1.0) * fh).floor() as usize;
-            let x1 = (nx1.clamp(0.0, 1.0) * fw).ceil().min(fw) as usize;
-            let y1 = (ny1.clamp(0.0, 1.0) * fh).ceil().min(fh) as usize;
-            if x1 > x0 && y1 > y0 {
-                out.push(TextBox {
-                    text: String::new(),
-                    confidence: 1.0,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn ocr_bgra(bgra: &[u8], w: u32, h: u32) -> Result<Vec<TextBox>, String> {
-    #[cfg(target_os = "macos")]
-    let raw = crate::mac_media::text(bgra, w, h, false)?;
-    #[cfg(not(target_os = "macos"))]
-    let raw = crate::text_model::text(bgra, w, h)?;
-
-    let (fw, fh) = (f32::from(w as u16).max(w as f32), h as f32);
-    let mut out = Vec::with_capacity(raw.len());
-    for ([nx0, ny0, nx1, ny1], confidence, text) in raw {
-        if confidence < 0.25 || text.trim().is_empty() {
-            continue;
-        }
-        let x0 = (nx0.clamp(0.0, 1.0) * fw).floor() as usize;
-        let y0 = (ny0.clamp(0.0, 1.0) * fh).floor() as usize;
-        let x1 = (nx1.clamp(0.0, 1.0) * fw).ceil().min(fw) as usize;
-        let y1 = (ny1.clamp(0.0, 1.0) * fh).ceil().min(fh) as usize;
-        if x1 > x0 && y1 > y0 {
-            out.push(TextBox {
-                text,
-                confidence,
-                x0,
-                y0,
-                x1,
-                y1,
-            });
-        }
-    }
-    Ok(out)
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -2903,36 +2217,27 @@ mod tests {
             }
             pen += m.advance_width;
         }
-        let covers = |boxes: &[TextBox]| {
-            boxes
-                .iter()
-                .any(|b| b.x0 <= x0 + 20 && b.x1 >= pen as usize - 20 && b.y1 > 280 && b.y0 < 300)
-        };
-        let gray: Vec<u8> = f.y.iter().flat_map(|&v| [v, v, v, 255]).collect();
-        let luma_only = crate::text_model::boxes(&gray, w as u32, h as u32).unwrap();
+
+        let mut samples = vec![f; 12];
+        for (i, picture) in samples.iter_mut().enumerate() {
+            picture.pts = Time {
+                value: i as i64,
+                scale: 6,
+            };
+        }
+        let plan = overlays::Plan::fit(None, &samples, 2., &overlays::Options::default()).unwrap();
         assert!(
-            luma_only.is_empty(),
-            "the luma alone shows the caption: {luma_only:?}"
+            plan.regions.iter().any(|r| r.kind == "subtitle"
+                && r.bounds.0 <= x0 + 20
+                && r.bounds.2 >= pen as usize - 20
+                && r.bounds.3 > 280
+                && r.bounds.1 < 300),
+            "{:?}",
+            plan.regions
         );
-        let found = super::ocr_nv12_boxes(&f, w, h).unwrap();
-        assert!(covers(&found), "{found:?}");
     }
 
     use super::*;
-
-    #[test]
-    fn long_video_scan_cadence_keeps_one_fps_on_two_hour_episodes() {
-        // Short 30 s clip -> 2 fps (60 scans).
-        let (fps30, n30) = scan_cadence(30.0, 30.0);
-        assert!((fps30 - 2.0).abs() < 0.05 && n30 == 60);
-        // 4 min clip -> 2 fps (~480 scans).
-        let (fps240, n240) = scan_cadence(240.0, 30.0);
-        assert!((fps240 - 2.0).abs() < 0.05 && n240 == 480);
-        // 2-hour (7200 s) episode -> 1 fps (7200 scans, never starved to 1 frame / 10 s).
-        let (fps2h, n2h) = scan_cadence(7200.0, 30.0);
-        assert!((fps2h - 1.0).abs() < 0.05 && n2h == 7200);
-    }
-
     #[test]
     fn cpu_device_picks_sw_x265_by_default() {
         let enc = pick_encoder(None, ComputeDevice::Cpu).unwrap();
@@ -2985,71 +2290,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn one_refused_vision_read_does_not_stop_a_clean() {
-        let dir = std::env::temp_dir().join(format!("edit-clean-vision-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("vision-refusal.mp4");
-        small_clip(&input);
-        let mut req = request(&input, &dir.join("work"), "clean.mp4", 0.35, None);
-        req.detections = None;
-
-        let scans = AtomicUsize::new(0);
-        let refusal = "Vision couldn't look for text: injected refusal";
-        let clean = clean_video_inner(
-            &req,
-            None,
-            |_| {},
-            |frame, w, h| {
-                if scans.fetch_add(1, Ordering::Relaxed) == 0 {
-                    return Err(refusal.to_owned());
-                }
-                ocr_nv12_boxes(frame, w, h)
-            },
-        );
-        clean.unwrap();
-        let total = scans.load(Ordering::Relaxed);
-        assert!(total > 2);
-        assert!(req.output.is_file());
-
-        let mut job = VisionRefusals::default();
-        let mut detect = |refused| {
-            scans.store(0, Ordering::Relaxed);
-            detect_video_inner(
-                &input,
-                None,
-                |_| {},
-                |_, _, _| {
-                    if scans.fetch_add(1, Ordering::Relaxed) < refused {
-                        return Err(refusal.into());
-                    }
-                    Ok(Vec::new())
-                },
-                Some(&mut job),
-            )
-        };
-        detect(total / 2).unwrap();
-        let failed = detect(total / 2 + 1).unwrap_err();
-        assert!(failed.contains(refusal), "{failed}");
-        assert!(
-            failed.contains(&format!("{} of {total} sampled frames", total / 2 + 1)),
-            "{failed}"
-        );
-        let summary = job.report.message("clean test job").unwrap();
-        assert!(
-            summary.contains(&format!(
-                "{} of {} sampled frames",
-                2 * (total / 2) + 1,
-                total * 2
-            )),
-            "{summary}"
-        );
-        job.warn("clean test job");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// The finished chunks in `work`.
     fn chunks_in(work: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(work)
             .unwrap()
@@ -3059,6 +2299,44 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn mixed_cadence_keeps_fast_motion_on_the_source_clock() {
+        let dir = unique_tmp_path(&std::env::temp_dir().join("edit-clean-vfr"), "test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("variable.mp4");
+        assert!(crate::util::ffmpeg_command()
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=128x96:r=30:d=10"
+            ])
+            .args([
+                "-vf",
+                "select='if(lt(t,4.2),not(mod(n,2)),1)'",
+                "-fps_mode",
+                "vfr",
+                "-c:v",
+                "libx264"
+            ])
+            .arg(&input)
+            .status()
+            .unwrap()
+            .success());
+        let (detected, prepared, _) = detect_ranges(&input, None, None, None, |_| {}).unwrap();
+        assert_eq!(detected.fps, 30.);
+        let mut req = request(&input, &dir.join("work"), "master.mp4", 0.5, None);
+        req.options.custom_regions[0].end = Some(2.);
+        let out = clean_prepared(&req, Some(&prepared), None, |_| {}).unwrap();
+        let stream = watermark::picture(&out.output).unwrap();
+        assert_eq!(stream.nb_frames, Some(300));
+        assert_eq!(stream.duration, Some(10.));
+        assert_eq!(out.fps, detected.fps);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3162,6 +2440,41 @@ mod tests {
         assert_eq!(joined.len(), 540);
         assert_eq!(joined, pieces);
 
+        // The inverse case, with an AAC tail longer than one video frame.
+        let sound = dir.join("sound.m4a");
+        assert!(crate::util::ffmpeg_command()
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=9.065",
+                "-c:a",
+                "aac"
+            ])
+            .arg(&sound)
+            .status()
+            .unwrap()
+            .success());
+        let with_tail = dir.join("with-tail.mp4");
+        let parts: Vec<_> = chunks_in(&work)
+            .iter()
+            .map(|name| work.join(name))
+            .collect();
+        concat_chunks_with_audio(&parts, &sound, &with_tail, &work, 540, 60., None).unwrap();
+        let packets = |path: &Path| {
+            let result = crate::util::ffmpeg_command()
+                .args(["-v", "error", "-i"])
+                .arg(path)
+                .args(["-map", "0:a:0", "-c:a", "copy", "-f", "hash", "-"])
+                .output()
+                .unwrap();
+            assert!(result.status.success() && !result.stdout.is_empty());
+            result.stdout
+        };
+        assert_eq!(packets(&with_tail), packets(&sound));
+
         #[cfg(target_os = "macos")]
         {
             use crate::mac_media::{Order, Reader};
@@ -3221,6 +2534,22 @@ mod tests {
         let same = clean_video(&request(&again, &work, "c.mp4", 0.5, id), None, |_| {}).unwrap();
         assert_eq!((same.chunks_reused, same.chunks_cleaned), (3, 0));
 
+        // A file with the right name but no complete picture index can't
+        // be counted as a hit or shorten the adopted master.
+        let damaged = work.join(&kept[0]);
+        std::fs::write(&damaged, b"incomplete").unwrap();
+        let restored = clean_video(
+            &request(&again, &work, "restored.mp4", 0.5, id),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!((restored.chunks_reused, restored.chunks_cleaned), (2, 1));
+        assert_eq!(
+            crate::probe::indexed_picture_count(&restored.output).unwrap(),
+            crate::probe::indexed_picture_count(&same.output).unwrap()
+        );
+
         // Another box: nothing reused.
         let other = clean_video(&request(&again, &work, "d.mp4", 0.6, id), None, |_| {}).unwrap();
         assert_eq!((other.chunks_reused, other.chunks_cleaned), (0, 3));
@@ -3230,6 +2559,41 @@ mod tests {
             clean_video(&request(&input, &work, "e.mp4", 0.6, None), None, |_| {}).unwrap();
         assert_eq!(unnamed.chunks_reused, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_busy_encoder_is_only_temporary_and_a_cancel_ends_the_wait() {
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        let slot = first_encoder(
+            Duration::from_secs(3),
+            Some(&cancel),
+            || {
+                calls += 1;
+                (calls == 2).then_some(42)
+            },
+            || true,
+            || {},
+        );
+        assert_eq!(slot, Ok(42));
+        let cancelled = first_encoder::<()>(
+            Duration::from_secs(3),
+            Some(&cancel),
+            || None,
+            || true,
+            || cancel.store(true, Ordering::Release),
+        );
+        assert_eq!(cancelled.unwrap_err(), "cancelled");
+        for (limit, available) in [(Duration::ZERO, true), (Duration::from_secs(60), false)] {
+            let full = first_encoder::<()>(
+                limit,
+                None,
+                || None,
+                || available,
+                || panic!("should fall back immediately"),
+            );
+            assert_eq!(full.unwrap_err(), CLEAN_ENCODER_BUSY);
+        }
     }
 
     /// A GPU with two encoder sessions free (Dec 4: effect renders held the rest): eight workers
@@ -3302,11 +2666,13 @@ mod tests {
     fn active_span_samples_cover_a_short_track_evenly() {
         let spans = vec![
             edit_clean::Span {
+                opaque: false,
                 start: 10.0,
                 end: 12.0,
                 bbox: (0, 0, 10, 10),
             },
             edit_clean::Span {
+                opaque: false,
                 start: 50.0,
                 end: 53.0,
                 bbox: (0, 0, 10, 10),

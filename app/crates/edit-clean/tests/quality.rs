@@ -13,10 +13,10 @@
 )]
 
 use edit_clean::{
-    detect_text_with_options, detect_with_ignored_color, drop_changing_statics, Detection, Frame,
-    FramePipeline, Kind, Method, RemoveOptions, SmoothOptions, Span, TextBox, Time,
+    detect,
+    overlays::{Options, Plan},
+    Detection, Frame, Kind, Method, PipelineStats, RemoveOptions, Repair, Searches, Time,
 };
-
 type Rect = (usize, usize, usize, usize);
 
 // ---- made-up footage -------------------------------------------------------------------------
@@ -164,140 +164,69 @@ fn iou(a: Rect, b: Rect) -> f64 {
     i / (area(a) + area(b) - i)
 }
 
-fn tb(r: Rect, text: &str) -> TextBox {
-    TextBox {
-        text: text.into(),
-        confidence: 1.0,
-        x0: r.0,
-        y0: r.1,
-        x1: r.2,
-        y1: r.3,
-    }
+fn measure(frames: &[Frame], duration: f64) -> (Plan, Vec<Detection>) {
+    let plan = Plan::fit_window(None, frames, duration, &Options::default()).unwrap();
+    let mut found = vec![];
+    detect::record(&mut found, &plan, 0., [0., duration]);
+    (plan, found)
 }
 
-// ---- detection -------------------------------------------------------------------------------
+fn caption(frame: &mut Frame, y: usize) {
+    let (m, _) = letters(frame.w, frame.h, 150, y, 10, 3, 21);
+    let mut outline = vec![false; m.len()];
+    for (i, _) in m.iter().enumerate().filter(|(_, b)| **b) {
+        for j in i / frame.w - 2..=i / frame.w + 2 {
+            let x = i % frame.w;
+            outline[j * frame.w + x - 2..=j * frame.w + x + 2].fill(true);
+        }
+    }
+    draw(frame, &outline, (19, 128, 128), 1.);
+    draw(frame, &m, (201, 38, 156), 1.);
+}
 
-/// #92: a caption flashed through for a frame or two at each change, because a span reached only
-/// half a scan past where it was last seen.
 #[test]
 fn a_caption_is_covered_from_its_first_frame_to_its_last() {
-    let frame = (960, 540);
-    let caption = (300, 460, 660, 500);
-    for (step, on, off) in [
-        (0.5, 1.1, 3.3),
-        (0.5, 1.49, 3.01),
-        (1.0, 10.05, 14.95),
-        (1.0, 10.95, 13.02),
-    ] {
-        let scans: Vec<(f64, Vec<TextBox>)> = (0..40)
-            .map(|k| {
-                let t = k as f64 * step;
-                let boxes = if t >= on && t < off {
-                    vec![tb(caption, "")]
-                } else {
-                    vec![]
-                };
-                (t, boxes)
-            })
-            .collect();
-        let found = detect_text_with_options(&scans, step, 40.0 * step, frame, &[], &[]);
-        assert_eq!(found.len(), 1, "step {step}: {found:?}");
-        let s = found[0].spans[0];
-        assert!(
-            s.start <= on && s.end >= off,
-            "step {step}: text on {on}–{off}s, span {}–{}",
-            s.start,
-            s.end
-        );
-        // …and no more than a step either side of what was seen.
-        assert!(on - s.start <= step + 1e-9 && s.end - off <= step + 1e-9);
+    let mut frames = (0..60)
+        .map(|k| moving_scene(480, 270, k as f64 / 10.))
+        .collect::<Vec<_>>();
+    for frame in &mut frames[11..33] {
+        caption(frame, 217);
     }
-}
-
-/// #65/#69: the same words drifting across the frame are a moving logo, not scene text mixed into
-/// the whole-frame text selectors. The bottom captions beside them stay subtitles.
-#[test]
-fn a_drifting_repeated_mark_is_split_out_as_a_moving_logo() {
-    let frame = (960, 540);
-    let mut scans = vec![];
-    for k in 0..40 {
-        let t = k as f64 * 0.5;
-        let mut boxes = vec![];
-        // A compact watermark gliding right, then back: no overlap with itself at the next scan.
-        let x = 80 + (k * 19) % 520;
-        boxes.push(tb((x, 100, x + 96, 132), "ACME"));
-        // Ordinary centred captions below it.
-        if k % 8 < 6 {
-            boxes.push(tb((320, 450, 640, 488), ""));
-        }
-        scans.push((t, boxes));
-    }
-    let found = detect_text_with_options(&scans, 0.5, 20.0, frame, &[], &[]);
-    let moving: Vec<&Detection> = found
-        .iter()
-        .filter(|d| d.kind == Kind::MovingLogo)
-        .collect();
-    assert_eq!(moving.len(), 1, "{found:#?}");
-    assert!(!moving[0].spans.is_empty());
-    assert!(
-        moving[0].bbox.2 - moving[0].bbox.0 > 200,
-        "the moving logo's box should cover its path: {:?}",
-        moving[0].bbox
-    );
+    let samples = frames.iter().step_by(4).cloned().collect::<Vec<_>>();
+    let (mut plan, found) = measure(&samples, 6.);
     assert_eq!(
         found.iter().filter(|d| d.kind == Kind::Subs).count(),
         1,
-        "{found:#?}"
+        "{found:?}"
     );
-    assert!(
-        !found.iter().any(|d| d.kind == Kind::Text && d.bbox.1 < 200),
-        "the drifting mark must not be dumped into scene text: {found:#?}"
-    );
+    for (i, f) in frames.iter().enumerate() {
+        let mut copy = f.clone();
+        plan.apply(&mut copy).unwrap();
+        assert_eq!(copy.y != f.y, (11..33).contains(&i), "frame {i}");
+    }
 }
 
-/// #69: one `text1` held subtitles, a logo, a hoodie, name bars and a nameplate, so the scene's
-/// text couldn't be kept without dropping the subtitles.
 #[test]
-fn subtitles_scene_text_and_name_bars_are_found_apart() {
-    let frame = (960, 540);
-    let mut scans = vec![];
-    for k in 0..120 {
-        let t = k as f64 * 0.5;
-        let mut boxes = vec![];
-        // Subtitles: centred, 4 s lines of changing width, with gaps.
-        let line = k / 8;
-        if k % 8 < 6 {
-            let half = 120 + (hash(line as u64) % 180) as usize;
-            boxes.push(tb((480 - half, 440, 480 + half, 480), ""));
+fn subtitles_leave_scene_text_and_a_name_bar_alone() {
+    let mut shots = (0..20)
+        .map(|k| moving_scene(480, 270, k as f64 / 5.))
+        .collect::<Vec<_>>();
+    for (i, shot) in shots.iter_mut().enumerate() {
+        if i % 8 < 6 {
+            caption(shot, 216);
         }
-        // A hoodie's print, mid-left, overlapping where wide subtitles' rows don't reach.
-        if (20..40).contains(&k) {
-            boxes.push(tb((200, 300, 330, 340), ""));
-        }
-        // A name bar, bottom left, overlapping the subtitles' row and their widest lines.
-        if (50..70).contains(&k) {
-            boxes.push(tb((40, 430, 290, 470), ""));
-        }
-        // A sign that sits across where the hoodie was and the name bar's top: no chain.
-        if (80..90).contains(&k) {
-            boxes.push(tb((250, 330, 420, 360), ""));
-        }
-        scans.push((t, boxes));
+        let (mask, _) = letters(480, 270, 20 + i, if i < 10 { 118 } else { 208 }, 4, 2, 73);
+        draw(shot, &mask, (225, 128, 128), 1.);
     }
-    let found = detect_text_with_options(&scans, 0.5, 60.0, frame, &[], &[]);
-    let subs: Vec<&Detection> = found.iter().filter(|d| d.kind == Kind::Subs).collect();
-    assert_eq!(subs.len(), 1, "{found:#?}");
-    // The subtitles alone: every span centred.
-    for s in &subs[0].spans {
-        assert!(
-            ((s.bbox.0 + s.bbox.2) / 2).abs_diff(480) < 20,
-            "{:?} in subs",
-            s.bbox
-        );
+    let (mut plan, found) = measure(&shots, 4.);
+    assert!(found.iter().any(|d| d.kind == Kind::Subs));
+    for f in &shots {
+        let mut out = f.clone();
+        plan.apply(&mut out).unwrap();
+        for y in 0..270 {
+            assert_eq!(out.y[y * 480..y * 480 + 108], f.y[y * 480..y * 480 + 108]);
+        }
     }
-    // Hoodie, name bar and sign: each its own `text`.
-    let texts: Vec<&Detection> = found.iter().filter(|d| d.kind == Kind::Text).collect();
-    assert_eq!(texts.len(), 3, "{found:#?}");
 }
 
 /// Static, opaque, white HUD text over moving footage: what a bodycam's corner block looks like.
@@ -326,62 +255,34 @@ fn the_whole_camera_stamp_block_is_kept() {
     let (w, h) = (480, 270);
     let lines = [(10, 8, 172, 29), (10, 32, 136, 53)];
     let (frames, _) = stamp_footage(w, h, &lines);
-    let ocr = vec![
-        tb(lines[0], "2026-12-05 14:22:08 -0500"),
-        tb(lines[1], "OFC J SMITH"),
-    ];
-    let (found, ignored) = detect_with_ignored_color(&frames, |_| Ok(ocr.clone())).unwrap();
+
+    let (mut plan, found) = measure(&frames, 32.);
+    assert!(found.is_empty(), "{found:?}");
+    for f in &frames {
+        let mut out = f.clone();
+        plan.apply(&mut out).unwrap();
+        assert_eq!(out.y, f.y);
+    }
+}
+
+#[test]
+fn a_logo_the_subtitles_pass_over_is_still_a_logo() {
+    let shots: Vec<_> = (0..40)
+        .map(|k| moving_scene(480, 270, k as f64 * 0.23))
+        .collect();
+    let (mut frames, mark) = watermarked(480, 270, (50, 215), 0.4, &shots);
+    for f in &mut frames[12..19] {
+        caption(f, 215);
+    }
+    let (_, found) = measure(&frames, 9.2);
     assert!(
         found
             .iter()
-            .all(|d| iou(d.bbox, lines[1]) < 0.1 && iou(d.bbox, lines[0]) < 0.1),
-        "a stamp line was taken for a logo: {found:#?}"
+            .any(|d| d.kind == Kind::Logo && iou(d.bbox, mark) > 0.4),
+        "{found:?}"
     );
-    assert_eq!(ignored.len(), 2, "both lines are the stamp: {ignored:?}");
-    // In timed scans too: the name line beside the clock never becomes text to remove.
-    let scans: Vec<(f64, Vec<TextBox>)> = (0..30)
-        .map(|k| {
-            (
-                k as f64 * 0.5,
-                if k % 10 < 5 { ocr.clone() } else { vec![] },
-            )
-        })
-        .collect();
-    assert!(detect_text_with_options(&scans, 0.5, 15.0, (w, h), &[], &[]).is_empty());
+    assert!(found.iter().any(|d| d.kind == Kind::Subs), "{found:?}");
 }
-
-/// #69: a logo with subtitles passing over it was dropped as subtitles, and never removed.
-#[test]
-fn a_logo_the_subtitles_pass_over_is_still_a_logo() {
-    let frame = (960, 540);
-    let logo = (380, 470, 580, 500);
-    let d = Detection {
-        kind: Kind::Logo,
-        id: "logo1".into(),
-        hash: "0".into(),
-        text: "BODYCAM GOAT".into(),
-        bbox: logo,
-        frame,
-        pixels: vec![1],
-        spans: vec![],
-        manual: false,
-    };
-    let scans: Vec<(f64, Vec<TextBox>)> = (0..60)
-        .map(|k| {
-            let mut boxes = vec![tb(logo, "BODYCAM GOAT")];
-            // Subtitles on the logo's own rows, mostly inside its box, some wider than it.
-            if k % 6 < 4 {
-                let half = 100 + (hash(k / 6) % 60) as usize;
-                boxes.push(tb((480 - half, 466, 480 + half, 498), ""));
-            }
-            (k as f64 * 0.5, boxes)
-        })
-        .collect();
-    let mut statics = vec![d];
-    assert!(drop_changing_statics(&mut statics, &scans, frame).is_empty());
-    assert_eq!(statics.len(), 1);
-}
-
 /// A see-through white mark, drawn at `alpha` on every frame.
 fn watermarked(
     w: usize,
@@ -412,7 +313,7 @@ fn a_faint_static_watermark_is_found_without_ocr() {
         .collect();
     for alpha in [0.25, 0.4] {
         let (frames, mark) = watermarked(w, h, (170, 215), alpha, &shots);
-        let (found, _) = detect_with_ignored_color(&frames, |_| Ok(vec![])).unwrap();
+        let (_, found) = measure(&frames, 40.);
         assert_eq!(found.len(), 1, "alpha {alpha}: {found:#?}");
         assert_eq!(found[0].kind, Kind::Logo);
         assert!(
@@ -422,10 +323,10 @@ fn a_faint_static_watermark_is_found_without_ocr() {
         );
     }
     // Nothing on clean footage, moving or still (a tripod shot holds every edge).
-    let (found, _) = detect_with_ignored_color(&shots, |_| Ok(vec![])).unwrap();
+    let (_, found) = measure(&shots, 40.);
     assert!(found.is_empty(), "{found:#?}");
     let tripod: Vec<Frame> = (0..40).map(|k| still_scene(w, h, 5, k as f64)).collect();
-    let (found, _) = detect_with_ignored_color(&tripod, |_| Ok(vec![])).unwrap();
+    let (_, found) = measure(&tripod, 40.);
     assert!(found.is_empty(), "{found:#?}");
     // A car's hood across the bottom of a moving shot is no watermark.
     let hood: Vec<Frame> = shots
@@ -440,7 +341,7 @@ fn a_faint_static_watermark_is_found_without_ocr() {
             f
         })
         .collect();
-    let (found, _) = detect_with_ignored_color(&hood, |_| Ok(vec![])).unwrap();
+    let (_, found) = measure(&hood, 40.);
     assert!(found.is_empty(), "{found:#?}");
 }
 
@@ -458,15 +359,46 @@ fn luma_err(got: &Frame, want: &Frame, r: Rect) -> f64 {
     s / ((r.2 - r.0) * (r.3 - r.1)) as f64
 }
 
-fn run(pipeline: &mut FramePipeline, frames: &[Frame]) -> Vec<Frame> {
+fn run(opts: &RemoveOptions, samples: &[Frame], frames: &[Frame]) -> (Vec<Frame>, PipelineStats) {
+    let size = (frames[0].w, frames[0].h);
+    let duration = frames.last().unwrap().pts.seconds() + 0.1;
+    let (automatic, found) = if opts.custom_regions.is_empty() {
+        measure(samples, duration)
+    } else {
+        (Plan::empty(size), vec![])
+    };
+    let (dets, methods) = opts.resolve(&found, size).unwrap();
+    let search = Searches::new(opts, &dets, 0., duration);
+    let mut plan = if search.options.guides.is_empty() {
+        automatic
+    } else {
+        Plan::fit_window(None, samples, duration, &search.options).unwrap()
+    };
+    let tracked =
+        Repair::fit_tracked_marks(size, samples, &dets.iter().collect::<Vec<_>>(), &methods);
+    let mut repair = Repair::new(
+        0.,
+        duration,
+        &plan.regions,
+        &search,
+        &dets,
+        &methods,
+        &tracked,
+        opts.smooth,
+    );
+    let mut window = plan.window(15.);
     let mut out = vec![];
     for f in frames {
-        out.extend(pipeline.push(f.clone()));
+        window.push(f.clone()).unwrap();
+        if let Some(p) = window.pop(false) {
+            out.push(plan.repair_selected(p, &mut repair).unwrap());
+        }
     }
-    out.extend(pipeline.flush());
-    out
+    while let Some(p) = window.pop(true) {
+        out.push(plan.repair_selected(p, &mut repair).unwrap());
+    }
+    (out, repair.stats)
 }
-
 fn manual(
     bbox: [f64; 4],
     start: f64,
@@ -487,7 +419,7 @@ fn manual(
 /// #68: auto filled hand-drawn boxes with math or texture and left a ghost, black splotches and a
 /// mirrored word; the summary said which method went where. Now a see-through mark under a hand
 /// box is learned from the frames and undone only when that takes it out of them; an opaque one
-/// is filled (smooth without the model); texture never mirrors in what's beside a hand box.
+/// is filled (explicit smooth fill); texture never mirrors in what's beside a hand box.
 #[test]
 fn auto_on_a_hand_drawn_box_undoes_a_see_through_mark_and_fills_an_opaque_one() {
     let (w, h) = (320, 180);
@@ -510,13 +442,8 @@ fn auto_on_a_hand_drawn_box_undoes_a_see_through_mark_and_fills_an_opaque_one() 
             )],
             ..RemoveOptions::default()
         };
-        let (dets, plan) = opts.resolve(&[], (w, h)).unwrap();
-        let refs: Vec<&Detection> = dets.iter().collect();
-        let mut p =
-            FramePipeline::new((w, h), &frames, &refs, plan, SmoothOptions::default(), None)
-                .unwrap();
-        let out = run(&mut p, &frames);
-        let stats = p.stats();
+
+        let (out, stats) = run(&opts, &frames, &frames);
         let region = stats.regions.get("custom1").copied().unwrap_or_default();
         assert_eq!(stats.texture, 0, "{stats:?}");
         if undone {
@@ -539,12 +466,9 @@ fn auto_on_a_hand_drawn_box_undoes_a_see_through_mark_and_fills_an_opaque_one() 
             // Against the same box filled smooth.
             let mut opts = opts.clone();
             opts.custom_regions[0].method = Some(Method::Smooth);
-            let (dets, plan) = opts.resolve(&[], (w, h)).unwrap();
-            let refs: Vec<&Detection> = dets.iter().collect();
-            let mut p =
-                FramePipeline::new((w, h), &frames, &refs, plan, SmoothOptions::default(), None)
-                    .unwrap();
-            let smooth = run(&mut p, &frames)
+
+            let smooth = run(&opts, &frames, &frames)
+                .0
                 .iter()
                 .zip(&clean)
                 .map(|(o, c)| luma_err(o, c, mark))
@@ -560,6 +484,14 @@ fn auto_on_a_hand_drawn_box_undoes_a_see_through_mark_and_fills_an_opaque_one() 
                 region.math == 0 && region.smooth > 0,
                 "alpha {alpha}: {stats:?}"
             );
+            let mut strict = opts.clone();
+            strict.custom_regions[0].method = Some(Method::Math);
+            let (untouched, stats) = run(&strict, &frames, &frames);
+            assert_eq!((stats.smooth, stats.texture), (0, 0));
+            assert!(untouched
+                .iter()
+                .zip(&frames)
+                .all(|(a, b)| a.y == b.y && a.uv == b.uv));
         }
     }
 }
@@ -662,18 +594,8 @@ fn a_moving_see_through_watermark_is_undone_not_smudged() {
             custom_regions: boxes(method),
             ..RemoveOptions::default()
         };
-        let (dets, plan) = opts.resolve(&[], (w, h)).unwrap();
-        let refs: Vec<&Detection> = dets.iter().collect();
-        let mut p = FramePipeline::new(
-            (w, h),
-            &samples,
-            &refs,
-            plan,
-            SmoothOptions::default(),
-            None,
-        )
-        .unwrap();
-        let out = run(&mut p, &frames);
+
+        let (out, stats) = run(&opts, &samples, &frames);
         assert_eq!(out.len(), n);
         // Over the mark's own pixels, and over the patch around it a fill would touch.
         let on_mark = out
@@ -693,7 +615,7 @@ fn a_moving_see_through_watermark_is_undone_not_smudged() {
             })
             .sum::<f64>()
             / n as f64;
-        errs.push((method, on_mark, around, p.stats()));
+        errs.push((method, on_mark, around, stats));
     }
     let before = frames
         .iter()
@@ -722,10 +644,6 @@ fn a_moving_see_through_watermark_is_undone_not_smudged() {
     );
 }
 
-fn span(start: f64, end: f64, bbox: Rect) -> Span {
-    Span { start, end, bbox }
-}
-
 /// Mean absolute chroma error (Cb + Cr) of `got` against `want` over the chroma pairs of `r`.
 fn chroma_err(got: &Frame, want: &Frame, r: Rect) -> f64 {
     let (mut s, mut n) = (0.0, 0usize);
@@ -742,7 +660,7 @@ fn chroma_err(got: &Frame, want: &Frame, r: Rect) -> f64 {
 
 /// #92: magenta, pink and purple captions left a coloured smear where they were. A caption with
 /// a soft glow, its box found short of its letters (as the luma-only scan found coloured ones,
-/// fixed in the engine's `nv12_scaled_bgra`): the fill leaves no more colour than for white.
+/// measured again on the colour planes): the fill leaves no more colour than for white.
 #[test]
 fn a_coloured_caption_leaves_no_tint() {
     let (w, h) = (960, 540);
@@ -768,21 +686,23 @@ fn a_coloured_caption_leaves_no_tint() {
         }
     }
     let caption = (bb.0 - 10, bb.1 - 10, bb.2 + 10, bb.3 + 10);
+
     const SHORT: usize = 8;
-    let det = Detection {
-        kind: Kind::Subs,
-        id: "subs1".into(),
-        hash: "0".into(),
-        text: String::new(),
-        bbox: (bb.0 + SHORT, bb.1 + 2, bb.2 - SHORT, bb.3 - 2),
-        frame: (w, h),
-        pixels: vec![],
-        spans: vec![span(
-            0.0,
-            2.0,
-            (bb.0 + SHORT, bb.1 + 2, bb.2 - SHORT, bb.3 - 2),
-        )],
-        manual: false,
+    let mut pointed = manual(
+        [
+            (bb.0 + SHORT) as f64,
+            (bb.1 + 2) as f64,
+            (bb.2 - SHORT) as f64,
+            (bb.3 - 2) as f64,
+        ],
+        0.,
+        2.,
+        None,
+    );
+    pointed.subs = true;
+    let opts = RemoveOptions {
+        custom_regions: vec![pointed],
+        ..RemoveOptions::default()
     };
     let mut results = vec![];
     for (name, colour) in [
@@ -812,11 +732,12 @@ fn a_coloured_caption_leaves_no_tint() {
                 f
             })
             .collect();
-        let refs = [&det];
-        let plan = RemoveOptions::default().build_plan(&refs).unwrap();
-        let mut p =
-            FramePipeline::new((w, h), &[], &refs, plan, SmoothOptions::default(), None).unwrap();
-        let out = run(&mut p, &frames);
+
+        let (out, stats) = run(&opts, &frames, &frames);
+        assert!(
+            stats.math > 0,
+            "{name}: no lettering matched a targeted box"
+        );
         let tint = out
             .iter()
             .zip(&clean)
@@ -841,5 +762,63 @@ fn a_coloured_caption_leaves_no_tint() {
     // A coloured caption leaves no more colour than a white one does.
     for r in &results[1..] {
         assert!(r.0 <= results[0].0 * 1.3 + 0.5, "{results:?}");
+    }
+}
+
+/// Moving overlay identification uses no transcript or hand-supplied boxes.
+/// The matching scene without the mark and an opaque moving sign must be left alone.
+#[test]
+fn a_drifting_repeated_mark_is_split_out_as_a_moving_logo() {
+    let (w, h) = (480, 270);
+    let (mw, mh) = (100, 46);
+    let mut ink = letters(mw, mh, 2, 2, 4, 4, 11).0;
+    for (dst, src) in ink.iter_mut().zip(letters(mw, mh, 14, 32, 3, 2, 12).0) {
+        *dst |= src;
+    }
+    let mut clean = vec![];
+    let mut masks = vec![];
+    for k in 0..54 {
+        let time = k as f64 / 6.;
+        let left = (165. + 115. * (time * 0.7).sin()) as usize;
+        let top = (108. + 37. * (time * 0.47).cos()) as usize;
+        clean.push(moving_scene(w, h, time));
+        masks.push(shifted(&ink, mw, mh, (w, h), left, top));
+    }
+    let add = |alpha| {
+        let mut result = clean.clone();
+        for (f, mask) in result.iter_mut().zip(&masks) {
+            draw(f, mask, (235, 128, 128), alpha);
+        }
+        result
+    };
+    let marked = add(0.35);
+    let (_, found) = measure(&marked, 9.);
+    let moving = found
+        .iter()
+        .filter(|d| d.kind == Kind::MovingLogo)
+        .collect::<Vec<_>>();
+    assert_eq!(moving.len(), 1, "{found:?}");
+    assert!(moving[0].spans.len() > 20);
+    assert!(moving[0].bbox.2 - moving[0].bbox.0 > w / 2);
+
+    let (out, stats) = run(&RemoveOptions::default(), &marked, &marked);
+    let error = |frames: &[Frame]| {
+        frames
+            .iter()
+            .zip(&clean)
+            .zip(&masks)
+            .map(|((f, c), m)| err_on(f, c, m))
+            .sum::<f64>()
+            / frames.len() as f64
+    };
+    let (before, after) = (error(&marked), error(&out));
+    assert!(
+        after < before * 0.6,
+        "moved ink residual {after:.1}, before {before:.1}"
+    );
+    assert!(stats.math > 40 && stats.smooth == 0);
+    for scene in [&clean, &add(1.)] {
+        let (_, other) = measure(scene, 9.);
+        assert!(!other.iter().any(|d| d.kind == Kind::MovingLogo));
     }
 }

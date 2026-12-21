@@ -645,7 +645,7 @@ pub fn issues(view: &View, files: &Files, held: bool) -> Vec<Value> {
         json!({
             "kind": "burned_subtitles", "media": view.project.media(media).map(|media| &media.name),
             "start": found.start, "end": found.end, "seconds": found.seconds, "band_top": found.top, "clips": clips,
-            "fix": "the footage has burned-in subtitles: call clean_footage (method \"auto\" adapts by scene exposure and detail; override any spot with ranges like \"0:48-0:55=smooth\" or \"=keep\") on the ranges this edit plays; never scale up or crop past them, which costs the picture its resolution",
+            "fix": "Call clean_footage on the played footage. Check the transitions. If any burned-in subtitles remain, verify a tight subtitle guide with preview_overlays in excerpt seconds, then pass it to clean_footage on that media in source seconds. Preserve the camera stamp. Avoid blurring a band, zooming or cropping.",
         })
     }));
     issues.extend(lost(view));

@@ -33,6 +33,35 @@ fn visible(probes: &[Probe], f: &Frame) -> bool {
     probes.len() >= 12 && probes.iter().map(|p| p.vote(f)).sum::<i32>() >= 2 * probes.len() as i32
 }
 
+// A logo can disappear on a cut and reappear in the context beyond the
+// requested trim. Give each visible run just its own sample intervals.
+// Rendering still checks the signature on every full-rate frame.
+fn appearances<'a>(
+    current: &'a [Frame],
+    probes: &[Probe],
+    span: [f64; 2],
+) -> (Vec<&'a Frame>, Vec<[f64; 2]>) {
+    let mut shown = Vec::new();
+    let mut spans = Vec::new();
+    let mut start = None;
+    let mut previous = None;
+    for f in current {
+        let at = f.pts.seconds();
+        let boundary = previous.map_or(span[0], |last: f64| (last + at) * 0.5);
+        if visible(probes, f) {
+            shown.push(f);
+            start.get_or_insert(boundary);
+        } else if let Some(t) = start.take() {
+            spans.push([t, boundary]);
+        }
+        previous = Some(at);
+    }
+    if let Some(t) = start {
+        spans.push([t, span[1]]);
+    }
+    (shown, spans)
+}
+
 fn edge(frames: &[Frame], x: usize, y: usize, s: usize) -> Option<Probe> {
     let w = frames[0].w;
     let p = y * w + x;
@@ -57,32 +86,65 @@ fn edge(frames: &[Frame], x: usize, y: usize, s: usize) -> Option<Probe> {
     best
 }
 
-fn candidates(reference: Option<&[Frame]>, shot: &[Frame]) -> Vec<Rect> {
-    let refs = reference.unwrap_or(shot);
-    let (w, h) = (refs[0].w, refs[0].h);
+/// Source evidence shared across all 10-second windows of a recording.
+/// A hot loop over all reference samples runs once per original. The
+/// individual shots must still prove the mark is present.
+pub struct Reference<'a> {
+    pub(super) frames: std::borrow::Cow<'a, [Frame]>,
+    edges: std::sync::OnceLock<Vec<(usize, Probe)>>,
+}
+
+impl<'a> Reference<'a> {
+    pub fn new(frames: impl Into<std::borrow::Cow<'a, [Frame]>>) -> Self {
+        Self {
+            frames: frames.into(),
+            edges: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+fn candidates(reference: Option<&Reference<'_>>, shot: &[Frame]) -> Vec<Rect> {
+    let (w, h) = (shot[0].w, shot[0].h);
     let s = (h / 270).max(2) & !1;
     let cell = s * 4;
     let (cols, rows) = (w.div_ceil(cell), h.div_ceil(cell));
     let mut votes = vec![0u8; cols * rows];
-    for y in (h / 5..h - s).step_by(s) {
-        for x in (s..w - s).step_by(s) {
-            if let Some(p) = edge(refs, x, y, s) {
-                // On a standalone clip a long caption can dominate the
-                // average. Only group edges found throughout the clip.
-                if reference.is_none()
-                    && shot.chunks(shot.len().div_ceil(3)).any(|group| {
-                        group.iter().map(|f| p.vote(f)).sum::<i32>() < group.len() as i32 * 7
-                    })
-                {
-                    continue;
-                }
-                if shot.iter().step_by(4).map(|f| p.vote(f)).sum::<i32>()
-                    >= shot.len().div_ceil(4) as i32 * 4
-                {
-                    votes[y / cell * cols + x / cell] += 1;
+    let mut measure = |i: usize, p: Probe| {
+        if shot.iter().step_by(4).map(|f| p.vote(f)).sum::<i32>()
+            >= shot.len().div_ceil(4) as i32 * 4
+        {
+            votes[i] += 1;
+        }
+    };
+    let scan = |frames: &[Frame], visit: &mut dyn FnMut(usize, Probe)| {
+        for y in (h / 5..h - s).step_by(s) {
+            for x in (s..w - s).step_by(s) {
+                if let Some(p) = edge(frames, x, y, s) {
+                    visit(y / cell * cols + x / cell, p);
                 }
             }
         }
+    };
+    if let Some(reference) = reference {
+        let edges = reference.edges.get_or_init(|| {
+            let mut edges = vec![];
+            scan(&reference.frames, &mut |i, p| edges.push((i, p)));
+            edges
+        });
+        for &(i, p) in edges {
+            measure(i, p);
+        }
+    } else {
+        // A long caption can dominate a standalone excerpt. Only group
+        // edges found throughout the clip.
+        scan(shot, &mut |i, p| {
+            if shot
+                .chunks(shot.len().div_ceil(3))
+                .all(|group| group.iter().map(|f| p.vote(f)).sum::<i32>() >= group.len() as i32 * 7)
+            {
+                measure(i, p);
+            }
+        });
     }
     let mut result = vec![];
     for seed in 0..votes.len() {
@@ -197,6 +259,10 @@ fn registered(frames: &[Frame], probes: &[Probe]) -> bool {
 }
 
 pub(super) fn changing(refs: &[Frame], rect: Rect) -> bool {
+    variation(refs, rect) > 1. / 6.
+}
+
+fn variation(refs: &[Frame], rect: Rect) -> f32 {
     // Even on a locked interview the picture can contain strong stationary
     // edges. Refuse to learn a plate unless the surrounding footage changes.
     let (w, h) = (refs[0].w, refs[0].h);
@@ -219,10 +285,27 @@ pub(super) fn changing(refs: &[Frame], rect: Rect) -> bool {
             }
         }
     }
-    varied * 6 > total
+    varied as f32 / total.max(1) as f32
 }
 
-fn solid(refs: &[Frame], shot: &[&Frame], rect: Rect, local: bool) -> Option<Vec<usize>> {
+fn solid(
+    samples: &[Frame],
+    shot: &[&Frame],
+    rect: Rect,
+    local: bool,
+    probes: &[Probe],
+) -> Option<Vec<usize>> {
+    // A title card can have nearly the luma of the coloured lettering
+    // but none of the white symbol between it. Use the source frames
+    // that actually showed the mark when estimating its opaque ink.
+    let seen: Vec<_> = samples
+        .iter()
+        .filter(|f| local || visible(probes, f))
+        .collect();
+    if seen.len() < samples.len().div_ceil(2).max(4) {
+        return None;
+    }
+    let refs = seen.as_slice();
     let (w, h) = (refs[0].w, refs[0].h);
     let margin = if local { h / 180 } else { h / 48 };
     let (l, t, r, b) = patch::pad(rect, margin, (w, h));
@@ -321,6 +404,8 @@ enum Method {
 pub(super) struct Logo {
     pub rect: Rect,
     pub span: [f64; 2],
+    pub appearances: Vec<[f64; 2]>,
+    pub guide: Option<usize>,
     probes: Vec<Probe>,
     method: Method,
 }
@@ -344,10 +429,10 @@ impl Logo {
         plates: &[Rect],
         motion: Option<&super::motion::Motion>,
         nearby: &[std::sync::Arc<super::motion::View>],
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let at = f.pts.seconds();
         if at < self.span[0] || at >= self.span[1] || !visible(&self.probes, f) {
-            return Ok(());
+            return Ok(false);
         }
         match &mut self.method {
             Method::Solid(p) => {
@@ -360,44 +445,52 @@ impl Logo {
             }
             Method::Blend(a) => a.apply(f),
         }
-        Ok(())
+        Ok(true)
     }
 }
 
 pub(super) fn locate(
-    reference: Option<&[Frame]>,
+    reference: Option<&Reference<'_>>,
     shot: &[Frame],
     guides: &[Guide],
+    camera: &clock::Camera,
     duration: f64,
+    strict: bool,
 ) -> Result<Vec<Logo>, String> {
     let (w, h) = (shot[0].w, shot[0].h);
     let mut result = vec![];
     let mut marks = candidates(reference, shot)
         .into_iter()
-        .map(|r| (r, [0., duration], false))
+        .filter(|&r| !camera.includes_readout(r))
+        .map(|r| (r, [0., duration], None::<usize>))
         .collect::<Vec<_>>();
-    for g in guides.iter().filter(|g| g.kind == Target::Logo) {
+    for (index, g) in guides
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.kind == Target::Logo)
+    {
         let rect = g.rect(w, h);
         if marks.iter().any(|(r, span, guided)| {
-            *guided && overlaps(*r, rect) && span[0] < g.end && span[1] > g.start
+            guided.is_some() && overlaps(*r, rect) && span[0] < g.end && span[1] > g.start
         }) {
             return Err("Combine overlapping logo guides for the same time range".into());
         }
-        marks.retain(|(r, _, guided)| *guided || !overlaps(*r, rect));
-        marks.push((rect, [g.start, g.end], true));
+        marks.retain(|(r, _, guided)| guided.is_some() || !overlaps(*r, rect));
+        marks.push((rect, [g.start, g.end], Some(index)));
     }
     let mut area = 0;
-    for (rect, span, guided) in marks {
+    for (rect, span, guide) in marks {
+        let guided = guide.is_some();
         let local = shot.partition_point(|f| f.pts.seconds() < span[0])
             ..shot.partition_point(|f| f.pts.seconds() < span[1]);
         let current = &shot[local];
         if current.is_empty() {
-            if guided {
+            if strict && guided {
                 return Err("The logo guide falls between samples. Try a shorter excerpt or a longer guide.".into());
             }
             continue;
         }
-        let mut samples = reference.unwrap_or(shot);
+        let mut samples = reference.map_or(shot, |r| &*r.frames);
         let mut local = reference.is_none();
         let mut probes = signature(samples, rect);
         if guided && current.len() >= 4 && !current.iter().any(|f| visible(&probes, f)) {
@@ -407,12 +500,14 @@ pub(super) fn locate(
         }
         // A cutaway or end card without the logo is evidence of absence,
         // and must not count against the opaque strokes of a visible mark.
-        let shown: Vec<_> = current.iter().filter(|f| visible(&probes, f)).collect();
+        let (shown, appearances) = appearances(current, &probes, span);
+        let movement = variation(samples, rect);
+        let dim = movement <= 1. / 6.;
         if shown.is_empty()
-            || !changing(samples, rect)
-            || (local && !guided && !registered(samples, &probes))
+            || (dim && (!local || movement <= 1. / 14. || shown.len() != current.len()))
+            || (local && (!guided || dim) && !registered(samples, &probes))
         {
-            if guided {
+            if strict && guided {
                 return Err("Couldn't verify a fixed mark inside the timed guide. Try the same section of the longer original.".into());
             }
             continue;
@@ -425,21 +520,41 @@ pub(super) fn locate(
                 "Too many large logo masks. Try a shorter preview or tighter guides.".into(),
             );
         }
-        if let Some(points) = solid(samples, &shown, rect, local) {
+        if dim {
+            if let Some(layer) = Layer::on_shadows(samples, rect) {
+                result.push(Logo {
+                    rect,
+                    span,
+                    appearances,
+                    guide,
+                    probes,
+                    method: Method::Blend(Box::new(layer)),
+                });
+            } else if strict && guided {
+                return Err(
+                    "Too little background movement. Use the longer original to verify this mark."
+                        .into(),
+                );
+            }
+        } else if let Some(points) = solid(samples, &shown, rect, local, &probes) {
             if let Some(p) = Patch::new((w, h), &points) {
                 result.push(Logo {
                     rect: p.rect,
                     span,
+                    appearances,
+                    guide,
                     probes,
                     method: Method::Solid(p),
                 });
-            } else if guided {
+            } else if strict && guided {
                 return Err("Couldn't isolate the logo strokes inside the timed guide".into());
             }
         } else {
             result.push(Logo {
                 rect,
                 span,
+                appearances,
+                guide,
                 probes,
                 method: Method::Blend(Box::new(Layer::new(samples, rect))),
             });

@@ -22,6 +22,8 @@ runs:
       with:
         path: app/.nightly-programs
         key: programs-${{ inputs.native }}
+        # Only the job making the archive needs the files on a hit.
+        lookup-only: ${{ inputs.warm == 'true' }}
     - if: steps.programs.outputs.cache-hit != 'true'
       uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       with:
@@ -40,7 +42,10 @@ runs:
       shell: bash
       run: |
         echo "prefix=incremental-${{ inputs.target }}-nightly-${{ inputs.compiler }}-${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}" >> "$GITHUB_OUTPUT"
-        echo "generation=$((GITHUB_RUN_NUMBER / 20))" >> "$GITHUB_OUTPUT"
+        # Each platform keeps about 700 MB. Refresh them ten pushes apart.
+        offset=0
+        if [ "$RUNNER_OS" = Linux ]; then offset=10; fi
+        echo "generation=$(((GITHUB_RUN_NUMBER + offset) / 20))" >> "$GITHUB_OUTPUT"
     - id: incremental
       if: steps.programs.outputs.cache-hit != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6

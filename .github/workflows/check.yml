@@ -65,7 +65,14 @@ jobs:
           scripts/ci-keys.sh ${{ matrix.part != 'ts' && matrix.target || '' }} >> "$GITHUB_OUTPUT"
           echo "graph=${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}" >> "$GITHUB_OUTPUT"
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          echo "generation=$((GITHUB_RUN_NUMBER / 20))" >> "$GITHUB_OUTPUT"
+          # Spread the large compiler snapshots over different pushes so they don't evict
+          # several GB of still-useful dependencies at once.
+          case "${{ matrix.part }}" in
+            server-unit) offset=7 ;;
+            rust) offset=14 ;;
+            *) offset=0 ;;
+          esac
+          echo "generation=$(((GITHUB_RUN_NUMBER + offset) / 20))" >> "$GITHUB_OUTPUT"
           # PRs can read main's caches. Writing gigabytes under each PR or stable tag evicts main's builds.
           echo "save=${{ github.event_name == 'push' && github.ref_type == 'branch' }}" >> "$GITHUB_OUTPUT"
       # Only reuse passes on the same target, Rust release and inputs. The server pass includes the

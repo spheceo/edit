@@ -5,16 +5,9 @@ name: Engine cache
 # This job has no signing credentials, publishing permissions or access to production.
 on:
   push:
+    # A compiler upgrade or eviction can leave even a UI-only push without its matching
+    # programs. Discover that while Check runs, before an emergency nightly needs them.
     branches: [main]
-    paths:
-      - "app/Cargo.toml"
-      - "app/Cargo.lock"
-      - "app/.cargo/**"
-      - "app/crates/**"
-      - "app/assets/**"
-      - "app/scripts/**"
-      - ".github/actions/**"
-      - ".github/workflows/engine-cache.yml"
   workflow_dispatch:
 
 permissions:

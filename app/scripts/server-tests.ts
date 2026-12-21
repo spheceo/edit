@@ -4,7 +4,7 @@
 // On the Mac, --prepare runs the binary tests here and sends the integration test executable
 // to the other runners. Each --shard selects its share from the same complete list of tests.
 // cargo test --test <name> and just check-server tests keep using each file directly.
-import { unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
 interface Program {
@@ -33,8 +33,19 @@ const modules = server.map(t => {
 });
 
 async function compile(args: string[]) {
-  writeFileSync(root, modules.join(""), { flag: "wx" });
+  const source = modules.join("");
+  writeFileSync(root, source, { flag: "wx" });
   try {
+    // Recreating an identical module list would make Cargo link the whole suite on every local
+    // run. Keep only that generated file's timestamp. Cargo still tracks each test source itself.
+    const previous = "target/ci_suites.rs";
+    if (existsSync(previous) && readFileSync(previous, "utf8") === source) {
+      const { mtime } = statSync(previous);
+      utimesSync(root, mtime, mtime);
+    } else {
+      mkdirSync("target", { recursive: true });
+      writeFileSync(previous, source);
+    }
     const targets = ["--test", "ci_suites", ...suites("edit-window").flatMap(t => ["--test", t.name])];
     const cargo = Bun.spawn([...args, ...targets, "--no-run", "--message-format=json-render-diagnostics"], {
       stdout: "pipe", stderr: "inherit",

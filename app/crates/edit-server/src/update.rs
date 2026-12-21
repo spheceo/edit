@@ -1184,6 +1184,8 @@ fn swap_in(fresh: &Path, dir: &Path, exe: &Path, name: &str) -> Result<(), Strin
 fn stage(fresh: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
     let temp = dir.join(format!(".{name}-update"));
     let unwritable = |error: std::io::Error| {
+        // A failed copy can leave a large partial file on an already full disk.
+        let _ = std::fs::remove_file(&temp);
         format!(
             "can't write to {} ({error}); reinstall with the install script",
             dir.display()
@@ -1373,6 +1375,15 @@ mod tests {
         assert!(error.contains("edit-ui"));
         assert_eq!(std::fs::read_to_string(&server).unwrap(), "old server");
         assert!(!bin.path().join("edit-ffmpeg").exists());
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_no_partial_update() {
+        let bin = tempfile::tempdir().unwrap();
+        let partial = bin.path().join(".edit-ui-update");
+        std::fs::write(&partial, "unfinished").unwrap();
+        assert!(stage(&bin.path().join("missing"), bin.path(), "edit-ui").is_err());
+        assert!(!partial.exists());
     }
 
     #[test]

@@ -2454,6 +2454,31 @@ pub struct Adopted {
     pub stayed: Vec<String>,
 }
 
+// Import assigns a playback URL in shared edits. Inherit the words at
+// that final address, never at a temporary encoder output path.
+fn inherit_words(app: &App, original: &Media, file: &str, copy: &Media) {
+    let target = app.media.paths(&copy.path).transcript;
+    if target.exists() {
+        return;
+    }
+    let Some(words) = [original.path.as_str(), file]
+        .into_iter()
+        .find_map(|path| std::fs::read(app.media.paths(path).transcript).ok())
+    else {
+        return;
+    };
+    if let Some(dir) = target.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if crate::files::write_atomic(&target, &words).is_ok() {
+        app.media.set(&copy.path, |s| {
+            s.transcript = crate::media::Stage::Ready;
+            s.transcript_error = None;
+            s.transcript_retry_at = None;
+        });
+    }
+}
+
 /// A cleaned copy of `original` into the project, as a clean ends: imported, marked where it's clean (`used` with the
 /// engine's margin; none: all of it), and only the video clips it's clean through moved onto it; earlier cleaned
 /// copies no clip plays any more are dropped. Its original's transcript (`transcript_of`'s) is kept on it.
@@ -2467,15 +2492,6 @@ pub fn adopt_cleaned(
 ) -> Result<Adopted, String> {
     let out_dir = app.store.uploads_dir(project_id).join("cleaned");
     let cleaned_text = cleaned_path.to_string_lossy().into_owned();
-    // The original's transcript is the copy's too (the clock is identical).
-    let from = app.media.paths(transcript_of).transcript;
-    let to = app.media.paths(&cleaned_text).transcript;
-    if from.exists() && !to.exists() {
-        if let Some(dir) = to.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::copy(&from, &to);
-    }
     let imported = crate::import::import_paths(
         app,
         project_id,
@@ -2499,7 +2515,7 @@ pub fn adopt_cleaned(
     let original_id = original.id.clone();
     let new_id = imported_id.clone();
     let out_prefix = out_dir.clone();
-    let (_, (adopted, dropped, obsolete)) =
+    let (live, (adopted, dropped, obsolete)) =
         app.store.update(project_id, "clean", move |project| {
             let mut adopted = Adopted {
                 imported_id: new_id.clone(),
@@ -2611,6 +2627,9 @@ pub fn adopt_cleaned(
             }
             Ok((adopted, dropped, obsolete))
         })?;
+    if let Some(copy) = live.project.media(&adopted.imported_id) {
+        inherit_words(app, original, transcript_of, copy);
+    }
     // Said where everyone watching hears it (`edit events`): its clips play another media id now.
     let moved = adopted.moved.len();
     let text = format!(
@@ -3260,7 +3279,7 @@ pub fn clean_project_media(
             };
             if let Some(item) = receipt
                 .as_ref()
-                .and_then(|r| r.current(&now, &original, &ids, &used, &detections))
+                .and_then(|r| r.current(app, &now, &original, &ids, &used, &detections))
             {
                 results.push(item);
                 again.retain(|id| id != &original.id);
@@ -3418,11 +3437,7 @@ pub fn clean_project_media(
                 again.push(original.id.clone());
                 queue.push((original.clone(), follow_up(&given)));
             }
-            if let Some(receipt) =
-                receipt.filter(|_| adopted.not_covered == 0 && adopted.stayed.is_empty())
-            {
-                receipt.save(&adopted.imported_id, &cleaned, &notes);
-            }
+            reuse::finish(app, project_id, &adopted, &cleaned, receipt, &notes);
             notes.extend(moved_notes(
                 &original.id,
                 &adopted.imported_id,

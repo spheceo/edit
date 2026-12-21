@@ -4373,6 +4373,111 @@ async fn script_import_resumes_after_disk_pressure_without_repeating_finished_wo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cleaning_a_shared_edit_reuses_its_master_and_original_words() {
+    let _turn = SERIAL.lock().await;
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("Shared clean").await;
+    client.app.cloud_projects.adopt(&id);
+    let input = video(home.path(), "source.mp4", 3, 13);
+    let app = Arc::clone(&client.app);
+    let project = id.clone();
+    let added = tokio::task::spawn_blocking(move || {
+        edit_server::import::import_paths(
+            &app,
+            &project,
+            &[input.to_string_lossy().into_owned()],
+            true,
+            "script",
+        )
+        .unwrap()
+        .added
+    })
+    .await
+    .unwrap();
+    let original = &added[0];
+    let source = project_of(&client, &id)
+        .unwrap()
+        .media(original)
+        .unwrap()
+        .clone();
+    let before = client.app.media.paths(&source.path).transcript;
+    let words = json!({ "words": [{ "text": "saved", "start": 0.0, "end": 0.5 }] }).to_string();
+    std::fs::create_dir_all(before.parent().unwrap()).unwrap();
+    std::fs::write(&before, &words).unwrap();
+
+    let route = format!("/api/projects/{id}/clean/remove");
+    let first = client
+        .post(
+            &route,
+            json!({
+                "media": original, "only": ["boxes"], "method":"smooth", "encoder": "sw-x264",
+                "add": [{ "bbox": [0.05, 0.55, 0.3, 0.72] }],
+            }),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let first = first.json()["items"][0].clone();
+    assert_eq!(first["clipsUpdated"], 1, "{first}");
+    let edited = project_of(&client, &id).unwrap();
+    let copy = edited
+        .media(first["cleanedMediaId"].as_str().unwrap())
+        .unwrap();
+    let cloud = copy.cloud.as_ref().unwrap();
+    let cache = client.app.store.cache_dir();
+    let master = cloud_media::local_path(&cache, &cloud.original);
+    assert!(master.is_file());
+    assert!(edit_server::media::playback_key(&copy.path).is_some());
+    until("the shared clean has a master and a working copy", || {
+        let remote = world.lock().unwrap();
+        remote.objects.contains_key(&cloud.original)
+            && remote.objects.contains_key(cloud.proxy.as_ref().unwrap())
+    })
+    .await;
+
+    let before_repeat = client.app.store.get(&id).unwrap().rev;
+    let again = client
+        .post(&route, json!({"media":original, "encoder":"sw-x264"}))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    let repeat = again.json()["items"][0].clone();
+    assert_eq!(repeat["cleanedMediaId"], copy.id, "{repeat}");
+    assert_eq!(repeat["clipsUpdated"], 0);
+    assert_eq!(repeat["backend"], "cached");
+    assert_eq!(repeat["chunksReused"], first["chunksTotal"]);
+    assert_eq!(client.app.store.get(&id).unwrap().rev, before_repeat);
+    assert_eq!(project_of(&client, &id).unwrap().clips, edited.clips);
+    let saved = client.app.media.paths(&copy.path).transcript;
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), words);
+    assert_eq!(
+        client.app.media.status(&copy.path).transcript,
+        edit_server::media::Stage::Ready
+    );
+    let stage = client
+        .app
+        .store
+        .uploads_dir(&id)
+        .join("cleaned")
+        .join(&copy.name);
+    assert!(
+        !stage.exists(),
+        "the shared copy still has a second local master"
+    );
+    let verify = client
+        .post(
+            &format!("/api/projects/{id}/clean/verify"),
+            json!({"media":original}),
+        )
+        .await;
+    assert_eq!(verify.status, StatusCode::OK, "{}", verify.text());
+    assert_eq!(verify.json()["items"][0]["cleanedMediaId"], copy.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn local_first_builds_a_working_copy_from_the_cleaners_hevc() {
     let _turn = SERIAL.lock().await;
     if common::ffmpeg().is_none() {

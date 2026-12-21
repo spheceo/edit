@@ -120,7 +120,8 @@ fn is_file(path: &Path) -> bool {
     path.is_file()
 }
 
-/// The source file a music-removed sound was cleaned from, or None for any other file.
+/// A picture-only clean keeps its original audio and clock. Follow the
+/// original's words even when they landed after the cleaned copy.
 fn cleaned_from(app: &App, source: &str) -> Option<String> {
     for summary in app.store.list() {
         let Some(live) = app.store.cached(&summary.id) else {
@@ -129,6 +130,13 @@ fn cleaned_from(app: &App, source: &str) -> Option<String> {
         let Some(media) = live.project.media.iter().find(|one| one.path == source) else {
             continue;
         };
+        if let Some(id) = &media.cleaned_from {
+            return live
+                .project
+                .media(id)
+                .filter(|original| original.cleaned_from.is_none() && original.path != source)
+                .map(|original| original.path.clone());
+        }
         let Some(info) = crate::house_rules::cleaned_info(media) else {
             continue;
         };
@@ -143,7 +151,7 @@ fn cleaned_from(app: &App, source: &str) -> Option<String> {
 /// narration import has its own hearing. Wait for research before paying
 /// for a first pass so Scribe has the case names on its first request.
 pub(crate) fn after_import(app: &Arc<App>, id: &str, added: &[String], origin: &str) {
-    if matches!(origin, "voice" | "script" | "link") {
+    if matches!(origin, "voice" | "script" | "link" | "clean") {
         return;
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {

@@ -52,6 +52,13 @@ interface Signed {
 
 type Session = Code | Signed;
 
+// The scene's sandbox has no cookie on its asset requests. Its random ticket is only
+// good for one effect folder, through this login's current directory and credentials.
+interface Effect {
+  machine: string;
+  folder: string;
+}
+
 export function json(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff" } });
 }
@@ -177,6 +184,8 @@ export class BrowserSession {
 
   private async handle(url: URL): Promise<Response> {
     const path = url.pathname;
+    const effect = path === "/effect" ? await this.state.storage.get<Effect>("effect:" + url.searchParams.get("ticket")) : undefined;
+    if (path === "/effect" && !effect) return json({ error: "No such effect." }, 404);
     const session = await this.state.storage.get<Session>("session");
     if (path === "/sign-out") {
       await this.clear(session);
@@ -204,12 +213,24 @@ export class BrowserSession {
       const devices = this.directory.rows.map(({ machine, name, kind, model, online, build, persistent }) => ({ machine, name, kind, model, online, build, persistent }));
       return json({ local: null, devices });
     }
-    if (path !== "/target") return json({ error: "No such route." }, 404);
-    const device = this.directory.rows.find((row) => row.machine === url.searchParams.get("machine"));
+    if (path !== "/target" && !effect) return json({ error: "No such route." }, 404);
+    const machine = effect?.machine ?? url.searchParams.get("machine");
+    const device = this.directory.rows.find((row) => row.machine === machine);
     if (!device) return json({ error: "This computer isn’t signed in to your account." }, 404);
     if (device.online === false) return json({ error: device.name + " is offline. Open Edit on it and try again." }, 503);
+    const folder = path === "/target" && url.searchParams.get("folder");
+    if (folder) {
+      const key = "folder:" + device.machine + folder;
+      let ticket = await this.state.storage.get<string>(key);
+      if (!ticket) {
+        ticket = crypto.randomUUID();
+        await this.state.storage.put("effect:" + ticket, { machine: device.machine, folder });
+        await this.state.storage.put(key, ticket);
+      }
+      return json({ ticket });
+    }
     // Private response for this Worker's proxy only.
-    return json({ hostname: device.hostname, access: current.access });
+    return json({ hostname: device.hostname, access: current.access, ...effect });
   }
 
   fetch(request: Request): Promise<Response> {

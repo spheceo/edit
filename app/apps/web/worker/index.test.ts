@@ -63,11 +63,16 @@ async function setup() {
     ] }, { status });
   });
   const sessions = new Map<unknown, BrowserSession>();
+  const ids = new Map<string, string>();
   const env: Env = {
     ASSETS: { fetch: async () => new Response("Edit") },
     SIGN_IN: { limit: async () => ({ success: true }) },
     SESSIONS: {
-      idFromName: (id) => id,
+      idFromName: (name) => {
+        if (!ids.has(name)) ids.set(name, ids.size.toString(16).padStart(64, "0"));
+        return ids.get(name);
+      },
+      idFromString: (id) => id,
       get: (id) => {
         if (!sessions.has(id)) sessions.set(id, new BrowserSession(memory(), { ACCOUNTS: { fetch: accounts }, RELAY: { fetch: relay } }));
         return sessions.get(id)!;
@@ -89,7 +94,7 @@ async function setup() {
     vi.advanceTimersByTime(3000);
     expect((await (await ask("/api/account")).json()).signed_in).toBe(true);
   };
-  return { ask, env, send, relay, accounts, signIn, hostname, access: () => access, cookie: () => cookie,
+  return { ask, env, send, relay, accounts, signIn, hostname, sleeping, access: () => access, cookie: () => cookie,
     pending: (value: boolean) => { pending = value; }, directoryStatus: (value: number) => { status = value; } };
 }
 
@@ -138,10 +143,91 @@ describe("Edit's web client", () => {
       expect((await ask("/api/devices/" + id + "/api/projects")).status).toBe(404);
     }
     expect((await ask("/api/devices/asleep-123/api/projects", { method: "POST" })).status).toBe(503);
-    for (const route of ["/remote/admin", "/api/account", "/api/host/mode", "/api/update", "/api/devices/other-123/api/projects"]) {
+    for (const route of ["/remote/admin", "/api/account", "/api/host/mode", "/api/update", "/api/device-effects/a/scene.html", "/api/devices/other-123/api/projects"]) {
       expect((await ask(PATH + route)).status).toBe(404);
     }
     expect(relay).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("keeps two tabs on their own computers when one tunnel goes down", async () => {
+    const { ask, signIn, send, hostname, sleeping } = await setup();
+    sleeping.online = true;
+    await signIn();
+    const other = "/api/devices/" + sleeping.machine;
+    const post = (computer: string) => ask(computer + "/api/projects", { method: "POST", body: "{}" });
+    const destinations = () => send.mock.calls.map(([url, init]) => [url, new Headers(init?.headers).get("x-edit-device")]);
+    await Promise.all([post(PATH), post(other)]);
+    const mini = ["https://" + hostname + "/api/projects", DEVICE];
+    const laptop = ["https://" + sleeping.hostname + "/api/projects", sleeping.machine];
+    expect(destinations()).toEqual(expect.arrayContaining([mini, laptop]));
+    expect(send).toHaveBeenCalledTimes(2);
+    send.mockClear();
+    send.mockResolvedValueOnce(new Response(null, { status: 530 }));
+    expect((await post(PATH)).status).toBe(502);
+    expect(destinations()).toEqual([mini]);
+    expect((await post(other)).ok).toBe(true);
+    expect(destinations()).toEqual([mini, laptop]);
+  });
+
+  it("lets a sandbox read just its own remote assets without a cookie, until sign-out", async () => {
+    const { ask, env, signIn, send, hostname, access, cookie } = await setup();
+    const root = "/api/effects/0123456789abcdef0123456789abcdef/project/lower-third/";
+    const scene = PATH + root + "scene.html?v=25";
+    const sandbox = (path: string, init: RequestInit = {}) => handle(new Request(SITE + path, {
+      headers: { origin: "null", "sec-fetch-site": "cross-site" }, ...init,
+    }), env, send);
+    expect((await ask(scene)).status).toBe(401);
+    await signIn();
+    expect((await ask(scene, { headers: { origin: "null" } })).status).toBe(403);
+    const open = await ask(scene);
+    expect(open.status).toBe(307);
+    const location = open.headers.get("location")!;
+    expect(location).toMatch(/^\/api\/device-effects\/[a-f0-9]{64}\/[a-f0-9-]{36}\/scene\.html\?v=25$/u);
+    expect(location).not.toContain(cookie().split("=")[1]);
+    expect(location).not.toContain("0123456789abcdef");
+    expect((await ask(scene)).headers.get("location")).toBe(location);
+    const folder = location.slice(0, location.lastIndexOf("/") + 1);
+    const policy = "sandbox allow-scripts; default-src 'none'; script-src https://" + hostname + root;
+    send.mockResolvedValueOnce(new Response("<html>", { headers: { "content-security-policy": policy } }));
+    const frame = await sandbox(location);
+    expect(frame.headers.get("access-control-allow-origin")).toBeNull();
+    expect(frame.headers.get("referrer-policy")).toBe("no-referrer");
+    const csp = frame.headers.get("content-security-policy");
+    expect(csp).toContain("sandbox allow-scripts; default-src 'none'");
+    expect(csp).toContain("script-src 'unsafe-inline' 'unsafe-eval' " + SITE + folder);
+    expect(csp).toContain("connect-src " + SITE + folder + ";");
+    expect(csp).toContain("frame-ancestors 'self'");
+    expect(csp).not.toContain(hostname);
+    expect(send.mock.calls[0][0]).toBe("https://" + hostname + root + "scene.html?v=25");
+    for (const file of ["title%20card.js", "edit-fonts/face.woff2", "edit-map/v1/3dtiles/tile.json?query=a%2Fb"]) {
+      send.mockResolvedValueOnce(new Response("asset", { headers: {
+        "content-security-policy": policy, "access-control-allow-origin": "null", "set-cookie": "bad=1",
+      } }));
+      const result = await sandbox(folder + file, file.endsWith(".js") ? { headers: { "sec-fetch-site": "cross-site" } } : {});
+      expect(await result.text()).toBe("asset");
+      expect(result.headers.get("access-control-allow-origin")).toBe("null");
+      expect(result.headers.has("set-cookie")).toBe(false);
+      const [url, init] = send.mock.calls.at(-1)!;
+      expect(url).toBe("https://" + hostname + root + file);
+      const headers = new Headers(init?.headers);
+      expect(headers.get("authorization")).toBe("Bearer " + access());
+      expect(headers.get("x-edit-device")).toBe(DEVICE);
+      expect(headers.has("origin")).toBe(false);
+    }
+    expect((await sandbox(folder + "unprotected")).status).toBe(404);
+    send.mockClear();
+    expect((await sandbox(PATH + "/api/projects")).status).toBe(403);
+    for (const bad of ["../other", "..%2Fapi%2Fprojects", "a%5Cb", "a//b", "%00"]) {
+      expect((await sandbox(folder + bad)).status).toBe(404);
+    }
+    const blocked: RequestInit[] = [{ method: "POST" }, { headers: { origin: "https://elsewhere.example" } }, { headers: { upgrade: "websocket" } }];
+    for (const init of blocked) {
+      expect((await sandbox(location, init)).status).toBe(404);
+    }
+    expect((await sandbox(location.replace(/[0-9a-f-]{36}\/scene/u, crypto.randomUUID() + "/scene"))).status).toBe(404);
+    await ask("/api/account/sign-out", { method: "POST" });
+    expect((await sandbox(location)).status).toBe(404);
     expect(send).not.toHaveBeenCalled();
   });
 

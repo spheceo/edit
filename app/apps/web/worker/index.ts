@@ -8,11 +8,13 @@ export { BrowserSession } from "./session";
 
 export interface Env {
   ASSETS: Service;
-  SESSIONS: { idFromName(name: string): unknown; get(id: unknown): Service };
+  SESSIONS: { idFromName(name: string): unknown; idFromString(id: string): unknown; get(id: unknown): Service };
   SIGN_IN: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
 
 const COOKIE = "__Host-edit_web";
+const PREVIEWS = "/api/device-effects/";
+const SCENE = /^(\/api\/effects\/[0-9a-f]{32}\/[a-zA-Z0-9_-]{1,64}\/[a-z0-9][a-z0-9-]{0,39}\/)scene\.html$/u;
 const ASK = ["accept", "content-type", "content-length", "range", "if-range", "if-none-match", "if-modified-since"];
 const REPLY = ["content-type", "content-length", "content-disposition", "content-range", "content-encoding", "content-security-policy", "accept-ranges", "etag", "last-modified", "retry-after"];
 
@@ -38,24 +40,69 @@ function routeOf(path: string) {
   const match = /^\/api\/devices\/([^/]+)(\/(?:api|fonts|v1\/3dtiles)\/.+)$/u.exec(path);
   if (!match || !MACHINE.test(match[1])) return null;
   const [, machine, route] = match;
-  if (/^\/api\/(?:account|devices|window|update|host\/(?:mode|stop|open))(?:\/|$)/u.test(route)) return null;
+  if (/^\/api\/(?:account|devices|device-effects|window|update|host\/(?:mode|stop|open))(?:\/|$)/u.test(route)) return null;
   return { machine, route };
 }
 
-async function forward(request: Request, url: URL, session: Service, send: typeof fetch) {
+async function forward(request: Request, url: URL, session: Service, objectId: string, send: typeof fetch) {
   const target = routeOf(url.pathname);
   if (!target) return missing();
   const upgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
   if (upgrade && target.route !== "/api/ws") return missing();
-  const result = await session.fetch(new Request("https://session/target?machine=" + target.machine));
+  const folder = request.method === "GET" && SCENE.exec(target.route)?.[1];
+  const result = await session.fetch(new Request("https://session/target?machine=" + target.machine + (folder ? "&folder=" + encodeURIComponent(folder) : "")));
   if (!result.ok) return result;
-  const { hostname, access } = await result.json();
+  const { hostname, access, ticket } = await result.json();
+  if (folder) {
+    // Only the initial navigation has the browser cookie. The object id routes subrequests
+    // back to this session without revealing the cookie, the computer's effect key or a token.
+    const location = PREVIEWS + objectId + "/" + ticket + "/scene.html" + url.search;
+    return new Response(null, { status: 307, headers: { location, "cache-control": "private, no-store", "referrer-policy": "no-referrer" } });
+  }
+  return tunnel(request, url, { ...target, hostname, access }, send);
+}
+
+async function preview(request: Request, url: URL, env: Env, send: typeof fetch) {
+  const origin = request.headers.get("origin");
+  if (request.method !== "GET" || request.headers.has("upgrade") ||
+      (origin !== null && origin !== "null" && origin !== url.origin)) return missing();
+  const [id, ticket, ...parts] = url.pathname.slice(PREVIEWS.length).split("/");
+  if (!/^[0-9a-f]{64}$/u.test(id) || !/^[0-9a-f-]{36}$/u.test(ticket) || !parts.length || parts.length > 8 ||
+      parts.some((part) => !part || /\\|%(?:2f|5c|00)/iu.test(part) || /^\.{1,2}$/u.test(part.replace(/%2e/giu, ".")))) return missing();
+  let session: Service;
+  try {
+    session = env.SESSIONS.get(env.SESSIONS.idFromString(id));
+  } catch {
+    return missing();
+  }
+  const result = await session.fetch(new Request("https://session/effect?ticket=" + ticket));
+  if (!result.ok) return missing();
+  const { hostname, access, machine, folder } = await result.json();
+  const own = url.origin + PREVIEWS + id + "/" + ticket + "/";
+  return tunnel(request, url, { hostname, access, machine, route: folder + parts.join("/") }, send, own);
+}
+
+// Match effects/serve.rs with just this browser-facing address, even if the tunnel
+// names the machine or a loopback origin in its own response.
+function effectPolicy(own: string) {
+  return [
+    "sandbox allow-scripts", "default-src 'none'", "script-src 'unsafe-inline' 'unsafe-eval' " + own,
+    "style-src 'unsafe-inline' " + own, "img-src " + own + " data: blob:", "font-src " + own + " data:",
+    "media-src " + own + " data: blob:", "connect-src " + own, "worker-src " + own + " blob:",
+    "frame-src 'none'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'self'",
+  ].join("; ");
+}
+
+interface Target { hostname: string; access: string; machine: string; route: string }
+
+async function tunnel(request: Request, url: URL, target: Target, send: typeof fetch, own?: string) {
+  const upgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
   const headers = pick(request.headers, ASK);
-  headers.set("authorization", "Bearer " + access);
+  headers.set("authorization", "Bearer " + target.access);
   headers.set("x-edit-from-afar", "1");
   headers.set("x-edit-device", target.machine);
   if (upgrade) headers.set("upgrade", "websocket");
-  const destination = "https://" + hostname + target.route + url.search;
+  const destination = "https://" + target.hostname + target.route + url.search;
   const answer = await send(destination, {
     method: request.method, headers, body: request.body, redirect: "manual", cache: "no-store",
   });
@@ -63,6 +110,12 @@ async function forward(request: Request, url: URL, session: Service, send: typeo
   if ((answer.status >= 300 && answer.status < 400 && answer.status !== 304) || answer.status >= 520 ||
       (answer.status >= 500 && answer.headers.get("content-type")?.startsWith("text/html"))) return offline();
   const out = pick(answer.headers, REPLY);
+  if (own) {
+    if (!out.get("content-security-policy")?.startsWith("sandbox allow-scripts;")) return missing();
+    out.set("content-security-policy", effectPolicy(own));
+    out.set("referrer-policy", "no-referrer");
+    if (answer.headers.get("access-control-allow-origin") === "null") out.set("access-control-allow-origin", "null");
+  }
   out.set("cache-control", "private, no-store");
   out.set("x-content-type-options", "nosniff");
   if (!out.has("content-security-policy")) out.set("x-frame-options", "DENY");
@@ -74,6 +127,7 @@ export async function handle(request: Request, env: Env, send: typeof fetch = fe
   const path = url.pathname;
   const method = request.method;
   if (!path.startsWith("/api/")) return path === "/api" ? missing() : env.ASSETS.fetch(request);
+  if (path.startsWith(PREVIEWS)) return preview(request, url, env, send).catch(offline);
   const origin = request.headers.get("origin");
   const site = request.headers.get("sec-fetch-site");
   const read = method === "GET" || method === "HEAD";
@@ -89,7 +143,8 @@ export async function handle(request: Request, env: Env, send: typeof fetch = fe
   const cookie = request.headers.get("cookie")?.split(";").map((item) => item.trim()).find((item) => item.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1);
   const id = start ? crypto.randomUUID() : cookie;
   if (!id || !/^[0-9a-f-]{36}$/u.test(id)) return status || logout ? account() : json({ error: "Sign in to Edit." }, 401);
-  const session = env.SESSIONS.get(env.SESSIONS.idFromName(id));
+  const objectId = env.SESSIONS.idFromName(id);
+  const session = env.SESSIONS.get(objectId);
   const ask = (route: string) => session.fetch(new Request("https://session/" + route));
   try {
     if (start) {
@@ -99,7 +154,7 @@ export async function handle(request: Request, env: Env, send: typeof fetch = fe
     if (logout) return withCookie(await ask("sign-out"), "");
     if (status) return await ask("account");
     if (path === "/api/devices" && method === "GET") return await ask("devices");
-    return await forward(request, url, session, send);
+    return await forward(request, url, session, String(objectId), send);
   } catch {
     return offline();
   }

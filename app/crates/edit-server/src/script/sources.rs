@@ -440,9 +440,31 @@ pub async fn fetch_video(
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    fetch(app, url, dest, on_percent, stop, Download::Video, true).await
+    fetch(
+        app,
+        url,
+        dest,
+        on_percent,
+        stop,
+        Download::Video,
+        true,
+        true,
+    )
+    .await
 }
 
+/// `fetch_video` with one round of tries, for a caller that tries again by itself later (storage.rs): others wait on what
+/// it does meanwhile.
+pub async fn fetch_video_once(
+    app: &App,
+    url: &str,
+    dest: &Path,
+    stop: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+    fetch(app, url, dest, None, stop, Download::Video, true, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch(
     app: &App,
     url: &str,
@@ -452,6 +474,8 @@ async fn fetch(
     download: Download,
     // Chrome's sign-in for a video an editor named: footage always, a sound only when its caller says so.
     sign_in: bool,
+    // Whether trouble that may pass is waited out here (`youtube::Retry`).
+    waits: bool,
 ) -> Result<(), String> {
     let _writer = app.ideas.downloads.gate(dest).lock_owned().await;
     if dest.is_file() && std::fs::metadata(dest).is_ok_and(|meta| meta.len() > 0) {
@@ -571,7 +595,7 @@ async fn fetch(
                 }
             }
         }
-        if !retryable || download == Download::Sound {
+        if !retryable || !waits || download == Download::Sound {
             break;
         }
         let Some(wait) = retry
@@ -840,7 +864,7 @@ pub async fn fetch_sound(
         .ok_or("Invalid YouTube video ID.")?;
     // yt-dlp chooses the original audio container and FFmpeg detects it from the bytes.
     let dest = folder.join(format!("{id}.media"));
-    fetch(app, &url, &dest, None, None, Download::Sound, named).await?;
+    fetch(app, &url, &dest, None, None, Download::Sound, named, false).await?;
     Ok(dest)
 }
 

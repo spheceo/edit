@@ -133,7 +133,7 @@ fn fold_scripts(app: &App) -> usize {
     let mut copies = Vec::new();
     // Newest first. Even if two originals have the same title, only
     // the newest receives a version, as in the former script store.
-    for row in app.script.lists.list(&data, &|_| None) {
+    for row in app.script.lists.list(&data) {
         let id = store::text(&row, "id").to_owned();
         let title = store::text(&row, "title").to_owned();
         if !store::id_ok(&id) {

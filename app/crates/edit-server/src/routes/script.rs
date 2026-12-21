@@ -218,10 +218,7 @@ async fn list(State(app): State<Arc<App>>) -> Response {
     reply(
         run(&app, |app, data| {
             let who = app.store.signed.snapshot();
-            let rows = app
-                .script
-                .lists
-                .list(data, &|id| archive::state(app, data, id));
+            let rows = app.script.lists.list(data);
             let rows: Vec<Value> = rows
                 .into_iter()
                 .filter(|row| can::sees(row, &who))
@@ -290,6 +287,14 @@ async fn remove(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Re
         .await
     {
         return said("Claude is still stopping on this script. Try again in a moment.".to_owned());
+    }
+    if !app
+        .script
+        .footage
+        .stop_and_wait(&id, std::time::Duration::from_secs(30))
+        .await
+    {
+        return said("Its footage is still being fetched. Try again in a moment.".to_owned());
     }
     reply(
         run(&app, move |app, data| {
@@ -460,7 +465,7 @@ async fn open(
         Err(response) => return *response,
     };
     app.script.locks.viewing(&id, &client_of(&body));
-    // An archived script this Mac works on comes back as it's opened (script/archive.rs).
+    // Footage it's missing (an archive's, or gone) comes back behind it, on the Mac working on it (script/archive.rs).
     tokio::spawn(archive::on_open(Arc::clone(&app), id.clone()));
     ok(app.script.locks.status(&id, &app.script.timing()))
 }
@@ -756,7 +761,8 @@ async fn build_stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -
     .await
 }
 
-/// Brings an archived script's footage back (the page's Try again), or (`leave`) goes on without what can't come back.
+/// Tries a script's missing footage again now (the page's Retry), with a link to the same video for what `links` names
+/// by where it starts on the footage's clock (ms).
 async fn restore(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
@@ -764,11 +770,16 @@ async fn restore(
     bytes: Bytes,
 ) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
-        if body.get("leave") == Some(&json!(true)) {
-            plain(archive::go_on(app, data, id))
-        } else {
-            plain(archive::start_restore(app, data, id))
-        }
+        let links = body
+            .get("links")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(start, url)| Some((start.clone(), url.as_str()?.trim().to_owned())))
+            .collect();
+        app.script.locks.may_write(id, &app.script.timing())?;
+        plain(archive::ask(app, data, id, links))?;
+        Ok(json!({"ok": true}))
     })
     .await
 }
@@ -923,7 +934,7 @@ fn titles(app: &App, data: &std::path::Path) -> Vec<String> {
     let who = app.store.signed.snapshot();
     app.script
         .lists
-        .list(data, &|_| None)
+        .list(data)
         .iter()
         .filter(|row| can::sees(row, &who))
         .map(|row| store::text(row, "title").trim().to_lowercase())

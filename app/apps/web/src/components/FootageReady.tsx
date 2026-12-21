@@ -9,7 +9,7 @@ import { THIS_MACHINE } from "../lib/platform";
 import { navigate } from "../lib/route";
 import type { ScriptJob } from "../lib/types";
 import { StepList } from "./ExportSteps";
-import { Button, escapeCloses, IconButton, Modal, ProgressRing } from "./ui";
+import { Button, cx, escapeCloses, IconButton, Modal, ProgressRing } from "./ui";
 
 /**
  * A project whose footage isn't here enough to play smoothly from the start
@@ -261,8 +261,8 @@ export function BackCloud({ job }: { job: ScriptJob }) {
   return <ComingCloud title="Bringing the footage back" line={all === 0 ? "Looking for it" : `${all - done} ${all - done === 1 ? "file" : "files"} left`} share={all === 0 ? 0 : done / all} />;
 }
 
-/** `share`: how much of it is here; null, no more of it is coming. */
-function ComingCloud({ title, line, share }: { title: string; line: string; share: number | null }) {
+/** `share`: how much of it is here; null, no more of it is coming; "unknown", it's coming and nothing says how far. */
+export function ComingCloud({ title, line, share }: { title: string; line: string; share: number | "unknown" | null }) {
   const [open, setOpen] = useState(true);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -282,7 +282,9 @@ function ComingCloud({ title, line, share }: { title: string; line: string; shar
     <div ref={box} className="relative">
       <IconButton label={`${title} · ${line}`} active={open} aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen((was) => !was)}>
         <span className="relative flex size-[22px] items-center justify-center">
-          <ProgressRing value={share ?? 1} size={22} />
+          <span className={cx("flex", share === "unknown" && "animate-spin")}>
+            <ProgressRing value={share === "unknown" ? 0.25 : (share ?? 1)} size={22} />
+          </span>
           <CloudDownload size={11} strokeWidth={2.2} className="absolute" />
         </span>
       </IconButton>
@@ -300,7 +302,7 @@ function ComingCloud({ title, line, share }: { title: string; line: string; shar
           >
             <b className="mb-[3px] block text-[13px] font-semibold">{title}</b>
             <span className="tabular text-muted">{line}</span>
-            {share !== null && (
+            {typeof share === "number" && (
               <div className="mt-[9px] h-[3px] overflow-hidden rounded-full bg-active">
                 <div className="h-full bg-primary transition-[width] duration-500 ease-out" style={{ width: `${Math.round(share * 100)}%` }} />
               </div>

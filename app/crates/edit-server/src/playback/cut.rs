@@ -322,6 +322,16 @@ pub(crate) fn progress(app: &App, id: &str, done: u64, total: u64) {
 async fn restore(app: &Arc<App>, id: &str) -> Result<(), String> {
     let data = script::data_of(app);
     let dir = store::script_dir(&data, id).map_err(|e| e.message)?;
+    // On the Mac working on the script, footage that's gone plays black rather than holding the rest up. One that only
+    // looks makes the preview for itself, or waits for the other's.
+    if script::locks::may_push(app, id, &script::cloud::lock_holder(app)).await {
+        app.script
+            .check_for(app, &data, id)
+            .map_err(|e| e.message)?;
+        return script::storage::preview_here(app, &data, id, None, false)
+            .await
+            .map(|_| ());
+    }
     let _writer = app
         .ideas
         .downloads
@@ -496,6 +506,10 @@ pub(super) fn attach(app: &Arc<App>) {
     app.script.on_saved(move |id, _| saved(&weak, id, true));
     let weak = Arc::downgrade(app);
     app.script.jobs.on_ended(move |id| saved(&weak, id, false));
+    let weak = Arc::downgrade(app);
+    app.script
+        .footage
+        .on_ended(move |id| saved(&weak, id, false));
 }
 
 #[cfg(test)]

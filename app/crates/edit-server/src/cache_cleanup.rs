@@ -1399,7 +1399,9 @@ impl Pass<'_> {
             else {
                 continue;
             };
-            let busy = app.script.imports.importing(id) || app.script.jobs.running(id);
+            let busy = app.script.imports.importing(id)
+                || app.script.jobs.running(id)
+                || app.script.footage.running(id);
             let named = used.is_none_or(|used| used.paths.contains(&entry.path));
             if busy
                 || named
@@ -1432,6 +1434,7 @@ impl Pass<'_> {
             if self.original_confirmed(&key, entry.bytes)
                 && !app.script.imports.importing(id)
                 && !app.script.jobs.running(id)
+                && !app.script.footage.running(id)
                 && script_candidate(&root.join(id), relative, now)
                     .is_some_and(|(current, _)| current == key)
             {

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { askConfirm } from "./confirm";
-import { approveReview, cancelScriptShare, compressReview, deleteReviewLink, getScript, leaveArchive, restoreScript, message, onReviews, reviewNotes, scriptAudit, shareScript } from "./api";
+import { approveReview, cancelScriptShare, compressReview, deleteReviewLink, getScript, message, onReviews, reviewNotes, scriptAudit, shareScript } from "./api";
 import { makeDoc } from "./docs-dialog";
-import type { BuildStatus, DocFile, ReviewApproval, ReviewBlock, ReviewNote, Script, ShareFailed, ShareStep, Sharing } from "./types";
+import type { DocFile, ReviewApproval, ReviewBlock, ReviewNote, Script, ShareFailed, ShareStep, Sharing } from "./types";
 import { useGrants } from "./can";
 import { Dialog, Icon } from "./ui";
 import { ShareRunning, ShareSteps } from "./share-progress";
@@ -539,37 +539,5 @@ export function ReviewDialog({
       </div>
       )}
     </Dialog>
-  );
-}
-
-// ---- Archived ---------------------------------------------------------------------
-
-
-/**
- * An archived script's footage comes back by itself as it's opened (archive.rs), with nothing to press. This says
- * something only when it can't: why, with Try again, or Go on without it (the script editable again, its preview as
- * it is).
- */
-export function ArchivedBanner({ script, working, onJob, onProblem }: { script: Script; working: boolean; onJob: (job: BuildStatus) => void; onProblem: (text: string) => void }) {
-  const archive = script.archive;
-  if (!archive?.failure || working || archive.restoring) return null;
-  const run = async (leave: boolean) => {
-    try {
-      if (leave) await leaveArchive(script.id);
-      else onJob(await restoreScript(script.id));
-    } catch (cause) {
-      onProblem(message(cause));
-    }
-  };
-  return (
-    <div className="notice archived-notice">
-      <span>{archive.failure}</span>
-      <button type="button" className="sm" onClick={() => void run(true)}>
-        Go on without it
-      </button>
-      <button type="button" className="primary sm" onClick={() => void run(false)}>
-        Try again
-      </button>
-    </div>
   );
 }

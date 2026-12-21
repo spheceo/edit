@@ -172,7 +172,7 @@ export function ScriptMode() {
   // A script open here that another Mac changed comes down through the cloud
   // into its file; the open copy follows it.
   const opened = open && open.id === route.id ? open : null;
-  const needsPreparation = opened !== null && !opened.channel && !opened.archive && prepared !== opened.id;
+  const needsPreparation = opened !== null && !opened.channel && prepared !== opened.id;
   useProjectActivity(opened && !needsPreparation ? `script:${opened.id}` : null);
   const shown = useRef(opened);
   shown.current = opened;
@@ -187,8 +187,8 @@ export function ScriptMode() {
           const current = shown.current;
           // Imports save words, speakers and status without making an edit revision.
           // A share ending (it runs on its own) saves no revision either: its link and state follow.
-          // Nor does its footage arriving after its words (`footageComing`).
-          const shareMoved = Boolean(fresh.sharing) !== Boolean(current?.sharing) || fresh.review?.version !== current?.review?.version || fresh.shareFailed?.at !== current?.shareFailed?.at || Boolean(fresh.footageComing) !== Boolean(current?.footageComing);
+          // Nor does its footage arriving after its words (`footageComing`), or coming back from an archive.
+          const shareMoved = Boolean(fresh.sharing) !== Boolean(current?.sharing) || fresh.review?.version !== current?.review?.version || fresh.shareFailed?.at !== current?.shareFailed?.at || Boolean(fresh.footageComing) !== Boolean(current?.footageComing) || JSON.stringify(fresh.archive) !== JSON.stringify(current?.archive);
           if (!gone && current && fresh.id === current.id && (fresh.updatedAt > current.updatedAt || shareMoved) && fresh.revision >= current.revision) {
             acceptScript(fresh);
             if ((current.importStatus ?? current.status) === "processing" && (fresh.importStatus ?? fresh.status) === "ready") setImportNotice({ id: fresh.id, title: fresh.title });

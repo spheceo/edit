@@ -17,7 +17,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::jobs::Job;
-use super::{cloud, media, store, versions};
+use super::{media, store, versions};
 use crate::App;
 
 /// Attached files wait here, a folder each, until the message adds them.
@@ -262,11 +262,23 @@ pub(super) async fn complete_now(
         } else {
             if proxy.is_none() {
                 job.stage("Bringing the footage here");
-                proxy = Some(cloud::fetch_file(app, &data, id, "proxy.mp4").await?);
+                proxy = Some(super::storage::preview_here(app, &data, id, Some(&job), true).await?);
                 job.check()?;
                 job.stage("Completing transcription");
             }
             let proxy = proxy.as_ref().ok_or("Missing proxy.mp4")?;
+            // Footage that's gone plays silence: its words stay as they were heard.
+            if super::archive::black(&super::archive::black_spans(dir), offset, offset + length) {
+                words.extend(
+                    store::words(&script)
+                        .iter()
+                        .filter(|word| {
+                            super::tidy::part_at(parts, super::tidy::num(word, "startMs")) == index
+                        })
+                        .cloned(),
+                );
+                continue;
+            }
             if names.is_none() {
                 names = Some(super::turns::names_of(app, dir, &script).await);
             }

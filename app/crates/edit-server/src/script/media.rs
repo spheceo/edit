@@ -140,6 +140,60 @@ pub async fn encode_piece(
     .await
 }
 
+/// A piece like `encode_piece`'s with nothing in it: black and silent for `duration_ms`, where a recording is gone.
+pub async fn black_piece(
+    dest: &Path,
+    duration_ms: f64,
+    stop: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+    let seconds = format!("{:.3}", (duration_ms / 1000.0).max(0.1));
+    let input = [
+        "-f",
+        "lavfi",
+        "-t",
+        &seconds,
+        "-i",
+        "color=c=black:s=854x480:r=30",
+        "-f",
+        "lavfi",
+        "-t",
+        &seconds,
+        "-i",
+        "anullsrc=r=48000:cl=stereo",
+    ]
+    .map(str::to_owned);
+    let tail = ["-map", "0:v:0", "-map", "1:a:0", "-ar", "48000", "-ac", "2"].map(str::to_owned);
+    encode(&input, "setsar=1,fps=30", &tail, dest, duration_ms, stop).await
+}
+
+/// `duration_ms` of a joined preview from `start_ms`, as a piece of its own again.
+pub async fn cut_piece(
+    preview: &Path,
+    dest: &Path,
+    start_ms: f64,
+    duration_ms: f64,
+    stop: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+    let input = [
+        "-ss".to_owned(),
+        format!("{:.3}", start_ms / 1000.0),
+        "-t".to_owned(),
+        format!("{:.3}", duration_ms / 1000.0),
+        "-i".to_owned(),
+        preview.to_string_lossy().into_owned(),
+    ];
+    let tail = ["-ar", "48000", "-ac", "2"].map(str::to_owned);
+    encode(
+        &input,
+        "scale=854:480:force_original_aspect_ratio=decrease,pad=854:480:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30",
+        &tail,
+        dest,
+        duration_ms,
+        stop,
+    )
+    .await
+}
+
 /// The pieces joined in order into `dest`, copied as they are (they were made alike by `encode_piece`).
 pub async fn join_pieces(
     pieces: &[std::path::PathBuf],

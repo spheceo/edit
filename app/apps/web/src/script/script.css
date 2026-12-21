@@ -1162,9 +1162,6 @@
 .script-root .review-approved { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0 4px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent); border-radius: 8px; color: var(--text); line-height: 1.45; }
 .script-root .review-approved svg { flex: none; margin-top: 2px; color: var(--ok); }
 .script-root .review-approved span { flex: 1; }
-/* An archived script: read-only until its footage is restored. */
-.script-root .archived-notice { display: flex; align-items: center; gap: 12px; }
-.script-root .archived-notice > span { flex: 1; }
 /* A person: their photo over their initials, the initials in one of eight
    hues by a hash of the name (the kit's .sp-avatar), the same in every app. */
 .script-root .person { --hue: var(--avatar-1); position: relative; display: inline-grid; place-items: center; flex-shrink: 0; border-radius: 50%; background: linear-gradient(color-mix(in srgb, var(--hue) 15%, transparent), color-mix(in srgb, var(--hue) 15%, transparent)), var(--panel); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 25%, transparent); color: var(--hue); font-weight: 600; line-height: 1; user-select: none; }

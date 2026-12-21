@@ -47,6 +47,7 @@ describe("how much of the edit is missing", () => {
     expect(coverWords(items.slice(0, 1))).toBe("2 clips, 1:03 of the edit");
     expect(coverWords(items)).toBe("3 clips, 1:13 of the edit");
     expect(coverWords([{ id: "r2", name: "CH03.avi" }])).toBeNull();
+    expect(coverWords(items, "script")).toBe("3 clips, 1:13 of the script");
   });
 
   it("the agent's message names each file, its clips and when they play", () => {

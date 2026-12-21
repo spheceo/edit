@@ -1301,7 +1301,7 @@ async fn meta_of(
     if track && !store::proxy_path(&dir).is_file() {
         reviews.begin(id, "fetch");
     }
-    let proxy = cloud::fetch_file(app, data, id, "proxy.mp4").await?;
+    let proxy = super::storage::preview_here(app, data, id, None, true).await?;
     let size = std::fs::metadata(&proxy).map_or(0, |meta| meta.len());
     if track {
         reviews.moved(id, "fetch", size, size);

@@ -1,3 +1,4 @@
+import type { MissingItem } from "../components/MissingCloud";
 import type { Clip, Part, Script, Word } from "./types";
 
 export function clock(ms: number) {
@@ -28,6 +29,24 @@ export function keptMs(clips: Clip[]) {
 
 export function covers(clips: Clip[], ms: number) {
   return clips.some((clip) => !isCutIn(clip) && ms >= clip.startMs && ms < clip.endMs);
+}
+
+/**
+ * The recordings that couldn't come back (the server's script/archive.rs), as the top bar's cloud says them: how many
+ * clips each has in the script, and when they play. One the script no longer uses isn't said.
+ */
+export function missingFootage(archive: Script["archive"], clips: Clip[]): MissingItem[] {
+  return (archive?.missing ?? []).flatMap((one) => {
+    const at: [number, number][] = [];
+    let start = 0;
+    for (const clip of clips) {
+      const [from, to] = [Math.max(clip.startMs, one.startMs), Math.min(clip.endMs, one.startMs + one.durationMs)];
+      if (!isCutIn(clip) && to > from) at.push([(start + from - clip.startMs) / 1000, (start + to - clip.startMs) / 1000]);
+      start += clip.endMs - clip.startMs;
+    }
+    if (clips.length > 0 && at.length === 0) return [];
+    return [{ id: `cloud:${one.id}`, name: one.title, path: one.id, why: one.why, link: true as const, clips: at.length, at, ...(one.asked ? { asked: true } : {}), ...(one.coming ? { coming: true as const } : {}) }];
+  });
 }
 
 export type Block = { clips: { clip: Clip; index: number }[]; cue: { clip: Clip; index: number } | null };

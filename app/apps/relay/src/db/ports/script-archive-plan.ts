@@ -22,7 +22,7 @@
  *
  * A reused case is a YouTube or Drive link by how it's added. What goes is only what storage.rs `is_footage` names
  * (video and sound) under the script's own `SCRIPT_KEYS` `scripts/<id>/files/`, and only what R2 still holds (a key a Mac's
- * "Go on without it" left named but the last archive deleted isn't counted): its body, transcripts,
+ * row still names but the last archive deleted isn't counted): its body, transcripts,
  * `edit-shared.json` and every other small file stay. When it can't tell, it doesn't archive.
  */
 
@@ -30,7 +30,7 @@ import type { Activity } from "./activity";
 import { DAY, idleDays } from "./footage-plan";
 import { SCRIPT_KEYS } from "../../script_names";
 
-/** Who the archive says archived it (Edit's banner, and the relay keeping it until Edit says the footage is back). */
+/** Who the archive says archived it (Edit's script/archive.rs, and the relay keeping it until Edit says the footage is back). */
 export const ARCHIVED_BY = "the footage sweep";
 /**
  * The cleanup queue's kind for a script's footage the archive let go: the name it was first queued under (nightly-143),

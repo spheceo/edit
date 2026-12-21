@@ -145,7 +145,7 @@ export type Script = {
   suspects?: string[];
   /** Its review link on Repack, once shared. */
   review?: ReviewLink | null;
-  /** Archived from Repack's page: its footage is gone until restored. */
+  /** Its footage isn't all here: archived, or some of it can't come back. It's worked on all the same. */
   archive?: Archive;
   /** The heading as the producer rewrote it, in place of the generated one. */
   heading?: string;
@@ -224,10 +224,33 @@ export type Sharing = { startedAt: number; stage?: string; version?: number; ste
 export type ShareFailed = { error: string; at: number; step?: ShareStep["kind"]; why?: "cancelled" | "refused" };
 
 /**
- * A script whose footage was deleted to free space (the footage sweep, or Repack's page), the script and its words
- * kept. It comes back by itself as it's opened; `failure` says why it couldn't.
+ * A script's footage that isn't back since it was archived to free space (the server's script/archive.rs): it comes back
+ * by itself as the script is opened, and the script is worked on meanwhile. What can't come plays black.
  */
-export type Archive = { at: number; by: string; freedBytes: number; restoring: boolean; missing: string[]; failure?: string | null };
+export type Archive = {
+  /** Still archived: it comes off as the script opens on the computer working on it. */
+  archived: boolean;
+  /** Being fetched now, and what of it (`doing`). */
+  coming: boolean;
+  doing?: string | null;
+  /** There's a preview to play meanwhile, here or in the cloud. */
+  preview: boolean;
+  missing: MissingStretch[];
+};
+
+/** A recording that couldn't come back, black for the stretch of the footage it covers. */
+export type MissingStretch = {
+  /** Where it starts in whole ms: what a link given for it goes by. */
+  id: string;
+  title: string;
+  startMs: number;
+  durationMs: number;
+  why: string;
+  /** Its link is being fetched now. */
+  coming?: boolean;
+  /** Trying again now may bring it in (shared since). */
+  asked?: boolean;
+};
 
 export type Summary = {
   /** Its import stopped on a failure Retry can't get past on this build (`Script.stuckOn`): Retry isn't offered until Edit is updated. */
@@ -237,7 +260,6 @@ export type Summary = {
   /** When its first build was saved (`Script.builtAt`). */
   builtAt?: number;
   dismissedAt?: number;
-  archive?: Archive;
   /** Being shared for review now (it runs on its own: the dialog can close, other scripts can share meanwhile). `stage` is how far it is. */
   sharing?: Sharing;
   /** The last share failed: why, and the step it stopped in. */

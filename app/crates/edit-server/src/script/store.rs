@@ -684,8 +684,8 @@ impl Lists {
         (had.stamp == stamp_in(dir)).then(|| had.row.clone())
     }
 
-    /// Every script here, newest change first. `archived` adds each archived script's state.
-    pub fn list(&self, data: &Path, archived: &dyn Fn(&str) -> Option<Value>) -> Vec<Value> {
+    /// Every script here, newest change first.
+    pub fn list(&self, data: &Path) -> Vec<Value> {
         self.load_index(data);
         let root = scripts_root(data);
         let _ = std::fs::create_dir_all(&root);
@@ -707,13 +707,7 @@ impl Lists {
             let Some(listed) = listed else {
                 continue;
             };
-            let mut row = listed.row;
-            if let Some(archive) = archived(text(&row, "id")) {
-                if let Some(fields) = row.as_object_mut() {
-                    fields.insert("archive".to_owned(), archive);
-                }
-            }
-            rows.push(row);
+            rows.push(listed.row);
         }
         if dirty || !index_path(data).exists() {
             self.save_index(data, &names);

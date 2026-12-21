@@ -20,8 +20,10 @@ import { Button, ConfirmDialog, escapeCloses, IconButton } from "./ui";
  * An edit's says how much of it each file covers, and takes a link to the same
  * video or hands the clips to the agent, its message left in the chat box to
  * add to (Sphe, Dec 21: footage is picked for a reason, so an edit is never
- * offered to go on without it). Script mode's keeps its own answer, "Write
- * without it", confirmed: a script reads on without a recording.
+ * offered to go on without it). A script's archived footage that couldn't come
+ * back takes a link the same way, and holds nothing up (script/archive.rs).
+ * Script mode's import keeps its own answer, "Write without it", confirmed: a
+ * script reads on without a recording.
  */
 export type MissingItem = Pick<MissingFootage, "id" | "name"> & Partial<MissingFootage>;
 
@@ -38,7 +40,7 @@ export function fileLine(item: MissingItem): { words: string; link: boolean } {
   const why = item.why ?? "";
   if (item.id.startsWith("cloud:")) {
     if (/someone's disk/iu.test(why)) return { words: "It came from someone's computer: it comes back by itself once they open this project, or with a link to the same video.", link: true };
-    if (/different file/iu.test(why)) return { words: "What came back isn't the same video, so it wasn't used. A link to the same one brings it back.", link: true };
+    if (/different file|isn't the video/iu.test(why)) return { words: "What came back isn't the same video, so it wasn't used. A link to the same one brings it back.", link: true };
     if (!LINK_TROUBLE.test(why)) return { words: `It's gone from the cloud. ${item.asked === true ? "Edit keeps trying to fetch it again, and a link to the same video brings it back." : "A link to the same video brings it back."}`, link: true };
   }
   if (LINK_TROUBLE.test(why)) {
@@ -55,8 +57,8 @@ export function missingWords(items: MissingItem[], one = "recording", many = `${
   return `${items.length} ${items.length === 1 ? one : many} didn't come in: ${listed}`;
 }
 
-/** How much of the edit `items` cover: "3 clips, 1:24 of the edit"; null when not known. */
-export function coverWords(items: MissingItem[]): string | null {
+/** How much of the edit (or the script, `whole`) `items` cover: "3 clips, 1:24 of the edit"; null when not known. */
+export function coverWords(items: MissingItem[], whole = "edit"): string | null {
   const clips = items.reduce((sum, item) => sum + (item.clips ?? 0), 0);
   if (clips === 0) return null;
   // Two files' clips may lie over each other: that time is counted once.
@@ -65,7 +67,7 @@ export function coverWords(items: MissingItem[]): string | null {
     seconds += Math.max(0, to - Math.max(from, reached));
     reached = Math.max(reached, to);
   }
-  return `${clips} ${clips === 1 ? "clip" : "clips"}, ${clock(Math.max(1, Math.round(seconds)))} of the edit`;
+  return `${clips} ${clips === 1 ? "clip" : "clips"}, ${clock(Math.max(1, Math.round(seconds)))} of the ${whole}`;
 }
 
 /** The most times named for one file in the message to the agent (it reads the rest off the timeline). */
@@ -87,6 +89,7 @@ export function agentWords(items: MissingItem[]): string {
 export function MissingCloud({
   items,
   noun = "recording",
+  whole,
   onRetry,
   onWithout,
   without,
@@ -97,6 +100,8 @@ export function MissingCloud({
   items: MissingItem[];
   /** What each is ("recording", "video", "file"). */
   noun?: string;
+  /** What they're missing from: "edit" unless said. */
+  whole?: string;
   onRetry: () => Promise<unknown>;
   /** Going on without these, each remembered (`without`'s words say what it does); none, it isn't offered. */
   onWithout?: (ids: string[]) => Promise<unknown>;
@@ -116,7 +121,7 @@ export function MissingCloud({
   // With a line for each file below, the names aren't said twice (#191).
   const perFile = onLink !== undefined && items.some((item) => item.link === true);
   const line = perFile && items.length > 1 ? `${items.length} ${noun}s didn't come in` : missingWords(items, noun);
-  const covers = coverWords(items);
+  const covers = coverWords(items, whole);
   const retry = items.some((item) => item.asked === true && item.same !== true && item.coming !== true);
   const it = items.length === 1 ? "it" : "them";
   useEffect(() => {

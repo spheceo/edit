@@ -108,11 +108,10 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: app
-          shared-key: check
           save-if: ${{ steps.keys.outputs.save == 'true' && matrix.shard != '2/2' }}
-          # The unit build finishes first but contains none of the window dependencies. Giving it the
-          # same immutable key made the server rebuild Tauri and its dependencies on every cache hit.
-          key: ${{ matrix.part == 'server' && 'server-window' || (matrix.part == 'ts' && 'bindings' || matrix.part) }}
+          # shared-key replaces both the job name and key. Keep the part in it. The unit build
+          # lacks the window dependencies, so it must never fill the server's cache first.
+          shared-key: ${{ matrix.part == 'server' && 'server-window' || (matrix.part == 'ts' && 'bindings' || matrix.part) }}-check
       # Keep the compiler's work for the two server builds and Clippy. Start with the most recent
       # snapshot, then refresh it every 20 runs. Never refreshing repeats every change since the
       # first build. Saving several GB per push would evict the dependencies. Cargo still runs.

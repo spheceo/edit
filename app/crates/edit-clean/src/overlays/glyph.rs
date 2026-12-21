@@ -59,6 +59,18 @@ pub(super) fn contrast(f: &Frame, x: usize, y: usize, mode: usize) -> bool {
 pub(super) fn rows(f: &Frame, guide: Option<Rect>, exclude: &[Rect]) -> Vec<Row> {
     let (w, h) = (f.w, f.h);
     let margin = (h / 230).max(2) * 5;
+    // Wide bars on T, E and similar letters bridge the vertical strokes
+    // of a word. Count them for grouping, but keep the independent
+    // horizontal contrast test for each line's identifying probes.
+    let crossbar = |x, y| {
+        let p = y * w + x;
+        let d = margin / 5;
+        y >= margin
+            && y + margin < h
+            && f.y[p] > 196
+            && (1..=5).any(|i| f.y[p - i * d * w] < 112)
+            && (1..=5).any(|i| f.y[p + i * d * w] < 112)
+    };
     let (l, t, r, b) = guide.unwrap_or((margin, h / 4, w - margin, h - 2));
     let mut pts: [Vec<usize>; 6] = Default::default();
     let step = (h / 460).max(2);
@@ -66,7 +78,7 @@ pub(super) fn rows(f: &Frame, guide: Option<Rect>, exclude: &[Rect]) -> Vec<Row>
         for x in (l.max(margin)..r.min(w - margin)).step_by(step) {
             let c = color(f, x, y);
             if c != 0
-                && contrast(f, x, y, c)
+                && (contrast(f, x, y, c) || (c == 1 && crossbar(x, y)))
                 && !exclude
                     .iter()
                     .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)

@@ -34,12 +34,13 @@
 //! before detection. File-level room checks run again before the encoder.
 //! Detections are local measurements. A partial scan records its source windows,
 //! so a trim into an unexamined part extends the scan before any clip moves.
-//! Keep the cache filename for cloud transfer. Version 3 discards old OCR boxes
-//! and inherits the user's cleanup settings without loading an old model.
+//! Keep the cache filename for cloud transfer. Refit both old OCR boxes and
+//! partial caption outlines while inheriting the user's cleanup settings.
 
 pub(crate) mod prepare;
 mod reuse;
 mod room;
+mod strokes;
 pub(crate) mod watermark;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -77,7 +78,7 @@ impl Drop for CancelOnDrop {
 }
 
 const STATE_FILE: &str = "clean-v2.json";
-const SCAN_VERSION: u32 = 3;
+const SCAN_VERSION: u32 = 4;
 const CHUNKS_DIR: &str = "clean-chunks";
 /// `only`'s manual-regions selector: hand boxes are always added beside selected detections.
 pub const BOXES_SELECTOR: &str = "boxes";
@@ -205,6 +206,17 @@ pub struct DetSpan {
     pub start: f64,
     pub end: f64,
     pub bbox: [f64; 4],
+}
+
+impl Det {
+    fn scaled_box(&self, area: [f64; 4], (w, h): (u32, u32)) -> [f64; 4] {
+        let [x, y] = self.frame;
+        if x <= 0. || y <= 0. {
+            return area;
+        }
+        let (sx, sy) = (f64::from(w) / x, f64::from(h) / y);
+        [area[0] * sx, area[1] * sy, area[2] * sx, area[3] * sy]
+    }
 }
 
 /// The detections of a state or an engine's answer, read.
@@ -687,11 +699,11 @@ pub fn read_state(app: &App, source: &str) -> Option<CleanState> {
     let mut state: CleanState = serde_json::from_str(&text).ok()?;
     for options in state.options.iter_mut().chain(state.projects.values_mut()) {
         normalize_methods(options);
-        if state.version == 2 {
+        if state.version != SCAN_VERSION {
             migrate_selectors(options);
         }
     }
-    matches!(state.version, 2 | SCAN_VERSION).then_some(state)
+    matches!(state.version, 2..=SCAN_VERSION).then_some(state)
 }
 
 pub fn write_state(app: &App, source: &str, state: &CleanState) {
@@ -1071,16 +1083,31 @@ pub fn verification_times(detections: &[Det], duration: f64, within: Option<[f64
     let from = within.map_or(0.0, |span| span[0]).min(to).max(0.0);
     let mut times: Vec<f64> = Vec::new();
     let add = |times: &mut Vec<f64>, time: f64| {
-        let at = time.max(from).min(to - 0.05).max(0.0);
+        let at = time.min(to - 0.05).max(from);
         if !times.iter().any(|one| (one - at).abs() < 0.2) {
             times.push(at);
         }
     };
+    // Leave room for the end of a subtitle sequence. One tracked logo can
+    // otherwise claim every comparison with its first four positions.
+    for detection in detections.iter().filter(|d| d.kind == "subs") {
+        let spans = intersections(detection, &[[from, to]]);
+        if let Some(last) = spans.len().checked_sub(1) {
+            for i in [0, last / 2, last] {
+                if let Some(span) = spans.get(i) {
+                    add(&mut times, (span.start + span.end) * 0.5);
+                }
+            }
+        }
+    }
     for detection in detections {
         if detection.spans.is_empty() {
             add(&mut times, (from + to) / 2.0);
         }
         for span in &detection.spans {
+            if times.len() >= 4 {
+                break;
+            }
             let start = span.start.max(from);
             let end = span.end.min(to);
             if end > start {
@@ -1098,12 +1125,16 @@ pub fn verification_times(detections: &[Det], duration: f64, within: Option<[f64
 }
 
 fn scaled(width: u32, height: u32) -> (u32, u32) {
+    sheet_size(width, height, SHEET_SIDE)
+}
+
+fn sheet_size(width: u32, height: u32, side: u32) -> (u32, u32) {
     let even = |value: f64| ((value / 2.0).floor() * 2.0).max(2.0) as u32;
     let (w, h) = (f64::from(width), f64::from(height));
     if width >= height {
-        (SHEET_SIDE, even(f64::from(SHEET_SIDE) * h / w.max(1.0)))
+        (side, even(f64::from(side) * h / w.max(1.0)))
     } else {
-        (even(f64::from(SHEET_SIDE) * w / h.max(1.0)), SHEET_SIDE)
+        (even(f64::from(side) * w / h.max(1.0)), side)
     }
 }
 
@@ -1120,7 +1151,10 @@ pub(crate) fn raw_frame(
     width: u32,
     height: u32,
 ) -> Result<RgbaImage, String> {
-    let (w, h) = scaled(width, height);
+    sheet_frame(path, time, scaled(width, height))
+}
+
+fn sheet_frame(path: &str, time: f64, (w, h): (u32, u32)) -> Result<RgbaImage, String> {
     let at = format!("{time:.3}");
     let filter = format!("scale={w}:{h},format=rgba");
     let argv = ffmpeg_argv(&[
@@ -1217,9 +1251,51 @@ pub fn verify_files(
     };
     let mut images = Vec::new();
     let mut labels = Vec::new();
+    let mut remnants = Vec::new();
+    let subtitles = detections
+        .iter()
+        .filter(|d| scan && d.kind == "subs")
+        .collect::<Vec<_>>();
+    let size = if subtitles.is_empty() {
+        scaled(after.width, after.height)
+    } else {
+        // At thumbnail size a thin outline can shrink below one pixel.
+        // Read each frame just once for the comparison and the sheet.
+        sheet_size(
+            after.width,
+            after.height,
+            after.width.max(after.height).clamp(SHEET_SIDE, 960),
+        )
+    };
     for time in times {
-        images.push(raw_frame(input, time, after.width, after.height)?);
-        images.push(raw_frame(cleaned, time, after.width, after.height)?);
+        let a = sheet_frame(input, time, size)?;
+        let b = sheet_frame(cleaned, time, size)?;
+        let cut = ranges
+            .and_then(|rs| rs.iter().find(|r| time >= r[0] && time < r[1]))
+            .copied()
+            .unwrap_or([0., after.duration]);
+        for line in &subtitles {
+            for span in intersections(line, &[cut])
+                .into_iter()
+                .filter(|s| time >= s.start && time < s.end)
+            {
+                if strokes::retained::<4>(
+                    &a.pixels,
+                    &b.pixels,
+                    (size.0 as usize, size.1 as usize),
+                    line.scaled_box(span.bbox, size),
+                ) {
+                    remnants.push(Window {
+                        id: line.id.clone(),
+                        kind: line.kind.clone(),
+                        from: span.start,
+                        to: span.end,
+                        text: "Possible remaining letters".to_owned(),
+                    });
+                }
+            }
+        }
+        images.extend([a, b]);
         labels.push(format!("{} before", clock(time)));
         labels.push(format!("{} after", clock(time)));
     }
@@ -1239,7 +1315,7 @@ pub fn verify_files(
         std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     }
     std::fs::write(sheet, png).map_err(|error| error.to_string())?;
-    let windows = dets(&after.detections)
+    let mut windows: Vec<Window> = dets(&after.detections)
         .into_iter()
         .flat_map(|one| {
             let spans: Vec<(f64, f64)> = if one.spans.is_empty() {
@@ -1262,6 +1338,14 @@ pub fn verify_files(
                 .collect::<Vec<_>>()
         })
         .collect();
+    for remnant in remnants {
+        if !windows
+            .iter()
+            .any(|one| one.kind == remnant.kind && one.from < remnant.to && remnant.from < one.to)
+        {
+            windows.push(remnant);
+        }
+    }
     Ok(Verification {
         sheet: sheet.to_string_lossy().into_owned(),
         windows,
@@ -2191,24 +2275,11 @@ pub fn reappeared_notes(
     duration: f64,
 ) -> Vec<String> {
     let (w, h) = (width as usize, height as usize);
-    let mut samples: Vec<(String, f64, [f64; 4])> = Vec::new();
+    let mut samples = Vec::new();
     let mut notes = Vec::new();
     let whole = [[0., duration]];
     let scope = if used.is_empty() { &whole[..] } else { used };
     for one in removed_detections(options, detections) {
-        let (fw, fh) = if one.frame[0] > 0.0 && one.frame[1] > 0.0 {
-            (one.frame[0], one.frame[1])
-        } else {
-            (f64::from(width), f64::from(height))
-        };
-        let scale = |area: [f64; 4]| {
-            [
-                area[0] / fw * f64::from(width),
-                area[1] / fh * f64::from(height),
-                area[2] / fw * f64::from(width),
-                area[3] / fh * f64::from(height),
-            ]
-        };
         let spans = review_spans(one, options, scope);
         let Some(last) = spans.len().checked_sub(1) else {
             continue;
@@ -2224,14 +2295,14 @@ pub fn reappeared_notes(
         for index in picked {
             if let Some(span) = spans.get(index) {
                 samples.push((
-                    one.id.clone(),
+                    one,
                     (span.start + span.end) * 0.5,
-                    scale(span.bbox),
+                    one.scaled_box(span.bbox, (width, height)),
                 ));
             }
         }
     }
-    for (id, time, area) in samples.into_iter().take(8) {
+    for (one, time, area) in samples.into_iter().take(8) {
         let (before, after) = std::thread::scope(|scope| {
             let before = scope.spawn(|| rgb_frame(input, w, h, time));
             let after = rgb_frame(output, w, h, time);
@@ -2241,8 +2312,14 @@ pub fn reappeared_notes(
             continue;
         };
         let score = frame_reappears(&before, &after, w, h, area);
+        let id = &one.id;
         if score.reappears {
             notes.push(format!("{id}: still visible at {} s in the cleaned copy (mean pixel difference {}): check that removal", to_fixed(time, 1), to_fixed(score.mean_diff, 1)));
+        } else if one.kind == "subs" && strokes::retained::<3>(&before, &after, (w, h), area) {
+            notes.push(format!(
+                "Check {id} at source time {} for letters that may still be visible.",
+                clock(time)
+            ));
         }
     }
     notes
@@ -2984,7 +3061,8 @@ pub fn clean_project_media(
         if carried
             .as_ref()
             .is_some_and(|ask| ask.plan.contains_key(&original.id))
-            && read_state(app, &state_path_of(app, original)).is_some_and(|s| s.version == 2)
+            && read_state(app, &state_path_of(app, original))
+                .is_some_and(|s| s.version != SCAN_VERSION)
         {
             migrate_selectors(&mut options);
         }
@@ -4161,6 +4239,10 @@ mod tests {
         );
         let within = verification_times(&[], 10.0, Some([5.0, 20.0]));
         assert_eq!(within, vec![6.0, 7.0, 8.0, 9.0]);
+        assert_eq!(
+            verification_times(&found, 10., Some([1.75, 1.78])),
+            vec![1.75]
+        );
         assert_eq!(clock(61.25), "1:01.3");
         assert_eq!(to_fixed(1.125, 2), "1.13");
         assert_eq!(to_fixed(-0.001, 2), "0.00");

@@ -75,26 +75,17 @@ pub(super) fn measure(samples: &[Frame], rect: Rect, guide: Option<Rect>) -> Opt
         let cmp = (lo..hi).map(|i| edge(samples, fixed, i, vertical, outer));
         cmp.max_by(|a, b| a.score.total_cmp(&b.score))
     };
-    let top = get(
-        t.saturating_sub(pad),
-        t + (h / 160).max(1),
-        (l, r),
-        false,
-        false,
-    )?;
-    let bot = get(b.saturating_sub(h / 40), b + pad, (l, r), false, true)?;
-    if top.at >= bot.at
-        || top.score.min(bot.score) < 0.40
-        || top.at > t + 1
-        || bot.at + 2 < b
-        || bot.at - top.at > h / 4
-    {
+    // Search outside the full stroke extent. The edge of a letter inside
+    // the line can be much stronger than the edge of a real backing.
+    let top = get(t.saturating_sub(pad), t + 1, (l, r), false, false)?;
+    let bot = get(b, b + pad, (l, r), false, true)?;
+    if top.at >= bot.at || top.score.min(bot.score) < 0.40 || bot.at - top.at > h / 4 {
         return None;
     }
     let mid = (top.at, bot.at);
     let sides = |outer: bool| {
         let start = if outer { r } else { l.saturating_sub(2 * pad) };
-        let end = if outer { r + 2 * pad } else { l + 3 * pad };
+        let end = if outer { r + 2 * pad } else { l + 1 };
         let through = (bot.fraction.min(0.85) + top.fraction.min(0.85)) * 0.5;
         let score =
             |edge: &Boundary| edge.score - 0.5 * ((edge.fraction - through).abs() - 0.14).max(0.);
@@ -106,7 +97,6 @@ pub(super) fn measure(samples: &[Frame], rect: Rect, guide: Option<Rect>) -> Opt
     let right = sides(true)?;
     if left.at >= right.at
         || left.score.min(right.score) < 0.35
-        || right.at - left.at < (r - l) * 3 / 4
         || guide.map_or_else(
             || (left.at + right.at).abs_diff(w) > w / 12,
             |(x0, y0, x1, y1)| left.at < x0 || top.at < y0 || right.at > x1 || bot.at > y1,
@@ -119,6 +109,24 @@ pub(super) fn measure(samples: &[Frame], rect: Rect, guide: Option<Rect>) -> Opt
     let transmit = (fractions[1] + fractions[2]) * 0.5;
     if transmit > 0.82 {
         return None;
+    }
+    if transmit < 0.22 {
+        // A black backing has a continuous inside edge. An outline only
+        // darkens the tops and bottoms of individual letters.
+        let inside = (h / 500).max(1).min((bot.at - top.at - 1) / 2);
+        let mut dark = 0;
+        let mut total = 0;
+        for frame in samples.iter().step_by(samples.len().div_ceil(5)) {
+            for y in [top.at + inside, bot.at - 1 - inside] {
+                for x in (left.at..right.at).step_by(3) {
+                    total += 1;
+                    dark += usize::from(frame.y[y * w + x] < 73);
+                }
+            }
+        }
+        if dark * 4 < 3 * total {
+            return None;
+        }
     }
     Some(Plate {
         rect: (left.at, top.at, right.at, bot.at),

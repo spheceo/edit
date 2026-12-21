@@ -199,9 +199,117 @@ pub(super) struct Captions {
     band: Band,
 }
 
-fn static_ink(samples: &[Frame], cue: &Cue, plate: Option<&Plate>) -> Option<Patch> {
+// Follow a bright fill across the whole letter. A long crossbar can
+// have no dark neighbours on its left and right. Require that contrast
+// of the connected component, and a stable colour over the cue's life.
+fn white_ink(samples: &[Frame], cue: &Cue, guide: Option<Rect>, exclude: &[Rect]) -> Vec<usize> {
+    if !cue.white {
+        return Vec::new();
+    }
+    let f = &samples[samples.len() / 2];
+    let (w, h) = (f.w, f.h);
+    let (mut l, mut t, mut r, mut b) = patch::pad(cue.rect, h / 30, (w, h));
+    if let Some((x, y, u, v)) = guide {
+        l = l.max(x);
+        t = t.max(y);
+        r = r.min(u);
+        b = b.min(v);
+    }
+    if l >= r || t >= b {
+        return Vec::new();
+    }
+    // The empty outer ring is the stopping condition in all four directions.
+    let stride = r - l + 2;
+    let mut pending = vec![false; stride * (b - t + 2)];
+    let step = samples.len().div_ceil(7);
+    let needed = (2 * samples.len().div_ceil(step)).div_ceil(3);
+    let threshold = cue.ink[0].saturating_sub(30).max(165);
+    let matches = |frame: &Frame, p: usize| frame.y[p] >= threshold && cue.like(yuv(frame, p));
+    for y in t..b {
+        for x in l..r {
+            let p = y * w + x;
+            if !matches(f, p)
+                || exclude
+                    .iter()
+                    .any(|&(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1)
+            {
+                continue;
+            }
+            let votes = samples
+                .iter()
+                .step_by(step)
+                .filter(|s| matches(s, p) && f.y[p].abs_diff(s.y[p]) < 28)
+                .count();
+            pending[(y - t + 1) * stride + x - l + 1] = votes >= needed;
+        }
+    }
+    let margin = (h / 230).max(2) * 5;
+    let mut stack = Vec::new();
+    let mut ink = Vec::new();
+    let mut components = Vec::new();
+    for start in 0..pending.len() {
+        if !std::mem::take(&mut pending[start]) {
+            continue;
+        }
+        let base = ink.len();
+        let mut anchors = 0;
+        stack.push(start);
+        while let Some(k) = stack.pop() {
+            let (x, y) = (l + k % stride - 1, t + k / stride - 1);
+            ink.push(y * w + x);
+            anchors += usize::from(
+                cue.plain || (x >= margin && x + margin < w && glyph::contrast(f, x, y, 1)),
+            );
+            for i in [k - stride, k - 1, k + 1, k + stride] {
+                if std::mem::take(&mut pending[i]) {
+                    stack.push(i);
+                }
+            }
+        }
+        let component = &ink[base..];
+        if let Some(rect) = patch::bounds(component, w).filter(|&(x, y, u, v)| {
+            anchors > 1
+                && anchors * 16 >= component.len()
+                && v - y <= h / 7
+                && u - x <= w / 6
+                && y + h / 64 >= cue.rect.1
+                && v <= cue.rect.3 + h / 64
+        }) {
+            components.push(rect);
+        } else {
+            ink.truncate(base);
+        }
+    }
+    // An isolated reflection above or below the line can pull a plate
+    // edge away from the lettering. Keep punctuation near the main run.
+    if !ink.is_empty() {
+        let mut ys = ink.iter().map(|&p| p / w).collect::<Vec<_>>();
+        let top = *ys.select_nth_unstable(ink.len() / 6).1;
+        let bottom = *ys.select_nth_unstable(ink.len() * 5 / 6).1;
+        let (mut left, mut right) = (w, 0);
+        for (x, y, u, v) in components {
+            if y <= bottom && v > top {
+                left = left.min(x);
+                right = right.max(u);
+            }
+        }
+        ink.retain(|&p| p % w <= right + h / 36 && p % w + h / 36 >= left);
+    }
+    ink
+}
+
+fn static_ink(
+    samples: &[Frame],
+    cue: &Cue,
+    plate: Option<&Plate>,
+    white: &[usize],
+) -> Option<Patch> {
     let f = &samples[samples.len() / 2];
     let size = (f.w, f.h);
+    if plate.is_none() && !white.is_empty() {
+        let radius = (f.h / 155).max(3);
+        return Patch::new(size, &patch::expand(white, size, radius, radius));
+    }
     let (l, t, r, b) = plate
         .map(|p| p.rect)
         .unwrap_or_else(|| patch::pad(cue.rect, f.h / 30, size));
@@ -343,6 +451,10 @@ impl Captions {
                 i = j;
                 continue;
             }
+            let white = white_ink(samples, &cue, area, exclude);
+            if let Some(rect) = patch::bounds(&white, w) {
+                cue.rect = rect;
+            }
             let backing = plate::measure(samples, cue.rect, area).filter(|p| {
                 // A cast shadow behind coloured letters can make a dark
                 // baseline. A real plate extends past both ends of the ink.
@@ -381,7 +493,7 @@ impl Captions {
                 }
             }
             let patch = if fixed {
-                static_ink(samples, &cue, backing.as_ref())
+                static_ink(samples, &cue, backing.as_ref(), &white)
             } else {
                 None
             };
@@ -455,6 +567,9 @@ impl Captions {
                     backing.restore(f);
                 }
                 p.apply(f)?;
+                if e.backing.is_none() {
+                    p.texture(f, &[]);
+                }
                 if let Some(plate) = e.backing.as_ref().filter(|p| !p.opaque()) {
                     plates.push(plate.rect);
                 }

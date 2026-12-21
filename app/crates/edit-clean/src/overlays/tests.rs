@@ -173,6 +173,78 @@ fn a_blue_caption_on_blue_footage_only_seeds_the_lettering() {
 }
 
 #[test]
+fn outlined_white_letters_are_complete_strokes_even_with_long_crossbars() {
+    let refs = frames();
+    let mut shot = refs.clone();
+    for f in &mut shot[2..12] {
+        // A row of bold outlined T and E shapes. The horizontal bars
+        // are wider than the distance between contrast probes.
+        for x in (146..496).step_by(36) {
+            let mut strokes = vec![(x, 270, x + 26, 274)];
+            if x % 72 == 2 {
+                strokes.push((x + 10, 270, x + 16, 294));
+            } else {
+                strokes.extend([
+                    (x, 270, x + 5, 294),
+                    (x, 280, x + 21, 284),
+                    (x, 290, x + 26, 294),
+                ]);
+            }
+            for &(l, t, r, b) in &strokes {
+                paint(f, (l - 2, t - 2, r + 2, b + 2), [17, 128, 128]);
+            }
+            for rect in strokes {
+                paint(f, rect, [235, 128, 128]);
+            }
+        }
+    }
+    let hint = Guide {
+        kind: Target::Subtitle,
+        bounds: [0.18, 0.72, 0.82, 0.86],
+        start: 2. / 6.,
+        end: 2.,
+    };
+    for guides in [vec![], vec![hint]] {
+        let options = Options {
+            guides,
+            ..Options::default()
+        };
+        let mut plan = Plan::fit(Some(&refs), &shot, 3., &options).unwrap();
+        assert_eq!(plan.regions.len(), 1);
+        let line = &plan.regions[0];
+        assert_eq!(line.method, "strokes");
+        assert_eq!(line.bounds, (146, 270, 496, 294));
+        unchanged(&mut plan, &shot[1]);
+        unchanged(&mut plan, &shot[12]);
+        for (f, clean) in shot[2..12].iter().zip(&refs[2..12]) {
+            let mut copy = f.clone();
+            plan.apply(&mut copy).unwrap();
+            assert!(copy.y.iter().all(|p| p.abs_diff(clean.y[0]) < 4));
+        }
+    }
+}
+
+#[test]
+fn a_reflection_below_the_first_word_does_not_hide_a_real_opaque_plate() {
+    let refs = frames();
+    let mut shot = refs.clone();
+    for f in &mut shot[2..12] {
+        paint(f, (158, 266, 482, 300), [19, 128, 128]);
+        caption(f, 168, 472, 272, [235, 128, 128]);
+        paint(f, (136, 294, 143, 305), [23, 128, 128]);
+        paint(f, (138, 296, 141, 303), [235, 128, 128]);
+    }
+    let mut plan = Plan::fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
+    let line = plan.regions.iter().find(|r| r.kind == "subtitle").unwrap();
+    assert_eq!(line.method, "opaque-plate");
+    assert_eq!(line.bounds, (158, 266, 482, 300));
+    let mut f = shot[7].clone();
+    plan.apply(&mut f).unwrap();
+    assert_eq!(f.y[298 * f.w + 139], 235);
+    assert!(f.y[280 * f.w + 170].abs_diff(refs[7].y[0]) < 4);
+}
+
+#[test]
 fn inverse_plate_keeps_photometry_and_does_not_paint_through_a_bright_cut() {
     let refs = frames();
     let mut shot = refs.clone();

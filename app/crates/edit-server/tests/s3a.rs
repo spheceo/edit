@@ -1114,6 +1114,66 @@ async fn clean_routes_refuse_what_they_cannot_do() {
 }
 
 #[tokio::test]
+async fn verification_catches_a_surviving_first_word_outside_an_old_subtitle_box() {
+    use edit_server::clean::{dets, reappeared_notes, verify_files, Options};
+    let home = Home::new();
+    let make = |name, count| {
+        let mut picture = "color=gray:s=640x360:r=30:d=2".to_owned();
+        for x in (168..472).step_by(22).take(count) {
+            picture.push_str(&format!(
+                ",drawbox={x}:278:20:24:black:fill,drawbox={}:280:16:20:white:4",
+                x + 2
+            ));
+        }
+        run_ffmpeg(
+            &["-f", "lavfi", "-i", &picture, "-c:v", "libx264"],
+            &home.path().join(name),
+        )
+    };
+    let Some(input) = make("source.mp4", 14) else {
+        eprintln!("no FFmpeg with libx264: skipped");
+        return;
+    };
+    let client = Client::open(&home);
+    let subs = dets(&[json!({
+        "id":"subs1","kind":"subs","hash":"abcd","frame":[640,360],
+        "bbox":[212,278,472,302],
+        "spans":[{"start":0.25,"end":1.75,"bbox":[212,278,472,302]}]
+    })]);
+    let scope = [[0.5, 1.25]];
+    let before = input.to_str().unwrap();
+    for (name, count) in [("partial.mp4", 2), ("complete.mp4", 0)] {
+        let path = make(name, count).unwrap();
+        let after = path.to_str().unwrap();
+        let checked = verify_files(
+            &client.app,
+            before,
+            after,
+            &home.path().join("sheet.png"),
+            &subs,
+            true,
+            None,
+            Some(&scope),
+        )
+        .unwrap();
+        let notes = reappeared_notes(before, after, &subs, &Options::new(), &scope, 640, 360, 2.);
+        if count == 0 {
+            assert!(checked.windows.is_empty(), "{:?}", checked.windows);
+            assert!(notes.is_empty(), "{notes:?}");
+        } else {
+            let word = checked
+                .windows
+                .iter()
+                .find(|w| w.text == "Possible remaining letters")
+                .unwrap();
+            assert_eq!(word.id, "subs1");
+            assert_eq!([word.from, word.to], scope[0]);
+            assert!(notes.iter().any(|s| s.contains("letters")), "{notes:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn footage_is_detected_cleaned_adopted_and_verified() {
     let home = Home::new();
     let Some(file) = footage(home.path(), "bodycam.mp4", 3) else {

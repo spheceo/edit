@@ -73,6 +73,76 @@ fn original_file(path: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_short_disk_can_release_an_idle_recording_after_exact_cloud_confirmation() {
+    let home = Home::new();
+    let (client, relay) = open(&home).await;
+    let cache = client.app.store.cache_dir();
+    let projects = home.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let video = |id: &str, local: bool| {
+        let key = format!("edit/originals/youtube/{id}/clip.mp4");
+        let path = edit_server::cloud_media::local_path(&cache, &key);
+        original_file(&path);
+        let project = projects.join(format!("{id}.json"));
+        let proxy = if local {
+            key.clone()
+        } else {
+            format!("edit/proxies/youtube/{id}/clip.mp4")
+        };
+        std::fs::write(
+            &project,
+            json!({
+                "local_media":local, "media":[{"id":"video","kind":"video",
+                    "cloud":{"source":format!("youtube:{id}"),"original":key,"proxy":proxy}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::File::open(project)
+            .unwrap()
+            .set_modified(SystemTime::now() - DAY * 4)
+            .unwrap();
+        path
+    };
+    let idle = video("idle", false);
+    let local = video("local", true);
+    let pass = |need| {
+        let app = Arc::clone(&client.app);
+        let ctx = Context {
+            home: home.path().to_owned(),
+            cache: cache.clone(),
+            free: Some(0),
+            ..Context::default()
+        };
+        tokio::task::spawn_blocking(move || {
+            app.platform
+                .cleaner
+                .pass(
+                    &ctx,
+                    &Limits {
+                        free_bytes: need,
+                        unused: true,
+                        ..Limits::default()
+                    },
+                    edit_server::files::now_ms(),
+                )
+                .0
+                .bytes
+        })
+    };
+    assert_eq!(pass(0).await.unwrap(), 0);
+    assert_eq!(relay.heads.load(Ordering::Relaxed), 0);
+    relay.wrong_size.store(true, Ordering::Relaxed);
+    assert_eq!(pass(100).await.unwrap(), 0);
+    assert!(idle.exists());
+    relay.wrong_size.store(false, Ordering::Relaxed);
+    assert_eq!(pass(100).await.unwrap(), ORIGINAL.len() as u64);
+    assert!(!idle.exists());
+    assert!(local.exists());
+    assert_eq!(relay.heads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn earlier_video_cleanup_removes_superseded_media_and_checks_current_originals() {
     let home = Home::new();
     let (client, relay) = open(&home).await;

@@ -4,10 +4,11 @@
 //!
 //! - In work: open here in the last 10 minutes, an export running for it,
 //!   something of it not in R2 yet, or opened or saved here in the last 3
-//!   days. Everything of it stays.
-//! - Idle (not worked on in 3 days): its derived copies go first when room is
-//!   needed (export chunks, pieces, excerpts, sound and scrub copies, smooth
-//!   playback renders), then its proxies, the one worked on longest ago first.
+//!   days. If room is short, a closed, fully uploaded edit can give back
+//!   old download blocks and render intermediates before any working copies.
+//! - Idle (not worked on in 3 days): retire rebuildable cache files that
+//!   are themselves at least 3 days old. Keep the project's actual playback
+//!   keys and files. If space is short, work from the oldest idle edit first.
 //! - Done (marked on Home, archived, not worked on in 7 days, or let go by
 //!   hand): its copies go at each pass, room needed or not.
 //! - Nobody's copies (no project here uses them): for room first; under
@@ -26,6 +27,7 @@
 //! confirmations from a manual backfill. Under disk pressure, unused
 //! originals, completed Script recordings and resting projects' originals can
 //! go too. Recently opened projects must still have a whole local proxy.
+//! A local-first edit keeps its masters until it is done.
 //! Unused media folders go after 30 days once their paid analysis is backed up.
 //!
 //! Counted 30 s after the start, cleaned 10 minutes after, then hourly; one
@@ -45,7 +47,9 @@ use crate::ledger::{self, Entry, Ledger};
 pub(crate) use confirm::Originals;
 mod confirm;
 mod storage;
-pub(crate) use storage::{admit, ask_for_room, cache_floor, room_to_go_on, work_floor};
+pub(crate) use storage::{
+    admit, admit_video_batch, ask_for_room, cache_floor, prepare_import, room_to_go_on, work_floor,
+};
 
 /// What Edit keeps free on the cache's disk.
 pub const KEEP_FREE_BYTES: u64 = 15_000_000_000;
@@ -946,19 +950,82 @@ fn is_copy(entry: &Entry) -> bool {
     entry.evictable && ledger::tier_of(entry.kind).is_some()
 }
 
-/// Bytes under `path`, each file once however many names it has.
-fn size_of(path: &Path, seen: &mut HashSet<(u64, u64)>) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
+/// A cache miss here can be served from the recording or fetched by range.
+/// A proxy can itself live under pieces/, and a project can use a cache file
+/// by path alone. Never treat either as an intermediate.
+fn intermediate(entry: &Entry, cache: &Path, used: &Used, recent_project: bool) -> bool {
+    use ledger::Kind;
+    let Ok(relative) = Path::new(&entry.path).strip_prefix(cache) else {
+        return false;
     };
-    if !meta.is_dir() {
-        let (file, _) = ledger::file_id(&meta);
-        return if seen.insert(file) { meta.len() } else { 0 };
+    let Some(name) = relative.to_str() else {
+        return false;
+    };
+    if used.paths.contains(&entry.path)
+        || name
+            .strip_prefix("cloud/")
+            .is_some_and(|key| used.exact_keys.contains_key(&format!("edit/{key}")))
+    {
+        return false;
     }
-    names_in(path)
+    match entry.kind {
+        Kind::Clean | Kind::Chunks => true,
+        Kind::Proxy if name.starts_with("cloud/blocks/") => name
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| n.parse::<u64>().is_ok()),
+        // A recently edited project keeps its prepared stretches and previews.
+        _ if recent_project => false,
+        Kind::Pieces | Kind::Excerpts => true,
+        Kind::Derived => [
+            "cloud/sound/",
+            "cloud/scrub/",
+            "cloud/exports/playback/",
+            "playback/",
+        ]
         .iter()
-        .map(|name| size_of(&path.join(name), seen))
-        .sum()
+        .any(|prefix| name.starts_with(prefix)),
+        Kind::Proxy => name.split_once('/').is_some_and(|(folder, file)| {
+            ledger::is_key_folder(folder)
+                && matches!(
+                    file,
+                    "preview.mp4" | "preview.m4a" | "preview.done" | "preview-light.mp4"
+                )
+        }),
+        _ => false,
+    }
+}
+
+/// A preview can be a second name for a working copy. Only the last
+/// unlink frees its bytes. Count links together for a single directory
+/// deletion, since they are still all present while we walk the directory.
+fn released_bytes(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    links: &mut HashMap<(u64, u64), u64>,
+) -> u64 {
+    if meta.is_dir() {
+        return names_in(path)
+            .iter()
+            .map(|name| path.join(name))
+            .filter_map(|child| {
+                let meta = std::fs::symlink_metadata(&child).ok()?;
+                Some(released_bytes(&child, &meta, links))
+            })
+            .sum();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            let count = links.entry(ledger::file_id(meta).0).or_default();
+            *count += 1;
+            if *count < meta.nlink() {
+                return 0;
+            }
+        }
+    }
+    meta.len()
 }
 
 fn old_folder(path: &Path, cutoff: u64) -> bool {
@@ -1122,7 +1189,6 @@ struct Pass<'a> {
     report: Report,
     gone: HashSet<String>,
     gone_dirs: HashSet<String>,
-    seen: HashSet<(u64, u64)>,
     why: HashMap<String, String>,
 }
 
@@ -1176,23 +1242,15 @@ impl Pass<'_> {
         if in_use.contains(&entry.path) {
             return;
         }
-        let path = Path::new(&entry.path);
-        let unchanged = std::fs::symlink_metadata(path).is_ok_and(|meta| {
-            meta.is_file()
-                && meta.len() == entry.bytes
-                && mtime(&meta) == entry.at
-                && ledger::file_id(&meta).0 == entry.file
-        });
-        if unchanged
-            && pending_uploads(&self.ctx.home)
-                .is_some_and(|pending| !pending.contains(&entry.path) && !pending.contains(key))
+        if pending_uploads(&self.ctx.home)
+            .is_some_and(|pending| !pending.contains(&entry.path) && !pending.contains(key))
             && !app
                 .cloud_media
                 .uploads_now()
                 .iter()
                 .any(|(file, original, _, _)| file == &entry.path || original == key)
         {
-            self.remove(path);
+            self.remove_copy(entry);
         }
     }
 
@@ -1245,8 +1303,12 @@ impl Pass<'_> {
                                 && now.saturating_sub(entry.at) >= LET_GO_MS)
                             || download_token(&self.ctx.home, &entry.path).is_some()
                     }
-                    Some(State::Work) => {
+                    Some(State::Idle | State::Work) => {
                         pressure
+                            && (group.state == Some(State::Work)
+                                || (Path::new(&entry.path)
+                                    .starts_with(self.ctx.cache.join("cloud/originals"))
+                                    && used.exact_keys.contains_key(&key)))
                             && entry.owners.iter().all(|id| {
                                 standing.get(id).is_some_and(|state| {
                                     !state.active
@@ -1260,7 +1322,6 @@ impl Pass<'_> {
                                 })
                             })
                     }
-                    Some(State::Idle) => false,
                 };
                 if eligible
                     && pending
@@ -1376,6 +1437,17 @@ impl Pass<'_> {
     }
 
     fn remove(&mut self, path: &Path) {
+        let entry = self.ledger.get(&text(path));
+        self.unlink(path, entry.as_ref());
+    }
+
+    // Compare against the file selected in this pass. A concurrent fill
+    // may have replaced it and updated the live ledger in the meantime.
+    fn remove_copy(&mut self, entry: &Entry) {
+        self.unlink(Path::new(&entry.path), Some(entry));
+    }
+
+    fn unlink(&mut self, path: &Path, entry: Option<&Entry>) {
         let shown = text(path);
         if crate::file_pins::pinned(path) {
             self.why.insert(shown, "in use".to_owned());
@@ -1392,18 +1464,17 @@ impl Pass<'_> {
             }
             Err(_) => return,
         };
-        let bytes = if meta.is_dir() {
-            size_of(path, &mut self.seen)
-        } else if self.seen.insert(ledger::file_id(&meta).0) {
-            meta.len()
-        } else {
-            0
-        };
-        let kind = self
-            .ledger
-            .get(&shown)
-            .map_or("other", |entry| entry.kind.name())
-            .to_owned();
+        if entry.is_some_and(|old| {
+            !meta.is_file()
+                || old.file != ledger::file_id(&meta).0
+                || old.at != mtime(&meta)
+                || old.bytes != meta.len()
+        }) {
+            self.why.insert(shown, "changed during cleanup".to_owned());
+            return;
+        }
+        let bytes = released_bytes(path, &meta, &mut HashMap::new());
+        let kind = entry.map_or("other", |entry| entry.kind.name()).to_owned();
         let removed = if meta.is_dir() {
             std::fs::remove_dir_all(path)
         } else {
@@ -1633,6 +1704,7 @@ impl Pass<'_> {
         let pending = pending_uploads(&self.ctx.home);
         let exporting = !self.ctx.busy.is_empty();
         let cleaning = clean_on_table(&self.ctx.home);
+        let cloud_root = self.ctx.cache.join("cloud");
         let scripts = format!("{}/", text(&ledger::scripts_of(&self.ctx.home)));
         let mut groups: Vec<Group> = Vec::new();
         let mut group_index = HashMap::new();
@@ -1687,10 +1759,15 @@ impl Pass<'_> {
                 stays(&mut self.why, "a clean's chunk, and a clean is running or waiting to carry on here: goes once it's done");
                 continue;
             }
-            if pending
-                .as_ref()
-                .is_none_or(|pending| pending.contains(&entry.path))
-            {
+            if pending.as_ref().is_none_or(|pending| {
+                pending.contains(&entry.path)
+                    || (!pending.is_empty()
+                        && Path::new(&entry.path)
+                            .strip_prefix(&cloud_root)
+                            .ok()
+                            .and_then(Path::to_str)
+                            .is_some_and(|key| pending.contains(&format!("edit/{key}"))))
+            }) {
                 stays(
                     &mut self.why,
                     if pending.is_none() {
@@ -1780,32 +1857,57 @@ impl Pass<'_> {
             now,
         };
         self.originals(&original_candidates, false, Some(State::Done));
-        // Done projects' copies go at each pass; nobody's under `cloud/` a week on (or now, by hand).
-        let cloud = format!("{}/", text(&self.ctx.cache.join("cloud")));
+        // Don't let old intermediates fill the disk while waiting for the
+        // free-space alarm. Shared files have the most active owner's state.
         for group in &groups {
-            let files: Vec<PathBuf> = group
-                .files
-                .iter()
-                .filter(|entry| entry.kind != ledger::Kind::Original)
-                .filter(|entry| match group.state {
+            for entry in &group.files {
+                if entry.kind == ledger::Kind::Original {
+                    continue;
+                }
+                let expired = match group.state {
                     Some(State::Done) => true,
+                    Some(State::Idle) => {
+                        now.saturating_sub(entry.at) >= DOWNLOADED
+                            && intermediate(entry, &self.ctx.cache, used, false)
+                    }
                     None => {
                         self.limits.unused
-                            || (entry.path.starts_with(&cloud)
+                            || (Path::new(&entry.path).starts_with(&cloud_root)
                                 && now.saturating_sub(entry.at) >= LET_GO_MS)
                     }
-                    _ => false,
-                })
-                .map(|entry| PathBuf::from(&entry.path))
-                .collect();
-            for path in files {
-                self.remove(&path);
+                    Some(State::Work) => false,
+                };
+                if expired {
+                    self.remove_copy(entry);
+                }
             }
         }
-        // For room: nobody's copies, then idle projects', the one worked on longest ago first, derived before proxies.
         if !self.short() {
             return;
         }
+        // A saved edit can be "in work" for three days without anyone using
+        // it here. Shed old blocks and chunks, oldest first, before paying
+        // for another download of a full proxy or original. The recent-write,
+        // pending-upload, running-clean and busy-project guards above apply.
+        let mut spare: Vec<_> = groups
+            .iter()
+            .filter(|group| group.state == Some(State::Work))
+            .flat_map(|group| &group.files)
+            .filter(|entry| {
+                entry.owners.iter().all(|id| {
+                    standing.get(id).is_some_and(|one| !one.active)
+                        && used.projects.get(id).is_some_and(|p| !p.unconfirmed)
+                }) && intermediate(entry, &self.ctx.cache, used, true)
+            })
+            .collect();
+        spare.sort_by_key(|entry| entry.at);
+        for entry in spare {
+            if !self.short() {
+                return;
+            }
+            self.remove_copy(entry);
+        }
+        // For room: nobody's copies, then idle projects', oldest first.
         let mut order: Vec<&Group> = groups
             .iter()
             .filter(|group| matches!(group.state, None | Some(State::Idle)))
@@ -1820,7 +1922,6 @@ impl Pass<'_> {
             }
             // Spare working files used on any timeline until the unused
             // copies are gone. Hold exact stretches and sound until last.
-            let cloud_root = self.ctx.cache.join("cloud");
             let priority = |entry: &Entry| {
                 let key = Path::new(&entry.path)
                     .strip_prefix(&cloud_root)
@@ -1841,19 +1942,13 @@ impl Pass<'_> {
                 }
             };
             for tier in [0u8, 1, 2, 3] {
-                let files: Vec<PathBuf> = group
-                    .files
-                    .iter()
-                    .filter(|entry| {
-                        entry.kind != ledger::Kind::Original && priority(entry) == Some(tier)
-                    })
-                    .map(|entry| PathBuf::from(&entry.path))
-                    .collect();
-                for path in files {
+                for entry in group.files.iter().filter(|entry| {
+                    entry.kind != ledger::Kind::Original && priority(entry) == Some(tier)
+                }) {
                     if !self.short() {
                         return;
                     }
-                    self.remove(&path);
+                    self.remove_copy(entry);
                 }
             }
         }
@@ -1861,6 +1956,7 @@ impl Pass<'_> {
             self.originals(&original_candidates, true, None);
             self.script_copies(entries, Some(used), now);
         }
+        self.originals(&original_candidates, true, Some(State::Idle));
         self.originals(&original_candidates, true, Some(State::Work));
     }
 
@@ -2029,7 +2125,6 @@ impl Cleaner {
             report: Report::default(),
             gone: HashSet::new(),
             gone_dirs: HashSet::new(),
-            seen: HashSet::new(),
             why: HashMap::new(),
         };
         let names = names_in(&ctx.cache);
@@ -2269,16 +2364,20 @@ impl Cleaner {
                     evict: HashSet::from([id.to_owned()]),
                     ..Limits::default()
                 };
-                let (_, entries, why) = self.pass_unlocked(ctx, &limits, now);
+                let (report, entries, why) = self.pass_unlocked(ctx, &limits, now);
+                let mut seen = HashSet::new();
                 for entry in &entries {
                     if entry.owners.iter().any(|owner| owner == id)
                         && is_copy(entry)
                         && self.ledger.get(&entry.path).is_none()
                     {
-                        bytes += entry.bytes;
+                        if seen.insert(entry.file) {
+                            bytes += entry.bytes;
+                        }
                         files += 1;
                     }
                 }
+                bytes = bytes.min(report.bytes);
                 let pass = Pass {
                     ctx,
                     app: None,
@@ -2290,7 +2389,6 @@ impl Cleaner {
                     report: Report::default(),
                     gone: HashSet::new(),
                     gone_dirs: HashSet::new(),
-                    seen: HashSet::new(),
                     why,
                 };
                 held = pass.held(&entries, |entry| {
@@ -2325,7 +2423,6 @@ impl Cleaner {
                     report: Report::default(),
                     gone: HashSet::new(),
                     gone_dirs: HashSet::new(),
-                    seen: HashSet::new(),
                     why,
                 };
                 held = pass.held(&entries, |entry| {
@@ -2372,7 +2469,7 @@ fn why_of(standing: &Standing, project: Option<&UsedProject>, now: u64) -> Strin
     }
     match standing.state {
         State::Done => "done, or not worked on in a week: goes at the next pass (its originals once R2 holds them)".to_owned(),
-        State::Idle => "not worked on in 3 days: its copies go when room is short (its originals once it's let go)".to_owned(),
+        State::Idle => "idle for 3 days, so old previews and temporary files go first. Low disk space can also release working copies and verified cloud recordings".to_owned(),
         State::Work if project.is_some_and(|project| project.unconfirmed) => {
             "some of its footage isn't in the cloud yet: kept until it is".to_owned()
         }
@@ -2417,6 +2514,143 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    fn age(path: &Path, days: u64) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_millis(days * DAY))
+            .unwrap();
+    }
+
+    #[test]
+    fn idle_cache_shrinks_before_the_disk_is_full_and_keeps_timeline_sources() {
+        let (_home, ctx) = fake_cache();
+        let project = fake_file(&ctx.home, "projects/edit1.json");
+        let original = fake_file(&ctx.cache, "cloud/originals/youtube/clip/movie.mp4");
+        let proxy = fake_file(&ctx.cache, "cloud/pieces/v3/youtube/clip/proxy.mp4");
+        let direct = fake_file(&ctx.cache, "cloud/excerpts/youtube/clip/used.mp4");
+        let key = edit_engine::media::media_key(&original);
+        let transcript = fake_file(&ctx.cache, &format!("{key}/transcript.json"));
+        let preview = fake_file(&ctx.cache, &format!("{key}/preview.mp4"));
+        let piece = fake_file(&ctx.cache, "cloud/pieces/v3/youtube/clip/joined/01.mp4");
+        let excerpt = fake_file(&ctx.cache, "cloud/excerpts/youtube/clip/old.mp4");
+        let recent = fake_file(&ctx.cache, "cloud/excerpts/youtube/clip/new.mp4");
+        age(&recent, 1);
+        let pinned = fake_file(&ctx.cache, "cloud/sound/youtube/clip/pinned.m4a");
+        let _pin = crate::file_pins::pin([&pinned]);
+        let uploading = fake_file(&ctx.cache, "cloud/sound/youtube/clip/upload.m4a");
+        std::fs::write(ctx.home.join("jobs.json"), json!([{
+            "kind":"upload", "state":"waiting", "args":{"proxy":"edit/sound/youtube/clip/upload.m4a"}
+        }]).to_string()).unwrap();
+        let media = json!({"media":[
+            {"id":"video","path":original,"cloud":{"original":"edit/originals/youtube/clip/movie.mp4",
+                "proxy":"edit/pieces/v3/youtube/clip/proxy.mp4"}},
+            {"id":"direct","path":direct,"cloud":{"original":"edit/originals/youtube/clip/movie.mp4"}}
+        ]});
+        std::fs::write(&project, media.to_string()).unwrap();
+        age(&project, 4);
+        let cleaner = Cleaner::default();
+        let (report, _, _) = cleaner.pass(&ctx, &Limits::default(), now_ms());
+        assert_eq!(report.bytes, 15);
+        for file in [preview, piece, excerpt] {
+            assert!(!file.exists(), "left {}", file.display());
+        }
+        for file in [
+            original, proxy, direct, recent, pinned, uploading, transcript,
+        ] {
+            assert!(file.exists(), "lost {}", file.display());
+        }
+        assert_eq!(cleaner.pass(&ctx, &Limits::default(), now_ms()).0.files, 0);
+    }
+
+    #[test]
+    fn a_short_disk_can_use_closed_edits_old_blocks_and_chunks_but_stops_at_the_goal() {
+        let (_home, mut ctx) = fake_cache();
+        let project = fake_file(&ctx.home, "projects/current.json");
+        let body = json!({"media":[{"id":"video","cloud":{
+            "original":"edit/originals/youtube/clip/movie.mp4","proxy":"edit/proxies/youtube/clip/movie.mp4"
+        }}]});
+        std::fs::write(&project, body.to_string()).unwrap();
+        let block = fake_file(&ctx.cache, "cloud/blocks/abcdef/4");
+        let meta = fake_file(&ctx.cache, "cloud/blocks/abcdef/meta.json");
+        std::fs::write(&meta, r#"{"key":"edit/proxies/youtube/clip/movie.mp4"}"#).unwrap();
+        let proxy = fake_file(&ctx.cache, "cloud/proxies/youtube/clip/movie.mp4");
+        let chunk = fake_file(&ctx.cache, "export-chunks/current/old.mp4");
+        age(&chunk, 1);
+        let new = fake_file(&ctx.cache, "export-chunks/current/new.mp4");
+        age(&new, 0);
+        let manifest = fake_file(&ctx.cache, "export-chunks/current/manifest-v2.json");
+        let cleaner = Cleaner::default();
+        let limits = Limits {
+            free_bytes: 5,
+            ..Limits::default()
+        };
+        assert_eq!(cleaner.pass(&ctx, &Limits::default(), now_ms()).0.files, 0);
+        ctx.busy.insert("current".to_owned());
+        assert_eq!(cleaner.pass(&ctx, &limits, now_ms()).0.files, 0);
+        ctx.busy.clear();
+        let opened = ctx.home.join("opened.json");
+        std::fs::write(&opened, json!({"current":now_ms()}).to_string()).unwrap();
+        assert_eq!(cleaner.pass(&ctx, &limits, now_ms()).0.files, 0);
+        std::fs::remove_file(opened).unwrap();
+        let (report, _, _) = cleaner.pass(&ctx, &limits, now_ms());
+        assert_eq!(report.bytes, 5);
+        assert!(!block.exists());
+        assert!(chunk.exists());
+        assert_eq!(cleaner.pass(&ctx, &limits, now_ms()).0.bytes, 5);
+        assert!(!chunk.exists());
+        for file in [meta, proxy, new, manifest] {
+            assert!(file.exists());
+        }
+    }
+
+    #[test]
+    fn a_shared_piece_stays_for_the_recent_edit_and_an_unfinished_clean_keeps_its_chunks() {
+        let (_home, ctx) = fake_cache();
+        let body = json!({"media":[{"cloud":{"original":"edit/originals/youtube/clip/x.mp4",
+            "source":"youtube:clip"}}]});
+        let old = fake_file(&ctx.home, "projects/idle.json");
+        std::fs::write(&old, body.to_string()).unwrap();
+        age(&old, 4);
+        let recent = ctx.home.join("projects/current.json");
+        std::fs::write(&recent, body.to_string()).unwrap();
+        let file = fake_file(&ctx.cache, "cloud/pieces/v3/youtube/clip/joined/00.mp4");
+        let chunk = fake_file(
+            &ctx.cache,
+            &format!(
+                "clean-chunks/{}/chunk-v1-x.mp4",
+                ledger::clean_chunks_folder("youtube:clip")
+            ),
+        );
+        age(&chunk, 4);
+        let jobs = ctx.home.join("jobs.json");
+        std::fs::write(&jobs, r#"[{"kind":"clean","state":"waiting"}]"#).unwrap();
+        let cleaner = Cleaner::default();
+        assert_eq!(cleaner.pass(&ctx, &Limits::default(), now_ms()).0.files, 0);
+        assert!(file.exists());
+        age(&recent, 4);
+        assert_eq!(cleaner.pass(&ctx, &Limits::default(), now_ms()).0.files, 1);
+        assert!(chunk.exists());
+        std::fs::write(&jobs, "[]").unwrap();
+        assert_eq!(cleaner.pass(&ctx, &Limits::default(), now_ms()).0.files, 1);
+        assert!(!chunk.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_preview_link_does_not_report_the_bytes_of_a_surviving_original() {
+        let (_home, ctx) = fake_cache();
+        let source = fake_file(&ctx.home, "media/p1/local.mp4");
+        let preview = ctx.cache.join("0123456789abcdef/preview.mp4");
+        std::fs::create_dir_all(preview.parent().unwrap()).unwrap();
+        std::fs::hard_link(&source, &preview).unwrap();
+        let report = Cleaner::default()
+            .pass(&ctx, &Limits::default(), now_ms())
+            .0;
+        assert!(source.exists());
+        assert!(!preview.exists());
+        assert_eq!(report.bytes, 0);
     }
 
     #[test]

@@ -44,6 +44,14 @@ pub(crate) struct Prepared {
     deferred: Option<serde_json::Map<String, serde_json::Value>>,
 }
 impl Prepared {
+    pub(crate) fn pin_uploads(&self) -> crate::file_pins::Pins {
+        crate::file_pins::pin(
+            self.uploads
+                .iter()
+                .flat_map(|upload| std::iter::once(&upload.file).chain(upload.local.iter())),
+        )
+    }
+
     pub fn queue(self, app: &App) {
         let Some(app) = app.cloud_media.owner.upgrade() else {
             return;
@@ -216,7 +224,19 @@ fn video(
     let _making = making(app, progress);
     let cache = app.store.cache_dir();
     let input = PathBuf::from(&item.path);
-    room(app, 0)?;
+    let make_room = app
+        .cloud_media
+        .keep_free
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == crate::cache_cleanup::KEEP_FREE_BYTES;
+    if !make_room
+        || app
+            .cloud_media
+            .stopping
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        room(app, 0)?;
+    }
     let hex = super::sha256_file(app, &input)?;
     let source = format!("sha256:{hex}");
     let original_key = super::original_key(&hex, &item.name);
@@ -233,15 +253,22 @@ fn video(
         !matches!(origin, "agent" | "voice" | "clean") && !original_key.ends_with(".master.mp4");
 
     let cached_source = local_path(&cache, &masters::source_key(&original_key));
-    if !cached_source.exists() && !local_path(&cache, &original_key).exists() {
+    let raw = local_path(&cache, &original_key);
+    let _cache_files = crate::file_pins::pin([&input, &cached_source, &raw, &master, &at]);
+    let needed = if !cached_source.exists() && !raw.exists() {
         let working_estimate =
             (item.probe.duration.max(0.) * (1_800_000. + 128_000.) * 1.25 / 8.).ceil() as u64;
-        room(app, file_size(&input)?.saturating_add(working_estimate))?;
+        file_size(&input)?.saturating_add(working_estimate)
+    } else {
+        0
+    };
+    if make_room {
+        crate::cache_cleanup::prepare_import(app, needed);
     }
+    room(app, needed)?;
     // Decode a stable, hash-checked source. A recording replaced while the
     // encoder runs must never populate another recording's cache keys.
     let folder = tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
-    let raw = local_path(&cache, &original_key);
     let stable = if cached_source.is_file() {
         cached_source.clone()
     } else if raw.is_file() {

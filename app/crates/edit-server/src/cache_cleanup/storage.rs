@@ -60,6 +60,22 @@ fn clean(app: &App, wanted: u64) {
     );
 }
 
+/// A video import needs a stable source as well as its preview. The initial
+/// batch estimate only knows the previews. Once the blocking import worker
+/// knows which sources are already here, try to make room before its final
+/// space check. Never scan from the per-block checks or async downloaders.
+pub(crate) fn prepare_import(app: &App, bytes: u64) {
+    let dir = app.store.cache_dir();
+    let wanted = bytes
+        .saturating_add(crate::cloud_media::claimed_bytes(app))
+        .saturating_add(KEEP_FREE_BYTES);
+    if measured_free(&dir)
+        .is_some_and(|free| free < wanted && may_fit(free, wanted, reclaimable(app, &dir)))
+    {
+        clean(app, wanted);
+    }
+}
+
 fn take_turn(last: &mut Option<u64>, now: u64) -> bool {
     if last.is_some_and(|at| now.saturating_sub(at) < ROOM_EVERY_MS) {
         return false;
@@ -120,6 +136,30 @@ pub(crate) fn admit(
     what: &str,
     retry: &str,
 ) -> Result<(), String> {
+    check_write(app, dir, bytes, what, retry, true)
+}
+
+/// Don't start a background sweep based on previews alone. It could hold
+/// the cleanup lock when the worker asks for the full source a moment later.
+pub(crate) fn admit_video_batch(app: &App, bytes: u64) -> Result<(), String> {
+    check_write(
+        app,
+        &app.store.cache_dir(),
+        bytes,
+        "This import",
+        "import it again",
+        false,
+    )
+}
+
+fn check_write(
+    app: &App,
+    dir: &Path,
+    bytes: u64,
+    what: &str,
+    retry: &str,
+    background: bool,
+) -> Result<(), String> {
     if bytes == 0 {
         return Ok(());
     }
@@ -129,7 +169,7 @@ pub(crate) fn admit(
     let claimed = crate::cloud_media::claimed_bytes(app);
     let memory = crate::memory::total_memory();
     let (minimum, wanted) = targets(bytes, claimed, memory);
-    if free >= wanted {
+    if free >= wanted || (!background && free >= minimum) {
         return Ok(());
     }
     let most = reclaimable(app, dir);
@@ -158,6 +198,30 @@ pub(crate) fn admit(
 mod tests {
     use super::super::retention_floor;
     use super::*;
+
+    #[test]
+    fn a_video_preflight_reclaims_before_returning_and_leaves_the_input_in_place() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let cache = app.store.cache_dir();
+        let dir = cache.join("cloud/excerpts/youtube/clip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("incoming.mp4");
+        let stale = dir.join("old.mp4");
+        for file in [&input, &stale] {
+            std::fs::write(file, b"video").unwrap();
+            std::fs::File::open(file)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86_400))
+                .unwrap();
+        }
+        let _pin = crate::file_pins::pin([&input]);
+        // Only request the space. Never fill the test machine's disk.
+        prepare_import(&app, measured_free(&cache).unwrap());
+        assert!(input.exists());
+        assert!(!stale.exists());
+    }
+
     #[test]
     fn the_cache_starts_making_room_at_ten_percent_free_with_a_bounded_reserve() {
         let gb = 1_000_000_000;

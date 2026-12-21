@@ -232,6 +232,10 @@ fn import_files(
         })
         .collect();
     let mut prepared = HashMap::new();
+    // The input can itself be a cached download. Keep the entire batch
+    // through room-making, preparation and the upload journal write.
+    let _inputs = crate::file_pins::pin(items.iter().map(|item| &item.path));
+    let mut staged = Vec::new();
     if crate::cloud_media::cloud_project(app, id) {
         let bytes = items
             .iter()
@@ -244,13 +248,7 @@ fn import_files(
             })
             .sum::<f64>()
             .ceil() as u64;
-        crate::cache_cleanup::admit(
-            app,
-            &app.store.cache_dir(),
-            bytes,
-            "This import",
-            "import it again",
-        )?;
+        crate::cache_cleanup::admit_video_batch(app, bytes)?;
         let local = app
             .store
             .get(id)
@@ -283,6 +281,9 @@ fn import_files(
             };
             match incoming {
                 Ok(one) => {
+                    // An earlier item can have reused an old cache file.
+                    // The next item's space check must not take it back.
+                    staged.push(one.pin_uploads());
                     if let Some(from) = fetched.get(&source).cloned() {
                         fetched.insert(item.path.clone(), from);
                     }
@@ -311,6 +312,7 @@ fn import_files(
     for one in prepared.values() {
         one.clone().queue(app);
     }
+    drop(staged);
     let (rev, added) = add_prepared(app, id, &items, placement, origin, &fetched, &prepared)?;
     let by_input = inputs
         .into_iter()

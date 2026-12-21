@@ -1553,6 +1553,9 @@ impl Blocks {
         room: &(dyn Fn(u64, u64) -> bool + Send + Sync),
     ) -> Result<(), FetchError> {
         let folder = folder_of(&self.root, key);
+        // Some blocks were fetched hours ago. Keep them through the join,
+        // including the interval in which we have already budgeted for them.
+        let _blocks = crate::file_pins::pin([&folder]);
         if !self.keepable() && !folder.join("0").is_file() {
             return Err(FetchError::NoRoom);
         }

@@ -6,7 +6,7 @@ use std::fmt;
 use std::str::FromStr;
 
 /// Bump together with the removal-code pin when rendered pixels can change.
-pub const CHUNK_VERSION: u32 = 15;
+pub const CHUNK_VERSION: u32 = 16;
 
 use serde::{Deserialize, Serialize};
 

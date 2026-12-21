@@ -19,6 +19,9 @@ const WIDTH: usize = 2 * EXTENT as usize;
 // Every third grid point is enough for a distance to the nearest matching edge.
 const SIDE: usize = 33;
 const LIMIT: f32 = 24.;
+const HORIZON: f64 = 1.35;
+const STEP_LIMIT: f32 = 20.;
+const MAX_GAP: f64 = 0.36;
 
 #[derive(Clone, Copy, Default)]
 struct Pixel(u8, u8, u8);
@@ -100,6 +103,32 @@ impl View {
 }
 
 #[derive(Clone, Copy, Default)]
+struct Link {
+    warp: Warp,
+    error: f32,
+}
+
+impl Link {
+    fn between(a: &View, b: &View) -> Self {
+        Warp::fit(&a.ring(14), &a.ring(6), b)
+    }
+
+    // Check both directions. A pair of unrelated frames can have similar
+    // colours, but tracking there and back should also return to the start.
+    fn extend(self, step: Self, reverse: Self) -> Option<Self> {
+        let error = self.error.max(step.error);
+        let residual = step.warp.then(reverse.warp).0;
+        if error >= STEP_LIMIT || residual[0].abs().max(residual[1].abs()) > 14 {
+            return None;
+        }
+        Some(Self {
+            warp: self.warp.then(step.warp),
+            error,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 struct Warp([i32; 6]);
 impl Warp {
     // Affine displacement in grid units, with the linear terms in 64ths.
@@ -110,14 +139,42 @@ impl Warp {
             y + b + ((e * x + f * y + 32) >> 6),
         )
     }
-    fn error(self, view: &View, ring: &[Point]) -> f32 {
+    // Evaluate the composed map at the origin and at both basis vectors.
+    // Bound scale and shear so small fit errors cannot grow without limit.
+    fn then(self, next: Self) -> Self {
+        let map = |x, y| {
+            let (a, b) = self.at(x, y);
+            next.at(a, b)
+        };
+        let (x, y) = map(0, 0);
+        let (i, j) = map(64, 0);
+        let (u, v) = map(0, 64);
+        Self([
+            x,
+            y,
+            (i - x - 64).clamp(-15, 20),
+            (u - x).clamp(-16, 16),
+            (j - y).clamp(-16, 16),
+            (v - y - 64).clamp(-15, 20),
+        ])
+    }
+
+    fn error(self, view: &View, ring: &[Point], best: f32) -> f32 {
         let mut n = 0;
         let mut cost = 0;
-        for &(x, y, p) in ring {
-            let (i, j) = self.at(x, y);
-            if let Some(q) = view.get(i, j) {
-                n += 1;
-                cost += p.distance(q).min(65);
+        // Even a perfect match on all remaining points cannot beat this
+        // bound. Check it once per block outside the inner loop.
+        let cap = (best * ring.len() as f32).ceil() as i32;
+        for block in ring.chunks(24) {
+            for &(x, y, p) in block {
+                let (i, j) = self.at(x, y);
+                if let Some(q) = view.get(i, j) {
+                    n += 1;
+                    cost += p.distance(q).min(65);
+                }
+            }
+            if cost > cap {
+                return f32::INFINITY;
             }
         }
         if n * 2 < ring.len() || n < 12 {
@@ -126,20 +183,20 @@ impl Warp {
         let distortion = self.0[2..].iter().map(|v| v.abs()).sum::<i32>() as f32;
         cost as f32 / n as f32 + 0.024 * distortion + 7. * (1. - n as f32 / ring.len() as f32)
     }
-    fn fit(coarse: &[Point], fine: &[Point], view: &View) -> (Self, f32) {
+    fn fit(coarse: &[Point], fine: &[Point], view: &View) -> Link {
         let mut warp = Self::default();
-        let mut best = warp.error(view, coarse);
+        let mut best = warp.error(view, coarse, f32::INFINITY);
         for y in (-152..=152).step_by(8) {
             for x in (-152..=152).step_by(8) {
                 let candidate = Self([x, y, 0, 0, 0, 0]);
-                let error = candidate.error(view, coarse);
+                let error = candidate.error(view, coarse, best);
                 if error < best {
                     best = error;
                     warp = candidate;
                 }
             }
         }
-        best = warp.error(view, fine);
+        best = warp.error(view, fine, f32::INFINITY);
         for step in [5, 3, 2, 1] {
             for _ in 0..3 {
                 let init = best;
@@ -152,7 +209,7 @@ impl Warp {
                         if a.abs().max(d.abs()) > 13 || b.abs().max(c.abs()) > 20 {
                             continue;
                         }
-                        let error = next.error(view, fine);
+                        let error = next.error(view, fine, best);
                         if error < best {
                             best = error;
                             warp = next;
@@ -164,7 +221,7 @@ impl Warp {
                 }
             }
         }
-        (warp, best)
+        Link { warp, error: best }
     }
 }
 
@@ -284,7 +341,19 @@ struct Match<'a> {
     distance: Vec<f32>,
 }
 
-impl Match<'_> {
+impl<'a> Match<'a> {
+    fn new(target: &View, view: &'a View, warp: Warp, weight: f32) -> Self {
+        let mut candidate = Self {
+            drift: Drift::fit(warp, target, view),
+            view,
+            warp,
+            weight,
+            distance: vec![110.; SIDE * SIDE],
+        };
+        candidate.support(target);
+        candidate
+    }
+
     // Propagate evidence in from visible, agreeing edges. Crossing an
     // unobserved boundary costs more than walking along one surface.
     fn support(&mut self, target: &View) {
@@ -418,14 +487,67 @@ fn interpolate(anchors: &[Anchor], colors: &mut [[f32; 3]]) {
 pub(super) struct Motion {
     pub rect: Rect,
     views: Arc<[View]>,
+    links: Arc<[[Link; 2]]>,
 }
 
 impl Motion {
     pub fn new(shot: &[Frame], rect: Rect) -> Self {
-        Self {
-            rect,
-            views: shot.iter().map(|f| View::new(f, rect)).collect(),
+        let views: Arc<[View]> = shot.iter().map(|f| View::new(f, rect)).collect();
+        let links = views
+            .windows(2)
+            .map(|p| [Link::between(&p[0], &p[1]), Link::between(&p[1], &p[0])])
+            .collect();
+        Self { rect, views, links }
+    }
+
+    // A large displacement can align the road while losing a walking person's
+    // legs. Also try registering through successive views, so each step only
+    // needs to track a small change. Stop at a cut or a gap in the samples.
+    fn paths(&self, target: &View, coarse: &[Point], fine: &[Point]) -> Vec<Option<Link>> {
+        let mut paths = vec![None; self.views.len()];
+        let delta = |v: &View| (target.at - v.at).abs();
+        let Some((start, nearest)) = self
+            .views
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| delta(a).total_cmp(&delta(b)))
+        else {
+            return paths;
+        };
+        if delta(nearest) > MAX_GAP {
+            return paths;
         }
+        let first = if delta(nearest) < 0.018 {
+            Link::default()
+        } else {
+            Warp::fit(coarse, fine, nearest)
+        };
+        for direction in [-1isize, 1] {
+            let mut i = start;
+            let mut path = first;
+            while let Some(j) = i
+                .checked_add_signed(direction)
+                .filter(|&j| j < self.views.len())
+            {
+                let gap = (self.views[i].at - self.views[j].at).abs();
+                if gap > MAX_GAP || delta(&self.views[j]) > HORIZON {
+                    break;
+                }
+                let [forward, backward] = self.links[i.min(j)];
+                let next = if j < i {
+                    path.extend(backward, forward)
+                } else {
+                    path.extend(forward, backward)
+                };
+                let Some(next) = next else {
+                    break;
+                };
+                paths[j] = Some(next);
+                path = next;
+                i = j;
+            }
+        }
+        paths
     }
 
     pub fn apply(
@@ -450,34 +572,37 @@ impl Motion {
         let mut best = f32::INFINITY;
         // The sparse samples still help when the camera moves very little.
         // Never count an observation twice or vote with the target itself.
+        let paths = self.paths(target, &coarse, &fine);
         let extra = self
             .views
             .iter()
-            .filter(|v| !nearby.iter().any(|p| (p.at - v.at).abs() < 0.018));
-        for view in nearby.iter().map(Arc::as_ref).chain(extra) {
+            .zip(paths)
+            .filter(|(v, _)| !nearby.iter().any(|p| (p.at - v.at).abs() < 0.018));
+        for (view, path) in nearby.iter().map(|v| (v.as_ref(), None)).chain(extra) {
             let delta = (target.at - view.at).abs();
-            if !(0.016..=1.35).contains(&delta) {
+            if !(0.016..=HORIZON).contains(&delta) {
                 continue;
             }
-            let (warp, error) = Warp::fit(&coarse, &fine, view);
-
-            if error >= LIMIT {
-                continue;
-            }
+            let Link { warp, error } = Warp::fit(&coarse, &fine, view);
             best = best.min(error);
-            if warp.0 == [0; 6] {
-                continue;
+            let weight = 1. / (1. + 1.35 * delta as f32);
+            let direct = (error < LIMIT && warp.0 != [0; 6])
+                .then(|| Match::new(target, view, warp, weight * ((LIMIT - error) / 8.).min(1.)));
+            // Only a substantial displacement can uncover the middle of
+            // the plate. For short movements prefer the direct fit.
+            let via = path
+                .filter(|p| delta > 0.21 && p.warp.0[0].abs().max(p.warp.0[1].abs()) >= 10)
+                .map(|p| {
+                    Match::new(
+                        target,
+                        view,
+                        p.warp,
+                        weight * ((22. - p.error) / 9.).min(1.),
+                    )
+                });
+            if direct.is_some() || via.is_some() {
+                matches.push([direct, via]);
             }
-            let weight = ((LIMIT - error) / 8.).min(1.) / (1. + 1.7 * delta as f32).powi(2);
-            let mut candidate = Match {
-                drift: Drift::fit(warp, target, view),
-                view,
-                warp,
-                weight,
-                distance: vec![110.; SIDE * SIDE],
-            };
-            candidate.support(target);
-            matches.push(candidate);
         }
         let confidence = ((22. - best) * 0.2).clamp(0., 1.);
         let mut colors = vec![[0.; 3]; N * N];
@@ -500,9 +625,16 @@ impl Motion {
                     continue;
                 }
                 votes.clear();
-                for m in &matches {
-                    if let Some(pair) = m.sample(x as i32 - CENTER, y as i32 - CENTER, base) {
-                        votes.push(pair);
+                // Each observation still casts just one vote, even if it
+                // had two plausible alignments. Select by local support.
+                for pair in &matches {
+                    if let Some(vote) = pair
+                        .iter()
+                        .flatten()
+                        .filter_map(|m| m.sample(x as i32 - CENTER, y as i32 - CENTER, base))
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                    {
+                        votes.push(vote);
                     }
                 }
                 let mut a = consensus(&votes, base, depth);
@@ -542,6 +674,68 @@ impl Motion {
                     f.uv[c + 1] = sample(2);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shift(x: i32, error: f32) -> Link {
+        Link {
+            warp: Warp([x, 0, 0, 0, 0, 0]),
+            error,
+        }
+    }
+
+    #[test]
+    fn paths_accumulate_camera_motion_in_both_directions_but_stop_at_gaps_and_cuts() {
+        let views = [0., 0.5, 0.66, 0.83, 1., 1.16, 1.33, 1.5]
+            .into_iter()
+            .map(|at| View {
+                at,
+                pixels: Vec::new(),
+            })
+            .collect();
+        let mut links = vec![[shift(24, 4.), shift(-24, 3.)]; 7];
+        links[4][0].error = 8.;
+        links[5][0].error = f32::INFINITY;
+        let motion = Motion {
+            rect: (0, 0, 92, 92),
+            views,
+            links: links.into(),
+        };
+        let paths = motion.paths(&motion.views[3], &[], &[]);
+        assert_eq!(
+            paths
+                .iter()
+                .map(|v| v.map(|p| p.warp.at(0, 0).0))
+                .collect::<Vec<_>>(),
+            [
+                None,
+                Some(-48),
+                Some(-24),
+                None,
+                Some(24),
+                Some(48),
+                None,
+                None
+            ]
+        );
+        assert_eq!(paths[5].unwrap().error, 8.);
+        // Two unrelated views can have a convincing one-way match.
+        assert!(shift(24, 5.).extend(shift(30, 4.), shift(12, 3.)).is_none());
+    }
+
+    #[test]
+    fn translation_before_a_small_pan_and_zoom_changes_the_new_origin() {
+        let start = shift(48, 3.).warp;
+        let step = Warp([4, -5, 8, 0, 0, 8]);
+        let composed = start.then(step);
+        for (x, y) in [(0, 0), (64, 0), (0, 64), (-24, 16)] {
+            let (u, v) = start.at(x, y);
+            assert_eq!(composed.at(x, y), step.at(u, v));
         }
     }
 }

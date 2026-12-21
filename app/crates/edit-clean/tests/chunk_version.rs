@@ -15,7 +15,7 @@ use std::path::Path;
 use edit_clean::remove::plan::CHUNK_VERSION;
 
 /// The version and the removal code it was pinned with.
-const PINNED: (u32, &str) = (15, "aad6e2bdd394738b");
+const PINNED: (u32, &str) = (16, "bc4e8380dedfc527");
 
 /// Window fitting and detection now decide which pixels every frame can
 /// change, even if a cached region's outer bounds haven't changed.

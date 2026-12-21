@@ -7,53 +7,98 @@ permissions:
 jobs:
   check:
     uses: ./.github/workflows/check.yml
-  compare:
-    if: startsWith(github.event.head_commit.message, 'Check the nightly number')
+  profile:
+    if: startsWith(github.event.head_commit.message, 'Wait for Home')
     strategy:
       fail-fast: false
       matrix:
-        units: [128, 512, 2048]
-    runs-on: ubuntu-22.04
-    timeout-minutes: 40
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            cache: server-unit-check
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            cache: nightly-x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 30
+          fetch-depth: 35
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          targets: x86_64-unknown-linux-gnu
+          targets: ${{ matrix.target }}
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: app
-          shared-key: nightly-x86_64-unknown-linux-gnu
+          shared-key: ${{ matrix.cache }}
           save-if: 'false'
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - if: runner.os == 'Linux'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/target/x86_64-unknown-linux-gnu/nightly/incremental/edit_*-*
           key: temporary-compiler-trial-${{ github.run_id }}
           restore-keys: incremental-x86_64-unknown-linux-gnu-nightly-
-      # Nothing saved or published here. Compare the same touches to three server modules.
-      - name: Replay server edits
+      - if: runner.os == 'macOS'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            app/target/debug/incremental/edit_*-*
+            !app/target/debug/incremental/edit_server-*
+            app/target/debug/incremental/ci_suites-*
+          key: temporary-compiler-trial-${{ github.run_id }}
+          restore-keys: workspace-aarch64-apple-darwin-server-unit-
+      # Run the same edits on one runner. No signing, upload, or cache writes.
+      - name: Time server compilation and compare the shared worker functions
         working-directory: app
         env:
           CARGO_INCREMENTAL: '1'
-          TRIPLE: x86_64-unknown-linux-gnu
-          UNITS: ${{ matrix.units }}
+          TRIPLE: ${{ matrix.target }}
         run: |
           set -euo pipefail
           build() {
             echo "::group::$1"
             touch "$RUNNER_TEMP/stamp"
-            export EDIT_BUILD="packaged-$TRIPLE-$1"
-            time cargo build --locked --profile nightly --target "$TRIPLE" -p edit-cli -p edit-server --config "profile.nightly.package.edit-server.codegen-units=$UNITS"
-            python3 ../.github/object-count.py "target/$TRIPLE/nightly/incremental" "$RUNNER_TEMP/stamp"
-            ls -l "target/$TRIPLE/nightly/edit-server"
+            if [ "$RUNNER_OS" = macOS ]; then
+              time cargo test --no-run --locked --config 'profile.dev.package.edit-server.opt-level=0' --config 'profile.dev.package.edit-server.codegen-units=2048' -p edit-server --lib
+              base=target/debug
+            else
+              export EDIT_BUILD="packaged-$TRIPLE-$1"
+              time cargo build --locked --profile nightly --target "$TRIPLE" -p edit-cli -p edit-server --config 'profile.nightly.package.edit-server.codegen-units=2048'
+              base="target/$TRIPLE/nightly"
+              ls -l "$base/edit-server"
+            fi
+            python3 ../.github/object-count.py "$base/incremental" "$RUNNER_TEMP/stamp"
             echo "::endgroup::"
           }
-          build seed
-          git restore --source HEAD^ -- crates/edit-server/src/package.rs
-          build small
-          git restore --source 1dc2a433 -- crates/edit-server/src/effects/render/turns.rs crates/edit-server/src/update.rs crates/edit-server/src/package.rs
-          build medium
-          git restore -- crates/edit-server/src/effects/render/turns.rs crates/edit-server/src/update.rs crates/edit-server/src/package.rs
-          build replay
+          changes() {
+            build "$1-seed"
+            git restore --source e27895b9 -- crates/edit-server/src/package.rs
+            build "$1-small"
+            git restore --source 1dc2a433 -- crates/edit-server/src/effects/render/turns.rs crates/edit-server/src/update.rs crates/edit-server/src/package.rs
+            build "$1-medium"
+            git restore -- crates/edit-server/src/effects/render/turns.rs crates/edit-server/src/update.rs crates/edit-server/src/package.rs
+            build "$1-replay"
+          }
+          changes current
+          if [ "$RUNNER_OS" = Linux ]; then
+            # Discard just the experimental server's code before comparing the same sequence.
+            rm -rf "target/$TRIPLE/nightly/incremental"/edit_server-*
+            python3 - <<'PY'
+          from pathlib import Path
+          src=Path("crates/edit-server/src")
+          for path in src.rglob("*.rs"):
+              text=path.read_text()
+              call="tokio::task::spawn_blocking(work)"
+              if call in text: path.write_text(text.replace(call,"crate::on_worker(work)"))
+          with (src/"lib.rs").open("a") as file:
+              file.write("""
+          #[track_caller]
+          pub(crate) fn on_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> tokio::task::JoinHandle<T> {
+              let erased: Box<dyn FnOnce() -> T + Send> = Box::new(work);
+              tokio::task::spawn_blocking(erased)
+          }
+          """)
+          PY
+            changes shared
+          fi

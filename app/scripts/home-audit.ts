@@ -38,8 +38,17 @@ const PROFILE = `${OUT}/profile`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 await Bun.$`mkdir -p ${OUT}`;
 const chrome = Bun.spawn([CHROME, "--headless=new", "--remote-debugging-port=9339", "--ignore-certificate-errors", `--user-data-dir=${PROFILE}`, "--window-size=1600,1000", "about:blank"], { stdout: "ignore", stderr: "ignore" });
-await sleep(4000);
-const page = ((await (await fetch("http://127.0.0.1:9339/json")).json()) as { type: string; webSocketDebuggerUrl: string }[]).find((t) => t.type === "page")!;
+type Target = { type: string; webSocketDebuggerUrl: string };
+let page: Target | undefined;
+for (let tries = 0; tries < 150 && !page; tries++) {
+  const targets = await fetch("http://127.0.0.1:9339/json").then(res => res.json() as Promise<Target[]>, () => []);
+  page = targets.find(t => t.type === "page");
+  if (!page) await sleep(100);
+}
+if (!page) {
+  chrome.kill();
+  throw new Error("Chrome didn't open a page for Home");
+}
 const ws = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((r) => (ws.onopen = r));
 let next = 0;
@@ -47,11 +56,22 @@ const pending = new Map<number, (v: any) => void>();
 const pageErrors: string[] = [];
 ws.onmessage = (event) => {
   const m = JSON.parse(String(event.data));
-  if (m.id !== undefined) pending.get(m.id)?.(m);
+  if (m.id !== undefined) {
+    pending.get(m.id)?.(m);
+    pending.delete(m.id);
+  }
   if (m.method === "Fetch.requestPaused") void noSignIn(m.params.requestId);
   if (m.method === "Runtime.exceptionThrown") pageErrors.push(JSON.stringify(m.params.exceptionDetails).slice(0, 300));
 };
-const send = (method: string, params: Record<string, unknown> = {}) => new Promise<any>((resolve) => { const id = ++next; pending.set(id, resolve); ws.send(JSON.stringify({ id, method, params })); });
+const send = (method: string, params: Record<string, unknown> = {}) => new Promise<any>((resolve, reject) => {
+  const id = ++next;
+  const timer = setTimeout(() => {
+    pending.delete(id);
+    reject(new Error(`Chrome didn't answer ${method} within 30 seconds`));
+  }, 30_000);
+  pending.set(id, message => { clearTimeout(timer); resolve(message); });
+  ws.send(JSON.stringify({ id, method, params }));
+});
 await send("Page.enable"); await send("Runtime.enable");
 // HOME_SIGN_IN=skip (a signed-out server's, scripts/acceptance.ts): the page is told sign-in isn't needed, so Home shows.
 async function noSignIn(requestId: string) {
@@ -66,8 +86,19 @@ const js = async (expression: string) => {
   if (answer.result?.exceptionDetails) throw new Error(`${expression.slice(0, 60)}: ${JSON.stringify(answer.result.exceptionDetails).slice(0, 300)}`);
   return answer.result?.result?.value;
 };
-const size = async (width: number) => { await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false }); await sleep(400); };
-const shot = async (name: string) => { await sleep(300); const { result } = await send("Page.captureScreenshot", { format: "png" }); await Bun.write(`${OUT}/${name}.png`, Buffer.from(result.data, "base64")); };
+// Let React commit, then wait for fonts and short transitions before measuring or taking a
+// screenshot. Poll from outside the page: headless Chrome can stop delivering animation frames.
+async function painted() {
+  if (await js("document.hidden")) await send("Page.bringToFront");
+  for (let tries = 0; tries < 50; tries++) {
+    await sleep(50);
+    if (await js(`!document.hidden && document.fonts.status === "loaded" && !document.getAnimations().some(a =>
+      a.playState === "running" && a.effect?.getComputedTiming().endTime <= 500)`)) return;
+  }
+  throw new Error("Home's fonts and transitions didn't settle");
+}
+const size = async (width: number) => { await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false }); await painted(); };
+const shot = async (name: string) => { const { result } = await send("Page.captureScreenshot", { format: "png" }); await Bun.write(`${OUT}/${name}.png`, Buffer.from(result.data, "base64")); };
 const post = (body: unknown) => fetch(`${API}/api/later`, { method: "POST", headers: apiHeaders({ "content-type": "application/json" }), body: JSON.stringify(body) });
 
 // One of the signed-in person's own edits in Done (Done is the team's: never a teammate's, never one already there).
@@ -139,7 +170,7 @@ const nav = async (view: string) => {
   const [place, step] = view.split("/") as [string, string | undefined];
   if (!(await navPlace(place))) return false;
   if (step === undefined) return true;
-  await sleep(200);
+  await painted();
   return navStep(step);
 };
 const pill = (text: string) => js(`[...document.querySelectorAll("main button")].find((b) => b.textContent.trim() === ${JSON.stringify(text)})?.click()`);
@@ -149,27 +180,30 @@ const report = (where: string, problems: string[]) => { const unique = [...new S
 try {
   await size(1600);
   await send("Page.navigate", { url: `${BASE}/` });
-  await sleep(5000);
+  const ready = 'document.readyState === "complete" && !!document.querySelector("aside button") && !!document.querySelector("main h1")';
+  for (let tries = 0; tries < 150 && !(await js(ready)); tries++) await sleep(100);
+  if (!(await js(ready))) throw new Error("Home didn't load its sidebar and title");
+  await painted();
   let checked = 0;
   for (const width of WIDTHS) {
     await size(width);
     for (const mode of ["Mine", "Everyone"]) {
       await pill(mode);
-      await sleep(300);
+      await painted();
       for (const view of VIEWS) {
         if (!(await nav(view))) continue;
-        await sleep(350);
+        await painted();
         report(`${width} ${mode} ${view}`, await js(AUDIT));
         checked++;
         if ((width === 1440 || width === 960) && ["Exports", "Ideas", "Scripts", "Edits", "Edits/Subtitled", "Thumbnails", "Done"].includes(view)) await shot(`${width}-${mode}-${view.replace(/[ /]/g, "-")}`);
         if ((width === 1440 || width === 960) && view === "Done") {
           const at = await js(`(() => { const row = document.querySelectorAll('main [role="table"] [role="row"]')[1]; if (!row) return null; const b = row.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
-          if (at) { await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at[0], y: at[1] }); await shot(`${width}-${mode}-Done-hover`); await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 }); }
+          if (at) { await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at[0], y: at[1] }); await painted(); await shot(`${width}-${mode}-Done-hover`); await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 }); }
         }
       }
-      await setSearch("cop"); await sleep(400);
+      await setSearch("cop"); await painted();
       report(`${width} ${mode} search`, await js(AUDIT)); checked++;
-      await setSearch(""); await sleep(200);
+      await setSearch(""); await painted();
     }
   }
   console.log(`checked ${checked} layouts`);
@@ -177,16 +211,16 @@ try {
   await size(Math.min(...WIDTHS));
   await pill("Everyone");
   for (const view of ["Edits/Editing", "Scripts/Ready to edit", "Ideas", "Done", "Edits"]) {
-    await nav(view); await sleep(400);
+    await nav(view); await painted();
     const count = await js(`document.querySelectorAll('main [role="table"] [role="row"]').length - 1`);
     for (const index of [1, count]) {
       if (index < 1 || index > count) continue; // an empty list has no rows
       await js(`(() => { const row = [...document.querySelectorAll('main [role="table"] [role="row"]')][${index}]; row.scrollIntoView({ block: "center" }); return true; })()`);
-      await sleep(250);
+      await painted();
       await js(`[...[...document.querySelectorAll('main [role="table"] [role="row"]')][${index}].querySelectorAll("button")].find((b) => b.title === "More")?.click()`);
-      await sleep(350);
+      await painted();
       const sub = await js(`(() => { const b = [...document.querySelectorAll("[data-menu] button")].find((x) => /^Category/.test(x.textContent.trim())); if (!b) return null; b.click(); return true; })()`);
-      await sleep(350);
+      await painted();
       const problems = await js(`(() => {
         const out = []; const panels = [...document.querySelectorAll("[data-menu]")].map((p) => p.getBoundingClientRect());
         if (!panels.length) out.push("no menu");
@@ -196,7 +230,7 @@ try {
       report(`menu ${view} row ${index}${sub ? " + Category" : ""}`, problems);
       await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", windowsVirtualKeyCode: 27 });
       await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", windowsVirtualKeyCode: 27 });
-      await sleep(250);
+      await painted();
     }
   }
   console.log(total === 0 ? "NO PROBLEMS" : `${total} problems`);

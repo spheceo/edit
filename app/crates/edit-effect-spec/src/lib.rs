@@ -292,7 +292,7 @@ impl Sheet {
             }
             for key in self.bindings.keys().filter(|k| k.as_str() != "files") {
                 if let (Some(old), Some(new)) = (self.values.get(key), after.get(key)) {
-                    check_slots(key, old, new, previous, files)?;
+                    check_slots(key, &[old], new, previous, files)?;
                 }
             }
         }
@@ -427,9 +427,11 @@ fn check_object(path: &str, before: &Value, after: &Value) -> Result<(), String>
 
 // Some renderers load a dictionary of files and place images by *slot*.
 // Writing a filename into the composition would silently hide the picture.
+// `before` is what the value replaces; for a row added to a list, every row
+// already there, as they say which of its fields name a slot.
 fn check_slots(
     path: &str,
-    before: &Value,
+    before: &[&Value],
     after: &Value,
     previous: &Map<String, Value>,
     files: &Map<String, Value>,
@@ -454,35 +456,33 @@ fn check_slots(
                     | "outgoing"
                     | "clip"
             ) {
-                let slot = before.as_str().filter(|old| previous.contains_key(*old));
-                if slot.is_some()
-                    && !files.contains_key(s)
-                    && (key != "bg" || s == before || field::is_media(s))
-                {
-                    return Err(format!("{path} uses a slot name. Replace its picture with files.{}, or choose another slot from files.",slot.unwrap_or(key)));
+                let was: Vec<&str> = before.iter().filter_map(|old| old.as_str()).collect();
+                let slots = was.iter().all(|old| previous.contains_key(*old));
+                if let Some(slot) = was.first().filter(|_| slots) {
+                    if !files.contains_key(s)
+                        && (key != "bg" || was.contains(&s.as_str()) || field::is_media(s))
+                    {
+                        return Err(format!("{path} uses a slot name. Replace its picture with files.{slot}, or choose another slot from files."));
+                    }
                 }
             }
         }
         Value::Object(map) => {
             for (key, item) in map {
-                check_slots(
-                    &format!("{path}.{key}"),
-                    &before[key],
-                    item,
-                    previous,
-                    files,
-                )?;
+                let before: Vec<&Value> = before.iter().filter_map(|old| old.get(key)).collect();
+                check_slots(&format!("{path}.{key}"), &before, item, previous, files)?;
             }
         }
         Value::Array(list) => {
             for (index, item) in list.iter().enumerate() {
-                check_slots(
-                    &format!("{path}.{index}"),
-                    &before[index],
-                    item,
-                    previous,
-                    files,
-                )?;
+                let same: Vec<&Value> = before.iter().filter_map(|old| old.get(index)).collect();
+                let rows = || before.iter().filter_map(|old| old.as_array()).flatten();
+                let before = if same.is_empty() {
+                    rows().collect()
+                } else {
+                    same
+                };
+                check_slots(&format!("{path}.{index}"), &before, item, previous, files)?;
             }
         }
         _ => {}

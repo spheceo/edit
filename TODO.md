@@ -6,6 +6,8 @@ Two lists: what's broken for the team, then what makes Edit faster, lighter or c
 
 ## Bugs
 
+- **Cleanup timing and image quality.** Recheck the 11 original Cuffed & Caught recordings end to end after batching. Two VP9 sources with millisecond timestamps picked a neighbouring frame on 26 of 3,600 timeline frames despite matching source order. Check exact frame selection at cuts. Review dark caption plates over moving edges and logos that change opacity between cases against unobstructed footage.
+
 - **Verify scripts before showing “Ready to edit”.** A saved draft can still be missing a case or its final review. Rust should decide readiness for the current revision and sync the result and reasons to Home on every machine (`script/store.rs`, `script_handoff.rs`, `apps/web/src/components/Home.tsx`). Keep draft availability separate from readiness. Neither `builtAt` nor a cut-in count proves completion.
   - Require the same structured output from the existing `finish` tool in `script/build.rs` and the final review.
 

@@ -139,7 +139,8 @@ pub(super) fn apply(
             let same = (1.8 - (s.y - value).abs() / 26.).clamp(0., 1.);
             let agreement = (2.1 - (upper.y - lower.y).abs() / 30.).clamp(0., 1.);
             let grain = if plate {
-                s.grain
+                // Inverting the backing already amplifies the source grain.
+                s.grain * 0.35
             } else {
                 if up > depth {
                     (0.62 * upper.grain + 0.38 * lower.grain.min(2.6 * upper.grain + 0.8)).min(8.)

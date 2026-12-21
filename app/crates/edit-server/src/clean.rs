@@ -78,7 +78,7 @@ impl Drop for CancelOnDrop {
 }
 
 const STATE_FILE: &str = "clean-v2.json";
-const SCAN_VERSION: u32 = 4;
+const SCAN_VERSION: u32 = 5;
 const CHUNKS_DIR: &str = "clean-chunks";
 /// `only`'s manual-regions selector: hand boxes are always added beside selected detections.
 pub const BOXES_SELECTOR: &str = "boxes";
@@ -1352,7 +1352,9 @@ pub fn verify_files(
     })
 }
 
-/// `edit clean verify <project>`: each footage's newest cleaned copy against its original, as `verify_files`.
+/// Verify each cleaned copy against its original. A source with no overlays
+/// in the scanned cuts has no copy. Never let it hide the other sheets, or
+/// treat a missing scan, an explicit selection or a new cut as a successful check.
 pub fn verify_project_media(
     app: &App,
     id: &str,
@@ -1361,6 +1363,7 @@ pub fn verify_project_media(
     let live = app.store.get(id).ok_or("no such project")?;
     let targets = target_project_media(&live.project, selector)?;
     let mut out = Vec::new();
+    let mut unmarked = None;
     for original in targets {
         let played = inspection_ranges(&live.project, &original.id, false);
         if played.as_ref().is_some_and(Vec::is_empty) {
@@ -1372,13 +1375,30 @@ pub fn verify_project_media(
             }
             continue;
         }
-        let copy = live
+        let Some(copy) = live
             .project
             .media
             .iter()
             .rev()
             .find(|one| one.cleaned_from.as_deref() == Some(original.id.as_str()))
-            .ok_or_else(|| format!("{} has no cleaned copy yet", original.name))?;
+        else {
+            if selector.is_none()
+                && read_state(app, &state_path_of(app, &original)).is_some_and(|state| {
+                    state.version == SCAN_VERSION
+                        && state.detections.is_empty()
+                        && engine::Prepared::covered(
+                            &state.coverage,
+                            state.fps,
+                            state.duration,
+                            played.as_deref(),
+                        )
+                })
+            {
+                unmarked.get_or_insert(original.name);
+                continue;
+            }
+            return Err(format!("{} has no cleaned copy yet", original.name));
+        };
         let before = local_original_path(app, &original)?;
         let after = local_original_path(app, copy)?;
         let sheet = app
@@ -1415,6 +1435,11 @@ pub fn verify_project_media(
             "cleanedMediaId": copy.id,
             "name": original.name,
         }));
+    }
+    if out.is_empty() {
+        if let Some(name) = unmarked {
+            return Err(format!("{name} has no cleaned copy yet"));
+        }
     }
     Ok(out)
 }

@@ -1367,6 +1367,25 @@ async fn footage_is_detected_cleaned_adopted_and_verified() {
         .unwrap();
     assert!(Path::new(restored["path"].as_str().unwrap()).is_file());
     assert!(file.is_file());
+
+    // A normal project also contains sources for which removal never
+    // needed a master. Only a completed scan can excuse a missing copy.
+    let plain = footage(home.path(), "plain.mp4", 2).unwrap();
+    let added = import(&client, &id, &plain, true).await;
+    let select = json!({"media": added["added"][0]});
+    let verify = format!("{base}/verify");
+    let unscanned = client.post(&verify, json!({})).await;
+    assert_eq!(unscanned.status, StatusCode::BAD_REQUEST);
+    let scan = client.post(&format!("{base}/detect"), select.clone()).await;
+    assert_eq!(scan.json()["items"][0]["detections"], json!([]));
+    let mixed = client.post(&verify, json!({})).await;
+    assert_eq!(mixed.status, StatusCode::OK, "{}", mixed.text());
+    let sheets = &mixed.json()["items"];
+    assert_eq!(sheets.as_array().unwrap().len(), 1);
+    assert_eq!(sheets[0]["cleanedMediaId"], item["cleanedMediaId"]);
+    let named = client.post(&verify, select).await;
+    assert_eq!(named.status, StatusCode::BAD_REQUEST);
+    assert_eq!(named.json()["error"], "plain.mp4 has no cleaned copy yet");
 }
 
 // ── Smooth slow motion ──

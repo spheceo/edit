@@ -130,13 +130,52 @@ pub(super) fn measure(samples: &[Frame], rect: Rect, guide: Option<Rect>) -> Opt
     }
     Some(Plate {
         rect: (left.at, top.at, right.at, bot.at),
-        transmit,
+        // Very dark translucent plates only invert safely if all four
+        // boundaries agree. Otherwise gain would amplify codec noise.
+        transmit: if transmit < 0.22 && fractions[3] - fractions[0] > 0.055 {
+            0.
+        } else {
+            transmit
+        },
     })
 }
 
 impl Plate {
     pub fn opaque(&self) -> bool {
-        self.transmit < 0.22
+        self.transmit < 0.12
+    }
+    // Dark plates can amplify quantization errors by a factor of eight.
+    // Shrink high-frequency noise according to the local signal variance.
+    // Strong edges and everything beyond the four measured sides stay put.
+    pub fn stabilize(&self, f: &mut Frame) {
+        if self.transmit >= 0.22 {
+            return;
+        }
+        let (l, t, r, b) = self.rect;
+        let w = f.w;
+        let noise = (2.2 / self.transmit).powi(2);
+        let mut output = Vec::with_capacity((r - l) * (b - t));
+        for y in t..b {
+            for x in l..r {
+                let i = y * w + x;
+                let value = f.y[i] as f32;
+                let mut sum = 0.;
+                let mut squares = 0.;
+                for begin in [i - w - 1, i - 1, i + w - 1] {
+                    for &p in &f.y[begin..begin + 3] {
+                        let v = p as f32 - value;
+                        sum += v;
+                        squares += v * v;
+                    }
+                }
+                let mean = sum / 9.;
+                let variance = squares / 9. - mean * mean;
+                output.push((value + mean * noise / (noise + variance) + 0.5) as u8);
+            }
+        }
+        for (row, line) in output.chunks_exact(r - l).enumerate() {
+            f.y[(row + t) * w + l..(row + t) * w + r].copy_from_slice(line);
+        }
     }
     pub fn restore(&self, f: &mut Frame) {
         if self.opaque() {
@@ -155,6 +194,12 @@ impl Plate {
             };
             let x0 = l / step * step + channel.saturating_sub(1);
             let (start, end) = (t / step, b / step);
+            // Subsampled chroma straddles the edge of a dark plate.
+            let gain = if channel != 0 && self.transmit < 0.22 {
+                gain.min(3.5)
+            } else {
+                gain
+            };
             let d = (f.h / 200 / step).max(2);
             let mut errors = Vec::new();
             if start > d && end + d < f.h / step && end > start + 2 * d {

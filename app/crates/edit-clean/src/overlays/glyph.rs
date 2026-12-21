@@ -56,7 +56,12 @@ pub(super) fn contrast(f: &Frame, x: usize, y: usize, mode: usize) -> bool {
     };
     (1..=5).any(|i| dark(p - i * d)) && (1..=5).any(|i| dark(p + i * d))
 }
-pub(super) fn rows(f: &Frame, guide: Option<Rect>, exclude: &[Rect]) -> Vec<Row> {
+pub(super) fn rows(
+    f: &Frame,
+    guide: Option<Rect>,
+    exclude: &[Rect],
+    other: Option<&Frame>,
+) -> Vec<Row> {
     let (w, h) = (f.w, f.h);
     let margin = (h / 230).max(2) * 5;
     // Wide bars on T, E and similar letters bridge the vertical strokes
@@ -77,6 +82,15 @@ pub(super) fn rows(f: &Frame, guide: Option<Rect>, exclude: &[Rect]) -> Vec<Row>
     for y in (t..b).step_by(step) {
         for x in (l.max(margin)..r.min(w - margin)).step_by(step) {
             let c = color(f, x, y);
+            // A moving white highlight can join two independent rows.
+            // Group only the letters that stay bright in the next sample.
+            if c == 1
+                && other.is_some_and(|s| {
+                    f.y[y * w + x].abs_diff(s.y[y * w + x]) > 24 || color(s, x, y) != 1
+                })
+            {
+                continue;
+            }
             if c != 0
                 && (contrast(f, x, y, c) || (c == 1 && crossbar(x, y)))
                 && !exclude

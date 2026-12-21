@@ -7,6 +7,7 @@
 //! use the cheaper copy path. Cache publication is atomic and resumable.
 
 mod analysis;
+mod copies;
 pub use analysis::{detect_ranges, Coverage, Prepared};
 
 pub mod overlays;
@@ -38,6 +39,18 @@ const USED_MARGIN_SECONDS: f64 = 2.0;
 /// A chunk copied as it is (re-encoded, nothing removed) costs about this much of one cleaned,
 /// for progress and time left.
 const COPY_WEIGHT: f64 = 0.05;
+
+struct PlannedChunk {
+    ci: usize,
+    f_start: usize,
+    f_end: usize,
+    has_work: bool,
+    chunk_path: PathBuf,
+    cached: bool,
+    guided: bool,
+    /// Where in `req.used` it's first played (`usize::MAX` when it isn't, or there's no `used`).
+    first_played: usize,
+}
 
 /// Result of running overlay/subtitle detection on a video file.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -657,25 +670,20 @@ fn clean_video_with_encoder(
     // Chunks older removal code made can never be reused: they go now, not at a run's end.
     prune_other_versions(&req.work_dir);
     let mut use_hw_decode = req.options.device != ComputeDevice::Cpu && hw_decodes(&req.input);
-    // All chunks must use 8-bit HEVC. A direct CUDA path would keep a ten-bit input
-    // in ten bits while the removal pipeline emits NV12, even with -profile:v main.
+    // Preserve independent seeks when the nominal rate differs from the
+    // sample count, as on variable-rate phone recordings.
+    let steady_clock = picture
+        .as_ref()
+        .and_then(|s| s.avg_frame_rate.value())
+        .is_some_and(|n| (fps - n).abs() * duration < 0.25);
+    // A direct CUDA path would keep a ten-bit input in ten bits while the
+    // repairs emit NV12. All chunks must use the same 8-bit HEVC profile.
     let can_pass_cuda = use_hw_decode
         && exact_src_size
         && enc_profile == ChunkEncoder::Nvenc
         && picture.is_some_and(|video| video.pix_fmt.as_deref() == Some("yuv420p"));
 
     // Key the chunk by the verified detections and requests that affect it.
-    struct PlannedChunk {
-        ci: usize,
-        f_start: usize,
-        f_end: usize,
-        has_work: bool,
-        chunk_path: PathBuf,
-        cached: bool,
-        guided: bool,
-        /// Where in `req.used` it's first played (`usize::MAX` when it isn't, or there's no `used`).
-        first_played: usize,
-    }
     let mut chunks_unused = 0usize;
     let mut planned_chunks: Vec<PlannedChunk> = chunks
         .into_iter()
@@ -922,94 +930,94 @@ fn clean_video_with_encoder(
         }
     };
 
-    run_chunks(
-        planned_chunks.len(),
-        workers,
+    let copies = copies::Encoder {
+        input: &req.input,
+        size: (src_w, src_h),
+        exact_src_size,
+        fps,
+        profile: enc_profile,
+        use_hw_decode,
+        can_pass_cuda,
         cancel,
-        &ENCODER_BACKOFF,
-        |pos| {
-            let pc = planned_chunks
-                .get(pos)
-                .ok_or_else(|| format!("no chunk {pos}"))?;
-            let (ci, f_start, f_end) = (pc.ci, pc.f_start, pc.f_end);
-            let chunk_path = pc.chunk_path.clone();
-            let st = if pc.cached {
-                reused_count.fetch_add(1, Ordering::Relaxed);
-                PipelineStats {
-                    verified: if pc.guided {
-                        matches_in(&chunk_path).unwrap_or_default()
-                    } else {
-                        Default::default()
-                    },
-                    ..PipelineStats::default()
+        separate: AtomicBool::new(!steady_clock),
+    };
+    // Leave gaps, repairs, cache hits and the final short tail independent.
+    // Adjacent copies can share one encoder without sharing their cache keys.
+    let jobs = copies.jobs(&planned_chunks, workers);
+    run_chunks(jobs.len(), workers, cancel, &ENCODER_BACKOFF, |pos| {
+        let job = jobs.get(pos).ok_or("Missing cleanup job")?;
+        let (pc, rest) = job.split_first().ok_or("Empty cleanup job")?;
+        let (ci, f_start, f_end) = (pc.ci, pc.f_start, pc.f_end);
+        let chunk_path = pc.chunk_path.clone();
+        let st = if pc.cached {
+            reused_count.fetch_add(1, Ordering::Relaxed);
+            PipelineStats {
+                verified: if pc.guided {
+                    matches_in(&chunk_path).unwrap_or_default()
+                } else {
+                    Default::default()
+                },
+                ..PipelineStats::default()
+            }
+        } else if !pc.has_work {
+            copies.encode(job).map_err(chunk_error)?;
+            copied_count.fetch_add(job.len(), Ordering::Relaxed);
+            PipelineStats::default()
+        } else {
+            let st = clean_chunk(
+                &req.input,
+                &chunk_path,
+                f_start,
+                f_end,
+                total_frames,
+                (src_w as usize, src_h as usize),
+                exact_src_size,
+                fps,
+                &ChunkRepair {
+                    prepared,
+                    tracked: &tracked,
+                    selected: &selected,
+                    methods: &plan,
+                    options: &options,
+                    threads: frame_workers,
+                },
+                enc_profile,
+                &frame_tags,
+                clean_hw_decode,
+                cancel,
+            )
+            .map_err(chunk_error)?;
+            if pc.guided {
+                if let Ok(data) = serde_json::to_vec(&st.verified) {
+                    let _ = std::fs::write(chunk_path.with_extension("matches"), data);
                 }
-            } else if !pc.has_work {
-                encode_untouched_chunk(
-                    &req.input,
-                    &chunk_path,
-                    f_start,
-                    f_end - f_start,
-                    src_w,
-                    src_h,
-                    exact_src_size,
-                    fps,
-                    enc_profile,
-                    use_hw_decode,
-                    can_pass_cuda,
-                    cancel,
-                )
-                .map_err(chunk_error)?;
-                copied_count.fetch_add(1, Ordering::Relaxed);
-                PipelineStats::default()
-            } else {
-                let st = clean_chunk(
-                    &req.input,
-                    &chunk_path,
-                    f_start,
-                    f_end,
-                    total_frames,
-                    (src_w as usize, src_h as usize),
-                    exact_src_size,
-                    fps,
-                    &ChunkRepair {
-                        prepared,
-                        tracked: &tracked,
-                        selected: &selected,
-                        methods: &plan,
-                        options: &options,
-                        threads: frame_workers,
-                    },
-                    enc_profile,
-                    &frame_tags,
-                    clean_hw_decode,
-                    cancel,
-                )
-                .map_err(chunk_error)?;
-                if pc.guided {
-                    if let Ok(data) = serde_json::to_vec(&st.verified) {
-                        let _ = std::fs::write(chunk_path.with_extension("matches"), data);
-                    }
-                }
-                cleaned_count.fetch_add(1, Ordering::Relaxed);
-                st
-            };
-            results.lock().push((ci, chunk_path, st));
-            let mut done = done_weight.lock();
-            *done += weight_of(pc);
-            let frac = if total_weight > 0.0 {
-                *done / total_weight
-            } else {
-                1.0
-            };
-            progress(CleanProgress {
-                waiting_for_encoder: false,
-                fraction: base_progress + (0.95 - base_progress) * frac,
-                chunks_done: cleaned_count.load(Ordering::Relaxed),
-                chunks_total: to_clean,
-            });
-            Ok(())
-        },
-    )
+            }
+            cleaned_count.fetch_add(1, Ordering::Relaxed);
+            st
+        };
+        {
+            let mut results = results.lock();
+            results.push((ci, chunk_path, st));
+            results.extend(
+                rest.iter()
+                    .map(|c| (c.ci, c.chunk_path.clone(), PipelineStats::default())),
+            );
+        }
+        let mut done = done_weight.lock();
+        *done += weight_of(pc) * job.len() as f64;
+        let frac = if total_weight > 0.0 {
+            *done / total_weight
+        } else {
+            1.0
+        };
+        progress(CleanProgress {
+            waiting_for_encoder: false,
+            fraction: base_progress + (0.95 - base_progress) * frac,
+            chunks_done: cleaned_count.load(Ordering::Relaxed),
+            chunks_total: to_clean,
+        });
+        Ok(())
+    })
     .map_err(|err| {
         if err == "cancelled" {
             err
@@ -1050,8 +1058,11 @@ fn clean_video_with_encoder(
         &req.input,
         &req.output,
         &req.work_dir,
-        total_frames,
-        fps,
+        MasterClock {
+            total_frames,
+            chunk_frames,
+            fps,
+        },
         cancel,
     )?;
     prune_stale_chunks(&req.work_dir, &chunk_files);
@@ -1525,101 +1536,6 @@ fn clean_chunk_once(
     Ok(stats)
 }
 
-/// Encode an untouched chunk (zero active detections) with matching codec/fps/timebase so concat is seamless.
-#[allow(clippy::too_many_arguments)]
-fn encode_untouched_chunk(
-    input: &Path,
-    chunk_path: &Path,
-    f_start: usize,
-    target_frames: usize,
-    w: u32,
-    h: u32,
-    exact_src_size: bool,
-    fps: f64,
-    enc_profile: ChunkEncoder,
-    use_hw_decode: bool,
-    can_pass_cuda: bool,
-    cancel: Option<&AtomicBool>,
-) -> Result<(), String> {
-    let run = |hw_dec: bool| -> Result<(), String> {
-        if is_cancelled(cancel) {
-            return Err("cancelled".into());
-        }
-        let mut tmp_guard = TempFileGuard::new(unique_tmp_path(chunk_path, "tmp.mp4"));
-        let c_start = f_start as f64 / fps;
-        let vf = if exact_src_size {
-            format!("fps={fps:.6}")
-        } else {
-            format!("fps={fps:.6},scale={w}:{h}")
-        };
-        let cuda_direct = hw_dec && can_pass_cuda;
-        let mut cmd = crate::util::ffmpeg_command();
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-        if cuda_direct {
-            cmd.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
-        } else {
-            cmd.args(hw_decode_args(hw_dec));
-        }
-        cmd.args(["-ss", &format!("{c_start:.6}"), "-i"])
-            .arg(input)
-            .args([
-                "-map",
-                "0:v:0",
-                "-an",
-                "-vf",
-                &vf,
-                "-frames:v",
-                &target_frames.max(1).to_string(),
-            ]);
-        cmd.args(enc_profile.codec_args())
-            .args(["-g", &crate::master_encode::key_interval(fps)]);
-        if !cuda_direct {
-            cmd.args(["-pix_fmt", "yuv420p"]);
-        }
-        cmd.args(["-video_track_timescale", "90000", "-f", "mp4"])
-            .arg(tmp_guard.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-
-        let mut child = crate::util::Watched::new(
-            cmd.spawn()
-                .map_err(|e| format!("untouched chunk encode spawn failed: {e}"))?,
-        );
-        let errors = stderr_tail(child.child.stderr.take());
-        let status = child
-            .wait()
-            .map_err(|e| format!("untouched chunk encode failed: {e}"))?;
-        if is_cancelled(cancel) {
-            return Err("cancelled".into());
-        }
-        if !status.success() {
-            return Err(format!(
-                "untouched chunk encode failed: {}",
-                errors.join().unwrap_or_default()
-            ));
-        }
-        if !valid_chunk(tmp_guard.path(), target_frames) {
-            return Err(format!(
-                "Untouched chunk at frame {f_start} is missing frames"
-            ));
-        }
-        std::fs::rename(tmp_guard.path(), chunk_path)
-            .map_err(|e| format!("rename chunk {}: {e}", chunk_path.display()))?;
-        tmp_guard.disarm();
-        Ok(())
-    };
-    if use_hw_decode {
-        match run(true) {
-            Ok(()) => return Ok(()),
-            Err(_) if is_cancelled(cancel) => return Err("cancelled".into()),
-            Err(err) if err == "cancelled" || is_cuda_oom(&err) => return Err(err),
-            Err(_) => {}
-        }
-    }
-    run(false)
-}
-
 // A cancelled write, truncated cache download or incomplete tail must never
 // shorten a master. This reads the MP4 index without decoding the picture.
 fn valid_chunk(path: &Path, frames: usize) -> bool {
@@ -1698,6 +1614,28 @@ fn prune_stale_chunks(work_dir: &Path, keep: &[PathBuf]) {
     }
 }
 
+// Both kinds of chunk need exactly the same clock. At 120 kHz, 23.976,
+// 29.97 and 59.94 fps all have an integer number of ticks per picture.
+const TRACK_TIMESCALE: &str = "120000";
+
+struct MasterClock {
+    total_frames: usize,
+    chunk_frames: usize,
+    fps: f64,
+}
+
+impl MasterClock {
+    fn chunk_duration(&self, i: usize) -> f64 {
+        // FFmpeg's concat clock is in microseconds. Round each absolute
+        // boundary once so the error cannot accumulate across an hour.
+        let boundary = |k: usize| {
+            let frame = k.saturating_mul(self.chunk_frames).min(self.total_frames);
+            (frame as f64 * 1_000_000. / self.fps).round()
+        };
+        (boundary(i + 1) - boundary(i)) / 1_000_000.
+    }
+}
+
 /// Keep the complete picture even if the audio ends early. Real camera and
 /// web sources have up to several AAC or Opus packets past the final frame
 /// (65 ms on a 29.97 fps source). Allow that padding while bounding a stray
@@ -1707,8 +1645,7 @@ fn concat_chunks_with_audio(
     original: &Path,
     output: &Path,
     work_dir: &Path,
-    total_frames: usize,
-    fps: f64,
+    clock: MasterClock,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     if is_cancelled(cancel) {
@@ -1722,9 +1659,12 @@ fn concat_chunks_with_audio(
     }
     let list_guard = TempFileGuard::new(unique_tmp_path(&work_dir.join("concat-list"), "txt"));
     let mut list = String::new();
-    for p in chunks {
+    for (i, p) in chunks.iter().enumerate() {
         let escaped = p.to_string_lossy().replace('\'', "'\\''");
-        list.push_str(&format!("file '{escaped}'\n"));
+        list.push_str(&format!(
+            "file '{escaped}'\nduration {:.6}\n",
+            clock.chunk_duration(i)
+        ));
     }
     std::fs::write(list_guard.path(), &list).map_err(|e| format!("write concat list: {e}"))?;
 
@@ -1742,7 +1682,10 @@ fn concat_chunks_with_audio(
         "-i",
     ])
     .arg(list_guard.path())
-    .args(["-t", &format!("{:.9}", total_frames as f64 / fps + 0.100)])
+    .args([
+        "-t",
+        &format!("{:.9}", clock.total_frames as f64 / clock.fps + 0.100),
+    ])
     .arg("-i")
     .arg(original)
     .args([
@@ -1781,6 +1724,7 @@ fn concat_chunks_with_audio(
             errors.join().unwrap_or_default()
         ));
     }
+    let total_frames = clock.total_frames;
     if !valid_chunk(tmp_out.path(), total_frames) {
         return Err(format!(
             "The cleaned master has an incomplete picture index ({total_frames} frames expected)"
@@ -1893,7 +1837,7 @@ fn build_chunk_encoder_cmd(
             "-pix_fmt",
             "yuv420p",
             "-video_track_timescale",
-            "90000",
+            TRACK_TIMESCALE,
             "-f",
             "mp4",
         ])
@@ -2462,7 +2406,19 @@ mod tests {
             .iter()
             .map(|name| work.join(name))
             .collect();
-        concat_chunks_with_audio(&parts, &sound, &with_tail, &work, 540, 60., None).unwrap();
+        concat_chunks_with_audio(
+            &parts,
+            &sound,
+            &with_tail,
+            &work,
+            MasterClock {
+                total_frames: 540,
+                chunk_frames: 240,
+                fps: 60.,
+            },
+            None,
+        )
+        .unwrap();
         let packets = |path: &Path| {
             let result = crate::util::ffmpeg_command()
                 .args(["-v", "error", "-i"])

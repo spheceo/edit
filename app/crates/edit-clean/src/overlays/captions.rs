@@ -95,12 +95,17 @@ impl Cue {
             plain: true,
         })
     }
-    fn find(f: &Frame, guide: Option<Rect>, exclude: &[Rect]) -> Option<Self> {
+    fn find(
+        f: &Frame,
+        guide: Option<Rect>,
+        exclude: &[Rect],
+        other: Option<&Frame>,
+    ) -> Option<Self> {
         if let Some(cue) = guide.and_then(|a| Self::pointed(f, a)) {
             return Some(cue);
         }
 
-        let rows = glyph::rows(f, guide, exclude);
+        let rows = glyph::rows(f, guide, exclude, other);
         let Row {
             mut rect,
             class,
@@ -159,6 +164,56 @@ impl Cue {
             strength: hits,
         })
     }
+
+    // A short caption can sit over a still door or a dark uniform. Check
+    // whether its lettering changes independently of the nearby picture.
+    // A sign stays put, and a cut to credits changes the surroundings too.
+    fn timed(&self, shot: &[Frame], i: usize, j: usize) -> bool {
+        let frame = &shot[i];
+        let (w, h) = (frame.w, frame.h);
+        let (l, t, r, b) = self.rect;
+        if t < h / 2 || r - l < w / 8 || j - i < 3 {
+            return false;
+        }
+        let transition = |off: &Frame, on: &Frame| {
+            if self.score(off) > 40 {
+                return false;
+            }
+            let (x0, y0, x1, y1) = patch::pad(self.rect, h / 9, (w, h));
+            let mut same = 0;
+            let mut changed = 0;
+            let mut count = 0;
+            let margin = (h / 48).max(2);
+            for y in (y0..y1).step_by((h / 65).max(2)) {
+                for x in (x0..x1).step_by((h / 65).max(2)) {
+                    if x + margin >= l && x < r + margin && y + margin >= t && y < b + margin {
+                        continue;
+                    }
+                    let p = y * w + x;
+                    let a = yuv(off, p);
+                    let b = yuv(on, p);
+                    changed += usize::from(a[0].abs_diff(b[0]) >= 3);
+                    same += usize::from(
+                        a[0].abs_diff(b[0]) < 19
+                            && a[1].abs_diff(b[1]) < 13
+                            && a[2].abs_diff(b[2]) < 13,
+                    );
+                    count += 1;
+                }
+            }
+            same > 20 && same * 4 >= count * 3 && changed * 20 >= count
+        };
+        // A repeated background picture can coincide with the very first
+        // or last frame of a caption. Check one frame farther inside the
+        // same cue before rejecting a line against a nearly still scene.
+        (i > 0 && shot[i..i + 2].iter().any(|on| transition(&shot[i - 1], on)))
+            || (j < shot.len()
+                && shot[j - 2..j]
+                    .iter()
+                    .rev()
+                    .any(|on| transition(&shot[j], on)))
+    }
+
     fn like(&self, [y, u, v]: Yuv) -> bool {
         let [c, d, e] = self.ink;
         if self.plain {
@@ -307,7 +362,8 @@ fn static_ink(
     let f = &samples[samples.len() / 2];
     let size = (f.w, f.h);
     if plate.is_none() && !white.is_empty() {
-        let radius = (f.h / 155).max(3);
+        // Include the antialiased outer edge of a dark outline.
+        let radius = (f.h / 155).max(3) + 1;
         return Patch::new(size, &patch::expand(white, size, radius, radius));
     }
     let (l, t, r, b) = plate
@@ -315,7 +371,10 @@ fn static_ink(
         .unwrap_or_else(|| patch::pad(cue.rect, f.h / 30, size));
     let mut points = vec![];
     let opaque = plate.is_some_and(Plate::opaque);
-    let border = if plate.is_some() {
+    let dark_plate = plate.is_some_and(|p| p.transmit < 0.22);
+    let border = if dark_plate {
+        (f.h / 760).max(1)
+    } else if plate.is_some() {
         (f.h / 380).max(2)
     } else {
         0
@@ -340,6 +399,8 @@ fn static_ink(
         (f.h / 55).max(4)
     } else if opaque {
         (f.h / 300).max(3)
+    } else if dark_plate {
+        (f.h / 575).max(2)
     } else if b - t > f.h / 12 {
         (f.h / 400).max(2)
     } else {
@@ -406,7 +467,7 @@ impl Captions {
                 i += 1;
                 continue;
             }
-            let Some(mut cue) = Cue::find(&shot[i], area, exclude) else {
+            let Some(mut cue) = Cue::find(&shot[i], area, exclude, shot.get(i + 1)) else {
                 i += 1;
                 continue;
             };
@@ -421,7 +482,7 @@ impl Captions {
                 i += 1;
                 continue;
             }
-            if let Some(middle) = Cue::find(&shot[(i + j) / 2], area, exclude) {
+            if let Some(middle) = Cue::find(&shot[(i + j) / 2], area, exclude, Some(&shot[i])) {
                 if middle.score(&shot[i]) > 78 {
                     cue = middle;
                 }
@@ -472,7 +533,7 @@ impl Captions {
                 && (cue.ink[0] < 203
                     || cue.strength < 160
                     // Keep still titles and credits on a flat background.
-                    || (samples.len() >= 4 && !super::logos::changing(samples, cue.rect)))
+                    || (samples.len() >= 4 && !super::logos::changing(samples, cue.rect) && !cue.timed(shot,i,j)))
             {
                 i = j;
                 continue;
@@ -571,6 +632,7 @@ impl Captions {
                     p.texture(f, &[]);
                 }
                 if let Some(plate) = e.backing.as_ref().filter(|p| !p.opaque()) {
+                    plate.stabilize(f);
                     plates.push(plate.rect);
                 }
             } else if !self

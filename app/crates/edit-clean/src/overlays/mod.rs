@@ -7,6 +7,7 @@ mod alpha;
 mod band;
 mod captions;
 mod clock;
+mod detail;
 mod drift;
 mod faint;
 mod glyph;

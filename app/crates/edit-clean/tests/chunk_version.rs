@@ -15,7 +15,7 @@ use std::path::Path;
 use edit_clean::remove::plan::CHUNK_VERSION;
 
 /// The version and the removal code it was pinned with.
-const PINNED: (u32, &str) = (16, "bc4e8380dedfc527");
+const PINNED: (u32, &str) = (17, "28b0752fb71dbdbe");
 
 /// Window fitting and detection now decide which pixels every frame can
 /// change, even if a cached region's outer bounds haven't changed.
@@ -43,6 +43,7 @@ fn removal_code() -> Vec<(String, String)> {
     for source in [
         "clean.rs",
         "clean/analysis.rs",
+        "clean/copies.rs",
         "clean/overlays.rs",
         "master_encode.rs",
     ] {

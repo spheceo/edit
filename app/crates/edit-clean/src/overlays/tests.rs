@@ -973,3 +973,247 @@ fn faint_stationary_header_is_protected() {
     let shot = faint_header(false);
     assert!(faint::Track::fit(&shot, 5., &mut vec![]).is_none());
 }
+
+#[test]
+fn a_timed_second_line_over_dark_footage_keeps_its_own_strokes() {
+    let make = |moving| {
+        (0..24)
+            .map(|i| {
+                let mut f = frame(i, if moving { 27 + (i % 3) as u8 * 5 } else { 27 });
+                if (4..18).contains(&i) {
+                    caption(&mut f, 172, 468, 240, [235, 128, 128]);
+                    caption(&mut f, 140, 500, 274, [235, 128, 128]);
+                }
+                f
+            })
+            .collect::<Vec<_>>()
+    };
+    let shot = make(true);
+    let mut plan = Plan::fit(None, &shot, 4., &Options::default()).unwrap();
+    assert_eq!(plan.regions.len(), 1);
+    assert_eq!(plan.regions[0].kind, "subtitle");
+    unchanged(&mut plan, &shot[3]);
+    unchanged(&mut plan, &shot[18]);
+    for src in &shot[4..18] {
+        let mut f = src.clone();
+        plan.apply(&mut f).unwrap();
+        assert!(f.y.iter().all(|p| p.abs_diff(f.y[0]) < 4));
+    }
+    // The same words appearing on a static black slate may be credits.
+    let still = make(false);
+    let mut plan = Plan::fit(None, &still, 4., &Options::default()).unwrap();
+    unchanged(&mut plan, &still[10]);
+    // If the camera repeats a picture on both transition frames, the
+    // next sample inside the caption still sees the background moving.
+    let mut duplicate = make(true);
+    for (off, on) in [(3, 4), (18, 17)] {
+        let level = duplicate[on].y[0];
+        duplicate[off].y.fill(level);
+    }
+    let mut plan = Plan::fit(None, &duplicate, 4., &Options::default()).unwrap();
+    assert_eq!(plan.regions.len(), 1);
+    assert_eq!(plan.regions[0].kind, "subtitle");
+    unchanged(&mut plan, &duplicate[3]);
+    unchanged(&mut plan, &duplicate[18]);
+}
+
+#[test]
+fn a_quiet_night_scene_can_reveal_a_neutral_mark_without_learning_a_static_sign() {
+    let mut shot = (0..30)
+        .map(|i| {
+            let mut f = frame(i, 25 + (i % 5) as u8 * 4);
+            let ink = 105 + f.y[0] / 2;
+            stripes(&mut f, [ink, 128, 128]);
+            f
+        })
+        .collect::<Vec<_>>();
+    let mut plan = Plan::fit(None, &shot, 5., &Options::default()).unwrap();
+    assert_eq!(plan.regions.len(), 1);
+    assert_eq!(plan.regions[0].kind, "logo");
+    for original in &shot {
+        let mut f = original.clone();
+        plan.apply(&mut f).unwrap();
+        assert!(f.y.iter().all(|p| p.abs_diff(f.y[0]) < 4));
+    }
+    let still = shot[0].clone();
+    shot.fill(still.clone());
+    let mut plan = Plan::fit(None, &shot, 5., &Options::default()).unwrap();
+    unchanged(&mut plan, &still);
+}
+
+#[test]
+fn dense_ink_next_to_a_fixed_light_does_not_include_the_light() {
+    let mut shot = frames();
+    for f in &mut shot {
+        paint(f, (80, 166, 86, 250), [224, 128, 128]);
+        stripes(f, [223, 128, 128]);
+    }
+    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    assert_eq!(plan.regions.len(), 1);
+    assert_eq!(plan.regions[0].kind, "logo");
+    let mut f = shot[4].clone();
+    plan.apply(&mut f).unwrap();
+    assert_eq!(f.y[200 * 640 + 82], 224);
+    assert!(f.y[280 * 640 + 47].abs_diff(f.y[0]) < 4);
+}
+
+#[test]
+fn partial_transmission_recovers_moving_detail_but_opaque_ink_does_not() {
+    // A pinstripe passes right through the centre of each glyph. Its phase
+    // is unrelated to the boundary of the box. The brush alone loses it.
+    let mut clean = Vec::new();
+    let mut marks = Vec::new();
+    let mut solid = Vec::new();
+    let ink = (260..300)
+        .flat_map(|y| {
+            (46..126)
+                .filter(|x| (x - 46) % 10 < 4)
+                .map(move |x| y * 640 + x)
+        })
+        .collect::<Vec<_>>();
+    let patch = patch::Patch::new((640, 360), &patch::expand(&ink, (640, 360), 3, 3)).unwrap();
+    for i in 0..36 {
+        let mut f = frame(i, 40);
+        for x in 26..146 {
+            let bright = (x + i as usize) % 12 < 6;
+            paint(
+                &mut f,
+                (x, 240, x + 1, 320),
+                [if bright { 150 } else { 50 }, 128, 128],
+            );
+        }
+        clean.push(f.clone());
+        for &p in &ink {
+            f.y[p] = 176 + f.y[p] / 4;
+        }
+        marks.push(f.clone());
+        for &p in &ink {
+            f.y[p] = 235;
+        }
+        solid.push(f);
+    }
+    assert!(detail::Detail::fit(&solid, &patch).is_none());
+    let mut layer = detail::Detail::fit(&marks, &patch).unwrap();
+    let mut patch = patch;
+    let mut before = 0u64;
+    let mut after = 0u64;
+    for (mut f, truth) in marks.into_iter().zip(clean) {
+        layer.prepare(&f);
+        patch.apply(&mut f).unwrap();
+        let error = |f: &Frame| {
+            ink.iter()
+                .map(|&p| u64::from(f.y[p].abs_diff(truth.y[p])))
+                .sum::<u64>()
+        };
+        before += error(&f);
+        layer.apply(&mut f, &patch);
+        after += error(&f);
+        assert_eq!(f.y[271 * 640 + 155], truth.y[271 * 640 + 155]);
+    }
+    assert!(after * 2 < before, "{before} -> {after}");
+}
+
+#[test]
+fn suppress_dark_plate_ringing_only_inside_the_four_measured_edges() {
+    let p = plate::Plate {
+        rect: (180, 258, 460, 300),
+        transmit: 0.16,
+    };
+    let mut f = frame(1, 56);
+    for y in 240..320 {
+        for x in 160..480 {
+            let base = if x < 320 { 56 } else { 188 };
+            f.y[y * 640 + x] = if (x + y) % 2 == 0 { base + 6 } else { base - 6 };
+        }
+    }
+    let before = f.clone();
+    p.stabilize(&mut f);
+    for y in 240..320 {
+        for x in 160..480 {
+            let i = y * 640 + x;
+            if !(180..460).contains(&x) || !(258..300).contains(&y) {
+                assert_eq!(f.y[i], before.y[i]);
+            } else if (319..=320).contains(&x) {
+                assert!(f.y[i].abs_diff(before.y[i]) < 4);
+            } else {
+                assert!(f.y[i].abs_diff(if x < 320 { 56 } else { 188 }) < 4);
+            }
+        }
+    }
+}
+
+#[test]
+fn four_agreeing_edges_allow_inverting_a_dark_caption_plate() {
+    let orig = frames();
+    let mut shot = orig.clone();
+    for f in &mut shot[2..12] {
+        let dark = (16. + (f.y[0] - 16) as f32 * 0.16).round() as u8;
+        paint(f, (150, 264, 486, 300), [dark, 128, 128]);
+        caption(f, 160, 480, 272, [231, 128, 128]);
+    }
+    let mut plan = Plan::fit(Some(&orig), &shot, 3., &Options::default()).unwrap();
+    assert_eq!(plan.regions[0].method, "inverse-plate");
+    let mut sample = shot[9].clone();
+    plan.apply(&mut sample).unwrap();
+    assert!(sample.y[272 * 640 + 164].abs_diff(orig[9].y[0]) < 10);
+    unchanged(&mut plan, &shot[13]);
+}
+
+#[test]
+fn a_corner_logo_can_recur_in_a_minority_of_cases_but_a_single_local_sign_is_safe() {
+    let shot = (0..30)
+        .map(|i| {
+            let mut f = frame(i, 50 + (i % 9) as u8 * 13);
+            stripes(&mut f, [227, 128, 128]);
+            f
+        })
+        .collect::<Vec<_>>();
+    for repeat in [true, false] {
+        let refs = (0..60)
+            .map(|i| {
+                let mut f = frame(i, 64 + (i % 10) as u8 * 11);
+                let visible = if repeat {
+                    i % 5 == 1
+                } else {
+                    (20..32).contains(&i)
+                };
+                if visible {
+                    stripes(&mut f, [227, 128, 128]);
+                }
+                f
+            })
+            .collect::<Vec<_>>();
+        let mut plan = Plan::fit(Some(&refs), &shot, 5., &Options::default()).unwrap();
+        if repeat {
+            assert_eq!(plan.regions.len(), 1);
+            assert_eq!(plan.regions[0].kind, "logo");
+            let mut f = shot[10].clone();
+            plan.apply(&mut f).unwrap();
+            assert!(f.y[280 * 640 + 48].abs_diff(f.y[0]) < 4);
+            unchanged(&mut plan, &frame(11, 125));
+
+            // A production scan reads across both cuts. The reference
+            // still establishes recurrence, the extra unmarked frames
+            // must not defeat or expand the repair.
+            let mut padded = shot.clone();
+            for i in [0, 1, 28, 29] {
+                padded[i] = frame(i as i64, 72);
+            }
+            let mut plan = Plan::fit(Some(&refs), &padded, 5., &Options::default()).unwrap();
+            let marks = plan.measured_regions().collect::<Vec<_>>();
+            assert_eq!(marks.len(), 1);
+            assert_eq!(marks[0].kind, "logo");
+            assert!(marks[0].span[0] > 0. && marks[0].span[1] < 5.);
+            unchanged(&mut plan, &padded[1]);
+            unchanged(&mut plan, &padded[28]);
+            for i in [2, 27] {
+                let mut f = padded[i].clone();
+                plan.apply(&mut f).unwrap();
+                assert!(f.y[280 * 640 + 48].abs_diff(f.y[0]) < 4);
+            }
+        } else {
+            assert!(plan.regions.is_empty());
+            unchanged(&mut plan, &shot[10]);
+        }
+    }
+}

@@ -506,6 +506,9 @@ pub fn now_ms() -> u64 {
 pub struct Decoders {
     cancelled: AtomicBool,
     pids: parking_lot::Mutex<std::collections::HashSet<u32>>,
+    /// The first cloud source the host needs to bring here. The picture and
+    /// sound have separate cancellation scopes inside one export.
+    pub(crate) stalled_cloud: std::sync::Arc<OnceLock<PathBuf>>,
 }
 
 impl Decoders {
@@ -527,6 +530,16 @@ std::thread_local! {
 /// This thread's export's decoders, to carry into the threads it starts.
 pub fn decoders() -> Option<std::sync::Arc<Decoders>> {
     DECODERS.with(|current| current.borrow().clone())
+}
+
+/// Remember the source inside this export only. A decoder killed because a
+/// different lane failed must never trigger an unrelated download.
+pub(crate) fn cloud_read_failed(source: &Path) {
+    if is_url(source) && !cancelled() {
+        if let Some(run) = decoders() {
+            let _ = run.stalled_cloud.set(source.to_owned());
+        }
+    }
 }
 
 /// Whether this thread's export has been told to stop.
@@ -597,7 +610,12 @@ pub fn killed_on_cancel<T>(cancel: &std::sync::atomic::AtomicBool, work: impl Fn
             self.0.store(true, Ordering::Release);
         }
     }
-    let decoders = std::sync::Arc::new(Decoders::default());
+    let decoders = std::sync::Arc::new(Decoders {
+        stalled_cloud: decoders()
+            .map(|parent| parent.stalled_cloud.clone())
+            .unwrap_or_default(),
+        ..Decoders::default()
+    });
     decoders
         .cancelled
         .store(cancel.load(Ordering::Acquire), Ordering::Release);

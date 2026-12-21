@@ -737,20 +737,18 @@ fn size_of(path: &Path) -> u64 {
 
 /// A file here with something in it: an empty one is a copy that went wrong, never footage.
 fn has_bytes(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    complete_copy(path, 0)
+}
+
+/// Older projects may have no size. When known, reject truncated cache files.
+pub(crate) fn complete_copy(path: &Path, size: u64) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|m| m.is_file() && m.len() > 0 && (size == 0 || m.len() == size))
 }
 
 /// Downloads `key` to `local` unless it's there already, one download per file at a time; an empty object refused.
 pub async fn fetch_key(app: &App, key: &str, local: &Path) -> Result<(), String> {
-    let gate = Arc::clone(
-        state(app)
-            .fetching
-            .lock()
-            .entry(local.to_path_buf())
-            .or_default(),
-    );
-    let held = gate.lock().await;
-    let result = async {
+    fetch_once(app, local, async {
         if has_bytes(local) {
             return Ok(());
         }
@@ -769,16 +767,42 @@ pub async fn fetch_key(app: &App, key: &str, local: &Path) -> Result<(), String>
             ));
         }
         Ok(())
+    })
+    .await
+}
+
+/// All writers to a whole cloud copy share its resumable download, including
+/// an export racing a manual pull. Recheck the local file inside the gate.
+pub(crate) async fn fetch_once<T>(
+    app: &App,
+    local: &Path,
+    fetch: impl std::future::Future<Output = T>,
+) -> T {
+    // Stop can drop either the waiter or the writer at an await point.
+    struct Fetch<'a> {
+        cloud: &'a CloudMedia,
+        local: &'a Path,
+        gate: Arc<tokio::sync::Mutex<()>>,
     }
-    .await;
-    drop(held);
-    {
-        let mut fetching = state(app).fetching.lock();
-        if Arc::strong_count(&gate) == 2 {
-            fetching.remove(local);
+    impl Drop for Fetch<'_> {
+        fn drop(&mut self) {
+            let mut fetching = self.cloud.fetching.lock();
+            if Arc::strong_count(&self.gate) == 2 {
+                fetching.remove(self.local);
+            }
         }
     }
-    result
+    let cloud = state(app);
+    let gate = Arc::clone(
+        cloud
+            .fetching
+            .lock()
+            .entry(local.to_path_buf())
+            .or_default(),
+    );
+    let pending = Fetch { cloud, local, gate };
+    let _held = pending.gate.lock().await;
+    fetch.await
 }
 
 // ---------------------------------------------------------------------------
@@ -2309,8 +2333,9 @@ pub(crate) fn for_export_checked(app: &Arc<App>, project: &Project) -> Result<Pr
         {
             continue;
         }
-        let here = local_original_checked(&cache, &original, true)?
-            .or_else(|| Some(local_path(&cache, &original)).filter(|path| is_file(path)));
+        let here = local_original_checked(&cache, &original, true)?.or_else(|| {
+            Some(local_path(&cache, &original)).filter(|path| complete_copy(path, cloud.size))
+        });
         if let Some(here) = here {
             media.path = here.to_string_lossy().into_owned();
         } else if app.cloud.enabled() && image {

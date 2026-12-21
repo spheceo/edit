@@ -1,6 +1,7 @@
 //! Cut only the stretches of cloud originals an export uses, aligned to
-//! whole source frames. A failed, missing or short cut always falls back
-//! to the loopback reader. Never run a project-supplied URL as an input.
+//! whole source frames. Audio can outlast the picture in the last cell.
+//! Keep a video-only copy that covers every requested frame and advertise
+//! only the time it covers. Never run a project-supplied URL as an input.
 use crate::{cloud_media, file_pins, process::Group, App};
 use edit_core::{ClipContent, MediaKind, Project};
 use edit_engine::{
@@ -33,6 +34,7 @@ struct Cell {
     first: i64,
     from: f64,
     to: f64,
+    needed_to: f64,
     last: bool,
 }
 
@@ -94,15 +96,11 @@ fn cells(app: &App, p: &Project, from: i64, to: i64) -> Vec<Cell> {
         .media
         .iter()
         .filter_map(|m| {
-            if m.kind != MediaKind::Video || !m.path.starts_with("http://127.0.0.1:") {
+            if m.kind != MediaKind::Video {
                 return None;
             }
-            let original = &m.cloud.as_ref()?.original;
-            let ext = cloud_media::extension_of(original);
+            let original = &super::originals::streamed(app, m)?.original;
             key(original, m.fps, 0)?;
-            if cloud_media::reader_url(app, original, &format!("original.{ext}")) != m.path {
-                return None;
-            }
             Some((&m.id, (m, original)))
         })
         .collect();
@@ -154,6 +152,7 @@ fn cells(app: &App, p: &Project, from: i64, to: i64) -> Vec<Cell> {
             let path = cloud_media::local_path(&cache, &name);
             if let Some(cell) = found.get_mut(&path) {
                 cell.first = cell.first.min(first);
+                cell.needed_to = cell.needed_to.max(high.min(to));
                 continue;
             }
             if found.len() >= 10_000 {
@@ -167,6 +166,7 @@ fn cells(app: &App, p: &Project, from: i64, to: i64) -> Vec<Cell> {
                     first,
                     from,
                     to,
+                    needed_to: high.min(to),
                     last: final_cell(to, item.duration),
                 },
             );
@@ -182,23 +182,29 @@ fn cells(app: &App, p: &Project, from: i64, to: i64) -> Vec<Cell> {
     out
 }
 
-fn usable(path: &Path, seconds: f64, stop: &AtomicBool) -> bool {
-    if stop.load(Ordering::Acquire) || !path.is_file() {
-        return false;
+fn covered_to(cell: &Cell, seconds: f64) -> Option<f64> {
+    let end = cell.from + seconds;
+    if !seconds.is_finite() || seconds <= 0. || end > cell.to + 1.5 {
+        return None;
     }
-    let Ok(info) = probe::info_within(path, Duration::from_secs(60)) else {
-        return false;
-    };
-    let Some(video) = info.first(probe::Kind::Video) else {
-        return false;
-    };
-    video
-        .duration
-        .or(info.format.duration)
-        .is_some_and(|len| len > 0. && len >= seconds - 0.001 && len <= seconds + 1.5)
+    if end >= cell.to - 0.001 {
+        return Some(if cell.last { UNTIL_END } else { cell.to });
+    }
+    // The project records the container duration, but this file has only
+    // picture. Its shorter tail must still cover every cut, including padding.
+    (cell.last && end >= cell.needed_to).then_some(end)
 }
 
-fn cut(cell: &Cell, stop: &AtomicBool) -> Option<()> {
+fn usable(path: &Path, cell: &Cell, stop: &AtomicBool) -> Option<f64> {
+    if stop.load(Ordering::Acquire) || !path.is_file() {
+        return None;
+    }
+    let info = probe::info_within(path, Duration::from_secs(60)).ok()?;
+    let video = info.first(probe::Kind::Video)?;
+    covered_to(cell, video.duration.or(info.format.duration)?)
+}
+
+fn cut(cell: &Cell, stop: &AtomicBool) -> Option<f64> {
     let folder = cell.path.parent()?;
     std::fs::create_dir_all(folder).ok()?;
     let ext = cell.path.extension()?.to_str()?;
@@ -240,11 +246,12 @@ fn cut(cell: &Cell, stop: &AtomicBool) -> Option<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     run(command, &file, stop, DEADLINE)?;
-    if !usable(&file, cell.to - cell.from, stop) || stop.load(Ordering::Acquire) {
+    let to = usable(&file, cell, stop)?;
+    if stop.load(Ordering::Acquire) {
         return None;
     }
     file.persist(&cell.path).ok()?;
-    Some(())
+    Some(to)
 }
 
 pub(super) fn run(
@@ -299,20 +306,20 @@ fn ensure(cell: &Cell, stop: &AtomicBool) -> Option<()> {
             break guard;
         }
     };
-    if !usable(&cell.path, cell.to - cell.from, stop) {
+    let to = usable(&cell.path, cell, stop).or_else(|| {
         if stop.load(Ordering::Acquire)
             || crate::cache_cleanup::free_bytes(cell.path.ancestors().find(|p| p.is_dir())?)
                 < crate::cache_cleanup::KEEP_FREE_BYTES
         {
             return None;
         }
-        cut(cell, stop)?;
-    }
+        cut(cell, stop)
+    })?;
     excerpts::add(
         &object,
         [Excerpt {
             from: cell.from,
-            to: if cell.last { UNTIL_END } else { cell.to },
+            to,
             path: cell.path.clone(),
         }],
     );
@@ -360,6 +367,28 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_final_video_cell_can_cover_the_cut_even_when_the_sound_lasts_longer() {
+        let mut cell = Cell {
+            path: "14.mp4".into(),
+            url: String::new(),
+            first: 0,
+            from: 420.,
+            to: 434.889125,
+            needed_to: 425.37,
+            last: true,
+        };
+        let picture = 446. / 30.;
+        assert_eq!(covered_to(&cell, picture), Some(cell.from + picture));
+        assert_eq!(covered_to(&cell, 5.), None);
+        cell.last = false;
+        assert_eq!(covered_to(&cell, picture), None);
+        cell.last = true;
+        cell.needed_to = cell.to;
+        assert_eq!(covered_to(&cell, picture), None);
+        assert_eq!(covered_to(&cell, cell.to - cell.from), Some(UNTIL_END));
+    }
+
     #[test]
     fn excerpt_names_and_frame_grids_match_legacy_cache() {
         assert_eq!(
@@ -409,6 +438,7 @@ mod tests {
             url: input.to_string_lossy().into_owned(),
             from: 1.,
             to: 3.,
+            needed_to: 3.,
             first: 0,
             last: false,
         };

@@ -371,6 +371,19 @@ fn etag_path(partial: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// On the export worker, count only bytes the resumable download will keep.
+pub(crate) fn remaining_bytes(dest: &Path, object: &Head) -> u64 {
+    let part = partial_path(dest);
+    let version = std::fs::read_to_string(etag_path(&part)).ok();
+    if version.as_deref() != Some(object.etag.as_deref().unwrap_or_default()) {
+        return object.size;
+    }
+    std::fs::metadata(part)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() <= object.size)
+        .map_or(object.size, |meta| object.size - meta.len())
+}
+
 fn io_message(error: &std::io::Error, path: &Path) -> String {
     format!("{}: {error}", path.display())
 }
@@ -1717,10 +1730,21 @@ impl Cloud {
         dest: &Path,
         report: Option<Report>,
     ) -> Result<(), CloudError> {
-        check_key(key)?;
         let Some(object) = self.head(key).await? else {
             return Err(CloudError::Local(format!("{key}{NOT_THERE}")));
         };
+        self.download_object(key, dest, object, report).await
+    }
+
+    /// Use the exact size and version the caller checked for disk space.
+    pub(crate) async fn download_object(
+        &self,
+        key: &str,
+        dest: &Path,
+        object: Head,
+        report: Option<Report>,
+    ) -> Result<(), CloudError> {
+        check_key(key)?;
         let partial = partial_path(dest);
         let version = etag_path(&partial);
         let _pins = crate::file_pins::pin([dest, &partial, &version]);
@@ -1821,11 +1845,12 @@ impl Cloud {
                 headers.insert("if-range", etag);
             }
         }
+        let window = self.timing().stall;
         let unreached = |said: String, stalled: bool| -> CloudError {
             if stalled {
                 ServiceError::TimedOut {
                     service: "R2".to_owned(),
-                    after_ms: 60_000,
+                    after_ms: u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
                     message: said,
                 }
                 .into()
@@ -1837,7 +1862,15 @@ impl Cloud {
                 .into()
             }
         };
-        let response = match self.http.get(&url).headers(headers).send().await {
+        // A server can accept a connection without sending even the headers.
+        // Bound that wait too, without a wall-clock limit on a moving download.
+        let request = self.http.get(&url).headers(headers).send();
+        let response = match tokio::time::timeout(window, request).await.map_err(|_| {
+            unreached(
+                format!("downloading {key}: timed out waiting for headers"),
+                true,
+            )
+        })? {
             Ok(response) => {
                 self.relay.outages.answered(crate::outages::Destination::R2);
                 response
@@ -1924,7 +1957,6 @@ impl Cloud {
         let file = Arc::new(Mutex::new(file));
         let moved = AtomicU64::new(0);
         let handed = AtomicBool::new(false);
-        let window = self.timing().stall;
         let mut stream = response.bytes_stream();
         let received = AtomicU64::new(have);
         let streamed = watched(
@@ -2068,6 +2100,26 @@ impl Cloud {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_matching_resumable_bytes_reduce_the_room_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("film.ts");
+        let part = partial_path(&dest);
+        let head = Head {
+            size: 10,
+            etag: Some("new".into()),
+            content_type: None,
+        };
+        std::fs::write(&part, b"abc").unwrap();
+        assert_eq!(remaining_bytes(&dest, &head), 10);
+        std::fs::write(etag_path(&part), "old").unwrap();
+        assert_eq!(remaining_bytes(&dest, &head), 10);
+        std::fs::write(etag_path(&part), "new").unwrap();
+        assert_eq!(remaining_bytes(&dest, &head), 7);
+        std::fs::write(&part, b"01234567890").unwrap();
+        assert_eq!(remaining_bytes(&dest, &head), 10);
+    }
 
     #[test]
     fn keys_follow_the_relays_rule() {

@@ -287,6 +287,15 @@ impl FfmpegSource {
             .take()
             .and_then(|thread| thread.join().ok())
             .unwrap_or_default();
+        if crate::util::is_url(&self.path) {
+            if status.code().is_some() {
+                crate::util::cloud_read_failed(&self.path);
+            }
+            // FFmpeg's diagnostic can contain the entire private input URL.
+            return Err(format!(
+                "could not decode the sound of cloud footage ({status})"
+            ));
+        }
         let why = stderr
             .lines()
             .rev()

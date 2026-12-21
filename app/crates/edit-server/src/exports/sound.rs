@@ -179,7 +179,11 @@ pub(crate) fn prepare(
                 continue;
             };
             let original = &cloud.original;
-            if !original.starts_with("edit/originals/") || !media.has_audio {
+            // Drive imports can be full-quality excerpts. Use their verified
+            // sound here or in the cloud instead of reopening the video on
+            // every cut. Don't fetch the entire tape to make a missing copy.
+            let drive_excerpt = !playback && original.starts_with("edit/excerpts/drive/");
+            if !original.starts_with("edit/originals/") && !drive_excerpt {
                 continue;
             }
             let Some(key) = sound_key(original) else {
@@ -187,13 +191,12 @@ pub(crate) fn prepare(
             };
             let mut input = None;
             if !playback {
-                let name = format!("original.{}", cloud_media::extension_of(original));
-                if !media.path.starts_with("http://127.0.0.1:")
-                    || media.path != cloud_media::reader_url(app, original, &name)
-                {
+                if super::originals::streamed(app, media).is_none() {
                     continue;
                 }
-                input = Some(PathBuf::from(&media.path));
+                if !drive_excerpt {
+                    input = Some(PathBuf::from(&media.path));
+                }
             }
             let mut sources = vec![Source {
                 path: cloud_media::local_path(&cache, &key),

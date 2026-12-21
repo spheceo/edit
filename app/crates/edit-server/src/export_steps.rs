@@ -416,20 +416,26 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
     } else {
         0.0
     };
-    if p > 0.0 && run.video.is_none() {
+    // A file downloading quickly (or very slowly) tells us nothing about
+    // the encoder's speed. Show the preparation step until frames arrive.
+    let phase = job
+        .phase
+        .as_deref()
+        .filter(|_| stage == "video")
+        .unwrap_or_default();
+    let preparing = !matches!(phase, "" | JOINING | MIXING);
+    if preparing {
+        run.video = None;
+    } else if p > 0.0 && run.video.is_none() {
         run.video = Some((now, p));
     }
-    let phase = match job.phase.as_deref() {
-        Some(phase) if stage == "video" && (phase == JOINING || phase == MIXING) => {
-            phase.to_owned()
-        }
-        _ => String::new(),
-    };
     if run.phase != phase {
         run.phase_video = (!phase.is_empty()).then_some((now, p));
-        run.phase.clone_from(&phase);
+        phase.clone_into(&mut run.phase);
     }
-    let from = if phase.is_empty() {
+    let from = if preparing {
+        None
+    } else if phase.is_empty() {
         run.video
     } else {
         run.phase_video
@@ -472,7 +478,7 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
     if queued {
         video.note.clone_from(&job.waiting);
     } else if !phase.is_empty() {
-        video.note = Some(phase.clone());
+        video.note = Some(phase.to_owned());
     }
     if stage == "graphic" && graphics.is_empty() {
         video.state = "current";
@@ -859,6 +865,39 @@ pub fn export_now(app: &App, id: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloading_footage_has_a_note_but_does_not_measure_render_speed() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let live = app
+            .store
+            .create_as(
+                "Downloading",
+                edit_core::Style::Bodycam,
+                edit_core::Settings::default(),
+                false,
+            )
+            .unwrap();
+        let id = &live.project.id;
+        let mut job = Activity {
+            state: "running",
+            progress: 0.01,
+            seconds: Some(600.),
+            phase: Some("downloading original footage, 1 of 2".into()),
+            ..Default::default()
+        };
+        let video = |job: &Activity, now| steps_of(&app, id, job, now).unwrap().steps.remove(0);
+        let first = video(&job, 1_000);
+        assert_eq!(first.note, job.phase);
+        job.progress = 0.08;
+        assert_eq!(video(&job, 7_000).left_s, None);
+        job.phase = None;
+        job.progress = 0.21;
+        assert_eq!(video(&job, 8_000).left_s, None);
+        job.progress = 0.28;
+        assert!(video(&job, 14_000).left_s.is_some());
+    }
 
     #[test]
     fn preparing_a_language_and_waiting_for_renders_show_different_steps() {

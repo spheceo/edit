@@ -64,12 +64,15 @@ struct Row {
 struct World {
     base: String,
     objects: HashMap<String, Vec<u8>>,
+    // Model an original larger than the test disk without allocating it.
+    head_sizes: HashMap<String, u64>,
     uploads: HashMap<String, HashMap<u64, Vec<u8>>>,
     creates: u32,
     /// R2 reads: (key, range asked).
     gets: Vec<(String, String)>,
     storage: HashMap<String, String>,
     slow_body_started: Option<tokio::sync::oneshot::Sender<()>>,
+    pause_get: Option<(String, tokio::sync::oneshot::Receiver<()>)>,
     pause_put: Option<(String, tokio::sync::oneshot::Receiver<()>)>,
     stored: u32,
     projects: BTreeMap<String, Row>,
@@ -114,9 +117,14 @@ async fn r2(
             world
                 .calls
                 .push(("mock:head".to_owned(), json!({"key":key})));
-            match world.objects.get(&key) {
-                Some(bytes) => {
-                    json!({ "exists": true, "size": bytes.len(), "etag": format!("\"e{}\"", bytes.len()) })
+            let size = world
+                .head_sizes
+                .get(&key)
+                .copied()
+                .or_else(|| world.objects.get(&key).map(|bytes| bytes.len() as u64));
+            match size {
+                Some(size) => {
+                    json!({ "exists": true, "size": size, "etag": format!("\"e{size}\"") })
                 }
                 None => json!({ "exists": false }),
             }
@@ -223,13 +231,24 @@ async fn object_get(
     Path(key): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let mut world = world.lock().unwrap();
     let range = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    world.gets.push((key.clone(), range.clone()));
+    let paused = {
+        let mut remote = world.lock().unwrap();
+        remote.gets.push((key.clone(), range.clone()));
+        if remote.pause_get.as_ref().is_some_and(|(id, _)| id == &key) {
+            remote.pause_get.take().map(|(_, release)| release)
+        } else {
+            None
+        }
+    };
+    if let Some(paused) = paused {
+        let _ = tokio::time::timeout(PATIENCE, paused).await;
+    }
+    let world = world.lock().unwrap();
     let Some(bytes) = world.objects.get(&key).cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -631,6 +650,10 @@ async fn mock() -> (String, Shared) {
         .route("/v1/machines/socket", get(backfill_socket))
         .route("/v1/machines/backfill", post(ask_backfill))
         .route("/r2/{*key}", put(object_put).get(object_get))
+        .route(
+            "/api/cloud/reader/{*path}",
+            get(|| async { StatusCode::BAD_GATEWAY }),
+        )
         .route("/part/{id}/{n}", put(part_put))
         .route("/upload", post(storage_post))
         .route("/storage/{id}", get(storage_get))
@@ -647,7 +670,10 @@ async fn mock() -> (String, Shared) {
 
 /// An Edit on a temporary home with the cloud on (a relay token), asking the mock, with short waits.
 fn open(home: &Home, base: &str, start: bool) -> Client {
-    let client = Client::open(home);
+    with_cloud(Client::open(home), base, start)
+}
+
+fn with_cloud(client: Client, base: &str, start: bool) -> Client {
     let app = &client.app;
     app.accounts.configure(|settings| {
         settings.url = base.to_owned();
@@ -2075,6 +2101,250 @@ async fn an_archived_project_is_freed_here_and_restored() {
         .await
         .json();
     assert_eq!(check, json!({ "missing": [] }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_transport_stream_waits_for_room_before_starting_its_download() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("Not enough space").await;
+    let key = "edit/excerpts/drive/tape/0-9000.ts";
+    let size = 1_u64 << 50;
+    world.lock().unwrap().head_sizes.insert(key.into(), size);
+    let path = cloud_media::playback_path(key, client.app.port());
+    change(&client, &id, move |p| {
+        p.tracks = serde_json::from_value(json!([{"id":"v","kind":"video"}])).unwrap();
+        p.media = vec![media(json!({
+            "id":"m","name":"large.ts","kind":"video","width":320,"height":240,
+            "duration":9.0,"fps":30,"path":path,
+            "cloud":{"source":"drive:tape","original":key,"size":size}
+        }))];
+        p.clips = serde_json::from_value(json!([
+            {"id":"c","track":"v","type":"video","media":"m","start":0,"duration":90}
+        ]))
+        .unwrap();
+    })
+    .await;
+    let route = format!("/api/projects/{id}/export");
+    let output = home.path().join("out.mp4");
+    let start = client.post(&route, json!({"path":output})).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let job = || client.app.jobs.get(&format!("export:{id}"));
+    until("the export waiting for disk space", || {
+        job().is_some_and(|row| row.state == edit_server::jobs::State::Waiting)
+    })
+    .await;
+    let waiting = job().unwrap();
+    assert!(waiting.retry_at.is_some());
+    // It reserves both the original and the space to render and join it.
+    assert!(waiting.args["room_bytes"].as_u64().unwrap() > size);
+    assert_eq!(waiting.args["output"], json!(output));
+    assert!(!output.exists());
+    assert!(world.lock().unwrap().gets.iter().all(|(k, _)| k != key));
+}
+
+/// Transport streams made from Drive excerpts must be local before the
+/// first picture or its linked sound. The proxy and unused source are absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_transport_stream_export_resumes_the_original_before_rendering() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("Transport export").await;
+    let source = video(home.path(), "original.ts", 4, 18);
+    let bytes = std::fs::read(source).unwrap();
+    let size = bytes.len();
+    let key = "edit/excerpts/drive/tape/0-4000.ts";
+    let proxy = "edit/proxies/drive/tape/0-4000.mp4";
+    let preview = cloud_media::playback_path(proxy, client.app.port());
+    let path = preview.clone();
+    let file = cloud_media::local_path(&client.app.store.cache_dir(), key);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // An invalid old cache entry and a resumable partial from a previous try.
+    std::fs::write(&file, b"short").unwrap();
+    let part = edit_server::cloud::partial_path(&file);
+    std::fs::write(&part, &bytes[..1024]).unwrap();
+    std::fs::write(
+        file.with_extension("ts.partial.etag"),
+        format!("\"e{size}\""),
+    )
+    .unwrap();
+    let (release, hold) = tokio::sync::oneshot::channel();
+    {
+        let mut mock = world.lock().unwrap();
+        mock.objects.insert(key.into(), bytes.clone());
+        mock.pause_get = Some((key.into(), hold));
+    }
+    change(&client, &id, move |p| {
+        p.settings.width = 320;
+        p.settings.height = 240;
+        p.settings.fps = 30;
+        p.tracks = serde_json::from_value(json!([
+            {"id":"v","kind":"video"}, {"id":"a","kind":"audio"},
+            {"id":"hidden","kind":"video","hidden":true}
+        ])).unwrap();
+        let first = media(json!({
+            "id":"m1","name":"tape.ts","kind":"video","width":320,"height":240,
+            "duration":4.0,"has_audio":true,"fps":30,"path":path,
+            "cloud":{"source":"drive:tape","original":key,"proxy":proxy,"size":size}
+        }));
+        let mut other = first.clone();
+        other.id = "m2".into();
+        other.cloud.as_mut().unwrap().original = "edit/excerpts/drive/tape/4000-8000.ts".into();
+        p.media = vec![first,other];
+        p.clips = serde_json::from_value(json!([
+            {"id":"v1","track":"v","type":"video","media":"m1","source_in":3.0,"start":0,"duration":15},
+            {"id":"a1","track":"a","type":"audio","media":"m1","source_in":3.0,"start":0,"duration":15},
+            {"id":"h1","track":"hidden","type":"video","media":"m2","start":0,"duration":15},
+            {"id":"v2","track":"v","type":"video","media":"m2","start":15,"duration":15}
+        ])).unwrap();
+    }).await;
+    let route = format!("/api/projects/{id}/export");
+    let output = home.path().join("out.mp4");
+    let start = client
+        .post(&route, json!({"path":output, "options":{"range":[0,15]}}))
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    until("the original's resumed GET", || {
+        world.lock().unwrap().pause_get.is_none()
+    })
+    .await;
+    let active = client.get(&route).await.json()["export"].clone();
+    assert!(
+        active["steps"]["steps"][0]["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("downloading original footage, 1 of 1"),
+        "{active}"
+    );
+    assert!(!output.exists());
+    assert_eq!(std::fs::read(&file).unwrap(), b"short");
+    // Stop even when the server hasn't answered. Retry must reuse the partial
+    // and the saved range, without replacing anything until the GET finishes.
+    let cancel = client.post(&format!("{route}/cancel"), json!({})).await;
+    assert_eq!(cancel.json(), json!({"cancelled":true}));
+    until_async("cancelling the original download", || async {
+        client.get(&route).await.json()["export"]["state"] == "cancelled"
+    })
+    .await;
+    assert_eq!(std::fs::read(&file).unwrap(), b"short");
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), 1024);
+    let _ = release.send(());
+    // A second connection also accepts the GET and sends no headers. This
+    // time don't press Stop. The downloader must resume by itself.
+    let (_held, silent) = tokio::sync::oneshot::channel();
+    world.lock().unwrap().pause_get = Some((key.into(), silent));
+    client
+        .app
+        .cloud
+        .set_timing(|t| t.stall = Duration::from_secs(2));
+    let retry = client.post(&format!("{route}/retry"), json!({})).await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text());
+    until_async("the export finished with its original", || async {
+        let row = client.get(&route).await.json()["export"].clone();
+        assert_ne!(row["state"], "failed", "{row}");
+        row["state"] == "done"
+    })
+    .await;
+    assert!(std::fs::read(&file).unwrap() == bytes);
+    assert!(!part.exists());
+    let played = edit_engine::media::probe(&output).unwrap();
+    assert!(
+        played.has_audio && (played.duration - 0.5).abs() < 0.1,
+        "{played:?}"
+    );
+    assert_eq!(project_of(&client, &id).unwrap().media[0].path, preview);
+    let mock = world.lock().unwrap();
+    assert_eq!(
+        mock.gets
+            .iter()
+            .filter(|(id, _)| id.starts_with("edit/excerpts/drive/tape/"))
+            .map(|(id, range)| (id.as_str(), range.as_str()))
+            .collect::<Vec<_>>(),
+        [(key, "bytes=1024-"); 3]
+    );
+}
+
+/// A bad range reader can fail in video or while mixing. Both should
+/// download exactly the original that failed, in the same export job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bad_cloud_reader_recovers_on_the_original_for_picture_or_sound() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    // The mock returns 502 for every FFmpeg range read but serves the real
+    // object on its download route. The app itself runs in-process.
+    let mut config = home.config();
+    config.port = base.rsplit_once(':').unwrap().1.parse().unwrap();
+    let app = edit_server::App::open(&config).unwrap();
+    let client = with_cloud(
+        Client {
+            router: edit_server::http::router(Arc::clone(&app)),
+            token: app.api_token.clone().unwrap(),
+            app,
+        },
+        &base,
+        false,
+    );
+    let bytes = std::fs::read(video(home.path(), "camera.mp4", 2, 18)).unwrap();
+    for (kind, format, ext) in [("audio", "wav", "wav"), ("video", "h264", "mp4")] {
+        let id = client.new_project(kind).await;
+        let key = format!("edit/excerpts/drive/{kind}/0-2000.master.mp4");
+        let size = bytes.len();
+        world
+            .lock()
+            .unwrap()
+            .objects
+            .insert(key.clone(), bytes.clone());
+        let path = cloud_media::playback_path(&key, client.app.port());
+        let original = key.clone();
+        change(&client, &id, move |p| {
+            p.settings.width = 320;
+            p.settings.height = 240;
+            p.tracks = serde_json::from_value(json!([{"id":"track","kind":kind}])).unwrap();
+            p.media = vec![media(json!({
+                "id":"m","name":"camera.mp4","kind":"video","width":320,"height":240,
+                "duration":2.0,"has_audio":true,"fps":30,"path":path,
+                "cloud":{"source":"drive:camera","original":original,"size":size}
+            }))];
+            p.clips = serde_json::from_value(json!([
+                {"id":"clip","track":"track","type":kind,"media":"m","source_in":0.5,"start":0,"duration":15}
+            ])).unwrap();
+        }).await;
+        let route = format!("/api/projects/{id}/export");
+        let output = home.path().join(format!("out.{ext}"));
+        let start = client
+            .post(
+                &route,
+                json!({
+                    "path":output, "options":{"format":format,"audio":kind=="audio"}
+                }),
+            )
+            .await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+        until_async("the export recovering from a 502", || async {
+            let row = client.get(&route).await.json()["export"].clone();
+            assert_ne!(row["state"], "failed", "{row}");
+            row["state"] == "done"
+        })
+        .await;
+        let info = edit_engine::media::probe(&output).unwrap();
+        assert!((info.duration - 0.5).abs() < 0.1, "{info:?}");
+        assert_eq!(info.has_audio, kind == "audio");
+        assert_eq!(
+            world
+                .lock()
+                .unwrap()
+                .gets
+                .iter()
+                .filter(|(k, _)| k == &key)
+                .count(),
+            1
+        );
+    }
 }
 
 /// A test pattern with a tone, `seconds` long, 320×240 at 30 fps, a keyframe a second; `crf` makes another file of

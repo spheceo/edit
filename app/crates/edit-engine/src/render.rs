@@ -8,6 +8,9 @@
 //! and an encoder thread reads frames back and hands them to the encoder. The
 //! sound is mixed first (`crate::mix`; seconds, and slower beside the video's
 //! decoders), and the two are put together at the end without re-encoding.
+//! A failed cloud read goes back to the host by media id.
+//! Trying the same URL under a different encoder would first mix the entire
+//! soundtrack and then block on the same frame.
 
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1195,6 +1198,9 @@ impl VideoReader {
             match self.read_ffmpeg_once(time, limit) {
                 Ok(()) => return Ok(()),
                 Err(DecodeWait::Failed(error)) => {
+                    if self.child.is_some() {
+                        crate::util::cloud_read_failed(&self.source.key.path);
+                    }
                     self.stop();
                     return Err(error);
                 }
@@ -1208,6 +1214,7 @@ impl VideoReader {
                         stalled.retain(|_, until| *until > now);
                         stalled.insert(source.clone(), now + PICTURE_WAIT);
                         let name = if crate::util::is_url(source) {
+                            crate::util::cloud_read_failed(source);
                             "cloud footage".into()
                         } else {
                             source.to_string_lossy()
@@ -1255,6 +1262,7 @@ impl VideoReader {
                 .get(&self.source.key.path)
                 .is_some_and(|until| *until > Instant::now())
             {
+                crate::util::cloud_read_failed(&self.source.key.path);
                 return Err(
                     "FFmpeg recently stalled twice on this source; try again in a few seconds"
                         .to_owned()
@@ -1316,6 +1324,13 @@ impl VideoReader {
 }
 
 const PICTURE_WAIT: Duration = Duration::from_secs(10);
+
+// Report only the media id to the caller, never the reader address.
+fn stalled_medium(project: &Project) -> Option<&Media> {
+    let run = crate::util::decoders()?;
+    let path = run.stalled_cloud.get()?;
+    project.media.iter().find(|m| Path::new(&m.path) == path)
+}
 
 fn stalled_sources() -> &'static Mutex<HashMap<PathBuf, Instant>> {
     static STALLED: std::sync::OnceLock<Mutex<HashMap<PathBuf, Instant>>> =
@@ -3149,6 +3164,23 @@ pub fn export_file_of(
     export_with_archive(
         project, options, plan, output, &partial, cache, sounds, contents, None, cancel, progress,
     )
+    .map_err(|error| error.message)
+}
+
+#[derive(Debug)]
+pub struct ExportError {
+    pub message: String,
+    /// A cloud original to retry locally. Never a URL or a file supplied by a project.
+    pub stalled_media: Option<String>,
+}
+
+impl From<String> for ExportError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            stalled_media: None,
+        }
+    }
 }
 
 /// Like export_file_of, with a private copy of the preceding archived
@@ -3166,12 +3198,16 @@ pub fn export_with_archive(
     archive: Option<(&crate::chunks::Manifest, &Path)>,
     cancel: &AtomicBool,
     progress: impl FnMut(f32),
-) -> Result<(), String> {
+) -> Result<(), ExportError> {
     crate::util::killed_on_cancel(cancel, || {
         export_with_archive_watched(
             project, options, plan, output, partial, cache, sounds, contents, archive, cancel,
             progress,
         )
+        .map_err(|message| ExportError {
+            message,
+            stalled_media: stalled_medium(project).map(|m| m.id.clone()),
+        })
     })
 }
 
@@ -3242,6 +3278,7 @@ fn export_with_archive_watched(
                 Err(error) if error == "cancelled" || cancel.load(Ordering::Acquire) => {
                     return Err("cancelled".to_owned());
                 }
+                Err(error) if stalled_medium(project).is_some() => return Err(error),
                 // The same file missing twice is the file: a third try would only render what it could copy.
                 Err(error) if !reuse || tries >= 3 || (tries == 2 && missing_file(&error)) => {
                     crate::log::warn(
@@ -3302,6 +3339,7 @@ fn export_with_archive_watched(
             Err(error)
                 if error != "cancelled"
                     && !cancel.load(Ordering::Acquire)
+                    && stalled_medium(project).is_none()
                     && is_native_encoder_error(&error) =>
             {
                 crate::log::warn(
@@ -7724,6 +7762,68 @@ mod tests {
         assert!(reader.child.is_none());
         let retry = reader.read_ffmpeg(0.5).unwrap_err();
         assert!(retry.contains("recently stalled twice"), "{retry}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_cloud_stall_returns_the_exact_media_without_retrying_the_same_reader() {
+        let dir = temp_dir("cloud-stall");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/api/cloud/reader/private/original.mp4",
+            listener.local_addr().unwrap()
+        );
+        let path = Path::new(&url);
+        let project = cuts(path, Path::new("not-used.mp4"), &[], 0);
+        let cancel = AtomicBool::new(false);
+        // A real reader, with nobody replying. Its stall belongs to this run only.
+        crate::util::killed_on_cancel(&cancel, || {
+            let mut reader = VideoReader::analysis_at(path, 64, 36, 30.);
+            let error = reader
+                .read_ffmpeg_with_limit(0.5, Duration::from_millis(100))
+                .unwrap_err();
+            assert!(
+                error.contains("stalled twice reading cloud footage"),
+                "{error}"
+            );
+            assert_eq!(stalled_medium(&project).unwrap().id, "r");
+        });
+        assert!(stalled_medium(&project).is_none());
+        let options = ExportOptions {
+            encoder: Some(EncoderProfile::SwX264),
+            range: Some([0, 15]),
+            audio: false,
+            ..Default::default()
+        };
+        let plan = export_plan(&project, &options).unwrap();
+        let output = dir.join("out.mp4");
+        let partial = partial_path(&output, &project.id, options.format);
+        // The worker hits the cooldown under a nested cancellation scope.
+        stalled_sources()
+            .lock()
+            .insert(path.to_owned(), Instant::now() + Duration::from_secs(120));
+        let failed = export_with_archive(
+            &project,
+            &options,
+            &plan,
+            &output,
+            &partial,
+            &dir,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        stalled_sources().lock().remove(path);
+        assert_eq!(failed.stalled_media.as_deref(), Some("r"));
+        assert!(
+            failed.message.starts_with("FFmpeg recently stalled twice"),
+            "{failed:?}"
+        );
+        assert!(!failed.message.contains("private"));
+        assert!(!partial.exists() && !output.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

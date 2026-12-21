@@ -29,7 +29,8 @@
 //! in another language is that edit (in_language.rs).
 //!
 //! Archive uploads are durable jobs. Previous archived exports and cloud footage excerpts
-//! are optional accelerators. Missing or unverifiable copies fall back to rendering from source.
+//! are optional accelerators. Transport streams and failed cloud reads use
+//! whole original files (`originals`) before the next render, keeping completed chunks.
 //!
 //! An export asked for (`start_ready`: the Export button, Retry, the agent's `export`) waits for what it shows to be
 //! made first: the edit in a language not made yet (languages.rs), its graphics' renders and its slowed shots
@@ -47,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use edit_core::{Media, Project, ScriptBlock};
 use edit_engine::export::{ExportOptions, Format, Plan};
+use edit_engine::render::ExportError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -63,6 +65,7 @@ use crate::trace::Span;
 use crate::App;
 
 mod excerpts;
+mod originals;
 pub(crate) mod previous;
 pub(crate) mod retention;
 pub(crate) mod sound;
@@ -813,7 +816,7 @@ fn pictures() -> &'static Mutex<HashMap<String, String>> {
 
 /// What a media is, for the keys of its chunks (exports.ts `contentOf`): a noted picture by its bytes, a graphic by
 /// its code, cloud footage by its source while its original is what's read.
-fn content_of(media: &Media) -> Option<String> {
+fn content_of(media: &Media, app: Option<&App>) -> Option<String> {
     let picture = format!("{}x{}", media.width, media.height);
     if media.kind == edit_core::MediaKind::Image {
         if let Some(sha) = pictures().lock().get(&media.path) {
@@ -834,7 +837,10 @@ fn content_of(media: &Media) -> Option<String> {
         return None;
     }
     let is_it = if media.path.contains("://") {
+        // The private loopback address hides its key. Keep already rendered
+        // chunks when the same reader is replaced by its local original.
         media.path.contains(&cloud.original)
+            || app.is_some_and(|app| originals::streamed(app, media).is_some())
     } else {
         crate::drives::answering(&media.path)
             && std::fs::metadata(&media.path).is_ok_and(|meta| meta.len() == cloud.size)
@@ -847,7 +853,7 @@ pub fn contents_of(project: &Project) -> HashMap<String, String> {
     project
         .media
         .iter()
-        .filter_map(|media| content_of(media).map(|content| (media.id.clone(), content)))
+        .filter_map(|media| content_of(media, None).map(|content| (media.id.clone(), content)))
         .collect()
 }
 
@@ -2441,6 +2447,9 @@ fn begin(
             waits_for(running, Some("its turn"));
         }
         let weak = Arc::downgrade(app);
+        // The queue can start this job on a different worker. Keep access to
+        // the server's cloud client even with no editor or effects running.
+        let runtime = tokio::runtime::Handle::try_current().ok();
         reg.starts.insert(
             id.clone(),
             Box::new(move || {
@@ -2450,7 +2459,10 @@ fn begin(
                 let thread_app = Arc::clone(&app);
                 let spawned = std::thread::Builder::new()
                     .name(format!("export {}", job.id))
-                    .spawn(move || run(&thread_app, job));
+                    .spawn(move || {
+                        let _entered = runtime.as_ref().map(|runtime| runtime.enter());
+                        run(&thread_app, job);
+                    });
                 if let Err(error) = spawned {
                     crate::diag::error("export", &format!("couldn't start an export: {error}"));
                     release_one(&app);
@@ -2496,7 +2508,7 @@ struct Render {
 /// How an engine job ended (`watch_engine`).
 enum Ended {
     Ok,
-    Failed(String),
+    Failed(ExportError),
     Stalled,
     Abandoned,
 }
@@ -2851,7 +2863,7 @@ fn render_all(
         extra
     };
     // Room for it now, as it starts (it may have waited in line a long while), only the rest of a run cut short.
-    let room_now = || -> Result<(), Failure> {
+    let room_now = |resumed: Option<f64>| -> Result<u64, Failure> {
         let sizes = app
             .exports
             .reg
@@ -2859,7 +2871,7 @@ fn render_all(
             .jobs
             .get(id)
             .map(|one| Sizes {
-                made: one.made.unwrap_or(0.0),
+                made: resumed.or(one.made).unwrap_or(0.0),
                 ..one.sizes
             })
             .unwrap_or_default();
@@ -2883,9 +2895,10 @@ fn render_all(
                 retry_after_ms: None,
             });
         }
-        Ok(())
+        Ok(export_bar::room_wanted(sizes, &cache, folder, &device))
     };
-    room_now()?;
+    let mut resumed = None;
+    let mut render_space = room_now(resumed)?;
     let previous = previous::restore(app, id, chunk_dir, stop, || {
         emit(
             "running",
@@ -2897,6 +2910,7 @@ fn render_all(
         *fresh = false;
     }
     let mut attempt: u64 = 0;
+    let mut stalled = HashSet::new();
     let mut engine_at = 0.0_f64;
     loop {
         if stop.load(Ordering::Acquire) {
@@ -2906,9 +2920,9 @@ fn render_all(
         let live = app.store.get(id).map(|live| (*live.project).clone());
         let reading = crate::export_footage::playable(&home, &located(project, live.as_ref()));
         // Cloud footage read at full quality: its original here, else through the loopback reader (cloud_media.rs).
-        let reading =
+        let mut reading =
             crate::cloud_media::for_export_checked(app, &reading).map_err(Failure::new)?;
-        let _copies = crate::file_pins::pin(
+        let copies = crate::file_pins::pin(
             reading
                 .media
                 .iter()
@@ -2940,6 +2954,24 @@ fn render_all(
                 gone.path
             )));
         }
+        let originals = originals::prepare(
+            app,
+            &mut reading,
+            plan,
+            options.format,
+            &stalled,
+            render_space,
+            stop,
+            |progress, name| {
+                app.jobs.beat(&key_of("export", id, ""));
+                emit(
+                    "running",
+                    export_bar::shown_progress(Some(progress / 2.), None),
+                    phase(name),
+                );
+            },
+        )?;
+        let downloaded = originals.is_some();
         let counts = Mutex::new([None; 2]);
         let note = |lane: usize, done, total| {
             let mut counts = counts.lock();
@@ -2949,6 +2981,11 @@ fn render_all(
             *count = Some((done, total));
             if let [Some(video), Some(audio)] = *counts {
                 if let Some((name, progress)) = export_bar::prep_line(video, audio) {
+                    let progress = if downloaded {
+                        (1. + progress) / 2.
+                    } else {
+                        progress
+                    };
                     app.jobs.beat(&key_of("export", id, ""));
                     emit(
                         "running",
@@ -2975,13 +3012,14 @@ fn render_all(
         if stop.load(Ordering::Acquire) {
             return Err(Failure::new("cancelled"));
         }
-        room_now()?;
-        let prepared = counts
-            .into_inner()
-            .into_iter()
-            .flatten()
-            .any(|(_, total)| total > 0)
-            .then_some(1.);
+        room_now(resumed)?;
+        let prepared = (downloaded
+            || counts
+                .into_inner()
+                .into_iter()
+                .flatten()
+                .any(|(_, total)| total > 0))
+        .then_some(1.);
         emit(
             "running",
             export_bar::shown_progress(prepared, Some(0.0)),
@@ -2999,19 +3037,42 @@ fn render_all(
             span,
             chunk_dir,
             previous.clone(),
-            cuts,
+            [Some(copies), originals, cuts],
             sounds,
             prepared,
             &partial,
-            attempt,
+            attempt + stalled.len() as u64,
             &mut engine_at,
             emit,
         );
         match ended {
             Ended::Ok => return Ok(()),
-            Ended::Failed(error) => {
+            Ended::Failed(ExportError {
+                message: error,
+                stalled_media,
+            }) => {
                 if stop.load(Ordering::Acquire) {
                     return Err(Failure::new("cancelled"));
+                }
+                // A different encoder can't fix a reader. Retry once per distinct
+                // original, with the same timeline and the chunks already made.
+                if let Some(source) = stalled_media
+                    .as_deref()
+                    .and_then(|id| reading.media(id))
+                    .and_then(|media| originals::streamed(app, media))
+                    .filter(|source| stalled.insert(source.original.clone()))
+                {
+                    *fresh = false;
+                    // Credit the pieces this attempt just finished. Keep the
+                    // initial share for measuring this computer's render pace.
+                    resumed = export_bar::made_share(chunk_dir, None, None).map(|(_, made)| made);
+                    render_space = room_now(resumed)?;
+                    span.add("stalled_sources", 1.);
+                    crate::diag::warn("export", &format!(
+                        "{}: {error}. Downloading the original ({:.1} MB) and resuming from completed chunks",
+                        project.name, source.size as f64 / 1e6
+                    ));
+                    continue;
                 }
                 if export_bar::out_of_space(&error) {
                     let sizes = app
@@ -3081,7 +3142,7 @@ fn render_all(
 
 enum Heard {
     Progress(f32),
-    Done(Result<(), String>),
+    Done(Result<(), ExportError>),
 }
 
 /// One engine job, watched to its end (exports.ts `EngineWatch`): no progress for `stall_ms` stops it (stalled), and
@@ -3098,7 +3159,7 @@ fn watch_engine(
     span: &Span,
     chunk_dir: &Path,
     previous: Option<Arc<previous::Copy>>,
-    cuts: Option<crate::file_pins::Pins>,
+    footage: [Option<crate::file_pins::Pins>; 3],
     sounds: sound::Copies,
     prepared: Option<f64>,
     partial: &Path,
@@ -3152,6 +3213,7 @@ fn watch_engine(
             let cache = app.store.cache_dir();
             let cancel = Arc::clone(&cancel);
             let rendering = rendering.clone();
+            let owner = Arc::clone(app);
             move || {
                 let claim = crate::trace::engine_into(&project.id, &rendering);
                 let contents = project
@@ -3159,10 +3221,11 @@ fn watch_engine(
                     .iter()
                     .take_while(|_| !cancel.load(Ordering::Acquire))
                     .filter_map(|media| {
-                        content_of(media).map(|content| (media.id.clone(), content))
+                        content_of(media, Some(&owner)).map(|content| (media.id.clone(), content))
                     })
                     .collect();
-                let _inputs = (cuts, sounds.pins);
+                drop(owner);
+                let _inputs = (footage, sounds.pins);
                 let progress_to = sender.clone();
                 let result = edit_engine::util::catch("the export", || {
                     let _pins = pin_graphics(&cache, &mut project, &cancel)?;
@@ -3184,6 +3247,7 @@ fn watch_engine(
                         },
                     )
                 })
+                .map_err(ExportError::from)
                 .and_then(|result| result);
                 claim.release();
                 let _ = sender.send(Heard::Done(result));
@@ -3191,7 +3255,7 @@ fn watch_engine(
         });
     if let Err(error) = spawned {
         rendering.fail(&error.to_string());
-        return Ended::Failed(format!("couldn't start the export's render: {error}"));
+        return Ended::Failed(format!("couldn't start the export's render: {error}").into());
     }
     let stall = Duration::from_millis(app.exports.tune.stall_ms.load(Ordering::Relaxed));
     let abandon = Duration::from_millis(app.exports.tune.abandon_ms.load(Ordering::Relaxed));
@@ -3288,13 +3352,13 @@ fn watch_engine(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break Ended::Failed("the export's render ended without a word".to_owned());
+                break Ended::Failed("the export's render ended without a word".to_owned().into());
             }
         }
     };
     match &ended {
         Ended::Ok => rendering.end("ok", None),
-        Ended::Failed(error) => rendering.fail(error),
+        Ended::Failed(error) => rendering.fail(&error.message),
         Ended::Stalled => rendering.end(
             "failed",
             Some(&format!(

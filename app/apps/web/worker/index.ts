@@ -18,6 +18,16 @@ const SCENE = /^(\/api\/effects\/[0-9a-f]{32}\/[a-zA-Z0-9_-]{1,64}\/[a-z0-9][a-z
 const ASK = ["accept", "content-type", "content-length", "range", "if-range", "if-none-match", "if-modified-since"];
 const REPLY = ["content-type", "content-length", "content-disposition", "content-range", "content-encoding", "content-security-policy", "accept-ranges", "etag", "last-modified", "retry-after"];
 
+// Where a computer's own answers send the browser instead of streaming the bytes themselves: a signed R2 link for an
+// export only the cloud has (routes/exports.rs) and YouTube's thumbnails (routes/ideas.rs). The same list as devices.rs.
+function elsewhere(answer: Response) {
+  const location = answer.headers.get("location");
+  if (answer.status !== 302 || location === null || !URL.canParse(location)) return null;
+  const { protocol, hostname, port, username } = new URL(location);
+  const known = hostname === "i.ytimg.com" || hostname.endsWith(".r2.cloudflarestorage.com");
+  return protocol === "https:" && port === "" && username === "" && known ? location : null;
+}
+
 function pick(headers: Headers, names: string[]) {
   const result = new Headers();
   for (const key of names) {
@@ -33,6 +43,7 @@ function withCookie(response: Response, id: string) {
   return new Response(response.body, { status: response.status, headers });
 }
 
+const read = (request: Request) => request.method === "GET" || request.method === "HEAD";
 const missing = () => json({ error: "No such Edit request." }, 404);
 const offline = () => json({ error: "The tunnel isn’t answering. Check that Edit is running on this computer." }, 502);
 
@@ -107,6 +118,9 @@ async function tunnel(request: Request, url: URL, target: Target, send: typeof f
     method: request.method, headers, body: request.body, redirect: "manual", cache: "no-store",
   });
   if (upgrade && answer.status === 101) return answer;
+  const location = read(request) && own === undefined ? elsewhere(answer) : null;
+  // The browser goes there itself, so neither its session nor the computer's token does.
+  if (location !== null) return new Response(null, { status: 302, headers: { location, "cache-control": "private, no-store", "referrer-policy": "no-referrer" } });
   if ((answer.status >= 300 && answer.status < 400 && answer.status !== 304) || answer.status >= 520 ||
       (answer.status >= 500 && answer.headers.get("content-type")?.startsWith("text/html"))) return offline();
   const out = pick(answer.headers, REPLY);
@@ -130,8 +144,7 @@ export async function handle(request: Request, env: Env, send: typeof fetch = fe
   if (path.startsWith(PREVIEWS)) return preview(request, url, env, send).catch(offline);
   const origin = request.headers.get("origin");
   const site = request.headers.get("sec-fetch-site");
-  const read = method === "GET" || method === "HEAD";
-  if ((!read || request.headers.has("upgrade") || origin !== null) && origin !== url.origin ||
+  if ((!read(request) || request.headers.has("upgrade") || origin !== null) && origin !== url.origin ||
       (site && site !== "same-origin" && site !== "none")) return json({ error: "Open Edit to make this request." }, 403);
 
   const start = path === "/api/account/device" && method === "POST";

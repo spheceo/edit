@@ -312,16 +312,31 @@ fn mcp_path(project: Option<&str>) -> String {
     )
 }
 
-/// Calls `name` on `/mcp` and answers its parsed JSON text payload and the texts after it; a refusal exits 1.
-async fn call_json(client: &Client, name: &str, args: J) -> Res<(J, Vec<String>)> {
-    let answer = client.api("POST", "/mcp", Some(&rpc(name, args))).await?;
+/// Tool `name`'s result (`{content, isError}`): from this machine's `/mcp`, or from the project's own tool route on
+/// the computer `--machine` chose, where `/mcp` isn't reachable (edit-server's `mcp::REMOTE_TOOLS` lists the tools).
+async fn ask(client: &Client, name: &str, args: J, project: Option<&str>) -> Res<J> {
+    if client.remote() {
+        let id = project
+            .or_else(|| args.get("project_id").str())
+            .ok_or_else(|| Fail::new(format!("{name} needs a project")))?;
+        let path = format!("/api/projects/{}/tools/{name}", encode(id));
+        return client.api("POST", &path, Some(&args)).await;
+    }
+    let answer = client
+        .api("POST", &mcp_path(project), Some(&rpc(name, args)))
+        .await?;
     let error = answer.get("error");
     if !error.is_null() {
         return Err(Fail::new(
             error.get("message").str().unwrap_or("the tool call failed"),
         ));
     }
-    let result = answer.get("result");
+    Ok(answer.get("result").clone())
+}
+
+/// Calls `name` and answers its parsed JSON text payload and the texts after it; a refusal exits 1.
+async fn call_json(client: &Client, name: &str, args: J) -> Res<(J, Vec<String>)> {
+    let result = ask(client, name, args, None).await?;
     let texts: Vec<String> = result
         .get("content")
         .arr()
@@ -344,23 +359,12 @@ async fn call_json(client: &Client, name: &str, args: J) -> Res<(J, Vec<String>)
     Ok((data, texts.get(1..).unwrap_or(&[]).to_vec()))
 }
 
-/// One of the agent's MCP tools on `project`, through the running Edit's /mcp: its answer's parts, or its refusal
+/// One of the agent's MCP tools on `project`, through the running Edit: its answer's parts, or its refusal
 /// as an error (cli_stills.ts `callTool`).
 pub async fn call_tool(client: &Client, name: &str, args: J, project: Option<&str>) -> Res<Vec<J>> {
-    let answer = client
-        .api("POST", &mcp_path(project), Some(&rpc(name, args)))
-        .await?;
-    let error = answer.get("error");
-    if !error.is_null() {
-        return Err(Fail::new(
-            error
-                .get("message")
-                .str()
-                .map_or_else(|| format!("{name} failed"), str::to_owned),
-        ));
-    }
-    let parts = answer.get("result").get("content").arr().to_vec();
-    if answer.get("result").get("isError").is_true() {
+    let result = ask(client, name, args, project).await?;
+    let parts = result.get("content").arr().to_vec();
+    if result.get("isError").is_true() {
         let words = parts
             .iter()
             .map(|part| part.get("text").cell())
@@ -688,16 +692,7 @@ async fn call(
     args: J,
     project: Option<&str>,
 ) -> Res<()> {
-    let answer = client
-        .api("POST", &mcp_path(project), Some(&rpc(name, args)))
-        .await?;
-    let error = answer.get("error");
-    if !error.is_null() {
-        return Err(Fail::new(
-            error.get("message").str().unwrap_or("the tool call failed"),
-        ));
-    }
-    let result = answer.get("result");
+    let result = ask(client, name, args, project).await?;
     let content = result.get("content").arr();
     let to = given.get("o").or_else(|| given.get("out"));
     let parts = picture_files(content, to.as_deref(), &client.home_path())?;

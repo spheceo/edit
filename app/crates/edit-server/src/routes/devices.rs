@@ -411,6 +411,20 @@ async fn proxy(
     .await
 }
 
+/// Where a computer's own answers send the browser instead of streaming the bytes themselves: a signed R2 link for an
+/// export only the cloud has (exports.rs) and YouTube's thumbnails (ideas.rs). apps/web/worker/index.ts has the same list.
+fn elsewhere(answer: &reqwest::Response) -> Option<HeaderValue> {
+    if answer.status() != StatusCode::FOUND {
+        return None;
+    }
+    let location = answer.headers().get(header::LOCATION)?;
+    let url = reqwest::Url::parse(location.to_str().ok()?).ok()?;
+    let host = url.host_str()?;
+    let known = host == "i.ytimg.com" || host.ends_with(".r2.cloudflarestorage.com");
+    (url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && known)
+        .then(|| location.clone())
+}
+
 async fn forward(
     http: &reqwest::Client,
     base: &str,
@@ -452,6 +466,26 @@ async fn forward(
         .await
         .map_err(|_| unavailable("Can't reach this computer. Check that Edit is running there."))?;
     let status = answer.status();
+    if preview.is_none() && matches!(parts.method, Method::GET | Method::HEAD) {
+        if let Some(location) = elsewhere(&answer) {
+            // Followed by whoever asked, so neither their credentials nor the computer's token goes there.
+            return Ok((
+                StatusCode::FOUND,
+                [
+                    (header::LOCATION, location),
+                    (
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("private, no-store"),
+                    ),
+                    (
+                        header::REFERRER_POLICY,
+                        HeaderValue::from_static("no-referrer"),
+                    ),
+                ],
+            )
+                .into_response());
+        }
+    }
     if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
         return Err(unavailable("The computer sent an unexpected redirect."));
     }
@@ -598,6 +632,7 @@ mod tests {
             "api/update",
             "api/host/mode",
             "remote/admin",
+            "mcp",
         ] {
             assert!(path(invalid).is_err(), "{invalid}");
         }
@@ -807,6 +842,13 @@ mod tests {
             .route(
                 "/api/redirect",
                 get(|| async { Redirect::temporary("/api/projects/p/media") }),
+            )
+            .route(
+                "/api/found",
+                any(|req: Request| async move {
+                    let to = req.uri().query().unwrap().to_owned();
+                    (StatusCode::FOUND, [(header::LOCATION, to)])
+                }),
             );
         tokio::spawn(async move {
             axum::serve(listener, receiver).await.unwrap();
@@ -854,5 +896,37 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+
+        // A cloud-only export's signed link and a YouTube picture are handed on; anything else stays refused.
+        let found = |to: &str, method| {
+            let request = Request::builder()
+                .uri(format!("/api/found?{to}"))
+                .method(method)
+                .body(Body::empty())
+                .unwrap();
+            send("/api/found", request)
+        };
+        for to in [
+            "https://account.r2.cloudflarestorage.com/bucket/a.mp4?X-Amz-Signature=1",
+            "https://i.ytimg.com/vi/a/hq720.jpg",
+        ] {
+            let answer = found(to, Method::GET).await.unwrap();
+            assert_eq!(answer.status(), StatusCode::FOUND);
+            assert_eq!(answer.headers()["location"], to);
+            assert_eq!(answer.headers()["cache-control"], "private, no-store");
+            assert_eq!(answer.headers()["referrer-policy"], "no-referrer");
+            let error = found(to, Method::POST).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        }
+        for to in [
+            "http://i.ytimg.com/vi/a.jpg",
+            "https://i.ytimg.com.elsewhere.example/a",
+            "https://i.ytimg.com:8443/a",
+            "https://person@i.ytimg.com/a",
+            "//elsewhere.example/a",
+        ] {
+            let error = found(to, Method::GET).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_GATEWAY, "{to}");
+        }
     }
 }

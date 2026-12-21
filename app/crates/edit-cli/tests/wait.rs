@@ -239,3 +239,55 @@ fn a_server_that_stops_and_comes_back_is_said_and_followed() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn a_wait_on_another_computer_follows_that_computers_restart() {
+    // Its stream drops and its Edit is down for the next two looks; the healthy server here never ends the wait.
+    let waits = Arc::new(AtomicUsize::new(0));
+    let looks = Arc::new(AtomicUsize::new(0));
+    let (waited, looked) = (waits.clone(), looks.clone());
+    let server = common::mock(move |req| match req.route() {
+        "/api/devices" => Some(json(j!({ "local": "local-123", "devices": [
+            { "machine": "local-123", "name": "Laptop", "online": true },
+            { "machine": "mini-12345", "name": "Studio", "online": true }
+        ] }))),
+        "/api/devices/mini-12345/api/wait" => {
+            Some(match waited.fetch_add(1, Ordering::SeqCst) {
+                0 => stream(&[
+                    // A pid that also runs here: it says nothing about the other computer's Edit.
+                    hello(std::process::id()),
+                    j!({ "status": { "line": "exporting 30%" } }),
+                ]),
+                1 => status(502, j!({ "error": "The tunnel isn't answering." })),
+                _ => stream(&[
+                    hello(4242),
+                    j!({ "status": { "line": "exporting 60%" } }),
+                    j!({ "end": { "state": "done", "line": "Exported" } }),
+                ]),
+            })
+        }
+        "/api/devices/mini-12345/api/health" => (looked.fetch_add(1, Ordering::SeqCst) < 2)
+            .then(|| status(502, j!({ "error": "The tunnel isn't answering." })))
+            .or_else(|| {
+                Some(json(
+                    j!({ "name": "edit", "machine": "Studio", "version": "t", "busy": [] }),
+                ))
+            }),
+        _ => None,
+    });
+    let home = running_home(server.port);
+    let ran = edit(
+        home.path(),
+        server.port,
+        &["wait", "task", "t-1", "--machine", "Studio"],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout.trim(), "Exported");
+    assert!(
+        ran.stderr.contains("the work carried on: exporting 60%"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(waits.load(Ordering::SeqCst), 3);
+    assert!(looks.load(Ordering::SeqCst) >= 3);
+}

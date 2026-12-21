@@ -312,19 +312,38 @@ impl Client {
     /// What `/api/health` says, or None when nothing (or not Edit) answers within `wait`. A refused or dropped
     /// connection is asked again until then; a slow answer is waited for, not asked again (each ask queues).
     pub async fn health(&self, wait: Duration) -> Option<Health> {
+        // Asked without the token: what holds the port may not be Edit.
+        self.health_at(
+            || self.http.get(format!("{}/api/health", self.base())),
+            wait,
+        )
+        .await
+    }
+
+    /// `health` of the server the command's calls go to: the computer `--machine` chose, through this one's server.
+    pub async fn target_health(&self, wait: Duration) -> Option<Health> {
+        match self.machine() {
+            Some(machine) => {
+                let url = format!("{}/api/devices/{machine}/api/health", self.base());
+                self.health_at(|| self.request(reqwest::Method::GET, &url), wait)
+                    .await
+            }
+            None => self.health(wait).await,
+        }
+    }
+
+    async fn health_at(
+        &self,
+        ask: impl Fn() -> reqwest::RequestBuilder,
+        wait: Duration,
+    ) -> Option<Health> {
         let until = Instant::now() + wait;
         loop {
             let left = until.checked_duration_since(Instant::now())?;
             if left.is_zero() {
                 return None;
             }
-            match self
-                .http
-                .get(format!("{}/api/health", self.base()))
-                .timeout(left)
-                .send()
-                .await
-            {
+            match ask().timeout(left).send().await {
                 Ok(response) => {
                     if !response.status().is_success() {
                         return None;

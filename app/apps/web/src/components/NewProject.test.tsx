@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   scriptPreview: vi.fn(),
   navigate: vi.fn(),
   switchMachine: vi.fn(),
+  project: vi.fn(),
   directory: vi.fn(),
   toast: vi.fn(),
   checkVideos: vi.fn(),
@@ -38,6 +39,7 @@ vi.mock("../lib/api", async () => {
       importScript: (...args: unknown[]) => mocks.importScript(...args),
       createProject: (...args: unknown[]) => mocks.createProject(...args),
       attachScript: (...args: unknown[]) => mocks.attachScript(...args),
+      project: (...args: unknown[]) => mocks.project(...args),
       deleteProject: (...args: unknown[]) => mocks.deleteProject(...args),
       firstPrompt: (...args: unknown[]) => mocks.firstPrompt(...args),
       scriptPreview: (...args: unknown[]) => mocks.scriptPreview(...args),
@@ -91,6 +93,7 @@ vi.mock("../lib/channels", async (original) => ({
   loadChannels: vi.fn(async () => {}),
 }));
 
+import { ApiError } from "../lib/api";
 import { useEditor } from "../lib/store";
 import { NewProject } from "./Home";
 import { ContextMenuHost } from "./ContextMenu";
@@ -172,6 +175,7 @@ beforeEach(() => {
   mocks.importScript.mockResolvedValue({ project: "proj-from-script" });
   mocks.createProject.mockResolvedValue({ project: { id: "proj-doc" } });
   mocks.attachScript.mockResolvedValue({ ok: true });
+  mocks.project.mockResolvedValue({ project: { id: "proj-doc" } });
   mocks.deleteProject.mockResolvedValue({ ok: true });
   mocks.firstPrompt.mockResolvedValue({ ok: true });
   mocks.scriptPreview.mockResolvedValue({ title: "Doc Title", style: "bodycam", files: 2, narration: 10, seconds: 600 });
@@ -254,6 +258,40 @@ describe("NewProject auto-start after import", () => {
     expect(mocks.firstPrompt).toHaveBeenLastCalledWith("proj-from-script", "Start the editing workflow.", mini);
     expect(mocks.switchMachine).toHaveBeenCalledWith(mini, "/p/proj-from-script");
     expect(mocks.navigate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["the import never started", { project: { id: "proj-doc" } }, 2],
+    ["the import had started and only its answer was lost", { project: { id: "proj-doc", script: { blocks: [] } } }, 1],
+  ])("a dropped connection keeps the project and its recording for the next try (%s)", async (_, found, attached) => {
+    mocks.scriptRows.mockResolvedValue({ scripts: [] });
+    mocks.upload.mockResolvedValue({ media: "recording" });
+    await renderOnLaptop();
+    await act(async () => findButton(/Laptop/).click());
+    await act(async () => findButton(/Studio/).click());
+    const url = "https://docs.google.com/document/d/abc123/edit";
+    const textarea = document.querySelector("textarea")!;
+    await act(async () => {
+      setInputValue(textarea, url);
+      const data = new DataTransfer();
+      data.items.add(new File(["voice"], "narrator.wav"));
+      textarea.dispatchEvent(Object.assign(new Event("drop", { bubbles: true }), { dataTransfer: data }));
+    });
+    await act(async () => { vi.advanceTimersByTime(350); });
+    // The tunnel drops as the import is asked for, and is still down on the first look after it.
+    mocks.attachScript.mockRejectedValueOnce(new ApiError("The tunnel isn’t answering.", 502, null));
+    mocks.project.mockRejectedValueOnce(new ApiError("The tunnel isn’t answering.", 502, null)).mockResolvedValue(found);
+    await act(async () => findButton("Start the edit").click());
+    await act(async () => findButton("Try again").click());
+    expect(mocks.attachScript).toHaveBeenCalledTimes(1);
+    await act(async () => findButton("Try again").click());
+    expect(mocks.project).toHaveBeenLastCalledWith("proj-doc", mini);
+    expect(mocks.createProject).toHaveBeenCalledTimes(1);
+    expect(mocks.upload).toHaveBeenCalledTimes(1);
+    expect(mocks.deleteProject).not.toHaveBeenCalled();
+    expect(mocks.attachScript).toHaveBeenCalledTimes(attached);
+    expect(mocks.attachScript).toHaveBeenLastCalledWith("proj-doc", url, undefined, mini);
+    expect(mocks.firstPrompt).toHaveBeenCalledWith("proj-doc", "Start the editing workflow.", mini);
   });
 
   it("queues firstPrompt by default when starting an edit from a script, and skips it when turned off", async () => {

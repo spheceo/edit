@@ -2098,7 +2098,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
    * sends only that (never a second project), then does what was left
    * (`open` it, or say its import is under way).
    */
-  const [made, setMade] = useState<{ project: string; message: string; then: "open" | "importing" } | null>(null);
+  // `attach`: a Doc whose import may or may not have started there, as the connection dropped before the answer.
+  const [made, setMade] = useState<{ project: string; message: string; then: "open" | "importing"; attach?: { url: string; recordingError?: string } } | null>(null);
   const toast = useEditor((state) => state.toast);
 
   const input = text.trim();
@@ -2322,6 +2323,26 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     else importing(`“${title.trim()}”: importing its footage, then editing`);
   };
 
+  /** The Doc's import started on a project just made; `again`: it may have started already, so that's asked first. */
+  const attach = async (project: string, url: string, recordingError: string | undefined, message: string, again: boolean) => {
+    try {
+      if (again && (await api.project(project, machine)).project.script) return;
+      await api.attachScript(project, url, recordingError, machine);
+    } catch (refused) {
+      const status = refused instanceof ApiError ? refused.status : 0;
+      // The first try's import got there meanwhile.
+      if (again && status === 409) return;
+      if (machine === null || (status >= 400 && status < 500)) {
+        setMade(null);
+        await api.deleteProject(project, machine).catch(() => undefined);
+      } else {
+        // The import may have started with only its answer lost: the next try goes on with this project and its recording.
+        setMade({ project, message, then: "importing", attach: { url, recordingError } });
+      }
+      throw refused;
+    }
+  };
+
   const create = async () => {
     if (busy || (!ready && made === null)) return;
     if (channel === null && made === null) return;
@@ -2330,6 +2351,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     const extra = prompt.trim();
     try {
       if (made !== null) {
+        if (made.attach) await attach(made.project, made.attach.url, made.attach.recordingError, made.message, true);
         if (canAutoStart && !autoStart) {
           const done = made;
           setMade(null);
@@ -2407,18 +2429,11 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         }
         return;
       }
-      try {
-        await api.attachScript(project.id, input, recordingError, machine);
-      } catch (refused) {
-        // Losing the tunnel can also mean a successful import lost its reply.
-        if (machine === null || (refused instanceof ApiError && refused.status >= 400 && refused.status < 500)) {
-          await api.deleteProject(project.id, machine).catch(() => undefined);
-        }
-        throw refused;
-      }
+      const message = `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`;
+      await attach(project.id, input, recordingError, message, false);
       if (autoStart) {
         // The edit workflow starts once the import is in, with what was added to it.
-        await begin(project.id, `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`, "importing");
+        await begin(project.id, message, "importing");
       } else {
         onClose();
         importing(`“${title.trim()}”: importing its footage`);
@@ -2585,7 +2600,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       action={action}
       error={
         <>
-          {error !== null && <ProblemView error={error} doing={made !== null ? "start the agent on the new project" : writing ? "start the script" : "make the project"} className="pt-3" />}
+          {error !== null && <ProblemView error={error} doing={made !== null && !made.attach ? "start the agent on the new project" : writing ? "start the script" : "make the project"} className="pt-3" />}
           {error === null && blocked && !reading && <p className="pt-3 text-[12px] text-muted">Take out the video that can’t be imported, or tick it as a reuse.</p>}
         </>
       }

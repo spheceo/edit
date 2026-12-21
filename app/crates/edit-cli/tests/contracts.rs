@@ -637,3 +637,62 @@ fn opening_a_remote_project_opens_the_local_window_onto_that_computer() {
         format!("/p/{ID}?machine=mini-12345")
     );
 }
+
+#[test]
+fn a_frame_and_feedback_reach_the_chosen_computer_through_its_project() {
+    let tools = format!("/api/devices/mini-12345/api/projects/{ID}/tools");
+    let route = tools.clone();
+    let server = mock(move |req| {
+        if req.route() == "/api/devices" {
+            return Some(json(personal_devices()));
+        }
+        if req.route() == "/api/devices/mini-12345/api/host/projects" {
+            return Some(json(projects()));
+        }
+        match req.route().strip_prefix(&route)? {
+            // The path its own server kept the picture at means nothing here.
+            "/render_frame" => Some(json(j!({ "isError": false, "content": [
+                { "type": "image", "mimeType": "image/png", "data": "aGVsbG8=" },
+                { "type": "text", "text": "(file: /Users/studio/.edit/cache/tool-pictures/a.png)" }
+            ] }))),
+            "/feedback_done" => Some(json(j!({ "isError": false, "content": [
+                { "type": "text", "text": "{\"note\":\"n1\",\"status\":\"fixed\"}" }
+            ] }))),
+            "/feedback_answer" => Some(json(j!({ "isError": true, "content": [
+                { "type": "text", "text": "no note n9 here" }
+            ] }))),
+            _ => None,
+        }
+    });
+    let home = running_home(server.port);
+    let picture = home.path().join("frame.png");
+    let on = |args: &[&str]| {
+        let args: Vec<&str> = args
+            .iter()
+            .chain(&["--machine", "Studio"])
+            .copied()
+            .collect();
+        edit(home.path(), server.port, &args)
+    };
+    let ran = on(&["frame", ID, "12.5", "-o", picture.to_str().unwrap()]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(std::fs::read(&picture).unwrap(), b"hello");
+    let ran = on(&["frame", ID, "12.5"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(std::fs::read(ran.stdout.trim()).unwrap(), b"hello");
+    let asked = server
+        .find("POST", &format!("{tools}/render_frame"))
+        .unwrap();
+    assert_eq!(asked.json()["time"], 12.5);
+    let ran = on(&["feedback", "done", "n1", "cut it", "--project", ID]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.stdout.contains("n1: fixed"), "{}", ran.stdout);
+    let asked = server
+        .find("POST", &format!("{tools}/feedback_done"))
+        .unwrap();
+    assert_eq!(asked.json()["summary"], "cut it");
+    let ran = on(&["feedback", "answer", "n9", "yes", "--project", ID]);
+    assert_ne!(ran.code, 0);
+    assert!(ran.stderr.contains("no note n9 here"), "{}", ran.stderr);
+    assert!(server.requests().iter().all(|one| one.route() != "/mcp"));
+}

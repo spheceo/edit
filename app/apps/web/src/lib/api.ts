@@ -256,7 +256,7 @@ export const api = {
   /** On a channel, its frame is the server's to decide (its add-ons), from `form` where it offers both; no frame is sent. */
   createProject: (body: { name: string; style?: Style; channel?: string; compilation?: boolean; form?: "long" | "short"; width?: number; height?: number; fps?: number }, machine?: Machine) =>
     request<Live>("POST", "/api/projects", { ...body, ...byPerson() }, machine),
-  project: (id: string) => request<Live>("GET", `/api/projects/${id}`),
+  project: (id: string, machine?: Machine) => request<Live>("GET", `/api/projects/${id}`, undefined, machine),
   saveProject: (id: string, baseRev: number, project: Project, origin: string) =>
     request<{ rev: number }>("PUT", `/api/projects/${id}`, { base_rev: baseRev, project, origin }),
   /** Saves only what changed since `baseRev` (patch.ts). */

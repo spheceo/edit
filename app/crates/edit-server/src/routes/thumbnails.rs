@@ -23,7 +23,7 @@
 //!   POST   /api/thumbnails/{id}/share               {version?} → {url}: that version on its review link
 //!   POST   /api/thumbnails/{id}/stop                {stopped}
 //!   POST   /api/thumbnails/{id}/images              a picture (its bytes; ?name=) → {image, thumb}
-//!   GET    /api/thumbnails/{id}/images/{image} · files/{file} · render   a picture's bytes
+//!   GET    /api/thumbnails/{id}/images/{image} · files/{file} · render   a picture's bytes (an image's `?small`: as tall as a chat shows it)
 //!
 //! Claude's tools are served at /mcp/thumbnails/<token> (mcp/scoped.rs), for the turns on this Mac only.
 
@@ -665,9 +665,13 @@ async fn add_image(
         return Err(bad("That picture can't be read."));
     };
     let who = by(&app);
-    let key = cloud::put(&app, &id, bytes, &kind, extension)
+    let key = cloud::put(&app, &id, bytes.clone(), &kind, extension)
         .await
         .map_err(gateway)?;
+    // The chat shows it, and Claude reads it, a moment from now: neither waits to download it again.
+    if let Err(error) = assets::keep(&app.store.cache_dir(), &key, &bytes) {
+        crate::diag::warn("thumbnails", &format!("keeping {key} here: {error}"));
+    }
     let name = query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_default();
     let image = ThumbImage {
         id: short_id(),
@@ -692,11 +696,16 @@ async fn add_image(
 async fn image(
     State(app): State<Arc<App>>,
     Path((id, image)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
 ) -> ApiResult<Response> {
     let found = app.thumbnails.docs.get(&id).await.map_err(failed)?;
     let Some(image) = found.as_ref().and_then(|(thumb, _)| thumb.image(&image)) else {
         return Err(not_found("That picture isn't with this thumbnail."));
     };
+    if query.as_deref() == Some("small") {
+        let (bytes, kind) = assets::small(&app, &image.key).await.map_err(failed)?;
+        return Ok(picture(bytes, kind, KEPT));
+    }
     let bytes = assets::cached(&app, &image.key).await.map_err(failed)?;
     Ok(picture(bytes, assets::type_of(&image.key), KEPT))
 }

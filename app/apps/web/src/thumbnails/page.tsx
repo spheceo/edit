@@ -13,7 +13,7 @@ import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 
 import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
 import { ChatDock } from "../components/ChatDock";
-import { attachFiles, picturesOnly, postFile, type Uploader } from "../lib/chatFiles";
+import { attachFiles, picturesOnly, type Uploader } from "../lib/chatFiles";
 import { AppMenu } from "../components/AppMenu";
 import { UpdateButton } from "../components/UpdateButton";
 import { openMenu, toggleMenu, type MenuItem } from "../components/ContextMenu";
@@ -24,7 +24,7 @@ import { copyImage, copyLater, saveFile } from "../lib/files";
 import { useAccount, workKey } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
-import { sourceUrl, thumbnailsApi, working, type Design, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
+import { addPicture, sourceUrl, thumbnailsApi, working, type Design, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
 import { drawThumbnail, type Context as DrawContext } from "@edit/types/thumbnail_render";
 import { captionShadow, HEIGHT, WIDTH } from "@edit/types/thumbnails";
 import { Loader } from "../components/Logo";
@@ -308,13 +308,7 @@ export function ThumbnailScreen({ id }: { id: string }) {
 
   // The chat's uploader (lib/chatFiles.ts): a picture into the thumbnail's images, given to Claude with the message.
   const chatKey = `thumb:${id}`;
-  const chatUpload = useMemo<Uploader>(
-    () => async (file, progress, signal) => {
-      const { image } = (await postFile(`/api/thumbnails/${encodeURIComponent(id)}/images?name=${encodeURIComponent(file.name)}`, file, progress, signal, { "content-type": file.type })) as { image: { id: string } };
-      return image.id;
-    },
-    [id],
-  );
+  const chatUpload = useMemo<Uploader>(() => (file, progress, signal) => addPicture(id, file, progress, signal), [id]);
   const attachToChat = (files: File[]) => {
     const refused = attachFiles(chatKey, files, chatUpload, picturesOnly);
     if (refused.length > 0) toastError(new Error(refused.join(" · ")), "attach the files");

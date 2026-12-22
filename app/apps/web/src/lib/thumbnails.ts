@@ -2,7 +2,9 @@
 // list and a thumbnail's page. A thumbnail is the team's (mamagi, through the
 // relay); this Mac's server runs Claude on it and draws it.
 
-import { machineFetch, machinePath, type Machine } from "./devices";
+import { postFile } from "./chatFiles";
+import { machineFetch, machinePath, selected, type Machine } from "./devices";
+import { keepTile, shrink } from "./tiles";
 import type { OpenArtState, Thumbnail, ThumbRow } from "@edit/types/thumbnails";
 
 export type * from "@edit/types/thumbnails";
@@ -52,8 +54,16 @@ export const thumbnailsApi = {
 };
 
 /** Where a layer's picture is: the thumbnail's image, or the library's. */
-export const sourceUrl = (id: string, source: string): string =>
-  machinePath(source.startsWith("asset:") ? `/api/thumbnails/assets/${encodeURIComponent(source.slice(6))}/file` : `${base(id)}/images/${encodeURIComponent(source)}`);
+export const sourceUrl = (id: string, source: string, machine = selected): string =>
+  machinePath(source.startsWith("asset:") ? `/api/thumbnails/assets/${encodeURIComponent(source.slice(6))}/file` : `${base(id)}/images/${encodeURIComponent(source)}`, machine);
+
+/** A picture put with a thumbnail: its image's id. */
+export async function addPicture(id: string, file: File, progress: (loaded: number) => void, signal: AbortSignal, machine = selected): Promise<string> {
+  const tile = shrink(file);
+  const { image } = (await postFile(`${base(id)}/images?name=${encodeURIComponent(file.name || "reference.png")}`, file, progress, signal, { "content-type": file.type }, machine)) as { image: { id: string } };
+  await keepTile(sourceUrl(id, image.id, machine), tile);
+  return image.id;
+}
 
 export const renderUrl = (id: string, at: number | null | undefined): string => machinePath(`${base(id)}/render?at=${at ?? 0}`);
 

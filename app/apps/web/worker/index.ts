@@ -93,6 +93,15 @@ function effectPolicy(own: string) {
   ].join("; ");
 }
 
+// A picture's address always gives the same bytes, and Edit says how long it keeps. The browser keeps
+// it too (this person's own, dropped when they sign out), or every look at a chat downloads its
+// pictures from the computer again. Everything else is asked for each time.
+function keeps(request: Request, answer: Response, own?: string) {
+  const kept = answer.headers.get("cache-control");
+  return !own && request.method === "GET" && answer.status === 200 && answer.headers.get("content-type")?.startsWith("image/") &&
+    kept && /^private, max-age=\d+$/u.test(kept) ? kept : null;
+}
+
 interface Target { hostname: string; access: string; machine: string; route: string }
 
 async function tunnel(request: Request, url: URL, target: Target, send: typeof fetch, own?: string) {
@@ -116,7 +125,7 @@ async function tunnel(request: Request, url: URL, target: Target, send: typeof f
     out.set("referrer-policy", "no-referrer");
     if (answer.headers.get("access-control-allow-origin") === "null") out.set("access-control-allow-origin", "null");
   }
-  out.set("cache-control", "private, no-store");
+  out.set("cache-control", keeps(request, answer, own) ?? "private, no-store");
   out.set("x-content-type-options", "nosniff");
   if (!out.has("content-security-policy")) out.set("x-frame-options", "DENY");
   return new Response(answer.body, { status: answer.status, headers: out });
@@ -171,7 +180,11 @@ export async function handle(request: Request, env: Env, send: typeof fetch = fe
         : await ask("start");
       return answer.ok ? withCookie(answer, id) : answer;
     }
-    if (logout) return withCookie(await ask("sign-out"), "");
+    if (logout) {
+      const left = withCookie(await ask("sign-out"), "");
+      left.headers.set("clear-site-data", '"cache"');
+      return left;
+    }
     if (status) return await ask("account");
     if (path === "/api/devices" && method === "GET") return await ask("devices");
     const forgotten = method === "DELETE" && /^\/api\/devices\/([^/]+)$/u.exec(path)?.[1];

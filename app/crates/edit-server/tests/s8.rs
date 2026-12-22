@@ -1065,6 +1065,41 @@ async fn thumbnails_are_made_listed_changed_commented_and_removed() {
         .bytes(&format!("/api/thumbnails/{first}/images/{image}"), true)
         .await;
     assert_eq!((status, bytes), (200, picture));
+    // The same as small as a chat shows it: far fewer bytes, 192 px high.
+    let photo = std::process::Command::new("ffmpeg")
+        .args("-loglevel error -f lavfi -i testsrc2=s=1600x900 -frames:v 1 -pix_fmt rgb24 -c:v png -f image2pipe -".split(' '))
+        .output()
+        .unwrap()
+        .stdout;
+    let added: Value = edit
+        .http
+        .post(format!("{}/api/thumbnails/{first}/images", edit.base))
+        .header("x-edit-token", &edit.token)
+        .header("content-type", "image/png")
+        .body(photo.clone())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
+        .unwrap();
+    let small = format!(
+        "/api/thumbnails/{first}/images/{}?small",
+        added["image"]["id"].as_str().unwrap()
+    );
+    for _ in 0..2 {
+        let (status, headers, bytes) = edit.bytes(&small, true).await;
+        assert_eq!(
+            (status, &headers["content-type"]),
+            (200, &"image/jpeg".parse().unwrap())
+        );
+        assert!(bytes.len() * 4 < photo.len(), "{} bytes", bytes.len());
+        assert_eq!(
+            edit_server::thumbnails::size::size_of(&bytes),
+            Some((342, 192))
+        );
+    }
     let refused = edit
         .http
         .post(format!("{}/api/thumbnails/{first}/images", edit.base))

@@ -356,6 +356,21 @@ describe("Edit's web client", () => {
     expect(send).toHaveBeenCalledTimes(3);
   });
 
+  it("lets the browser keep a computer's pictures, and nothing else, until sign-out", async () => {
+    const { ask, signIn, send } = await setup();
+    await signIn();
+    const kept = async (type: string, cache?: string, init: RequestInit & { status?: number } = {}) => {
+      send.mockResolvedValueOnce(new Response("x", { status: init.status ?? 200, headers: { "content-type": type, ...(cache ? { "cache-control": cache } : {}) } }));
+      return (await ask(PATH + "/api/thumbnails/t/images/i", init)).headers.get("cache-control");
+    };
+    expect(await kept("image/png", "private, max-age=86400")).toBe("private, max-age=86400");
+    for (const [type, cache, init] of [
+      ["image/png"], ["image/png", "public, max-age=86400"], ["image/png", "no-cache"], ["application/json", "private, max-age=86400"],
+      ["image/png", "private, max-age=86400", { status: 404 }], ["image/png", "private, max-age=86400", { method: "POST" }],
+    ] as [string, string?, (RequestInit & { status?: number })?][]) expect(await kept(type, cache, init)).toBe("private, no-store");
+    expect((await ask("/api/account/sign-out", { method: "POST" })).headers.get("clear-site-data")).toBe('"cache"');
+  });
+
   it("stops routing when the directory revokes access", async () => {
     const { ask, signIn, send, directoryStatus } = await setup();
     await signIn();

@@ -241,7 +241,9 @@ fn analyse(path: &Path) -> Result<Vec<Shot>, String> {
 }
 
 /// Streams the first sound of the file as mono samples at `RATE`, a second at a
-/// time, until `take` fails.
+/// time, until `take` fails. In 16 bits, which stops at full scale and halves a
+/// stereo sum: as floats a loud AAC came to 2.5 times full scale, and against
+/// that peak the shots beside it counted as too quiet.
 fn decode(path: &Path, mut take: impl FnMut(&[f32]) -> Result<(), String>) -> Result<(), String> {
     let mut command = crate::util::ffmpeg_command();
     crate::util::background_command(&mut command);
@@ -252,14 +254,14 @@ fn decode(path: &Path, mut take: impl FnMut(&[f32]) -> Result<(), String>) -> Re
         .arg("-i")
         .arg(path)
         .args(["-map", "0:a:0", "-ac", "1", "-ar", "32000"])
-        .args(["-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"])
+        .args(["-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("ffmpeg: {error}"))?;
     let mut stdout = child.stdout.take().ok_or("ffmpeg stdout")?;
-    let mut bytes = vec![0_u8; RATE * 4];
+    let mut bytes = vec![0_u8; RATE * 2];
     let mut heard = false;
     let read = loop {
         // Whole seconds (the last one shorter).
@@ -275,10 +277,10 @@ fn decode(path: &Path, mut take: impl FnMut(&[f32]) -> Result<(), String>) -> Re
         let block: Vec<f32> = bytes
             .get(..filled)
             .unwrap_or_default()
-            .as_chunks::<4>()
+            .as_chunks::<2>()
             .0
             .iter()
-            .map(|sample| f32::from_le_bytes(*sample))
+            .map(|sample| f32::from(i16::from_le_bytes(*sample)) / 32768.0)
             .collect();
         heard |= !block.is_empty();
         let read = read.and_then(|()| take(&block));

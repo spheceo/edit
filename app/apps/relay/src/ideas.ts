@@ -171,6 +171,7 @@ export const IDEA_FUNCTIONS = new Map([
   // A thumbnail shared for review (Dec 21), always as `THUMBNAIL_APP`; whose thumbnail it is, the ports check (access.ts `maySource`).
   ["reviews:get", "query"],
   ["reviews:publish", "mutation"],
+  ["reviews:setMeta", "mutation"],
   ["reviews:resolve", "mutation"],
   ["reviews:reply", "mutation"],
 ]);

@@ -164,7 +164,9 @@ fn reviews(world: &mut World, verb: &str, args: &Value) -> Response {
             let same = versions.last().is_some_and(|one| one["key"] == args["key"]);
             if !same {
                 let mut versions = versions.clone();
-                versions.push(json!({ "n": versions.len() + 1, "key": args["key"] }));
+                versions.push(
+                    json!({ "n": versions.len() + 1, "key": args["key"], "meta": args["meta"] }),
+                );
                 let notes = world.review["notes"]
                     .as_array()
                     .cloned()
@@ -172,6 +174,11 @@ fn reviews(world: &mut World, verb: &str, args: &Value) -> Response {
                 world.review = json!({ "versions": versions, "notes": notes });
             }
             json!({ "url": "https://feedback.test/r/link", "version": world.review["versions"].as_array().unwrap().len() })
+        }
+        "setMeta" => {
+            let at = args["version"].as_u64().unwrap() as usize - 1;
+            world.review["versions"][at]["meta"] = args["meta"].clone();
+            json!({ "meta": args["meta"] })
         }
         "get" => world.review.clone(),
         "reply" => json!({ "noteId": "answer" }),
@@ -1236,6 +1243,15 @@ async fn a_shared_thumbnails_review_comes_back_as_comments_claude_answers() {
     let home = Home::new();
     let (relay, world) = mock().await;
     let edit = Edit::start(&home, &relay).await;
+    // Another layout is another picture.
+    edit.app.thumbnails.hooks.lock().draw = Some(Arc::new(|_, design: Design, _: Options| {
+        async move {
+            let mut bytes = png(1280, 720);
+            bytes.extend(serde_json::to_vec(&design).unwrap());
+            Ok((bytes, Vec::new()))
+        }
+        .boxed()
+    }));
     let id = edit
         .post("/api/thumbnails", json!({ "title": "Room" }))
         .await["id"]
@@ -1325,18 +1341,55 @@ async fn a_shared_thumbnails_review_comes_back_as_comments_claude_answers() {
     // Not done there until the link is updated to show it.
     assert!(asked("reviews:resolve").is_empty());
     assert_eq!(
-        done["thumb"]["review"]["design"]["layers"][0]["text"],
+        done["thumb"]["review"]["pictures"][0]["design"]["layers"][0]["text"],
         "ROOM"
     );
     edit.post(&share, json!({})).await;
     let now = edit.get(&page).await;
-    assert_eq!(now["thumb"]["review"]["design"], now["thumb"]["design"]);
+    assert_eq!(
+        now["thumb"]["review"]["pictures"][0]["design"],
+        now["thumb"]["design"]
+    );
     let began = Instant::now();
     while asked("reviews:resolve").is_empty() {
         assert!(began.elapsed() < PATIENCE, "never marked done");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(asked("reviews:resolve")[0].contains("Bigger words"));
+
+    // A version added, then one removed: the link shows just what the thumbnail has.
+    let change = |make: bool| {
+        edit.app.thumbnails.docs.change(
+            &id,
+            "me",
+            Arc::new(move |thumb| {
+                if make {
+                    edit_server::thumbnails::design::make_version(thumb, "me");
+                } else {
+                    edit_server::thumbnails::design::remove_version(thumb, "V1").unwrap();
+                }
+                Ok(true)
+            }),
+            None,
+        )
+    };
+    let shown = || {
+        let world = world.lock().unwrap();
+        let last = world.review["versions"].as_array().unwrap().last().unwrap();
+        last["meta"]["pictures"].clone()
+    };
+    assert_eq!(shown(), json!([{ "name": "", "n": 2, "was": [1, 2] }]));
+    change(true).await.unwrap();
+    edit.post(&share, json!({})).await;
+    assert_eq!(
+        shown(),
+        json!([{ "name": "V1", "n": 2, "was": [1, 2] }, { "name": "V2", "n": 3, "was": [3] }])
+    );
+    let published = asked("reviews:publish").len();
+    change(false).await.unwrap();
+    edit.post(&share, json!({})).await;
+    assert_eq!(shown(), json!([{ "name": "", "n": 3, "was": [3] }]));
+    assert_eq!(asked("reviews:publish").len(), published, "no new picture");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

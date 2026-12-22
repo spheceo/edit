@@ -140,6 +140,15 @@ export function sameDesign(a: Design, b: Design): boolean {
   return flat(a) === flat(b);
 }
 
+/** Whether the review link shows the thumbnail's versions as they stand (the server's review.rs `up_to_date`). */
+export function linkShows(thumb: Thumbnail): boolean {
+  const versions = thumb.versions ?? [];
+  const now = versions.length === 0 ? [{ id: undefined, name: "", design: thumb.design }] : versions.map((one) => ({ id: one.id, name: one.name, design: one.id === thumb.activeVersion ? thumb.design : one.design }));
+  const shown = now.filter((one) => one.design.layers.length > 0);
+  const up = thumb.review?.pictures ?? [];
+  return up.length === shown.length && shown.every((one, at) => up[at]!.id === one.id && (up[at]!.name ?? "") === one.name && sameDesign(settleCaptions(up[at]!.design), settleCaptions(one.design)));
+}
+
 // ---------------------------------------------------------------- the screen
 
 /** A thumbnail's revision as the page tells them apart: the cloud's rev, and its last change (one made here keeps the rev until it's gone up). */
@@ -376,17 +385,17 @@ export function ThumbnailScreen({ id }: { id: string }) {
           )
         }
         link={thumb?.review?.url ?? null}
-        // What the link shows isn't what's showing here. Not while Claude is still at it.
-        behind={thumb?.review !== undefined && design !== null && !(running && viewing === thumb.activeVersion) && !(thumb.review.design !== undefined && sameDesign(settleCaptions(thumb.review.design), design))}
+        // Not while Claude is still at it: it's offered once there's something finished to put up.
+        behind={thumb?.review !== undefined && !running && !linkShows(thumb)}
         onLink={async (update) => {
           const up = thumb?.review?.url;
           try {
             if (update) {
-              await thumbnailsApi.share(id, viewing);
+              await thumbnailsApi.share(id);
               await load();
               return true;
             }
-            const { text, copied } = await copyLater(up !== undefined ? Promise.resolve(up) : thumbnailsApi.share(id, viewing).then(({ url }) => url));
+            const { text, copied } = await copyLater(up !== undefined ? Promise.resolve(up) : thumbnailsApi.share(id).then(({ url }) => url));
             if (up === undefined) await load();
             // Up either way: the link is said when the clipboard won't take it.
             if (!copied) useEditor.getState().toast(`Its link: ${text}`);
@@ -529,7 +538,7 @@ function Header({ thumb, running, link, behind, onLink, onTitle, onDownload }: {
 /**
  * The thumbnail's one review link: whoever has it draws on the thumbnail there, and what they say comes in as comments
  * here. Share puts the thumbnail up and copies the link; from then on it's Copy link, which changes nothing, and
- * Update link beside it only while the link shows something else than what's showing here (Sphe, Dec 22: "when I click
+ * Update link beside it only while a version was changed, added or removed since (Sphe, Dec 22: "when I click
  * Share, I don't know whether I have created the link or I am now creating a duplicate… when you just see that there
  * are some changes that are not pushed to the link, you push those changes to the link and it just updates there").
  */

@@ -280,8 +280,8 @@ export type Thumbnail = {
   finalVersion?: string;
   /** Comments pinned to its versions, settled ones kept. */
   comments?: ThumbComment[];
-  /** Its review link, once shared, and the layout it shows: what's said there comes in as `comments` (the server's review.rs, which keeps more here). */
-  review?: { url: string; design?: Design };
+  /** Its review link, once shared, and the versions it shows, each as it was put up (one, with no id, when it had none): what's said there comes in as `comments` (the server's review.rs, which keeps more here). */
+  review?: { url: string; pictures?: { id?: string; name?: string; design: Design }[] };
   createdAt: number;
   createdBy: string;
   updatedAt: number;

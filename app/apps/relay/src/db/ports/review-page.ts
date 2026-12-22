@@ -47,10 +47,24 @@ function pageMeta(kind: unknown, meta: unknown) {
     meta && typeof meta === "object" && typeof (meta as { replacedAt?: unknown }).replacedAt === "number"
       ? { replacedAt: (meta as { replacedAt: number }).replacedAt }
       : {};
-  if (kind === "image") return replacedAt;
+  if (kind === "image") return { ...replacedAt, ...pagePictures(meta) };
   return kind === "video"
     ? { durationMs: reviewDuration(meta), ...replacedAt, ...pageLanguages(meta) }
     : { blocks: reviewBlocks(meta) ?? [], ...replacedAt };
+}
+
+/**
+ * What a thumbnail's link shows (Edit's thumbnails/review.rs `pictures`): each of the thumbnail's versions by its name,
+ * the review's version its picture is, and the ones it was before, whose comments are its own.
+ */
+function pagePictures(meta: unknown): { pictures?: { name: string; n: number; was: number[] }[] } {
+  const list = meta && typeof meta === "object" ? (meta as { pictures?: unknown }).pictures : undefined;
+  if (!Array.isArray(list)) return {};
+  const pictures = list.flatMap((entry) => {
+    const { name, n, was } = (entry ?? {}) as { name?: unknown; n?: unknown; was?: unknown };
+    return typeof name === "string" && typeof n === "number" ? [{ name, n, was: Array.isArray(was) ? was.filter((one): one is number => typeof one === "number") : [] }] : [];
+  });
+  return pictures.length ? { pictures } : {};
 }
 
 /**

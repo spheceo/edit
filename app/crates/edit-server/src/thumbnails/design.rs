@@ -1176,6 +1176,7 @@ pub fn make_version(thumb: &mut Thumbnail, by: &str) -> ThumbVersion {
                 comment.version = Some(first.id.clone());
             }
         }
+        super::review::renamed(thumb, None, Some(&first.id));
         versions.push(first);
     }
     let made = ThumbVersion {
@@ -1269,6 +1270,9 @@ pub fn remove_version(thumb: &mut Thumbnail, wanted: &str) -> Result<Removed, St
             if comment.version.is_some() && comment.version == only {
                 comment.version = None;
             }
+        }
+        if only.is_some() {
+            super::review::renamed(thumb, only.as_deref(), None);
         }
         thumb.versions = None;
         thumb.active_version = None;

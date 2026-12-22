@@ -3,7 +3,7 @@
 //! A completed step advances the record, so a restart during the fresh read
 //! cannot replace a finished draft or repeat a style write.
 use super::{
-    archive, chat, exact,
+    chat, exact,
     jobs::{Job, Outcome, Work},
     links, ready, reuse,
     scripting::{self, Message, Revision},
@@ -58,7 +58,6 @@ pub(crate) enum Task {
     Reuse {
         chosen: Vec<Value>,
     },
-    Restore,
     Exact,
     Transcribe,
     Speakers,
@@ -75,7 +74,6 @@ impl Task {
             Self::Style { .. } => ("style", "learning a style"),
             Self::FollowUp { .. } => ("revise", "continuing a revision"),
             Self::Reuse { .. } => ("reuse", "bringing in the reused cases"),
-            Self::Restore => return Work::restore(),
             Self::Transcribe => return Work::transcribe(),
             Self::Speakers => ("speakers", "checking speakers"),
             Self::Exact => ("exact", "hearing the chosen footage exactly"),
@@ -174,13 +172,6 @@ impl Task {
                 .await
             }
             Self::Reuse { chosen } => reuse::run(app, &job, id, dir, &chosen, resumed).await,
-            Self::Restore => {
-                let data = super::data_of(app);
-                if !archive::archived(&data, id) {
-                    return Ok(("The footage is already restored.".into(), 0.));
-                }
-                archive::restore(app, &data, id, &job).await
-            }
             Self::Exact => exact::manual(app, dir, &job).await,
             Self::Transcribe => work::complete_now(app, job, id, dir).await,
             Self::Speakers => work::speakers_now(app, job, dir).await,
@@ -506,7 +497,6 @@ fn from_bun(work: &Value, kept: &Value, script: &Value) -> Result<Task, String> 
         "reuse" if work.get("urls").is_some() => Task::Reuse {
             chosen: reuse::wanted(script, &files("urls")?)?,
         },
-        "restore" => Task::Restore,
         "exact" => Task::Exact,
         "speakers" => Task::Speakers,
         "transcribe" => Task::Transcribe,

@@ -807,7 +807,7 @@ mod tests {
             script["check"]["at"] = json!(at);
             let dir = store::script_dir(&data, id).unwrap();
             app.script.write(&dir, &script).unwrap();
-            let rows = app.script.lists.list(&data, &|_| None);
+            let rows = app.script.lists.list(&data);
             let row = rows.iter().find(|row| row["id"] == id).unwrap();
             row["readiness"]["state"].clone()
         };

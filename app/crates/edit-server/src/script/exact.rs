@@ -619,6 +619,15 @@ fn apply(
     Ok(script)
 }
 
+/// The stretches there's anything to hear on: one over footage that's gone plays silence, which would take its words out.
+fn heard_of(dir: &Path, spans: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    let black = super::archive::black_spans(dir);
+    spans
+        .into_iter()
+        .filter(|[from, to]| !super::archive::black(&black, *from, *to))
+        .collect()
+}
+
 fn credit_key(id: &str) -> String {
     crate::jobs::key_of(super::imports::KIND, id, "exact")
 }
@@ -670,7 +679,7 @@ pub(super) async fn refine_with(
     {
         return Err(CHANGED.into());
     }
-    let spans = stretches(&script);
+    let spans = heard_of(dir, stretches(&script));
     if spans.is_empty() {
         if waits(app, id) {
             app.jobs.end(&credit_key(id));
@@ -789,16 +798,17 @@ async fn run(
         url
     } else if let Some(job) = job {
         job.stage("Bringing the footage back to hear it");
-        super::storage::bring_back(app, &super::data_of(app), &job.id, Some(job), true).await?;
-        job.check()?;
-        let back = scripting::footage_path(dir, &script);
-        if !back.is_file() {
-            return Err("The preview is missing here and in the cloud.".into());
-        }
-        back.to_string_lossy().into_owned()
+        super::storage::preview_here(app, &super::data_of(app), &job.id, Some(job), true)
+            .await?
+            .to_string_lossy()
+            .into_owned()
     } else {
         return Err("The preview is missing here and in the cloud.".into());
     };
+    let spans = heard_of(dir, spans);
+    if spans.is_empty() {
+        return Err("The chosen footage is missing, so its words stay as they were heard.".into());
+    }
     let revision = script.get("revision").cloned();
     let signature = stamp(&script);
     let terms = turns::names_of(app, dir, &script).await;

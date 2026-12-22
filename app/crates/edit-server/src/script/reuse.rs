@@ -564,14 +564,7 @@ pub(super) async fn run(
 
 async fn bring_in(app: &Arc<App>, job: &Job, id: &str, dir: &Path, chosen: &[Value]) -> Outcome {
     let before = store::read(dir).map_err(|error| error.message)?;
-    super::cloud::fetch_file(app, &super::data_of(app), id, "proxy.mp4")
-        .await
-        .map_err(|_| {
-            format!(
-                "The preview isn't on {} or in the cloud. Restore the footage first.",
-                app.machine
-            )
-        })?;
+    super::storage::preview_here(app, &super::data_of(app), id, Some(job), true).await?;
     let mut cases = Vec::new();
     let mut failed = Vec::new();
     for reuse in chosen {

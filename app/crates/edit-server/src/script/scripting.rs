@@ -30,8 +30,8 @@ use serde_json::{json, Map, Value};
 
 use super::jobs::{Job, Outcome};
 use super::{
-    asking, audit, build, chat, edits, fixing, media, missing, naming, ready, research, reuse,
-    reviews, revise, stamp, store, styles, tidy, turn_tools, versions,
+    archive, asking, audit, build, chat, edits, fixing, media, missing, naming, ready, research,
+    reuse, reviews, revise, stamp, store, styles, tidy, turn_tools, versions,
 };
 use crate::mcp::scoped::Server;
 use crate::{channels, diag, lanes, App};
@@ -439,7 +439,7 @@ async fn prepare_brief(
     Ok((
         build::Brief {
             // Footage not in the case is said with the note, so the writer never writes around it unsaid.
-            note: missing::with_missing(&told, &script),
+            note: archive::with_gone(missing::with_missing(&told, &script), dir),
             script,
             research: Some(found),
             names,
@@ -922,7 +922,7 @@ async fn turn(
             names
         }
     };
-    let request = missing::with_missing(&asked.request, script);
+    let request = archive::with_gone(missing::with_missing(&asked.request, script), dir);
     let ask = revise::Ask {
         request: &request,
         focus: &asked.focus,

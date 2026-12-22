@@ -3,7 +3,7 @@
 //! (cloud_media's `keep_free`, 15 GB), the scripts left alone longest first. A script that goes has every footage file
 //! the cloud holds deleted here: one the script's own sync keeps on R2 at the same size and time (its ledger), or one
 //! in Edit's originals (`edit-shared.json`). The preview then plays from the cloud (cloud.rs `stream`); work that
-//! needs a file brings it back first (`bring_back`), from the cloud, else from where it came from: its YouTube link, or
+//! needs it brings it back first (`preview_here`), from the cloud, else made again from where it came from: a YouTube link, or
 //! for a Drive case's recording (`drive/NN.ext`) the Drive file its import listed (`drive/manifest.json`), taken only
 //! when it's the file the script was made from (the size listed then or the sync kept, or the hash Edit's originals
 //! name; with none of them it isn't fetched), stopped with the job. What only this Mac has stays.
@@ -14,7 +14,9 @@
 //! else Edit's originals, else YouTube through yt-dlp or Drive, a case's recording by what its import kept), made its
 //! piece, and joined. Each piece must be as long as the part the words were heard on, and end where it did, within
 //! refetch.rs's slack (a quarter second, or half a percent): a compilation's Drive video has no size or hash kept, so
-//! its length is how it's told; anything else is refused and the preview isn't put in place.
+//! its length is how it's told; anything else is refused. Footage an archive or the cloud lost comes back the same way
+//! (`come_back`, for archive.rs), but one recording that can't doesn't cost the script its preview: it plays black for as
+//! long as it was, until it comes or a link to the same video takes its place.
 //!
 //! The rounds run a couple of minutes after Edit starts, then every ten. Folders in the scripts' root with no
 //! script.json aren't scripts: one is cleared once nothing can need it (untouched a day, not a script the cloud has,
@@ -28,7 +30,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{archive, cloud, jobs, media, sources, store};
+use super::{archive, cloud, jobs, media, scripting, sources, store};
 use crate::files::now_ms;
 use crate::{diag, App};
 
@@ -137,7 +139,9 @@ pub fn shared(dir: &Path) -> HashMap<String, String> {
 
 /// Work running on it here, or its page open here: the file must not go from under it.
 fn busy(app: &App, id: &str) -> bool {
-    app.script.working(id) || app.script.locks.open_here(id, &app.cloud_projects.timing())
+    app.script.working(id)
+        || app.script.footage.running(id)
+        || app.script.locks.open_here(id, &app.cloud_projects.timing())
 }
 
 /// Leaves an idle script's footage to the cloud: the bytes freed.
@@ -294,6 +298,7 @@ async fn from_drive(
                 .sync
                 .file_key(data, id, name)
                 .map(|kept| kept.size)
+                .or_else(|| archive::away(dir)?.files.get(name).copied())
                 .filter(|size| *size > 0)
         })
         .map(Known::Size)
@@ -407,34 +412,36 @@ pub(crate) async fn remake_preview(app: &Arc<App>, data: &Path, id: &str) -> Res
     Ok(())
 }
 
-/// The script's recordings back on this Mac (from the cloud, else from its YouTube link), then the preview: from the
-/// cloud when `preview` is asked for, made again when the cloud has none (`rebuild` when it was made from the
-/// recordings themselves). Answers what couldn't come back; Err when the preview was to be made again and couldn't.
-pub async fn bring_back(
+/// The script's recordings back on this Mac, from the cloud, else from where they came from: what couldn't come back.
+pub async fn recordings(
     app: &Arc<App>,
     data: &Path,
     id: &str,
     job: Option<&jobs::Job>,
-    preview: bool,
 ) -> Result<Vec<String>, String> {
     let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let script = {
+    let (script, went) = {
         let dir = dir.clone();
-        tokio::task::spawn_blocking(move || store::read(&dir))
+        tokio::task::spawn_blocking(move || (store::read(&dir), archive::away(&dir)))
             .await
             .map_err(|error| error.to_string())?
-            .map_err(|error| error.message)?
     };
+    let script = script.map_err(|error| error.message)?;
     let title = store::text(&script, "title").to_owned();
     let mut missing = Vec::new();
-    // A joined case's recordings, and any other footage the cloud names for it.
+    // The recording itself, as the import kept it (its path as the Mac that imported it wrote it).
+    let original = in_folder(&dir, id, store::text(&script, "originalPath"))
+        .filter(|name| name != "proxy.mp4");
+    // With it a joined case's recordings, and any other footage the cloud names, or did before an archive took it.
     let mut wanted: Vec<String> = app
         .script
         .sync
         .file_names(data, id)
         .into_iter()
         .chain(shared(&dir).into_keys())
+        .chain(went.into_iter().flat_map(|away| away.files.into_keys()))
         .filter(|name| is_footage(name) && name != "proxy.mp4" && !made_from_preview(name))
+        .chain(original.clone())
         .collect();
     wanted.sort();
     wanted.dedup();
@@ -444,7 +451,7 @@ pub async fn bring_back(
         }
         if let Some(job) = job {
             job.check()?;
-            job.stage(&format!("Bringing back {name}"));
+            job.stage("Looking for the recordings");
         }
         if !from_cloud(app, data, id, &dir, &name).await
             && !again_from_drive(app, data, id, &dir, &name, job).await
@@ -453,91 +460,441 @@ pub async fn bring_back(
             missing.push(name);
         }
     }
-    // The recording itself, as the import kept it (its path as the Mac that imported it wrote it). A preview made of
-    // several (`parts`), or of a YouTube video read from Edit's originals, is the recording: it's made again below.
-    let written = store::text(&script, "originalPath").to_owned();
-    let proxy = store::proxy_path(&dir);
-    let inside = in_folder(&dir, id, &written);
-    let disk = PathBuf::from(&written);
-    let mut of_recordings = !store::parts(&script).is_empty()
-        || written.is_empty()
-        || inside.as_deref() == Some("proxy.mp4");
-    let mut recording: Option<PathBuf> = None;
-    if !of_recordings {
-        if disk.is_file() {
-            recording = Some(disk);
-        } else if let Some(name) = inside {
-            let original = dir.join(&name);
-            if let Some(job) = job {
-                job.check()?;
-                job.stage(&format!("Bringing back {title}"));
+    // Nowhere else to be had: from the script's own link.
+    if let Some(name) = original.filter(|name| missing.contains(name)) {
+        if let Some(link) = youtube_link(&script) {
+            let stop = job.map(jobs::Job::flag);
+            match sources::fetch_video_once(app, &link, &dir.join(&name), stop).await {
+                Ok(()) => missing.retain(|one| *one != name),
+                Err(error) => diag::warn(
+                    "script",
+                    &format!(
+                        "{}: {title} can't come back: {error}",
+                        cloud::named(id, &title)
+                    ),
+                ),
             }
-            if original.is_file()
-                || from_cloud(app, data, id, &dir, &name).await
-                || again_from_drive(app, data, id, &dir, &name, job).await
-                || again_from_link(app, data, id, &dir, &name, job).await
-            {
-                recording = Some(original);
-            } else if let Some(link) = youtube_link(&script) {
-                let stop = job.map(jobs::Job::flag);
-                match sources::fetch_video(app, &link, &original, None, stop).await {
-                    Ok(()) => recording = Some(original),
-                    Err(error) => {
-                        diag::warn(
-                            "script",
-                            &format!(
-                                "{}: {title} can't come back: {error}",
-                                cloud::named(id, &title)
-                            ),
-                        );
-                        missing.push(title.clone());
-                    }
-                }
-            } else {
-                missing.push(title.clone());
-            }
-        } else if store::text(&script, "sourceKind") == "youtube" {
-            // A YouTube video whose copy is on another Mac's disk: made again from its link.
-            of_recordings = true;
-        } else {
-            missing.push(title.clone());
-        }
-    }
-    let had = app.script.sync.file_key(data, id, "proxy.mp4").is_some();
-    let in_cloud = had && !archive::archived(data, id);
-    if !proxy.is_file() && in_cloud && preview {
-        cloud::fetch_file(app, data, id, "proxy.mp4").await?;
-    } else if !proxy.is_file() && !in_cloud {
-        if let Some(recording) = recording {
-            if let Some(job) = job {
-                job.stage("Rebuilding the preview");
-            }
-            let partial = making_beside(&proxy);
-            let duration = script
-                .get("durationMs")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let made = async {
-                media::encode_proxy(&recording, &partial, duration, job.map(jobs::Job::flag))
-                    .await?;
-                let length = media::streams(&partial).await?.duration_ms;
-                if duration > 0.0 && differs(length, duration) {
-                    return Err(not_the_same(&title, length, duration));
-                }
-                tokio::fs::rename(&partial, &proxy)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
-            .await;
-            let _ = tokio::fs::remove_file(&partial).await;
-            made?;
-            cloud::forget_purged(data, id, "proxy.mp4");
-        } else if of_recordings && had {
-            rebuild(app, data, id, &dir, &script, job).await?;
-            cloud::forget_purged(data, id, "proxy.mp4");
         }
     }
     Ok(missing)
+}
+
+/// The script's preview on this Mac: as it is here, else from the cloud, else made again from its recordings (one
+/// that's gone playing black: `come_back`), for work that needs the file itself. `must`: work waits on it, so black
+/// stands in at once for what's only held up; a page that only plays it waits for the tries instead. With the cloud's
+/// copy only the preview comes: bringing the recordings first kept a 19-hour case waiting for 20 minutes before the
+/// videos asked for were looked at (Dec 19).
+pub async fn preview_here(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    job: Option<&jobs::Job>,
+    must: bool,
+) -> Result<PathBuf, String> {
+    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let proxy = store::proxy_path(&dir);
+    if proxy.is_file() {
+        return Ok(proxy);
+    }
+    // Who asks at the same time shares one download.
+    let gate = || app.ideas.downloads.gate(&proxy).lock_owned();
+    let fetch = async {
+        let _one = gate().await;
+        cloud::fetch_checked(app, data, id, "proxy.mp4").await
+    };
+    let (in_cloud, named, waiting) = {
+        let (app, data, id, dir) = (
+            Arc::clone(app),
+            data.to_path_buf(),
+            id.to_owned(),
+            dir.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            (
+                !archive::archived(&data, &id) && archive::preview_in_cloud(&app, &data, &id),
+                app.script.sync.file_key(&data, &id, "proxy.mp4").is_some(),
+                archive::archived(&data, &id) || archive::away(&dir).is_some(),
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    };
+    if in_cloud {
+        let fetched = match job {
+            Some(job) => scripting::or_stopped(job, fetch).await?,
+            None => fetch.await,
+        };
+        match fetched {
+            Ok(path) => return Ok(path),
+            Err(problem) if !problem.gone => return Err(problem.message),
+            // The cloud names one it hasn't got: it's made again as an archived one is.
+            Err(_) => archive::preview_lost(&dir)?,
+        }
+    } else if !waiting && !named {
+        // One never in the cloud: made again only when every recording of it is to be had.
+        let remake = async {
+            let _one = gate().await;
+            remake_preview(app, data, id).await
+        };
+        return match job {
+            Some(job) => scripting::or_stopped(job, remake).await?,
+            None => remake.await,
+        }
+        .map(|()| proxy.clone());
+    }
+    archive::wait_back(app, data, id, job, must).await?;
+    if proxy.is_file() {
+        return Ok(proxy.clone());
+    }
+    Err(archive::failure(data, id).unwrap_or_else(|| {
+        format!(
+            "The script's preview isn't on {} or in the cloud.",
+            app.machine
+        )
+    }))
+}
+
+/// One of the recordings a preview is made of: where it is on the preview's clock, and where it comes back from, or why
+/// it can't.
+struct Plan {
+    title: String,
+    start_ms: f64,
+    duration_ms: f64,
+    found: Result<Stretch, String>,
+}
+
+/// What of a script's missing footage (`away`) can come back, back: its recordings, and its preview made of them, with
+/// black where one is gone. Answers what's gone. Err, with nothing changed: nothing came, for trouble that may pass,
+/// and `must` (asked once that's known) doesn't say to go on without waiting.
+///
+/// The preview made before stays in place meanwhile, and what it has already is taken from it: only what's black in it
+/// is fetched. The script is worked on all the while, so it's read again as the preview is put together, under the
+/// preview's own gate (links.rs `join_on` holds it as it adds a recording).
+pub async fn come_back(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    job: &jobs::Job,
+    away: &archive::Away,
+    must: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<archive::Gone>, String> {
+    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let proxy = store::proxy_path(&dir);
+    let _pins = crate::file_pins::pin([&dir]);
+    let fresh = !proxy.is_file()
+        && !{
+            let (app, data, id) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
+            tokio::task::spawn_blocking(move || archive::preview_in_cloud(&app, &data, &id))
+                .await
+                .map_err(|error| error.to_string())?
+        };
+    if fresh {
+        recordings(app, data, id, Some(job)).await?;
+    }
+    if !away.preview || (!fresh && away.gone.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let plans = planned(&dir, &away.links).await?;
+    let script = read_script(&dir).await?;
+    let work = dir.join(".back");
+    let count = plans.len();
+    let mut came: HashMap<String, PathBuf> = HashMap::new();
+    let mut gone: Vec<archive::Gone> = Vec::new();
+    for (step, plan) in plans.iter().enumerate() {
+        let slot = archive::slot(plan.start_ms);
+        if !fresh
+            && !away
+                .gone
+                .iter()
+                .any(|one| archive::slot(one.start_ms) == slot)
+        {
+            continue;
+        }
+        job.check()?;
+        job.stage(&if count > 1 {
+            format!("{} · {} of {count}", plan.title, step + 1)
+        } else {
+            plan.title.clone()
+        });
+        let linked = away.links.contains_key(&slot);
+        let kept = (count == 1 && !linked)
+            .then(|| own_recording(&dir, id, &script))
+            .flatten();
+        let made = one_back(
+            app, data, id, &dir, &work, step, plan, kept, linked, count, job,
+        )
+        .await;
+        job.check()?;
+        match made {
+            Ok(piece) => {
+                came.insert(slot, piece);
+            }
+            Err(why) => gone.push(archive::Gone {
+                title: plan.title.clone(),
+                start_ms: plan.start_ms,
+                duration_ms: plan.duration_ms,
+                why,
+            }),
+        }
+    }
+    if came.is_empty() {
+        if !fresh {
+            return Ok(gone);
+        }
+        if let Some(first) = gone.first() {
+            if gone.iter().all(|one| passing(&one.why)) && !must() {
+                return Err(first.why.clone());
+            }
+        }
+    }
+    let _gate = app.ideas.downloads.gate(&proxy).lock_owned().await;
+    job.check()?;
+    job.stage("Making the preview");
+    // Made meanwhile by a page that only looked (playback/cut.rs): whole, so nothing is gone.
+    if fresh && proxy.is_file() {
+        let _ = tokio::fs::remove_dir_all(&work).await;
+        return Ok(Vec::new());
+    }
+    if !fresh {
+        cloud::fetch_file(app, data, id, "proxy.mp4").await?;
+    }
+    assemble(id, &dir, &work, fresh, &came, &gone, job).await?;
+    cloud::forget_purged(data, id, "proxy.mp4");
+    let given: Vec<(String, String)> = away
+        .links
+        .iter()
+        .filter(|(slot, _)| came.contains_key(*slot))
+        .map(|(slot, url)| (slot.clone(), url.clone()))
+        .collect();
+    if !given.is_empty() {
+        let (app, dir) = (Arc::clone(app), dir.clone());
+        tokio::task::spawn_blocking(move || {
+            app.script
+                .update(&dir, |script| take_links(script, &given), true)
+                .map(|_| ())
+                .map_err(|error| error.message)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+    }
+    // A Drive download left partway carries on from what it has next time.
+    if !gone.iter().any(|one| passing(&one.why)) {
+        let _ = tokio::fs::remove_dir_all(&work).await;
+    }
+    diag::info(
+        "script",
+        &format!(
+            "{}: the preview made again, {} of its {count} recording{} fetched and {} black",
+            cloud::named(id, store::text(&script, "title")),
+            came.len(),
+            if count == 1 { "" } else { "s" },
+            gone.len()
+        ),
+    );
+    Ok(gone)
+}
+
+async fn read_script(dir: &Path) -> Result<Value, String> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || store::read(&dir))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.message)
+}
+
+/// The preview's recordings in order, `links` in place of where they came from.
+async fn planned(
+    dir: &Path,
+    links: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<Plan>, String> {
+    let (dir, links) = (dir.to_path_buf(), links.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut script = store::read(&dir).map_err(|error| error.message)?;
+        take_links(&mut script, &links.into_iter().collect::<Vec<_>>());
+        Ok(plans_of(&script, &dir))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The recording of a script made of one, on this Mac: a file its person imported, or the import's own copy.
+fn own_recording(dir: &Path, id: &str, script: &Value) -> Option<PathBuf> {
+    let written = store::text(script, "originalPath");
+    [
+        in_folder(dir, id, written).map(|name| dir.join(name)),
+        Some(PathBuf::from(written)).filter(|path| path.is_absolute()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|path| *path != store::proxy_path(dir) && path.is_file())
+}
+
+/// One recording fetched and made what the preview takes of it: the whole preview when it's the only one, else its
+/// piece. Refused when it isn't as long as the words were heard on.
+#[allow(clippy::too_many_arguments)]
+async fn one_back(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    dir: &Path,
+    work: &Path,
+    step: usize,
+    plan: &Plan,
+    kept: Option<PathBuf>,
+    linked: bool,
+    count: usize,
+    job: &jobs::Job,
+) -> Result<PathBuf, String> {
+    let file = match kept {
+        Some(file) => file,
+        None => {
+            let stretch = plan.found.as_ref().map_err(Clone::clone)?;
+            // Another link's download never carries on from (or stands in for) the one before it.
+            let again = if linked {
+                work.join("given")
+            } else {
+                work.to_path_buf()
+            };
+            if linked {
+                let _ = tokio::fs::remove_dir_all(&again).await;
+            }
+            fetch_stretch(app, data, id, dir, &again, step, stretch, Some(job)).await?
+        }
+    };
+    let piece = work.join("pieces").join(format!("{step:02}.mp4"));
+    let made = async {
+        let streams = media::streams(&file).await?;
+        job.check()?;
+        if count == 1 {
+            if let Some(parent) = piece.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            media::encode_proxy(&file, &piece, plan.duration_ms, Some(job.flag())).await?;
+        } else {
+            media::encode_piece(&file, &piece, &streams, Some(job.flag())).await?;
+        }
+        let length = media::streams(&piece).await?.duration_ms;
+        if plan.duration_ms > 0.0 && differs(length, plan.duration_ms) {
+            return Err(not_the_same(&plan.title, length, plan.duration_ms));
+        }
+        Ok(piece)
+    }
+    .await;
+    if file.starts_with(work) {
+        let _ = tokio::fs::remove_file(&file).await;
+    }
+    made
+}
+
+/// The preview put together and in place: what `came`, black for what's `gone`, and the rest as the one in place has it.
+#[allow(clippy::too_many_arguments)]
+async fn assemble(
+    id: &str,
+    dir: &Path,
+    work: &Path,
+    fresh: bool,
+    came: &HashMap<String, PathBuf>,
+    gone: &[archive::Gone],
+    job: &jobs::Job,
+) -> Result<(), String> {
+    let proxy = store::proxy_path(dir);
+    // As the script is now: a recording added meanwhile is in the preview in place.
+    let plans = planned(dir, &std::collections::BTreeMap::new()).await?;
+    let stop = || Some(job.flag());
+    let mut pieces = Vec::new();
+    let mut total = 0.0;
+    for (step, plan) in plans.iter().enumerate() {
+        job.check()?;
+        let slot = archive::slot(plan.start_ms);
+        total += plan.duration_ms;
+        if let Some(piece) = came.get(&slot) {
+            pieces.push(piece.clone());
+            continue;
+        }
+        let piece = work.join("pieces").join(format!("rest-{step:02}.mp4"));
+        if fresh || gone.iter().any(|one| archive::slot(one.start_ms) == slot) {
+            media::black_piece(&piece, plan.duration_ms, stop()).await?;
+        } else {
+            media::cut_piece(&proxy, &piece, plan.start_ms, plan.duration_ms, stop()).await?;
+        }
+        pieces.push(piece);
+    }
+    let partial = making_beside(&proxy);
+    let made = async {
+        match pieces.as_slice() {
+            [] => return Err("The script has no recording.".to_owned()),
+            [one] => tokio::fs::rename(one, &partial)
+                .await
+                .map_err(|error| error.to_string())?,
+            _ => media::join_pieces(&pieces, &partial, total, stop()).await?,
+        }
+        let length = media::streams(&partial).await?.duration_ms;
+        if differs(length, total) {
+            return Err(format!(
+                "the preview came out {:.1} s long, not {:.1} s",
+                length / 1000.0,
+                total / 1000.0
+            ));
+        }
+        tokio::fs::rename(&partial, &proxy)
+            .await
+            .map_err(|error| error.to_string())
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&partial).await;
+    made.map_err(|why| {
+        diag::warn(
+            "script",
+            &format!("{}: its preview wasn't made: {why}", cloud::named(id, "")),
+        );
+        why
+    })
+}
+
+/// Links given for a script's recordings (each by where it starts) written where its own were, so whatever reads them
+/// next (an edit, the Google Doc, another fetch) goes to the video that's there.
+fn take_links(script: &mut Value, given: &[(String, String)]) {
+    if given.is_empty() {
+        return;
+    }
+    let whole = store::parts(script).is_empty();
+    if whole && store::text(script, "sourceKind") == "youtube" {
+        if let Some((_, url)) = given.iter().find(|(slot, _)| slot == "0") {
+            store::object(script).insert("sourceUrl".to_owned(), serde_json::json!(url));
+        }
+        return;
+    }
+    let title = store::text(script, "title").to_owned();
+    let duration = script
+        .get("durationMs")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!(0));
+    // `sourceUrl` is the case's folder or its list of videos, which stays: the one recording is a part of its own.
+    let mut parts = if whole {
+        vec![
+            serde_json::json!({"title": title, "startMs": 0, "durationMs": duration, "audio": false}),
+        ]
+    } else {
+        store::parts(script).to_vec()
+    };
+    let mut took = false;
+    for part in &mut parts {
+        let start = part.get("startMs").and_then(Value::as_f64).unwrap_or(0.0);
+        let Some((_, url)) = given.iter().find(|(slot, _)| *slot == archive::slot(start)) else {
+            continue;
+        };
+        let fields = store::object(part);
+        fields.insert("url".to_owned(), serde_json::json!(url));
+        // Edit's original of the file before it.
+        fields.remove("mediaSource");
+        fields.remove("originalKey");
+        took = true;
+    }
+    if took {
+        store::object(script).insert("parts".to_owned(), Value::Array(parts));
+    }
 }
 
 /// A path a script's body names (its `originalPath`, as the Mac that imported it wrote it), as a path inside this
@@ -584,6 +941,23 @@ const SETTLED: [&str; 7] = [
 /// Whether a restore's failure is one a retry by itself won't change (archive.rs doesn't try it again unasked).
 pub fn settled(why: &str) -> bool {
     SETTLED.iter().any(|said| why.contains(said))
+}
+
+/// Whether it's trouble that may pass soon (the line, a busy site or encoder, a full disk), so what it stopped is on
+/// its way rather than gone.
+pub fn passing(why: &str) -> bool {
+    use crate::failure::{kind_of, Failure, Kind};
+    !settled(why)
+        && matches!(
+            kind_of(&Failure::new(why)),
+            Kind::Passing | Kind::Quota | Kind::Limit | Kind::Encoder | Kind::Room
+        )
+}
+
+/// Whether the person may have put it right (shared the file since), so trying it again now is worth offering.
+pub fn persons(why: &str) -> bool {
+    use crate::failure::{kind_of, Failure, Kind};
+    !settled(why) && matches!(kind_of(&Failure::new(why)), Kind::Person | Kind::Signin)
 }
 
 fn not_the_same(title: &str, got_ms: f64, want_ms: f64) -> String {
@@ -668,6 +1042,14 @@ fn listed<'a>(kept: Option<&'a Value>, field: &str) -> &'a [Value] {
 /// (the case's `drive/manifest.json`, the compilation's `compilation/videos.json`). Err: one Edit can't fetch again,
 /// or can't check once it has.
 pub fn stretches(script: &Value, dir: &Path) -> Result<Vec<Stretch>, String> {
+    plans_of(script, dir)
+        .into_iter()
+        .map(|plan| plan.found)
+        .collect()
+}
+
+/// `stretches`, each told on its own, whether or not it can be fetched again.
+fn plans_of(script: &Value, dir: &Path) -> Vec<Plan> {
     let kind = store::text(script, "sourceKind");
     let manifest = read_json(&dir.join("drive").join("manifest.json"));
     let videos = read_json(&dir.join("compilation").join("videos.json"));
@@ -748,21 +1130,32 @@ pub fn stretches(script: &Value, dir: &Path) -> Result<Vec<Stretch>, String> {
     found
         .into_iter()
         .map(|(title, url, start_ms, duration_ms)| {
-            let url = url
-                .filter(|url| !url.trim().is_empty())
-                .ok_or_else(|| format!("{title} has no link to fetch it again from"))?;
-            if duration_ms <= 0.0 {
-                return Err(format!("{title} has no length to check it by"));
-            }
-            let origin = origin_of(kind, url.trim(), manifest.as_ref(), videos.as_ref())
-                .ok_or_else(|| format!("{title} came from {url}, which Edit can't fetch again"))?;
-            Ok(Stretch {
+            let found = || {
+                let url = url
+                    .filter(|url| !url.trim().is_empty())
+                    .ok_or_else(|| format!("{title} has no link to fetch it again from"))?;
+                if duration_ms <= 0.0 {
+                    return Err(format!("{title} has no length to check it by"));
+                }
+                let origin = origin_of(kind, url.trim(), manifest.as_ref(), videos.as_ref())
+                    .ok_or_else(|| {
+                        format!("{title} came from {url}, which Edit can't fetch again")
+                    })?;
+                Ok(Stretch {
+                    title: title.clone(),
+                    url,
+                    origin,
+                    start_ms,
+                    duration_ms,
+                })
+            };
+            let found = found();
+            Plan {
                 title,
-                url,
-                origin,
                 start_ms,
                 duration_ms,
-            })
+                found,
+            }
         })
         .collect()
 }
@@ -917,7 +1310,7 @@ async fn fetch_stretch(
                     return Ok(dest);
                 }
             }
-            sources::fetch_video(app, &stretch.url, &dest, None, stop)
+            sources::fetch_video_once(app, &stretch.url, &dest, stop)
                 .await
                 .map_err(|why| format!("{title} didn't come back from YouTube: {why}"))?;
             Ok(dest)

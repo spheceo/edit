@@ -2008,7 +2008,8 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
         .contains("Jane Doe"));
     until("the job ends", || !client.app.script.jobs.running(id)).await;
 
-    // Completing the transcription needs the footage: it says so when there's none here or in the cloud.
+    // Completing the transcription needs the footage: with none here or in the cloud it's fetched again from its video,
+    // and why it can't be is said.
     let started = client
         .post(
             &format!("/api/script/scripts/{id}/complete-transcription"),
@@ -2023,7 +2024,10 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
         .await
         .json();
     assert!(
-        status["error"].as_str().unwrap().contains("proxy.mp4"),
+        status["error"]
+            .as_str()
+            .unwrap()
+            .contains("didn't come back from YouTube"),
         "{status}"
     );
 }

@@ -7,12 +7,13 @@ import { ChatDock } from "../components/ChatDock";
 import { useUntaughtLane } from "../components/Untaught";
 import { addQuote, inlineQuote, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
 import { scriptEntries } from "./chat/editor-entries";
-import { buildStatus, completeTranscription, correctWord, editProject, footageOnly, footageUploader, getChat, getResearch, getScript, importReuses, message, previewSrc, resetScript, resolveProposals, restoreVersion, resumeImport, retrySpeakers, saveClips, setHeading, startBuild, startEdit, startRevision, stopJob, uploadsOf } from "./api";
+import { bringScriptFootage, buildStatus, completeTranscription, correctWord, editProject, footageOnly, footageUploader, getChat, getResearch, getScript, importReuses, message, previewSrc, resetScript, resolveProposals, restoreVersion, resumeImport, retrySpeakers, saveClips, setHeading, startBuild, startEdit, startRevision, stopJob, uploadsOf } from "./api";
 import type { ChatFile } from "../lib/chatFiles";
 import { navigate } from "../lib/route";
-import { breathe, clock, insertAt, isCutIn, keptMs, markedQuote, purposes, splitClip } from "./clips";
+import { breathe, clock, insertAt, isCutIn, keptMs, markedQuote, missingFootage, purposes, splitClip } from "./clips";
 import { Avatar } from "./avatar";
 import { StatusChips } from "../components/MemoryChip";
+import { ComingCloud } from "../components/FootageReady";
 import { MissingCloud } from "../components/MissingCloud";
 import { ProblemView } from "../components/ProblemView";
 import { UpdateButton } from "./update";
@@ -28,7 +29,7 @@ import { Timeline } from "./timeline";
 import { type Picked, ResearchList, Transcript, useSpeakers } from "./transcript";
 import type { BuildStatus, ChatTurn, Clip, Highlight, Research, Script } from "./types";
 import { FOOTAGE_SHORTCUTS, Shortcuts } from "./shortcuts";
-import { bandsOf, ReviewButton, ReviewDialog, useReview, ArchivedBanner } from "./review";
+import { bandsOf, ReviewButton, ReviewDialog, useReview } from "./review";
 import { Icon, Menu } from "./ui";
 import { MOD, SHIFT_MOD, THE_MACHINE } from "../lib/platform";
 
@@ -185,10 +186,15 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
   const [resolving, setResolving] = useState(false);
   const split = useSplit();
 
-  // The footage's length in the address: a reused case joined onto it is a new file at the same path.
+  // The footage's length in the address: a reused case joined onto it is a new file at the same path. So is one a
+  // missing recording came back into, so what's missing is in it too.
   // Played from this Mac or straight from the cloud, never waiting on a download (stream.rs).
   // Its words came before its footage (another computer is still sending it): nothing to play yet, and said so.
-  const src = !script.footageComing && (script.proxyPath || (script.importStatus ?? script.status) === "ready") ? previewSrc(script.id, script.durationMs) : "";
+  // Its archived footage still coming back, with no preview yet: the same.
+  const { archive } = script;
+  const unseen = script.footageComing || archive?.preview === false;
+  const missing = useMemo(() => missingFootage(archive, clips), [archive, clips]);
+  const src = !unseen && (script.proxyPath || (script.importStatus ?? script.status) === "ready") ? previewSrc(script.id, [script.durationMs, ...(archive?.missing ?? []).map((one) => one.id)].join("-")) : "";
   // One playhead per player, made together, so a reload of the code keeps them paired.
   const [{ player, playhead }] = useState(() => {
     const playhead = new Playhead();
@@ -214,12 +220,11 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
   const speakers = useSpeakers(script.words, script.speakers);
   const labels = useMemo(() => purposes(script), [script]);
   const cueCount = clips.filter(isCutIn).length;
-  // Claude (or a restore) is at work; an archived script is read-only as well.
+  // Claude is at work.
   const working = started !== null;
   // A channel's script writes only from what the channel was taught (the server's formats.ts `taught`): until then it waits to be told.
   const untaught = useUntaughtLane(script.channel ?? null, "script", working);
-  const archived = !!script.archive;
-  const busy = working || archived || resolving;
+  const busy = working || resolving;
   const unfinishedSpeakers = !!(script.speakerCheck && (script.speakerCheck.failed.length || script.speakerCheck.needsApply))
     || !!script.notes?.some((text) => text.startsWith("Who says each line couldn't be read"));
 
@@ -607,6 +612,13 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
     } finally { setResolving(false); }
   };
 
+  /** What's missing tried again now, or from the links given, and the script read again so the cloud says so at once. */
+  const footageAgain = async (links?: Record<string, string>) => {
+    await bringScriptFootage(script.id, links);
+    const fresh = await getScript(script.id);
+    if (!pending.current) onChange(fresh);
+  };
+
   const copy = async () => {
     const text = scriptText(script);
     try {
@@ -687,6 +699,17 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
               }}
             />
           )}
+          {/* Archived footage coming back behind the script, and what couldn't: nothing waits on it (the server's script/archive.rs). */}
+          {missing.length > 0 ? (
+            <MissingCloud
+              items={missing}
+              whole="script"
+              onRetry={() => footageAgain().catch((cause: unknown) => setError(message(cause)))}
+              onLink={(item, url) => footageAgain({ [item.path ?? ""]: url })}
+            />
+          ) : archive?.coming ? (
+            <ComingCloud title="Bringing the footage back" line={archive.doing ?? "Looking for it"} share="unknown" />
+          ) : null}
           <ViewTabs view={view} onChange={(next) => (setExpanded(false), setView(next))} />
           <button type="button" className="icon-tool" aria-label="Undo" title={`Undo (${MOD}Z)`} disabled={!past.current.length || busy} onClick={undo}>
             <Icon name="undo" />
@@ -720,7 +743,6 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
           <Shortcuts groups={FOOTAGE_SHORTCUTS} open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
         </div>
       </header>
-      <ArchivedBanner script={script} working={working} onJob={(job) => follow(job.startedAt)} onProblem={setError} />
       {error && (
         <div className="notice">
           {/* Said plainly (problems.ts): the original words are the log's. */}
@@ -786,7 +808,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
             expanded={expanded}
             onExpand={view === "video" ? setExpanded : undefined}
             onVideo={onVideo}
-            empty={script.footageComing ? "The footage is still on its way." : undefined}
+            empty={script.footageComing ? "The footage is still on its way." : unseen ? (archive?.coming ? "The footage is coming back." : "The footage isn't back yet. Edit keeps trying.") : undefined}
           />
           <section className="panel bin" aria-label="Media">
             <header className="panel-head">
@@ -918,7 +940,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
                   onValueChange: setNote,
                   // A first build takes notes or none; while one runs, an empty box is Stop, never a second build queued.
                   allowEmpty: !cueCount && untaught === null && !working,
-                  disabled: archived || resolving || !ready,
+                  disabled: resolving || !ready,
                   hint: !ready ? "Transcribe the footage first" : undefined,
                   thinking: working ? stage || undefined : undefined,
                   label: "Claude",
@@ -930,15 +952,11 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
                       onAnswer={(accept) => void resetScript(script.id, accept).then((fresh) => { remember(shown.current); onChange(fresh); setClips(fresh.clips); shown.current = fresh.clips; revision.current = fresh.revision; void getChat(script.id).then(setChat, () => {}); }, (cause) => setError(message(cause)))}
                     />
                   ) : undefined,
-                  placeholder: archived
-                    ? script.archive?.failure
-                      ? "The footage couldn't come back"
-                      : "The footage is coming back"
-                    : cueCount && markedCount > 0
-                      ? markedCount === 1
-                        ? "What should we do with this clip?"
-                        : `What should we do with these ${markedCount} clips?`
-                      : quoted
+                  placeholder: cueCount && markedCount > 0
+                    ? markedCount === 1
+                      ? "What should we do with this clip?"
+                      : `What should we do with these ${markedCount} clips?`
+                    : quoted
                       ? "What should we do with this passage?"
                       : cueCount
                         ? "Ask for a change, or click clips first and say what to do with them…"

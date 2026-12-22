@@ -828,34 +828,12 @@ async fn add_all(
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    // Joining onto the preview needs the file itself: back from the cloud first when it was left there, as the Bun
-    // server's links.ts did. The port only said so, and a script whose footage the room rule had left to the cloud
-    // (it plays from there, open or not) couldn't be added to at all (JJ, Dec 18). Only the preview comes back: the
-    // join reads nothing else, and bringing back the script's recordings first kept JJ's 19-hour case at "Bringing
-    // the footage back" for 20 minutes on a Mac with 18 GB free before the videos asked for were looked at (Dec 19).
-    // The recordings are fetched only when the cloud has no preview to give and it has to be made again from them.
-    let proxy = store::proxy_path(dir);
-    if !proxy.is_file() {
+    // Joining onto the preview needs the file itself: back first when it was left to the cloud (it plays from there,
+    // open or not: JJ, Dec 18), or made again when the cloud has none.
+    if !store::proxy_path(dir).is_file() {
         job.stage("Bringing the preview back to add to it");
-        let data = super::data_of(app);
-        let fetched =
-            scripting::or_stopped(job, super::cloud::fetch_file(app, &data, id, "proxy.mp4"))
-                .await?;
-        if let Err(error) = fetched {
-            diag::info(
-                "script",
-                &format!("{id}: the preview isn't in the cloud ({error}): making it again from the recordings"),
-            );
-            job.stage("Bringing the footage back to add to it");
-            super::storage::bring_back(app, &data, id, Some(job), true).await?;
-        }
+        super::storage::preview_here(app, &super::data_of(app), id, Some(job), true).await?;
         job.check()?;
-    }
-    if !proxy.is_file() {
-        return Err(format!(
-            "The script's preview isn't on {} or in the cloud. Restore the footage first.",
-            app.machine
-        ));
     }
     let names = if wanted.iter().any(|piece| piece.exact) {
         let found = Some(super::research::shown(dir)).filter(|found| !found.is_null());
@@ -938,8 +916,11 @@ async fn join_on(
     ready: &[Ready],
     names: &[String],
 ) -> Result<Vec<String>, String> {
-    let before = store::read(dir).map_err(|error| error.message)?;
+    // Footage coming back into the preview (storage.rs `come_back`) waits for this, and this for it.
     let proxy = store::proxy_path(dir);
+    let gate = app.ideas.downloads.gate(&proxy).lock_owned();
+    let _preview = scripting::or_stopped(job, gate).await?;
+    let before = store::read(dir).map_err(|error| error.message)?;
     let what = match ready {
         [one] => format!("“{}”", one.title),
         _ => format!("{} recordings", ready.len()),

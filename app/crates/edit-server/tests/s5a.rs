@@ -3445,7 +3445,7 @@ async fn a_drive_cases_recordings_come_back_from_drive() {
     .unwrap();
     std::fs::write(dir.join("proxy.mp4"), b"preview").unwrap();
 
-    let missing = edit_server::script::storage::bring_back(&app, &data, id, None, false)
+    let missing = edit_server::script::storage::recordings(&app, &data, id, None)
         .await
         .unwrap();
     // The first is back, byte for byte, and the third by its hash; the second isn't put in its place, and the fourth
@@ -3733,33 +3733,146 @@ async fn a_compilations_preview_is_made_again_from_youtube_and_drive() {
     let data = edit_server::script::data_of(&app);
     let two_ms = edit_engine::media::probe(&two).unwrap().duration * 1000.0;
 
-    // Drive's file at the link isn't the one the words were heard on now: nothing is put in place.
+    // Drive's file at the link isn't the one the words were heard on now: it isn't put in, and its part plays black for
+    // as long as it was, the rest as it was.
     let id = "0123abcd-0000-4000-8000-00000000c0a1";
     let dir = archived_compilation(&app, &world, id, &one, &longer, two_ms);
-    let refused = edit_server::script::storage::bring_back(&app, &data, id, None, false)
-        .await
-        .unwrap_err();
-    assert!(refused.contains("Two came back"), "{refused}");
-    assert!(!dir.join("proxy.mp4").exists());
-
-    // As it was: both fetched, each made its piece, and joined as long as the script's parts.
-    world.lock().unwrap().drive.insert(
-        "1AbCdEfGhIjKlMnOp".into(),
-        ("two.mp4".into(), std::fs::read(&two).unwrap()),
-    );
-    let _ = std::fs::remove_dir_all(dir.join(".again"));
-    let missing = edit_server::script::storage::bring_back(&app, &data, id, None, false)
+    let one_ms = edit_engine::media::probe(&one).unwrap().duration * 1000.0;
+    let proxy = edit_server::script::storage::preview_here(&app, &data, id, None, true)
         .await
         .unwrap();
-    assert!(missing.is_empty(), "{missing:?}");
-    let preview = edit_engine::media::probe(&dir.join("proxy.mp4")).unwrap();
-    let want = edit_engine::media::probe(&one).unwrap().duration + two_ms / 1000.0;
+    let whole = (one_ms + two_ms) / 1000.0;
+    let length = |path: &std::path::Path| edit_engine::media::probe(path).unwrap().duration;
+    assert!((length(&proxy) - whole).abs() < 0.3, "{}", length(&proxy));
+    assert!(brightness(&proxy, 1.0) > 40.0);
+    assert!(brightness(&proxy, one_ms / 1000.0 + 1.5) < 20.0);
+    let shown = client
+        .get(&format!("/api/script/scripts/{id}"))
+        .await
+        .json();
+    let archive = &shown["archive"];
+    assert_eq!(archive["archived"], json!(false), "{shown}");
+    assert_eq!(archive["missing"].as_array().unwrap().len(), 1, "{archive}");
+    let gone = &archive["missing"][0];
+    assert_eq!(gone["title"], json!("Two"));
     assert!(
-        (preview.duration - want).abs() < 0.3,
-        "{} vs {want}",
-        preview.duration
+        gone["why"].as_str().unwrap().contains("Two came back"),
+        "{gone}"
     );
-    assert!(!dir.join(".again").exists());
+    let slot = gone["id"].as_str().unwrap().to_owned();
+
+    // Neither a link Edit can't fetch nor one to another video takes its place.
+    let give = |url: &str| json!({ "links": { slot.clone(): url } });
+    let restore = format!("/api/script/scripts/{id}/restore");
+    let refused = client
+        .post(&restore, give("https://example.com/two.mp4"))
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    world.lock().unwrap().drive.insert(
+        "1AnotherCopyOfTwo".into(),
+        ("again.mp4".into(), std::fs::read(&longer).unwrap()),
+    );
+    let link = "https://drive.google.com/file/d/1AnotherCopyOfTwo/view";
+    let settle = || async {
+        until_within("the try to end", Duration::from_secs(120), || {
+            !app.script.footage.running(id)
+        })
+        .await;
+    };
+    assert!(client.post(&restore, give(link)).await.status.is_success());
+    settle().await;
+    assert!(brightness(&proxy, one_ms / 1000.0 + 1.5) < 20.0);
+
+    // One to the same video does: only it is fetched, the rest kept from the preview, and the script names it from now on.
+    world.lock().unwrap().drive.insert(
+        "1AnotherCopyOfTwo".into(),
+        ("again.mp4".into(), std::fs::read(&two).unwrap()),
+    );
+    fake_ytdlp(&app, &made.path().join("nothing.mp4"));
+    assert!(client.post(&restore, give(link)).await.status.is_success());
+    settle().await;
+    assert!((length(&proxy) - whole).abs() < 0.3, "{}", length(&proxy));
+    assert!(brightness(&proxy, 1.0) > 40.0);
+    assert!(brightness(&proxy, one_ms / 1000.0 + 1.5) > 40.0);
+    let shown = client
+        .get(&format!("/api/script/scripts/{id}"))
+        .await
+        .json();
+    assert!(shown["archive"].is_null(), "{shown}");
+    assert_eq!(shown["parts"][1]["url"], json!(link));
+    assert!(!dir.join(".back").exists());
+}
+
+/// How bright the picture is at `at` seconds, 0 to 255.
+fn brightness(path: &std::path::Path, at: f64) -> f64 {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", &at.to_string(), "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", "scale=8:8,format=gray", "-f"])
+        .args(["rawvideo", "pipe:1"])
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(out.len(), 64, "no picture at {at} s of {}", path.display());
+    out.iter().map(|one| f64::from(*one)).sum::<f64>() / 64.0
+}
+
+/// With no way to reach where the footage came from, the preview waits rather than going black, the script is worked on
+/// and synced meanwhile, and work that needs the preview goes on without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archived_scripts_work_never_waits_for_footage_that_cant_come() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let made = tempfile::tempdir().unwrap();
+    let one = video(made.path(), "one.mp4", 2, 30);
+    let one_ms = edit_engine::media::probe(&one).unwrap().duration * 1000.0;
+    let data = edit_server::script::data_of(&app);
+    let id = "0123abcd-0000-4000-8000-00000000c0a4";
+    let dir = archived_compilation(&app, &world, id, &one, &one, one_ms);
+    let bin = app.store.home().join("bin").join("yt-dlp");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\necho 'ERROR: Unable to download webpage: connection reset by peer' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let mut script: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("script.json")).unwrap()).unwrap();
+    script["parts"][1]["url"] = json!("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    std::fs::write(
+        dir.join("script.json"),
+        serde_json::to_vec(&script).unwrap(),
+    )
+    .unwrap();
+
+    let why = edit_server::script::storage::preview_here(&app, &data, id, None, false)
+        .await
+        .unwrap_err();
+    assert!(!dir.join("proxy.mp4").exists(), "{why}");
+    assert!(!edit_server::script::archive::archived(&data, id));
+    assert!(!app.script.working(id));
+    let gone = edit_server::script::archive::gone(&data, id);
+    assert_eq!(
+        gone.get("proxy.mp4").map(String::as_str),
+        Some(format!("{SCRIPT_KEYS}scripts/{id}/files/u-1/proxy.mp4").as_str())
+    );
+
+    let proxy = edit_server::script::storage::preview_here(&app, &data, id, None, true)
+        .await
+        .unwrap();
+    let length = edit_engine::media::probe(&proxy).unwrap().duration * 1000.0;
+    assert!((length - one_ms * 2.0).abs() < 300.0, "{length}");
+    assert!(brightness(&proxy, 1.0) < 20.0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3813,7 +3926,7 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
         .get(&format!("/api/script/scripts/{id}"))
         .await
         .json();
-    assert_eq!(shown["archive"]["restoring"], json!(false), "{shown}");
+    assert_eq!(shown["archive"]["coming"], json!(false), "{shown}");
     world.lock().unwrap().locks.insert(
         format!("{LOCK_PREFIX}{held}"),
         Lock {
@@ -3839,7 +3952,7 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
                 && args["scriptId"] == json!(id)
                 && args["back"] == json!(true)
         });
-        if dir.join("proxy.mp4").is_file() && told {
+        if dir.join("proxy.mp4").is_file() && told && !app.script.footage.running(id) {
             break;
         }
         assert!(
@@ -3864,7 +3977,7 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(!theirs.join("proxy.mp4").exists());
-    assert!(!theirs.join(".again").exists());
+    assert!(!theirs.join(".back").exists());
     assert!(!world
         .lock()
         .unwrap()
@@ -3958,10 +4071,9 @@ async fn a_sweeps_archive_takes_here_only_what_the_cloud_lost_and_one_video_come
     );
 
     // The one video comes back from its link, and the preview is made from it.
-    let missing = edit_server::script::storage::bring_back(&app, &data, id, None, false)
+    edit_server::script::storage::preview_here(&app, &data, id, None, true)
         .await
         .unwrap();
-    assert!(missing.is_empty(), "{missing:?}");
     assert_eq!(
         std::fs::read(dir.join("compilation").join("00.mp4")).unwrap(),
         std::fs::read(&one).unwrap()
@@ -3972,14 +4084,13 @@ async fn a_sweeps_archive_takes_here_only_what_the_cloud_lost_and_one_video_come
         "{}",
         preview.duration
     );
+    assert!(edit_server::script::archive::away(&dir).is_none());
 
-    // Going on without it: the cloud hears it's back, and what the archive deleted is gone, by its dead key, so the
-    // next push names it no more.
+    // Tried by the person: the archive comes off whatever comes of it. The cloud hears so, and what the archive deleted
+    // is gone, by its dead key, so the next push names it no more.
+    world.lock().unwrap().drive.clear();
     let answer = client
-        .post(
-            &format!("/api/script/scripts/{left}/restore"),
-            json!({ "leave": true }),
-        )
+        .post(&format!("/api/script/scripts/{left}/restore"), json!({}))
         .await;
     assert!(answer.status.is_success(), "{}", answer.text());
     let gone = edit_server::script::archive::gone(&data, left);

@@ -94,6 +94,10 @@ pub struct ScriptMode {
     pub locks: locks::Locks,
     pub sync: cloud::Sync,
     pub jobs: jobs::Jobs,
+    /// Footage coming back behind the scripts (archive.rs): never `working`, so a script is worked on meanwhile.
+    pub footage: jobs::Jobs,
+    /// How many jobs need a script's preview now (archive.rs `wait_back`).
+    pub(crate) footage_wanted: Mutex<HashMap<String, usize>>,
     saves: Mutex<HashMap<PathBuf, std::sync::Weak<SaveLock>>>,
     exact: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub imports: imports::Imports,
@@ -116,6 +120,8 @@ impl ScriptMode {
             locks: locks::Locks::default(),
             sync: cloud::Sync::default(),
             jobs: jobs::Jobs::default(),
+            footage: jobs::Jobs::behind(),
+            footage_wanted: Mutex::default(),
             saves: Mutex::default(),
             exact: Mutex::default(),
             imports: imports::Imports::default(),
@@ -332,15 +338,15 @@ impl ScriptMode {
         let import_status = script.get("status").cloned().unwrap_or(Value::Null);
         let proxy = store::proxy_path(&dir);
         let proxy_here = proxy.is_file();
-        let archived = archive::state(app, data, &id);
+        let away = archive::state(app, data, &id, &dir);
         let ready = import_status == json!("ready");
         let coming = !proxy_here
             && ready
-            && archived.is_none()
+            && away.is_none()
             && self.sync.rev_of(data, &id).is_some()
             && self.sync.file_key(data, &id, "proxy.mp4").is_none();
         let preview_up =
-            (proxy_here && archived.is_none() && !self.sync.same_as_here(data, &id, "proxy.mp4"))
+            (proxy_here && away.is_none() && !self.sync.same_as_here(data, &id, "proxy.mp4"))
                 .then(|| preview_line(&self.sync.footage_state(data, &id, "proxy.mp4"), now_ms()));
         let share = self.share_state(&id);
         let fields = store::object(&mut script);
@@ -357,8 +363,8 @@ impl ScriptMode {
         if let Some(check) = work::speaker_check(&dir) {
             fields.insert("speakerCheck".to_owned(), check);
         }
-        if let Some(archived) = archived {
-            fields.insert("archive".to_owned(), archived);
+        if let Some(away) = away {
+            fields.insert("archive".to_owned(), away);
         }
         if coming {
             fields.insert("footageComing".to_owned(), json!(true));

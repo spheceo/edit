@@ -73,6 +73,8 @@ pub type Outcome = Result<(String, f64), String>;
 
 struct Running {
     data: PathBuf,
+    /// Whether its state is kept beside the script (`Jobs::behind` keeps none).
+    kept: bool,
     status: Value,
     recovery: Option<Value>,
     title: String,
@@ -90,7 +92,9 @@ impl Running {
         // A restart before the task has unwound must not revive a cancelled job.
         let mut stopped = interrupted(&self.status);
         store::object(&mut stopped).insert("error".into(), json!(STOPPED));
-        keep(&self.data, id, &stopped);
+        if self.kept {
+            keep(&self.data, id, &stopped);
+        }
         self.stopped.notify_waiters();
         store::object(&mut self.status).insert("stage".into(), json!("Stopping…"));
         Ok(())
@@ -209,6 +213,9 @@ pub struct Jobs {
     pub(super) owner: std::sync::OnceLock<std::sync::Weak<crate::App>>,
     jobs: Arc<Mutex<HashMap<String, Running>>>,
     ended: Mutex<Vec<Ended>>,
+    /// Work behind a script someone goes on working on (its footage coming back, archive.rs): nothing of it is kept in
+    /// `build.json`, which is Claude's, and its end notifies nobody.
+    behind: bool,
 }
 
 fn file(data: &Path, id: &str) -> Option<PathBuf> {
@@ -264,6 +271,14 @@ fn stage_in(jobs: &Mutex<HashMap<String, Running>>, id: &str, text: &str) {
 }
 
 impl Jobs {
+    /// Jobs that run behind a script rather than on it.
+    pub fn behind() -> Self {
+        Self {
+            behind: true,
+            ..Self::default()
+        }
+    }
+
     /// The latest job of a script, running or finished: this run's, else the one kept on disk.
     pub fn status(&self, data: &Path, id: &str) -> Option<Value> {
         if let Some(job) = self.jobs.lock().get(id) {
@@ -447,11 +462,14 @@ impl Jobs {
             if let Some(recovery) = &recovery {
                 store::object(&mut saved).insert("resume".into(), recovery.clone());
             }
-            keep(data, id, &saved);
+            if !self.behind {
+                keep(data, id, &saved);
+            }
             all.insert(
                 id.to_owned(),
                 Running {
                     data: data.to_path_buf(),
+                    kept: !self.behind,
                     status: status.clone(),
                     recovery,
                     title: title.to_owned(),
@@ -507,7 +525,9 @@ impl Jobs {
                     fields.insert("running".to_owned(), json!(false));
                     fields.insert("finishedAt".to_owned(), json!(now_ms()));
                     // Commit the end before a queued job can replace its start record.
-                    keep(&data, &id, &job.status);
+                    if job.kept {
+                        keep(&data, &id, &job.status);
+                    }
                 }
                 outcome
             };
@@ -560,7 +580,6 @@ fn completion(
         "reuse" => "Reused cases are in",
         "find" => "Clips are found",
         "learn" => "Feedback is learnt",
-        "restore" => "Footage is back",
         _ => return None,
     };
     let (heading, detail) = match outcome {

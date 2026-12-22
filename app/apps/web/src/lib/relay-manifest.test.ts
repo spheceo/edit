@@ -1,5 +1,5 @@
 // Edit's manifest for accounts.spheceo.com (apps/relay/src/manifest.ts), against the
-// rules of accounts' contract v2 (code/accounts/docs/plan.md, "Contract v2").
+// rules of accounts' contract v2 (code/accounts/docs/contract.md, "Contract v2").
 
 import * as fs from "node:fs";
 import { describe, expect, it } from "vitest";

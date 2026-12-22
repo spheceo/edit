@@ -6,6 +6,7 @@
 
 import { api } from "./api";
 import { selected } from "./devices";
+import { copyText } from "./diagnostics";
 import { useEditor } from "./store";
 import { FILE_MANAGER } from "./platform";
 
@@ -48,6 +49,36 @@ export async function pngOf(picture: Blob): Promise<Blob> {
   canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
   bitmap.close();
   return new Promise((resolve, reject) => canvas.toBlob((png) => (png === null ? reject(new Error("the picture couldn't be made")) : resolve(png)), "image/png"));
+}
+
+/**
+ * Text that's still being made (a link the server answers with) onto the
+ * clipboard: given to it as a promise inside the click, as Safari and Edit's
+ * window on a Mac refuse a copy made after a wait. Answers the text and
+ * whether it was copied; its own failure is thrown.
+ */
+export async function copyLater(text: Promise<string>): Promise<{ text: string; copied: boolean }> {
+  let given: Promise<void> | null = null;
+  if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write !== undefined) {
+    const blob = text.then((words) => new Blob([words], { type: "text/plain" }));
+    blob.catch(() => {});
+    try {
+      given = navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+      given.catch(() => {});
+    } catch {
+      given = null;
+    }
+  }
+  const words = await text;
+  if (given !== null) {
+    try {
+      await given;
+      return { text: words, copied: true };
+    } catch {
+      // The plain way, below.
+    }
+  }
+  return { text: words, copied: await copyText(words) };
 }
 
 /**

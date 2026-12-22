@@ -26,7 +26,7 @@ use super::types::{
     asset_of, asset_ref, Design, Settled, ThumbImage, ThumbRun, ThumbTurn, Thumbnail, FONTS,
     HEIGHT, WIDTH,
 };
-use super::{assets, cloud, graphics, openart, size};
+use super::{assets, cloud, graphics, openart, review, size};
 use crate::agent::pictures::{inline_pictures, picture_file};
 use crate::export_capacity::THIS_MACHINE;
 use crate::ideas::frames;
@@ -1391,6 +1391,8 @@ async fn call(
         }
         "comments" => {
             let thumb = get(app, &working.id).await?;
+            review::sync(app, &thumb, false, Duration::from_secs(5)).await;
+            let thumb = get(app, &working.id).await?;
             let listed = describe_comments(&thumb);
             if listed.is_empty() {
                 return Ok("No open comments.".to_owned());
@@ -1468,11 +1470,12 @@ async fn call(
             if replying && words.is_empty() {
                 return Err("text is your answer.".to_owned());
             }
-            let made = slot::<i64>();
+            let made = slot::<(i64, String)>();
             let (kept, wanted) = (Arc::clone(&made), args.get("comment").cloned());
-            change(app, &working.id, &working.by, move |thumb| {
+            let answer = words.clone();
+            let thumb = change(app, &working.id, &working.by, move |thumb| {
                 let found = comment_of(thumb, wanted.as_ref())?;
-                *kept.lock() = Some(found.n);
+                *kept.lock() = Some((found.n, found.id.clone()));
                 let Some(comment) = comment_mut(thumb, &found.id) else {
                     return Ok(false);
                 };
@@ -1490,8 +1493,9 @@ async fn call(
                 Ok(true)
             })
             .await?;
-            let n = taken(&made)?;
+            let (n, id) = taken(&made)?;
             Ok(if replying {
+                review::answered(app, &thumb, &id, &answer).await;
                 format!("Answered #{n}; it stays open.")
             } else {
                 format!("Settled #{n}.")

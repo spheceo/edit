@@ -20,6 +20,7 @@
 //!   DELETE /api/thumbnails/{id}/comments/{comment}
 //!   POST   /api/thumbnails/{id}/versions/final      {version}
 //!   POST   /api/thumbnails/{id}/versions/switch     {version}
+//!   POST   /api/thumbnails/{id}/share               {version?} → {url}: that version on its review link
 //!   POST   /api/thumbnails/{id}/stop                {stopped}
 //!   POST   /api/thumbnails/{id}/images              a picture (its bytes; ?name=) → {image, thumb}
 //!   GET    /api/thumbnails/{id}/images/{image} · files/{file} · render   a picture's bytes
@@ -46,7 +47,7 @@ use crate::thumbnails::design::{
     add_comment, edit_comment, same_design, switch_version, take_final,
 };
 use crate::thumbnails::types::{fresh, new_id, Render, ThumbImage, Thumbnail};
-use crate::thumbnails::{assets, cloud, openart, render, run, size};
+use crate::thumbnails::{assets, cloud, openart, render, review, run, size};
 use crate::{channels, diag, App};
 
 pub fn routes() -> Router<Arc<App>> {
@@ -66,6 +67,7 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route("/api/thumbnails/{id}/versions/final", post(final_version))
         .route("/api/thumbnails/{id}/versions/switch", post(show_version))
+        .route("/api/thumbnails/{id}/share", post(share))
         .route("/api/thumbnails/{id}/stop", post(stop))
         .route("/api/thumbnails/{id}/images", post(add_image))
         .route("/api/thumbnails/{id}/images/{image}", get(image))
@@ -78,6 +80,9 @@ const NO_THUMBNAILS: &str =
 /// A thumbnail's brief: what it's for, or its whole thumbnail guide (an idea's is a paragraph).
 const GUIDE_MOST: usize = 2000;
 const PICTURE_LIMIT: usize = 20 * 1024 * 1024;
+/// How long the page's answer waits for its reviewers' comments, and Claude's turn does.
+const REVIEW_PEEK: std::time::Duration = std::time::Duration::from_millis(1_500);
+const REVIEW_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn guard(app: &App) -> ApiResult<()> {
     if may_ideas(app.store.signed.granted().as_deref()) {
@@ -366,8 +371,14 @@ async fn asset_file(State(app): State<Arc<App>>, Path(asset): Path<String>) -> A
 
 async fn page(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
     guard(&app)?;
+    let deleted = || not_found("This thumbnail was deleted.");
+    let Some((thumb, _)) = app.thumbnails.docs.get(&id).await.map_err(failed)? else {
+        return Err(deleted());
+    };
+    // What its reviewers said since, in this answer when they're quick to read and in the next one otherwise.
+    review::sync(&app, &thumb, true, REVIEW_PEEK).await;
     let Some((thumb, rev)) = app.thumbnails.docs.get(&id).await.map_err(failed)? else {
-        return Err(not_found("This thumbnail was deleted."));
+        return Err(deleted());
     };
     let mut shown = serde_json::to_value(&thumb).map_err(|error| gateway(error.to_string()))?;
     // Going on a Mac that stopped renewing its lease: stopped, not "running" for good.
@@ -449,6 +460,9 @@ async fn chat(
         })
         .unwrap_or_default();
     let version = string_of(&body, "version").map(str::to_owned);
+    if let Ok(Some((thumb, _))) = app.thumbnails.docs.get(&id).await {
+        review::sync(&app, &thumb, false, REVIEW_WAIT).await;
+    }
     match run::chat(
         &app,
         &id,
@@ -567,6 +581,20 @@ async fn show_version(
     })
     .await?;
     Ok(answer(&thumb, rev))
+}
+
+/// The version being looked at, on the thumbnail's review link.
+async fn share(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    guard(&app)?;
+    let body = read_json(request).await.unwrap_or_else(|_| json!({}));
+    let url = review::share(&app, &id, string_of(&body, "version"))
+        .await
+        .map_err(failed)?;
+    Ok(Json(json!({ "url": url })).into_response())
 }
 
 async fn stop(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {

@@ -8,7 +8,7 @@
 
 import { machinePath } from "../lib/devices";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, MessageSquare } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, Link2, MessageSquare } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
@@ -20,7 +20,7 @@ import { openMenu, toggleMenu, type MenuItem } from "../components/ContextMenu";
 import { Draft, Pin, PIN_CURSOR } from "../components/CommentPins";
 import { Button, cx, IconButton, spring } from "../components/ui";
 import { conversationEntries, thumbActivity } from "../lib/agentTurns";
-import { copyImage, saveFile } from "../lib/files";
+import { copyImage, copyLater, saveFile } from "../lib/files";
 import { useAccount, workKey } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
@@ -376,6 +376,17 @@ export function ThumbnailScreen({ id }: { id: string }) {
             (error: unknown) => toastError(error, "rename it"),
           )
         }
+        onShare={async () => {
+          try {
+            const { text, copied } = await copyLater(thumbnailsApi.share(id, viewing).then(({ url }) => url));
+            // Up either way: the link is said when the clipboard won't take it.
+            if (!copied) useEditor.getState().toast(`It's up: ${text}`);
+            return copied;
+          } catch (error) {
+            toastError(error, "share it");
+            return false;
+          }
+        }}
         onDownload={(type) => {
           const image = showing();
           if (image !== null) exportImage(image, type);
@@ -436,7 +447,7 @@ function exportImage(image: Picture, type: Format): void {
 let scratch: CanvasRenderingContext2D | null = null;
 
 /** The way back, its name, the comment tool, the team's OpenArt credits and Download: nothing else (Sphe, Nov 4: undo and redo are the agent's, the ⋯ went; delete is on the list). */
-function Header({ thumb, running, commenting, onCommenting, onTitle, onDownload }: { thumb: Thumbnail | null; running: boolean; commenting: boolean; onCommenting: () => void; onTitle: (title: string) => void; onDownload: (type: "image/png" | "image/jpeg") => void }) {
+function Header({ thumb, running, commenting, onCommenting, onShare, onTitle, onDownload }: { thumb: Thumbnail | null; running: boolean; commenting: boolean; onCommenting: () => void; onShare: () => Promise<boolean>; onTitle: (title: string) => void; onDownload: (type: "image/png" | "image/jpeg") => void }) {
   const [title, setTitle] = useState(thumb?.title ?? "");
   useEffect(() => setTitle(thumb?.title ?? ""), [thumb?.title]);
   const empty = thumb === null || thumb.design.layers.length === 0;
@@ -483,6 +494,7 @@ function Header({ thumb, running, commenting, onCommenting, onTitle, onDownload 
         </button>
       )}
       {thumb !== null && <OpenArtCredits running={running} />}
+      <ShareLink disabled={empty} onShare={onShare} />
       {/* A JPEG by default (Sphe, Nov 4); the arrow beside it has PNG. */}
       <div className="mr-1.5 flex">
         <Button variant="subtle" size="sm" className="rounded-r-none" disabled={empty} onClick={() => onDownload("image/jpeg")}>
@@ -507,6 +519,34 @@ function Header({ thumb, running, commenting, onCommenting, onTitle, onDownload 
       <UpdateButton />
       <AppMenu />
     </header>
+  );
+}
+
+/**
+ * The version being looked at on the thumbnail's review link, and the link
+ * copied (Dec 21, as a video's Copy link on the review site): whoever has it
+ * draws on the thumbnail there, and what they say comes in as comments here.
+ */
+function ShareLink({ disabled, onShare }: { disabled: boolean; onShare: () => Promise<boolean> }) {
+  const [state, setState] = useState<"idle" | "sharing" | "copied">("idle");
+  useEffect(() => {
+    if (state !== "copied") return;
+    const back = setTimeout(() => setState("idle"), 1_800);
+    return () => clearTimeout(back);
+  }, [state]);
+  return (
+    <Button
+      variant="subtle"
+      size="sm"
+      title="Put this version up for feedback and copy its link"
+      disabled={disabled || state === "sharing"}
+      onClick={() => {
+        setState("sharing");
+        void onShare().then((copied) => setState(copied ? "copied" : "idle"));
+      }}
+    >
+      {state === "copied" ? <Check size={14} /> : <Link2 size={14} />} {state === "copied" ? "Copied" : state === "sharing" ? "Sharing…" : "Share"}
+    </Button>
   );
 }
 

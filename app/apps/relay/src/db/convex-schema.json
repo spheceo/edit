@@ -5285,6 +5285,18 @@
      },
      "optional": true
     },
+    "marks": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": true
+    },
+    "layers": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": true
+    },
     "suggestion": {
      "fieldType": {
       "type": "string"
@@ -5644,6 +5656,16 @@
     },
     {
      "name": "box",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "marks",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "layers",
      "kind": "json",
      "nullable": true
     },

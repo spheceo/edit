@@ -1,7 +1,7 @@
 import { byIndex, type Doc, type Docs } from "../docs";
 import { decode } from "../ids";
 import { PortError, tableNumber, type PortCtx } from "../port-kit";
-import { GUEST_NAME_MAX, guestName, isReviewApp, REVIEW_FILE_CLEANUP, reviewKeyAllowed, reviewPath, type ReviewApp, type SuggestionOutcome } from "./review-rules";
+import { GUEST_NAME_MAX, guestName, isReviewApp, REVIEW_FILE_CLEANUP, reviewKeyAllowed, reviewPath, THUMBNAIL_APP, type ReviewApp, type SuggestionOutcome } from "./review-rules";
 import { SCRIPT_APP } from "../../script_names";
 
 /**
@@ -33,7 +33,7 @@ export type ReviewError = "invalid" | "missing" | "closed" | "limited" | "unconf
 export const fail = (code: ReviewError, message: string) => new PortError({ code, message });
 
 export function appOf(value: string): ReviewApp {
-  if (!isReviewApp(value)) throw fail("invalid", `app must be "edit" or "${SCRIPT_APP}".`);
+  if (!isReviewApp(value)) throw fail("invalid", `app must be "edit", "${SCRIPT_APP}" or "${THUMBNAIL_APP}".`);
   return value;
 }
 
@@ -180,6 +180,9 @@ export const detailsView = (note: Doc) => ({
   intent: note.intent ?? null,
   scope: (note.scope as "here" | "everywhere" | undefined) ?? null,
   box: note.box ?? null,
+  /** Drawn on the picture (arrows, squares, circles), and the timeline's blocks it's about (review-rules.ts). */
+  marks: note.marks ?? null,
+  layers: note.layers ?? null,
   suggestion: note.suggestion ?? null,
   replacement: note.replacement ?? null,
   outcome: (note.outcome as SuggestionOutcome | undefined) ?? null,

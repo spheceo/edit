@@ -23,6 +23,9 @@ const ISSUER = "https://accounts.spheceo.com";
 const SERVICE = "service-token";
 let ADMIN = "";
 let RIA = "";
+/** Sam's channel is given to them; Ida works on another's. */
+let SAM = "";
+let IDA = "";
 let EDIT_AUD_RIA = "";
 /** Ria signed in at a rehearsal's own accounts Worker, the issuer its relay checks (ACCOUNTS_ISSUER). */
 const REHEARSAL = "https://accounts-rehearsal.example.workers.dev";
@@ -33,6 +36,8 @@ beforeAll(async () => {
   readCutOffsWith(async () => Response.json({ at: Date.now(), revoked: [] }));
   const sign = (claims: Record<string, unknown>, sub: string, audience: string) => new SignJWT(claims).setProtectedHeader({ alg: "RS256", kid: "t1" }).setIssuer(ISSUER).setAudience(audience).setSubject(sub).setIssuedAt().setExpirationTime("1h").sign(privateKey);
   ADMIN = await sign({ perms: ["use"], admin: true }, "person-a", "edit");
+  SAM = await sign({ perms: ["use", "channel.sam"], name: "Sam" }, "person-s", "edit");
+  IDA = await sign({ perms: ["use", "channel.other"], name: "Ida" }, "person-i", "edit");
   RIA = await sign({ perms: [], app_id: "feedback", name: "Ria  Reviewer", email: "ria@example.com", picture: "https://photos.example/ria.png" }, "person-r", "feedback");
   // A feedback token without the review site's app id: Convex's identity check refuses it, and so does the port.
   EDIT_AUD_RIA = await sign({ perms: [] }, "person-r", "feedback");
@@ -131,6 +136,64 @@ describe("reviews on D1, through the relay", () => {
     expect(await (await siteCall(env, "page", { link: "no-such-link-anywhere" })).json()).toEqual({ status: "success", value: null });
     expect(told).toHaveLength(1);
     expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("a reviewer's note keeps what it draws and the timeline's blocks it's about, for the page and for Edit, and refuses what isn't one", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const { env } = await withState("d1");
+    const { value: shared } = (await (await editCall(env, "mutation", "reviews:publish", { sourceId: "p-marks", title: "Cut", kind: "video", key: "edit/reviews/p-marks/v1/video.mp4", meta: { fps: 30, durationMs: 60_000 } })).json()) as { value: { token: string } };
+    const marks = [{ shape: "arrow", color: "red", x: 0.6, y: 0.3, w: -0.2, h: 0.1 }, { shape: "circle", color: "yellow", x: 0.2, y: 0.4, w: 0.2, h: 0.2 }];
+    const layers = [{ row: "graphics", name: "Speed: 62 in a 45", startMs: 23_000, endMs: 27_500 }, { row: "sfx", name: "", startMs: 24_000, endMs: 24_500 }];
+    const send = async (extra: Record<string, unknown>) => (await (await siteCall(env, "note", { link: shared.token, text: "This one", anchor: { kind: "time", ms: 23_000, endMs: 27_500 }, ...extra }, RIA)).json()) as { status: string; errorData?: { code: string } };
+    expect((await send({ marks, layers })).status).toBe("success");
+    const page = (await (await siteCall(env, "page", { link: shared.token })).json()) as { value: { notes: unknown[] } };
+    expect(page.value.notes).toEqual([expect.objectContaining({ marks, layers })]);
+    const got = (await (await editCall(env, "query", "reviews:get", { sourceId: "p-marks" })).json()) as { value: { notes: unknown[] } };
+    expect(got.value.notes).toEqual([expect.objectContaining({ marks, layers })]);
+    // The change log's row has them too (migration 0010's triggers).
+    const logged = await d1.db.prepare(`SELECT json_extract("row", '$.layers') AS "layers" FROM "_changes" WHERE "tbl" = 'reviewNotes' AND json_extract("row", '$.sourceId') = 'p-marks' ORDER BY "seq" DESC LIMIT 1`).first<{ layers: string }>();
+    expect(JSON.parse(logged!.layers)).toEqual(layers);
+    for (const wrong of [
+      { marks: [] },
+      { marks: [{ ...marks[0], x: 0.1 }] },
+      { marks: [{ ...marks[1], w: -0.1 }] },
+      { marks: [{ ...marks[1], color: "purple" }] },
+      { marks: Array.from({ length: 13 }, () => marks[1]) },
+      { layers: [{ ...layers[0], row: "tracks" }] },
+      { layers: [{ ...layers[0], endMs: 90_000 }] },
+      { layers: [{ ...layers[0], endMs: 1 }] },
+    ])
+      expect(await send(wrong)).toMatchObject({ status: "error", errorData: { code: "invalid" } });
+  });
+
+  it("a thumbnail is shared and commented on by drawing on it: its own app and folder, for who may work on that thumbnail", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const { env, told } = await withState("d1");
+    const ideas = (token: string, kind: string, path: string, args: Record<string, unknown>) =>
+      relay.fetch(new Request("https://relay.test/v1/ideas/convex", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ kind, path, args }) }), env);
+    const say = async (response: Response) => (await response.json()) as { status: string; value: Record<string, unknown>; errorData?: { code: string } };
+    expect((await say(await ideas(ADMIN, "mutation", "thumbnails:commit", { thumbId: "t-one", baseRev: 0, body: { id: "t-one" }, summary: { title: "One", channel: "sam" }, workspace: "interrogation", by: "Sphe" }))).status).toBe("success");
+    const share = (token: string, key: string) => ideas(token, "mutation", "reviews:publish", { app: "edit", sourceId: "t-one", title: "One", kind: "image", key, meta: {} });
+    // Only the thumbnail's own review folder, and only someone given its channel.
+    expect(await say(await share(ADMIN, "edit/reviews/t-one/v1.png"))).toMatchObject({ status: "error", errorData: { code: "invalid" } });
+    expect((await share(IDA, "edit/thumbnails/t-one/review/a.png")).status).toBe(403);
+    const shared = await say(await share(SAM, "edit/thumbnails/t-one/review/a.png"));
+    expect(shared).toMatchObject({ status: "success", value: { version: 1 } });
+    const link = shared.value.token as string;
+    expect(told.at(-1)).toEqual({ link, path: "/changed", method: "POST" });
+    const page = async () => ((await (await siteCall(env, "page", { link })).json()) as { value: { app: string; versions: unknown[]; notes: { id: string }[] } }).value;
+    expect(await page()).toMatchObject({ app: "thumbnails", versions: [{ n: 1, kind: "image", meta: {} }] });
+    const marks = [{ shape: "square", color: "white", x: 0.1, y: 0.1, w: 0.3, h: 0.3 }];
+    const note = async (extra: Record<string, unknown>) => (await (await siteCall(env, "note", { link, text: "Bigger", ...extra }, RIA)).json()) as { status: string; value: { id: string } };
+    const drawn = await note({ marks });
+    expect(drawn.status).toBe("success");
+    expect((await note({ general: true })).status).toBe("success");
+    // Neither drawn nor about the whole of it; at a time; on a timeline it hasn't got.
+    for (const wrong of [{}, { marks, anchor: { kind: "time", ms: 1 } }, { marks, layers: [{ row: "music", name: "", startMs: 0, endMs: 1 }] }]) expect((await note(wrong)).status).toBe("error");
+    expect(await say(await ideas(SAM, "query", "reviews:get", { sourceId: "t-one" }))).toMatchObject({ value: { open: 2, notes: [{ noteId: drawn.value.id, marks }, { general: true }] } });
+    expect((await say(await ideas(SAM, "mutation", "reviews:reply", { noteId: drawn.value.id, text: "On it", author: "Claude" }))).status).toBe("success");
+    expect((await say(await ideas(SAM, "mutation", "reviews:resolve", { noteId: drawn.value.id, version: 2, changedRanges: null, fixSummary: "Bigger" }))).status).toBe("success");
+    expect((await page()).notes.find((one) => one.id === drawn.value.id)).toMatchObject({ status: "done", doneInVersion: 2 });
   });
 
   it("a relay with its own accounts site (a rehearsal's) takes its reviewers' notes as theirs, and only its own", async () => {

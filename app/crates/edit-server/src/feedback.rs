@@ -57,6 +57,9 @@ pub const UNTRUSTED_CLOSE: &str = "END OF REVIEWER NOTES.";
 const FIX_TURN_MS: u64 = crate::agent::TURN_LONGEST_MS;
 /// A box smaller than this (a share of the frame) is a spot pinned, not an area drawn.
 const SPOT: f64 = 0.005;
+/// Marks and timeline blocks read of one note: as many as the review page takes (the relay's review-rules.ts).
+const MARKS_MOST: usize = 12;
+const LAYERS_MOST: usize = 12;
 const FIX: &str = "Fix them across the video, as you would a review's; after each, feedback_done {note: \"<its id, app: and all>\", summary}, or feedback_unfixed {note, reason}; a question gets feedback_answer {note, answer}.";
 
 /// How often a fix's turn is looked at (tests make it quick).
@@ -909,6 +912,124 @@ fn replies_of(app: &App, project: &str) -> Vec<Value> {
         .collect()
 }
 
+/// What a reviewer drew on the frame (the review page's arrows, squares and circles), in shares of it.
+fn marks_of(asks: &Value) -> Vec<&Value> {
+    asks.get("marks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|mark| mark.is_object())
+        .take(MARKS_MOST)
+        .collect()
+}
+
+/// A mark's colour, as the review page draws it.
+fn mark_colour(mark: &Value) -> (&'static str, &'static str) {
+    match str_of(mark, "color").unwrap_or_default() {
+        "yellow" => ("yellow", "0xffd60a"),
+        "green" => ("green", "0x30d158"),
+        "blue" => ("blue", "0x409cff"),
+        "white" => ("white", "0xffffff"),
+        _ => ("red", "0xff453a"),
+    }
+}
+
+/// "a red arrow pointing at -120, 40", "a yellow circle, centre 0, 80, 300×200 px".
+fn drawn_words(mark: &Value, (width, height): (f64, f64)) -> String {
+    let side = |name: &str| number(mark, name);
+    let (colour, _) = mark_colour(mark);
+    let px = |share: f64, whole: f64| (share * whole).round() as i64;
+    if str_of(mark, "shape") == Some("arrow") {
+        return format!(
+            "a {colour} arrow pointing at {}, {}",
+            px(side("x") + side("w") - 0.5, width),
+            px(side("y") + side("h") - 0.5, height)
+        );
+    }
+    let shape = if str_of(mark, "shape") == Some("circle") {
+        "circle"
+    } else {
+        "square"
+    };
+    format!(
+        "a {colour} {shape}, centre {}, {}, {}×{} px",
+        px(side("x") + side("w") / 2.0 - 0.5, width),
+        px(side("y") + side("h") / 2.0 - 0.5, height),
+        px(side("w"), width),
+        px(side("h"), height)
+    )
+}
+
+/// A block of the version's timeline a note is about: its row, its name, where it ran there, and its clip now.
+fn layer_words(project: &Project, version: Option<&Value>, layer: &Value) -> String {
+    let row = str_of(layer, "row").unwrap_or_default();
+    let what = match row {
+        "subtitles" => "the subtitle",
+        "graphics" => "the graphic",
+        "captions" => "the caption",
+        "cutins" => "the cut-in",
+        "looks" => "the look",
+        "sound" => "the sound",
+        "footsound" => "the footage's sound",
+        "voiceover" => "the voice-over",
+        "music" => "the music",
+        "sfx" => "the sound effect",
+        _ => "the footage",
+    };
+    let name = str_of(layer, "name").unwrap_or_default();
+    let (start, end) = (number(layer, "startMs"), number(layer, "endMs"));
+    let middle = reviews::frame_now(project, version, (start + end) / 2.0);
+    let clip = reviews::timeline::clip_now(project, row, name, middle);
+    format!(
+        "{what}{} ({}–{} of that version{})",
+        if name.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", quoted(name, 80))
+        },
+        review_clock(start / 1000.0),
+        review_clock(end / 1000.0),
+        clip.map_or_else(String::new, |clip| format!(", clip {} now", clip.id))
+    )
+}
+
+/// What a note drew, for ffmpeg: a box in each mark's colour, an arrow by a small one round its point; an older
+/// note's one box in red.
+fn draw_filter(asks: &Value) -> Option<String> {
+    let boxed = |x: f64, y: f64, w: f64, h: f64, colour: &str| {
+        let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+        format!(
+            "drawbox=x=iw*{}:y=ih*{}:w=iw*{}:h=ih*{}:color={colour}@0.9:t=6",
+            fixed(x, 4),
+            fixed(y, 4),
+            fixed(w, 4),
+            fixed(h, 4)
+        )
+    };
+    let marks = marks_of(asks);
+    if marks.is_empty() {
+        let area = asks.get("box").filter(|area| area.is_object())?;
+        let side = |name: &str| number(area, name);
+        return Some(boxed(side("x"), side("y"), side("w"), side("h"), "red"));
+    }
+    Some(
+        marks
+            .iter()
+            .map(|mark| {
+                let side = |name: &str| number(mark, name);
+                let (_, colour) = mark_colour(mark);
+                if str_of(mark, "shape") == Some("arrow") {
+                    let (x, y) = (side("x") + side("w"), side("y") + side("h"));
+                    boxed(x - 0.02, y - 0.035, 0.04, 0.07, colour)
+                } else {
+                    boxed(side("x"), side("y"), side("w"), side("h"), colour)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
 /// The message that sets the agent on a project's review notes (reviews.ts `fixMessage`).
 pub fn fix_message(
     project: &Project,
@@ -985,11 +1106,22 @@ pub fn fix_message(
             if str_of(&asks, "scope") == Some("everywhere") {
                 said.push("everywhere it happens, not only here".to_owned());
             }
-            if let Some(area) = asks.get("box").filter(|area| area.is_object()) {
-                let (width, height) = (
-                    f64::from(project.settings.width),
-                    f64::from(project.settings.height),
-                );
+            let marks = marks_of(&asks);
+            let size = (
+                f64::from(project.settings.width),
+                f64::from(project.settings.height),
+            );
+            if !marks.is_empty() {
+                said.push(format!(
+                    "they drew on the frame (px from its centre): {}",
+                    marks
+                        .iter()
+                        .map(|mark| drawn_words(mark, size))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            } else if let Some(area) = asks.get("box").filter(|area| area.is_object()) {
+                let (width, height) = size;
                 let side = |name: &str| number(area, name);
                 said.push(format!(
                     "the area they boxed: centre {}, {} px from the frame's centre, {}×{} px",
@@ -998,12 +1130,30 @@ pub fn fix_message(
                     (side("w") * width).round() as i64,
                     (side("h") * height).round() as i64,
                 ));
-                if let Some(still) = stills.get(id) {
-                    said.push(format!(
-                        "the frame with their box drawn in red: {}",
+            }
+            if let Some(still) = stills.get(id) {
+                said.push(if marks.is_empty() {
+                    format!("the frame with their box drawn in red: {}", still.display())
+                } else {
+                    format!(
+                        "the frame with each boxed in its colour, an arrow by where it points: {}",
                         still.display()
-                    ));
-                }
+                    )
+                });
+            }
+            let layers: Vec<String> = asks
+                .get("layers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(LAYERS_MOST)
+                .map(|layer| layer_words(project, version, layer))
+                .collect();
+            if !layers.is_empty() {
+                said.push(format!(
+                    "about exactly this on the timeline: {}",
+                    layers.join(", ")
+                ));
             }
             let pin = asks.get("pin").cloned().unwrap_or(Value::Null);
             if let Some(words) = str_of(&pin, "words").filter(|words| !words.is_empty()) {
@@ -1063,7 +1213,7 @@ pub fn fix_message(
     )
 }
 
-/// For each boxed note, the reviewer's frame with their box drawn on it (`<home>/reviews/boxes/<note>.jpg`): from the
+/// For each note that drew on the picture, the reviewer's frame with it drawn (`<home>/reviews/boxes/<note>.jpg`): from the
 /// export while it's here, else the review copy on R2. A note it can't draw goes without.
 pub async fn box_stills(
     app: &App,
@@ -1074,7 +1224,7 @@ pub async fn box_stills(
     let mut out = HashMap::new();
     let folder = app.store.home().join("reviews").join("boxes");
     for note in notes {
-        let Some(area) = note.get("asks").and_then(|asks| asks.get("box")) else {
+        let Some(draw) = note.get("asks").and_then(draw_filter) else {
             continue;
         };
         let (Some(id), Some(ms)) = (str_of(note, "id"), note.get("ms").and_then(Value::as_f64))
@@ -1113,14 +1263,6 @@ pub async fn box_stills(
         };
         let drawn = match input {
             Ok(input) => {
-                let side = |name: &str| fixed(number(area, name), 4);
-                let draw = format!(
-                    "drawbox=x=iw*{}:y=ih*{}:w=iw*{}:h=ih*{}:color=red@0.9:t=6",
-                    side("x"),
-                    side("y"),
-                    side("w"),
-                    side("h")
-                );
                 let argv: Vec<String> = vec![
                     crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
                     "-v".into(),
@@ -2554,6 +2696,39 @@ mod tests {
         let line = app_lines(&project, &notes[..1], &numbered(&notes));
         assert!(line.starts_with("- #2 [app:new] at "));
         assert!(!line.contains("app:old"));
+    }
+
+    #[test]
+    fn a_note_says_what_it_drew_and_the_layers_it_is_about() {
+        let project = Project::new("p1-1".into(), "One".into(), edit_core::Settings::default());
+        let marks = json!([
+            { "shape": "arrow", "color": "yellow", "x": 0.25, "y": 0.25, "w": 0.25, "h": 0.25 },
+            { "shape": "circle", "color": "red", "x": 0.5, "y": 0.5, "w": 0.5, "h": 0.5 },
+        ]);
+        let notes = [
+            json!({ "id": "n1", "ms": 1000, "text": "Too big", "author": "Wes", "asks": {
+            "box": { "x": 0.25, "y": 0.25, "w": 0.75, "h": 0.75 }, "marks": marks,
+            "layers": [{ "row": "graphics", "name": "Speed card", "startMs": 500, "endMs": 2500 }],
+        } }),
+        ];
+        let message = fix_message(&project, None, &notes, &[], &HashMap::new(), true, false);
+        assert!(
+            message.contains("a yellow arrow pointing at 0, 0, a red circle, centre "),
+            "{message}"
+        );
+        assert!(
+            message.contains("about exactly this on the timeline: the graphic \"Speed card\" (0:00.5–0:02.5 of that version)"),
+            "{message}"
+        );
+        assert!(!message.contains("they boxed"));
+        let drawn = draw_filter(&notes[0]["asks"]).expect("a filter");
+        assert_eq!(
+            drawn,
+            "drawbox=x=iw*0.4800:y=ih*0.4650:w=iw*0.0400:h=ih*0.0700:color=0xffd60a@0.9:t=6,drawbox=x=iw*0.5000:y=ih*0.5000:w=iw*0.5000:h=ih*0.5000:color=0xff453a@0.9:t=6"
+        );
+        let boxed = json!({ "box": { "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2 } });
+        assert!(draw_filter(&boxed).is_some_and(|one| one.contains("color=red@0.9")));
+        assert!(draw_filter(&json!({})).is_none());
     }
 
     #[test]

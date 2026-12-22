@@ -28,8 +28,10 @@
 //! The edit is taken once its graphics and slowed shots are ready (effects/ready.rs); graphics still rendering after
 //! 20 minutes put the share off, and it goes on as the last one lands.
 //!
-//! Review copies reuse matching export chunks and carry chapters and timed speaker transcripts.
+//! Review copies reuse matching export chunks and carry chapters and timed speaker transcripts, and the edit's timeline
+//! for the page to draw (`timeline.rs`).
 mod copy;
+pub mod timeline;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -1819,7 +1821,18 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     // video and poster. A transcript or translation failure leaves them intact.
     app.reviews.say(project, "describing it");
     let describing = std::time::Instant::now();
-    let extra = describe(app, &primary, &exported, &copy, &assets, &clips, &stop).await?;
+    let mut extra = describe(app, &primary, &exported, &copy, &assets, &clips, &stop).await?;
+    // One for every language: they share the version's timeline.
+    if let Some(body) = timeline::file(&primary) {
+        let key = format!("{assets}/timeline.json");
+        match app.cloud.upload_bytes(body, &key).await {
+            Ok(()) => {
+                extra.insert("timelineKey".to_owned(), json!(key));
+            }
+            // The page draws the footage's cuts without it.
+            Err(error) => crate::diag::warn("review", &format!("the timeline: {error}")),
+        }
+    }
     app.reviews.halted(project)?;
     let described = describing.elapsed();
     // Each other language's files, beside the version's own.
@@ -1918,7 +1931,13 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         app.reviews.say(project, "publishing");
         let mut meta = extra.clone();
         // setMeta merges. A silent or fully censored replacement must lose the old words.
-        for field in ["transcriptKey", "waveformKey", "fullKey", "fullUpload"] {
+        for field in [
+            "transcriptKey",
+            "waveformKey",
+            "timelineKey",
+            "fullKey",
+            "fullUpload",
+        ] {
             meta.entry(field).or_insert(Value::Null);
         }
         meta.insert("downloadFolder".into(), json!(assets));
@@ -3574,6 +3593,12 @@ pub fn heard(
         for name in ["box", "pin"] {
             if let Some(object) = one.get(name).filter(|value| value.is_object()) {
                 asks.insert(name.to_owned(), object.clone());
+            }
+        }
+        // What it draws on the picture, and the blocks of the version's timeline it's about.
+        for name in ["marks", "layers"] {
+            if let Some(list) = one.get(name).filter(|value| value.is_array()) {
+                asks.insert(name.to_owned(), list.clone());
             }
         }
         if one.get("general") == Some(&Value::Bool(true)) {

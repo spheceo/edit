@@ -45,6 +45,8 @@ export const thumbnailsApi = {
   editComment: (id: string, comment: string, change: { x?: number; y?: number; text?: string }) => call<{ thumb: Thumbnail; rev: number }>("PUT", `${base(id)}/comments/${encodeURIComponent(comment)}`, change),
   removeComment: (id: string, comment: string) => call<{ thumb: Thumbnail; rev: number }>("DELETE", `${base(id)}/comments/${encodeURIComponent(comment)}`),
   takeFinal: (id: string, version: string) => call<{ thumb: Thumbnail; rev: number }>("POST", `${base(id)}/versions/final`, { version }),
+  /** The version being looked at, put on the thumbnail's review link: the link. */
+  share: (id: string, version?: string) => call<{ url: string }>("POST", `${base(id)}/share`, version !== undefined ? { version } : {}),
   /** The team's OpenArt credits, all accounts together. */
   openart: () => call<OpenArtState>("GET", "/api/thumbnails/openart"),
 };

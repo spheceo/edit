@@ -14,7 +14,7 @@ use crate::ideas::cloud::{convex_for, hex::encode_sha};
 use crate::team_docs::{now, Failure, Spec};
 use crate::App;
 
-async fn call(app: &App, kind: &str, path: &str, args: Value) -> Result<Value, Failure> {
+pub(super) async fn call(app: &App, kind: &str, path: &str, args: Value) -> Result<Value, Failure> {
     convex_for(app, "thumbnails", kind, path, args).await
 }
 

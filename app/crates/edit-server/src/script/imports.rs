@@ -34,6 +34,12 @@
 //! (`buildWaits`) and lets it go, and one whose lessons can't be read yet keeps it, its row waiting to try again.
 //!
 //! The producer’s article is kept as research before import. Each recording is checked for truncation.
+//!
+//! Room is checked against the recordings' sizes before anything downloads (`room`, #214: a 25 GB folder filled a
+//! disk with 20 GB free). With room for all of them and their pieces, they're kept as they came. With less, each Drive
+//! recording is made into its piece as it comes and let go (`piece_now`; `pieces/NN.json` says what it held), so only
+//! `DOWNLOADS` of them are here at a time; it's fetched again from its link when something needs it (storage.rs). With
+//! no room even for that, the import waits, saying how much it needs, and carries on by itself once there is.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1569,7 +1575,10 @@ fn replace_source(
                 "" => store::text(video, "url").to_owned(),
                 title => title.to_owned(),
             };
-            store::object(video).insert("url".to_owned(), json!(url));
+            let fields = store::object(video);
+            fields.insert("url".to_owned(), json!(url));
+            // The old one's: this one's isn't known yet.
+            fields.remove("size");
             named
         };
         let fields = store::object(&mut videos);
@@ -1773,6 +1782,8 @@ struct Item {
     ext: String,
     /// The input of the script's brief it's of, by its number there (ready.rs).
     source: Option<u64>,
+    /// Its bytes, when Drive says.
+    size: Option<u64>,
 }
 
 /// A recording brought in: where FFmpeg reads it (a file here, or the cloud's address) and what it holds.
@@ -1781,6 +1792,8 @@ struct Fetched {
     item: Item,
     read: PathBuf,
     found: media::Streams,
+    /// How much of it plays, when it's been read already (its piece is made and the recording let go).
+    held: Option<f64>,
 }
 
 /// A Drive link's name and videos: a folder's, by name, or the one file's.
@@ -1794,13 +1807,10 @@ pub(super) async fn drive_recordings(
         let videos = crate::drive_import::recordings_in(app, &id).await?;
         return Ok((name, videos));
     }
+    let size = crate::drive_import::ranged::size_of(app, &id).await;
     Ok((
         name.clone(),
-        vec![crate::drive_import::Listed {
-            id,
-            name,
-            size: None,
-        }],
+        vec![crate::drive_import::Listed { id, name, size }],
     ))
 }
 
@@ -1870,6 +1880,7 @@ async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<V
             ),
             ext: extension(store::text(one, "name")),
             source: None,
+            size: one.get("size").and_then(Value::as_u64),
         })
         .collect();
     if items.is_empty() {
@@ -1878,38 +1889,151 @@ async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<V
             "No recordings are left to import from this folder.",
         ));
     }
-    let (owner, folder) = (Arc::clone(app), dir.to_owned());
-    tokio::task::spawn_blocking(move || {
-        drive_room(&owner, &folder, &manifest, &items)?;
-        Ok(items)
-    })
-    .await
-    .map_err(|e| Failure::new(e.to_string()))?
+    Ok(items)
 }
 
-fn drive_room(app: &App, dir: &Path, manifest: &Value, items: &[Item]) -> Result<(), Failure> {
-    let mut need = 1_000_000_000u64;
-    for item in items {
-        let Some(size) = manifest
-            .get("recordings")
-            .and_then(|rows| rows.get(item.index))
-            .and_then(|row| row.get("size"))
-            .and_then(Value::as_u64)
-        else {
-            continue;
-        };
-        let dest = dir
-            .join("drive")
-            .join(format!("{:02}.{}", item.index, item.ext));
-        // The segment beside the joined preview, each estimated at one fifth of the recording.
-        need = need
-            .saturating_add(crate::drive_import::missing(&dest, size))
-            .saturating_add(size.div_ceil(5).saturating_mul(2));
+/// The bytes an import writes: with every recording kept here, and with each let go once its piece is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Needs {
+    whole: u64,
+    tight: u64,
+}
+
+/// What `recordings` need, each its bytes still to come and its whole size.
+fn needs(recordings: &[(u64, u64)]) -> Needs {
+    // A piece and its share of the joined preview, each estimated at one fifth of the recording.
+    let made = recordings.iter().fold(1_000_000_000_u64, |sum, (_, size)| {
+        sum.saturating_add(size.div_ceil(5).saturating_mul(2))
+    });
+    let mut coming: Vec<u64> = recordings.iter().map(|(coming, _)| *coming).collect();
+    coming.sort_unstable_by(|a, b| b.cmp(a));
+    let sum = |of: &[u64]| of.iter().fold(made, |all, one| all.saturating_add(*one));
+    Needs {
+        whole: sum(&coming),
+        tight: sum(coming.get(..DOWNLOADS).unwrap_or(&coming)),
     }
-    crate::cache_cleanup::admit(app, dir, need, "This import", "retry").map_err(|message| Failure {
-        message,
-        ..Failure::no_room(need)
+}
+
+/// Whether there's room for `items` before any downloads: true when each must be let go once its piece is made.
+async fn room(app: &Arc<App>, dir: &Path, sub: &str, items: &[Item]) -> Result<bool, Failure> {
+    let (app, dir, folder, items) = (
+        Arc::clone(app),
+        dir.to_owned(),
+        dir.join(sub),
+        items.to_vec(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let recordings: Vec<(u64, u64)> = items
+            .iter()
+            // A YouTube video goes to Edit's originals, which keep their own room.
+            .filter(|item| item.from.starts_with("drive:"))
+            .filter_map(|item| {
+                let size = item.size.unwrap_or(0);
+                // Its piece is made already: nothing of it comes down again.
+                if kept_piece(&dir, item).is_some() {
+                    return None;
+                }
+                let dest = folder.join(format!("{:02}.{}", item.index, item.ext));
+                Some((crate::drive_import::missing(&dest, size), size))
+            })
+            .collect();
+        if recordings.is_empty() {
+            return Ok(kept_any(&dir));
+        }
+        let Needs { whole, tight } = needs(&recordings);
+        let admit = |bytes| {
+            crate::cache_cleanup::admit(&app, &dir, bytes, "This import", "retry").map_err(
+                |message| Failure {
+                    message,
+                    ..Failure::no_room(bytes)
+                },
+            )
+        };
+        // One recording has no pieces to be made of: it's here whole, or waits.
+        if items.len() < 2 {
+            return admit(whole).map(|()| false);
+        }
+        if !kept_any(&dir) && admit(whole).is_ok() {
+            return Ok(false);
+        }
+        admit(tight).map(|()| true)
     })
+    .await
+    .map_err(|error| Failure::new(error.to_string()))?
+}
+
+fn piece_of(dir: &Path, index: usize) -> PathBuf {
+    dir.join("pieces").join(format!("{index:02}.mp4"))
+}
+
+/// Whether an earlier run of this import made pieces and let their recordings go.
+fn kept_any(dir: &Path) -> bool {
+    std::fs::read_dir(dir.join("pieces")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|kind| kind == "json"))
+    })
+}
+
+/// The recording whose piece is made and which was let go, as `piece_now` left it.
+fn kept_piece(dir: &Path, item: &Item) -> Option<Fetched> {
+    let piece = piece_of(dir, item.index);
+    if !piece.is_file() {
+        return None;
+    }
+    let kept = read_json(&piece.with_extension("json"))?;
+    // Another recording took its place in the list since.
+    if store::text(&kept, "from") != item.from {
+        return None;
+    }
+    let flag = |name: &str| kept.get(name) == Some(&json!(true));
+    Some(Fetched {
+        item: item.clone(),
+        read: piece,
+        found: media::Streams {
+            video: flag("video"),
+            audio: flag("audio"),
+            duration_ms: kept.get("durationMs").and_then(Value::as_f64)?,
+        },
+        held: Some(kept.get("heldMs").and_then(Value::as_f64)?),
+    })
+}
+
+/// Makes a recording's piece at once and lets the recording go, when the disk can't hold them all.
+async fn piece_now(
+    dir: &Path,
+    mut one: Fetched,
+    stop: &Arc<AtomicBool>,
+) -> Result<Fetched, String> {
+    // One at a time, as the pieces are made when the recordings are kept.
+    static MAKING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _turn = MAKING.acquire().await.map_err(|error| error.to_string())?;
+    let claimed = one.found.duration_ms;
+    let held = media::playable_ms(&one.read, claimed).await;
+    let piece = piece_of(dir, one.item.index);
+    let making = piece.with_extension("partial.mp4");
+    let playable = media::Streams {
+        duration_ms: held,
+        ..one.found.clone()
+    };
+    let made = media::encode_piece(&one.read, &making, &playable, Some(Arc::clone(stop))).await;
+    if let Err(error) = made {
+        let _ = std::fs::remove_file(&making);
+        return Err(error);
+    }
+    std::fs::rename(&making, &piece).map_err(|error| error.to_string())?;
+    let kept = json!({"from": one.item.from, "video": one.found.video, "audio": one.found.audio, "durationMs": claimed, "heldMs": held});
+    write_atomic(
+        &piece.with_extension("json"),
+        store::pretty(&kept).as_bytes(),
+    )
+    .map_err(|error| error.to_string())?;
+    // Only the import's own copy: a video read from Edit's originals or the cloud is theirs.
+    if one.read.starts_with(dir) {
+        let _ = std::fs::remove_file(&one.read);
+    }
+    one.held = Some(held);
+    Ok(one)
 }
 
 /// A compilation's videos, looked up once and kept beside them (`compilation/videos.json`), the person's skips left
@@ -1932,7 +2056,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
                     let (_, recordings) = drive_recordings(app, url).await.map_err(Failure::new)?;
                     if !recordings.is_empty() {
                         for recording in recordings {
-                            listed.push(json!({"url":format!("https://drive.google.com/file/d/{}/view",recording.id),"title":stem(&recording.name),"source":source}));
+                            listed.push(json!({"url":format!("https://drive.google.com/file/d/{}/view",recording.id),"title":stem(&recording.name),"size":recording.size,"source":source}));
                         }
                         continue;
                     }
@@ -1979,7 +2103,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
                 continue;
             };
             let source = super::ready::source_of(script, row);
-            let mut entries=files.into_iter().map(|file|json!({"url":format!("https://drive.google.com/file/d/{}/view",file.id),"title":stem(&file.name),"after":index,"source":source}));
+            let mut entries=files.into_iter().map(|file|json!({"url":format!("https://drive.google.com/file/d/{}/view",file.id),"title":stem(&file.name),"size":file.size,"after":index,"source":source}));
             if let Some(first) = entries.next() {
                 *row = first;
                 rows.extend(entries);
@@ -2022,6 +2146,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
             url,
             ext: "mp4".to_owned(),
             source: super::ready::source_of(script, video),
+            size: video.get("size").and_then(Value::as_u64),
         });
     }
     items.sort_by_key(|item| {
@@ -2054,6 +2179,7 @@ async fn fetch_item(
     id: &str,
     sub: &str,
     item: &Item,
+    keep: bool,
 ) -> Result<Fetched, String> {
     if let Some(why) = item.from.strip_prefix("missing:") {
         return Err(why.to_owned());
@@ -2079,7 +2205,7 @@ async fn fetch_item(
     if found.duration_ms <= 0.0 || (!found.video && !found.audio) {
         return Err("no length, picture or sound could be read from it".to_owned());
     }
-    if let Some(file) = item.from.strip_prefix("drive:") {
+    if let Some(file) = item.from.strip_prefix("drive:").filter(|_| keep) {
         let name = format!("{file}.{}", item.ext);
         crate::cloud_media::drive_copy::behind(app, file, &read, &name, found.duration_ms / 1000.);
     }
@@ -2087,6 +2213,7 @@ async fn fetch_item(
         item: item.clone(),
         read,
         found,
+        held: None,
     })
 }
 
@@ -2123,22 +2250,34 @@ pub(crate) async fn fetch_missing(
     } else {
         "compilation"
     };
+    let named = |item: &Item| {
+        if kind == "drive" {
+            item.from.trim_start_matches("drive:").to_owned()
+        } else {
+            item.index.to_string()
+        }
+    };
+    let wanted: Vec<Item> = items
+        .iter()
+        .filter(|item| which.contains(&named(item)))
+        .cloned()
+        .collect();
+    if let Err(failure) = room(app, dir, sub, &wanted).await {
+        return which
+            .iter()
+            .map(|one| (one.clone(), Err(failure.message.clone())))
+            .collect();
+    }
     let mut out = Vec::new();
     for one in which {
         if job.is_stopped() {
             break;
         }
-        let item = items.iter().find(|item| {
-            if kind == "drive" {
-                item.from.trim_start_matches("drive:") == one.as_str()
-            } else {
-                item.index.to_string() == *one
-            }
-        });
+        let item = wanted.iter().find(|item| named(item) == *one);
         let got = match item {
             Some(item) => match tokio::select! {
                 _ = job.until_stopped() => break,
-                result = fetch_item(app,dir,id,sub,item) => result,
+                result = fetch_item(app,dir,id,sub,item,true) => result,
             } {
                 Ok(got) => {
                     super::links::rejoin(
@@ -2212,9 +2351,11 @@ async fn pipeline(
                     url,
                     ext: "mp4".to_owned(),
                     source: None,
+                    size: None,
                 },
                 read,
                 found,
+                held: None,
             }]
         }
         "drive" | "compilation" => {
@@ -2237,6 +2378,17 @@ async fn pipeline(
                 "compilation"
             };
             let count = items.len();
+            say(app, id, "Checking there's room for it", 8);
+            let tight = room(app, dir, sub, &items).await?;
+            if tight {
+                diag::info(
+                    "script",
+                    &format!(
+                        "{}: this disk can't hold its {count} recordings at once, so each is let go once its preview is made",
+                        super::cloud::named(id, store::text(&script, "title"))
+                    ),
+                );
+            }
             say(
                 app,
                 id,
@@ -2251,7 +2403,13 @@ async fn pipeline(
                 .map(|item| {
                     let (app, done) = (Arc::clone(app), Arc::clone(&done));
                     async move {
-                        let got = fetch_item(&app, dir, id, sub, &item).await;
+                        let got = match kept_piece(dir, &item) {
+                            Some(kept) => Ok(kept),
+                            None => match fetch_item(&app, dir, id, sub, &item, !tight).await {
+                                Ok(one) if tight => piece_now(dir, one, stop).await,
+                                got => got,
+                            },
+                        };
                         let finished = done.fetch_add(1, Ordering::AcqRel) + 1;
                         say(
                             &app,
@@ -2266,6 +2424,27 @@ async fn pipeline(
                 .collect()
                 .await;
             stopped(stop)?;
+            // The disk filled underneath it (something else took the room): wait for room and carry on from what came,
+            // never go on without footage that's only short of space.
+            if let Some(error) = results.iter().find_map(|(_, got)| {
+                got.as_ref()
+                    .err()
+                    .filter(|error| crate::export_bar::out_of_space(error))
+            }) {
+                diag::warn(
+                    "script",
+                    &format!(
+                        "{}: the disk filled while its footage came down: {error}",
+                        super::cloud::named(id, store::text(&script, "title"))
+                    ),
+                );
+                let left: Vec<(u64, u64)> = results
+                    .iter()
+                    .filter(|(_, got)| got.is_err())
+                    .filter_map(|(item, _)| item.size.map(|size| (size, size)))
+                    .collect();
+                return Err(Failure::no_room(needs(&left).tight));
+            }
             let mut came: Vec<Fetched> = Vec::new();
             let mut missing: Vec<Value> = Vec::new();
             for (item, got) in results {
@@ -2359,9 +2538,11 @@ async fn pipeline(
                     url: String::new(),
                     ext: extension(&path.to_string_lossy()),
                     source: None,
+                    size: None,
                 },
                 read: path,
                 found,
+                held: None,
             }]
         }
         other => {
@@ -2375,7 +2556,10 @@ async fn pipeline(
     for recording in &mut fetched {
         stopped(stop)?;
         let claimed = recording.found.duration_ms;
-        let held = media::playable_ms(&recording.read, claimed).await;
+        let held = match recording.held {
+            Some(held) => held,
+            None => media::playable_ms(&recording.read, claimed).await,
+        };
         if held < claimed {
             super::missing::add_note(
                 &mut script,
@@ -2433,9 +2617,7 @@ async fn pipeline(
         let mut made: Result<(), String> = Ok(());
         for (step, one) in fetched.iter().enumerate() {
             stopped(stop)?;
-            let piece = dir
-                .join("pieces")
-                .join(format!("{:02}.mp4", one.item.index));
+            let piece = piece_of(dir, one.item.index);
             if !media::readable(&piece).await {
                 say(
                     app,
@@ -2790,6 +2972,57 @@ mod tests {
         assert!(lines_for(&["https://example.com/v".to_owned()], false, 0)
             .unwrap_err()
             .starts_with("Unsupported compilation source"));
+    }
+
+    #[test]
+    fn a_folder_bigger_than_the_disk_needs_only_a_few_recordings_at_once() {
+        const GB: u64 = 1_000_000_000;
+        let ten: Vec<(u64, u64)> = (0..10).map(|_| (5 * GB, 5 * GB)).collect();
+        // Every piece and the preview joined from them, and 1 GB over, either way.
+        let made = 10 * 2 * GB + GB;
+        assert_eq!(
+            needs(&ten),
+            Needs {
+                whole: 50 * GB + made,
+                tight: 15 * GB + made
+            }
+        );
+        // The biggest are what could be here together; one already down costs nothing more.
+        let few = [(0, 20 * GB), (GB, GB), (3 * GB, 3 * GB), (2 * GB, 2 * GB)];
+        let Needs { whole, tight } = needs(&few);
+        assert_eq!(whole, tight);
+        assert_eq!(needs(&[]).whole, GB);
+    }
+
+    #[test]
+    fn a_recording_let_go_is_known_by_its_piece() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let item = Item {
+            index: 3,
+            from: "drive:abc".to_owned(),
+            title: "Dashcam".to_owned(),
+            url: String::new(),
+            ext: "mp4".to_owned(),
+            source: None,
+            size: Some(9),
+        };
+        std::fs::create_dir_all(dir.join("pieces")).unwrap();
+        let piece = piece_of(dir, 3);
+        std::fs::write(&piece, b"piece").unwrap();
+        assert!(kept_piece(dir, &item).is_none() && !kept_any(dir));
+        let kept = json!({"from": "drive:abc", "video": false, "audio": true, "durationMs": 900.0, "heldMs": 800.0});
+        std::fs::write(piece.with_extension("json"), kept.to_string()).unwrap();
+        assert!(kept_any(dir));
+        let found = kept_piece(dir, &item).unwrap();
+        assert_eq!((found.found.video, found.found.audio), (false, true));
+        assert_eq!((found.found.duration_ms, found.held), (900.0, Some(800.0)));
+        // Its link was replaced since: it's fetched.
+        let other = Item {
+            from: "drive:xyz".to_owned(),
+            ..item
+        };
+        assert!(kept_piece(dir, &other).is_none());
     }
 
     #[test]

@@ -366,6 +366,190 @@ fn do_sends_the_turn_with_its_model() {
     );
 }
 
+const SCRIPT: &str = "6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50";
+
+fn script_only() -> serde_json::Value {
+    j!({ "id": SCRIPT, "short": "abcd0", "title": "The traffic stop", "editProject": null })
+}
+
+#[test]
+fn do_sends_the_pictures_it_is_given() {
+    let server = mock(|req| match (req.method.as_str(), req.route()) {
+        ("GET", "/api/host/projects") => Some(json(projects())),
+        ("POST", "/api/projects/proj-0001-alpha/upload") => {
+            Some(json(j!({ "rev": 2, "added": ["m-7"] })))
+        }
+        ("POST", "/api/projects/proj-0001-alpha/agent") => Some(json(j!({ "ok": true }))),
+        _ => None,
+    });
+    let home = running_home(server.port);
+    let picture = home.path().join("look.png");
+    std::fs::write(&picture, b"a picture").unwrap();
+    let picture = picture.to_str().unwrap();
+    let ran = edit(
+        home.path(),
+        server.port,
+        &["do", ID, "match this look", "--image", picture],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let body = server
+        .find("POST", "/api/projects/proj-0001-alpha/agent")
+        .unwrap()
+        .json();
+    assert_eq!(body["text"], "match this look");
+    let attached: serde_json::Value =
+        serde_json::from_str(body["attachments"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        attached,
+        j!([{ "name": "look.png", "kind": "image", "media": "m-7" }])
+    );
+    // Not a picture, or not there: refused before anything is sent.
+    let asked = server.requests().len();
+    for wrong in ["gone.png", "Cargo.toml"] {
+        let ran = edit(
+            home.path(),
+            server.port,
+            &["do", ID, "match this look", "--image", wrong],
+        );
+        assert_ne!(ran.code, 0, "{wrong}");
+        assert!(ran.stderr.contains(wrong), "{}", ran.stderr);
+    }
+    assert!(server
+        .requests()
+        .iter()
+        .skip(asked)
+        .all(|one| one.method == "GET"));
+}
+
+#[test]
+fn a_script_with_no_video_is_marked_done() {
+    let server = mock(|req| match (req.method.as_str(), req.route()) {
+        ("GET", "/api/host/projects") => Some(json(projects())),
+        ("GET", "/api/host/scripts/resolve") => Some(json(script_only())),
+        ("POST", "/api/later") => Some(json(j!({ "ok": true }))),
+        _ => None,
+    });
+    let home = running_home(server.port);
+    let ran = edit(home.path(), server.port, &["done", "abcd0"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout.trim(), "The traffic stop (abcd0, script): done");
+    let ran = edit(home.path(), server.port, &["done", "abcd0", "--undo"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let sent: Vec<serde_json::Value> = server
+        .requests()
+        .iter()
+        .filter(|one| one.method == "POST")
+        .map(common::Req::json)
+        .collect();
+    let key = format!("script:{SCRIPT}");
+    assert_eq!(
+        sent,
+        vec![
+            j!({ "key": key, "done": true }),
+            j!({ "key": key, "back": true })
+        ]
+    );
+}
+
+#[test]
+fn a_stuck_script_is_stopped_retried_and_deleted() {
+    let server = mock(|req| match (req.method.as_str(), req.route()) {
+        ("GET", "/api/host/scripts/resolve") => Some(json(script_only())),
+        ("POST", route) if route.ends_with("/stop") => Some(json(
+            j!({ "stopped": true, "import": true, "claude": false }),
+        )),
+        ("POST", route) if route.ends_with("/resume") => Some(json(j!({ "id": SCRIPT }))),
+        ("DELETE", _) => Some(json(j!({ "ok": true }))),
+        _ => None,
+    });
+    let home = running_home(server.port);
+    let run = |args: &[&str]| edit(home.path(), server.port, args);
+    let stopped = run(&["script", "stop", "abcd0"]);
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    assert!(stopped.stdout.contains("edit script retry abcd0"));
+    assert_eq!(run(&["script", "retry", "abcd0"]).code, 0);
+    let path = format!("/api/script/scripts/{SCRIPT}");
+    let retried = server.find("POST", &format!("{path}/resume")).unwrap();
+    assert_eq!(retried.json(), j!({ "kind": "retry" }));
+    // Gone for the team, for good: only once it's said twice.
+    let asked = run(&["script", "delete", "abcd0"]);
+    assert_ne!(asked.code, 0);
+    assert!(asked.stderr.contains("--yes"), "{}", asked.stderr);
+    assert!(server.find("DELETE", &path).is_none());
+    assert_eq!(run(&["script", "delete", "abcd0", "--yes"]).code, 0);
+    assert!(server.find("DELETE", &path).is_some());
+}
+
+#[test]
+fn a_scripts_footage_is_let_go_by_its_id() {
+    let server = mock(|req| match (req.method.as_str(), req.route()) {
+        ("GET", "/api/host/projects") => Some(json(projects())),
+        ("GET", "/api/host/scripts/resolve") => Some(json(script_only())),
+        ("POST", "/api/host/cache/clean") => Some(json(j!({
+            "files": 2, "bytes": 14e9, "kept": null, "held": [],
+            "view": { "free": 40e9, "keepFree": 20e9, "projects": [], "scripts": [] }
+        }))),
+        _ => None,
+    });
+    let home = running_home(server.port);
+    for flag in ["--script", "--project"] {
+        let ran = edit(home.path(), server.port, &["cache", "clean", flag, "abcd0"]);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert!(
+            ran.stdout
+                .starts_with("The traffic stop: let go of 2 files: 14 GB freed"),
+            "{}",
+            ran.stdout
+        );
+    }
+    let sent = server.find("POST", "/api/host/cache/clean").unwrap().json();
+    assert_eq!(sent, j!({ "script": SCRIPT }));
+}
+
+#[test]
+fn a_scripts_note_is_marked_from_its_id_or_its_script() {
+    let server = mock(|req| match (req.method.as_str(), req.route()) {
+        ("GET", "/api/host/note-project") => {
+            Some(json(j!({ "script": SCRIPT, "note": "note-alpha-1" })))
+        }
+        ("GET", "/api/host/scripts/resolve") => Some(json(script_only())),
+        ("POST", _) => Some(json(j!({ "note": "note-alpha-1", "status": "done" }))),
+        _ => None,
+    });
+    let home = running_home(server.port);
+    for args in [
+        vec!["feedback", "done", "note-a", "Said", "deputy"],
+        vec![
+            "feedback",
+            "done",
+            "note-a",
+            "Said deputy",
+            "--script",
+            "abcd0",
+            "--replace",
+        ],
+    ] {
+        let ran = edit(home.path(), server.port, &args);
+        assert_eq!(ran.code, 0, "{args:?} {}", ran.stderr);
+        assert_eq!(ran.stdout.trim(), "note-alpha-1: done");
+    }
+    let sent: Vec<serde_json::Value> = server
+        .requests()
+        .iter()
+        .filter(|one| {
+            one.method == "POST" && one.route() == format!("/api/host/scripts/{SCRIPT}/feedback")
+        })
+        .map(common::Req::json)
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            j!({ "note": "note-alpha-1", "action": "done", "words": "Said deputy" }),
+            j!({ "note": "note-a", "action": "done", "words": "Said deputy", "replace": true })
+        ]
+    );
+}
+
 fn personal_devices() -> serde_json::Value {
     j!({"local":"local-123", "devices":[
         {"machine":"local-123","name":"Laptop","online":true,"persistent":false},

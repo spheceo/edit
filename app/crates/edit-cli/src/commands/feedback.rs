@@ -9,7 +9,8 @@
 //!
 //! A note is its id as listed (the start of a review note's, or app:<id> for the team's own notes in Edit); the
 //! project is found from it when this machine has heard the review, else given with --project. A script's
-//! review link or id lists that script's notes (#50).
+//! review link or id lists that script's notes (#50), and they're marked the same way (#209): the script is found from
+//! the note too, else given with --script.
 
 use crate::client::{is_review_link, Client};
 use crate::commands::tool::call_tool;
@@ -21,7 +22,7 @@ use crate::{obj, out, Fail, Res};
 
 const USAGE: &str = "usage:
   edit feedback <project|script|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach]] [--json]
-  edit feedback done|unfixed|answer <note> \"<words>\" [--project <p>] [--replace] [--json]";
+  edit feedback done|unfixed|answer <note> \"<words>\" [--project <p> | --script <s>] [--replace] [--json]";
 
 fn chars(text: &str) -> usize {
     text.chars().count()
@@ -203,6 +204,34 @@ pub fn said_line(said: &str) -> String {
     lines.join("\n")
 }
 
+/// `done|unfixed|answer` on a script's review note (#209).
+async fn mark_script_note(
+    client: &Client,
+    script: &str,
+    action: &str,
+    note: &str,
+    words: &[String],
+    given: &Flags,
+) -> Res<()> {
+    let mut body = obj! { "note" => note, "action" => action, "words" => words.join(" ") };
+    if given.has("replace") {
+        body.set("replace", J::Bool(true));
+    }
+    let answer = client
+        .api(
+            "POST",
+            &format!("/api/host/scripts/{}/feedback", encode(script)),
+            Some(&body),
+        )
+        .await?;
+    if given.json {
+        out(&answer.pretty());
+    } else {
+        out(&said_line(&answer.pretty()));
+    }
+    Ok(())
+}
+
 fn width() -> usize {
     terminal_columns(libc::STDOUT_FILENO).unwrap_or(120)
 }
@@ -224,12 +253,17 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         _ => None,
     };
     if let Some((tool, key)) = action {
-        given.check(&["project", "replace"], USAGE)?;
+        given.check(&["project", "script", "replace"], USAGE)?;
         let Some((note, words)) = rest.split_first().filter(|(_, words)| !words.is_empty()) else {
             return Err(Fail::new(format!(
-                "usage: edit feedback {first} <note> \"<{key}>\" [--project <p>]"
+                "usage: edit feedback {first} <note> \"<{key}>\" [--project <p> | --script <s>]"
             )));
         };
+        if let Some(script) = given.get("script") {
+            let script = client.resolve_script(&script).await?;
+            return mark_script_note(client, script.get("id").text(), first, note, words, &given)
+                .await;
+        }
         let (project, id) = match given.get("project") {
             Some(scope) => (client.resolve_project(&scope).await?.id, note.clone()),
             None if note.starts_with("app:") => {
@@ -245,6 +279,10 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
                         None,
                     )
                     .await?;
+                if let Some(script) = found.get("script").str() {
+                    let note = found.get("note").text();
+                    return mark_script_note(client, script, first, note, words, &given).await;
+                }
                 (found.get("id").cell(), found.get("note").cell())
             }
         };

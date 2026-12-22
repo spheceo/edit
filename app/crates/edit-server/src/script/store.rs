@@ -148,7 +148,74 @@ fn completed(dir: &Path, mut script: Value) -> Value {
             }
         }
     }
+    unstack(&mut script);
     script
+}
+
+/// How long a word moved off the next speaker's first one is given, when there's room before it.
+const UNSTACKED_MS: f64 = 120.0;
+
+/// Words a hearing stamped on the next speaker's first word (each a millisecond long, on its very millisecond, #208)
+/// moved to just before it, where they were said: a clip trimmed to that word then has none of them. They take the
+/// time before it, back to the word before them and never into the recording before; with no time there they stay.
+pub fn unstack(script: &mut Value) {
+    let starts: Vec<f64> = parts(script)
+        .iter()
+        .filter_map(|part| number(part, "startMs"))
+        .collect();
+    let Some(words) = script.get_mut("words").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let start = |words: &[Value], at: usize| words.get(at).and_then(|word| number(word, "startMs"));
+    let mut first = 0;
+    while let Some(on) = start(words, first) {
+        let mut last = first;
+        while start(words, last + 1) == Some(on) {
+            last += 1;
+        }
+        let group = first..last;
+        first = last + 1;
+        if group.is_empty() {
+            continue;
+        }
+        let speaker = |at: usize| words.get(at).and_then(|word| word.get("speaker"));
+        // Up to the last one that isn't the next speaker's own.
+        let Some(others) = group.clone().rev().find(|at| speaker(*at) != speaker(last)) else {
+            continue;
+        };
+        let from = group.start;
+        let slight = (from..=others).all(|at| {
+            words
+                .get(at)
+                .and_then(|word| number(word, "endMs"))
+                .is_some_and(|end| end <= on + 1.0)
+        });
+        let count = others + 1 - from;
+        let floor = from
+            .checked_sub(1)
+            .and_then(|before| start(words, before))
+            .into_iter()
+            .chain(starts.iter().copied().filter(|part| *part <= on))
+            .fold(0.0_f64, f64::max);
+        let each = ((on - floor) / (count + 1) as f64)
+            .floor()
+            .min(UNSTACKED_MS);
+        if !slight || each < 1.0 {
+            continue;
+        }
+        let begin = on - each * count as f64;
+        if let Some(before) = from.checked_sub(1).and_then(|at| words.get_mut(at)) {
+            if number(before, "endMs").is_some_and(|end| end > begin) {
+                object(before).insert("endMs".to_owned(), super::tidy::whole(begin));
+            }
+        }
+        for (place, word) in words.iter_mut().skip(from).take(count).enumerate() {
+            let at = begin + each * place as f64;
+            let fields = object(word);
+            fields.insert("startMs".to_owned(), super::tidy::whole(at));
+            fields.insert("endMs".to_owned(), super::tidy::whole(at + each));
+        }
+    }
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -822,6 +889,65 @@ mod tests {
         assert!(in_the_making("piece-1.partial.mp4"));
         assert!(!in_the_making("proxy.mp4"));
         assert!(!in_the_making("partial.mp4"));
+    }
+
+    #[test]
+    fn words_stacked_on_the_next_speakers_first_word_come_before_it() {
+        let word = |id: &str, start: i64, end: i64, speaker: &str| json!({ "id": id, "startMs": start, "endMs": end, "speaker": speaker });
+        let times = |script: &Value| -> Vec<(i64, i64)> {
+            words(script)
+                .iter()
+                .map(|one| {
+                    (
+                        one["startMs"].as_i64().unwrap(),
+                        one["endMs"].as_i64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        // "walked to the door." all on the millisecond the officer starts.
+        let stacked = json!([
+            word("walked", 1000, 2000, "a"),
+            word("to", 2000, 2001, "a"),
+            word("the", 2000, 2001, "a"),
+            word("door", 2000, 2001, "a"),
+            word("Stop", 2000, 2300, "b"),
+            word("there", 2300, 2600, "b"),
+        ]);
+        let mut script = json!({ "words": stacked });
+        unstack(&mut script);
+        let fixed = [
+            (1000, 1640),
+            (1640, 1760),
+            (1760, 1880),
+            (1880, 2000),
+            (2000, 2300),
+            (2300, 2600),
+        ];
+        assert_eq!(times(&script), fixed);
+        // A clip trimmed to the officer's first word says none of them.
+        let said: Vec<&str> = words(&script)
+            .iter()
+            .filter(|one| {
+                one["endMs"].as_i64() > Some(2000) && one["startMs"].as_i64() < Some(2600)
+            })
+            .filter_map(|one| one["id"].as_str())
+            .collect();
+        assert_eq!(said, ["Stop", "there"]);
+        unstack(&mut script);
+        assert_eq!(times(&script), fixed, "once is enough");
+        // Little room: what there is, shared. None (a recording starts there), or one speaker's own: left alone.
+        let mut tight = json!({ "words": [word("a", 1996, 2000, "a"), word("b", 2000, 2001, "a"), word("c", 2000, 2400, "b")] });
+        unstack(&mut tight);
+        assert_eq!(times(&tight), [(1996, 1998), (1998, 2000), (2000, 2400)]);
+        for mut left in [
+            json!({ "words": stacked, "parts": [{ "startMs": 0 }, { "startMs": 2000 }] }),
+            json!({ "words": [word("a", 1000, 2000, "a"), word("b", 2000, 2001, "a"), word("c", 2000, 2400, "a")] }),
+        ] {
+            let before = left.clone();
+            unstack(&mut left);
+            assert_eq!(left, before);
+        }
     }
 
     #[test]

@@ -815,7 +815,12 @@ fn done_edits(rows: &Value, now: u64) -> HashSet<String> {
             {
                 return None;
             }
-            let id = row.get("key")?.as_str()?.strip_prefix("edit:")?;
+            // A done script keeps its whole key (`script:<id>`), which no project's id looks like.
+            let key = row.get("key")?.as_str()?;
+            if key.starts_with("script:") {
+                return Some(key.to_owned());
+            }
+            let id = key.strip_prefix("edit:")?;
             ledger::is_id(id).then(|| id.to_owned())
         })
         .collect()

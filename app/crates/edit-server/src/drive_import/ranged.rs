@@ -151,6 +151,11 @@ struct Remote {
     version: String,
 }
 
+/// How many bytes a Drive file has, when Drive says.
+pub(crate) async fn size_of(app: &App, id: &str) -> Option<u64> {
+    metadata(app, id).await.ok()?.size
+}
+
 async fn metadata(app: &App, id: &str) -> Result<Remote, String> {
     let address = format!(
         "{API}/files/{}?fields=size,md5Checksum,version&supportsAllDrives=true",

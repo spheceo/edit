@@ -15,6 +15,7 @@
 //!   GET  /api/host/scripts/resolve?ref= the script a link, id, short id, prefix or title names
 //!   GET  /api/host/scripts/{id}/outline its cut-ins (role, narration) and clips (length, words)
 //!   GET  /api/host/scripts/{id}/feedback {script, notes}: its review notes, read only
+//!   POST /api/host/scripts/{id}/feedback {note, action: done|unfixed|answer, words, replace?}: one marked (#209)
 //!
 //! A question is something the app would ask the person and the import waits on (or, laid out already, keeps asking):
 //! footage it couldn't fetch (another link for it, or go on without it), an import that stopped (try again). Each has
@@ -75,7 +76,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/host/scripts/{id}/outline", get(script_outline_route))
         .route(
             "/api/host/scripts/{id}/feedback",
-            get(script_feedback_route),
+            get(script_feedback_route).post(script_mark_route),
         )
 }
 
@@ -780,14 +781,56 @@ pub fn note_project(app: &App, given: &str) -> ApiResult<Value> {
                 _ => id,
             },
         })),
-        [] => Err(not_found(format!(
-            "No review note {given} is known here: give --project <p> (edit feedback <p> lists its notes)."
-        ))),
+        [] => match script_note_named(app, &id)? {
+            Some((script, note)) => Ok(json!({ "script": script, "note": note })),
+            None => Err(not_found(format!(
+                "No review note {given} is known here: give --project <p>, or --script <s> for a script's (edit feedback <p> lists its notes)."
+            ))),
+        },
         many => Err(bad(format!(
             "{given} could be a note on {} projects: give its whole id, or --project",
             many.len()
         ))),
     }
+}
+
+/// The script whose review note `id` names (its whole id, or 6 or more characters of its start), and that note.
+fn script_note_named(app: &App, id: &str) -> ApiResult<Option<(String, String)>> {
+    let data = script_store::data_dir(app.store.home());
+    let known = known_script_notes(&data);
+    let found = named_notes(known.iter().map(|(_, note)| note), id);
+    match found.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(known
+            .iter()
+            .find(|(_, note)| text(note, "id") == Some(one.as_str()))
+            .and_then(|(script, _)| script.clone())
+            .map(|script| (script, one.clone()))),
+        many => Err(bad(format!(
+            "{id} could be {} script notes: give its whole id",
+            many.len()
+        ))),
+    }
+}
+
+/// The ids of the notes `id` names: that one, else those it starts (6 characters or more).
+fn named_notes<'a>(notes: impl Iterator<Item = &'a Value>, id: &str) -> Vec<String> {
+    let roots: Vec<&str> = notes
+        .filter(|note| note.get("parentId").is_none_or(Value::is_null))
+        .filter(|note| note.get("deleted") != Some(&Value::Bool(true)))
+        .filter_map(|note| text(note, "id"))
+        .collect();
+    if roots.contains(&id) {
+        return vec![id.to_owned()];
+    }
+    if id.chars().count() < 6 {
+        return Vec::new();
+    }
+    roots
+        .into_iter()
+        .filter(|one| one.starts_with(id))
+        .map(str::to_owned)
+        .collect()
 }
 
 async fn note_project_route(
@@ -1025,6 +1068,17 @@ fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
             other => json!(other.to_string()),
         })
         .unwrap_or(Value::Null);
+    // Its footage still coming in: how far it is, and what it waits for.
+    let importing = (text(script, "status") != Some("ready"))
+        .then(|| {
+            crate::script::imports::progress(app)
+                .into_iter()
+                .find(|one| text(one, "id") == Some(id.as_str()))
+        })
+        .flatten()
+        .map(|one| {
+            json!({ "stage": one.get("stage"), "percent": one.get("percent"), "detail": one.get("detail") })
+        });
     Some(json!({
         "id": id,
         "short": short_id(&id),
@@ -1040,6 +1094,7 @@ fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
         "proposalsCount": script.get("proposals").and_then(Value::as_array).map_or(0, Vec::len),
         "building": building,
         "sharing": sharing,
+        "importing": importing,
         "editProject": edit_project,
         "updatedAt": script.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0),
         "here": true,
@@ -1571,26 +1626,36 @@ async fn script_outline_route(
     Ok(Json(outline).into_response())
 }
 
-/// The review notes script mode keeps for script `id` (`<data>/reviews/notes.json`), oldest first.
-fn script_notes(data: &Path, id: &str) -> Vec<Value> {
+/// Every review note script mode keeps (`<data>/reviews/notes.json`), each with the script it's on.
+fn known_script_notes(data: &Path) -> Vec<(Option<String>, Value)> {
     let known: Value = std::fs::read_to_string(data.join("reviews").join("notes.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null);
     let links = known.get("links").and_then(Value::as_object);
-    let mut notes: Vec<Value> = known
+    known
         .get("notes")
         .and_then(Value::as_object)
-        .map(|notes| notes.values().cloned().collect())
-        .unwrap_or_default();
-    notes.retain(|note| {
-        let script = text(note, "scriptId").or_else(|| {
-            text(note, "reviewId")
-                .and_then(|review| links.and_then(|links| links.get(review)))
-                .and_then(Value::as_str)
-        });
-        script == Some(id)
-    });
+        .into_iter()
+        .flat_map(Map::values)
+        .map(|note| {
+            let script = text(note, "scriptId").or_else(|| {
+                text(note, "reviewId")
+                    .and_then(|review| links.and_then(|links| links.get(review)))
+                    .and_then(Value::as_str)
+            });
+            (script.map(str::to_owned), note.clone())
+        })
+        .collect()
+}
+
+/// The review notes of script `id`, oldest first.
+fn script_notes(data: &Path, id: &str) -> Vec<Value> {
+    let mut notes: Vec<Value> = known_script_notes(data)
+        .into_iter()
+        .filter(|(script, _)| script.as_deref() == Some(id))
+        .map(|(_, note)| note)
+        .collect();
     notes.sort_by(|a, b| {
         let at = |note: &Value| note.get("createdAt").and_then(Value::as_f64).unwrap_or(0.0);
         at(a).total_cmp(&at(b))
@@ -1644,9 +1709,136 @@ async fn script_feedback_route(
     Ok(Json(script_feedback(&app, &id).await?).into_response())
 }
 
+/// The version a fix is in: the one shared last, or the next one when the script changed since.
+fn fixed_in(script: &Value) -> i64 {
+    let review = script.get("review");
+    let number = |value: Option<&Value>| value.and_then(Value::as_i64);
+    let shared = number(review.and_then(|review| review.get("version"))).unwrap_or(0);
+    let changed = number(script.get("revision")).unwrap_or(0)
+        > number(review.and_then(|review| review.get("revision"))).unwrap_or(0);
+    if shared == 0 || changed {
+        shared + 1
+    } else {
+        shared
+    }
+}
+
+/// One of a script's review notes marked from a shell, as the script's own agent marks it (script/fixing.rs `finish`):
+/// `done` (what changed for it) and `answer` settle it on the review, `unfixed` says why it's left open.
+async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResult<Value> {
+    use crate::script::reviews;
+    let row = resolve_script(app, reference)
+        .await?
+        .ok_or_else(|| not_found("no such script"))?;
+    let id = text(&row, "id").unwrap_or_default().to_owned();
+    let data = script_store::data_dir(app.store.home());
+    app.script.check_for(app, &data, &id)?;
+    let field = |name: &str| text(given, name).unwrap_or("").trim().to_owned();
+    let (action, words, wanted) = (field("action"), field("words"), field("note"));
+    if !matches!(action.as_str(), "done" | "unfixed" | "answer") {
+        return Err(bad("action is done, unfixed or answer"));
+    }
+    if words.is_empty() {
+        return Err(bad("say what changed, why it's left, or the answer"));
+    }
+    // As it stands now: a note marked on another computer isn't marked over.
+    if let Err(error) = reviews::poll(app, &data).await {
+        diag::warn("script", &format!("review notes: {error}"));
+    }
+    let (notes_of, script_id) = (data.clone(), id.clone());
+    let notes = blocking(move || script_notes(&notes_of, &script_id)).await?;
+    let wanted = wanted.trim_start_matches('[').trim_end_matches(']');
+    let found = named_notes(notes.iter(), wanted);
+    let [note_id] = found.as_slice() else {
+        return Err(if found.is_empty() {
+            not_found(format!(
+                "No review note {wanted} on that script (edit feedback {} lists them).",
+                short_id(&id)
+            ))
+        } else {
+            bad(format!(
+                "{wanted} could be {} notes: give its whole id",
+                found.len()
+            ))
+        });
+    };
+    let note = notes
+        .iter()
+        .find(|note| text(note, "id") == Some(note_id.as_str()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if !reviews::is_open(&note) && given.get("replace") != Some(&Value::Bool(true)) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "That note is done already: \"{}\" (--replace marks it again).",
+                text(&note, "fixSummary").unwrap_or("")
+            ),
+        ));
+    }
+    if action == "unfixed" {
+        reviews::agent_reply(app, &data, note_id, &words)
+            .await
+            .map_err(|why| ApiError::new(StatusCode::BAD_GATEWAY, why))?;
+        return Ok(json!({ "note": note_id, "script": id, "status": "left open" }));
+    }
+    let dir = script_store::script_dir(&data, &id)?;
+    let script = blocking(move || script_store::read(&dir)).await??;
+    let mark = reviews::Mark {
+        version: fixed_in(&script),
+        ranges: Vec::new(),
+        summary: words,
+        outcome: (text(&note, "intent") == Some("suggestion")).then_some(if action == "done" {
+            "accepted"
+        } else {
+            "rejected"
+        }),
+    };
+    let landed = reviews::resolve(app, &data, note_id, &mark).await;
+    let mut answer = json!({ "note": note_id, "script": id, "status": if action == "done" { "done" } else { "answered" } });
+    if !landed {
+        script_store::object(&mut answer).insert(
+            "warning".to_owned(),
+            json!("The review couldn't be told just now: Edit tries again by itself."),
+        );
+    }
+    Ok(answer)
+}
+
+async fn script_mark_route(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let bytes = axum::body::to_bytes(request.into_body(), crate::http::body::BODY_LIMIT)
+        .await
+        .unwrap_or_default();
+    let given: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Ok(Json(script_mark(&app, &id, &given).await?).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_note_is_named_by_its_start_and_fixed_in_the_version_that_has_it() {
+        let notes = [
+            json!({ "id": "note-alpha-1" }),
+            json!({ "id": "note-beta-2", "parentId": null }),
+            json!({ "id": "note-beta-3", "parentId": "note-beta-2" }),
+            json!({ "id": "note-gone-4", "deleted": true }),
+        ];
+        let named = |id: &str| named_notes(notes.iter(), id);
+        assert_eq!(named("note-alpha-1"), ["note-alpha-1"]);
+        assert_eq!(named("note-b"), ["note-beta-2"], "never a reply");
+        assert_eq!(named("note-").len(), 0, "too short to name one");
+        assert_eq!(named("note-g").len(), 0);
+        let script = |revision: i64| json!({ "revision": revision, "review": { "version": 2, "revision": 7 } });
+        assert_eq!(fixed_in(&script(7)), 2, "shared since the fix");
+        assert_eq!(fixed_in(&script(8)), 3, "not shared yet");
+        assert_eq!(fixed_in(&json!({ "revision": 3 })), 1);
+    }
 
     #[test]
     fn a_script_is_picked_by_any_of_its_names() {

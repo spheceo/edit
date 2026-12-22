@@ -468,7 +468,7 @@ async fn reviews_notes_and_review_links_are_read_without_taking_anything() {
 
     let unknown = client.get("/api/host/note-project?note=abcdef123").await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
-    assert_eq!(unknown.json()["error"], "No review note abcdef123 is known here: give --project <p> (edit feedback <p> lists its notes).");
+    assert_eq!(unknown.json()["error"], "No review note abcdef123 is known here: give --project <p>, or --script <s> for a script's (edit feedback <p> lists its notes).");
     let not_link = client
         .get("/api/host/review-project?link=https%3A%2F%2Fexample.com%2Fx")
         .await;

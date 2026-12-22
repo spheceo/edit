@@ -1,9 +1,12 @@
 //! The commands that ask Edit to make something of a project (cli.ts):
 //!
 //!   edit export <id> [--review [--into <review>]] [--wait[=review|full]] [--json]
-//!   edit do <id> "<instruction>" [--model <name>] [--effort <level>] [--wait] [--hold-narration]
+//!   edit do <id> "<instruction>" [--image <file>]… [--model <name>] [--effort <level>] [--wait] [--hold-narration]
+//!                                         a picture given goes with the message, as one attached in Edit's chat (#206)
 //!   edit report "<what's wrong>" ["<what happened>"] [--project <id>] [--json]
 //!   edit render <id|link> [--effect <name>] [--force] [--wait] [--timeout 2h] [--notify] [--json]
+
+use std::path::PathBuf;
 
 use crate::client::Client;
 use crate::flags::Flags;
@@ -11,6 +14,9 @@ use crate::json::J;
 use crate::short_id::encode;
 use crate::wait::{self, timeout_of, wait_and_say, Notify, Say};
 use crate::{err, obj, out, say, Fail, Res};
+
+/// What `edit do --image` takes.
+const PICTURES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "heic"];
 
 /// Follows what was started to its end, as `edit wait` does (its exit code as the command's).
 async fn follow(client: &Client, what: &str, id: &str, json: bool) -> Res<()> {
@@ -117,19 +123,68 @@ fn stdin_text() -> Res<String> {
     Ok(text)
 }
 
+/// The pictures `--image` names, each a file here: refused before anything is sent.
+fn pictures_of(given: &Flags) -> Res<Vec<PathBuf>> {
+    let named = given.all("image");
+    if named.is_empty() && given.has("image") {
+        return Err(Fail::new("--image needs a picture file"));
+    }
+    named
+        .iter()
+        .map(|one| {
+            let path = PathBuf::from(one);
+            let picture = path
+                .extension()
+                .and_then(|kind| kind.to_str())
+                .is_some_and(|kind| PICTURES.contains(&kind.to_lowercase().as_str()));
+            if !path.is_file() {
+                Err(Fail::new(format!("{one}: no such file")))
+            } else if picture {
+                Ok(path)
+            } else {
+                Err(Fail::new(format!(
+                    "{one}: --image takes a picture ({})",
+                    PICTURES.join(", ")
+                )))
+            }
+        })
+        .collect()
+}
+
+/// The pictures put in the project, as the message names them.
+async fn attach(client: &Client, project: &str, pictures: &[PathBuf]) -> Res<Vec<J>> {
+    let mut out = Vec::new();
+    for path in pictures {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let answer = super::transfer::upload(client, project, path, false).await?;
+        let media = answer
+            .get("added")
+            .arr()
+            .first()
+            .and_then(J::str)
+            .ok_or_else(|| Fail::new(format!("{name}: Edit couldn't read it as a picture")))?;
+        out.push(obj! { "name" => name, "kind" => "image", "media" => media });
+    }
+    Ok(out)
+}
+
 pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
     if given.want_help() {
-        out("usage: edit do <project> <instruction> [--model <name>] [--effort <level>] [--wait] [--json]");
+        out("usage: edit do <project> <instruction> [--image <file>]… [--model <name>] [--effort <level>] [--wait] [--json]");
         return Ok(());
     }
     let id = given.rest.first();
     let said = given.rest.get(1..).unwrap_or(&[]).join(" ");
     let Some(id) = id.filter(|_| !said.is_empty()) else {
         return Err(Fail::new(
-            "Usage: edit do <project> <instruction> [--model <name>] [--effort <level>] [--wait]",
+            "Usage: edit do <project> <instruction> [--image <file>]… [--model <name>] [--effort <level>] [--wait]",
         ));
     };
+    let pictures = pictures_of(&given)?;
     let found = client.resolve_project(id).await?;
     let prompt = if said == "-" {
         stdin_text()?
@@ -140,6 +195,7 @@ pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
         said
     };
     let path = encode(&found.id);
+    let attached = attach(client, &format!("/api/projects/{path}"), &pictures).await?;
     if given.has("hold-narration") {
         client
             .api(
@@ -159,6 +215,10 @@ pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
     }
     if let Some(effort) = given.get("effort") {
         turn.set("effort", J::from(effort));
+    }
+    if !attached.is_empty() {
+        // A JSON list in a string, as the page sends it (agent/chat.rs `read_attached`).
+        turn.set("attachments", J::from(J::Arr(attached).compact()));
     }
     let res = client
         .api("POST", &format!("/api/projects/{path}/agent"), Some(&turn))

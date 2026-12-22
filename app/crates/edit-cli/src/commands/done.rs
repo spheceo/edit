@@ -2,7 +2,8 @@
 //! `edit:<project>` in Later (the same row Home's Done button sets); `--undo` moves it back. When the project came
 //! from a script, the script's row is marked too, so `edit scripts` says it. If the project carries the
 //! Trello card it started from, the server moves the card to its board's Done or Published list when there is one
-//! (#187); with neither, it stays where it is.
+//! (#187); with neither, it stays where it is. A script with no edit is done by itself (#203): `script:<id>`, the row
+//! Home's own Done button sets on it.
 
 use crate::client::Client;
 use crate::flags::Flags;
@@ -19,6 +20,29 @@ fn mark(key: &str, undo: bool) -> J {
     }
 }
 
+/// A script no edit was made from, marked done (or reopened) by itself.
+async fn script_done(client: &Client, script: &J, undo: bool, json: bool) -> Res<()> {
+    let id = script.get("id").text();
+    client
+        .api(
+            "POST",
+            "/api/later",
+            Some(&mark(&format!("script:{id}"), undo)),
+        )
+        .await?;
+    let title = script.get("title").text();
+    if json {
+        out(&obj! { "script" => id, "name" => title, "done" => !undo }.pretty());
+    } else {
+        out(&format!(
+            "{title} ({}, script): {}",
+            script.get("short").text(),
+            if undo { "reopened" } else { "done" }
+        ));
+    }
+    Ok(())
+}
+
 /// `edit done <ref> [--undo]`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
@@ -30,8 +54,18 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let [reference] = given.rest.as_slice() else {
         return Err(Fail::new(DONE_USAGE));
     };
-    let project = client.resolve_project(reference).await?;
     let undo = given.has("undo");
+    let project = match client.resolve_project(reference).await {
+        Ok(project) => project,
+        Err(why) => {
+            return match client.resolve_script(reference).await {
+                Ok(script) if script.get("editProject").is_null() => {
+                    script_done(client, &script, undo, given.json).await
+                }
+                _ => Err(why),
+            }
+        }
+    };
     let marked = client
         .api(
             "POST",

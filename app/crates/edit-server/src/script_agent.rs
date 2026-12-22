@@ -203,9 +203,17 @@ pub fn start_build(app: &Arc<App>, id: &str, asked: &Message) -> Result<Value, N
             .map_err(NotStarted::Refused)?;
     }
     if store::text(&script, "status") != "ready" {
-        return Err(NotStarted::Refused(
-            "The script's footage isn't ready yet: build it once it's imported.".to_owned(),
-        ));
+        let detail = crate::script::imports::progress(app)
+            .into_iter()
+            .find(|one| store::text(one, "id") == id)
+            .map(|one| store::text(&one, "detail").to_owned())
+            .filter(|detail| !detail.is_empty());
+        return Err(NotStarted::Refused(match detail {
+            Some(detail) => format!(
+                "The script's footage isn't ready yet: build it once it's imported. {detail}"
+            ),
+            None => "The script's footage isn't ready yet: build it once it's imported.".to_owned(),
+        }));
     }
     if store::words(&script).is_empty() {
         return Err(NotStarted::Refused(

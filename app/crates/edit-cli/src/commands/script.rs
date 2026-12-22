@@ -10,6 +10,8 @@
 //!   edit script build <id|link> [--note <note>] [--no-review] [--wait]
 //!   edit script versions <id|link>                       its saved versions, newest first
 //!   edit script restore <id|link> <version>              that version saved as the script again (#189)
+//!   edit script stop|retry <id|link>                     its import (or Claude's work on it) stopped, or tried again
+//!   edit script delete <id|link> --yes                   the script and its footage deleted, for the team too
 
 use crate::client::Client;
 use crate::commands::new::{
@@ -35,6 +37,9 @@ pub const SCRIPT_USAGE: &str = "usage:
   edit script share <id|review link> [--wait] [--timeout 1h] [--notify] [--json]
   edit script versions <id|review link> [--json]
   edit script restore <id|review link> <version> [--json]
+  edit script stop <id|review link> [--json]
+  edit script retry <id|review link> [--json]
+  edit script delete <id|review link> --yes [--json]
   edit script detach <project> [--json]";
 
 const DETACH_USAGE: &str = "usage: edit script detach <project> [--json]";
@@ -298,6 +303,20 @@ pub fn script_detail_text(
         lines.push(format!(
             "Sharing: {}",
             sharing.get("stage").str().unwrap_or("under way")
+        ));
+    }
+    let importing = found.get("importing");
+    if !importing.is_null() {
+        let detail = importing.get("detail").text();
+        lines.push(format!(
+            "Importing: {} {}%{}",
+            importing.get("stage").text(),
+            importing.get("percent").cell(),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" · {detail}")
+            }
         ));
     }
     if let Some(up) = script.get("previewUp").str() {
@@ -828,6 +847,67 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     ago_of(chosen.get("at")),
                     restored.get("revision").cell()
                 )
+            });
+            Ok(())
+        }
+        what @ ("stop" | "retry" | "delete") => {
+            given.check(if what == "delete" { &["yes"] } else { &[] }, SCRIPT_USAGE)?;
+            let [reference] = more else {
+                return Err(Fail::new(format!(
+                    "usage: edit script {what} <id|review link>{}",
+                    if what == "delete" { " --yes" } else { "" }
+                )));
+            };
+            let found = client.resolve_script(reference).await?;
+            let (id, short, title) = (
+                found.get("id").text(),
+                found.get("short").text(),
+                found.get("title").text(),
+            );
+            let path = script_path(id);
+            let (answer, words) = match what {
+                "stop" => {
+                    let answer = client.api("POST", &format!("{path}/stop"), None).await?;
+                    let stopped = answer.get("import").is_true() || answer.get("claude").is_true();
+                    (
+                        answer,
+                        if stopped {
+                            format!("stopped. Go on with: edit script retry {short}")
+                        } else {
+                            "nothing was running on it".to_owned()
+                        },
+                    )
+                }
+                "retry" => (
+                    client
+                        .api(
+                            "POST",
+                            &format!("{path}/resume"),
+                            Some(&obj! { "kind" => "retry" }),
+                        )
+                        .await?,
+                    format!("importing again. See it with: edit script {short}"),
+                ),
+                _ => {
+                    if !given.has("yes") {
+                        return Err(Fail::new(format!("{title} ({short}) and its footage go for the whole team, for good. If that's what you want: edit script delete {short} --yes")));
+                    }
+                    (
+                        client.api("DELETE", &path, None).await?,
+                        "deleted, with its footage".to_owned(),
+                    )
+                }
+            };
+            out(&if given.json {
+                let mut value = obj! { "script" => id };
+                if what == "stop" {
+                    value = value.spread(&answer);
+                } else {
+                    value.set(what, J::Bool(true));
+                }
+                value.pretty()
+            } else {
+                format!("{title} ({short}): {words}")
             });
             Ok(())
         }

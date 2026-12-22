@@ -24,6 +24,9 @@ USAGE
                           serving with its window closed (Quit, edit stop or host off stop it);
                           any install, Edit.app or a lone edit binary. On Linux it's an enabled
                           systemd user unit with lingering (a stale one of its name is replaced)
+  edit host show dock | both | menu-bar
+                          Where Edit shows: menu-bar hides its Dock icon. On Linux, both and menu-bar
+                          are the system tray
   edit login [--host] | logout | whoami
                           Sign in here. --host also keeps Edit serving after login with the window closed.
   edit devices            Your signed-in computers and whether they are online
@@ -59,6 +62,10 @@ USAGE
   edit script versions <id|link>  A script's saved versions: who made each and what changed
   edit script restore <id|link> <version>
                           Save that version as the script again (it's kept as a new version)
+  edit script stop|retry <id|link>
+                          Stop a script's import (or Claude's work on it), or try the import again
+  edit script delete <id|link> --yes
+                          Delete a script and its footage, for the whole team
   edit script detach <project>
                           Let an edit go of its script (its clips and media stay): a wrong edit
                           then never syncs back over the script it came from
@@ -68,7 +75,7 @@ USAGE
                           Start (or re-queue) unrendered timeline effects for a project
                           (--force: draw them again here even when their render is current)
   edit done <id|link> [--undo]
-                          Mark a video done (hidden from Home's list), or reopen it with --undo
+                          Mark a video, or a script with no video, done (hidden from Home's list), or reopen it with --undo
   edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify] [--hold-narration]
                           A project from each script (Doc, Trello card, Drive, YouTube, script
                           or script review link), its import started: id · short id · name at once.
@@ -82,7 +89,7 @@ USAGE
   edit feedback <id|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>']]
                           Its review's notes (video or script), read only; --wait blocks until
                           feedback arrives and stays quiet for --idle (default 30m)
-  edit feedback done|unfixed|answer <note> "<words>" [--project <id>] [--replace]
+  edit feedback done|unfixed|answer <note> "<words>" [--project <id> | --script <id>] [--replace]
                           Mark a note fixed (what changed), left open (why), or a question answered;
                           one done already keeps its summary unless --replace
   edit stills <id> <time> [<time> …] [--watermark] [--out <dir>]
@@ -127,9 +134,10 @@ USAGE
   edit export <id> [--review [--into <review>]] [--wait[=review|full]] [--json]
                           Export (or make a review link) on this machine; --wait follows it
                           (a review through its full-quality upload with --wait=full, or =review to stop at the link)
-  edit do <id> "<instruction>" [--model <name>] [--effort <level>] [--wait] [--hold-narration]
+  edit do <id> "<instruction>" [--image <file>]… [--model <name>] [--effort <level>] [--wait] [--hold-narration]
                           An agent turn on the project, on this machine (edit models: the names and
-                          efforts it takes; an unknown one is refused at once)
+                          efforts it takes; an unknown one is refused at once). --image: a picture it
+                          sees with the message (a look to match), given again for each
   edit footage where|pull|evict <id>
                           Which machines hold its footage; bring it here (--wait); let this copy go
   edit footage idle       Admins: R2 footage nobody has read in 14 days (a report; nothing is deleted)
@@ -160,10 +168,11 @@ USAGE
   edit release <id>       Push its changes and let go of its lock here
   edit take <id> [--wait] A cloud project brought here, with its footage (--wait: until it's down), and
                           who's editing it; its lock comes with the first change made here
-  edit cache              What the cache holds, by area and by project, and why each project's copies are here
-  edit cache clean [--project <id>] [--older-than 7d]
-                          Free what's safe now (and say why the rest stays); one project's copies; or
-                          what wasn't opened here in 7 days
+  edit cache              What the cache holds, by area and by project, and the footage each script
+                          holds, with why it's here
+  edit cache clean [--project <id> | --script <id>] [--older-than 7d] [--need 20GB]
+                          Free what's safe now (and say why the rest stays); one project's copies; one
+                          script's footage (it comes back from the cloud); or what wasn't opened here in 7 days
   edit brief <id> [--skills]
                           Print the project's channel style, add-ons, memories, skills, open notes,
                           effects folder path, and full editing instructions for an external agent

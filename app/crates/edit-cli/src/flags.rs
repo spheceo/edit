@@ -59,6 +59,8 @@ pub const VALUED: &[&str] = &[
     "--media",
     "--into",
     "--language",
+    "--image",
+    "--script",
 ];
 
 /// Flags every command takes: where Edit is, and JSON out.
@@ -90,6 +92,8 @@ pub struct Flags {
     /// Every flag name passed (`--channel`, `-h`), in order, once each.
     pub names: Vec<String>,
     given: Vec<(String, Given)>,
+    /// Every value a flag was given, in order, for one that can be repeated (`--image a.png --image b.png`).
+    every: Vec<(String, String)>,
 }
 
 impl Flags {
@@ -126,6 +130,9 @@ impl Flags {
     }
 
     fn put(&mut self, name: &str, value: Given) {
+        if let Given::Value(text) = &value {
+            self.every.push((name.to_owned(), text.clone()));
+        }
         match self.given.iter_mut().find(|(one, _)| one == name) {
             Some(pair) => pair.1 = value,
             None => {
@@ -145,6 +152,16 @@ impl Flags {
                 Given::Value(text) => Some(text.clone()),
                 Given::Set => None,
             })
+    }
+
+    /// Every value `--name` was given, in order.
+    pub fn all(&self, name: &str) -> Vec<String> {
+        let name = named(name);
+        self.every
+            .iter()
+            .filter(|(one, _)| *one == name)
+            .map(|(_, value)| value.clone())
+            .collect()
     }
 
     /// Whether `--name` was passed, with a value or without.
@@ -210,6 +227,15 @@ mod tests {
             given.check(&["model"], "usage: x").unwrap_err(),
             "unknown flag --wait, --effort\nusage: x"
         );
+    }
+
+    #[test]
+    fn a_repeated_flag_keeps_every_value() {
+        let given = Flags::parse(&args(&["p1", "--image", "a.png", "do it", "--image=b.png"]));
+        assert_eq!(given.all("image"), args(&["a.png", "b.png"]));
+        assert_eq!(given.get("image").as_deref(), Some("b.png"));
+        assert_eq!(given.rest, args(&["p1", "do it"]));
+        assert!(given.all("model").is_empty());
     }
 
     #[test]

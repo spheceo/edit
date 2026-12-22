@@ -4,6 +4,7 @@
 //!   edit cache                          the cache by area and by project, with why each project's copies are here
 //!   edit cache clean                    the cleaner's pass now; what stayed, and why, when the disk is still short
 //!   edit cache clean --project <id>     that project's copies let go now (never while it's open or working)
+//!   edit cache clean --script <id>      that script's footage left to the cloud now (it comes back when needed)
 //!   edit cache clean --older-than 7d    projects not opened here in 7 days let go as done ones, then the pass
 //!
 //! Kenobi, Dec 1: `edit cache clean` said "Cleaned 0 files: 0 B freed" with 48 GB cached at 98% disk, and nothing
@@ -18,7 +19,7 @@ use crate::words::{ago_at, now_ms, size};
 use crate::{obj, say, Fail, Res};
 
 pub const USAGE: &str =
-    "use edit cache, or edit cache clean [--project <id>] [--older-than 7d] [--need 20GB]";
+    "use edit cache, or edit cache clean [--project <id> | --script <id>] [--older-than 7d] [--need 20GB]";
 
 /// A number and its unit (`7d`, `20GB`): the number, and the unit lowercased (None when there's none).
 fn amount(text: &str, units: &[&str]) -> Option<(f64, Option<String>)> {
@@ -128,7 +129,48 @@ pub fn view_text(view: &J, now: f64, room: usize) -> String {
             middle: &[],
         },
     );
-    format!("{}\n\n{areas}\n\n{projects}\n\nedit cache clean frees what's safe now · --project <id> lets one go · --older-than 7d lets go what wasn't opened here in 7 days", head(view))
+    let projects = match scripts_text(view, now, room) {
+        Some(scripts) => format!("{projects}\n\n{scripts}"),
+        None => projects,
+    };
+    format!("{}\n\n{areas}\n\n{projects}\n\nedit cache clean frees what's safe now · --project <id> or --script <id> lets one go · --older-than 7d lets go what wasn't opened here in 7 days", head(view))
+}
+
+/// The footage each script holds here (its own folder, not the cache), and why it stays.
+fn scripts_text(view: &J, now: f64, room: usize) -> Option<String> {
+    let scripts: Vec<&J> = view
+        .get("scripts")
+        .arr()
+        .iter()
+        .filter(|one| num(one.get("bytes")) >= 1_000_000.0)
+        .collect();
+    if scripts.is_empty() {
+        return None;
+    }
+    let total: f64 = scripts.iter().map(|one| num(one.get("bytes"))).sum();
+    let rows: Vec<J> = scripts
+        .iter()
+        .map(|one| {
+            obj! {
+                "script" => one.get("short").clone(),
+                "name" => one.get("name").clone(),
+                "size" => size(num(one.get("bytes"))),
+                "changed" => ago_at(Some(num(one.get("changed"))), now),
+                "why" => one.get("why").clone(),
+            }
+        })
+        .collect();
+    let rows = table_fit(
+        &rows,
+        &["script", "name", "size", "changed", "why"],
+        Fit {
+            fit: &["why", "name"],
+            room,
+            drop: &["changed"],
+            middle: &[],
+        },
+    );
+    Some(format!("Scripts hold {} of footage\n{rows}", size(total)))
 }
 
 fn pad_end(text: &str, width: usize) -> String {
@@ -301,7 +343,19 @@ pub fn clean_text(done: &J, project: Option<&str>) -> String {
         lines.push("What's still here, and why:".to_owned());
         lines.extend(kept);
     }
-    lines.push("edit cache shows each project · edit cache clean --project <id> lets one go now · --older-than 2d lets go what wasn't opened here in 2 days".to_owned());
+    let scripts: f64 = view
+        .get("scripts")
+        .arr()
+        .iter()
+        .map(|one| num(one.get("bytes")))
+        .sum();
+    if scripts >= 1_000_000.0 {
+        lines.push(format!(
+            "  {} scripts' footage (edit cache says why each stays)",
+            pad_end(&size(scripts), 8)
+        ));
+    }
+    lines.push("edit cache shows each project · edit cache clean --project <id> or --script <id> lets one go now · --older-than 2d lets go what wasn't opened here in 2 days".to_owned());
     lines.join("\n")
 }
 
@@ -331,7 +385,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     if what != "clean" || given.rest.len() > 1 {
         return Err(Fail::new(USAGE));
     }
-    given.check(&["project", "older-than", "need"], USAGE)?;
+    given.check(&["project", "script", "older-than", "need"], USAGE)?;
     let older = given.get("older-than");
     let older_ms = match &older {
         None => None,
@@ -350,13 +404,33 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             ))
         })?),
     };
+    if given.has("script") && given.has("project") {
+        return Err(Fail::new(USAGE));
+    }
+    // A script's id given as the project is the script when no video was made from it.
+    let mut script = match given.get("script") {
+        None => None,
+        Some(query) => Some(client.resolve_script(&query).await?),
+    };
     let project = match given.get("project") {
         None => None,
-        Some(query) => Some(client.resolve_project(&query).await?),
+        Some(query) => match client.resolve_project(&query).await {
+            Ok(project) => Some(project),
+            Err(why) => {
+                script = Some(client.resolve_script(&query).await.map_err(|_| why)?);
+                None
+            }
+        },
     };
     let mut body = obj! {};
+    let mut name = None;
     if let Some(project) = &project {
         body.set("project", J::from(project.id.as_str()));
+        name = Some(project.name.clone());
+    }
+    if let Some(script) = &script {
+        body.set("script", script.get("id").clone());
+        name = Some(script.get("title").text().to_owned());
     }
     if let Some(ms) = older_ms {
         body.set("older_than_ms", J::Num(ms));
@@ -367,11 +441,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let done = client
         .api("POST", "/api/host/cache/clean", Some(&body))
         .await?;
-    say(
-        given.json,
-        &done,
-        &clean_text(&done, project.as_ref().map(|one| one.name.as_str())),
-    );
+    say(given.json, &done, &clean_text(&done, name.as_deref()));
     Ok(())
 }
 

@@ -3,9 +3,10 @@
 //!   POST /api/host/mode         {on} → {host}: host mode on or off (`edit host on|off`, its own process)
 //!   POST /api/host/stop         → {stopping, pid, home}: the window quits first, the server 300 ms later
 //!   POST /api/host/open         {path} → {shown}: a page of Edit's brought up in the window
-//!   GET  /api/host/cache        what the cache holds by area and by project, and why
-//!   POST /api/host/cache/clean  {project?, older_than_ms?, need_bytes?} → {files, bytes, kept, held, view}
+//!   GET  /api/host/cache        what the cache holds by area and by project, and the scripts' footage, and why
+//!   POST /api/host/cache/clean  {project?, script?, older_than_ms?, need_bytes?} → {files, bytes, kept, held, view}
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +24,7 @@ use crate::http::body::Body;
 use crate::http::error::{bad, failed, ApiResult};
 use crate::platform::{cache_context, host_on, service};
 use crate::routes::blocking;
+use crate::script::storage;
 use crate::App;
 
 /// How long `edit host on|off` may take.
@@ -87,6 +89,12 @@ async fn mode(State(app): State<Arc<App>>, request: Request) -> ApiResult<Respon
     let Some(on) = field(&body, "on").and_then(|on| on.as_bool()) else {
         return Err(bad("on: true or false"));
     };
+    let host = set_mode(&app, on, "the window").await?;
+    Ok(Json(json!({ "host": host })).into_response())
+}
+
+/// Whether Edit starts at login and keeps running (host mode), as `by` asked. Answers how it is now.
+pub(crate) async fn set_mode(app: &Arc<App>, on: bool, by: &str) -> ApiResult<bool> {
     let home = app.store.home().to_path_buf();
     if service(&home).is_none() {
         return Err(bad("Running in the background is for a Mac or Linux."));
@@ -101,11 +109,11 @@ async fn mode(State(app): State<Arc<App>>, request: Request) -> ApiResult<Respon
     crate::diag::info(
         "host",
         &format!(
-            "host mode turned {} from the window",
+            "host mode turned {} from {by}",
             if on { "on" } else { "off" }
         ),
     );
-    Ok(Json(json!({ "host": host })).into_response())
+    Ok(host)
 }
 
 async fn stop(State(app): State<Arc<App>>) -> Response {
@@ -140,10 +148,22 @@ async fn cache(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let view = blocking(move || {
         let mut ctx = cache_context(&app);
         ctx.done = done;
-        app.platform.cleaner.view(&ctx, now_ms())
+        with_scripts(&app, app.platform.cleaner.view(&ctx, now_ms()), &ctx.done)
     })
     .await?;
     Ok(Json(view).into_response())
+}
+
+/// The cache's view with the footage each script holds here (blocking).
+fn with_scripts(app: &App, mut view: Value, done: &HashSet<String>) -> Value {
+    let data = crate::script::data_of(app);
+    if let Some(view) = view.as_object_mut() {
+        view.insert(
+            "scripts".to_owned(),
+            json!(storage::held_here(app, &data, done, now_ms())),
+        );
+    }
+    view
 }
 
 /// A positive number, as a whole count.
@@ -175,6 +195,11 @@ async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> ApiResult
         older_than_ms: positive(body.as_ref().and_then(|body| field(body, "older_than_ms"))),
         need_bytes: positive(body.as_ref().and_then(|body| field(body, "need_bytes"))),
     };
+    let script = body
+        .as_ref()
+        .and_then(|body| field(body, "script"))
+        .and_then(|script| script.as_str().map(str::to_owned))
+        .filter(|script| !script.is_empty());
     let done = crate::cache_cleanup::Cleaner::done_on_home(&app).await;
     let answer = blocking(move || {
         let mut ctx = cache_context(&app);
@@ -184,7 +209,50 @@ async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> ApiResult
                 return Err(bad(format!("no project {project} here")));
             }
         }
-        Ok(app.platform.cleaner.clean_now(&ctx, &ask, now_ms()))
+        let data = crate::script::data_of(&app);
+        if let Some(script) = &script {
+            if !crate::script::store::ids(&data).contains(script) {
+                return Err(bad(format!("no script {script} here")));
+            }
+            let cleaned = storage::clean_one(&app, &data, script).map_err(bad)?;
+            let view = app.platform.cleaner.view(&ctx, now_ms());
+            return Ok(json!({
+                "files": cleaned.files,
+                "bytes": cleaned.bytes,
+                "kept": cleaned.kept,
+                "held": [],
+                "view": with_scripts(&app, view, &ctx.done),
+            }));
+        }
+        let number = |of: &Value, at: &str| of.pointer(at).and_then(Value::as_u64);
+        let mut answer = app.platform.cleaner.clean_now(&ctx, &ask, now_ms());
+        if ask.project.is_none() {
+            // The scripts' footage after the copies, which are the cheaper to have again.
+            let free = number(&answer, "/view/free").unwrap_or(0);
+            let target = ask
+                .need_bytes
+                .or_else(|| number(&answer, "/view/keepFree"))
+                .unwrap_or(0);
+            if ask.need_bytes.is_none_or(|need| free < need) {
+                let over = i64::try_from(target.saturating_sub(free)).unwrap_or(i64::MAX);
+                let cleaned = storage::clean(&app, &data, &ctx.done, ask.older_than_ms, over);
+                let files = number(&answer, "/files").unwrap_or(0) + cleaned.files;
+                let bytes = number(&answer, "/bytes").unwrap_or(0) + cleaned.bytes;
+                if let Some(fields) = answer.as_object_mut() {
+                    fields.insert("files".into(), json!(files));
+                    fields.insert("bytes".into(), json!(bytes));
+                }
+                if let Some(free) = answer.pointer_mut("/view/free") {
+                    if cleaned.bytes > 0 {
+                        *free = json!(crate::cache_cleanup::free_bytes(&ctx.cache));
+                    }
+                }
+            }
+        }
+        if let Some(view) = answer.get_mut("view") {
+            *view = with_scripts(&app, view.take(), &ctx.done);
+        }
+        Ok(answer)
     })
     .await??;
     Ok(Json(answer).into_response())

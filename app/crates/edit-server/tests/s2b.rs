@@ -313,6 +313,69 @@ fn old_file(path: &std::path::Path, bytes: &[u8], days: u64) {
 }
 
 #[tokio::test]
+async fn a_scripts_footage_is_listed_and_let_go_once_the_cloud_has_it() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let data = edit_server::script::data_of(&client.app);
+    let (kept, held) = (
+        "0123abcd-0000-4000-8000-00000000c0b1",
+        "0123abcd-0000-4000-8000-00000000c0b2",
+    );
+    let mut files = Vec::new();
+    for (id, title) in [(kept, "Only here"), (held, "In the cloud")] {
+        let dir = edit_server::script::store::script_dir(&data, id).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("script.json"),
+            json!({ "id": id, "title": title, "status": "ready", "updatedAt": 1.0 }).to_string(),
+        )
+        .unwrap();
+        old_file(&dir.join("proxy.mp4"), &[1; 4096], 2);
+        files.push(dir.join("proxy.mp4"));
+    }
+    let at = std::fs::metadata(&files[1])
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::create_dir_all(data.join("cloud")).unwrap();
+    std::fs::write(
+        data.join("cloud").join("ledger.json"),
+        json!({ "scripts": {
+            kept: { "rev": 1, "body": "b", "files": {} },
+            held: { "rev": 1, "body": "b", "files": {
+                "proxy.mp4": { "key": "edit/x/proxy.mp4", "size": 4096, "mtime": at },
+            } },
+        } })
+        .to_string(),
+    )
+    .unwrap();
+
+    let view = client.get("/api/host/cache").await.json();
+    let scripts = view["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 2, "{view}");
+    let of = |id: &str| scripts.iter().find(|one| one["id"] == id).unwrap();
+    assert_eq!(of(kept)["bytes"], 4096);
+    assert_eq!(of(kept)["copies"], 0);
+    assert!(of(kept)["why"].as_str().unwrap().contains("only on this"));
+    assert_eq!(of(held)["copies"], 4096, "{view}");
+
+    let clean = |id: &str| client.post("/api/host/cache/clean", json!({ "script": id }));
+    let stayed = clean(kept).await.json();
+    assert_eq!(stayed["bytes"], 0, "{stayed}");
+    assert!(stayed["kept"].as_str().unwrap().contains("only on this"));
+    assert!(files[0].exists());
+    let gone = clean(held).await.json();
+    assert_eq!((&gone["files"], &gone["bytes"]), (&json!(1), &json!(4096)));
+    assert!(gone["kept"].is_null(), "{gone}");
+    assert!(!files[1].exists());
+    let unknown = clean("0123abcd-0000-4000-8000-00000000c0b3").await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn the_cache_is_counted_and_cleaned_of_half_written_files() {
     let home = Home::new();
     let client = Client::open(&home);

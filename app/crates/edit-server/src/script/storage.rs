@@ -18,6 +18,9 @@
 //! (`come_back`, for archive.rs), but one recording that can't doesn't cost the script its preview: it plays black for as
 //! long as it was, until it comes or a link to the same video takes its place.
 //!
+//! `edit cache` lists each script's footage here and why it stays (`held_here`), and `edit cache clean` lets it go by the
+//! same rule (`clean`, and `clean_one` for a script named by hand): both ask `weigh`, so what's said is what's done.
+//!
 //! The rounds run a couple of minutes after Edit starts, then every ten. Folders in the scripts' root with no
 //! script.json aren't scripts: one is cleared once nothing can need it (untouched a day, not a script the cloud has,
 //! nothing at work on it, no project's media inside it), and the rest are said once.
@@ -144,77 +147,219 @@ fn busy(app: &App, id: &str) -> bool {
         || app.script.locks.open_here(id, &app.cloud_projects.timing())
 }
 
-/// Leaves an idle script's footage to the cloud: the bytes freed.
-pub fn free(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<u64, String> {
-    if busy(app, id) || archive::archived(data, id) {
-        return Ok(0);
-    }
+const IN_USE: &str = "open here now, or work running on it: kept";
+
+/// A script's footage here, and what of it may be left to the cloud now.
+#[derive(Default)]
+struct Weighed {
+    title: String,
+    updated: u64,
+    /// All of its footage here, and what of it the cloud holds and nothing here needs.
+    bytes: u64,
+    leaving_bytes: u64,
+    leaving: Vec<String>,
+    /// What of `leaving` is in Edit's originals, not at the script's own keys.
+    in_edit: HashMap<String, String>,
+    /// Why what stays stays, or when it all goes.
+    why: String,
+}
+
+/// Weighs script `id`'s footage here: `free` and `edit cache` go by the same answer.
+fn weigh(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<Weighed, String> {
     let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    if let Some(row) = app.script.lists.row_of(&dir) {
-        let updated = row.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0) as u64;
-        if store::text(&row, "status") != "ready" || now.saturating_sub(updated) < idle {
-            return Ok(0);
-        }
+    let names = footage_files(&dir, false);
+    if names.is_empty() {
+        return Ok(Weighed::default());
     }
-    if footage_files(&dir, false).is_empty() {
-        return Ok(0);
-    }
-    let script = store::read(&dir).map_err(|error| error.message)?;
-    let updated = script
-        .get("updatedAt")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0) as u64;
-    if store::text(&script, "status") != "ready"
-        || now.saturating_sub(updated) < idle
-        || app.script.sync.rev_of(data, id).is_none()
-        || app.script.sync.refused(id).is_some()
-    {
-        return Ok(0);
-    }
-    let in_edit = shared(&dir);
-    let mut leaving = Vec::new();
-    let mut bytes = 0;
-    for name in footage_files(&dir, false) {
+    let row = match app.script.lists.row_of(&dir) {
+        Some(row) => row,
+        None => store::read(&dir).map_err(|error| error.message)?,
+    };
+    let updated = row.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0) as u64;
+    let mut out = Weighed {
+        title: store::text(&row, "title").to_owned(),
+        updated,
+        in_edit: shared(&dir),
+        ..Weighed::default()
+    };
+    let recent = "changed here in the last half hour: kept";
+    let (mut only_here, mut fresh) = (0, 0);
+    for name in names {
         let path = dir.join(&name);
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
-        if now.saturating_sub(cloud::mtime(&path)) < idle {
-            continue;
-        }
+        out.bytes += meta.len();
         let kept = app.script.sync.file_key(data, id, &name);
         let held = kept.is_some_and(|kept| {
             !kept.key.is_empty() && kept.size == meta.len() && kept.mtime == cloud::mtime(&path)
         });
-        if !in_edit.contains_key(&name) && !held {
-            continue;
+        if !out.in_edit.contains_key(&name) && !held {
+            only_here += meta.len();
+        } else if now.saturating_sub(cloud::mtime(&path)) < idle {
+            fresh += meta.len();
+        } else {
+            out.leaving_bytes += meta.len();
+            out.leaving.push(name);
         }
-        bytes += meta.len();
-        leaving.push(name);
     }
-    if leaving.is_empty() || busy(app, id) {
-        return Ok(0);
+    let stays = if busy(app, id) {
+        Some(IN_USE.to_owned())
+    } else if archive::archived(data, id) {
+        Some("archived: its footage is the archive's to move".to_owned())
+    } else if store::text(&row, "status") != "ready" {
+        Some("not imported yet: kept until it is (edit script retry tries again, edit script delete lets it go)".to_owned())
+    } else if now.saturating_sub(updated) < idle {
+        Some(recent.to_owned())
+    } else if let Some(why) = app.script.sync.refused(id) {
+        Some(format!("the cloud wouldn't take the script ({why}): kept"))
+    } else if app.script.sync.rev_of(data, id).is_none() {
+        Some("the script isn't in the cloud yet: kept until it is".to_owned())
+    } else {
+        None
+    };
+    if let Some(why) = stays {
+        out.leaving.clear();
+        out.leaving_bytes = 0;
+        out.why = why;
+        return Ok(out);
+    }
+    out.why = match (out.leaving.is_empty(), only_here > 0) {
+        (false, false) => {
+            "in the cloud: goes when room is short, and comes back when it's needed".to_owned()
+        }
+        (false, true) => format!(
+            "{:.1} GB is only on this computer and stays until the cloud has it; the rest goes when room is short",
+            only_here as f64 / 1e9
+        ),
+        (true, _) if fresh > 0 => recent.to_owned(),
+        (true, _) => "only on this computer: kept until the cloud has it".to_owned(),
+    };
+    Ok(out)
+}
+
+/// Leaves an idle script's footage to the cloud: the bytes freed.
+pub fn free(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<u64, String> {
+    Ok(let_go(app, data, id, now, idle)?.leaving_bytes)
+}
+
+/// `free`, with what went and why the rest stayed.
+fn let_go(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<Weighed, String> {
+    let mut weighed = weigh(app, data, id, now, idle)?;
+    if weighed.leaving.is_empty() {
+        return Ok(weighed);
+    }
+    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    // The cloud's copy must be of a script that reads here, and nothing may have started on it meanwhile.
+    store::read(&dir).map_err(|error| error.message)?;
+    if busy(app, id) {
+        weighed.leaving.clear();
+        weighed.leaving_bytes = 0;
+        weighed.why = IN_USE.to_owned();
+        return Ok(weighed);
     }
     // Noted before they go, so a push in between keeps them in the cloud's list rather than dropping them.
-    let own: Vec<String> = leaving
+    let own: Vec<String> = weighed
+        .leaving
         .iter()
-        .filter(|name| !in_edit.contains_key(*name))
+        .filter(|name| !weighed.in_edit.contains_key(*name))
         .cloned()
         .collect();
     cloud::left_in_cloud(data, id, &own);
-    for name in &leaving {
+    for name in &weighed.leaving {
         let _ = std::fs::remove_file(dir.join(name));
     }
     diag::info(
         "script",
         &format!(
             "{}: {} MB of footage left to the cloud ({})",
-            cloud::named(id, store::text(&script, "title")),
-            bytes / 1_000_000,
-            leaving.join(", ")
+            cloud::named(id, &weighed.title),
+            weighed.leaving_bytes / 1_000_000,
+            weighed.leaving.join(", ")
         ),
     );
-    Ok(bytes)
+    Ok(weighed)
+}
+
+/// Every script holding footage here as `edit cache` lists it, the most first (blocking). `done`: the keys Home's
+/// Done list keeps (`script:<id>`).
+pub fn held_here(app: &App, data: &Path, done: &HashSet<String>, now: u64) -> Vec<Value> {
+    let mut held: Vec<(u64, Value)> = store::ids(data)
+        .into_iter()
+        .filter_map(|id| {
+            let one = weigh(app, data, &id, now, IDLE_MS).ok()?;
+            (one.bytes > 0).then(|| {
+                (
+                    one.bytes,
+                    serde_json::json!({
+                        "id": id,
+                        "short": crate::routes::short_id(&id),
+                        "name": one.title,
+                        "bytes": one.bytes,
+                        "copies": one.leaving_bytes,
+                        "done": done.contains(&format!("script:{id}")),
+                        "changed": one.updated,
+                        "why": one.why,
+                    }),
+                )
+            })
+        })
+        .collect();
+    held.sort_by_key(|one| std::cmp::Reverse(one.0));
+    held.into_iter().map(|(_, one)| one).collect()
+}
+
+/// What `edit cache clean` let go of the scripts' footage.
+#[derive(Default)]
+pub struct Cleaned {
+    pub files: u64,
+    pub bytes: u64,
+    pub kept: Option<String>,
+}
+
+/// One script's footage let go now, however lately it was changed: never while it's open or worked on, nor what the
+/// cloud doesn't hold (blocking).
+pub fn clean_one(app: &App, data: &Path, id: &str) -> Result<Cleaned, String> {
+    let one = let_go(app, data, id, now_ms(), 0)?;
+    Ok(Cleaned {
+        files: one.leaving.len() as u64,
+        bytes: one.leaving_bytes,
+        kept: (one.leaving_bytes < one.bytes).then_some(one.why),
+    })
+}
+
+/// The scripts' share of `edit cache clean` (blocking): the done ones' footage, and the ones not changed in
+/// `older_than_ms`, go; then, while `over` bytes must still go, the ones left alone longest.
+pub fn clean(
+    app: &App,
+    data: &Path,
+    done: &HashSet<String>,
+    older_than_ms: Option<u64>,
+    over: i64,
+) -> Cleaned {
+    let now = now_ms();
+    let mut order: Vec<(bool, u64, String)> = held_here(app, data, done, now)
+        .iter()
+        .filter(|one| one["copies"].as_u64().unwrap_or(0) > 0)
+        .map(|one| {
+            let changed = one["changed"].as_u64().unwrap_or(0);
+            let let_go = one["done"] == true
+                || older_than_ms.is_some_and(|ms| now.saturating_sub(changed) >= ms);
+            (!let_go, changed, store::text(one, "id").to_owned())
+        })
+        .collect();
+    order.sort();
+    let mut out = Cleaned::default();
+    for (needed, _, id) in order {
+        if needed && i64::try_from(out.bytes).unwrap_or(i64::MAX) >= over {
+            break;
+        }
+        if let Ok(one) = let_go(app, data, &id, now, IDLE_MS) {
+            out.files += one.leaving.len() as u64;
+            out.bytes += one.leaving_bytes;
+        }
+    }
+    out
 }
 
 /// A footage file back from the cloud: the script's own copy, or Edit's original. False when the cloud has neither.

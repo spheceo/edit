@@ -47,10 +47,11 @@ impl PlayFirst {
     }
 }
 
+/// `ram` as the system counts it: Linux keeps a little back, so a 32 GB machine says 31.2.
 fn software_slots(cores: usize, ram: u64) -> usize {
-    if cores >= 24 && ram >= 32 << 30 {
+    if cores >= 24 && ram >= 30 << 30 {
         2
-    } else if cores >= 12 && ram >= 16 << 30 {
+    } else if cores >= 12 && ram >= 15 << 30 {
         1
     } else {
         0
@@ -429,7 +430,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let app = crate::App::open(&crate::Config::new(home.path())).unwrap();
         // At least as many recent projects as worker slots, on any machine.
-        for project in ["open", "b", "c", "d"] {
+        for project in ["open", "b", "c", "d", "e", "f"] {
             app.platform
                 .cleaner
                 .worked_on(project, crate::files::now_ms());
@@ -437,7 +438,7 @@ mod tests {
         let turns = Arc::new(Turns::default());
         let first = turns.register("idle", "map", false);
         let viewed = turns.register("open", "title", false);
-        let exports: Vec<_> = (0..4)
+        let exports: Vec<_> = (0..6)
             .map(|_| app.scheduler.export("other", "Film"))
             .collect();
         assert!(!viewed.try_take(&app, "open", "title"));
@@ -498,6 +499,7 @@ mod tests {
         assert_eq!(software_slots(8, 64 << 30), 0);
         assert_eq!(software_slots(12, 16 << 30), 1);
         assert_eq!(software_slots(24, 32 << 30), 2);
+        assert_eq!(software_slots(32, 31 << 30), 2);
         let mut line = Line {
             extra: 1,
             ..Line::default()

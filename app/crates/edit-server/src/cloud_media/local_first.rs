@@ -222,6 +222,7 @@ fn video(
     progress: Progress<'_>,
 ) -> Result<Prepared, String> {
     let _making = making(app, progress);
+    let began = std::time::Instant::now();
     let cache = app.store.cache_dir();
     let input = PathBuf::from(&item.path);
     let make_room = app
@@ -402,6 +403,16 @@ fn video(
     };
     uploads.retain(|upload| upload.upload_original || upload.proxy.is_some());
     item.path = super::playback_path(&proxy, app.port());
+    crate::diag::info(
+        "import",
+        &format!(
+            "{}: {:.0} min of footage ready in {:.1} s ({})",
+            item.name,
+            item.probe.duration / 60.0,
+            began.elapsed().as_secs_f64(),
+            if made { "as a master" } else { "as it came" }
+        ),
+    );
     Ok(Prepared {
         local_video: local,
         deferred,

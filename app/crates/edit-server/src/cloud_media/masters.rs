@@ -1,6 +1,10 @@
 //! Disk imports retain the source under its content hash. Only a verified,
 //! smaller H.265 file (or one needed for size or rate) can replace it as the
 //! export original. All writes go to private cache files, never the input.
+//!
+//! H.264 that's already small for its picture (`COMPACT_BITS`: what YouTube serves) is the original as it came.
+//! Dec 22: seven YouTube videos, 115 minutes at 1.6-3.4 Mbps, held an import for 110 minutes while each was encoded
+//! in turn to save a quarter of its bytes; the working copy they need is made behind the import.
 //! Dec 18: The Rust port still called ffprobe to inspect cloud masters after
 //! Edit stopped shipping it. Read the same fields with the engine probe.
 pub(super) mod checkpoints;
@@ -113,9 +117,18 @@ fn number(obj: &Value, name: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+/// Bits a pixel a frame gets, at most, in H.264 a master wouldn't make much smaller (1080p30 at 6.2 Mbps).
+const COMPACT_BITS: f64 = 0.1;
+/// Threads x265 may use on a machine with this many: the rest of its recipe never changes.
+fn encode_pools(cores: usize) -> usize {
+    (cores / 4).clamp(2, 8)
+}
+
 struct Info {
     hevc: bool,
     h264: bool,
+    /// 8-bit 4:2:0, which every player and encoder here takes.
+    plain: bool,
     shown: (u32, u32),
     rate: Rate,
     average: Rate,
@@ -192,6 +205,7 @@ fn inspect(path: &Path) -> Result<Info, String> {
     Ok(Info {
         hevc: video.get("codec_name").and_then(Value::as_str) == Some("hevc"),
         h264: video.get("codec_name").and_then(Value::as_str) == Some("h264"),
+        plain: video.get("pix_fmt").and_then(Value::as_str) == Some("yuv420p"),
         shown,
         rate,
         average: ratio("avg_frame_rate").unwrap_or(rate),
@@ -263,9 +277,19 @@ pub(super) fn reusable(source: &Path, path: &Path, master: bool) -> bool {
     .is_ok()
 }
 
+/// H.264 a master would only make a little smaller.
+fn compact(info: &Info) -> bool {
+    let pixels = f64::from(info.shown.0) * f64::from(info.shown.1) * info.average.fps();
+    info.h264
+        && info.plain
+        && info
+            .bitrate
+            .is_some_and(|bits| bits > 0. && bits <= pixels * COMPACT_BITS)
+}
+
 fn needs_master(info: &Info) -> bool {
     let rate = rate_for(info.rate, info.average);
-    !info.hevc
+    !(info.hevc || compact(info))
         || master_size(info.shown.0, info.shown.1) != info.shown
         || (rate.fps() - info.rate.fps()).abs() > 0.001
         || (info.rate.fps() - info.average.fps()).abs() / info.rate.fps() > 0.005
@@ -342,7 +366,16 @@ pub(super) fn converted(
             "-map_chapters",
             "-1",
         ]);
-        add(master_encode::MasterEncoder::Libx265.codec_args());
+        let pools = format!(
+            "pools={}:",
+            encode_pools(std::thread::available_parallelism().map_or(1, usize::from))
+        );
+        let recipe: Vec<String> = master_encode::MasterEncoder::Libx265
+            .codec_args()
+            .iter()
+            .map(|arg| arg.replace("pools=2:", &pools))
+            .collect();
+        add(&recipe.iter().map(String::as_str).collect::<Vec<_>>());
         add(&["-g", &master_encode::key_interval(rate.fps())]);
         if let Some(video) = info.bitrate {
             let max = (video * 0.75).round().max(64000.) as u64;
@@ -612,6 +645,38 @@ mod tests {
         assert_eq!(info.shown, (64, 48));
         assert_eq!(info.rate, Rate(25, 1));
         assert_eq!(info.length, 1.);
+    }
+
+    #[test]
+    fn footage_already_small_is_the_original_as_it_came() {
+        let info = |shown: (u32, u32), bitrate: f64| Info {
+            hevc: false,
+            h264: true,
+            plain: true,
+            shown,
+            rate: Rate(30, 1),
+            average: Rate(30, 1),
+            length: 60.,
+            frames: None,
+            bitrate: Some(bitrate),
+            audio: None,
+        };
+        // As YouTube serves them, and as a body camera records.
+        assert!(!needs_master(&info((1920, 1080), 3.4e6)));
+        assert!(!needs_master(&info((1280, 720), 1.64e6)));
+        assert!(needs_master(&info((1920, 1080), 12e6)));
+        // Bigger or faster than Edit works in, another codec, or a size nobody knows: made into a master.
+        assert!(needs_master(&info((3840, 2160), 9e6)));
+        let of = |change: fn(&mut Info)| {
+            let mut one = info((1920, 1080), 3e6);
+            change(&mut one);
+            needs_master(&one)
+        };
+        assert!(of(|one| one.rate = Rate(60, 1)));
+        assert!(of(|one| one.h264 = false));
+        assert!(of(|one| one.plain = false));
+        assert!(of(|one| one.bitrate = None));
+        assert_eq!([4, 8, 16, 32, 128].map(encode_pools), [2, 2, 4, 8, 8]);
     }
 
     #[test]

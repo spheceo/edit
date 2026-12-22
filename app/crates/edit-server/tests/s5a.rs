@@ -2452,6 +2452,21 @@ async fn a_bad_cloud_reader_recovers_on_the_original_for_picture_or_sound() {
 /// A test pattern with a tone, `seconds` long, 320×240 at 30 fps, a keyframe a second; `crf` makes another file of
 /// the same footage.
 fn video(dir: &std::path::Path, name: &str, seconds: u32, crf: u32) -> std::path::PathBuf {
+    footage(dir, name, seconds, crf, "null")
+}
+
+/// The same with a camera's grain, so it has the bits a master is made for (H.264 already small is kept as it came).
+fn grainy(dir: &std::path::Path, name: &str, seconds: u32, crf: u32) -> std::path::PathBuf {
+    footage(dir, name, seconds, crf, "noise=alls=20:allf=t")
+}
+
+fn footage(
+    dir: &std::path::Path,
+    name: &str,
+    seconds: u32,
+    crf: u32,
+    look: &str,
+) -> std::path::PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let out = dir.join(name);
     let made = std::process::Command::new("ffmpeg")
@@ -2464,7 +2479,9 @@ fn video(dir: &std::path::Path, name: &str, seconds: u32, crf: u32) -> std::path
             "lavfi",
             "-i",
         ])
-        .arg(format!("testsrc=size=320x240:rate=30:duration={seconds}"))
+        .arg(format!(
+            "testsrc=size=320x240:rate=30:duration={seconds},{look}"
+        ))
         .args(["-f", "lavfi", "-i"])
         .arg(format!("sine=frequency=440:duration={seconds}"))
         .args(["-c:v", "libx264", "-g", "30", "-crf", &crf.to_string()])
@@ -4349,7 +4366,7 @@ async fn disk_imports_use_the_first_master_to_land() {
             world.lock().unwrap().projects.contains_key(&id)
         })
         .await;
-        let input = video(
+        let input = grainy(
             home.path(),
             "camera.mp4",
             if already_landed { 2 } else { 3 },
@@ -4617,7 +4634,7 @@ async fn a_script_plays_a_whole_drive_file_from_the_import_master() {
     let id = client.new_project("Whole Drive recording").await;
     client.app.cloud_projects.adopt(&id);
     let file = "wholeDriveRecording";
-    let incoming = video(home.path(), "recording.mp4", 3, 12);
+    let incoming = grainy(home.path(), "recording.mp4", 3, 12);
     let bytes = std::fs::read(incoming).unwrap();
     let hash = hex_of(&bytes);
     world
@@ -4688,7 +4705,7 @@ async fn script_import_resumes_after_disk_pressure_without_repeating_finished_wo
     let client = open(&home, &base, false);
     let id = client.new_project("Room for the working copy").await;
     client.app.cloud_projects.adopt(&id);
-    let recording = video(home.path(), "recording.mp4", 3, 12);
+    let recording = grainy(home.path(), "recording.mp4", 3, 12);
     let audio = home.path().join("audio.wav");
     assert!(std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=3"])

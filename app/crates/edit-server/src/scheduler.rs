@@ -14,14 +14,18 @@ use tokio::sync::Notify;
 
 const MEMORY_WAIT: Duration = Duration::from_secs(35);
 
+/// How many heavy jobs and agent turns this machine runs at once. Linux reports a 32 GB machine as 31.2, so a size is
+/// read a little generously. Dec 21: two agents' turns left one place of three on 32 threads for every effect and
+/// clean, so their fifty graphics were drawn one after another.
 pub fn heavy_budget(cores: usize, bytes: u64) -> usize {
     let by_cpu = match cores {
         0..=8 => 1,
         9..=16 => 2,
-        17..=32 => 3,
-        _ => 4,
+        17..=24 => 3,
+        25..=48 => 5,
+        _ => 6,
     };
-    by_cpu.min((bytes >> 33).clamp(1, 4) as usize)
+    by_cpu.min(((bytes >> 30) + 1).div_euclid(6).clamp(1, 6) as usize)
 }
 
 #[derive(Clone, Serialize)]
@@ -350,8 +354,12 @@ mod tests {
         for (cores, gib, expected) in [
             (8, 64, 1),
             (16, 16, 2),
-            (32, 32, 3),
-            (64, 64, 4),
+            (8, 16, 1),
+            (24, 32, 3),
+            (32, 32, 5),
+            (32, 31, 5),
+            (32, 16, 2),
+            (64, 64, 6),
             (32, 8, 1),
             (32, 0, 1),
         ] {

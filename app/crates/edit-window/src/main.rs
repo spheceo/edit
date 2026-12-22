@@ -43,6 +43,9 @@
 //! leaves the server, which is stopping itself. `open` (`edit open`) shows a
 //! page in front, as a notice's click does.
 //!
+//! In the menu bar, when that's picked in Settings (src/menu_bar.rs): closing the window then leaves this program
+//! with only its icon there. `--background` opens it like that, with no window (the login service does).
+//!
 //! One window per home (src/single.rs): opened again while one is open, Edit
 //! brings that one forward and goes before it's a window. A window opening
 //! the new build after an update or a relaunch waits for the old one to let
@@ -55,9 +58,9 @@
 //! the window made after and ordered front) as it finishes launching, in
 //! `run`, which a home's window reaches only after `single::claim`, the
 //! first thing `main` does (before the login shell's environment), so a
-//! second Edit is gone in milliseconds. Nothing else here sets the policy:
-//! not before `claim` (AppKit isn't touched until `run`), and the closed
-//! window in host mode leaves the Dock by quitting. The picked icon is put
+//! second Edit is gone in milliseconds. Only `menu_bar` sets the policy
+//! after: nothing does before `claim` (AppKit isn't touched until `run`), and
+//! the closed window in host mode leaves the Dock by quitting. The picked icon is put
 //! in the Dock as the app starts (`dock_icon`), not at the server's answer.
 //! Not `LSMultipleInstancesProhibited`: that's one instance across the Mac's
 //! user sessions, not within one, and a hand-over needs two for a moment.
@@ -68,6 +71,8 @@
 mod dock_icon;
 #[cfg(target_os = "macos")]
 mod events;
+#[cfg(target_os = "macos")]
+mod menu_bar;
 #[cfg(target_os = "macos")]
 mod notices;
 #[cfg(target_os = "macos")]
@@ -122,7 +127,7 @@ fn main() -> ExitCode {
             .cloned()
     };
     if let Some(url) = flag("--url") {
-        run(&url, None, true, None, false, None, "none");
+        run(&url, None, true, None, false, None, "none", None);
     }
     let port = flag("--port")
         .map(|port| {
@@ -169,6 +174,10 @@ fn main() -> ExitCode {
         host,
         Some(held),
         edit_server::app_icon::read(&home),
+        Some(Showing {
+            place: edit_server::show_in::read(&home),
+            background: args.iter().any(|arg| arg == "--background"),
+        }),
     );
 }
 
@@ -209,12 +218,21 @@ fn same_origin(page: &str, home: &str) -> bool {
     }
 }
 
+/// Where Edit shows as it starts (crates/edit-server/src/show_in.rs), and whether with no window yet.
+struct Showing {
+    place: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    background: bool,
+}
+
 /// Opens the editor at `url` and runs until the window closes (or, with
 /// `watch_stdin`, until stdin closes). `relaunched`: the server's build this
 /// window was opened again for. `host`: the server is the login service's, and
 /// Quit (not closing the window) stops it. `held`: the home this window is
 /// the one window of (none for a `--url` window). `icon`: the Dock's style
 /// picked for the home, shown as the app starts ("none": the server says).
+/// `showing`: none for a `--url` window, which is always in the Dock.
+#[allow(clippy::too_many_arguments)]
 fn run(
     url: &str,
     server: Option<(Server, u16)>,
@@ -223,6 +241,7 @@ fn run(
     host: bool,
     held: Option<single::Held>,
     icon: &'static str,
+    showing: Option<Showing>,
 ) -> ! {
     let url: Url = url.parse().unwrap_or_else(|_| fail("bad URL"));
     // Never two Edits in the Dock: the one before (just quit, or replaced) has to be out of it first (single.rs).
@@ -288,6 +307,20 @@ fn run(
                 notices::notices_post,
                 notices::notices_test,
             ]);
+    let place = showing.as_ref().map(|showing| showing.place);
+    #[cfg(target_os = "macos")]
+    let background = showing
+        .as_ref()
+        .is_some_and(|showing| showing.background && menu_bar::in_menu_bar(showing.place));
+    #[cfg(not(target_os = "macos"))]
+    let background = false;
+    #[cfg(target_os = "macos")]
+    let builder = builder.manage(menu_bar::Place::new(
+        place.unwrap_or("dock"),
+        url.clone(),
+        host,
+        Arc::clone(&leaving),
+    ));
     let app = builder
         .setup(move |app| {
             if watch_stdin {
@@ -326,49 +359,35 @@ fn run(
             notices::init(app.handle());
             // The decoders' start-up (85–150 ms, once a process) paid while the page loads, not by the first frame.
             #[cfg(target_os = "macos")]
-            edit_engine::player::warm_decoders();
+            if !background {
+                edit_engine::player::warm_decoders();
+            }
             // Brought to the front when the server asks (the browser's sign-in came back), and its notices posted.
             if let (Some(host), Some(port)) = (local.host_str(), local.port_or_known_default()) {
                 let handle = app.handle().clone();
                 let host = host.to_owned();
                 std::thread::spawn(move || {
-                    follow_focus(&handle, &host, port, build, ours.as_ref(), &told, icon);
+                    follow_focus(
+                        &handle,
+                        &host,
+                        port,
+                        build,
+                        ours.as_ref(),
+                        &told,
+                        icon,
+                        place,
+                    );
                 });
             }
-            let stays_inside = local.clone();
-            let window =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(local.clone()))
-                    .title("Edit");
-            // macOS only (Tauri has neither elsewhere; Linux keeps its own title bar).
             #[cfg(target_os = "macos")]
-            let window = window
-                // The page shows its own title; the bar keeps just the traffic lights.
-                .hidden_title(true)
-                // A see-through bar over the window's colour: black, as Home is
-                // (Sphe, Nov 3: the bar "needs to be black like the background").
-                .title_bar_style(tauri::TitleBarStyle::Transparent);
-            window
-                .background_color(tauri::webview::Color(0, 0, 0, 255))
-                .inner_size(1440.0, 900.0)
-                .min_inner_size(960.0, 600.0)
-                // Opens filling the screen (zoomed, not macOS full screen: the
-                // menu bar and Dock stay); the size above is what un-zooming gives.
-                .maximized(true)
-                // Let the page take file drops itself (the timeline uploads them).
-                .disable_drag_drop_handler()
-                // Links out (articles, sources) belong in the browser, not the editor's window.
-                .on_navigation(move |url| {
-                    let inside = url.origin() == stays_inside.origin();
-                    if !inside {
-                        open_in_browser(url);
-                    }
-                    inside
-                })
-                .on_new_window(|url, _| {
-                    open_in_browser(&url);
-                    NewWindowResponse::Deny
-                })
-                .build()?;
+            if place.is_some_and(menu_bar::in_menu_bar) {
+                menu_bar::icon(app.handle());
+                menu_bar::dock(app.handle(), !background);
+            }
+            if background {
+                return Ok(());
+            }
+            open_window(app.handle(), &local)?;
             #[cfg(target_os = "macos")]
             preview::check(app.handle());
             Ok(())
@@ -376,29 +395,87 @@ fn run(
         .build(tauri::generate_context!())
         .unwrap_or_else(|error| fail(&format!("could not open the window: {error}")));
     let service_port = url.port_or_known_default();
-    app.run(move |_, event| match event {
-        // The window's close button (or Cmd-W): not a Quit, so a host-mode server keeps serving.
-        RunEvent::WindowEvent {
-            event: tauri::WindowEvent::CloseRequested { .. },
-            ..
-        } => leaving.store(true, Ordering::SeqCst),
-        RunEvent::Exit => {
-            closing.store(true, Ordering::SeqCst);
-            let running = server.lock().ok().and_then(|mut server| server.take());
-            if let Some(running) = running {
-                stop(running);
-            } else if host && !leaving.load(Ordering::SeqCst) {
-                // Quit in host mode: the service's server stops too (cleanly, so launchd leaves it stopped).
-                if let Some(port) = service_port {
-                    ask_stop(port);
+    app.run(
+        move |#[cfg_attr(not(target_os = "macos"), allow(unused_variables))] handle, event| {
+            match event {
+                // With Edit in the menu bar, its window closed isn't Edit closed.
+                #[cfg(target_os = "macos")]
+                RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::CloseRequested { api, .. },
+                    ..
+                } if menu_bar::stays(handle) => {
+                    api.prevent_close();
+                    menu_bar::close(handle);
                 }
+                #[cfg(target_os = "macos")]
+                RunEvent::ExitRequested {
+                    code: None, api, ..
+                } if menu_bar::stays(handle) => api.prevent_exit(),
+                // Opened again from Finder or the Dock.
+                #[cfg(target_os = "macos")]
+                RunEvent::Reopen { .. } => bring_forward(handle),
+                // The window's close button (or Cmd-W): not a Quit, so a host-mode server keeps serving.
+                RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::CloseRequested { .. },
+                    ..
+                } => leaving.store(true, Ordering::SeqCst),
+                RunEvent::Exit => {
+                    closing.store(true, Ordering::SeqCst);
+                    let running = server.lock().ok().and_then(|mut server| server.take());
+                    if let Some(running) = running {
+                        stop(running);
+                    } else if host && !leaving.load(Ordering::SeqCst) {
+                        // Quit in host mode: the service's server stops too (cleanly, so launchd leaves it stopped).
+                        if let Some(port) = service_port {
+                            ask_stop(port);
+                        }
+                    }
+                    // Last, as close to the end as it gets: the next window waits for this one's tile to fade from then.
+                    single::leaving();
+                }
+                _ => {}
             }
-            // Last, as close to the end as it gets: the next window waits for this one's tile to fade from then.
-            single::leaving();
-        }
-        _ => {}
-    });
+        },
+    );
     std::process::exit(0);
+}
+
+/// Edit's window, on `local`. On the main thread, or before the app runs.
+fn open_window(handle: &AppHandle, local: &Url) -> tauri::Result<()> {
+    let stays_inside = local.clone();
+    let window = WebviewWindowBuilder::new(handle, "main", WebviewUrl::External(local.clone()))
+        .title("Edit");
+    // macOS only (Tauri has neither elsewhere; Linux keeps its own title bar).
+    #[cfg(target_os = "macos")]
+    let window = window
+        // The page shows its own title; the bar keeps just the traffic lights.
+        .hidden_title(true)
+        // A see-through bar over the window's colour: black, as Home is
+        // (Sphe, Nov 3: the bar "needs to be black like the background").
+        .title_bar_style(tauri::TitleBarStyle::Transparent);
+    window
+        .background_color(tauri::webview::Color(0, 0, 0, 255))
+        .inner_size(1440.0, 900.0)
+        .min_inner_size(960.0, 600.0)
+        // Opens filling the screen (zoomed, not macOS full screen: the
+        // menu bar and Dock stay); the size above is what un-zooming gives.
+        .maximized(true)
+        // Let the page take file drops itself (the timeline uploads them).
+        .disable_drag_drop_handler()
+        // Links out (articles, sources) belong in the browser, not the editor's window.
+        .on_navigation(move |url| {
+            let inside = url.origin() == stays_inside.origin();
+            if !inside {
+                open_in_browser(url);
+            }
+            inside
+        })
+        .on_new_window(|url, _| {
+            open_in_browser(&url);
+            NewWindowResponse::Deny
+        })
+        .build()?;
+    Ok(())
 }
 
 /// Waits for the server inside to end without a Quit: stopped from outside (`edit stop`), the window closes with
@@ -445,7 +522,11 @@ fn hand_over() {
 fn again_args(args: impl Iterator<Item = String>, page: Option<&str>) -> Vec<String> {
     let mut again: Vec<String> = args
         .scan(false, |skip, arg| {
-            let keep = !*skip && !matches!(arg.as_str(), "--page" | "--relaunched" | "--replacing");
+            let keep = !*skip
+                && !matches!(
+                    arg.as_str(),
+                    "--page" | "--relaunched" | "--replacing" | "--background"
+                );
             *skip = arg == "--page" || arg == "--relaunched";
             Some(keep.then_some(arg))
         })
@@ -463,7 +544,10 @@ fn again_args(args: impl Iterator<Item = String>, page: Option<&str>) -> Vec<Str
 fn open_again(handle: &AppHandle, exe: &Path) -> bool {
     let window = handle.get_webview_window("main");
     let page = window.as_ref().and_then(|window| window.url().ok());
-    let args = again_args(std::env::args().skip(1), page.as_ref().map(Url::as_str));
+    let mut args = again_args(std::env::args().skip(1), page.as_ref().map(Url::as_str));
+    if window.is_none() {
+        args.push("--background".to_owned());
+    }
     let bundle = exe.ancestors().nth(3).filter(|bundle| {
         cfg!(target_os = "macos") && bundle.extension().is_some_and(|ext| ext == "app")
     });
@@ -517,6 +601,10 @@ struct Answer {
     badge: Option<i64>,
     #[serde(default)]
     icon: Option<String>,
+    /// Where Edit shows, when it isn't where this window does (src/menu_bar.rs).
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    show: Option<String>,
     /// A page to show in front (`edit open`).
     #[serde(default)]
     open: Option<String>,
@@ -642,6 +730,9 @@ fn relaunch(handle: &AppHandle, ours: &Ours, build: &str) -> bool {
     if let Some(page) = &page {
         open.args(["--page", page.as_str()]);
     }
+    if window.is_none() {
+        open.arg("--background");
+    }
     if !open.status().is_ok_and(|status| status.success()) {
         eprintln!("edit: couldn't open {} again", bundle.display());
         return false;
@@ -669,6 +760,8 @@ fn relaunch(_handle: &AppHandle, _ours: &Ours, _build: &str) -> bool {
 /// style it says (src/dock_icon.rs).
 /// A server without the route (older) or not answering is asked again later.
 /// Told to `relaunch` at a quiet moment, it opens the window again.
+/// `place`: where Edit shows (none for a `--url` window, which isn't told).
+#[allow(clippy::too_many_arguments)]
 fn follow_focus(
     handle: &AppHandle,
     host: &str,
@@ -677,13 +770,22 @@ fn follow_focus(
     ours: Option<&Ours>,
     leaving: &AtomicBool,
     shown: &str,
+    place: Option<&str>,
 ) {
     let mut badge = 0;
     // The style shown as the app started ("none": none yet, and the first answer says the one picked).
     let mut icon = shown.to_owned();
+    let mut place = place.map(str::to_owned);
     loop {
         let asking = build.to_send(quiet(handle)).map(str::to_owned);
-        match ask_focus(host, port, asking.as_deref(), badge, &icon) {
+        match ask_focus(
+            host,
+            port,
+            asking.as_deref(),
+            badge,
+            &icon,
+            place.as_deref(),
+        ) {
             Ok(answer) => {
                 if answer.quit {
                     // The server is stopping itself: never stopped from here (the one inside is waited for on exit).
@@ -731,6 +833,11 @@ fn follow_focus(
                     dock_icon::show(handle, &style);
                     icon = style;
                 }
+                if let Some(show) = answer.show.filter(|_| place.is_some()) {
+                    #[cfg(target_os = "macos")]
+                    menu_bar::pick(handle, &show);
+                    place = Some(show);
+                }
             }
             Err(()) => std::thread::sleep(Duration::from_secs(5)),
         }
@@ -738,13 +845,15 @@ fn follow_focus(
 }
 
 /// One long poll: whether the server wants the window in front, and what to post. `build`: the
-/// window's, sent once it's quiet; `badge`: the count its Dock badge shows; `icon`: the style its Dock shows.
+/// window's, sent once it's quiet; `badge`: the count its Dock badge shows; `icon`: the style its Dock shows;
+/// `place`: where Edit shows.
 fn ask_focus(
     host: &str,
     port: u16,
     build: Option<&str>,
     badge: i64,
     icon: &str,
+    place: Option<&str>,
 ) -> Result<Answer, ()> {
     let mut stream = TcpStream::connect((host, port)).map_err(|_| ())?;
     stream
@@ -756,9 +865,12 @@ fn ask_focus(
     } else {
         "none"
     };
-    let query = build.map_or(format!("?badge={badge}&icon={icon}"), |build| {
+    let mut query = build.map_or(format!("?badge={badge}&icon={icon}"), |build| {
         format!("?build={build}&badge={badge}&icon={icon}")
     });
+    if let Some(place) = place {
+        query.push_str(&format!("&show={place}"));
+    }
     write!(
         stream,
         "GET /api/window/next{query} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
@@ -785,8 +897,26 @@ fn open_in_browser(url: &Url) {
     }
 }
 
-/// Brings the window to the front, out of the Dock if it was minimized.
+/// Brings the window to the front, out of the Dock if it was minimized; opened again if Edit is only in the menu bar.
 fn bring_forward(handle: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if handle.get_webview_window("main").is_none() {
+        let handle = handle.clone();
+        let _ = handle.clone().run_on_main_thread(move || {
+            if handle.get_webview_window("main").is_none() {
+                menu_bar::dock(&handle, true);
+                if let Some(page) = handle.state::<menu_bar::Place>().page() {
+                    if let Err(error) = open_window(&handle, &page) {
+                        eprintln!("edit: couldn't open the window: {error}");
+                    }
+                }
+            }
+            if let Some(window) = handle.get_webview_window("main") {
+                let _ = window.set_focus();
+            }
+        });
+        return;
+    }
     if let Some(window) = handle.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -797,6 +927,15 @@ fn bring_forward(handle: &AppHandle) {
 /// Brings the window forward on `path`, as a notice's click does (the page follows `edit:open`).
 fn show_page(handle: &AppHandle, path: &str) {
     let Some(window) = handle.get_webview_window("main") else {
+        // Closed, with Edit in the menu bar: opened on that page.
+        #[cfg(target_os = "macos")]
+        {
+            let place = handle.state::<menu_bar::Place>();
+            if let Some(page) = place.page().and_then(|page| page.join(path).ok()) {
+                place.set_page(page);
+                bring_forward(handle);
+            }
+        }
         return;
     };
     bring_forward(handle);
@@ -1144,7 +1283,7 @@ mod tests {
         let (port, asked) =
             serve_once("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"focus\":true}");
         assert_eq!(
-            ask_focus("127.0.0.1", port, None, 0, "none").map(|answer| answer.focus),
+            ask_focus("127.0.0.1", port, None, 0, "none", None).map(|answer| answer.focus),
             Ok(true)
         );
         assert!(asked
@@ -1153,13 +1292,13 @@ mod tests {
             .starts_with("GET /api/window/next?badge=0&icon=none HTTP/1.1\r\n"));
         let (port, _) = serve_once("HTTP/1.1 200 OK\r\n\r\n{\"focus\":false}");
         assert_eq!(
-            ask_focus("127.0.0.1", port, None, 0, "none"),
+            ask_focus("127.0.0.1", port, None, 0, "none", None),
             Ok(Answer::default())
         );
         // Notices to post come with the answer.
         let (port, _) = serve_once("HTTP/1.1 200 OK\r\n\r\n{\"focus\":false,\"notices\":[{\"key\":\"k\",\"title\":\"First draft is ready\",\"body\":\"Mom\",\"path\":\"/scripts/a\"}]}");
         assert_eq!(
-            ask_focus("127.0.0.1", port, None, 0, "none").map(|answer| answer.notices),
+            ask_focus("127.0.0.1", port, None, 0, "none", None).map(|answer| answer.notices),
             Ok(vec![Notice {
                 key: "k".into(),
                 title: "First draft is ready".into(),
@@ -1169,7 +1308,7 @@ mod tests {
         );
         // An older server without the route: asked again later.
         let (port, _) = serve_once("HTTP/1.1 404 Not Found\r\n\r\nnot found");
-        assert_eq!(ask_focus("127.0.0.1", port, None, 0, "none"), Err(()));
+        assert_eq!(ask_focus("127.0.0.1", port, None, 0, "none", None), Err(()));
     }
 
     /// The window sends its build, badge and icon with the poll, and hears the server's.
@@ -1178,11 +1317,18 @@ mod tests {
         let (port, asked) = serve_once(
             "HTTP/1.1 200 OK\r\n\r\n{\"focus\":false,\"notices\":[],\"relaunch\":true,\"build\":\"nightly-77\",\"badge\":2,\"icon\":\"dark\"}",
         );
-        let answer = ask_focus("127.0.0.1", port, Some("nightly-76"), 0, "none").unwrap();
-        assert!(asked
-            .join()
-            .unwrap()
-            .starts_with("GET /api/window/next?build=nightly-76&badge=0&icon=none HTTP/1.1\r\n"));
+        let answer = ask_focus(
+            "127.0.0.1",
+            port,
+            Some("nightly-76"),
+            0,
+            "none",
+            Some("dock"),
+        )
+        .unwrap();
+        assert!(asked.join().unwrap().starts_with(
+            "GET /api/window/next?build=nightly-76&badge=0&icon=none&show=dock HTTP/1.1\r\n"
+        ));
         assert_eq!(
             (
                 answer.relaunch,
@@ -1200,13 +1346,17 @@ mod tests {
         let (port, _) = serve_once(
             "HTTP/1.1 200 OK\r\n\r\n{\"focus\":true,\"notices\":[],\"open\":\"/p/abc\"}",
         );
-        let answer = ask_focus("127.0.0.1", port, None, 0, "none").unwrap();
+        let answer = ask_focus("127.0.0.1", port, None, 0, "none", None).unwrap();
         assert_eq!(
             (answer.focus, answer.open.as_deref(), answer.quit),
             (true, Some("/p/abc"), false)
         );
         let (port, _) = serve_once("HTTP/1.1 200 OK\r\n\r\n{\"focus\":false,\"quit\":true}");
-        assert!(ask_focus("127.0.0.1", port, None, 0, "none").unwrap().quit);
+        assert!(
+            ask_focus("127.0.0.1", port, None, 0, "none", None)
+                .unwrap()
+                .quit
+        );
     }
 
     fn told(relaunch: bool, build: &str) -> Answer {

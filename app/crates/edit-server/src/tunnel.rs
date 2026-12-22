@@ -1383,8 +1383,8 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
     }
     if who.bot.is_some() {
         request = match bots_request(request).await {
-            Ok(request) => request,
-            Err(refused) => return refused,
+            Some(request) => request,
+            None => return refuse(StatusCode::BAD_REQUEST, "Send a JSON object."),
         };
     }
     let path = request.uri().path().to_owned();
@@ -1488,18 +1488,18 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
 }
 
 /// A bot's request as the routes get it: only the fields a bot may send, and from afar, as the person's own would be.
-async fn bots_request(request: Request) -> Result<Request, Response> {
+/// None when it isn't a JSON object.
+async fn bots_request(request: Request) -> Option<Request> {
     let (mut parts, body) = request.into_parts();
     let kept = axum::body::to_bytes(body, crate::bots::BODY)
         .await
         .ok()
-        .and_then(|bytes| crate::bots::only_fields(&bytes))
-        .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "Send a JSON object."))?;
+        .and_then(|bytes| crate::bots::only_fields(&bytes))?;
     parts.headers.remove(header::CONTENT_LENGTH);
     parts
         .headers
         .insert("x-edit-from-afar", HeaderValue::from_static("1"));
-    Ok(Request::from_parts(parts, axum::body::Body::from(kept)))
+    Some(Request::from_parts(parts, axum::body::Body::from(kept)))
 }
 
 async fn logs(app: &Arc<App>, query: &str) -> Response {

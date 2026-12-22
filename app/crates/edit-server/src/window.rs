@@ -8,7 +8,8 @@
 //! with the page a click opens), the Dock's badge (a window says the count
 //! it shows, `?badge=`, and is answered at once when that's not it), the icon
 //! picked in Settings for the Dock (`?icon=` the one it shows, app_icon.rs;
-//! answered at once with `icon` when that's not it), and the
+//! answered at once with `icon` when that's not it), where Edit shows (`?show=`,
+//! show_in.rs, the same way), and the
 //! `edit` command's asks: `open` a page (`edit open`) and `quit` (`edit stop`).
 //! A window of another build than the server (`?build=`) is told `relaunch`
 //! unless an export runs.
@@ -52,6 +53,8 @@ pub struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub show: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub quit: bool,
@@ -75,6 +78,7 @@ struct Waiting {
 struct Shown {
     badge: Option<u64>,
     icon: Option<String>,
+    show: Option<String>,
 }
 
 #[derive(Default)]
@@ -90,6 +94,8 @@ struct State {
     badge: u64,
     /// The icon style picked (app_icon.rs; empty: Default).
     icon: String,
+    /// Where Edit shows (show_in.rs; none: the Dock).
+    show: Option<&'static str>,
 }
 
 impl State {
@@ -117,9 +123,17 @@ impl State {
                 .icon
                 .as_deref()
                 .is_some_and(|icon| icon != self.icon())
+            || shown
+                .show
+                .as_deref()
+                .is_some_and(|show| show != self.show())
     }
 
-    /// `answer`, with the badge and icon where its window shows others.
+    fn show(&self) -> &'static str {
+        self.show.unwrap_or(crate::show_in::DEFAULT)
+    }
+
+    /// `answer`, with the badge, icon and place where its window shows others.
     fn with_shown(&self, mut answer: Answer, shown: &Shown) -> Answer {
         if shown.badge.is_some_and(|shown| shown != self.badge) {
             answer.badge = Some(self.badge);
@@ -131,6 +145,13 @@ impl State {
         {
             answer.icon = Some(self.icon().to_owned());
         }
+        if shown
+            .show
+            .as_deref()
+            .is_some_and(|show| show != self.show())
+        {
+            answer.show = Some(self.show());
+        }
         answer
     }
 
@@ -139,13 +160,16 @@ impl State {
     }
 }
 
+/// What is told of each notice.
+type Heard = Box<dyn Fn(&Notice) + Send + Sync>;
+
 /// The window's side of the server.
 pub struct Window {
     viewers: Mutex<notices::Viewers>,
     state: Mutex<State>,
     hold: Mutex<Duration>,
     /// Hears every notice, shown or not (bots.rs).
-    heard: OnceLock<Box<dyn Fn(&Notice) + Send + Sync>>,
+    heard: OnceLock<Heard>,
 }
 
 impl Default for Window {
@@ -165,6 +189,7 @@ pub struct Asking {
     pub build: Option<String>,
     pub badge: Option<u64>,
     pub icon: Option<String>,
+    pub show: Option<String>,
     pub busy: bool,
 }
 
@@ -212,7 +237,14 @@ impl Window {
         Self::tell_behind(&mut state);
     }
 
-    /// Answers the waiting windows that show another badge or icon than what's so.
+    /// Sets where Edit shows (show_in.rs): a window waiting that shows elsewhere is told at once.
+    pub fn set_show(&self, place: &'static str) {
+        let mut state = self.state.lock();
+        state.show = Some(place);
+        Self::tell_behind(&mut state);
+    }
+
+    /// Answers the waiting windows that show another badge, icon or place than what's so.
     fn tell_behind(state: &mut State) {
         let waiting = std::mem::take(&mut state.waiting);
         let (told, kept): (Vec<Waiting>, Vec<Waiting>) = waiting
@@ -329,6 +361,7 @@ impl Window {
             let shown = Shown {
                 badge: asking.badge,
                 icon: asking.icon,
+                show: asking.show,
             };
             let asked = state.owed_ask.take().filter(|(_, at)| at.elapsed() < OWED);
             if let Some((what, _)) = asked {

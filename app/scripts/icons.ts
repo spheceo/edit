@@ -20,6 +20,9 @@
 // beside a name, they're written here (assets/brand/tiles). The Feedback and Accounts repos copy both from here with
 // their own `bun run icons`: a change is made here first.
 //
+// And the mark alone (glyphs/edit.svg) for the bar: the Mac's menu bar (crates/edit-window/icons/menu-bar.png, black,
+// which macOS colours itself) and a Linux tray (assets/brand/linux/tray.png, white).
+//
 // Needs rsvg-convert (librsvg) and ImageMagick's magick; --mac needs Xcode 26.
 
 import { $ } from "bun";
@@ -141,6 +144,20 @@ async function tiles(): Promise<void> {
   }
 }
 
+/** The mark alone in `colour`, filling `fills` of its square. */
+function mark(colour: string, fills: number): string {
+  const inner = readFileSync(join(GLYPHS, "edit.svg"), "utf8").match(/<svg[^>]*>([\s\S]*)<\/svg>/)?.[1];
+  if (!inner) throw new Error("edit.svg has no <svg>");
+  const at = (24 - 24 * fills) / 2;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="${colour}"><g transform="translate(${at} ${at}) scale(${fills})">${inner}</g></svg>`;
+}
+
+async function bars(): Promise<void> {
+  // 22 points at 2x: a menu bar icon's own size.
+  await svgToPng(mark("#000", 0.8), 44, join(WINDOW, "menu-bar.png"));
+  await svgToPng(mark("#fff", 0.9), 64, join(LINUX, "tray.png"));
+}
+
 async function svgToPng(svg: string, size: number, to: string): Promise<void> {
   const work = mkdtempSync(join(tmpdir(), "edit-icons-"));
   try {
@@ -251,5 +268,6 @@ if (import.meta.main) {
   if (process.argv.includes("--mac")) await mac();
   await everywhere();
   await tiles();
+  await bars();
   console.log("icons written: commit apps/web/public/icons, assets/brand, crates/edit-window/icons and apps/relay/src/manifest.ts");
 }

@@ -1,5 +1,5 @@
 // The account menu and its dialogs. Settings covers the account, notifications,
-// running in the background, YouTube, exports, storage, the app's icon, and the person's computers with their updates.
+// how Edit runs on this computer, YouTube, exports, storage, the app's icon, and the person's computers with their updates.
 
 import { hosted, machineFetch, selected } from "../lib/devices";
 import { ChevronDown, Ellipsis, LogIn, LogOut, ScrollText, Settings, UserRound } from "lucide-react";
@@ -336,19 +336,26 @@ function NotificationsGroup() {
   );
 }
 
+type ShowIn = "dock" | "both" | "menu-bar";
+
 /**
- * Host mode as one switch (server host.ts `POST /api/host/mode`): on, Edit keeps running after its window closes and
- * from login, so the phone reaches this computer (its tunnel, tunnel.ts) whenever it's awake. Only a problem with that
- * tunnel is said; working, there's nothing to say.
+ * How Edit runs on this computer. Host mode as one switch (server host_ops.rs `POST /api/host/mode`): on, Edit starts at
+ * login and keeps running after its window closes, so the phone reaches this computer (its tunnel, tunnel.rs) whenever
+ * it's awake. Only a problem with that tunnel is said; working, there's nothing to say. And where Edit shows (server
+ * show_in.rs): one choice on a Mac, so it's never in neither; on Linux, in the tray or not.
  */
-function BackgroundGroup() {
+function ThisComputerGroup() {
+  const [place, setPlace] = useState<ShowIn>("dock");
+  const [mac, setMac] = useState(false);
   const [host, setHost] = useState<boolean | null>(null);
   const [trouble, setTrouble] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    void request<{ host: boolean; tunnel: { state: string; why: string | null } | null }>("GET", "/api/host/status")
+    void request<{ host: boolean; show_in: ShowIn; os: string; tunnel: { state: string; why: string | null } | null }>("GET", "/api/host/status")
       .then((now) => {
         setHost(now.host);
+        setPlace(now.show_in);
+        setMac(now.os === "macos");
         if (now.tunnel?.state === "trouble") setTrouble(`Your phone can’t reach ${thisMachine()} right now: ${now.tunnel.why ?? "the tunnel isn’t up"}.`);
       })
       .catch(() => setHost(null));
@@ -365,10 +372,18 @@ function BackgroundGroup() {
       })
       .finally(() => setBusy(false));
   };
+  const show = (next: ShowIn) => {
+    const was = place;
+    setPlace(next);
+    void request("PUT", "/api/show-in", { show_in: next }).catch((reason: Error) => {
+      setPlace(was);
+      setTrouble(reason.message);
+    });
+  };
   return (
-    <Group title="Background">
+    <Group title="This computer">
       <Row
-        name="Keep running when closed"
+        name="Start at login"
         detail={host ? `Edit stays on after you close it, so your phone can reach ${thisMachine()}.` : `Your phone can reach ${thisMachine()} only while Edit is open.`}
         bad={trouble ?? undefined}
       >
@@ -376,6 +391,25 @@ function BackgroundGroup() {
           <Switch checked={host} onChange={turn} />
         </span>
       </Row>
+      {mac ? (
+        <Row name="Show Edit in">
+          <Select<ShowIn>
+            value={place}
+            onChange={show}
+            menuWidth={170}
+            className="-mr-1.5 h-7 shrink-0 px-1.5 text-[13px] hover:bg-hover"
+            options={[
+              { value: "dock", label: "Dock" },
+              { value: "both", label: "Dock and menu bar" },
+              { value: "menu-bar", label: "Menu bar" },
+            ]}
+          />
+        </Row>
+      ) : (
+        <Row name="Show in the system tray">
+          <Switch checked={place !== "dock"} onChange={(on) => show(on ? "menu-bar" : "dock")} />
+        </Row>
+      )}
     </Group>
   );
 }
@@ -426,7 +460,7 @@ function SettingsDialog() {
           <ComputerRows channel />
         </Group>
         <NotificationsGroup />
-        {selected === null && !hosted && <BackgroundGroup />}
+        {selected === null && !hosted && <ThisComputerGroup />}
         <YoutubeGroup />
         <ExportsSettings />
         <StorageSettings />

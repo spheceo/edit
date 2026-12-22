@@ -398,6 +398,7 @@ fn routed_path(path: &str, machine: &str) -> ApiResult<String> {
             "api/host/mode",
             "api/host/stop",
             "api/host/open",
+            "api/show-in",
         ]
         .iter()
         .any(|prefix| {

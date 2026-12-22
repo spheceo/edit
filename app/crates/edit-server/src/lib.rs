@@ -156,6 +156,7 @@ pub mod seats;
 pub mod service;
 pub mod sharpness;
 pub mod short_music;
+pub mod show_in;
 pub mod skills;
 pub mod slowed;
 pub mod speaker_captions;

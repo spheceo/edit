@@ -7,7 +7,7 @@
 //! - the cache cleaner: the ledger counted 30 s in, the first pass at 10
 //!   minutes, then hourly (cache_cleanup.rs);
 //! - the machine kept awake while something runs or host mode is on (awake.rs);
-//! - host mode's login service (host.ts `service`, `hostOn`);
+//! - host mode's login service (host.ts `service`, `hostOn`), and Edit's icon in the menu bar or tray (show_in.rs);
 //! - a stop asked for (`POST /api/host/stop`), which `run` waits on;
 //! - the server stopping (`close`): what's held open only to wait (the window's long poll, the page's socket, an
 //!   `edit` command's stream) ends at once, so the stop waits only on real requests (lib.rs `Server::stop`).
@@ -55,6 +55,7 @@ impl Platform {
     pub fn new(home: &Path) -> Self {
         let window = Window::default();
         window.set_icon(crate::app_icon::read(home));
+        window.set_show(crate::show_in::read(home));
         Self {
             window,
             access: Arc::new(FolderAccess::default()),
@@ -135,6 +136,7 @@ impl Platform {
         loops.push(tokio::spawn(crate::network::watch(Arc::downgrade(app))));
         loops.push(tokio::spawn(keep_awake(Arc::downgrade(app))));
         loops.push(tokio::spawn(clean_cache(Arc::downgrade(app))));
+        loops.push(tokio::spawn(crate::show_in::show(Arc::downgrade(app))));
     }
 
     /// Stops the loops and lets the machine sleep.

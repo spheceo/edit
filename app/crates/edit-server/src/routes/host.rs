@@ -210,6 +210,8 @@ async fn status(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "machine": app.machine,
         "up_ms": u64::try_from(app.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "host": host,
+        "show_in": crate::show_in::read(app.store.home()),
+        "os": std::env::consts::OS,
         "tunnel": app.tunnel.reported(),
         "service": service,
         "started": started_by(app.store.home()),

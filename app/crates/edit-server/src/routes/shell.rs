@@ -5,7 +5,7 @@
 //!   GET  /fonts/{file}               a bundled font, kept a year
 //!   GET  /api/setup                  {checks: [{fix, id, ok, title, why}]}: FFmpeg, Claude Code, Chrome
 //!   GET  /api/access                 {waiting: [{root, name, since}]}: places the system is asking about
-//!   GET  /api/window/next            the window's long poll (25 s): {focus, notices, badge?, icon?, open?, quit?, relaunch?, build}
+//!   GET  /api/window/next            the window's long poll (25 s): {focus, notices, badge?, icon?, show?, open?, quit?, relaunch?, build}
 //!   POST /api/notifications/reopen   {reopening}: Turn on in Edit's Linux Chrome profile
 //!   POST /api/presence               {ok: true}: the window was used now
 //!   GET  /api/memory                 {low: false} or {low: true, critical, app}
@@ -129,6 +129,7 @@ async fn window_next(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> 
         build: query_param(&query, "build").filter(|build| !build.is_empty()),
         badge: query_param(&query, "badge").and_then(|badge| badge.parse().ok()),
         icon: query_param(&query, "icon"),
+        show: query_param(&query, "show"),
         busy: !app.exports.running().is_empty(),
     };
     // Answered at once when the server stops, so the stop doesn't wait out the poll.

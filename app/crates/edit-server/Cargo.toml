@@ -67,6 +67,10 @@ tokio-tungstenite = "0.29"
 
 tempfile = "3"
 
+# Edit's icon in a Linux desktop's tray (src/show_in.rs): StatusNotifierItem over D-Bus, all Rust.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
+
 [dev-dependencies]
 # Slice 10: the slim `edit` command (its library) driven against a live server (tests/s10.rs).
 edit-cli = { path = "../edit-cli" }

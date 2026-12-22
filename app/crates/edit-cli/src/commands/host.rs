@@ -24,7 +24,7 @@ fn usage(command: &str) -> String {
         "status" => "usage: edit [status] [--json]".to_owned(),
         "start" => "usage: edit start [--json]".to_owned(),
         "stop" => "usage: edit stop [--json]".to_owned(),
-        "host" => "usage: edit host [on|off] [--json]".to_owned(),
+        "host" => "usage: edit host [on|off | show dock|both|menu-bar] [--json]".to_owned(),
         "login" => "usage: edit login [--host] [--json]".to_owned(),
         "logout" => "usage: edit logout [--json]".to_owned(),
         "whoami" => "usage: edit whoami [--json]".to_owned(),
@@ -57,7 +57,11 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         "status" => status(client, &given).await,
         "start" => start(client, &given).await,
         "stop" => stop(client, &given).await,
-        "host" => host_mode(client, &given, first).await,
+        "host" => match (first, second) {
+            (Some("show"), Some(place)) => show_in(client, &given, place).await,
+            (Some("show"), None) => Err(Fail::new(usage)),
+            _ => host_mode(client, &given, first).await,
+        },
         "login" => login(client, &given).await,
         "logout" => {
             let after = client.api("POST", "/api/account/sign-out", None).await?;
@@ -713,6 +717,22 @@ async fn host_mode(client: &Client, given: &Flags, what: Option<&str>) -> Res<()
             Ok(())
         }
     }
+}
+
+/// Where Edit shows on this computer (the server's show_in.rs).
+async fn show_in(client: &Client, given: &Flags, place: &str) -> Res<()> {
+    let now = client
+        .api("PUT", "/api/show-in", Some(&obj! { "show_in" => place }))
+        .await?;
+    let words = match (now.get("show_in").text(), cfg!(target_os = "macos")) {
+        ("both", true) => "Edit shows in the Dock and the menu bar",
+        ("menu-bar", true) => "Edit shows in the menu bar, not the Dock",
+        (_, true) => "Edit shows in the Dock",
+        ("dock", false) => "Edit isn't in the system tray",
+        (_, false) => "Edit shows in the system tray",
+    };
+    say(given.json, &now, words);
+    Ok(())
 }
 
 /// A headless computer can be set up in one command. Only install a login service after approval.

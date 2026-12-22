@@ -41,6 +41,18 @@ function tool(name: string, title: string, description: string, properties: Sche
 
 export const TOOLS = [
   tool("list_computers", "List computers", "The person's computers: which are online, how busy each is right now, what each is working on, and which is best for new work (suggested). With details, their specs: system, chip, cores, memory, storage, graphics.", { details: { type: "boolean", description: "Include the specs." } }, [], "read"),
+  tool(
+    "change_computer",
+    "Change how Edit runs on a computer",
+    "Whether Edit starts at login on a computer and keeps running with its window closed (so it can always be reached), and where it shows there. Only when the person asks. list_computers says how each is now.",
+    {
+      computer: string("The computer's name or id from list_computers."),
+      start_at_login: { type: "boolean", description: "Start Edit at login and keep it running with its window closed." },
+      show_in: { type: "string", enum: ["dock", "both", "menu-bar"], description: "menu-bar hides Edit's Dock icon and shows it in the menu bar; both shows it in each. On Linux, both and menu-bar are the system tray." },
+    },
+    ["computer"],
+    "write",
+  ),
   tool("list_channels", "List channels", "The YouTube channels the person works on, for start_work's channel.", {}, [], "read"),
   tool("list_work", "List work", "Edits, scripts, ideas and thumbnails, latest first. Use query to find one by its name.", { kind: { type: "string", enum: ["edit", "script", "idea", "thumbnail"] }, query: string("Words in its name."), limit: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, [], "read"),
   tool(
@@ -145,11 +157,23 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
           agents_running: live.agents,
           exports_running: live.exports,
           working_on: live.working,
+          start_at_login: live.start_at_login,
+          show_in: live.show_in,
           ...(given.details === true ? { model: live.model, system: live.os, chip: live.chip, cores: live.cores, graphics: live.gpu, memory_pressure: memory?.level, storage_free_gb: gb(storage?.free), storage_total_gb: gb(storage?.total), power: live.power, edit_build: live.build } : {}),
         };
       }),
       note: "free_score is 0 (full) to 100 (idle).",
     };
+  },
+
+  async change_computer(ctx, given) {
+    const computer = await forNew(ctx, must(given, "computer"));
+    const asked = Object.fromEntries(["start_at_login", "show_in"].filter((key) => given[key] !== undefined && given[key] !== null).map((key) => [key, given[key]]));
+    if (Object.keys(asked).length === 0) throw new Refused("Say what to change: start_at_login or show_in.");
+    const now = await look(ctx, computer);
+    if (typeof now === "string") throw new Refused(now);
+    if (now.start_at_login === undefined) throw new Refused(`Edit on ${computer.name} needs updating before this can be changed from here.`);
+    return { computer: computer.name, ...(await ask(ctx, computer, "PUT", "/api/bots/computer", asked)) };
   },
 
   async list_channels(ctx) {

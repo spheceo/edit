@@ -203,6 +203,17 @@ describe("its tools", () => {
     expect(asked[0].headers.get("authorization")).toMatch(/^Bearer eyJ/u);
   });
 
+  it("change how Edit runs on the computer they name, and only once its Edit can", async () => {
+    answers[`${MINI} PUT /api/bots/computer`] = () => ({ start_at_login: true, show_in: "menu-bar" });
+    expect((await use("change_computer", { computer: "Mac mini", start_at_login: true })).refused).toContain("needs updating");
+    const before = answers[`${MINI} GET /api/bots/computer`];
+    answers[`${MINI} GET /api/bots/computer`] = (one: Asked) => ({ ...(before(one) as Json), start_at_login: false, show_in: "dock" });
+    expect(await use("change_computer", { computer: "Mac mini", start_at_login: true, show_in: "menu-bar" })).toEqual({ computer: "Mac mini", start_at_login: true, show_in: "menu-bar" });
+    expect(asked.filter((one) => one.method === "PUT").map((one) => [one.host, one.body])).toEqual([[MINI, { start_at_login: true, show_in: "menu-bar" }]]);
+    expect((await use("change_computer", { computer: "Mac mini" })).refused).toContain("Say what to change");
+    expect((await use("change_computer", { start_at_login: true })).refused).toContain("computer is needed");
+  });
+
   it("start an edit from a script's document on the freest computer, for the channel last used", async () => {
     answers["POST /api/scripts/preview"] = () => ({ title: "A Doc" });
     answers["POST /api/projects"] = () => ({ rev: 1, project: { id: PROJECT } });

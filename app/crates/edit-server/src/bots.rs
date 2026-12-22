@@ -7,14 +7,15 @@
 //!
 //!  - its person's own computers only, an admin's bot too, and always the computer the call names;
 //!  - the routes in `ALLOWED` only: starting work, talking to the in-app agent, its frames and clips, exports and
-//!    sharing. Nothing that signs out, deletes, changes people, teaching or settings, or reads files. A route added to
-//!    Edit is closed to bots until it's written here;
+//!    sharing, and how Edit runs on the computer. Nothing that signs out, deletes, changes people, teaching or other
+//!    settings, or reads files. A route added to Edit is closed to bots until it's written here;
 //!  - the fields in `FIELDS` only, so a bot can't use a route's file paths or attachments.
 //!
 //! What the person may not do (their channels, their kinds of video) is refused by the routes themselves, as it is
 //! for them.
 //!
 //!   GET  /api/bots/computer                  what this computer is, how busy it is and how free (`score`, 0..100)
+//!   PUT  /api/bots/computer                  {start_at_login?, show_in?} → {start_at_login, show_in}: how Edit runs here
 //!   GET  /api/bots/projects/{id}/frame       ?at=seconds&max=px: the edit's frame then, as a JPEG (`x-edit-length`)
 //!   POST /api/bots/projects/{id}/clip        {start, end, kind: video|audio}: that stretch as a file, `{file, …}`
 //!   POST /api/bots/diagnostics               {why}: this computer's report sent to the team's cloud, `{report}`
@@ -34,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -75,6 +76,7 @@ pub fn resource(relay: &str) -> String {
 /// Every route a bot's call may reach (`*`: one part of the path).
 const ALLOWED: &[(&str, &str)] = &[
     ("GET", "/api/bots/computer"),
+    ("PUT", "/api/bots/computer"),
     ("GET", "/api/bots/projects/*/frame"),
     ("POST", "/api/bots/projects/*/clip"),
     ("POST", "/api/bots/diagnostics"),
@@ -140,9 +142,36 @@ const ALLOWED: &[(&str, &str)] = &[
 
 /// Every field a bot's call may carry. Never a path, a file, attachments, a model or export options.
 const FIELDS: &[&str] = &[
-    "text", "send_id", "name", "title", "channel", "style", "url", "urls", "link", "links",
-    "steer", "footage", "brief", "build", "note", "request", "question", "value", "start", "end",
-    "kind", "person", "trello", "why", "ref", "case", "prompt", "card",
+    "text",
+    "send_id",
+    "name",
+    "title",
+    "channel",
+    "style",
+    "url",
+    "urls",
+    "link",
+    "links",
+    "steer",
+    "footage",
+    "brief",
+    "build",
+    "note",
+    "request",
+    "question",
+    "value",
+    "start",
+    "end",
+    "kind",
+    "person",
+    "trello",
+    "why",
+    "ref",
+    "case",
+    "prompt",
+    "card",
+    "start_at_login",
+    "show_in",
 ];
 
 /// The most a bot's call may send.
@@ -265,7 +294,7 @@ pub async fn file(app: &App, method: &Method, headers: &HeaderMap, path: &str) -
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
-        .route("/api/bots/computer", get(computer))
+        .route("/api/bots/computer", get(computer).put(change_computer))
         .route("/api/bots/projects/{id}/frame", get(frame))
         .route("/api/bots/projects/{id}/clip", post(clip))
         .route("/api/bots/diagnostics", post(diagnostics))
@@ -376,12 +405,13 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let specs = specs().await;
     let working = crate::project_state::in_flight_all(&app).await?;
     let worker = Arc::clone(&app);
-    let (machine, disk, agents, exports) = blocking(move || {
+    let (machine, disk, agents, exports, login) = blocking(move || {
         (
             crate::accounts::machine_id(),
             crate::cache_cleanup::disk_space(worker.store.home()),
             worker.agent.running_projects().len(),
             worker.exports.running().len(),
+            crate::platform::host_on(worker.store.home()),
         )
     })
     .await?;
@@ -405,12 +435,48 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "load": { "cpu": room.load.now / room.load.cores.max(1) as f64, "trend": room.load.trend, "gpu": room.gpu_busy },
         "power": room.power,
         "in_use": room.user_active,
+        "start_at_login": login,
+        "show_in": crate::show_in::read(app.store.home()),
         "score": score(&room, agents, exports),
         "agents": agents,
         "exports": exports,
         "working": working,
     }))
     .into_response())
+}
+
+/// How Edit runs on this computer, as its person asked their bot. Never what would leave the computer out of reach: an
+/// Edit that's only running because it starts at login would stop, and nothing here could start it again.
+async fn change_computer(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+    let body = Body::read(request).await?;
+    let given = |name: &str| {
+        body.raw(name)
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+    };
+    let login = match given("start_at_login") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(on)) => Some(on),
+        Some(_) => return Err(bad("start_at_login is true or false")),
+    };
+    let place = body.string("show_in")?;
+    if login == Some(false) && std::env::args_os().any(|arg| arg == "--service") {
+        return Err(bad(format!(
+            "Edit is only running on {0} because it starts at login. Turning that off would close it, and it couldn't be opened from here again. Turn it off in Edit's Settings on {0}.",
+            app.machine
+        )));
+    }
+    if let Some(place) = place.as_deref() {
+        crate::show_in::set(&app, place)?;
+    }
+    let home = app.store.home().to_path_buf();
+    let mut on = blocking(move || crate::platform::host_on(&home)).await?;
+    if let Some(login) = login.filter(|login| *login != on) {
+        on = crate::routes::host_ops::set_mode(&app, login, "a bot").await?;
+    }
+    Ok(
+        Json(json!({ "start_at_login": on, "show_in": crate::show_in::read(app.store.home()) }))
+            .into_response(),
+    )
 }
 
 // ------------------------------------------------------------------------------------------------ frames and clips
@@ -1037,6 +1103,17 @@ mod tests {
             StatusCode::FORBIDDEN,
             "a bot names its computer"
         );
+        assert_eq!(
+            ask("bot", Method::PUT, "/api/bots/computer", true).await,
+            StatusCode::OK
+        );
+        for closed in ["/api/show-in", "/api/icon"] {
+            assert_eq!(
+                ask("bot", Method::PUT, closed, true).await,
+                StatusCode::FORBIDDEN,
+                "{closed}"
+            );
+        }
         assert_eq!(
             ask("bot", Method::DELETE, "/api/projects/p1", true).await,
             StatusCode::FORBIDDEN

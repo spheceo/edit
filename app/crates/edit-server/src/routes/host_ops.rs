@@ -7,7 +7,7 @@
 //!   POST /api/host/cache/clean  {project?, script?, older_than_ms?, need_bytes?} → {files, bytes, kept, held, view}
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,17 +46,28 @@ fn field(body: &Body, name: &str) -> Option<Value> {
     serde_json::from_str(body.raw(name)?.get()).ok()
 }
 
-/// The `edit` command: beside this server's binary, else on PATH.
+/// The `edit` command: this program's own, else the one on PATH.
 fn edit_command() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("edit")))
-        .filter(|path| path.is_file())
+        .and_then(|exe| edit_of(&exe))
         .or_else(|| crate::process::which("edit"))
 }
 
+/// The `edit` that came with the server `exe`: beside it, or in Edit.app's `Contents/Resources` (the server is
+/// `Contents/MacOS/edit-window` there). Not found there, Start at login ran whichever `edit` PATH had, so another copy
+/// of Edit served from login on, and failed on a Mac without one.
+fn edit_of(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let bundled = (dir.file_name()? == "MacOS").then(|| dir.with_file_name("Resources"));
+    std::iter::once(dir.to_path_buf())
+        .chain(bundled)
+        .map(|dir| dir.join("edit"))
+        .find(|path| path.is_file())
+}
+
 /// `edit host on|off --home <home> --port <port>`, its last line said when it fails (blocking).
-fn run_host_command(home: &std::path::Path, port: u16, what: &str) -> Result<(), String> {
+fn run_host_command(home: &Path, port: u16, what: &str) -> Result<(), String> {
     let program = edit_command()
         .ok_or_else(|| format!("edit host {what}: the edit command isn't installed"))?;
     let argv = vec![
@@ -256,4 +267,30 @@ async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> ApiResult
     })
     .await??;
     Ok(Json(answer).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn the_edit_command_is_the_one_this_server_came_with() {
+        let there = tempfile::tempdir().unwrap();
+        let app = there.path().join("Edit.app/Contents");
+        for dir in ["MacOS", "Resources"] {
+            std::fs::create_dir_all(app.join(dir)).unwrap();
+        }
+        let window = app.join("MacOS/edit-window");
+        assert_eq!(edit_of(&window), None);
+        std::fs::write(app.join("Resources/edit"), "").unwrap();
+        assert_eq!(edit_of(&window), Some(app.join("Resources/edit")));
+        // A folder of programs, as an update unpacks them: beside it.
+        std::fs::write(there.path().join("edit"), "").unwrap();
+        assert_eq!(
+            edit_of(&there.path().join("edit-window")),
+            Some(there.path().join("edit"))
+        );
+    }
 }

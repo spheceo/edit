@@ -1,6 +1,11 @@
 //! A script's Drive recording has an immutable key shared by its editors.
 //! Prefer the relay's Drive→R2 copy, and keep the normal upload journal
 //! until HEAD confirms the expected size or a local upload succeeds.
+//! The key ends in the file's name, and two computers can know one recording
+//! by two names, so an upload goes to the key it was first registered under
+//! (`registered`). Dec 21: 19 recordings already in the cloud as `<id>.mp4`
+//! were tried again under their Drive names every half hour for a day, with
+//! 30 GB kept on the disk for them.
 use super::{drive_id_ok, get_record, local_path, ready_original, upload_later, Upload};
 use crate::{cloud::valid_key, App};
 use serde_json::{json, Value};
@@ -146,6 +151,30 @@ impl Clock {
         self.awake - self.unreachable.unwrap_or(self.moved) > STALL
             || self.awake > Duration::from_secs(1800) + Duration::from_millis(size / 2000)
     }
+}
+
+/// The cloud has another version of this recording: this one never goes up, so it isn't tried again.
+pub(super) const OTHER: &str = "the cloud has a different version of this Drive recording";
+
+/// The key `upload`'s recording is registered under when that isn't its own; `Err(OTHER)` when what's there is another
+/// file.
+pub(super) async fn registered(app: &App, upload: &Upload) -> Result<Option<String>, String> {
+    let Some(file) = upload.source.strip_prefix("drive:") else {
+        return Ok(None);
+    };
+    if !matching(file, &upload.original_key) {
+        return Ok(None);
+    }
+    let Some(record) = get_record(app, &upload.source).await? else {
+        return Ok(None);
+    };
+    if record.original_ready && record.bytes() != 0 && record.bytes() != upload.size {
+        return Err(OTHER.into());
+    }
+    Ok(
+        (record.original_key != upload.original_key && matching(file, &record.original_key))
+            .then_some(record.original_key),
+    )
 }
 
 /// Only the dedicated Drive namespace can start a copy. Never copy a raw

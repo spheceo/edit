@@ -36,7 +36,9 @@
 //! person's cancel kept for 30 days (`<home>/cloud/heal-stopped.json`), carried on after a restart. Whether the
 //! project's footage was cleared or archived is asked of the cloud as each fetch starts and again just before it marks
 //! anything ready: a project the sweep cleared comes back as a person opens it (archive.rs `bring_back`), an
-//! archived one by its restore. One that can't come back is said at the top bar's cloud (missing_media.rs).
+//! archived one by its restore. One that can't come back is said at the top bar's cloud (missing_media.rs), and so is
+//! one whose fetch stopped because the project was closed here: Dec 21, 27 files of a live project were half fetched
+//! when it was closed, nothing said so, and every export after that rendered into a 404.
 //!
 //! A proxy read's 404 also starts a smaller repair, once an hour per key on the Mac holding the edit lease.
 //! It rebuilds the proxy at the saved key from a local or cloud original or the recorded source. The proxy's ETag
@@ -997,6 +999,7 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
                 &format!("{id}: {} isn't fetched back by itself: {why}", media.name),
             );
             app.jobs.end(key);
+            left_off(app, id, media).await;
             return;
         }
         Err(why) => {
@@ -1024,6 +1027,7 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
                     &format!("{id}: fetching {} again stopped: {now}", media.name),
                 );
                 app.jobs.end(key);
+                left_off(app, id, media).await;
                 return;
             }
             let failure = Failure::new(why.clone());
@@ -1041,6 +1045,15 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
             }
             crate::missing_media::came_back(app, id, vec![(media, Some(why))]).await;
         }
+    }
+}
+
+/// A fetch back stopped as project `id` isn't this Mac's to work on now (closed, or opened elsewhere) with `media` still
+/// gone: noted, so an export here waits for it and it's looked at again. A cleared or archived one comes back its own way.
+async fn left_off(app: &Arc<App>, id: &str, media: Media) {
+    if app.cloud_projects.background_refusal(id, false).is_some() {
+        let why = "Its copy in the cloud is gone.".to_owned();
+        crate::missing_media::came_back(app, id, vec![(media, Some(why))]).await;
     }
 }
 
@@ -1171,6 +1184,57 @@ pub(crate) fn proxy_writer(app: &App, id: &str) -> bool {
             == Some(true)
 }
 
+/// Which of `footage` an export can't read: its original's registry row not ready long after it last changed, R2 without
+/// it, and no copy of it on this Mac. One question for all of them, then R2 asked only about the doubtful ones; what
+/// can't be asked counts as there.
+pub(crate) async fn originals_gone(app: &Arc<App>, footage: Vec<Media>) -> Vec<Media> {
+    use futures_util::StreamExt;
+    let sources: Vec<String> = footage
+        .iter()
+        .filter_map(|media| media.cloud.as_ref().map(|cloud| cloud.source.clone()))
+        .collect();
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let Ok(records) = cloud_media::list_records(app, &sources).await else {
+        return Vec::new();
+    };
+    let doubtful = footage.into_iter().filter(|media| {
+        media.cloud.as_ref().is_some_and(|cloud| {
+            records.iter().any(|record| {
+                record.source == cloud.source && !record.original_ready && stale(record)
+            })
+        })
+    });
+    futures_util::stream::iter(doubtful.map(|media| async move {
+        let cloud = media.cloud.clone()?;
+        let (cache, key) = (app.store.cache_dir(), cloud.original.clone());
+        let here = tokio::task::spawn_blocking(move || {
+            cloud_media::local_original(&cache, &key, false).is_some()
+                || is_file(&cloud_media::local_path(&cache, &key))
+        })
+        .await
+        .unwrap_or(true);
+        let there = here
+            || head_at(app, &cloud.original, cloud.size)
+                .await
+                .unwrap_or(true);
+        (!there).then_some(media)
+    }))
+    .buffered(8)
+    .filter_map(|media| async move { media })
+    .collect()
+    .await
+}
+
+/// Whether R2 has `media`'s copy again (another Mac put it back).
+pub(crate) async fn is_back(app: &App, media: &Media) -> bool {
+    match &media.cloud {
+        Some(cloud) => still_there(app, cloud, None).await.unwrap_or(false),
+        None => false,
+    }
+}
+
 fn stale(record: &Record) -> bool {
     record.updated_at > 0.0 && (now_ms() as f64 - record.updated_at) > STALE_MS as f64
 }
@@ -1267,6 +1331,17 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                     return Err(Resume::Gone("no media kept".to_owned()));
                 };
                 if !may_heal_here(&app, &job.project) {
+                    let (app, id) = (Arc::clone(&app), job.project.clone());
+                    tokio::spawn(async move {
+                        let (worker, own) = (Arc::clone(&app), id.clone());
+                        let found = tokio::task::spawn_blocking(move || {
+                            let live = worker.store.get(&own)?;
+                            live.project.media(&media).cloned()
+                        });
+                        if let Ok(Some(media)) = found.await {
+                            left_off(&app, &id, media).await;
+                        }
+                    });
                     return Err(Resume::Gone(
                         "its footage isn't Edit's to fetch by itself here now".to_owned(),
                     ));

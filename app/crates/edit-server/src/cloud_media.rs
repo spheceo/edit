@@ -950,6 +950,7 @@ fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Va
             .get(&upload.file)
             .is_some_and(|one| one.landed);
         let mut gone = false;
+        let other = result.as_ref().is_err_and(|why| why == drive_copy::OTHER);
         if result.is_err() {
             if upload.upload_original && !landed {
                 gone = crate::drives::present(Path::new(&upload.file))
@@ -998,12 +999,14 @@ fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Va
                         upload.file,
                         if gone {
                             " (its file is gone: not tried again)"
+                        } else if other {
+                            " (not tried again)"
                         } else {
                             ""
                         }
                     ),
                 );
-                if gone {
+                if gone || other {
                     app.jobs.end(&key);
                     if upload.upload_original && !landed {
                         app.cloud.up_ended(&upload.original_key, false);
@@ -1069,6 +1072,16 @@ pub async fn touching<T>(
 
 async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), String> {
     if upload.upload_original {
+        if let Some(key) = drive_copy::registered(app, upload).await? {
+            let there = Upload {
+                original_key: key,
+                ..upload.clone()
+            };
+            Box::pin(run_upload(app, &there, job)).await?;
+            // Nothing is at its own key, and nothing will be.
+            app.cloud.up_ended(&upload.original_key, false);
+            return Ok(());
+        }
         let master = crate::cloud::import_master_key(&upload.original_key)
             && upload.name.as_ref().is_none_or(|name| {
                 upload

@@ -1540,12 +1540,13 @@ async fn prepare(
         waits.push(format!("making the {name} version"));
     }
     if crate::cloud_media::cloud_project(app, id) {
-        let (home, project) = (app.store.home().to_path_buf(), Arc::clone(&live.project));
-        if let Some(line) =
-            tokio::task::spawn_blocking(move || crate::missing_media::held(&home, &project))
-                .await
-                .map_err(|error| error.to_string())?
-        {
+        crate::missing_media::before_export(app, &mut (*live.project).clone()).await;
+        let (worker, own) = (Arc::clone(app), id.to_owned());
+        let held = tokio::task::spawn_blocking(move || {
+            let live = worker.store.get(&own)?;
+            crate::missing_media::held_now(&worker, &live.project)
+        });
+        if let Some(line) = held.await.map_err(|error| error.to_string())? {
             crate::missing_media::keep_trying(app, id);
             waits.push(line);
         }

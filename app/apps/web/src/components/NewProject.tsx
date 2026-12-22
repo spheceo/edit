@@ -5,7 +5,7 @@
 // one found by name in the same field a Google Doc is pasted in; or from neither, blank for the agent's chat. The
 // import runs on Home, then the script or edit workflow starts by itself (the user, Oct 30).
 
-import { FileText, Mic, Search, X } from "lucide-react";
+import { Mic, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { api, ApiError, type ScriptRow } from "../lib/api";
@@ -17,6 +17,7 @@ import { ago, shortDuration } from "../lib/time";
 import type { Style } from "../lib/types";
 import { projectUploader } from "../lib/upload";
 import { shapeOf } from "../script/several";
+import { ScriptGlyph } from "./Glyphs";
 import { BOX, channelOf, NewShell, Option, TextBox, TitleInput, useNewComputer } from "./NewWork";
 import { ProblemView } from "./ProblemView";
 import { isListed } from "./TestProjects";
@@ -536,7 +537,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   /** What an edit starts from: the script picked, the one pasted, or the way to either. */
   const script = pickedScript !== null ? (
     <div className={cx(BOX, "flex h-[52px] items-center gap-3 pr-2 pl-3.5")}>
-      <FileText size={16} className="shrink-0 text-muted" />
+      <ScriptGlyph size={16} className="text-muted" />
       <span className="min-w-0 flex-1 truncate text-[13.5px]">{existingEdit ? "It has an edit already" : "From its script"}</span>
       <span className="shrink-0 text-[12.5px] text-faint tabular">{pickedScript.durationMs > 0 ? shortDuration(pickedScript.durationMs / 1000) : null}</span>
       {take("Take the script out", () => setScriptId(null))}
@@ -544,7 +545,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   ) : input !== "" ? (
     <div className={BOX}>
       <div className="flex min-h-[52px] items-center gap-3 py-2 pr-2 pl-3.5">
-        <FileText size={16} className="shrink-0 text-muted" />
+        <ScriptGlyph size={16} className="text-muted" />
         <span className="min-w-0 flex-1">
           <span className={cx("block truncate text-[13.5px] font-medium", preview?.result === undefined && preview?.error === undefined && "shimmer text-muted")} title={input}>
             {preview?.result ? preview.result.title || "Untitled script" : preview?.error ? input : "Reading the script…"}

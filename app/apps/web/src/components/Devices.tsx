@@ -13,7 +13,7 @@ import { ArrowUpRight, ChevronDown, ChevronRight, Laptop, Monitor, RotateCw, Ser
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 
 import { loadAccount, signOut, useAccount } from "../lib/account";
-import { clientTarget, deviceFor, deviceNamed, directory, firstComputer, forgetDevice, hosted, rememberPick, selected, switchMachine, type Device, type Directory, type Machine } from "../lib/devices";
+import { clientTarget, deviceFor, deviceNamed, directory, firstComputer, forgetDevice, hosted, rememberPick, selected, switchMachine, tooOld, type Device, type Directory, type Machine } from "../lib/devices";
 import { navigate } from "../lib/route";
 import { toggleMenu } from "./ContextMenu";
 import { Loader, Mark } from "./Logo";
@@ -62,7 +62,7 @@ export function Devices({ children }: { children: ReactNode }) {
         setProblem(null);
         setList(next);
         const active = deviceFor(next, selected);
-        if (active && active.online !== false) {
+        if (active && active.online !== false && (active.machine === next.local || !tooOld(active))) {
           setOpened(true);
           interval = 60_000;
         }
@@ -107,6 +107,7 @@ export function Devices({ children }: { children: ReactNode }) {
   if ((!list && !problem) || first) return <div className="grid h-full place-items-center"><Loader /></div>;
 
   const active = list && deviceFor(list, selected);
+  const old = active && active.online !== false && tooOld(active);
   const none = list?.devices.length === 0;
   const asleep = list !== null && !none && list.devices.every((device) => device.online === false);
   return (
@@ -114,7 +115,7 @@ export function Devices({ children }: { children: ReactNode }) {
       <div className="w-full max-w-[360px]">
         <Mark size={38} />
         <h1 className="mt-6 text-[22px] font-semibold tracking-[-0.03em]">
-          {active ? active.name + " is offline" : none ? "Connect a computer" : asleep ? "Your computers are offline" : selected ? "Computer unavailable" : "Choose a computer"}
+          {old ? "Update Edit on " + active.name : active ? active.name + " is offline" : none ? "Connect a computer" : asleep ? "Your computers are offline" : selected ? "Computer unavailable" : "Choose a computer"}
         </h1>
         {problem ? <p role="alert" className="mt-2 text-[13px] text-warning">{problem}</p> : null}
         {none && (
@@ -122,7 +123,7 @@ export function Devices({ children }: { children: ReactNode }) {
             Open Edit on the computer you want to use, or run <code className="whitespace-nowrap text-fg">edit login --host</code> there. Sign in as <span className="text-fg">{account?.person?.email}</span>.
           </p>
         )}
-        {(active || asleep) && <p className="mt-1 text-[13px] leading-relaxed text-muted">{active ? "Open Edit there to reconnect. Choosing another computer opens its Home." : "Open Edit on one of them. This page connects by itself."}</p>}
+        {(active || asleep) && <p className="mt-1 text-[13px] leading-relaxed text-muted">{old ? "The Edit there is older than this page needs. This opens by itself once it’s updated." : active ? "Open Edit there to reconnect. Choosing another computer opens its Home." : "Open Edit on one of them. This page connects by itself."}</p>}
         <div className="mt-5 divide-y divide-line overflow-hidden rounded-xl border border-line bg-panel empty:hidden">
           {list?.devices.map((device) => {
             const Icon = iconOf(device);

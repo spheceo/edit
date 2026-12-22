@@ -26,7 +26,7 @@ use super::types::{
     asset_of, asset_ref, Design, Settled, ThumbImage, ThumbRun, ThumbTurn, Thumbnail, FONTS,
     HEIGHT, WIDTH,
 };
-use super::{assets, cloud, graphics, openart, size};
+use super::{assets, cloud, graphics, openart, review, size};
 use crate::agent::pictures::{inline_pictures, picture_file};
 use crate::export_capacity::THIS_MACHINE;
 use crate::ideas::frames;
@@ -407,7 +407,7 @@ const TOOLS_JSON: &str = r##"[
           "type": "array",
           "items": {
             "type": "object",
-            "description": "A layer. Picture: {kind:\"image\", source (an image id, or asset:<id> for a library overlay), x, y, width, height (canvas px; the canvas is 1280×720), fit (\"cover\" | \"contain\" | \"stretch\"), zoom (cover: 1+), focusX/focusY (cover: 0…1, the point kept in the middle), flip, rotation, opacity (0…100), mask {x, y, width, height, feather} (only an oval of it shows, in canvas px, its edge fading over feather px; null takes it off), adjust {exposure in stops (-5…+5, as +0.60), contrast, saturation, vibrance, warmth, shadows, highlights: -100…100; vignette, sharpen: 0…100}, shadow}. Text: {kind:\"text\", text (shown in lower case unless casing is \"keep\" or \"upper\"), x, y (its centre), width (wraps there), font, weight (100…900), size (px), color, align, lineHeight, casing (\"keep\" | \"upper\"; left out is lower case), italic, rotation, box {color, opacity, padX, padY, radius} (a solid box behind it), stroke {color, width}, shadow {color, opacity, angle, distance, spread (0…100), size}}. White and red (no box) is Arabic-font-2013 with no stroke and the house shadow (opacity 100, spread 36, size 32, angle 90): do not send stroke (one sent, or already on the layer, is dropped). Leave shadow out. A black box is ITC Avant Garde Gothic. Give id and name to keep track; anything left out keeps its value (a change) or the default.",
+            "description": "A layer. Picture: {kind:\"image\", source (an image id, or asset:<id> for a library overlay), x, y, width, height (canvas px; the canvas is 1280×720), fit (\"cover\" | \"contain\" | \"stretch\"), zoom (cover: 1+), focusX/focusY (cover: 0…1, the point kept in the middle), flip, rotation, opacity (0…100), mask {x, y, width, height, feather} (only an oval of it shows, in canvas px, its edge fading over feather px; null takes it off), adjust {exposure in stops (-5…+5, as +0.60), contrast, saturation, vibrance, warmth, shadows, highlights: -100…100; vignette, sharpen: 0…100}, quality (0…10, as Photoshop's JPEG quality: 10 is the picture as it is, about 4 looks like real bodycam or CCTV footage, 0 is badly pixelated. Set it on the footage and on people cut out over it, together; never on an overlay or a graphic with words), shadow}. Text: {kind:\"text\", text (shown in lower case unless casing is \"keep\" or \"upper\"), x, y (its centre), width (wraps there), font, weight (100…900), size (px), color, align, lineHeight, casing (\"keep\" | \"upper\"; left out is lower case), italic, rotation, box {color, opacity, padX, padY, radius} (a solid box behind it), stroke {color, width}, shadow {color, opacity, angle, distance, spread (0…100), size}}. White and red (no box) is Arabic-font-2013 with no stroke and the house shadow (opacity 100, spread 36, size 32, angle 90): do not send stroke (one sent, or already on the layer, is dropped). Leave shadow out. A black box is ITC Avant Garde Gothic. Give id and name to keep track; anything left out keeps its value (a change) or the default.",
             "additionalProperties": true
           },
           "maxItems": 40
@@ -429,7 +429,7 @@ const TOOLS_JSON: &str = r##"[
           "type": "array",
           "items": {
             "type": "object",
-            "description": "A layer. Picture: {kind:\"image\", source (an image id, or asset:<id> for a library overlay), x, y, width, height (canvas px; the canvas is 1280×720), fit (\"cover\" | \"contain\" | \"stretch\"), zoom (cover: 1+), focusX/focusY (cover: 0…1, the point kept in the middle), flip, rotation, opacity (0…100), mask {x, y, width, height, feather} (only an oval of it shows, in canvas px, its edge fading over feather px; null takes it off), adjust {exposure in stops (-5…+5, as +0.60), contrast, saturation, vibrance, warmth, shadows, highlights: -100…100; vignette, sharpen: 0…100}, shadow}. Text: {kind:\"text\", text (shown in lower case unless casing is \"keep\" or \"upper\"), x, y (its centre), width (wraps there), font, weight (100…900), size (px), color, align, lineHeight, casing (\"keep\" | \"upper\"; left out is lower case), italic, rotation, box {color, opacity, padX, padY, radius} (a solid box behind it), stroke {color, width}, shadow {color, opacity, angle, distance, spread (0…100), size}}. White and red (no box) is Arabic-font-2013 with no stroke and the house shadow (opacity 100, spread 36, size 32, angle 90): do not send stroke (one sent, or already on the layer, is dropped). Leave shadow out. A black box is ITC Avant Garde Gothic. Give id and name to keep track; anything left out keeps its value (a change) or the default.",
+            "description": "A layer. Picture: {kind:\"image\", source (an image id, or asset:<id> for a library overlay), x, y, width, height (canvas px; the canvas is 1280×720), fit (\"cover\" | \"contain\" | \"stretch\"), zoom (cover: 1+), focusX/focusY (cover: 0…1, the point kept in the middle), flip, rotation, opacity (0…100), mask {x, y, width, height, feather} (only an oval of it shows, in canvas px, its edge fading over feather px; null takes it off), adjust {exposure in stops (-5…+5, as +0.60), contrast, saturation, vibrance, warmth, shadows, highlights: -100…100; vignette, sharpen: 0…100}, quality (0…10, as Photoshop's JPEG quality: 10 is the picture as it is, about 4 looks like real bodycam or CCTV footage, 0 is badly pixelated. Set it on the footage and on people cut out over it, together; never on an overlay or a graphic with words), shadow}. Text: {kind:\"text\", text (shown in lower case unless casing is \"keep\" or \"upper\"), x, y (its centre), width (wraps there), font, weight (100…900), size (px), color, align, lineHeight, casing (\"keep\" | \"upper\"; left out is lower case), italic, rotation, box {color, opacity, padX, padY, radius} (a solid box behind it), stroke {color, width}, shadow {color, opacity, angle, distance, spread (0…100), size}}. White and red (no box) is Arabic-font-2013 with no stroke and the house shadow (opacity 100, spread 36, size 32, angle 90): do not send stroke (one sent, or already on the layer, is dropped). Leave shadow out. A black box is ITC Avant Garde Gothic. Give id and name to keep track; anything left out keeps its value (a change) or the default.",
             "additionalProperties": true
           }
         },
@@ -437,7 +437,7 @@ const TOOLS_JSON: &str = r##"[
           "type": "array",
           "items": {
             "type": "object",
-            "description": "A layer. Picture: {kind:\"image\", source (an image id, or asset:<id> for a library overlay), x, y, width, height (canvas px; the canvas is 1280×720), fit (\"cover\" | \"contain\" | \"stretch\"), zoom (cover: 1+), focusX/focusY (cover: 0…1, the point kept in the middle), flip, rotation, opacity (0…100), mask {x, y, width, height, feather} (only an oval of it shows, in canvas px, its edge fading over feather px; null takes it off), adjust {exposure in stops (-5…+5, as +0.60), contrast, saturation, vibrance, warmth, shadows, highlights: -100…100; vignette, sharpen: 0…100}, shadow}. Text: {kind:\"text\", text (shown in lower case unless casing is \"keep\" or \"upper\"), x, y (its centre), width (wraps there), font, weight (100…900), size (px), color, align, lineHeight, casing (\"keep\" | \"upper\"; left out is lower case), italic, rotation, box {color, opacity, padX, padY, radius} (a solid box behind it), stroke {color, width}, shadow {color, opacity, angle, distance, spread (0…100), size}}. White and red (no box) is Arabic-font-2013 with no stroke and the house shadow (opacity 100, spread 36, size 32, angle 90): do not send stroke (one sent, or already on the layer, is dropped). Leave shadow out. A black box is ITC Avant Garde Gothic. Give id and name to keep track; anything left out keeps its value (a change) or the default.",
+            "description": "A layer. Picture: {kind:\"image\", source (an image id, or asset:<id> for a library overlay), x, y, width, height (canvas px; the canvas is 1280×720), fit (\"cover\" | \"contain\" | \"stretch\"), zoom (cover: 1+), focusX/focusY (cover: 0…1, the point kept in the middle), flip, rotation, opacity (0…100), mask {x, y, width, height, feather} (only an oval of it shows, in canvas px, its edge fading over feather px; null takes it off), adjust {exposure in stops (-5…+5, as +0.60), contrast, saturation, vibrance, warmth, shadows, highlights: -100…100; vignette, sharpen: 0…100}, quality (0…10, as Photoshop's JPEG quality: 10 is the picture as it is, about 4 looks like real bodycam or CCTV footage, 0 is badly pixelated. Set it on the footage and on people cut out over it, together; never on an overlay or a graphic with words), shadow}. Text: {kind:\"text\", text (shown in lower case unless casing is \"keep\" or \"upper\"), x, y (its centre), width (wraps there), font, weight (100…900), size (px), color, align, lineHeight, casing (\"keep\" | \"upper\"; left out is lower case), italic, rotation, box {color, opacity, padX, padY, radius} (a solid box behind it), stroke {color, width}, shadow {color, opacity, angle, distance, spread (0…100), size}}. White and red (no box) is Arabic-font-2013 with no stroke and the house shadow (opacity 100, spread 36, size 32, angle 90): do not send stroke (one sent, or already on the layer, is dropped). Leave shadow out. A black box is ITC Avant Garde Gothic. Give id and name to keep track; anything left out keeps its value (a change) or the default.",
             "additionalProperties": true
           }
         },
@@ -1391,6 +1391,8 @@ async fn call(
         }
         "comments" => {
             let thumb = get(app, &working.id).await?;
+            review::sync(app, &thumb, false, Duration::from_secs(5)).await;
+            let thumb = get(app, &working.id).await?;
             let listed = describe_comments(&thumb);
             if listed.is_empty() {
                 return Ok("No open comments.".to_owned());
@@ -1468,11 +1470,12 @@ async fn call(
             if replying && words.is_empty() {
                 return Err("text is your answer.".to_owned());
             }
-            let made = slot::<i64>();
+            let made = slot::<(i64, String)>();
             let (kept, wanted) = (Arc::clone(&made), args.get("comment").cloned());
-            change(app, &working.id, &working.by, move |thumb| {
+            let answer = words.clone();
+            let thumb = change(app, &working.id, &working.by, move |thumb| {
                 let found = comment_of(thumb, wanted.as_ref())?;
-                *kept.lock() = Some(found.n);
+                *kept.lock() = Some((found.n, found.id.clone()));
                 let Some(comment) = comment_mut(thumb, &found.id) else {
                     return Ok(false);
                 };
@@ -1490,8 +1493,9 @@ async fn call(
                 Ok(true)
             })
             .await?;
-            let n = taken(&made)?;
+            let (n, id) = taken(&made)?;
             Ok(if replying {
+                review::answered(app, &thumb, &id, &answer).await;
                 format!("Answered #{n}; it stays open.")
             } else {
                 format!("Settled #{n}.")

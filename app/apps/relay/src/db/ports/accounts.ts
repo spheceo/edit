@@ -8,8 +8,9 @@ import { SCRIPT_APP } from "../../script_names";
  * accounts.spheceo.com's functions on D1 (accounts repo, convex/accounts.ts),
  * every one of them: the team's sign-in, who may use what, the desktop apps'
  * sign-ins and the audit of every change. The accounts Worker calls them
- * through its D1 store (accounts' src/d1store.ts, which runs a copy of this
- * file: scripts/d1/vendor-accounts.ts) once the backend state is "d1".
+ * through its D1 store (accounts' src/d1store.ts), which runs a copy of this file
+ * and the ones it needs: change them here, commit, then `bun run edit:copy` in
+ * the accounts repo, whose daily check fails while its copy is behind.
  *
  * Each is Convex's word for word (D1_REWRITE.md, "Each write's real
  * contract"): the same arguments, checks in the same order, the same returned
@@ -780,6 +781,22 @@ const fixing = queryPort(ACTOR, async (tx, args) => {
   return { machines: [...machines.values()].map((one) => ({ ...one, apps: one.apps.sort((a, b) => a.app.localeCompare(b.app)), chosen: false })), fixer: null };
 });
 
+/**
+ * An admin removes a computer from the Computers page (Sphe, Dec 17: "remove machines and confirm"): its rows go,
+ * and every app sign-in made on it ends, so whoever uses it signs in again. Not a kick: it may sign in again, and
+ * shows again once an app there checks in.
+ */
+const removeMachine = mutationPort({ ...ACTOR, machine: "string" }, async (tx, args) => {
+  const actor = await adminOf(tx, args.actor, args.proof);
+  const rows = (await tx.read("accountMachines", { index: ["machine", "app"], eq: { machine: args.machine }, limit: LIST_LIMIT })) as MachineRow[];
+  const sessions = (await tx.read("accountSessions", { index: ["machine"], eq: { machine: args.machine }, limit: LIST_LIMIT })) as Session[];
+  for (const row of rows) await tx.delete("accountMachines", row._id);
+  for (const session of sessions) await tx.delete("accountSessions", session._id);
+  const name = rows[0]?.name ?? null;
+  if (rows.length || sessions.length) await audit(tx, actor, "machine.removed", null, { machine: args.machine, name, ended: sessions.length });
+  return { name, ended: sessions.length };
+});
+
 const setFixer = mutationPort({ ...ACTOR, machine: "string|null" }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const before = (await tx.first("accountFixer")) as (Doc & { machine: string; name: string }) | null;
@@ -969,6 +986,7 @@ export const accountsPorts: [string, Port][] = [
   ["accounts:channels", channels],
   ["accounts:fixing", fixing],
   ["accounts:setFixer", setFixer],
+  ["accounts:removeMachine", removeMachine],
   ["accounts:person", person],
   ["accounts:auditLog", auditLog],
   ["accounts:addPerson", addPerson],

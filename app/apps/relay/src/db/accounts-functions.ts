@@ -5,6 +5,6 @@
 
 export const ACCOUNTS_FUNCTIONS = [
   "addPermission", "addPerson", "answerDevice", "apps", "auditLog", "channels", "checkDevice", "dismissRequest", "endSession", "exchangeCode",
-  "fixing", "issueCode", "manifestFailed", "me", "migrateToV2", "overview", "person", "pollDevice", "refresh", "removePerson",
+  "fixing", "issueCode", "manifestFailed", "me", "migrateToV2", "overview", "person", "pollDevice", "refresh", "removeMachine", "removePerson",
   "revoke", "saveManifest", "seed", "setAccess", "setAdmin", "setFixer", "setPermissions", "signIn", "signOutEverywhere", "startDevice",
 ].map((name) => `accounts:${name}`);

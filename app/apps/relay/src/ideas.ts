@@ -3,7 +3,7 @@
 // Repack's threads, brought into Edit. Everything here needs a person with
 // an `ideas.*` capability (or an admin), as index.ts checks first:
 //
-//   POST /v1/ideas/convex             {kind, path: "ideas:list|get|commit|remove", args}
+//   POST /v1/ideas/convex             {kind, path: "ideas:list|get|commit|remove", args}; thumbnails' own, and their reviews'
 //   GET  /v1/ideas/lanes              the board and the lists ideas go to
 //   GET  /v1/ideas/youtube?id=        a video's details (the YouTube Data API, this relay's key)
 //   POST /v1/ideas/trello/duplicates  {ids}: the cards anywhere on the board that already have these videos
@@ -35,6 +35,7 @@ import { holdsAnyChannel } from "./authz";
 import { channelsLive } from "./live_channels";
 import { answerOf, livePortCtx, portResponse, portValue } from "./db/ports";
 import { mayUsePicture, mayIdeaOf } from "./db/access";
+import { THUMBNAIL_APP } from "./db/ports/review-rules";
 import { tellChanged } from "./changes";
 
 export interface IdeasEnv extends CloudEnv {
@@ -167,6 +168,11 @@ export const IDEA_FUNCTIONS = new Map([
   ["thumbnails:listAssets", "query"],
   ["thumbnails:putAsset", "mutation"],
   ["thumbnails:removeAsset", "mutation"],
+  // A thumbnail shared for review (Dec 21), always as `THUMBNAIL_APP`; whose thumbnail it is, the ports check (access.ts `maySource`).
+  ["reviews:get", "query"],
+  ["reviews:publish", "mutation"],
+  ["reviews:resolve", "mutation"],
+  ["reviews:reply", "mutation"],
 ]);
 
 /** Whether Edit may call `path` as `kind` through `/v1/ideas/convex` (an older build's calls are checked against it). */
@@ -258,9 +264,11 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
   // Who started an idea, and who changed it, come from the token, never the caller.
   if (kind === "mutation") {
     const actor = actorOf(found);
-    if (actor !== null && actor.name !== "") args.by = actor.name;
+    // A review's resolve and reply take no `by` (who replies is `author`, Claude or a person here).
+    if (actor !== null && actor.name !== "" && (!path.startsWith("reviews:") || path === "reviews:publish")) args.by = actor.name;
     if ((path === "ideas:commit" || path === "thumbnails:commit") && actor !== null) args.actor = actor;
   }
+  if (path.startsWith("reviews:")) args.app = THUMBNAIL_APP;
   const ctx = livePortCtx(env.DB, origin);
   const answer = await portResponse(path, kind, ctx, withCaller(found, args));
   if (answer.status !== 200) return answer;

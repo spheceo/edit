@@ -8,23 +8,23 @@
 
 import { machinePath } from "../lib/devices";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, MessageSquare } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, Link2, MessageSquare, MessageSquarePlus } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
 import { ChatDock } from "../components/ChatDock";
-import { attachFiles, picturesOnly, postFile, type Uploader } from "../lib/chatFiles";
+import { attachFiles, picturesOnly, type Uploader } from "../lib/chatFiles";
 import { AppMenu } from "../components/AppMenu";
 import { UpdateButton } from "../components/UpdateButton";
 import { openMenu, toggleMenu, type MenuItem } from "../components/ContextMenu";
 import { Draft, Pin, PIN_CURSOR } from "../components/CommentPins";
 import { Button, cx, IconButton, spring } from "../components/ui";
 import { conversationEntries, thumbActivity } from "../lib/agentTurns";
-import { copyImage, saveFile } from "../lib/files";
+import { copyImage, copyLater, saveFile } from "../lib/files";
 import { useAccount, workKey } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
-import { sourceUrl, thumbnailsApi, working, type Design, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
+import { addPicture, sourceUrl, thumbnailsApi, working, type Design, type ImageLayer, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
 import { drawThumbnail, type Context as DrawContext } from "@edit/types/thumbnail_render";
 import { captionShadow, HEIGHT, WIDTH } from "@edit/types/thumbnails";
 import { Loader } from "../components/Logo";
@@ -289,6 +289,23 @@ export function ThumbnailScreen({ id }: { id: string }) {
     setThumb((was) => (was === null ? was : { ...was, comments: (was.comments ?? []).filter((one) => one.id !== comment) }));
     behind(thumbnailsApi.removeComment(id, comment), () => setThumb((was) => (was === null ? was : { ...was, comments: [...(was.comments ?? []), gone].sort((a, b) => a.n - b.n) })), "remove the comment");
   };
+  /** Quality moved: drawn at once, and saved when it's been let be a moment, so a drag is one change. */
+  const lowering = useRef<{ before: Design; timer: number } | null>(null);
+  const setQuality = (layers: string[], value: number) => {
+    if (thumb === null) return;
+    if (lowering.current === null) {
+      lowering.current = { before: thumb.design, timer: 0 };
+      switching.current++;
+    }
+    const { before, timer } = lowering.current;
+    window.clearTimeout(timer);
+    setThumb({ ...thumb, design: { ...thumb.design, layers: thumb.design.layers.map((layer) => (layer.kind === "image" && layers.includes(layer.id) ? { ...layer, quality: value === 10 ? undefined : value } : layer)) } });
+    lowering.current.timer = window.setTimeout(() => {
+      lowering.current = null;
+      switching.current--;
+      behind(thumbnailsApi.change(id, { quality: { layers, value } }), () => setThumb((was) => (was === null ? was : { ...was, design: before })), "change the quality");
+    }, 400);
+  };
   const takeFinal = (version: string) => {
     if (thumb === null) return;
     const before = thumb;
@@ -308,13 +325,7 @@ export function ThumbnailScreen({ id }: { id: string }) {
 
   // The chat's uploader (lib/chatFiles.ts): a picture into the thumbnail's images, given to Claude with the message.
   const chatKey = `thumb:${id}`;
-  const chatUpload = useMemo<Uploader>(
-    () => async (file, progress, signal) => {
-      const { image } = (await postFile(`/api/thumbnails/${encodeURIComponent(id)}/images?name=${encodeURIComponent(file.name)}`, file, progress, signal, { "content-type": file.type })) as { image: { id: string } };
-      return image.id;
-    },
-    [id],
-  );
+  const chatUpload = useMemo<Uploader>(() => (file, progress, signal) => addPicture(id, file, progress, signal), [id]);
   const attachToChat = (files: File[]) => {
     const refused = attachFiles(chatKey, files, chatUpload, picturesOnly);
     if (refused.length > 0) toastError(new Error(refused.join(" · ")), "attach the files");
@@ -368,14 +379,23 @@ export function ThumbnailScreen({ id }: { id: string }) {
       <Header
         thumb={thumb}
         running={running}
-        commenting={commenting}
-        onCommenting={() => setCommenting((was) => !was)}
         onTitle={(title) =>
           void thumbnailsApi.change(id, { title }).then(
             ({ thumb, rev }) => show(thumb, rev),
             (error: unknown) => toastError(error, "rename it"),
           )
         }
+        onShare={async () => {
+          try {
+            const { text, copied } = await copyLater(thumbnailsApi.share(id, viewing).then(({ url }) => url));
+            // Up either way: the link is said when the clipboard won't take it.
+            if (!copied) useEditor.getState().toast(`It's up: ${text}`);
+            return copied;
+          } catch (error) {
+            toastError(error, "share it");
+            return false;
+          }
+        }}
         onDownload={(type) => {
           const image = showing();
           if (image !== null) exportImage(image, type);
@@ -392,6 +412,14 @@ export function ThumbnailScreen({ id }: { id: string }) {
                 canvas={canvas}
                 empty={design.layers.length === 0}
                 run={viewing === thumb.activeVersion ? thumb.run : null}
+                tool={
+                  design.layers.length > 0 && (
+                    <>
+                      {!running && viewing === thumb.activeVersion && <Quality thumb={thumb} onChange={setQuality} />}
+                      <CommentButton commenting={commenting} onToggle={() => setCommenting((was) => !was)} />
+                    </>
+                  )
+                }
                 onContextMenu={(event) => {
                   const image = showing();
                   if (image !== null) openMenu(event, imageMenu(image), { width: 190 });
@@ -435,8 +463,8 @@ function exportImage(image: Picture, type: Format): void {
 
 let scratch: CanvasRenderingContext2D | null = null;
 
-/** The way back, its name, the comment tool, the team's OpenArt credits and Download: nothing else (Sphe, Nov 4: undo and redo are the agent's, the ⋯ went; delete is on the list). */
-function Header({ thumb, running, commenting, onCommenting, onTitle, onDownload }: { thumb: Thumbnail | null; running: boolean; commenting: boolean; onCommenting: () => void; onTitle: (title: string) => void; onDownload: (type: "image/png" | "image/jpeg") => void }) {
+/** The way back, its name, the team's OpenArt credits and Download: nothing else (Sphe, Nov 4: undo and redo are the agent's, the ⋯ went; delete is on the list). */
+function Header({ thumb, running, onShare, onTitle, onDownload }: { thumb: Thumbnail | null; running: boolean; onShare: () => Promise<boolean>; onTitle: (title: string) => void; onDownload: (type: "image/png" | "image/jpeg") => void }) {
   const [title, setTitle] = useState(thumb?.title ?? "");
   useEffect(() => setTitle(thumb?.title ?? ""), [thumb?.title]);
   const empty = thumb === null || thumb.design.layers.length === 0;
@@ -471,18 +499,8 @@ function Header({ thumb, running, commenting, onCommenting, onTitle, onDownload 
         style={{ width: titleWidth, maxWidth: "38vw" }}
       />
       <div className="flex-1" />
-      {thumb !== null && thumb.design.layers.length > 0 && (
-        <button
-          type="button"
-          title={commenting ? "Stop commenting (Esc)" : "Comment on the thumbnail (C)"}
-          aria-pressed={commenting}
-          onClick={onCommenting}
-          className={cx("mr-1 flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] transition-colors", commenting ? "bg-fg text-black" : "text-secondary hover:bg-hover hover:text-fg")}
-        >
-          <MessageSquare size={14} /> Comment
-        </button>
-      )}
       {thumb !== null && <OpenArtCredits running={running} />}
+      <ShareLink disabled={empty} onShare={onShare} />
       {/* A JPEG by default (Sphe, Nov 4); the arrow beside it has PNG. */}
       <div className="mr-1.5 flex">
         <Button variant="subtle" size="sm" className="rounded-r-none" disabled={empty} onClick={() => onDownload("image/jpeg")}>
@@ -511,6 +529,34 @@ function Header({ thumb, running, commenting, onCommenting, onTitle, onDownload 
 }
 
 /**
+ * The version being looked at on the thumbnail's review link, and the link
+ * copied (Dec 21, as a video's Copy link on the review site): whoever has it
+ * draws on the thumbnail there, and what they say comes in as comments here.
+ */
+function ShareLink({ disabled, onShare }: { disabled: boolean; onShare: () => Promise<boolean> }) {
+  const [state, setState] = useState<"idle" | "sharing" | "copied">("idle");
+  useEffect(() => {
+    if (state !== "copied") return;
+    const back = setTimeout(() => setState("idle"), 1_800);
+    return () => clearTimeout(back);
+  }, [state]);
+  return (
+    <Button
+      variant="subtle"
+      size="sm"
+      title="Put this version up for feedback and copy its link"
+      disabled={disabled || state === "sharing"}
+      onClick={() => {
+        setState("sharing");
+        void onShare().then((copied) => setState(copied ? "copied" : "idle"));
+      }}
+    >
+      {state === "copied" ? <Check size={14} /> : <Link2 size={14} />} {state === "copied" ? "Copied" : state === "sharing" ? "Sharing…" : "Share"}
+    </Button>
+  );
+}
+
+/**
  * The team's OpenArt credits, all accounts together (Sphe, Nov 30: Edit picks
  * the account, so the page names none and has nothing to switch): amber once
  * they make fewer than twenty pictures on the house's model, red when none.
@@ -532,7 +578,40 @@ function OpenArtCredits({ running }: { running: boolean }) {
 
 // ---------------------------------------------------------------- the canvas
 
-function Stage({ canvas, empty, run, onContextMenu, children }: { canvas: React.RefObject<HTMLCanvasElement | null>; empty: boolean; run: ThumbRun | null; onContextMenu: (event: React.MouseEvent) => void; children: (scale: number) => ReactNode }) {
+/**
+ * How good the footage looks, as Photoshop's JPEG quality (Sphe, Dec 22: "you can select the jpeg quality… higher
+ * means less pixelation, lower means more"): 10 is as it is, lower breaks it up like a poor camera's. Only the
+ * footage and people cut out of it: the caption, the overlays and graphics stay sharp over it.
+ */
+export function Quality({ thumb, onChange }: { thumb: Thumbnail; onChange: (layers: string[], value: number) => void }) {
+  const footage = thumb.design.layers.filter((layer) => layer.kind === "image" && !layer.source.startsWith("asset:") && thumb.images.find((one) => one.id === layer.source)?.from !== "graphic") as ImageLayer[];
+  if (footage.length === 0) return null;
+  const value = footage[0]!.quality ?? 10;
+  return (
+    <label className="flex h-8 items-center gap-2 px-1 text-[12.5px] text-secondary">
+      Quality
+      <input type="range" min={0} max={10} step={1} value={value} onChange={(event) => onChange(footage.map((layer) => layer.id), Number(event.target.value))} className="h-1 w-24 cursor-pointer accent-white" />
+      <span className="w-4 text-fg tabular">{value}</span>
+    </label>
+  );
+}
+
+/** Commenting on the thumbnail, just above its top right corner (Sphe, Dec 22), as the edit page's is in its player's. */
+function CommentButton({ commenting, onToggle }: { commenting: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      title={commenting ? "Stop commenting (Esc)" : "Comment on the thumbnail (C)"}
+      aria-pressed={commenting}
+      onClick={onToggle}
+      className={cx("flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] transition-colors", commenting ? "bg-fg text-black" : "text-secondary hover:bg-hover hover:text-fg")}
+    >
+      <MessageSquarePlus size={14} /> Comment
+    </button>
+  );
+}
+
+function Stage({ canvas, empty, run, tool, onContextMenu, children }: { canvas: React.RefObject<HTMLCanvasElement | null>; empty: boolean; run: ThumbRun | null; tool: ReactNode; onContextMenu: (event: React.MouseEvent) => void; children: (scale: number) => ReactNode }) {
   const area = useRef<HTMLDivElement>(null);
   const running = run !== null && (run.state === "running" || run.state === "queued");
   // The canvas as big as the space allows, at 16:9.
@@ -541,8 +620,9 @@ function Stage({ canvas, empty, run, onContextMenu, children }: { canvas: React.
     const node = area.current;
     if (node === null) return;
     const observer = new ResizeObserver(() => {
-      // Inside the room kept under it for the working pill.
-      const height = node.clientHeight - parseFloat(getComputedStyle(node).paddingBottom || "0");
+      // Inside the room kept over it for its tool, and under it for the working pill.
+      const { paddingTop, paddingBottom } = getComputedStyle(node);
+      const height = node.clientHeight - parseFloat(paddingTop || "0") - parseFloat(paddingBottom || "0");
       const width = Math.min(node.clientWidth, (height * WIDTH) / HEIGHT);
       setSize({ width, height: (width * HEIGHT) / WIDTH });
     });
@@ -552,7 +632,7 @@ function Stage({ canvas, empty, run, onContextMenu, children }: { canvas: React.
   const doing = thumbActivity(run);
   const fade = { initial: { opacity: 0 }, animate: { opacity: 1 }, exit: { opacity: 0 }, transition: { duration: 0.5, ease: [0.2, 0, 0, 1] } } as const;
   return (
-    <div ref={area} className="relative flex min-h-0 w-full flex-1 items-center justify-center pb-4">
+    <div ref={area} className="relative flex min-h-0 w-full flex-1 items-center justify-center pt-9 pb-4">
       {/* While Claude works: the page breathes behind the thumbnail. */}
       <AnimatePresence>{running && <motion.div key="aura" {...fade} className="pointer-events-none absolute -inset-x-4 -inset-y-2"><div className="working-aura" /></motion.div>}</AnimatePresence>
       <div style={{ width: size.width, height: size.height }} onContextMenu={onContextMenu} className="relative isolate shrink-0 rounded-xl select-none">
@@ -590,6 +670,7 @@ function Stage({ canvas, empty, run, onContextMenu, children }: { canvas: React.
           )}
         </AnimatePresence>
         {children(size.width / WIDTH)}
+        <div className="absolute right-0 bottom-full mb-1 flex items-center gap-2">{tool}</div>
       </div>
     </div>
   );

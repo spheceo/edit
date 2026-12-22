@@ -1,4 +1,4 @@
-// Generated from packages/edit-types/src/thumbnail_render.ts (sha256 48c48f22a503256d1527701193fc29e8991bdf53a3fc75d2b213576fe5c3bb07): the drawing the editor runs, as plain JavaScript for the renderer page (render.rs says how to make it again). Not edited by hand.
+// Generated from packages/edit-types/src/thumbnail_render.ts (sha256 2ba4dcd8ad81a305b856408e6512160960fd9b4da546209a5555ebffb5bf21a1): the drawing the editor runs, as plain JavaScript for the renderer page (render.rs says how to make it again). Not edited by hand.
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 const touched = (adjust) => adjust !== undefined && Object.values(adjust).some((value) => typeof value === "number" && value !== 0);
 export function drawThumbnail(context, design, surfaces, width, height) {
@@ -92,6 +92,8 @@ function drawPicture(context, layer, surfaces, width, height) {
   context.restore();
   if (touched(layer.adjust))
     adjustPixels(context, layer.adjust, width, height);
+  if (layer.quality !== undefined)
+    lowerQuality(context, layer.quality, surfaces, width, height);
   return true;
 }
 export function adjustPixels(context, adjust, width, height) {
@@ -176,6 +178,270 @@ function sharpen(data, width, height, amount) {
         const centre = source[at + channel];
         const around = (source[at - 4 + channel] + source[at + 4 + channel] + source[at - width * 4 + channel] + source[at + width * 4 + channel]) / 4;
         data[at + channel] = clamp(Math.round(centre + (centre - around) * strength), 0, 255);
+      }
+    }
+  }
+}
+const QUALITIES = [[192, 5], [240, 5], [288, 4.5], [336, 4], [384, 3.5], [432, 3], [486, 2.5], [540, 2], [612, 1.5], [720, 1.5]];
+const LIGHT = [
+  20,
+  16,
+  25,
+  39,
+  50,
+  46,
+  62,
+  68,
+  16,
+  18,
+  23,
+  38,
+  38,
+  53,
+  65,
+  68,
+  25,
+  23,
+  31,
+  38,
+  53,
+  65,
+  68,
+  68,
+  39,
+  38,
+  38,
+  53,
+  65,
+  68,
+  68,
+  68,
+  50,
+  38,
+  53,
+  65,
+  68,
+  68,
+  68,
+  68,
+  46,
+  53,
+  65,
+  68,
+  68,
+  68,
+  68,
+  68,
+  62,
+  65,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68
+];
+const COLOUR = [
+  21,
+  25,
+  32,
+  38,
+  54,
+  68,
+  68,
+  68,
+  25,
+  28,
+  24,
+  38,
+  54,
+  68,
+  68,
+  68,
+  32,
+  24,
+  32,
+  43,
+  66,
+  68,
+  68,
+  68,
+  38,
+  38,
+  43,
+  53,
+  68,
+  68,
+  68,
+  68,
+  54,
+  54,
+  66,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68,
+  68
+];
+function lowerQuality(context, quality, surfaces, width, height) {
+  const [tall, coarser] = QUALITIES[Math.max(0, Math.round(quality))] ?? [0, 0];
+  if (tall === 0)
+    return;
+  const h = Math.max(1, Math.round(height * tall / 720));
+  const w = Math.max(1, Math.round(width * h / height));
+  const small = surfaces.canvas(w, h);
+  const paint = small.getContext("2d");
+  if (paint === null)
+    return;
+  paint.imageSmoothingQuality = "high";
+  paint.drawImage(context.canvas, 0, 0, width, height, 0, 0, w, h);
+  const pixels = paint.getImageData(0, 0, w, h);
+  saveAsJpeg(pixels, coarser);
+  paint.putImageData(pixels, 0, 0);
+  context.save();
+  context.clearRect(0, 0, width, height);
+  context.imageSmoothingQuality = "high";
+  context.drawImage(small, 0, 0, w, h, 0, 0, width, height);
+  context.restore();
+}
+export function saveAsJpeg(pixels, coarser) {
+  const { data, width, height } = pixels;
+  const across = Math.ceil(width / 16) * 16;
+  const down = Math.ceil(height / 16) * 16;
+  const light = new Float32Array(across * down);
+  const blue = new Float32Array(across * down / 4);
+  const red = new Float32Array(across * down / 4);
+  for (let top = 0;top < down; top += 16) {
+    for (let left = 0;left < across; left += 16) {
+      let [r, g, b, seen] = [0, 0, 0, 0];
+      for (let y = top;y < Math.min(top + 16, height); y++) {
+        for (let x = left;x < Math.min(left + 16, width); x++) {
+          const at = (y * width + x) * 4;
+          if (data[at + 3] === 0)
+            continue;
+          r += data[at];
+          g += data[at + 1];
+          b += data[at + 2];
+          seen++;
+        }
+      }
+      if (seen === 0)
+        continue;
+      const around = [r / seen, g / seen, b / seen];
+      for (let y = top;y < top + 16; y++) {
+        for (let x = left;x < left + 16; x++) {
+          const at = (Math.min(y, height - 1) * width + Math.min(x, width - 1)) * 4;
+          const clear = data[at + 3] === 0;
+          const [r, g, b] = clear ? around : [data[at], data[at + 1], data[at + 2]];
+          const half = (y >> 1) * (across / 2) + (x >> 1);
+          light[y * across + x] = 0.299 * r + 0.587 * g + 0.114 * b - 128;
+          blue[half] += (-0.168736 * r - 0.331264 * g + 0.5 * b) / 4;
+          red[half] += (0.5 * r - 0.418688 * g - 0.081312 * b) / 4;
+        }
+      }
+    }
+  }
+  const steps = (table, flat) => table.map((step, index) => Math.min(index === 0 ? flat : 255, Math.round(step * coarser)));
+  roundBlocks(light, across, down, steps(LIGHT, 90));
+  roundBlocks(blue, across / 2, down / 2, steps(COLOUR, 28));
+  roundBlocks(red, across / 2, down / 2, steps(COLOUR, 28));
+  const between = (plane, x, y) => {
+    const wide = across / 2;
+    const px = clamp(x / 2 - 0.25, 0, wide - 1);
+    const py = clamp(y / 2 - 0.25, 0, down / 2 - 1);
+    const [x0, y0] = [Math.floor(px), Math.floor(py)];
+    const [x1, y1] = [Math.min(x0 + 1, wide - 1), Math.min(y0 + 1, down / 2 - 1)];
+    const above = plane[y0 * wide + x0] * (1 - px + x0) + plane[y0 * wide + x1] * (px - x0);
+    const below = plane[y1 * wide + x0] * (1 - px + x0) + plane[y1 * wide + x1] * (px - x0);
+    return above * (1 - py + y0) + below * (py - y0);
+  };
+  for (let y = 0;y < height; y++) {
+    for (let x = 0;x < width; x++) {
+      const at = (y * width + x) * 4;
+      if (data[at + 3] === 0)
+        continue;
+      const l = light[y * across + x] + 128;
+      const cb = between(blue, x, y);
+      const cr = between(red, x, y);
+      data[at] = l + 1.402 * cr;
+      data[at + 1] = l - 0.344136 * cb - 0.714136 * cr;
+      data[at + 2] = l + 1.772 * cb;
+    }
+  }
+}
+function roundBlocks(plane, width, height, steps) {
+  const waves = Float32Array.from({ length: 64 }, (_, index) => {
+    const wave = index >> 3;
+    return (wave === 0 ? Math.SQRT1_2 : 1) * 0.5 * Math.cos((2 * (index & 7) + 1) * wave * Math.PI / 16);
+  });
+  const block = new Float32Array(64);
+  const half = new Float32Array(64);
+  for (let top = 0;top < height; top += 8) {
+    for (let left = 0;left < width; left += 8) {
+      for (let wave = 0;wave < 8; wave++) {
+        for (let y = 0;y < 8; y++) {
+          let sum = 0;
+          for (let x = 0;x < 8; x++)
+            sum += plane[(top + y) * width + left + x] * waves[wave * 8 + x];
+          half[y * 8 + wave] = sum;
+        }
+      }
+      for (let tall = 0;tall < 8; tall++) {
+        for (let wide = 0;wide < 8; wide++) {
+          let sum = 0;
+          for (let y = 0;y < 8; y++)
+            sum += half[y * 8 + wide] * waves[tall * 8 + y];
+          const step = steps[tall * 8 + wide];
+          block[tall * 8 + wide] = Math.round(sum / step) * step;
+        }
+      }
+      for (let y = 0;y < 8; y++) {
+        for (let wide = 0;wide < 8; wide++) {
+          let sum = 0;
+          for (let tall = 0;tall < 8; tall++)
+            sum += block[tall * 8 + wide] * waves[tall * 8 + y];
+          half[y * 8 + wide] = sum;
+        }
+      }
+      for (let y = 0;y < 8; y++) {
+        for (let x = 0;x < 8; x++) {
+          let sum = 0;
+          for (let wide = 0;wide < 8; wide++)
+            sum += half[y * 8 + wide] * waves[wide * 8 + x];
+          plane[(top + y) * width + left + x] = sum;
+        }
       }
     }
   }

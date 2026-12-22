@@ -108,12 +108,22 @@ export async function checkAccountsSite(): Promise<void> {
   }
 }
 
-/** Opens the sign-in in the Mac's browser, then waits for it to come back. */
+/**
+ * Signs in with Google. On the computer running Edit that's in its browser, and this waits for it to come back; the
+ * website and an Edit opened over the tailnet go there themselves and come back signed in, to the page they were on.
+ */
 export async function signIn(): Promise<void> {
   useAccount.setState({ waiting: true });
   try {
-    const response = await fetch("/api/account/sign-in", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-    if (response.ok) await waitForSignIn();
+    const back = window.location.pathname + window.location.search;
+    const response = await fetch("/api/account/sign-in", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ back }), signal: AbortSignal.timeout(15_000) });
+    const answer = (await response.json()) as { url?: string; error?: string };
+    if (!response.ok || !answer.url) throw new Error(answer.error);
+    if (onThisMac()) await waitForSignIn();
+    else window.location.assign(answer.url);
+  } catch (error) {
+    const said = error instanceof Error && error.name === "Error" ? error.message : "";
+    useAccount.setState(({ account }) => ({ account: account && { ...account, problem: said || "Couldn't start signing in. Try again." } }));
   } finally {
     useAccount.setState({ waiting: false });
   }
@@ -152,7 +162,12 @@ export async function signInWithCode(): Promise<void> {
 
 /** Whether this page is on the Mac running Edit (the browser's sign-in can come back here) or another device. */
 export function onThisMac(): boolean {
-  return ["127.0.0.1", "localhost", "[::1]", "::1"].includes(window.location.hostname);
+  return ["127.0.0.1", "localhost", "edit.localhost", "[::1]", "::1"].includes(window.location.hostname);
+}
+
+/** Whether Google can bring the sign-in back to this page's address: accounts knows these (its `EDIT_REDIRECTS`). Any other signs in with a code. */
+export function googleComesBack(): boolean {
+  return onThisMac() || hosted || (window.location.protocol === "https:" && window.location.hostname.endsWith(".tail863066.ts.net"));
 }
 
 // A browser can have a different machine open in every tab, but they share the one sign-in.

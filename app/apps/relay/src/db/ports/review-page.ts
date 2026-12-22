@@ -47,6 +47,7 @@ function pageMeta(kind: unknown, meta: unknown) {
     meta && typeof meta === "object" && typeof (meta as { replacedAt?: unknown }).replacedAt === "number"
       ? { replacedAt: (meta as { replacedAt: number }).replacedAt }
       : {};
+  if (kind === "image") return replacedAt;
   return kind === "video"
     ? { durationMs: reviewDuration(meta), ...replacedAt, ...pageLanguages(meta) }
     : { blocks: reviewBlocks(meta) ?? [], ...replacedAt };
@@ -215,7 +216,7 @@ const note: Port = {
   async run(ctx, raw) {
     const args = validate<Args & { link: string; guest?: string; author?: string; text: string; version?: number; anchor?: unknown; parentId?: string; reopen?: boolean; language?: string } & Record<string, unknown>>(raw, {
       link: v.string(), guest: v.optional(v.string()), author: v.optional(v.string()), text: v.string(), version: v.optional(v.number()), anchor: v.optional(v.any()), parentId: v.optional(v.string()), reopen: v.optional(v.boolean()), language: v.optional(v.string()),
-      intent: v.optional(v.any()), scope: v.optional(v.any()), box: v.optional(v.any()), suggestion: v.optional(v.any()), replacement: v.optional(v.any()), context: v.optional(v.any()), group: v.optional(v.any()), action: v.optional(v.any()), general: v.optional(v.any()), pin: v.optional(v.any()),
+      intent: v.optional(v.any()), scope: v.optional(v.any()), box: v.optional(v.any()), marks: v.optional(v.any()), layers: v.optional(v.any()), suggestion: v.optional(v.any()), replacement: v.optional(v.any()), context: v.optional(v.any()), group: v.optional(v.any()), action: v.optional(v.any()), general: v.optional(v.any()), pin: v.optional(v.any()),
     });
     return write(ctx, async (docs) => {
       const writer = writerOf(ctx, args);
@@ -253,10 +254,12 @@ const note: Port = {
       if (!version) throw fail("missing", "That version is not on this review.");
       const general = args.general === true;
       if (general && args.anchor !== undefined && args.anchor !== null) throw fail("invalid", "A general note has no anchor.");
-      const anchor = general ? null : parseAnchor(args.anchor, version.kind as ReviewKind, version.meta);
+      // A thumbnail's note has no anchor: what it draws says where (parseDetails).
+      const unplaced = general || (version.kind === "image" && (args.anchor === undefined || args.anchor === null));
+      const anchor = unplaced ? null : parseAnchor(args.anchor, version.kind as ReviewKind, version.meta);
       if (typeof anchor === "string") throw fail("invalid", anchor);
       const details = parseDetails(
-        { intent: args.intent, scope: args.scope, box: args.box, suggestion: args.suggestion, replacement: args.replacement, context: args.context, group: args.group, action: args.action, general: args.general, pin: args.pin },
+        { intent: args.intent, scope: args.scope, box: args.box, marks: args.marks, layers: args.layers, suggestion: args.suggestion, replacement: args.replacement, context: args.context, group: args.group, action: args.action, general: args.general, pin: args.pin },
         version.kind as ReviewKind,
         anchor,
         version.meta,

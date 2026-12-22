@@ -43,9 +43,11 @@ web-install:
 web: wasm web-install
     bun run --cwd apps/web build
 
-# The browser client at edit.spheceo.com, independent of the relay and the desktop release.
-deploy-web: web
-    cd apps/web && ../relay/node_modules/.bin/wrangler deploy
+# Every nightly deploys the website too. This is for one between nightlies: release.yml's `website` job, from main on
+# GitHub once its Check has passed, so nothing uncommitted or stale here goes out with it.
+# Deploy edit.spheceo.com from main, without a nightly
+deploy-web:
+    gh workflow run release.yml --ref main -f as=website
 
 # Build everything and serve on :7700 (Edit's Rust server, crates/edit-server; the UI from apps/web/dist)
 serve *args: web

@@ -137,6 +137,8 @@ export type ImageLayer = LayerBase & {
   flip?: boolean;
   rotation?: number;
   adjust?: Adjust;
+  /** 0…9, as Photoshop's JPEG quality: the picture broken up as a poor camera's (thumbnail_render.ts `QUALITIES`). Left out: untouched (10). */
+  quality?: number;
   shadow?: Shadow;
   /**
    * Only an oval of it shows, its edge feathered (Photoshop's ellipse
@@ -278,6 +280,8 @@ export type Thumbnail = {
   finalVersion?: string;
   /** Comments pinned to its versions, settled ones kept. */
   comments?: ThumbComment[];
+  /** Its review link, once shared: what's said there comes in as `comments` (the server's review.rs, which keeps more here). */
+  review?: { url: string };
   createdAt: number;
   createdBy: string;
   updatedAt: number;

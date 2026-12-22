@@ -5,7 +5,7 @@
   height: 100%;
   color-scheme: dark;
   /* The spheceo kit (design/kit/tokens.css), under script mode's names: dark,
-     grey steps and hairlines, red acts, white marks, no gold. */
+     grey steps and hairlines, white acts and marks, no gold. */
   /* Repack's names for the same, for the chat ported from Repack (chat/). */
   --text-secondary: var(--text-2);
   --border: var(--line);
@@ -27,12 +27,13 @@
   --accent: #ededed;
   --accent-soft: #ffffff14;
   --focus-ring: 0 0 0 2px var(--bg), 0 0 0 4px #ededed;
-  /* Red acts: the one main button, and destructive actions. */
-  --primary: #ff0033;
-  --primary-hover: #ff2a55;
+  /* White acts: the one main button. Red is only for errors and deleting. */
+  --primary: #ededed;
+  --primary-hover: #ffffff;
   --danger: #ff5c70;
-  --danger-solid: #ff0033;
-  --danger-soft: #ff00331f;
+  --danger-solid: #d93a4f;
+  --danger-solid-hover: #e5495e;
+  --danger-soft: #ff5c701f;
   --warning: #f5a05a;
   --info: #b4bcf0;
   /* Editing colours. */
@@ -40,7 +41,6 @@
   --footage: #7088dc;
   --cut-in: #a27ce0;
   --ok: #7fd18b;
-  --brand: #ff0033;
   --word-live: #ffffff33;
   --radius: 10px;
   --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
@@ -92,12 +92,12 @@
 /* After a click, no ring (main.tsx marks the page until Tab); fields still brighten their border. */
 :root[data-pointer] .script-root :focus-visible { outline: none; }
 :root[data-pointer] .script-root :where(button, a, [role="button"], [role="tab"], [role="menuitem"], [tabindex]):focus-visible { box-shadow: none; }
-/* The one main action on a screen: brand red. */
-.script-root button.primary { background: var(--primary); color: #fff; border-color: var(--primary); font-weight: 500; }
+/* The one main action on a screen: white. */
+.script-root button.primary { background: var(--primary); color: var(--bg); border-color: var(--primary); font-weight: 600; }
 .script-root button.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
 .script-root button.primary:disabled { background: var(--surface); color: var(--faint); border-color: var(--line-strong); opacity: 1; }
-/* The share dialog's Share stays red while it runs, faded, as the edit page's does. */
-.script-root button.primary.share-go:disabled { background: var(--primary); border-color: var(--primary); color: #fff; opacity: 0.45; }
+/* The share dialog's Share stays white while it runs, faded, as the edit page's does. */
+.script-root button.primary.share-go:disabled { background: var(--primary); border-color: var(--primary); color: var(--bg); opacity: 0.45; }
 .script-root button.ghost { background: none; border-color: transparent; color: var(--text-2); }
 .script-root button.ghost:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 /* Destructive among other actions: red text on a red tint; a dialog's final destructive answer is solid. */
@@ -222,7 +222,7 @@
 .script-root .dialog-error { font-size: 12px; }
 /* A dialog's final destructive answer: solid brand red (one red, not two). */
 .script-root .danger-fill { background: var(--danger-solid); border-color: var(--danger-solid); color: #fff; font-weight: 500; }
-.script-root .danger-fill:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+.script-root .danger-fill:hover:not(:disabled) { background: var(--danger-solid-hover); border-color: var(--danger-solid-hover); }
 @keyframes script-pop { from { opacity: 0; transform: translateY(8px) scale(0.97); } }
 @keyframes script-pop-out { to { opacity: 0; transform: translateY(4px) scale(0.98); } }
 @keyframes script-fade-out { to { opacity: 0; } }
@@ -1200,7 +1200,7 @@
 .script-root .cm-tag.action { background: #ffffff14; color: #ededed; }
 .script-root .cm-text { margin: 0; color: var(--text); font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .script-root .cm-suggest { margin: 0; padding: 6px 8px; border-left: 2px solid #b4bcf0; border-radius: 4px; background: rgb(255 255 255 / 0.03); font-size: 13px; line-height: 1.5; }
-.script-root .cm-suggest del { margin: 0 3px; background: #ff00331f; color: #f2b8c0; text-decoration: line-through 1.5px #ff5c70; }
+.script-root .cm-suggest del { margin: 0 3px; background: var(--danger-soft); color: #f2b8c0; text-decoration: line-through 1.5px #ff5c70; }
 .script-root .cm-suggest ins { margin: 0 3px; background: #b4bcf01c; color: #b4bcf0; text-decoration: underline; text-underline-offset: 3px; }
 .script-root .cm-legacy { margin: 0; padding: 4px 8px; border-radius: 6px; background: color-mix(in srgb, #7fd18b 12%, transparent); color: #a9e091; font-size: 12.5px; }
 .script-root .cm-state { position: relative; display: flex; align-items: center; gap: 6px; margin: 0; color: var(--text-2); font-size: 12px; }

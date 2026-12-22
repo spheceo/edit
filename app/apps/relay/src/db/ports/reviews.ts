@@ -2,7 +2,7 @@ import { needSource, theirSources } from "../access";
 import { byIndex, snapshot, transact, type Doc, type Docs } from "../docs";
 import { callerOf, type Port, type PortCaller, type PortCtx } from "../port-kit";
 import { callerArg, v, validate } from "../validate";
-import { claimable, cleanText, isSuggestionOutcome, jsonBytes, parseAnchor, parseDetails, REVIEW_APP_NAMES, REVIEW_FILE_CLEANUP, REVIEW_KIND, REVIEW_LIMITS, reviewKeyAllowed, suggestionText, type ReviewApp, type ReviewKind } from "./review-rules";
+import { claimable, cleanText, isSuggestionOutcome, jsonBytes, parseAnchor, parseDetails, REVIEW_APP_NAMES, REVIEW_FILE_CLEANUP, REVIEW_KIND, REVIEW_LIMITS, reviewKeyAllowed, reviewKeys, suggestionText, type ReviewApp, type ReviewKind } from "./review-rules";
 import {
   appOf,
   approvalView,
@@ -31,7 +31,7 @@ import {
 
 /**
  * accounts' convex/reviews.ts on D1 (D1_REWRITE.md, step 3, reviews): the reviews Edit reads and writes
- * through its relay routes (cloud.ts `/v1/cloud/convex` as "edit", script_cloud.ts as `SCRIPT_APP`), each function
+ * through its relay routes (cloud.ts `/v1/cloud/convex` as "edit", script_cloud.ts as `SCRIPT_APP`, ideas.ts as `THUMBNAIL_APP`), each function
  * with its real contract: the same arguments (validate.ts), the same checks in the same order, the same answers and
  * the same typed refusals (`invalid`, `missing`, `closed`, `forbidden`), keyed by what the apps hold (a review by
  * its source or id, a note by its id: Convex `_id`s kept as row keys, new ones made by ids.ts so they can't collide).
@@ -128,7 +128,7 @@ const publish: Port = {
       const title = cleanText(args.title.trim().slice(0, TITLE), TITLE);
       if (!title) throw fail("invalid", "A review needs a title.");
       if (args.kind !== REVIEW_KIND[app]) throw fail("invalid", `${app} shares a ${REVIEW_KIND[app]}.`);
-      for (const key of [args.key, args.posterKey]) if (key !== undefined && !reviewKeyAllowed(app, key)) throw fail("invalid", `Every key must sit under ${app}/reviews/.`);
+      for (const key of [args.key, args.posterKey]) if (key !== undefined && !reviewKeyAllowed(app, key)) throw fail("invalid", `Every key must sit under ${reviewKeys(app)}.`);
       if (jsonBytes(args.meta) > REVIEW_LIMITS.metaBytes) throw fail("invalid", "meta is larger than 512 KB.");
       const by = label(args.by ?? app, "by");
       const now = ctx.now();
@@ -613,7 +613,7 @@ const setMeta: Port = {
       if (!row) throw fail("missing", "That version is not on this review.");
       if (row.deletedAt) throw fail("missing", `v${row.n}'s files were deleted when another version was approved.`);
       if (!args.meta || typeof args.meta !== "object" || Array.isArray(args.meta)) throw fail("invalid", "meta is an object of the fields to set.");
-      if (keyValues(args.meta).some((key) => !reviewKeyAllowed(app, key))) throw fail("invalid", `Every key must sit under ${app}/reviews/.`);
+      if (keyValues(args.meta).some((key) => !reviewKeyAllowed(app, key))) throw fail("invalid", `Every key must sit under ${reviewKeys(app)}.`);
       const before = row.meta && typeof row.meta === "object" && !Array.isArray(row.meta) ? (row.meta as Record<string, unknown>) : {};
       const patch = args.meta as Args;
       const meta = { ...before, ...(app === "edit" ? editDownloadPatch(before, patch) : patch) };
@@ -646,8 +646,8 @@ const compress: Port = {
       await needSource(ctx.db, caller, app, label(args.sourceId, "sourceId"), "write");
       const review = await reviewBySource(docs, app, label(args.sourceId, "sourceId"));
       if (!review) throw fail("missing", "That source has never been shared.");
-      if (!reviewKeyAllowed(app, args.key)) throw fail("invalid", `Every key must sit under ${app}/reviews/.`);
-      if (keyValues(args.meta).some((key) => !reviewKeyAllowed(app, key))) throw fail("invalid", `Every key must sit under ${app}/reviews/.`);
+      if (!reviewKeyAllowed(app, args.key)) throw fail("invalid", `Every key must sit under ${reviewKeys(app)}.`);
+      if (keyValues(args.meta).some((key) => !reviewKeyAllowed(app, key))) throw fail("invalid", `Every key must sit under ${reviewKeys(app)}.`);
       if (jsonBytes(args.meta) > REVIEW_LIMITS.metaBytes) throw fail("invalid", "meta is larger than 512 KB.");
       const by = label(args.by ?? app, "by");
       const now = ctx.now();

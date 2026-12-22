@@ -1,6 +1,6 @@
 import { ComputerPicker, useWhere, type Where as Computer } from "./Devices";
 import { machineFetch } from "../lib/devices";
-import { Archive, Check, ChevronRight, CloudOff, Copy, ExternalLink, FileText, Film, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Share2, Square, Trash2, TriangleAlert, X } from "lucide-react";
+import { Archive, Check, ChevronRight, CloudOff, Copy, ExternalLink, FileText, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Share2, Square, Trash2, TriangleAlert, X } from "lucide-react";
 import { motion } from "motion/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
@@ -35,6 +35,7 @@ import { toggleMenu, type MenuItem } from "./ContextMenu";
 import { BY, BY_NAME, Category, CATEGORY, CHIP, COLUMNS, COMPUTER, ComputerCell, contextMenu, CreatorCell, DoneContext, DoneStatus, FreshMark, KindMark, LENGTH, LengthCell, layoutFor, NAME, NoteMark, PILL, ROW, RowButtons, STATE, Status, StatusCell, TableShape, Updated, useDoneRow, useNote, withDone } from "./HomeTable";
 import { FindBar, isPerson, NothingHere, passes, useFilters } from "./FindBar";
 import { ExportsActions, ExportsView, useWatchExports } from "./ExportsView";
+import { EditGlyph, ScriptGlyph } from "./Glyphs";
 import { HomeSidebar, nameOf, OpenSidebar, placeOf, placeOfSection, PLACES, useSidebarOpen, type Place as Spot, type Section, type Where } from "./HomeSidebar";
 import { ThumbnailGrid } from "../thumbnails/list";
 import { NewThumbnail } from "../thumbnails/new";
@@ -558,7 +559,7 @@ export function Home() {
               <UpdateButton />
               {/* One main action a screen, in white (the user, Oct 30). */}
               {inIdeas ? (
-                <Button variant="light" onClick={() => setIdeaOpen(true)}>
+                <Button variant="primary" onClick={() => setIdeaOpen(true)}>
                   <Plus size={15} strokeWidth={2.2} /> New idea
                 </Button>
               ) : inChannels ? (
@@ -566,11 +567,11 @@ export function Home() {
               ) : inExports ? (
                 <ExportsActions />
               ) : inThumbnails ? (
-                <Button variant="light" onClick={() => setThumbOpen(true)}>
+                <Button variant="primary" onClick={() => setThumbOpen(true)}>
                   <Plus size={15} strokeWidth={2.2} /> New thumbnail
                 </Button>
               ) : newWork !== null ? (
-                <Button variant="light" onClick={() => startNew(newWork)}>
+                <Button variant="primary" onClick={() => startNew(newWork)}>
                   <Plus size={15} strokeWidth={2.2} /> {newWork === "script" ? "New script" : "New edit"}
                 </Button>
               ) : null}
@@ -701,7 +702,7 @@ function FirstEdit({ cloudOn, onNew }: { cloudOn: boolean; onNew: (() => void) |
           : "Projects live on this machine. Import footage, cut it, and let an agent build the polish."}
       </p>
       {onNew !== null && (
-        <Button className="mt-6" variant="light" onClick={onNew}>
+        <Button className="mt-6" variant="primary" onClick={onNew}>
           <Plus size={15} strokeWidth={2.2} /> New project
         </Button>
       )}
@@ -906,7 +907,7 @@ function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boo
   const items: MenuItem[] = [
     ...computers.elsewhere(where, `/p/${project.id}`),
     // Made from a script: that script, its other mode.
-    ...(script !== null ? [{ label: "Open its script", icon: <FileText size={14} />, onSelect: () => navigate(`/scripts/${script}`) }] : []),
+    ...(script !== null ? [{ label: "Open its script", icon: <ScriptGlyph size={14} />, onSelect: () => navigate(`/scripts/${script}`) }] : []),
     { label: "Rename", icon: <Pencil size={14} />, onSelect: () => setRenaming(true) },
     ...moveItem(project, () => setMoving(true)),
     // Shared from here, many projects at once (an export that would wait here goes to the cloud).
@@ -1621,7 +1622,7 @@ export function ScriptTableRow({ script, where = null, importing, writing, shari
   };
   const items = withDone(
     [
-      { label: "Open script", icon: <FileText size={14} />, onSelect: () => computers.open(where, `/scripts/${script.id}`) },
+      { label: "Open script", icon: <ScriptGlyph size={14} />, onSelect: () => computers.open(where, `/scripts/${script.id}`) },
       ...computers.elsewhere(where, `/scripts/${script.id}`),
       ...(mayStop ? ([{ label: "Stop", icon: <Square size={14} />, onSelect: () => void stop() }] satisfies MenuItem[]) : []),
       ...(failed !== null ? ([{ label: "Run again", icon: <RotateCw size={14} />, onSelect: () => void write() }] satisfies MenuItem[]) : []),
@@ -1742,7 +1743,7 @@ export function ScriptTableRow({ script, where = null, importing, writing, shari
         ) : (
           // Its next step: the pill's shape, filled, so it reads as the button it is (the user, Oct 30: "these are ctas").
           <button disabled={starting} onClick={(event) => void (script.built ? start(event) : write(event))} className={cx(PILL, "cursor-pointer border-transparent bg-fg font-semibold text-bg transition-colors hover:bg-white disabled:opacity-60")}>
-            {script.built ? <Film size={12} /> : <PenLine size={12} />}
+            {script.built ? <EditGlyph size={12} filled /> : <PenLine size={12} />}
             {starting ? "Starting…" : script.built ? "Start edit" : "Write script"}
           </button>
         )}
@@ -1816,7 +1817,7 @@ function CloudTableRow({ project, where, script = null, fresh, onChanged }: { pr
   const items = withDone(
     [
       ...computers.elsewhere(where, `/p/${project.id}`),
-      ...(script !== null ? ([{ label: "Open its script", icon: <FileText size={14} />, onSelect: () => navigate(`/scripts/${script.id}`) }] satisfies MenuItem[]) : []),
+      ...(script !== null ? ([{ label: "Open its script", icon: <ScriptGlyph size={14} />, onSelect: () => navigate(`/scripts/${script.id}`) }] satisfies MenuItem[]) : []),
       { separator: true },
       { label: "Delete…", icon: <Trash2 size={14} />, danger: true, onSelect: () => setDeleting(true) },
     ],

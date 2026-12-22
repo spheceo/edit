@@ -103,7 +103,7 @@ export function DocChangesButton() {
   const detail = `The script Doc changed: ${said}${beyond.length > 0 ? `; ${count(beyond.length, "range")} ${beyond.length === 1 ? "runs" : "run"} past the footage downloaded` : ""}. Pull it to cut the changed ranges again.`;
   return (
     <Button
-      variant="light"
+      variant="primary"
       disabled={busy || locked}
       title={locked ? "Someone else is editing this: it can be pulled once it opens for editing here." : detail}
       onClick={() => void pull()}

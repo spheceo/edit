@@ -128,6 +128,40 @@ pub async fn local_path(app: &App, key: &str) -> Result<PathBuf, Failure> {
     Ok(cache_path(&app.store.cache_dir(), key))
 }
 
+/// A picture as tall as a chat's tile on a sharp screen (lib/tiles.ts), and its type: tens of KB where the picture is
+/// megabytes, which on the website go up this computer's own connection. Made once and kept beside it; a picture
+/// ffmpeg can't read is given whole.
+pub async fn small(app: &App, key: &str) -> Result<(Vec<u8>, &'static str), Failure> {
+    let bytes = cached(app, key).await?;
+    // A PNG that can be see-through (its colour type: grey or colour with alpha) stays one.
+    let clear = key.ends_with(".png") && matches!(bytes.get(25), Some(4 | 6));
+    let (extension, codec) = if clear {
+        ("png", "png")
+    } else {
+        ("jpg", "mjpeg")
+    };
+    let shrunk = format!("{key}.small.{extension}");
+    let cache = app.store.cache_dir();
+    if let Ok(kept) = tokio::fs::read(cache_path(&cache, &shrunk)).await {
+        return Ok((kept, type_of(&shrunk)));
+    }
+    let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
+    argv.extend(["-hide_banner", "-loglevel", "error", "-i"].map(str::to_owned));
+    argv.push(cache_path(&cache, key).to_string_lossy().into_owned());
+    let options =
+        format!("-vf scale=-2:'min(192,ih)' -frames:v 1 -q:v 3 -c:v {codec} -f image2pipe -");
+    argv.extend(options.split(' ').map(str::to_owned));
+    match crate::process::run_async(argv, Duration::from_secs(20)).await {
+        Ok(done) if done.status.success() && !done.stdout.is_empty() => {
+            if let Err(error) = keep(&cache, &shrunk, &done.stdout) {
+                crate::diag::warn("thumbnails", &format!("keeping {shrunk} here: {error}"));
+            }
+            Ok((done.stdout, type_of(&shrunk)))
+        }
+        _ => Ok((bytes, type_of(key))),
+    }
+}
+
 pub fn type_of(key: &str) -> &'static str {
     if key.ends_with(".png") {
         "image/png"

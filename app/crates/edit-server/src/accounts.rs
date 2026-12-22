@@ -173,6 +173,19 @@ impl Default for Timing {
     }
 }
 
+/// Whether `origin` is Edit's secure address on the owner's tailnet, which the accounts site sends a sign-in back to
+/// (its `EDIT_REDIRECTS`; the page's `googleComesBack`). Anybody can have a ts.net name, so only this tailnet's.
+pub fn tailnet_page(origin: &str) -> bool {
+    reqwest::Url::parse(origin).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.origin().ascii_serialization() == origin
+            && url
+                .host_str()
+                .and_then(|host| host.strip_suffix(".tail863066.ts.net"))
+                .is_some_and(|machine| !machine.is_empty() && !machine.contains('.'))
+    })
+}
+
 /// A sign-in in progress: its state, PKCE verifier and redirect.
 #[derive(Clone)]
 struct Pending {
@@ -1591,12 +1604,16 @@ impl Accounts {
         }
     }
 
-    /// Starts a sign-in: the authorize URL for the browser, with a fresh state and PKCE verifier.
-    pub fn begin(&self, port: u16) -> String {
+    /// Starts a sign-in: the authorize URL for the browser, with a fresh state and PKCE verifier. `from`: the page
+    /// that asked, when it's one Google can come back to on another device (`tailnet_page`), else this computer.
+    pub fn begin(&self, port: u16, from: Option<&str>) -> String {
         let verifier = base64url(&random_bytes::<32>());
         let challenge = base64url(&Sha256::digest(verifier.as_bytes()));
         let nonce = base64url(&random_bytes::<16>());
-        let redirect = format!("http://127.0.0.1:{port}/callback");
+        let redirect = match from {
+            Some(page) => format!("{page}/callback"),
+            None => format!("http://127.0.0.1:{port}/callback"),
+        };
         {
             let mut state = self.state.lock();
             state.pending = Some(Pending {
@@ -2055,6 +2072,24 @@ mod tests {
         let found = claims(&format!("h.{payload}.s"));
         assert_eq!(found["sub"], "u1");
         assert!(claims("not a token").is_empty());
+    }
+
+    #[test]
+    fn only_the_owners_tailnet_is_a_page_google_comes_back_to() {
+        assert!(tailnet_page("https://mandalorian.tail863066.ts.net:5173"));
+        assert!(tailnet_page("https://kenobi.tail863066.ts.net"));
+        for elsewhere in [
+            "http://kenobi.tail863066.ts.net",
+            "https://kenobi.tail000000.ts.net",
+            "https://.tail863066.ts.net",
+            "https://a.b.tail863066.ts.net",
+            "https://kenobi.tail863066.ts.net/callback",
+            "https://kenobi.tail863066.ts.net.evil.example",
+            "http://127.0.0.1:7700",
+            "null",
+        ] {
+            assert!(!tailnet_page(elsewhere), "{elsewhere}");
+        }
     }
 
     #[test]

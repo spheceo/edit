@@ -18,28 +18,34 @@ export const guestName = (name: string) => name.replace(/\s+/g, " ").trim();
  * Convex functions, the guest routes and the page.
  */
 
+/** A thumbnail's reviews (Dec 21): its drawing as shared, commented on by drawing on it. */
+export const THUMBNAIL_APP = "thumbnails" as const;
+
 /** The apps a review is under: a script's is `SCRIPT_APP` (script_names.ts), as the review site and Repack know it. */
-export const REVIEW_APPS = ["edit", SCRIPT_APP] as const;
+export const REVIEW_APPS = ["edit", SCRIPT_APP, THUMBNAIL_APP] as const;
 export type ReviewApp = (typeof REVIEW_APPS)[number];
-export type ReviewKind = "video" | "script";
+export type ReviewKind = "video" | "script" | "image";
 
 export const isReviewApp = (value: unknown): value is ReviewApp =>
   (REVIEW_APPS as readonly unknown[]).includes(value);
 
-/** What each app shares: an exported video, or a script. */
+/** What each app shares: an exported video, a script, or a thumbnail's picture. */
 export const REVIEW_KIND: Record<ReviewApp, ReviewKind> = {
   edit: "video",
   [SCRIPT_APP]: "script",
+  [THUMBNAIL_APP]: "image",
 };
 /** Who a note from the app is by when it names no one: both are Edit (a script's notes before Dec 16 say "Writer"). */
 export const REVIEW_APP_NAMES: Record<ReviewApp, string> = {
   edit: "Edit",
   [SCRIPT_APP]: "Edit",
+  [THUMBNAIL_APP]: "Edit",
 };
 /** Each app's mark, in `public/`. */
 export const REVIEW_APP_ICONS: Record<ReviewApp, string> = {
   edit: "/apps/edit.svg",
   [SCRIPT_APP]: "/apps/edit.svg",
+  [THUMBNAIL_APP]: "/apps/edit.svg",
 };
 
 /** The cleanup queue's kind for a review file to delete from R2; its target is the key. */
@@ -76,6 +82,10 @@ export const REVIEW_LIMITS = {
   changesPage: 200,
   label: 200,
   title: 500,
+  /** Shapes one note draws on the picture. */
+  marks: 12,
+  /** Timeline blocks one note is about. */
+  layers: 12,
 } as const;
 
 /** Where a note points: a moment (or stretch) of the video, or words of the script. */
@@ -162,6 +172,7 @@ export function parseAnchor(
 ): ReviewAnchor | string {
   if (!value || typeof value !== "object") return "A note needs an anchor.";
   const given = value as Record<string, unknown>;
+  if (kind === "image") return "A thumbnail's note has no anchor: it draws on the picture.";
   if (kind === "video") {
     if (given.kind !== "time") return "A video note is anchored to a time.";
     const duration = reviewDuration(meta);
@@ -220,12 +231,18 @@ export function parseAnchor(
   };
 }
 
-/** A key the app's relay may have written: under its own `<app>/reviews/`. */
+/** Where a thumbnail's shared pictures are: in its own folder, so who may use the thumbnail may use them (access.ts `mayUsePicture`). */
+const THUMBNAIL_KEY = /^edit\/thumbnails\/[^/]+\/review\//;
+
+/** Where an app's review files sit, for a refusal. */
+export const reviewKeys = (app: ReviewApp) => (app === THUMBNAIL_APP ? "edit/thumbnails/<id>/review/" : `${app}/reviews/`);
+
+/** A key the app's relay may have written: under its own `<app>/reviews/`, or a thumbnail's `review/`. */
 export function reviewKeyAllowed(app: ReviewApp, key: unknown) {
   return (
     typeof key === "string" &&
     key.length <= 1024 &&
-    key.startsWith(`${app}/reviews/`) &&
+    (app === THUMBNAIL_APP ? THUMBNAIL_KEY.test(key) : key.startsWith(`${app}/reviews/`)) &&
     !key
       .split("/")
       .some((part) => part === "" || part === "." || part === "..") &&
@@ -319,10 +336,23 @@ export type ReviewIntent =
 export const intentsFor = (kind: ReviewKind): readonly ReviewIntent[] =>
   kind === "video"
     ? [...VIDEO_INTENTS, ...SHARED_INTENTS]
-    : [...SCRIPT_INTENTS, ...SHARED_INTENTS, "editor", "suggestion"];
+    : kind === "image"
+      ? ["other", ...SHARED_INTENTS]
+      : [...SCRIPT_INTENTS, ...SHARED_INTENTS, "editor", "suggestion"];
 
 /** A share of the frame: x, y from its top left, w, h its size, each 0–1. */
 export type ReviewBox = { x: number; y: number; w: number; h: number };
+
+/** What a note may draw on the picture (Dec 21, the review site's own names: feedback's src/shared/reviews.ts). */
+export const MARK_SHAPES = ["arrow", "square", "circle"] as const;
+export const MARK_COLORS = ["red", "yellow", "green", "blue", "white"] as const;
+/** In shares of the picture. A square or circle fills its box; an arrow runs from x, y to its point at x + w, y + h, so its w and h may be negative. */
+export type ReviewMark = ReviewBox & { shape: (typeof MARK_SHAPES)[number]; color: (typeof MARK_COLORS)[number] };
+
+/** The rows of a video's timeline a note may be about (Edit's timelineRows.ts; `sound`: the whole mix, where its parts weren't sent). */
+export const LAYER_ROWS = ["subtitles", "graphics", "captions", "cutins", "footage", "looks", "sound", "footsound", "voiceover", "music", "sfx"] as const;
+/** A block of the timeline a video's note is about, picked there: its row, its name and where it runs on that version. */
+export type ReviewLayer = { row: (typeof LAYER_ROWS)[number]; name: string; startMs: number; endMs: number };
 /** The footage under a video note, filled from the version's clipMap when it is written. */
 export type ReviewPin = {
   clipId: string;
@@ -342,6 +372,8 @@ export type NoteDetails = {
   intent?: ReviewIntent;
   scope?: "here" | "everywhere";
   box?: ReviewBox;
+  marks?: ReviewMark[];
+  layers?: ReviewLayer[];
   suggestion?: string;
   replacement?: string;
   /** A suggestion's words just before and after its anchor; an insertion always has them. */
@@ -392,7 +424,10 @@ export function parseDetails(
     if (given.general !== true) return "general is true or left out.";
     if (anchor) return "A general note has no anchor.";
     out.general = true;
-  } else if (!anchor) return "A note needs an anchor, or general: true.";
+  } else if (!anchor && !(kind === "image" && has("marks")))
+    return kind === "image"
+      ? "A thumbnail's note draws on it, or is general: true."
+      : "A note needs an anchor, or general: true.";
   if (has("box")) {
     if (kind !== "video") return "Only a video note has a box.";
     const box = given.box as Record<string, unknown>;
@@ -412,6 +447,18 @@ export function parseDetails(
       w: box.w as number,
       h: box.h as number,
     };
+  }
+  if (has("marks")) {
+    if (kind === "script") return "Only a note on a picture draws on it.";
+    const marks = parseMarks(given.marks);
+    if (typeof marks === "string") return marks;
+    out.marks = marks;
+  }
+  if (has("layers")) {
+    if (kind !== "video") return "Only a video's note is about its timeline.";
+    const layers = parseLayers(given.layers, meta);
+    if (typeof layers === "string") return layers;
+    out.layers = layers;
   }
   if (has("pin")) {
     if (anchor?.kind !== "time") return "Only a note on a moment is pinned.";
@@ -478,6 +525,41 @@ export function parseDetails(
       return 'Words before or after a block take the action "extend" or "restore".';
   } else if (out.action === "extend")
     return 'An "extend" names the side: words before or after the block.';
+  return out;
+}
+
+/** What a note draws, checked: a few known shapes, each inside the picture. */
+function parseMarks(value: unknown): ReviewMark[] | string {
+  const wrong = `marks is 1 to ${REVIEW_LIMITS.marks} of {shape, color, x, y, w, h}, in shares of the picture and inside it.`;
+  if (!Array.isArray(value) || !value.length || value.length > REVIEW_LIMITS.marks) return wrong;
+  const near = (at: number) => at >= -0.001 && at <= 1.001;
+  const out: ReviewMark[] = [];
+  for (const one of value) {
+    if (!one || typeof one !== "object") return wrong;
+    const { shape, color, x, y, w, h } = one as Record<string, unknown>;
+    if (!(MARK_SHAPES as readonly unknown[]).includes(shape) || !(MARK_COLORS as readonly unknown[]).includes(color)) return wrong;
+    if (!share(x) || !share(y) || typeof w !== "number" || typeof h !== "number" || !Number.isFinite(w) || !Number.isFinite(h)) return wrong;
+    if (!near((x as number) + w) || !near((y as number) + h)) return wrong;
+    if (shape === "arrow" ? w === 0 && h === 0 : w <= 0 || h <= 0) return wrong;
+    out.push({ shape, color, x, y, w, h } as ReviewMark);
+  }
+  return out;
+}
+
+/** The timeline blocks a note is about, checked: known rows, each inside the video. */
+function parseLayers(value: unknown, meta: unknown): ReviewLayer[] | string {
+  const wrong = `layers is 1 to ${REVIEW_LIMITS.layers} of {row, name, startMs, endMs}, each inside the video.`;
+  if (!Array.isArray(value) || !value.length || value.length > REVIEW_LIMITS.layers) return wrong;
+  const duration = reviewDuration(meta);
+  const max = duration === null ? undefined : Math.ceil(duration) + 1000;
+  const out: ReviewLayer[] = [];
+  for (const one of value) {
+    if (!one || typeof one !== "object") return wrong;
+    const { row, name, startMs, endMs } = one as Record<string, unknown>;
+    if (!(LAYER_ROWS as readonly unknown[]).includes(row) || typeof name !== "string" || name.length > REVIEW_LIMITS.label) return wrong;
+    if (!whole(startMs, max) || !whole(endMs, max) || (endMs as number) <= (startMs as number)) return wrong;
+    out.push({ row, name, startMs, endMs } as ReviewLayer);
+  }
   return out;
 }
 

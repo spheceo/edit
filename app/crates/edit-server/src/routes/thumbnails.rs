@@ -12,7 +12,7 @@
 //!                                                   overlay is `bodycam-rec`)
 //!   GET    /api/thumbnails/assets/{asset}/file      an overlay's bytes
 //!   GET    /api/thumbnails/{id}                     {thumb, rev, undone?}, its turn as it goes on this Mac
-//!   PUT    /api/thumbnails/{id}                     {title?, brief?}: the layout is Claude's
+//!   PUT    /api/thumbnails/{id}                     {title?, brief?, quality?: {layers, value}}: the rest of the layout is Claude's
 //!   DELETE /api/thumbnails/{id}
 //!   POST   /api/thumbnails/{id}/chat                {text, images?, version?}
 //!   POST   /api/thumbnails/{id}/comments            {x, y, text, version?}
@@ -20,9 +20,10 @@
 //!   DELETE /api/thumbnails/{id}/comments/{comment}
 //!   POST   /api/thumbnails/{id}/versions/final      {version}
 //!   POST   /api/thumbnails/{id}/versions/switch     {version}
+//!   POST   /api/thumbnails/{id}/share               {version?} → {url}: that version on its review link
 //!   POST   /api/thumbnails/{id}/stop                {stopped}
 //!   POST   /api/thumbnails/{id}/images              a picture (its bytes; ?name=) → {image, thumb}
-//!   GET    /api/thumbnails/{id}/images/{image} · files/{file} · render   a picture's bytes
+//!   GET    /api/thumbnails/{id}/images/{image} · files/{file} · render   a picture's bytes (an image's `?small`: as tall as a chat shows it)
 //!
 //! Claude's tools are served at /mcp/thumbnails/<token> (mcp/scoped.rs), for the turns on this Mac only.
 
@@ -43,10 +44,10 @@ use crate::ideas::{by, may_idea, may_ideas, workspaces_of};
 use crate::routes::ideas::read_json;
 use crate::team_docs::{now, Failure};
 use crate::thumbnails::design::{
-    add_comment, edit_comment, same_design, switch_version, take_final,
+    add_comment, edit_comment, record, same_design, switch_version, take_final, with_quality,
 };
 use crate::thumbnails::types::{fresh, new_id, Render, ThumbImage, Thumbnail};
-use crate::thumbnails::{assets, cloud, openart, render, run, size};
+use crate::thumbnails::{assets, cloud, openart, render, review, run, size};
 use crate::{channels, diag, App};
 
 pub fn routes() -> Router<Arc<App>> {
@@ -66,6 +67,7 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route("/api/thumbnails/{id}/versions/final", post(final_version))
         .route("/api/thumbnails/{id}/versions/switch", post(show_version))
+        .route("/api/thumbnails/{id}/share", post(share))
         .route("/api/thumbnails/{id}/stop", post(stop))
         .route("/api/thumbnails/{id}/images", post(add_image))
         .route("/api/thumbnails/{id}/images/{image}", get(image))
@@ -78,6 +80,9 @@ const NO_THUMBNAILS: &str =
 /// A thumbnail's brief: what it's for, or its whole thumbnail guide (an idea's is a paragraph).
 const GUIDE_MOST: usize = 2000;
 const PICTURE_LIMIT: usize = 20 * 1024 * 1024;
+/// How long the page's answer waits for its reviewers' comments, and Claude's turn does.
+const REVIEW_PEEK: std::time::Duration = std::time::Duration::from_millis(1_500);
+const REVIEW_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn guard(app: &App) -> ApiResult<()> {
     if may_ideas(app.store.signed.granted().as_deref()) {
@@ -366,8 +371,14 @@ async fn asset_file(State(app): State<Arc<App>>, Path(asset): Path<String>) -> A
 
 async fn page(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
     guard(&app)?;
+    let deleted = || not_found("This thumbnail was deleted.");
+    let Some((thumb, _)) = app.thumbnails.docs.get(&id).await.map_err(failed)? else {
+        return Err(deleted());
+    };
+    // What its reviewers said since, in this answer when they're quick to read and in the next one otherwise.
+    review::sync(&app, &thumb, true, REVIEW_PEEK).await;
     let Some((thumb, rev)) = app.thumbnails.docs.get(&id).await.map_err(failed)? else {
-        return Err(not_found("This thumbnail was deleted."));
+        return Err(deleted());
     };
     let mut shown = serde_json::to_value(&thumb).map_err(|error| gateway(error.to_string()))?;
     // Going on a Mac that stopped renewing its lease: stopped, not "running" for good.
@@ -406,12 +417,18 @@ async fn patch(
         string_of(&body, "title").map(|title| trimmed(title, 120)),
         string_of(&body, "brief").map(|brief| trimmed(brief, GUIDE_MOST)),
     );
+    let quality = body.get("quality").cloned();
+    let who = by(&app);
     let (thumb, rev) = change(&app, &id, move |thumb| {
         if let Some(title) = &title {
             thumb.title = title.clone();
         }
         if let Some(brief) = &brief {
             thumb.brief = brief.clone();
+        }
+        if let Some(quality) = &quality {
+            let next = with_quality(&thumb.design, quality)?;
+            record(thumb, next, &who);
         }
         Ok(true)
     })
@@ -449,6 +466,9 @@ async fn chat(
         })
         .unwrap_or_default();
     let version = string_of(&body, "version").map(str::to_owned);
+    if let Ok(Some((thumb, _))) = app.thumbnails.docs.get(&id).await {
+        review::sync(&app, &thumb, false, REVIEW_WAIT).await;
+    }
     match run::chat(
         &app,
         &id,
@@ -569,6 +589,20 @@ async fn show_version(
     Ok(answer(&thumb, rev))
 }
 
+/// The version being looked at, on the thumbnail's review link.
+async fn share(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    guard(&app)?;
+    let body = read_json(request).await.unwrap_or_else(|_| json!({}));
+    let url = review::share(&app, &id, string_of(&body, "version"))
+        .await
+        .map_err(failed)?;
+    Ok(Json(json!({ "url": url })).into_response())
+}
+
 async fn stop(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
     guard(&app)?;
     Ok(Json(json!({ "stopped": run::stop(&app, &id) })).into_response())
@@ -637,9 +671,13 @@ async fn add_image(
         return Err(bad("That picture can't be read."));
     };
     let who = by(&app);
-    let key = cloud::put(&app, &id, bytes, &kind, extension)
+    let key = cloud::put(&app, &id, bytes.clone(), &kind, extension)
         .await
         .map_err(gateway)?;
+    // The chat shows it, and Claude reads it, a moment from now: neither waits to download it again.
+    if let Err(error) = assets::keep(&app.store.cache_dir(), &key, &bytes) {
+        crate::diag::warn("thumbnails", &format!("keeping {key} here: {error}"));
+    }
     let name = query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_default();
     let image = ThumbImage {
         id: short_id(),
@@ -664,11 +702,16 @@ async fn add_image(
 async fn image(
     State(app): State<Arc<App>>,
     Path((id, image)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
 ) -> ApiResult<Response> {
     let found = app.thumbnails.docs.get(&id).await.map_err(failed)?;
     let Some(image) = found.as_ref().and_then(|(thumb, _)| thumb.image(&image)) else {
         return Err(not_found("That picture isn't with this thumbnail."));
     };
+    if query.as_deref() == Some("small") {
+        let (bytes, kind) = assets::small(&app, &image.key).await.map_err(failed)?;
+        return Ok(picture(bytes, kind, KEPT));
+    }
     let bytes = assets::cached(&app, &image.key).await.map_err(failed)?;
     Ok(picture(bytes, assets::type_of(&image.key), KEPT))
 }

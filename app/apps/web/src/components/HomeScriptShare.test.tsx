@@ -64,7 +64,7 @@ function show(rows: Given[]) {
     ),
   );
 }
-const status = (id: string) => container.querySelector(`[data-row="${id}"] [role=cell]:nth-child(2)`)?.textContent ?? "";
+const status = (id: string) => container.querySelector(`[data-row="${id}"] [role=cell]:nth-child(2)`)?.textContent?.trim() ?? "";
 const menuItems = () => [...document.querySelectorAll("[data-menu] [role=menuitem], [data-menu] button")].map((one) => one.textContent?.trim() ?? "");
 async function shareFromMenu(id: string) {
   act(() => container.querySelector<HTMLButtonElement>(`[data-row="${id}"] button[title=More]`)!.click());

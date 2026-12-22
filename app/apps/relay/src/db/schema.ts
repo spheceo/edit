@@ -425,6 +425,8 @@ export const reviewNotes = sqliteTable("reviewNotes", {
   intent: text("intent"),
   scope: text("scope"),
   box: cjson("box"),
+  marks: cjson("marks"),
+  layers: cjson("layers"),
   suggestion: text("suggestion"),
   replacement: text("replacement"),
   outcome: text("outcome"),

@@ -14,6 +14,7 @@ pub mod design;
 pub mod graphics;
 pub mod openart;
 pub mod render;
+pub mod review;
 pub mod run;
 pub mod size;
 pub mod types;
@@ -64,6 +65,8 @@ pub struct Thumbnails {
     pub team_assets: Mutex<Option<(Instant, Vec<Value>)>>,
     /// A picture's upload: how long one try may take, and the waits before each try again.
     pub putting: Mutex<(Duration, Vec<u64>)>,
+    /// When each shared thumbnail's review was last read (review.rs).
+    pub reviews_read: Mutex<HashMap<String, Instant>>,
 }
 
 impl Default for Thumbnails {
@@ -78,6 +81,7 @@ impl Default for Thumbnails {
             renderer: render::Renderer::default(),
             team_assets: Mutex::new(None),
             putting: Mutex::new((Duration::from_secs(120), vec![2_000, 8_000, 30_000])),
+            reviews_read: Mutex::new(HashMap::new()),
         }
     }
 }

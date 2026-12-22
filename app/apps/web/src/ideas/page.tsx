@@ -14,6 +14,7 @@ import { type DragEvent, type KeyboardEvent, type ReactNode, useCallback, useEff
 import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
 import { ChatDock } from "../components/ChatDock";
 import { picturesOnly, postFile } from "../lib/chatFiles";
+import { keepTile, shrink } from "../lib/tiles";
 import { AppMenu } from "../components/AppMenu";
 import { StartedBy } from "../components/StartedBy";
 import { UpdateButton } from "../components/UpdateButton";
@@ -911,8 +912,12 @@ function Chat({ id, idea, untaught = false, onAsked }: { id: string; idea: Idea;
   const files = useMemo(
     () => ({
       accept: picturesOnly,
-      upload: async (file: File, progress: (loaded: number) => void, signal: AbortSignal) =>
-        ((await postFile(`/api/ideas/${encodeURIComponent(id)}/chat-images?name=${encodeURIComponent(file.name)}`, file, progress, signal, { "content-type": file.type })) as { image: IdeaImage }).image,
+      upload: async (file: File, progress: (loaded: number) => void, signal: AbortSignal) => {
+        const tile = shrink(file);
+        const { image } = (await postFile(`/api/ideas/${encodeURIComponent(id)}/chat-images?name=${encodeURIComponent(file.name)}`, file, progress, signal, { "content-type": file.type })) as { image: IdeaImage };
+        await keepTile(chatImageUrl(id, image.id), tile);
+        return image;
+      },
     }),
     [id],
   );

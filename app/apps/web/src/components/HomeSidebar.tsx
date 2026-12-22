@@ -6,12 +6,13 @@
 // way more organised"), after the team's "having to scroll through a long,
 // tedious" list of ideas, scripts and edits together.
 
-import { Check, FileText, Film, Image as ImageIcon, Lightbulb, Tv, type LucideIcon } from "lucide-react";
+import { Check } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useState } from "react";
 
 import { AppMenu } from "./AppMenu";
 import { ExportsCard } from "./ExportsView";
+import { ChannelsGlyph, EditGlyph, type Glyph, IdeasGlyph, ScriptGlyph, ThumbnailGlyph } from "./Glyphs";
 import { LayoutLeftIcon } from "./HugeIcons";
 import { cx, IconButton } from "./ui";
 
@@ -58,12 +59,12 @@ export type Place = Section;
 /** Where Home is: a place or one of its stages, the thumbnails, the channels, Exports or Done. */
 export type Where = "exports" | "done" | "thumbnails" | "channels" | Place | `${Place}:${string}`;
 
-export const PLACES: { key: Place; label: string; icon: LucideIcon; stages: { key: string; label: string }[] }[] = [
-  { key: "ideas", label: "Ideas", icon: Lightbulb, stages: [{ key: "drafts", label: "Drafts" }, { key: "board", label: "On the board" }] },
+export const PLACES: { key: Place; label: string; icon: Glyph; stages: { key: string; label: string }[] }[] = [
+  { key: "ideas", label: "Ideas", icon: IdeasGlyph, stages: [{ key: "drafts", label: "Drafts" }, { key: "board", label: "On the board" }] },
   {
     key: "scripts",
     label: "Scripts",
-    icon: FileText,
+    icon: ScriptGlyph,
     // The script's way to the edit (the user, Oct 30: "know which projects are ready to script").
     stages: [
       { key: "importing", label: "Importing" },
@@ -73,7 +74,7 @@ export const PLACES: { key: Place; label: string; icon: LucideIcon; stages: { ke
       { key: "ready", label: "Ready to edit" },
     ],
   },
-  { key: "edits", label: "Edits", icon: Film, stages: [{ key: "editing", label: "Editing" }, { key: "review", label: "In review" }, { key: "subtitled", label: "Subtitled" }] },
+  { key: "edits", label: "Edits", icon: EditGlyph, stages: [{ key: "editing", label: "Editing" }, { key: "review", label: "In review" }, { key: "subtitled", label: "Subtitled" }] },
 ];
 
 /** The place an item is listed in: its own. */
@@ -101,7 +102,7 @@ export function HomeSidebar({ places, thumbnails, channels, done, where, onChoos
     return () => cancelAnimationFrame(frame);
   }, []);
   // A place stays lit on any of its stages (they're steps over its list now).
-  const item = (to: Where, label: string, Icon: LucideIcon | null, extra?: string) => {
+  const item = (to: Where, label: string, Icon: Glyph | null, extra?: string) => {
     const on = where === to || (placeOf(where).place !== null && placeOf(where).place === to);
     return (
       <button
@@ -115,7 +116,7 @@ export function HomeSidebar({ places, thumbnails, channels, done, where, onChoos
           extra,
         )}
       >
-        {Icon && <Icon size={15} className={cx("shrink-0", on ? "text-fg" : "text-muted")} />}
+        {Icon && <Icon size={15} filled={on} className={on ? "text-fg" : "text-muted"} />}
         <span className="min-w-0 flex-1 truncate">{label}</span>
       </button>
     );
@@ -142,12 +143,12 @@ export function HomeSidebar({ places, thumbnails, channels, done, where, onChoos
         <nav className="mt-4 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pb-2">
           {/* Only the places, no stages (Sphe, Nov 2: "the sidebar on the left is MESSY"): Ideas, Thumbnails, Scripts, Edits ("ideas first then thumbnails, scripts edits"); Needs you went ("let's remove needs you"). */}
           <div className="flex flex-col gap-0.5">
-            {places.includes("ideas") && item("ideas", "Ideas", Lightbulb)}
-            {thumbnails && item("thumbnails", "Thumbnails", ImageIcon)}
+            {places.includes("ideas") && item("ideas", "Ideas", IdeasGlyph)}
+            {thumbnails && item("thumbnails", "Thumbnails", ThumbnailGlyph)}
             {PLACES.filter((place) => place.key !== "ideas" && places.includes(place.key)).map((place) => item(place.key, place.label, place.icon))}
           </div>
           {/* The team's channels: what every place's work is for, below the places. */}
-          {channels && <div className="mt-3 flex flex-col gap-0.5">{item("channels", "Channels", Tv)}</div>}
+          {channels && <div className="mt-3 flex flex-col gap-0.5">{item("channels", "Channels", ChannelsGlyph)}</div>}
         </nav>
         {/*
           This computer's exports, then what's finished (Sphe, Nov 2, option 2 of four: "they're important but let's

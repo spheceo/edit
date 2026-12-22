@@ -15,10 +15,9 @@ import { BOX, channelOf, NewShell, TextBox, TitleInput, useNewComputer } from ".
 import { ProblemView } from "../components/ProblemView";
 import { cx } from "../components/ui";
 import type { Machine } from "../lib/devices";
-import { postFile } from "../lib/chatFiles";
 import { ideasApi } from "../lib/ideas";
 
-import { thumbnailsApi } from "../lib/thumbnails";
+import { addPicture, thumbnailsApi } from "../lib/thumbnails";
 import type { IdeaRow } from "@edit/types/ideas";
 
 /** The most reference pictures a new thumbnail takes. */
@@ -105,16 +104,18 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
           setMade({ id, title: named, guide: guided });
         }
       }
-      const ids: string[] = [];
-      for (const one of pictures) {
-        let image = uploaded.current.get(one.file);
-        if (image === undefined) {
-          const answer = (await postFile(`/api/thumbnails/${encodeURIComponent(id)}/images?name=${encodeURIComponent(one.file.name || "reference.png")}`, one.file, () => {}, new AbortController().signal, { "content-type": one.file.type }, machine)) as { image: { id: string } };
-          image = answer.image.id;
-          uploaded.current.set(one.file, image);
-        }
-        ids.push(image);
-      }
+      // Together, in their order; one that doesn't go leaves the others there for the next try.
+      const sent = await Promise.allSettled(
+        pictures.map(async ({ file }) => {
+          const image = uploaded.current.get(file) ?? (await addPicture(id, file, () => {}, new AbortController().signal, machine));
+          uploaded.current.set(file, image);
+          return image;
+        }),
+      );
+      const ids = sent.map((one) => {
+        if (one.status === "rejected") throw one.reason;
+        return one.value;
+      });
       // A guide or pictures given: Claude starts on them; only a title: the person's first word starts it.
       if (starts) {
         const asked = guide.trim() !== "" && ids.length > 0 ? "Make it from the guide, with these reference pictures." : guide.trim() !== "" ? "Make it from the guide." : "Make it from these reference pictures.";

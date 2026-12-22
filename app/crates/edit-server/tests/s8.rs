@@ -62,6 +62,8 @@ struct World {
     openart: Vec<(String, String, Value)>,
     /// Pictures handed to OpenArt, by upload.
     uploads: HashMap<String, Vec<u8>>,
+    /// The shared thumbnail's review (`reviews:get`), null until it's shared.
+    review: Value,
     /// OpenArt sessions opened.
     sessions: u32,
 }
@@ -84,6 +86,9 @@ fn table_of(path: &str) -> (&str, &str, &'static str) {
 async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
     let path = body["path"].as_str().unwrap_or_default().to_owned();
     let args = body["args"].clone();
+    if let Some(verb) = path.strip_prefix("reviews:") {
+        return reviews(&mut world.lock().unwrap(), verb, &args);
+    }
     let (table, verb, id_key) = table_of(&path);
     let id = args[id_key].as_str().unwrap_or_default().to_owned();
     let mut world = world.lock().unwrap();
@@ -142,6 +147,45 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
         }
         _ => {
             return Json(json!({ "status": "error", "errorMessage": format!("no {path}") })).into_response();
+        }
+    };
+    Json(json!({ "status": "success", "value": value })).into_response()
+}
+
+/// The review site's side of a shared thumbnail, as the relay's `reviews:*` answer: one review, `world.review`.
+fn reviews(world: &mut World, verb: &str, args: &Value) -> Response {
+    world.asked.push(format!("reviews:{verb} {args}"));
+    let value = match verb {
+        "publish" => {
+            let versions = world.review["versions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let same = versions.last().is_some_and(|one| one["key"] == args["key"]);
+            if !same {
+                let mut versions = versions.clone();
+                versions.push(json!({ "n": versions.len() + 1, "key": args["key"] }));
+                let notes = world.review["notes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                world.review = json!({ "versions": versions, "notes": notes });
+            }
+            json!({ "url": "https://feedback.test/r/link", "version": world.review["versions"].as_array().unwrap().len() })
+        }
+        "get" => world.review.clone(),
+        "reply" => json!({ "noteId": "answer" }),
+        "resolve" => {
+            for note in world.review["notes"].as_array_mut().unwrap() {
+                if note["noteId"] == args["noteId"] {
+                    note["status"] = json!("done");
+                }
+            }
+            json!({ "status": "done" })
+        }
+        _ => {
+            return Json(json!({ "status": "error", "errorMessage": format!("no reviews:{verb}") }))
+                .into_response()
         }
     };
     Json(json!({ "status": "success", "value": value })).into_response()
@@ -1021,6 +1065,41 @@ async fn thumbnails_are_made_listed_changed_commented_and_removed() {
         .bytes(&format!("/api/thumbnails/{first}/images/{image}"), true)
         .await;
     assert_eq!((status, bytes), (200, picture));
+    // The same as small as a chat shows it: far fewer bytes, 192 px high.
+    let photo = std::process::Command::new("ffmpeg")
+        .args("-loglevel error -f lavfi -i testsrc2=s=1600x900 -frames:v 1 -pix_fmt rgb24 -c:v png -f image2pipe -".split(' '))
+        .output()
+        .unwrap()
+        .stdout;
+    let added: Value = edit
+        .http
+        .post(format!("{}/api/thumbnails/{first}/images", edit.base))
+        .header("x-edit-token", &edit.token)
+        .header("content-type", "image/png")
+        .body(photo.clone())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
+        .unwrap();
+    let small = format!(
+        "/api/thumbnails/{first}/images/{}?small",
+        added["image"]["id"].as_str().unwrap()
+    );
+    for _ in 0..2 {
+        let (status, headers, bytes) = edit.bytes(&small, true).await;
+        assert_eq!(
+            (status, &headers["content-type"]),
+            (200, &"image/jpeg".parse().unwrap())
+        );
+        assert!(bytes.len() * 4 < photo.len(), "{} bytes", bytes.len());
+        assert_eq!(
+            edit_server::thumbnails::size::size_of(&bytes),
+            Some((342, 192))
+        );
+    }
     let refused = edit
         .http
         .post(format!("{}/api/thumbnails/{first}/images", edit.base))
@@ -1150,6 +1229,107 @@ async fn thumbnails_are_made_listed_changed_commented_and_removed() {
         .unwrap()
         .docs
         .contains_key(&("thumbnails".to_owned(), first)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_thumbnails_review_comes_back_as_comments_claude_answers() {
+    let home = Home::new();
+    let (relay, world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let id = edit
+        .post("/api/thumbnails", json!({ "title": "Room" }))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let share = format!("/api/thumbnails/{id}/share");
+    let page = format!("/api/thumbnails/{id}");
+    let (status, _) = edit
+        .send(reqwest::Method::POST, &share, Some(json!({})))
+        .await;
+    assert_eq!(status, 404, "nothing on it to share");
+    edit.app
+        .thumbnails
+        .docs
+        .change(
+            &id,
+            "me",
+            Arc::new(|thumb| {
+                thumb.design.layers =
+                    vec![json!({ "id": "l", "kind": "text", "text": "ROOM", "x": 640, "y": 360 })];
+                Ok(true)
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let shared = edit.post(&share, json!({})).await;
+    assert_eq!(shared["url"], "https://feedback.test/r/link");
+    {
+        let mut world = world.lock().unwrap();
+        let key = world.review["versions"][0]["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            key.starts_with(&format!("edit/thumbnails/{id}/review/")),
+            "{key}"
+        );
+        assert!(world.objects.contains_key(&key));
+        world.review["notes"] = json!([{ "noteId": "n1", "version": 1, "parentId": null, "text": "Bigger words", "author": "Wes", "fromApp": false,
+            "status": "open", "createdAt": 5, "marks": [{ "shape": "circle", "color": "yellow", "x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5 }] }]);
+    }
+    // Before Claude's turn, what they said comes in: it answers one, and settles it.
+    edit.script(
+        &json!([
+            ["comments", {}],
+            ["reply_to_comment", { "comment": "#1", "text": "As big as fits, see /home/me/x.png" }],
+            ["settle_comment", { "comment": "#1", "note": "Bigger words" }],
+        ]),
+        "Done.",
+    );
+    edit.post(
+        &format!("{page}/chat"),
+        json!({ "text": "do the comments" }),
+    )
+    .await;
+    let done = edit.until(&page, |page| ended(&page["thumb"]["run"])).await;
+    let comments = &done["thumb"]["comments"];
+    assert_eq!(comments.as_array().unwrap().len(), 1, "{comments}");
+    assert_eq!(comments[0]["by"], "Wes");
+    assert_eq!(
+        (&comments[0]["x"], &comments[0]["y"]),
+        (&json!(640), &json!(360))
+    );
+    assert_eq!(comments[0]["settled"]["note"], "Bigger words");
+    let said = calls(&edit.log());
+    assert!(
+        said.iter()
+            .any(|(tool, _, text)| tool == "comments" && text.contains("drew a yellow circle")),
+        "{said:?}"
+    );
+    let asked = |what: &str| {
+        world
+            .lock()
+            .unwrap()
+            .asked
+            .iter()
+            .filter(|one| one.starts_with(what))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let replies = asked("reviews:reply");
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(replies[0].contains("[path removed]"), "{replies:?}");
+    // Not done there until it's shared again.
+    assert!(asked("reviews:resolve").is_empty());
+    edit.post(&share, json!({})).await;
+    let began = Instant::now();
+    while asked("reviews:resolve").is_empty() {
+        assert!(began.elapsed() < PATIENCE, "never marked done");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(asked("reviews:resolve")[0].contains("Bigger words"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

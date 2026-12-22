@@ -26,6 +26,7 @@ import type { D1 } from "./d1";
 import { PortError, type PortCaller } from "./port-kit";
 import { lineOf } from "./rows";
 import { SCRIPT_APP, SCRIPTS_TABLE } from "../script_names";
+import { THUMBNAIL_APP } from "./ports/review-rules";
 
 export type { PortCaller };
 export type Caller = PortCaller;
@@ -253,7 +254,8 @@ export async function mayUsePicture(db: D1 | undefined, caller: Caller, key: str
 export type ReviewUse = "read" | "write" | "remove";
 
 /**
- * Whether the caller may use a review of `app`'s on `sourceId`: an edit's by its project, a script's by its script.
+ * Whether the caller may use a review of `app`'s on `sourceId`: an edit's by its project, a script's by its script, a
+ * thumbnail's by the thumbnail.
  * Sharing or deleting a review link is open to whoever may work on that project or write that script (Nov 6).
  */
 export async function maySource(source: Source, caller: Caller, app: string, sourceId: string, use: ReviewUse): Promise<boolean> {
@@ -263,10 +265,15 @@ export async function maySource(source: Source, caller: Caller, app: string, sou
     const summary = scriptSummary(row);
     return use === "read" ? mayReadScript(caller, summary, row?.createdBy) : mayWriteScript(caller, summary, row?.createdBy);
   }
+  if (app === THUMBNAIL_APP) return mayThumbnail(caller, await uniqueOf(source, "thumbnails", "thumbId", sourceId));
   return mayOpenProject(source, caller, sourceId);
 }
 
-const SOURCE_UNAVAILABLE = (app: string) => (app === SCRIPT_APP ? SCRIPT_UNAVAILABLE : PROJECT_UNAVAILABLE);
+/** Whether a thumbnail is the caller's to work on (none in the cloud yet, or one deleted that was no channel's: anyone's who works on them). */
+const mayThumbnail = (caller: Caller, row: Record<string, unknown> | null): boolean =>
+  row === null || (row.deletedAt != null && !channelOf(row.summary)) ? mayIdeas(caller) : mayIdeaOf(caller, row.workspace, row.summary, "thumbnail", row.createdBy);
+
+const SOURCE_UNAVAILABLE = (app: string) => (app === SCRIPT_APP ? SCRIPT_UNAVAILABLE : app === THUMBNAIL_APP ? THUMBNAIL_UNAVAILABLE : PROJECT_UNAVAILABLE);
 
 /** Refuses a review whose source isn't the caller's (none: as before). */
 export async function needSource(source: Source, caller: Caller | undefined, app: string, sourceId: string, use: ReviewUse): Promise<void> {
@@ -278,7 +285,7 @@ export async function needSource(source: Source, caller: Caller | undefined, app
 export function sourceFilter(source: Source, caller: Caller, app: string) {
   const known = new Map<string, Promise<boolean>>();
   const judge = async (sourceId: string) => {
-    if (app !== SCRIPT_APP) return mayOpenProject(source, caller, sourceId);
+    if (app !== SCRIPT_APP) return maySource(source, caller, app, sourceId, "read");
     const row = await scriptRow(source, sourceId);
     return row === null || mayReadScript(caller, row.summary ?? {}, row.createdBy);
   };
@@ -302,6 +309,10 @@ const BIND_CHUNK = 90;
 export async function theirSources(db: D1, caller: Caller, app: string, sourceIds: string[]): Promise<Set<string>> {
   const ids = [...new Set(sourceIds)];
   if (caller.admin) return new Set(ids);
+  if (app === THUMBNAIL_APP) {
+    const allowed = await Promise.all(ids.map((id) => maySource(db, caller, app, id, "read")));
+    return new Set(ids.filter((_, at) => allowed[at]));
+  }
   const [table, key] = app === SCRIPT_APP ? [SCRIPTS_TABLE, "scriptId"] : ["editProjects", "projectId"];
   const rows = new Map<string, { summary: unknown; createdBy: unknown }>();
   for (let at = 0; at < ids.length; at += BIND_CHUNK) {

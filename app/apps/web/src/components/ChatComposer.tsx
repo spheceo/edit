@@ -22,6 +22,7 @@ import { attachFiles, detachFile, restoreFiles, takeFiles, uploading, useFilesOf
 import { useSettled } from "../lib/settled";
 import { usePinChat } from "../lib/chatScroll";
 import { takeReturned, useReturnedOf } from "../lib/sentNow";
+import { tileOf } from "../lib/tiles";
 import { formatBytes } from "../lib/time";
 import { useEditor } from "../lib/store";
 import { useAgent } from "../lib/agent";
@@ -752,7 +753,7 @@ export function SentFiles({ files }: { files: { name: string; kind: FileKind; ur
           return (
             // Opens in the app's image viewer (ImageViewer.tsx); the address is only what ⌘-click takes to a tab.
             <a key={index} href={src} target="_blank" rel="noreferrer" title={one.name} data-view-image={src} data-image-name={one.name} className="block cursor-zoom-in overflow-hidden rounded-xl ring-1 ring-line">
-              <img src={src} alt={one.name} className="h-24 max-w-[200px] object-cover" />
+              <img src={tileOf(src)} alt={one.name} className="h-24 max-w-[200px] object-cover" />
             </a>
           );
         }

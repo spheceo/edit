@@ -14,6 +14,12 @@
 //   Mac: `bun scripts/icons.ts --mac`. Tauri bundles Assets.car from tauri.conf.json's icons and sets
 //   CFBundleIconName from it; icon.icns stays CFBundleIconFile, what macOS 13–15 show.
 //
+// And the icons for the parts of Edit (assets/brand/glyphs, drawn by hand on a 24 grid in the current colour): <name>.svg
+// filled, for the one you're on, and <name>-outline.svg for the rest. Only Edit has a logo; everything else is one of
+// these. The web app draws them from those files (apps/web/src/components/Glyphs.tsx); on a black tile, for a tab or
+// beside a name, they're written here (assets/brand/tiles). The Feedback and Accounts repos copy both from here with
+// their own `bun run icons`: a change is made here first.
+//
 // Needs rsvg-convert (librsvg) and ImageMagick's magick; --mac needs Xcode 26.
 
 import { $ } from "bun";
@@ -27,6 +33,8 @@ const GLASS = join(APP, "assets/brand/glass");
 const WEB = join(APP, "apps/web/public/icons");
 const LINUX = join(APP, "assets/brand/linux");
 const WINDOW = join(APP, "crates/edit-window/icons");
+const GLYPHS = join(APP, "assets/brand/glyphs");
+const TILES = join(APP, "assets/brand/tiles");
 const RELAY_SVG = join(APP, "assets/brand/edit-icon.svg");
 const RELAY_MANIFEST = join(APP, "apps/relay/src/manifest.ts");
 
@@ -98,6 +106,39 @@ ${mark}
 </g>
 </svg>
 `;
+}
+
+/** The icons on a tile, and how much of it each fills: by eye, so they look one size. `site`: one with its own site, so PNGs too. */
+const ON_TILES: { name: string; fills: number; site?: true }[] = [
+  { name: "script", fills: 0.62 },
+  { name: "thumbnail", fills: 0.57 },
+  { name: "feedback", fills: 0.54, site: true },
+  { name: "accounts", fills: 0.56, site: true },
+];
+
+/** An icon in white on Edit's black tile, or on the whole square (iOS and Android round it themselves). */
+function glyphTile(name: string, fills: number, shape: "square" | "tile"): string {
+  const inner = readFileSync(join(GLYPHS, `${name}.svg`), "utf8").match(/<svg[^>]*>([\s\S]*)<\/svg>/)?.[1];
+  if (!inner) throw new Error(`${name}.svg has no <svg>`);
+  const scale = (1024 * fills) / 24;
+  const at = (1024 - 24 * scale) / 2;
+  const under = shape === "square" ? `<rect width="1024" height="1024" fill="#000"/>` : `<path d="${squircle(1024)}" fill="#000" stroke="#262626" stroke-width="24"/>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+${under}
+<g transform="translate(${at.toFixed(2)} ${at.toFixed(2)}) scale(${scale.toFixed(3)})" fill="#fff">${inner.replaceAll("currentColor", "#fff")}</g>
+</svg>
+`;
+}
+
+async function tiles(): Promise<void> {
+  mkdirSync(TILES, { recursive: true });
+  for (const { name, fills, site } of ON_TILES) {
+    const tile = glyphTile(name, fills, "tile");
+    writeFileSync(join(TILES, `${name}.svg`), tile);
+    if (!site) continue;
+    await svgToPng(tile, 32, join(TILES, `${name}-32.png`));
+    for (const size of [180, 192, 512]) await svgToPng(glyphTile(name, fills, "square"), size, join(TILES, `${name}-${size}.png`));
+  }
 }
 
 async function svgToPng(svg: string, size: number, to: string): Promise<void> {
@@ -209,5 +250,6 @@ async function mac(): Promise<void> {
 if (import.meta.main) {
   if (process.argv.includes("--mac")) await mac();
   await everywhere();
+  await tiles();
   console.log("icons written: commit apps/web/public/icons, assets/brand, crates/edit-window/icons and apps/relay/src/manifest.ts");
 }

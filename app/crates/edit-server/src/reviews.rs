@@ -3914,7 +3914,22 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
     found
 }
 
-/// Says this computer is open, who is signed in and whether it's busy, for accounts' Computers page.
+/// The project this computer works on now and at what, for accounts' Computers page: the first that runs.
+fn working_on(app: &App) -> Option<Value> {
+    let first =
+        |ids: Vec<String>, stage: &'static str| ids.into_iter().next().map(|id| (id, stage));
+    let named = first(app.exports.running(), "Exporting")
+        .or_else(|| first(app.reviews.going(), "Sharing for review"))
+        .or_else(|| first(app.agent.running_projects(), "Agent working"))
+        .and_then(|(id, stage)| Some((app.store.get(&id)?.project.name.clone(), stage)));
+    let (title, stage) = named.or_else(|| {
+        let (_, title, _) = app.script.jobs.running_list().into_iter().next()?;
+        Some((title, "Writing the script"))
+    })?;
+    Some(json!({ "title": title, "stage": stage }))
+}
+
+/// Says this computer is open, who is signed in, whether it's busy and with what, for accounts' Computers page.
 pub async fn check_in(app: &Arc<App>) -> Result<(), String> {
     let email = app.accounts.person().map(|person| person.email);
     // Dec 18: agent turns and imports were reported as idle.
@@ -3922,7 +3937,10 @@ pub async fn check_in(app: &Arc<App>) -> Result<(), String> {
     app.cloud
         .mutation(
             "reviews:checkIn",
-            &json!({ "machine": crate::accounts::machine_id(), "name": app.machine, "email": email, "busy": busy }),
+            &json!({
+                "machine": crate::accounts::machine_id(), "name": app.machine, "email": email, "busy": busy,
+                "working": working_on(app),
+            }),
         )
         .await
         .map(|_| ())

@@ -327,6 +327,7 @@ describe("projects, locks and bodies on D1", () => {
       if (method === "PUT") objects.set(key, new TextDecoder().decode(init!.body as Uint8Array));
       if (method === "DELETE") objects.delete(key);
       if (method !== "GET") return new Response("", { status: 200 });
+      if (url.searchParams.has("list-type")) return new Response("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>");
       const found = objects.get(key);
       return found === undefined ? new Response("", { status: 404 }) : new Response(found);
     }));
@@ -427,6 +428,12 @@ describe("projects, locks and bodies on D1", () => {
     const cards = (await backendOf(env as never)!.projects())!;
     expect(cards.map((card) => (card as { projectId: string }).projectId)).toContain("mine");
     expect(await backendOf(env as never)!.project("mine")).toMatchObject({ projectId: "mine", summary: { style: "bodycam" }, rev: 1 });
+    // A project's fonts are listed by whoever may work on it (Dec 21: only an admin could, so nobody else had them).
+    const list = async (prefix: string, token: string) =>
+      (await relay.fetch(new Request("https://relay.test/v1/cloud/r2/list", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ prefix }) }), env)).status;
+    expect(await list("edit/exports/mine/fonts/", PERSON)).toBe(200);
+    expect(await list("edit/exports/mine/fonts/", INTERROGATION)).toBe(403);
+    expect(await list("edit/exports/mine/", PERSON)).toBe(403);
     expect(convex).not.toHaveBeenCalled();
     // The sweep is internal: no client reaches it, from a port or through the relay.
     expect(await answerOf("edit:sweepUploads", "mutation", { db: d1.db, now: Date.now, random: (n) => new Uint8Array(n), origin: "" }, {})).toMatchObject({ errorMessage: expect.stringContaining("Could not find public function") });

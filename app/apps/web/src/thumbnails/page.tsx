@@ -140,6 +140,15 @@ export function sameDesign(a: Design, b: Design): boolean {
   return flat(a) === flat(b);
 }
 
+/** Whether the review link shows the thumbnail's versions as they stand (the server's review.rs `up_to_date`). */
+export function linkShows(thumb: Thumbnail): boolean {
+  const versions = thumb.versions ?? [];
+  const now = versions.length === 0 ? [{ id: undefined, name: "", design: thumb.design }] : versions.map((one) => ({ id: one.id, name: one.name, design: one.id === thumb.activeVersion ? thumb.design : one.design }));
+  const shown = now.filter((one) => one.design.layers.length > 0);
+  const up = thumb.review?.pictures ?? [];
+  return up.length === shown.length && shown.every((one, at) => up[at]!.id === one.id && (up[at]!.name ?? "") === one.name && sameDesign(settleCaptions(up[at]!.design), settleCaptions(one.design)));
+}
+
 // ---------------------------------------------------------------- the screen
 
 /** A thumbnail's revision as the page tells them apart: the cloud's rev, and its last change (one made here keeps the rev until it's gone up). */
@@ -376,17 +385,17 @@ export function ThumbnailScreen({ id }: { id: string }) {
           )
         }
         link={thumb?.review?.url ?? null}
-        // What the link shows isn't what's showing here. Not while Claude is still at it.
-        behind={thumb?.review !== undefined && design !== null && !(running && viewing === thumb.activeVersion) && !(thumb.review.design !== undefined && sameDesign(settleCaptions(thumb.review.design), design))}
+        // Not while Claude is still at it: it's offered once there's something finished to put up.
+        behind={thumb?.review !== undefined && !running && !linkShows(thumb)}
         onLink={async (update) => {
           const up = thumb?.review?.url;
           try {
             if (update) {
-              await thumbnailsApi.share(id, viewing);
+              await thumbnailsApi.share(id);
               await load();
               return true;
             }
-            const { text, copied } = await copyLater(up !== undefined ? Promise.resolve(up) : thumbnailsApi.share(id, viewing).then(({ url }) => url));
+            const { text, copied } = await copyLater(up !== undefined ? Promise.resolve(up) : thumbnailsApi.share(id).then(({ url }) => url));
             if (up === undefined) await load();
             // Up either way: the link is said when the clipboard won't take it.
             if (!copied) useEditor.getState().toast(`Its link: ${text}`);
@@ -498,9 +507,9 @@ function Header({ thumb, running, link, behind, onLink, onTitle, onDownload }: {
       <ChannelLogo channel={thumb?.channel} />
       <div className="flex-1" />
       {thumb !== null && <OpenArtCredits running={running} />}
-      <ReviewLink disabled={empty} link={link} behind={behind} onLink={onLink} />
+      <ReviewLink disabled={empty} link={link} onLink={onLink} />
       {/* A JPEG by default (Sphe, Nov 4); the arrow beside it has PNG. */}
-      <div className="mr-1.5 flex">
+      <div className="flex">
         <Button variant="subtle" size="sm" className="rounded-r-none" disabled={empty} onClick={() => onDownload("image/jpeg")}>
           <Download size={14} /> Download
         </Button>
@@ -520,8 +529,11 @@ function Header({ thumb, running, link, behind, onLink, onTitle, onDownload }: {
           <ChevronDown size={13} />
         </Button>
       </div>
-      <UpdateButton />
-      <AppMenu />
+      <UpdateLink disabled={empty} link={link} behind={behind} onLink={onLink} />
+      <UpdateButton size="sm" />
+      <div className="ml-1.5 flex">
+        <AppMenu />
+      </div>
     </header>
   );
 }
@@ -529,35 +541,48 @@ function Header({ thumb, running, link, behind, onLink, onTitle, onDownload }: {
 /**
  * The thumbnail's one review link: whoever has it draws on the thumbnail there, and what they say comes in as comments
  * here. Share puts the thumbnail up and copies the link; from then on it's Copy link, which changes nothing, and
- * Update link beside it only while the link shows something else than what's showing here (Sphe, Dec 22: "when I click
+ * UpdateLink shows only while a version was changed, added or removed since (Sphe, Dec 22: "when I click
  * Share, I don't know whether I have created the link or I am now creating a duplicate… when you just see that there
  * are some changes that are not pushed to the link, you push those changes to the link and it just updates there").
  */
-export function ReviewLink({ disabled, link, behind, onLink }: { disabled: boolean; link: string | null; behind: boolean; onLink: (update: boolean) => Promise<boolean> }) {
-  const [state, setState] = useState<"idle" | "sharing" | "copied" | "updating" | "updated">("idle");
-  useEffect(() => {
-    if (state !== "copied" && state !== "updated") return;
-    const back = setTimeout(() => setState("idle"), 1_800);
-    return () => clearTimeout(back);
-  }, [state]);
-  const busy = disabled || state === "sharing" || state === "updating";
-  const go = (update: boolean) => {
+export function ReviewLink({ disabled, link, onLink }: { disabled: boolean; link: string | null; onLink: (update: boolean) => Promise<boolean> }) {
+  const [state, setState] = useState<"idle" | "busy" | "done">("idle");
+  useSettle(state, setState);
+  const go = () => {
     // Copying a link that's there already is done at once: only what goes up is waited for in words.
-    if (update || link === null) setState(update ? "updating" : "sharing");
-    void onLink(update).then((done) => setState(!done ? "idle" : update ? "updated" : "copied"));
+    if (link === null) setState("busy");
+    void onLink(false).then((done) => setState(done ? "done" : "idle"));
   };
   return (
-    <>
-      {link !== null && (behind || state === "updating" || state === "updated") && (
-        <Button variant="subtle" size="sm" title="The link shows the thumbnail as it was. Show it as it is now" disabled={busy} onClick={() => state !== "updated" && go(true)}>
-          {state === "updated" ? <Check size={14} /> : <RefreshCw size={14} />} {state === "updating" ? "Updating…" : state === "updated" ? "Updated" : "Update link"}
-        </Button>
-      )}
-      <Button variant="subtle" size="sm" title={link === null ? "Put it up for feedback and copy its link" : "Copy its feedback link"} disabled={busy} onClick={() => go(false)}>
-        {state === "copied" ? <Check size={14} /> : <Link2 size={14} />} {state === "copied" ? "Link copied" : state === "sharing" ? "Sharing…" : link === null ? "Share" : "Copy link"}
-      </Button>
-    </>
+    <Button variant="subtle" size="sm" title={link === null ? "Put it up for feedback and copy its link" : "Copy its feedback link"} disabled={disabled || state === "busy"} onClick={go}>
+      {state === "done" ? <Check size={14} /> : <Link2 size={14} />} {state === "done" ? "Link copied" : state === "busy" ? "Sharing…" : link === null ? "Share" : "Copy link"}
+    </Button>
   );
+}
+
+/** Puts what changed on the review link. After Download, before the profile (Sphe, Dec 22). */
+export function UpdateLink({ disabled, link, behind, onLink }: { disabled: boolean; link: string | null; behind: boolean; onLink: (update: boolean) => Promise<boolean> }) {
+  const [state, setState] = useState<"idle" | "busy" | "done">("idle");
+  useSettle(state, setState);
+  if (link === null || (!behind && state === "idle")) return null;
+  const go = () => {
+    setState("busy");
+    void onLink(true).then((done) => setState(done ? "done" : "idle"));
+  };
+  return (
+    <Button variant="subtle" size="sm" title="The link shows the thumbnail as it was. Show it as it is now" disabled={disabled || state === "busy"} onClick={() => state !== "done" && go()}>
+      {state === "done" ? <Check size={14} /> : <RefreshCw size={14} />} {state === "busy" ? "Updating…" : state === "done" ? "Updated" : "Update link"}
+    </Button>
+  );
+}
+
+/** What a button says it did, said for a moment. */
+function useSettle(state: "idle" | "busy" | "done", setState: (state: "idle") => void) {
+  useEffect(() => {
+    if (state !== "done") return;
+    const back = setTimeout(() => setState("idle"), 1_800);
+    return () => clearTimeout(back);
+  }, [state, setState]);
 }
 
 /**

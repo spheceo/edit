@@ -75,6 +75,7 @@ pub mod folder_access;
 pub mod folders;
 pub mod footage_map;
 mod google;
+pub mod gunfire_pass;
 pub mod headroom;
 pub mod hearing;
 pub mod hearing_log;
@@ -112,6 +113,7 @@ pub mod mp4_index;
 pub mod music_removal;
 pub mod names;
 pub mod native_sources;
+pub(crate) mod network;
 pub mod old_copies;
 pub mod open_files;
 pub mod opencode;
@@ -244,6 +246,8 @@ pub struct App {
     /// Slice 4: the sign-in, Edit's relay, the cloud (R2, Convex) and the channels.
     pub accounts: Arc<accounts::Accounts>,
     pub relay: Arc<relay::Relay>,
+    /// Whether anything gets through this computer's own connection (a VPN's, above all).
+    pub(crate) network: network::Network,
     pub cloud: Arc<cloud::Cloud>,
     pub channels: channels::Channels,
     /// Slice 3a: each file's previews and analysis, the sound library, and footage cleans.
@@ -313,6 +317,7 @@ impl App {
         let app = Arc::new_cyclic(|weak| Self {
             accounts,
             relay,
+            network: network::Network::default(),
             cloud,
             channels: channels::Channels::default(),
             media: media::Processor::owned(store.cache_dir(), store.events.clone(), weak.clone()),

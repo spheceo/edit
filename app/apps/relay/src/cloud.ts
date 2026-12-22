@@ -394,7 +394,7 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     if (!validPrefix(body.prefix)) throw new BadRequest("prefix must start with edit/.");
     const refused = bodyRefused(body.prefix);
     if (refused !== null) throw new Forbidden(refused);
-    if (!isAdmin(access.found) && !body.prefix.startsWith(LISTABLE) && !(await deletedReviewFiles(access, [body.prefix]))) throw new Forbidden(`Only ${LISTABLE} can be listed.`);
+    if (!isAdmin(access.found) && !body.prefix.startsWith(LISTABLE) && !(await projectFonts(access, body.prefix)) && !(await deletedReviewFiles(access, [body.prefix]))) throw new Forbidden(`Only ${LISTABLE} can be listed.`);
     const prefix = body.prefix;
     const own = (cursor: unknown) => listObjects(r2, prefix, cursor, (key) => key.startsWith("edit/") && !key.startsWith(PROJECT_BODIES));
     // The dev relay: a source's analysis prod has listed after dev's own (live_footage.ts).
@@ -578,6 +578,17 @@ async function deletedReviewFiles(access: Access, keys: string[]): Promise<boole
 }
 
 /**
+ * Whether `prefix` is the fonts of a project the caller may work on (fonts/project.rs `prefix`). Dec 21: only admins
+ * could list them, so for anyone else a shared project's own fonts never came down and its text was drawn in another.
+ */
+async function projectFonts(access: Access, prefix: string): Promise<boolean> {
+  const project = /^edit\/exports\/(?!playback\/|results\/)([^/]+)\/fonts\/$/.exec(prefix)?.[1];
+  if (project === undefined) return false;
+  await mayOpen(access, project);
+  return true;
+}
+
+/**
  * A project's own exports (`edit/exports/<project>/<name>`: never footage,
  * never another project's): whoever may work on the project deletes them.
  * Edit drops an export's archive once its review holds the same file as its
@@ -663,8 +674,13 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
   for (let page = 0; page < 4 && deleted < RUN_DELETES; page++) {
     const due = await backend.cleanupsDue(50, "edit/");
     if (due === null || due.length === 0) break;
+    const live = await readyAgain(env.DB, due.filter((row) => isSweepKind(row.kind)).map((row) => row.target));
     for (const row of due) {
       if (deleted >= RUN_DELETES) break;
+      if (live.has(row.target)) {
+        await backend.settleCleanup(row.id, null);
+        continue;
+      }
       let error: string | null = null;
       try {
         if (row.target.endsWith("/")) {
@@ -734,6 +750,19 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
 /** Whether a cleanup is still waiting: bringing its footage back drops it. */
 async function stillQueued(db: D1, id: string): Promise<boolean> {
   return (await db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(id).first()) !== null;
+}
+
+/**
+ * Which of `keys` the registry says are ready: queueing one marks it not ready (`sweepStorage`), so somebody has used
+ * it since, with the same object still there (its time and ETag unchanged, so `removeOldCopy` can't tell).
+ */
+async function readyAgain(db: D1 | undefined, keys: string[]): Promise<Set<string>> {
+  if (db === undefined || keys.length === 0) return new Set();
+  const rows = await db
+    .prepare(`SELECT "value" AS "key" FROM json_each(?) WHERE "value" IN (SELECT "proxyKey" FROM "editMedia" WHERE "proxyReady" = 1) OR "value" IN (SELECT "originalKey" FROM "editMedia" WHERE "originalReady" = 1)`)
+    .bind(JSON.stringify(keys))
+    .all<{ key: string }>();
+  return new Set(rows.results.map((row) => row.key));
 }
 
 /** Whether a live review version names `key`: its video, its poster, or any key in its meta (a language's included). */

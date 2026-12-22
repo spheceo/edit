@@ -329,7 +329,7 @@ async fn fetch(
             .build()
             .map_err(|error| error.to_string())?
     } else {
-        app.relay.http().clone()
+        app.relay.http()
     };
     let mut request = client.get(url).timeout(Duration::from_secs(60));
     if let Some(range) = range {

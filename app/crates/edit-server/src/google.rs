@@ -95,7 +95,7 @@ pub(crate) struct Google {
     route: Route,
     #[cfg(test)]
     public_test_route: std::sync::OnceLock<Route>,
-    http: reqwest::Client,
+    pub(crate) line: crate::network::Line,
     token: tokio::sync::Mutex<Option<(Instant, HeaderValue)>>,
 }
 
@@ -122,22 +122,23 @@ impl Google {
     fn new(route: Route) -> std::io::Result<Self> {
         // A 307/308 must never forward an OAuth form or a resumable body
         // to a different server. Loopback tests also bypass proxy settings.
-        let mut http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none());
-        if matches!(route, Route::Mock(_)) {
-            http = http.no_proxy();
-        }
+        let line = if matches!(route, Route::Mock(_)) {
+            crate::network::Line::shaped(|http| {
+                http.redirect(reqwest::redirect::Policy::none()).no_proxy()
+            })
+        } else {
+            crate::network::Line::shaped(|http| http.redirect(reqwest::redirect::Policy::none()))
+        };
         Ok(Self {
             route,
             #[cfg(test)]
             public_test_route: Default::default(),
-            http: http.build().map_err(std::io::Error::other)?,
+            line: line.map_err(std::io::Error::other)?,
             token: Default::default(),
         })
     }
-    pub(crate) fn http(&self) -> &reqwest::Client {
-        &self.http
+    pub(crate) fn http(&self) -> reqwest::Client {
+        self.line.client()
     }
 
     #[cfg(test)]
@@ -206,7 +207,7 @@ impl Google {
             crate::library::encode(refresh)
         );
         let answer = self
-            .http
+            .http()
             .post(url)
             .timeout(Duration::from_secs(30))
             .header(

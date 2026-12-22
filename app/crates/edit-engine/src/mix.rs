@@ -4,8 +4,8 @@
 //!
 //! Each heard clip is decoded for its own stretch only (AVFoundation on the
 //! Mac; FFmpeg for other files, for clips at another speed (atempo) and on
-//! other systems), its mutes, volume and fades applied exactly as the FFmpeg
-//! graph did (`edit_core::mute_gain`'s cosine ramps on the source's clock,
+//! other systems), its mutes, lowered stretches, volume and fades applied exactly as the FFmpeg
+//! graph did (`edit_core::held_gain`'s cosine ramps on the source's clock,
 //! afade's linear ramps on the clip's), and summed in a few seconds' window
 //! at a time, so memory stays flat however long the edit is. Loudness
 //! normalisation measures the whole mix (EBU R128) and applies one gain kept
@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use edit_core::{
-    crossfade_gain, mute_gain, AudioSegment, Mute, Polisher, SoundChannel, MUTE_FADE_SECONDS,
-    POLISH_PREROLL,
+    crossfade_gain, held_gain, AudioSegment, Lowered, Mute, Polisher, SoundChannel, LOWER_SECONDS,
+    MUTE_FADE_SECONDS, POLISH_PREROLL, RAISE_SECONDS,
 };
 
 pub const RATE: usize = 48_000;
@@ -99,9 +99,9 @@ fn fade_gain(segment: &AudioSegment, original: f64, time: f64) -> f32 {
     gain as f32
 }
 
-/// `,aeval=…` silencing a segment's mutes sample by sample, each ramped over
-/// MUTE_FADE_SECONDS with a cosine (as `edit_core::mute_gain`); None without
-/// any in the part it plays. Times are from the start of the decoded stretch.
+/// `,aeval=…` silencing a segment's mutes and lowering its lowered stretches
+/// sample by sample, with `edit_core::held_gain`'s ramps; None without any in
+/// the part it plays. Times are from the start of the decoded stretch.
 pub(crate) fn mute_filter(segment: &AudioSegment) -> Option<String> {
     let fade = MUTE_FADE_SECONDS;
     let length = segment.duration * segment.speed;
@@ -114,9 +114,22 @@ pub(crate) fn mute_filter(segment: &AudioSegment) -> Option<String> {
             format!("if(between(t,{:.6},{:.6}),(1-cos(PI*min(max(max(({from:.6})-t,t-({to:.6})),0)/{fade:.6},1)))/2,1)", from-fade, to+fade)
         })
         .collect();
+    let lowered = segment
+        .lowered
+        .iter()
+        .map(|part| (part.from - segment.source_in, part.to - segment.source_in, part.db))
+        .filter(|&(from, to, _)| to > -RAISE_SECONDS && from < length + LOWER_SECONDS)
+        .map(|(from, to, db)| {
+            format!("if(between(t,{:.6},{:.6}),{db:.3}*(1-max(max((({from:.6})-t)/{LOWER_SECONDS:.6},(t-({to:.6}))/{RAISE_SECONDS:.6}),0)),0)", from-LOWER_SECONDS, to+RAISE_SECONDS)
+        })
+        .reduce(|all, next| format!("min({all},{next})"))
+        .map(|db| format!("pow(10,{db}/20)"));
     let gain = gains
         .into_iter()
-        .reduce(|all, next| format!("min({all},{next})"))?;
+        .reduce(|all, next| format!("min({all},{next})"))
+        .into_iter()
+        .chain(lowered)
+        .reduce(|muted, lowered| format!("{muted}*{lowered}"))?;
     // c=same keeps the stereo layout, which encoders (AAC) need named.
     Some(format!(",aeval=exprs='val(0)*{gain}|val(1)*{gain}':c=same"))
 }
@@ -129,6 +142,10 @@ fn decode_chain(segment: &AudioSegment) -> String {
     for mute in &mut sought.mutes {
         mute.from -= segment.source_in;
         mute.to -= segment.source_in;
+    }
+    for part in &mut sought.lowered {
+        part.from -= segment.source_in;
+        part.to -= segment.source_in;
     }
     let mut chain = format!(
         "aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo,atrim=duration={:.6}",
@@ -157,15 +174,38 @@ trait Source {
     fn read(&mut self, out: &mut [f32]) -> Result<usize, String>;
 }
 
-fn apply_mutes(out: &mut [f32], frames: usize, mutes: &[Mute], from: f64) {
+/// What a stretch is held down by: its clip's mutes and lowered stretches.
+#[derive(Clone, Default)]
+struct Held {
+    mutes: Vec<Mute>,
+    lowered: Vec<Lowered>,
+}
+
+impl Held {
+    fn of(segment: &AudioSegment) -> Self {
+        Self {
+            mutes: segment.mutes.clone(),
+            lowered: segment.lowered.clone(),
+        }
+    }
+}
+
+fn apply_held(out: &mut [f32], frames: usize, held: &Held, from: f64) {
     let to = from + frames as f64 / RATE as f64;
     let fade = MUTE_FADE_SECONDS;
-    let near: Vec<Mute> = mutes
+    let mutes: Vec<Mute> = held
+        .mutes
         .iter()
         .filter(|mute| mute.to + fade > from && mute.from - fade < to)
         .copied()
         .collect();
-    if !near.is_empty() {
+    let lowered: Vec<Lowered> = held
+        .lowered
+        .iter()
+        .filter(|part| part.to + RAISE_SECONDS > from && part.from - LOWER_SECONDS < to)
+        .copied()
+        .collect();
+    if !(mutes.is_empty() && lowered.is_empty()) {
         for (index, frame) in out
             .as_chunks_mut::<2>()
             .0
@@ -173,7 +213,7 @@ fn apply_mutes(out: &mut [f32], frames: usize, mutes: &[Mute], from: f64) {
             .take(frames)
             .enumerate()
         {
-            let gain = mute_gain(&near, from + index as f64 / RATE as f64) as f32;
+            let gain = held_gain(&mutes, &lowered, from + index as f64 / RATE as f64) as f32;
             for sample in frame {
                 *sample *= gain;
             }
@@ -185,7 +225,7 @@ fn apply_mutes(out: &mut [f32], frames: usize, mutes: &[Mute], from: f64) {
 #[cfg(target_os = "macos")]
 struct NativeSource {
     reader: crate::mac_media::SoundReader,
-    mutes: Vec<Mute>,
+    held: Held,
     /// Source seconds of the next frame.
     time: f64,
 }
@@ -194,7 +234,7 @@ struct NativeSource {
 impl Source for NativeSource {
     fn read(&mut self, out: &mut [f32]) -> Result<usize, String> {
         let frames = self.reader.read(out)?;
-        apply_mutes(out, frames, &self.mutes, self.time);
+        apply_held(out, frames, &self.held, self.time);
         self.time += frames as f64 / RATE as f64;
         Ok(frames)
     }
@@ -211,7 +251,7 @@ struct FfmpegSource {
     path: PathBuf,
     ended: bool,
     bytes: Vec<u8>,
-    mutes: Vec<Mute>,
+    held: Held,
     time: f64,
 }
 
@@ -263,10 +303,10 @@ impl FfmpegSource {
             path: path.to_owned(),
             ended: false,
             bytes: Vec::new(),
-            mutes: if (segment.speed - 1.0).abs() <= 1e-6 {
-                segment.mutes.clone()
+            held: if (segment.speed - 1.0).abs() <= 1e-6 {
+                Held::of(segment)
             } else {
-                Vec::new()
+                Held::default()
             },
             time: segment.source_in,
         })
@@ -334,7 +374,7 @@ impl Source for FfmpegSource {
         {
             *sample = f32::from_le_bytes(*bytes);
         }
-        apply_mutes(out, frames, &self.mutes, self.time);
+        apply_held(out, frames, &self.held, self.time);
         self.time += frames as f64 / RATE as f64;
         Ok(frames)
     }
@@ -537,7 +577,7 @@ impl Sources {
                     Ok(reader) => {
                         return Ok(Box::new(NativeSource {
                             reader,
-                            mutes: segment.mutes.clone(),
+                            held: Held::of(segment),
                             time: segment.source_in,
                         }));
                     }
@@ -1175,8 +1215,10 @@ fn block_key(parts: &[Part], frames: usize) -> String {
         // Where in its clip it plays matters only to a fade, a volume curve or a voice's polish (its preroll) heard here.
         let clock =
             hears_in || hears_out || !segment.volume_keys.is_empty() || segment.voice.is_some();
-        // A sound with no polish is named as before there was one, so no block made then is made again.
-        let said = format!("{segment:?}").replace(", voice: None }", " }");
+        // A sound with no polish or lowered stretch is named as before there were any, so no block made then is made again.
+        let said = format!("{segment:?}")
+            .replace(", voice: None }", " }")
+            .replace(", lowered: []", "");
         format!(
             "{said}|{}|{}",
             if clock { part.elapsed } else { 0.0 }.to_bits(),
@@ -2075,6 +2117,7 @@ mod tests {
             cross_in: 0.0,
             cross_out: 0.0,
             mutes: vec![],
+            lowered: vec![],
             channel: None,
             voice: None,
         }
@@ -2543,13 +2586,54 @@ mod tests {
         // Each sample as edit_core's ramp has it.
         for seconds in [0.985, 0.994, 1.503, 1.506, 1.511] {
             let source = 1.0 + seconds;
-            let expected = source / 10.0 * mute_gain(&muted.mutes, source);
+            let expected = source / 10.0 * edit_core::mute_gain(&muted.mutes, source);
             assert!(
                 (f64::from(left(&out, seconds)) - expected).abs() < 2e-4,
                 "{seconds}: {} vs {expected}",
                 left(&out, seconds)
             );
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A lowered stretch is the same quieter sound at normal speed (Rust's
+    /// ramps) and at another (FFmpeg's, before the tempo change).
+    #[test]
+    fn lowered_stretches_play_quieter_at_any_speed() {
+        let dir = temp_dir("lowered");
+        let path = ramp(&dir, "ramp.wav");
+        let mut quiet = segment(0.0, 2.5, 1.0);
+        quiet.lowered = vec![Lowered {
+            from: 2.0,
+            to: 2.5,
+            db: -20.0,
+        }];
+        let out = mixed(&[part(&path, quiet.clone())], RATE * 3);
+        assert!((left(&out, 1.2) - 0.022).abs() < 2e-4);
+        assert!((left(&out, 0.5) - 0.15).abs() < 2e-4, "untouched before");
+        assert!((left(&out, 1.7) - 0.27).abs() < 2e-4, "untouched after");
+        for seconds in [0.99, 0.995, 1.51, 1.53, 1.555] {
+            let source = 1.0 + seconds;
+            let expected = source / 10.0 * edit_core::lowered_gain(&quiet.lowered, source);
+            let heard = f64::from(left(&out, seconds));
+            assert!(
+                (heard - expected).abs() < 2e-4,
+                "{seconds}: {heard} vs {expected}"
+            );
+        }
+        quiet.speed = 2.0;
+        quiet.duration = 1.0;
+        let fast = mixed(&[part(&path, quiet)], RATE * 2);
+        assert!(
+            (left(&fast, 0.6) - 0.022).abs() < 0.004,
+            "{}",
+            left(&fast, 0.6)
+        );
+        assert!(
+            (left(&fast, 0.25) - 0.15).abs() < 0.01,
+            "{}",
+            left(&fast, 0.25)
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

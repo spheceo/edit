@@ -182,6 +182,10 @@ pub fn table() -> HashMap<&'static str, Registered> {
         "mute_house_words",
         handler!(crate::subtitles_tools::mute_house_words),
     );
+    add(
+        "lower_gunfire",
+        handler!(crate::gunfire_pass::lower_gunfire),
+    );
     add("add_subtitles", handler!(crate::captions::add_subtitles));
     // reframe.ts and edit_tools.ts's extend_clip (S6a-4)
     add("reframe", handler!(crate::reframe::reframe_tool));

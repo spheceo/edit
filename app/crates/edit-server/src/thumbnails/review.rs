@@ -1,10 +1,13 @@
-//! A thumbnail on the review site (Dec 21): the version being looked at, drawn and put on the thumbnail's one link
+//! A thumbnail on the review site (Dec 21): its versions, drawn and put on the thumbnail's one link
 //! (feedback.spheceo.com), where people draw on it and say what they'd change.
 //!
 //! - **Shared** (`share`): the drawing goes to R2 in the thumbnail's own folder (`<id>/review/`, named by its hash) and
-//!   onto its review (`reviews:publish`). It's one link that shows the picture last put on it (Sphe, Dec 22: "you push
-//!   those changes to the link and it just updates there"): the review counts versions underneath, never shown. The
-//!   layout put up is kept (`design`), so the page offers Update link only when the one showing differs from it.
+//!   onto its review (`reviews:publish`). It's one link that shows the thumbnail's versions as they were last put on it
+//!   (Sphe, Dec 22: "you push those changes to the link and it just updates there"; then, of V1 and V2, that they
+//!   "don't carry through/update when you add more or remove them from the app"): each version's picture is one of the
+//!   review's own versions, whose numbers are never shown, and the newest of those says which are shown, by name, and
+//!   which numbers each has been (`pictures` in its meta). What's up is kept (`pictures`), so the page offers Update
+//!   link only when a version was changed, added or removed since.
 //! - **Comments settled here are marked done there** with what Claude said it did, once the link shows the thumbnail
 //!   as it stands: as it's updated, or as the review is next read when settling one changed nothing.
 //! - **What they say comes in as comments** (`sync`), pinned at what they drew, so the page, Claude and its tools treat
@@ -41,9 +44,9 @@ struct Review {
     /// Which of the thumbnail's versions each of the review's is (none: it had no versions then).
     #[serde(default)]
     shares: Vec<Share>,
-    /// The layout the link shows (none: put up before this was kept, or by an older Edit).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    design: Option<Design>,
+    /// What the link shows (none: put up before this was kept, or by an older Edit).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pictures: Vec<Picture>,
     /// The notes brought in, and the comment each became.
     #[serde(default)]
     notes: Vec<Taken>,
@@ -54,6 +57,19 @@ struct Share {
     n: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     version: Option<String>,
+}
+
+/// One of the thumbnail's versions as the link shows it: its id and name (neither while it has no versions), the
+/// review's version its picture is, and its layout then.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Picture {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    name: String,
+    n: i64,
+    #[serde(default)]
+    design: Design,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -335,66 +351,214 @@ pub async fn answered(app: &Arc<App>, thumb: &Thumbnail, comment: &str, words: &
     }
 }
 
-/// The version asked for (else the one showing) and its layout.
-fn chosen(thumb: &Thumbnail, version: Option<&str>) -> (Option<String>, Design) {
-    let other = version
-        .filter(|wanted| Some(*wanted) != thumb.active_version.as_deref())
-        .and_then(|wanted| thumb.versions.iter().flatten().find(|one| one.id == wanted));
-    match other {
-        Some(one) => (Some(one.id.clone()), one.design.clone()),
-        None => (thumb.active_version.clone(), thumb.design.clone()),
-    }
+/// The thumbnail's versions as its link shows them, each as it stands (one, unnamed, while it has no versions); one
+/// with nothing on it yet is left out.
+fn versions_of(thumb: &Thumbnail) -> Vec<(Option<String>, String, Design)> {
+    let versions = thumb.versions.as_deref().unwrap_or_default();
+    let all = if versions.is_empty() {
+        vec![(None, String::new(), thumb.design.clone())]
+    } else {
+        versions
+            .iter()
+            .map(|one| {
+                let showing = thumb.active_version.as_ref() == Some(&one.id);
+                let design = if showing { &thumb.design } else { &one.design };
+                (Some(one.id.clone()), one.name.clone(), design.clone())
+            })
+            .collect()
+    };
+    all.into_iter()
+        .filter(|(_, _, design)| !design.layers.is_empty())
+        .collect()
 }
 
-/// The review's version showing now, when the link shows the thumbnail's own as it stands.
+/// The review's versions a version of the thumbnail's has been (one shared before it had versions was its first).
+fn been(thumb: &Thumbnail, review: &Review, version: Option<&str>) -> Vec<i64> {
+    let first = thumb.versions.iter().flatten().next();
+    let first = first.is_none_or(|first| Some(first.id.as_str()) == version);
+    review
+        .shares
+        .iter()
+        .filter(|one| match one.version.as_deref() {
+            Some(named) => Some(named) == version,
+            None => first,
+        })
+        .map(|one| one.n)
+        .collect()
+}
+
+/// A version of the thumbnail's going by another id (its first as it gets versions, its last as it stops having them),
+/// so its picture and what's said of it stay its own.
+pub fn renamed(thumb: &mut Thumbnail, from: Option<&str>, to: Option<&str>) {
+    let Some(mut review) = review_of(thumb) else {
+        return;
+    };
+    for one in &mut review.shares {
+        if one.version.as_deref() == from {
+            one.version = to.map(str::to_owned);
+        }
+    }
+    for one in &mut review.pictures {
+        if one.id.as_deref() == from {
+            one.id = to.map(str::to_owned);
+        }
+    }
+    keep(thumb, &review);
+}
+
+/// The review's newest version, when the link shows the thumbnail's versions as they stand.
 fn up_to_date(thumb: &Thumbnail) -> Option<i64> {
     let review = review_of(thumb)?;
-    let last = review.shares.last()?;
-    let (_, design) = chosen(thumb, last.version.as_deref());
-    same_design(&review.design?, &design).then_some(last.n)
+    let now = versions_of(thumb);
+    let same = review.pictures.len() == now.len()
+        && review
+            .pictures
+            .iter()
+            .zip(&now)
+            .all(|(up, (id, name, design))| {
+                up.id == *id && up.name == *name && same_design(&up.design, design)
+            });
+    if !same {
+        return None;
+    }
+    review.pictures.iter().map(|one| one.n).max()
 }
 
-/// The version put on the thumbnail's review link, and the comments settled since marked done there: the link.
-pub async fn share(app: &Arc<App>, id: &str, version: Option<&str>) -> Result<String, Failure> {
+/// The thumbnail's versions put on its review link as they stand, in place of what it showed, and the comments settled
+/// since marked done there: the link.
+pub async fn share(app: &Arc<App>, id: &str) -> Result<String, Failure> {
     let said = |words: String| Failure::Said(words);
     let Some((thumb, _)) = app.thumbnails.docs.get(id).await? else {
         return Err(Failure::Missing("This thumbnail was deleted.".to_owned()));
     };
-    let (version, design) = chosen(&thumb, version);
-    if design.layers.is_empty() {
+    let versions = versions_of(&thumb);
+    if versions.is_empty() {
         return Err(Failure::Missing("Nothing on it yet.".to_owned()));
     }
-    let (bytes, missing) = render::draw(app, id, &design, render::Options::default())
-        .await
-        .map_err(said)?;
-    if !missing.is_empty() {
-        return Err(said(format!(
-            "A picture on it couldn't be loaded ({}): try again.",
-            missing.join(", ")
-        )));
+    let mut review = review_of(&thumb).unwrap_or_default();
+    let given = read(app, id).await?;
+    // What the review has: its versions whose picture is still there, by the picture's key.
+    let there: Vec<(i64, String)> = given
+        .get("versions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|one| one.get("deleted") != Some(&Value::Bool(true)))
+        .filter_map(|one| {
+            let n = one.get("n").and_then(crate::team_docs::number)?;
+            Some((n, text_of(one, "key")?.to_owned()))
+        })
+        .collect();
+    let mut newest = given
+        .get("versions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|one| one.get("n").and_then(crate::team_docs::number))
+        .max()
+        .unwrap_or(0);
+
+    // Every picture drawn and up before the link changes, so a failure leaves it as it was.
+    let mut pictures = Vec::new();
+    let mut waiting = Vec::new();
+    for (at, (version, name, design)) in versions.into_iter().enumerate() {
+        let before = been(&thumb, &review, version.as_deref());
+        let up = review
+            .pictures
+            .iter()
+            .find(|one| one.id == version && same_design(&one.design, &design))
+            .filter(|one| there.iter().any(|(n, _)| *n == one.n));
+        let mut n = up.map(|one| one.n);
+        if n.is_none() {
+            let (bytes, missing) = render::draw(app, id, &design, render::Options::default())
+                .await
+                .map_err(said)?;
+            if !missing.is_empty() {
+                return Err(said(format!(
+                    "A picture on it couldn't be loaded ({}): try again.",
+                    missing.join(", ")
+                )));
+            }
+            // Each version's in its own folder: a new one starts as a copy, and the review takes the same key twice for one.
+            let folder = version.as_ref().map_or_else(
+                || format!("{id}/review"),
+                |version| format!("{id}/review/{version}"),
+            );
+            let key = cloud::put(app, &folder, bytes, "image/png", "png")
+                .await
+                .map_err(said)?;
+            n = there
+                .iter()
+                .find(|(n, had)| *had == key && before.contains(n))
+                .map(|(n, _)| *n);
+            if n.is_none() {
+                waiting.push((at, key));
+            }
+        }
+        // Until its new picture is up, the one it was.
+        let was = before
+            .iter()
+            .rev()
+            .find(|n| there.iter().any(|(live, _)| live == *n));
+        pictures.push(Picture {
+            id: version,
+            name,
+            n: n.or(was.copied()).unwrap_or(0),
+            design,
+        });
     }
-    let key = cloud::put(app, &format!("{id}/review"), bytes, "image/png", "png")
-        .await
-        .map_err(said)?;
+
     let title = if thumb.title.is_empty() {
         "New thumbnail"
     } else {
         &thumb.title
     };
-    let made = cloud::call(
-        app,
-        "mutation",
-        "reviews:publish",
-        json!({ "sourceId": id, "title": title, "kind": "image", "key": key, "meta": {} }),
-    )
-    .await?;
-    let (Some(url), Some(n)) = (
-        text_of(&made, "url").map(str::to_owned),
-        made.get("version").and_then(crate::team_docs::number),
-    ) else {
-        return Err(said("The review site didn't give a link.".to_owned()));
-    };
-    let link = url.clone();
+    let mut url = review.url.clone();
+    let publishes = !waiting.is_empty();
+    for (at, key) in waiting {
+        // The list goes up with the picture, so the link never shows one without the other: its number is the next.
+        let expected = newest + 1;
+        let version = pictures.get(at).and_then(|one| one.id.clone());
+        if let Some(picture) = pictures.get_mut(at) {
+            picture.n = expected;
+        }
+        review.shares.push(Share {
+            n: expected,
+            version: version.clone(),
+        });
+        let made = cloud::call(
+            app,
+            "mutation",
+            "reviews:publish",
+            json!({ "sourceId": id, "title": title, "kind": "image", "key": key,
+                    "meta": { "pictures": listed(&thumb, &review, &pictures) } }),
+        )
+        .await?;
+        let (Some(link), Some(n)) = (
+            text_of(&made, "url"),
+            made.get("version").and_then(crate::team_docs::number),
+        ) else {
+            return Err(said("The review site didn't give a link.".to_owned()));
+        };
+        link.clone_into(&mut url);
+        newest = n;
+        // Another computer shared it in between: said again below, with the number it got.
+        if n != expected {
+            if let Some(picture) = pictures.get_mut(at) {
+                picture.n = n;
+            }
+            if let Some(share) = review.shares.last_mut() {
+                share.n = n;
+            }
+            say_pictures(app, id, n, listed(&thumb, &review, &pictures)).await?;
+        }
+    }
+    // Only a version removed or put in another order: no picture to put up, just which are shown.
+    if !publishes {
+        say_pictures(app, id, newest, listed(&thumb, &review, &pictures)).await?;
+    }
+
+    let (link, shares) = (url.clone(), review.shares);
     let (thumb, _) = app
         .thumbnails
         .docs
@@ -405,12 +569,11 @@ pub async fn share(app: &Arc<App>, id: &str, version: Option<&str>) -> Result<St
                 let mut review = review_of(thumb).unwrap_or_default();
                 let before = review.clone();
                 review.url.clone_from(&link);
-                review.design = Some(design.clone());
-                if !review.shares.iter().any(|one| one.n == n) {
-                    review.shares.push(Share {
-                        n,
-                        version: version.clone(),
-                    });
+                review.pictures.clone_from(&pictures);
+                for share in &shares {
+                    if !review.shares.iter().any(|one| one.n == share.n) {
+                        review.shares.push(share.clone());
+                    }
                 }
                 if review == before {
                     return Ok(false);
@@ -424,7 +587,7 @@ pub async fn share(app: &Arc<App>, id: &str, version: Option<&str>) -> Result<St
     // It's up: what follows failing only leaves the notes as they were, for the next share.
     let (app, id) = (Arc::clone(app), id.to_owned());
     tokio::spawn(async move {
-        let done = async { carried(&app, &thumb, n, read(&app, &thumb.id).await?).await };
+        let done = async { carried(&app, &thumb, newest, read(&app, &thumb.id).await?).await };
         if let Err(error) = done.await {
             diag::warn(
                 "thumbnails",
@@ -433,6 +596,27 @@ pub async fn share(app: &Arc<App>, id: &str, version: Option<&str>) -> Result<St
         }
     });
     Ok(url)
+}
+
+/// The pictures as the review site reads them; one whose first isn't up yet waits for its own.
+fn listed(thumb: &Thumbnail, review: &Review, pictures: &[Picture]) -> Value {
+    pictures
+        .iter()
+        .filter(|one| one.n > 0)
+        .map(|one| json!({ "name": one.name, "n": one.n, "was": been(thumb, review, one.id.as_deref()) }))
+        .collect()
+}
+
+/// Which pictures the link shows, on the review's newest version (the one the site reads them from).
+async fn say_pictures(app: &App, id: &str, n: i64, pictures: Value) -> Result<(), Failure> {
+    cloud::call(
+        app,
+        "mutation",
+        "reviews:setMeta",
+        json!({ "sourceId": id, "version": n, "meta": { "pictures": pictures } }),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Whether a comment is settled and its note there isn't, nor said not to be fixed since.
@@ -489,6 +673,7 @@ async fn carried(app: &Arc<App>, thumb: &Thumbnail, n: i64, given: Value) -> Res
 
 #[cfg(test)]
 mod tests {
+    use super::super::design::{make_version, remove_version};
     use super::super::types::{fresh, Settled, ThumbVersion};
     use super::*;
 
@@ -575,27 +760,64 @@ mod tests {
     }
 
     #[test]
-    fn the_link_is_up_to_date_while_it_shows_what_its_version_is() {
+    fn the_link_is_up_to_date_while_it_shows_every_version_as_it_stands() {
         let words = |text: &str| Design {
             layers: vec![json!({ "id": "l", "kind": "text", "text": text })],
+        };
+        let up = |thumb: &mut Thumbnail| {
+            let mut review = review_of(thumb).unwrap_or_default();
+            review.pictures = (1..)
+                .zip(versions_of(thumb))
+                .map(|(n, (id, name, design))| Picture {
+                    id,
+                    name,
+                    n,
+                    design,
+                })
+                .collect();
+            keep(thumb, &review);
         };
         let mut thumb = fresh("t1", "me", "Room", "");
         thumb.design = words("ROOM");
         assert_eq!(up_to_date(&thumb), None, "never shared");
-        let mut review = Review {
-            shares: vec![Share {
-                n: 1,
-                version: None,
-            }],
-            ..Review::default()
-        };
-        keep(&mut thumb, &review);
+        keep(&mut thumb, &Review::default());
         assert_eq!(up_to_date(&thumb), None, "shared before what's up was kept");
-        review.design = Some(words("ROOM"));
-        keep(&mut thumb, &review);
+        up(&mut thumb);
         assert_eq!(up_to_date(&thumb), Some(1));
         thumb.design = words("THE ROOM");
-        assert_eq!(up_to_date(&thumb), None);
+        assert_eq!(up_to_date(&thumb), None, "changed");
+        up(&mut thumb);
+        make_version(&mut thumb, "me");
+        assert_eq!(up_to_date(&thumb), None, "a version added");
+        up(&mut thumb);
+        assert_eq!(up_to_date(&thumb), Some(2));
+        remove_version(&mut thumb, "V1").expect("removed");
+        assert_eq!(up_to_date(&thumb), None, "a version removed");
+    }
+
+    #[test]
+    fn a_versions_picture_and_comments_stay_its_own_as_versions_come_and_go() {
+        let mut thumb = fresh("t1", "me", "Room", "");
+        let share = |n: i64, version: Option<String>| Share { n, version };
+        keep(
+            &mut thumb,
+            &Review {
+                shares: vec![share(1, None), share(2, None)],
+                ..Review::default()
+            },
+        );
+        let review = |thumb: &Thumbnail| review_of(thumb).expect("a review");
+        assert_eq!(been(&thumb, &review(&thumb), None), vec![1, 2]);
+        let second = make_version(&mut thumb, "me").id;
+        let first = thumb.versions.as_ref().expect("versions")[0].id.clone();
+        let mut now = review(&thumb);
+        assert_eq!(been(&thumb, &now, Some(&first)), vec![1, 2]);
+        assert!(been(&thumb, &now, Some(&second)).is_empty());
+        now.shares.push(share(3, Some(second)));
+        keep(&mut thumb, &now);
+        // Down to the second alone: the first's go with it.
+        remove_version(&mut thumb, "V1").expect("removed");
+        assert_eq!(been(&thumb, &review(&thumb), None), vec![3]);
     }
 
     #[test]

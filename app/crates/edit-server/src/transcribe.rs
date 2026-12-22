@@ -1002,7 +1002,7 @@ async fn relay_request(
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(kind));
     }
     let asked = crate::service::request(
-        app.relay.http(),
+        &app.relay.http(),
         SERVICE,
         method,
         &format!("{}{route}", app.relay.url()),

@@ -51,7 +51,7 @@ async fn google(
         bytes
     });
     let answer = crate::service::request(
-        app.google.http(),
+        &app.google.http(),
         "Google Drive",
         method,
         &url,

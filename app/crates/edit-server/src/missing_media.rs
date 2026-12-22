@@ -10,6 +10,11 @@
 //! works. A note holds only for the copy it was made of, so one put right on another Mac is over here too. Dec 21: a
 //! project's five files gone from the cloud were nowhere on screen, only black clips and an export that failed.
 //!
+//! An export (and a share's) asks the cloud's records first whether the originals it reads are there (`before_export`).
+//! Gone ones are fetched back at once, as if a person had pressed Retry, whether or not the project is open, and the
+//! export waits for them and then starts by itself. Dec 22: one edit's exports kept failing, each rendering until
+//! it reached footage the cloud no longer had.
+//!
 //! A silent drive appears under `unavailable` and is checked again when the page polls. Its files aren't candidates for
 //! a relink. Files gone on without before that answer was taken away (`<home>/footage-gone-without.json`) stay so.
 //!
@@ -319,6 +324,97 @@ pub(crate) fn drive_hold(project: &Project) -> Option<String> {
         })
 }
 
+/// How long an export's look at the cloud's records may take: past it the export goes on as if all were there.
+const LOOK: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Before an export of `edit` (the live edit, or a share's frozen one): the footage it uses that the cloud lost, noted
+/// and fetched back in the background. The ids of what was gone; `edit` takes the live edit's copy of any put back
+/// already as a new file.
+pub(crate) async fn before_export(app: &Arc<App>, edit: &mut Project) -> Vec<String> {
+    let id = edit.id.clone();
+    if !app.cloud.enabled() || !crate::cloud_media::cloud_project(app, &id) {
+        return Vec::new();
+    }
+    let used: HashSet<String> = used_ids(edit).into_iter().map(str::to_owned).collect();
+    let footage: Vec<Media> = crate::cloud_media::footage_by_source(edit)
+        .into_values()
+        .flatten()
+        .filter(|media| used.contains(&media.id))
+        .collect();
+    let gone = tokio::time::timeout(LOOK, crate::refetch::originals_gone(app, footage))
+        .await
+        .unwrap_or_default();
+    let ids: Vec<String> = gone.iter().map(|media| media.id.clone()).collect();
+    let live = take_live(app, edit, &ids).await;
+    let Some(live) = live else {
+        return ids;
+    };
+    let noted = {
+        let (app, id) = (Arc::clone(app), id.clone());
+        tokio::task::spawn_blocking(move || lost_sources(app.store.home(), &id))
+            .await
+            .unwrap_or_default()
+    };
+    // Only what the live edit still has is Edit's to fetch, and a note already there says more.
+    let news: Vec<(Media, Option<String>)> = gone
+        .into_iter()
+        .filter(|media| {
+            media.cloud.as_ref().is_some_and(|cloud| {
+                !noted.contains(&cloud.source)
+                    && live
+                        .media(&media.id)
+                        .is_some_and(|now| now.cloud.as_ref() == Some(cloud))
+            })
+        })
+        .map(|media| (media, Some("Its copy in the cloud is gone.".to_owned())))
+        .collect();
+    if !news.is_empty() {
+        diag::warn(
+            "cloud",
+            &format!(
+                "{id}: {} of the files this export reads are gone from the cloud: fetching them back first",
+                news.len()
+            ),
+        );
+        came_back(app, &id, news).await;
+    }
+    fetch_lost(app, &id, &live, true).await;
+    ids
+}
+
+/// `edit`'s media `ids` read from where the live edit has them now, when they came back as new files; the live edit.
+pub(crate) async fn take_live(
+    app: &Arc<App>,
+    edit: &mut Project,
+    ids: &[String],
+) -> Option<Arc<Project>> {
+    let (worker, id) = (Arc::clone(app), edit.id.clone());
+    let live = tokio::task::spawn_blocking(move || worker.store.get(&id).map(|live| live.project))
+        .await
+        .ok()
+        .flatten()?;
+    for media in edit.media.iter_mut().filter(|one| ids.contains(&one.id)) {
+        if let Some(now) = live.media(&media.id).filter(|now| now.cloud.is_some()) {
+            media.path.clone_from(&now.path);
+            media.cloud.clone_from(&now.cloud);
+            media.origin.clone_from(&now.origin);
+        }
+    }
+    Some(live)
+}
+
+/// What an export says while `count` files it needs are being fetched back.
+pub(crate) fn coming_line(count: usize) -> String {
+    format!(
+        "The export starts once {} downloaded again",
+        if count == 1 {
+            "1 file is".to_owned()
+        } else {
+            format!("{count} files are")
+        }
+    )
+}
+
 /// What an export says while it waits for `names`.
 pub(crate) fn waits_for(names: &[&str]) -> String {
     format!(
@@ -338,6 +434,18 @@ pub fn held(home: &Path, project: &Project) -> Option<String> {
     }
     let names: Vec<&str> = missing.iter().map(|media| media.name.as_str()).collect();
     Some(waits_for(&names))
+}
+
+/// Why an export of `project` waits, as it says it when it's asked for (`held`, or what's being fetched back now).
+pub(crate) fn held_now(app: &App, project: &Project) -> Option<String> {
+    let home = app.store.home();
+    if drive_hold(project).is_none() && crate::archive::back_running(app, &project.id) {
+        let (_, missing) = missing_of(home, project, false);
+        if !missing.is_empty() && missing.iter().all(|media| media.cloud.is_some()) {
+            return Some(coming_line(missing.len()));
+        }
+    }
+    held(home, project)
 }
 
 /// `project` as an export reads it: footage once gone on without plays nothing, each of its pictures an empty card of
@@ -583,11 +691,24 @@ async fn fetch_lost(app: &Arc<App>, id: &str, project: &Arc<Project>, asked: boo
         for media in lost {
             crate::refetch::again(app, id, &media).await;
         }
+    } else {
+        // Not this Mac's to fetch now; another may have put it back.
+        let mut back = Vec::new();
+        for media in lost {
+            if crate::refetch::is_back(app, &media).await {
+                back.push((media, None));
+            }
+        }
+        if !back.is_empty() {
+            came_back(app, id, back).await;
+        }
     }
 }
 
-/// Tries `id`'s missing footage again (`asked`: a person pressed Retry), and later if anything is still missing.
+/// Tries `id`'s missing footage again (`asked`: a person pressed Retry; an export waiting for it asks too), and later if
+/// anything is still missing.
 pub async fn try_again(app: &Arc<App>, id: &str, asked: bool) -> Option<Value> {
+    let asked = asked || crate::cloud_media::recover::waiting(app, id);
     let live = app.store.get(id)?;
     let mut project = (*live.project).clone();
     crate::cloud_media::recover::check(app, &mut project).await;

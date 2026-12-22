@@ -44,6 +44,7 @@ export type {
   Shake,
   Crop,
   Gradient,
+  Lowered,
   Mute,
   WaveformStyle,
   Clip,
@@ -75,6 +76,9 @@ export type SolidClip = Extract<Clip, { type: "solid" }>;
 export type WaveformClip = Extract<Clip, { type: "waveform" }>;
 /** How long a mute fades out and back in, outside its stretch (seconds): a cosine ramp, as edit-core's. */
 export const MUTE_FADE_SECONDS = 0.012;
+/** How long a lowered stretch takes to go down before it and to come back after it (seconds), straight in dB, as edit-core's. */
+export const LOWER_SECONDS = 0.012;
+export const RAISE_SECONDS = 0.06;
 
 export type ClipType = Clip["type"];
 

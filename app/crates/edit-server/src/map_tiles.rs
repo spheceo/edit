@@ -386,7 +386,7 @@ async fn ask_tile(relay: &Relay, path: &str, query: &str, accept: &str) -> Resul
             headers.insert("accept", accept);
         }
         match service::request(
-            relay.http(),
+            &relay.http(),
             crate::relay::SERVICE,
             Method::GET,
             &url,
@@ -499,7 +499,7 @@ async fn shared_root(relay: &Relay, origin: Option<HeaderValue>, query: &str) ->
         reqwest::header::HeaderValue::from_static("application/json"),
     );
     let got = service::request(
-        relay.http(),
+        &relay.http(),
         crate::relay::SERVICE,
         Method::GET,
         &url,

@@ -85,7 +85,7 @@ export function inLanguage(project: Project, code: string): Project {
     }
     if (clip.type === "audio" && entry.media !== undefined && have.has(entry.media)) {
       // Its take from the start, at the speed that fits it; the original's mutes and quiet edges were the English words'.
-      const { mutes: _mutes, room: _room, ...rest } = clip;
+      const { mutes: _mutes, lowered: _lowered, room: _room, ...rest } = clip;
       return { ...rest, media: entry.media, source_in: 0, speed: entry.speed ?? clip.speed };
     }
     // A window's frame drawn with the language's words, an effect's render with them: the same size, in the same place.

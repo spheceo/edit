@@ -1461,9 +1461,9 @@ async fn videos_check(State(app): State<Arc<App>>, headers: HeaderMap, bytes: By
         Ok(body) => body,
         Err(response) => return *response,
     };
-    script::imports::check_videos(&app, &lines_of(&body))
-        .await
-        .map_or_else(said, |checks| ok(json!(checks)))
+    ok(json!(
+        script::imports::check_videos(&app, &lines_of(&body)).await
+    ))
 }
 
 fn lines_of(body: &Value) -> Vec<String> {

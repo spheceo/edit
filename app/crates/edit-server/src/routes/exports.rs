@@ -184,17 +184,10 @@ async fn export_now(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiR
 
 async fn cancel_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let cancelled = app.exports.cancel(&id) || {
-        let key = crate::jobs::key_of("export", &id, "");
-        if app
-            .jobs
-            .get(&key)
-            .is_some_and(|job| job.live() && exports::graphics_wait(&job))
-        {
-            app.jobs.end(&key);
-            true
-        } else {
-            false
-        }
+        let app = Arc::clone(&app);
+        tokio::task::spawn_blocking(move || exports::cancel_waiting(&app, &id))
+            .await
+            .unwrap_or(false)
     };
     Json(json!({ "cancelled": cancelled })).into_response()
 }

@@ -380,7 +380,7 @@ function ManageComputers({ open, onClose }: { open: boolean; onClose: () => void
         <div className="-mx-3 mt-2"><ComputerRows /></div>
         <div className="mt-3 flex items-center justify-between gap-4 text-[12.5px] text-faint">
           <span>A removed computer comes back when Edit opens on it.</span>
-          {account?.admin && <a href={account.accounts + "/admin/fixing"} target="_blank" rel="noopener" className="flex shrink-0 items-center gap-1 text-muted transition-colors hover:text-fg">Sign-ins <ArrowUpRight size={12} /></a>}
+          {account?.admin && <a href={account.accounts + "/computers"} target="_blank" rel="noopener" className="flex shrink-0 items-center gap-1 text-muted transition-colors hover:text-fg">Sign-ins <ArrowUpRight size={12} /></a>}
         </div>
       </div>
     </Modal>

@@ -132,6 +132,7 @@ impl Platform {
             },
         )));
         loops.push(tokio::spawn(watch_wake(Arc::downgrade(app))));
+        loops.push(tokio::spawn(crate::network::watch(Arc::downgrade(app))));
         loops.push(tokio::spawn(keep_awake(Arc::downgrade(app))));
         loops.push(tokio::spawn(clean_cache(Arc::downgrade(app))));
     }
@@ -263,6 +264,7 @@ async fn watch_wake(app: Weak<App>) {
         let now = now_ms();
         let gap = now.saturating_sub(last);
         if gap > crate::jobs::WAKE_GAP_MS {
+            crate::network::renew(&app).await;
             let _ = tokio::time::timeout(Duration::from_secs(120), async {
                 while app.accounts.has_session()
                     && app.accounts.token_left_ms() < crate::accounts::WAKE_RENEW_UNDER_MS

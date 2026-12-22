@@ -760,7 +760,8 @@ export function connectEvents() {
   socket.onopen = () => {
     heardAt = Date.now();
     clearTimeout(downTimer);
-    useConnection.setState({ down: false });
+    // The server says a dead VPN again to each new connection.
+    useConnection.setState({ down: false, vpnDead: false });
     // Back: what couldn't be saved goes now, not at the end of its wait.
     if (useEditor.getState().dirty) scheduleSave(0);
     if (dropped) catchUp();
@@ -864,6 +865,8 @@ export function connectEvents() {
       window.dispatchEvent(new CustomEvent("edit:missing", { detail: event.id }));
     } else if (event.type === "agent") {
       applyAgentEvent(event);
+    } else if (event.type === "network" && selected === null) {
+      useConnection.setState({ vpnDead: event.vpn_dead === true });
     } else if (event.type === "account" && selected === null) {
       // The account as the server has it now: a sign-in that landed, was turned down or ran out, wherever it began.
       useAccount.setState({ account: event.account as Account });

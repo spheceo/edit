@@ -211,7 +211,7 @@ function Header({
           </>
         ) : null}
       </span>
-      <UpdateButton />
+      <UpdateButton size="sm" />
       {idea?.card != null && (
         <a href={idea.card.url} target="_blank" rel="noreferrer" title={place?.list ?? idea.card.list} className={cx("inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] transition-colors hover:bg-white/[0.05] hover:text-white/80", place?.approved ? "text-emerald-200/80" : asked ? "text-amber-200/80" : "text-white/40")}>
           <ExternalLink size={12} strokeWidth={1.9} />

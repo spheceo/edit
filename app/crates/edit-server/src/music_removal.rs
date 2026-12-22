@@ -579,7 +579,7 @@ async fn send_piece(
         let mut headers = app.relay.signed_headers().await?;
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
         let asked = crate::service::request(
-            app.relay.http(),
+            &app.relay.http(),
             "the music removal relay",
             Method::POST,
             &format!("{}/v1/isolate", app.relay.url()),

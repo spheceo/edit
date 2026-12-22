@@ -194,6 +194,11 @@ describe("reviews on D1, through the relay", () => {
     expect((await say(await ideas(SAM, "mutation", "reviews:reply", { noteId: drawn.value.id, text: "On it", author: "Claude" }))).status).toBe("success");
     expect((await say(await ideas(SAM, "mutation", "reviews:resolve", { noteId: drawn.value.id, version: 2, changedRanges: null, fixSummary: "Bigger" }))).status).toBe("success");
     expect((await page()).notes.find((one) => one.id === drawn.value.id)).toMatchObject({ status: "done", doneInVersion: 2 });
+    // The thumbnail's versions its link shows are said on the newest: the page reads just that of them.
+    const pictures = [{ name: "V1", n: 1, was: [1] }];
+    expect((await say(await ideas(SAM, "mutation", "reviews:setMeta", { sourceId: "t-one", version: 1, meta: { pictures: [{ ...pictures[0], more: "x" }, { n: 2 }] } }))).status).toBe("success");
+    expect((await page()).versions).toEqual([expect.objectContaining({ n: 1, meta: { pictures } })]);
+    expect((await ideas(IDA, "mutation", "reviews:setMeta", { sourceId: "t-one", version: 1, meta: { pictures } })).status).toBe(403);
   });
 
   it("a relay with its own accounts site (a rehearsal's) takes its reviewers' notes as theirs, and only its own", async () => {

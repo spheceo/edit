@@ -1534,6 +1534,131 @@ async fn finish_edit_routes_one_sided_speech_and_does_the_house_words() {
     );
 }
 
+/// A quiet recording with a crack and its ringing at each of `shots` (seconds), as 32 kHz mono WAV.
+fn shooting(seconds: u32, shots: &[f64]) -> Vec<u8> {
+    let rate = 32_000_u32;
+    let mut seed = 77_u32;
+    let mut noise = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        f64::from(seed) / f64::from(u32::MAX) * 2.0 - 1.0
+    };
+    let length = seconds * rate;
+    let mut out = Vec::new();
+    out.extend(b"RIFF");
+    out.extend((36 + length * 2).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16_u32.to_le_bytes());
+    out.extend([1, 0, 1, 0]);
+    out.extend(rate.to_le_bytes());
+    out.extend((rate * 2).to_le_bytes());
+    out.extend([2, 0, 16, 0]);
+    out.extend(b"data");
+    out.extend((length * 2).to_le_bytes());
+    for at in 0..length {
+        let time = f64::from(at) / f64::from(rate);
+        let ringing: f64 = shots
+            .iter()
+            .filter(|shot| (0.0..0.5).contains(&(time - **shot)))
+            .map(|shot| (-(time - shot) / 0.06).exp())
+            .sum();
+        let sample = (noise() * (0.003 + 0.9 * ringing)).clamp(-1.0, 1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        out.extend(((sample * 32_000.0) as i16).to_le_bytes());
+    }
+    out
+}
+
+/// finish_edit lowers the gunfire it hears, once; lower_gunfire keep brings a shot back and it stays; and the files of
+/// the edit are untouched.
+#[tokio::test]
+async fn finish_edit_lowers_gunfire_and_leaves_what_is_kept_loud() {
+    if common::ffmpeg().is_none() {
+        eprintln!("skipped: no ffmpeg here");
+        return;
+    }
+    let (home, client) = open();
+    let bodycam = home.path().join("bodycam.wav");
+    let sound = shooting(20, &[5.0, 5.3, 5.6, 9.0, 9.4, 9.8]);
+    std::fs::write(&bodycam, &sound).unwrap();
+    let id = client.new_project("Standoff").await;
+    client
+        .app
+        .store
+        .update(&id, "test", |project| {
+            project.tracks =
+                serde_json::from_value(json!([{ "id": "v1", "kind": "video" }, { "id": "a1", "kind": "audio" }]))
+                    .unwrap();
+            project.media = serde_json::from_value(json!([
+                { "id": "m", "name": "bodycam.wav", "path": bodycam.to_string_lossy(), "kind": "audio", "duration": 20.0, "has_audio": true }
+            ]))
+            .unwrap();
+            project.clips = serde_json::from_value(json!([
+                { "id": "a", "type": "audio", "track": "a1", "start": 0, "duration": 450, "media": "m", "source_in": 4.0, "channel": "both" }
+            ]))
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let call = |name: &'static str, arguments: Value| {
+        let (client, id) = (&client, &id);
+        async move {
+            let asked = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } });
+            let answer = client
+                .post(&format!("/mcp?project={id}&by=edit"), asked)
+                .await
+                .json();
+            serde_json::from_str::<Value>(answer["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap_or_else(|_| panic!("{answer}"))
+        }
+    };
+    let lowered = || {
+        let live = client.app.store.get(&id).unwrap();
+        serde_json::to_value(&*live.project).unwrap()["clips"][0]["lowered"].clone()
+    };
+    let first = call("finish_edit", json!({})).await;
+    assert_eq!(
+        first["gunfire"]["line"], "Lowered 6 gunshots in the footage's sound.",
+        "{first}"
+    );
+    let stretches = lowered();
+    assert_eq!(stretches.as_array().unwrap().len(), 2, "{stretches}");
+    let (from, to) = (
+        stretches[0]["from"].as_f64().unwrap(),
+        stretches[0]["to"].as_f64().unwrap(),
+    );
+    assert!((from - 4.997).abs() < 0.005, "{stretches}");
+    assert!((5.8..6.2).contains(&to), "{stretches}");
+    assert_eq!(stretches[0]["db"], -30.0);
+    let again = call("finish_edit", json!({})).await;
+    assert_eq!(
+        (&again["gunfire"], &again["rev"]),
+        (&Value::Null, &first["rev"])
+    );
+
+    // The last three, 5 s into the timeline, as loud as they were: later passes leave them.
+    let kept = call(
+        "lower_gunfire",
+        json!({ "start": 4.5, "end": 6.0, "keep": true }),
+    )
+    .await;
+    assert_eq!(kept["kept_loud"].as_array().unwrap().len(), 1, "{kept}");
+    assert_eq!(lowered().as_array().unwrap().len(), 1);
+    let after = call("finish_edit", json!({})).await;
+    assert_eq!(after["gunfire"], Value::Null);
+    assert_eq!(lowered().as_array().unwrap().len(), 1);
+    // And pointed at, they're lowered again, by as much as asked.
+    let down = call(
+        "lower_gunfire",
+        json!({ "start": 4.5, "end": 6.0, "db": -18 }),
+    )
+    .await;
+    assert_eq!(down["lowered"][0]["shots"], 3, "{down}");
+    assert_eq!(lowered()[1]["db"], -18.0);
+    assert_eq!(std::fs::read(&bodycam).unwrap(), sound);
+}
+
 /// An agent's turn that changed the edit ends with the house words done and one line said of it; one that changed
 /// nothing is left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

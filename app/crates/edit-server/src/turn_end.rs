@@ -1,6 +1,7 @@
 //! What Edit does to an edit itself when an agent's turn on it ends, one project at a time, in order: its one-sided
 //! speech put in both ears (ears.rs), then, when the turn changed the edit, the house words muted and starred
-//! (house_pass.rs), which the person reads in one line when it did something. `finish_edit` does the same two.
+//! (house_pass.rs) and the gunfire lowered (gunfire_pass.rs), each of which the person reads in one line when it did
+//! something. `finish_edit` does the same three.
 //!
 //! The agent says when a turn starts and ends (agent/mod.rs). A turn that ends while another of the project's chats
 //! is still going leaves the house words to that one's end.
@@ -51,6 +52,11 @@ async fn run(app: &Arc<App>, project: &str) -> Result<bool, String> {
     if let Some(passed) = crate::house_pass::pass(app, project).await? {
         let said = passed.line();
         diag::info("house words", &format!("{project}: {said}"));
+        crate::agent::note(app, project, &said);
+    }
+    if let Some(passed) = crate::gunfire_pass::pass(app, project).await? {
+        let said = passed.line();
+        diag::info("gunfire", &format!("{project}: {said}"));
         crate::agent::note(app, project, &said);
     }
     crate::effects::render::render_soon(app, project);

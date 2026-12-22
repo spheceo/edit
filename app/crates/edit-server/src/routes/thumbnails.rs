@@ -583,17 +583,10 @@ async fn show_version(
     Ok(answer(&thumb, rev))
 }
 
-/// The version being looked at put on the thumbnail's review link, in place of what it showed.
-async fn share(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+/// The thumbnail's versions as they stand put on its review link, in place of what it showed.
+async fn share(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
     guard(&app)?;
-    let body = read_json(request).await.unwrap_or_else(|_| json!({}));
-    let url = review::share(&app, &id, string_of(&body, "version"))
-        .await
-        .map_err(failed)?;
+    let url = review::share(&app, &id).await.map_err(failed)?;
     Ok(Json(json!({ "url": url })).into_response())
 }
 

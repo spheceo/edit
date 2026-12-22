@@ -129,6 +129,13 @@ async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool, desktop: bool
     let mut viewer = app.platform.window.viewer();
     let mut requests = desktop.then(|| app.platform.window.desktop());
     let mut heard = app.store.events.subscribe();
+    // A page that opens while a VPN is dead hears it too (network.rs); the rest is said as it changes.
+    if app.network.vpn_dead() {
+        let text = app.network.event().to_string();
+        if socket.send(Message::Text(text.into())).await.is_err() {
+            return;
+        }
+    }
     let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     loop {
         let text = tokio::select! {

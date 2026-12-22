@@ -2650,6 +2650,36 @@
     "name": "mute_house_words"
   },
   {
+    "description": "Plays the gunfire in the footage's sound and the recordings quieter (30 dB, each shot from its attack until it has rung out, a burst as one stretch), the words around it, the picture and the files as they were. Edit does this by itself after your turn for all it's sure of, so call it only when the person asks: with start and end around a shot they say is still loud, every attack heard there is lowered (or the span itself when none is, so give the shot's own start and end); keep:true brings shots back to how loud they were recorded, in the span or everywhere, and Edit then leaves them. With no span it goes over the whole timeline and also lists may_be_gunfire: sounds like it that Edit isn't sure of and left (how much, 0 to 1), often a helicopter's radio or a door. Lower one of those only when the person or the footage says it's a shot. Returns the stretches lowered or kept_loud (clip, timeline start and end, shots).",
+    "inputSchema": {
+      "properties": {
+        "db": {
+          "description": "How much quieter, in dB below 0 (default -30).",
+          "type": "number"
+        },
+        "end": {
+          "description": "Seconds on the timeline (default: the end).",
+          "type": "number"
+        },
+        "keep": {
+          "description": "Leave the gunfire as loud as it was recorded, now and after later turns. Default false.",
+          "type": "boolean"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        },
+        "start": {
+          "description": "Seconds on the timeline (default 0).",
+          "type": "number"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "lower_gunfire"
+  },
+  {
     "description": "Takes the music out from under the footage's voices, when the team asks or a source has music under its dialogue (paid: $0.12 per minute cleaned, ElevenLabs). Only what the edit plays and isn't cleaned yet is sent. Cuts, timing, subtitles, words and mutes stay as they are; the original sound is kept. Give start and end to clean one span, or neither for the whole edit. Run it again after footage is trimmed longer or added.",
     "inputSchema": {
       "properties": {

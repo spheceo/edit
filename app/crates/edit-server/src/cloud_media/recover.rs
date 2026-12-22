@@ -15,6 +15,40 @@ type Asked = (tokio::time::Instant, Option<String>);
 pub(super) struct Recovery {
     asked: Mutex<HashMap<String, Asked>>,
     received: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// The projects an export or a share waits on, how many wait on each.
+    waiting: Mutex<HashMap<String, usize>>,
+}
+
+/// One export or share waiting on a project's footage, counted out however its wait ends.
+struct Waiting<'a>(&'a App, String);
+
+impl<'a> Waiting<'a> {
+    fn on(app: &'a App, id: &str) -> Self {
+        *state(app)
+            .recover
+            .waiting
+            .lock()
+            .entry(id.to_owned())
+            .or_default() += 1;
+        Self(app, id.to_owned())
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut waiting = state(self.0).recover.waiting.lock();
+        if let Some(count) = waiting.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                waiting.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Whether an export or a share someone asked for waits on `id`'s footage here.
+pub(crate) fn waiting(app: &App, id: &str) -> bool {
+    state(app).recover.waiting.lock().contains_key(id)
 }
 
 fn hash(text: &str) -> String {
@@ -261,6 +295,13 @@ pub(crate) async fn wait(
     cancelled: impl Fn() -> bool,
     mut say: impl FnMut(&str),
 ) -> bool {
+    let _waiting = Waiting::on(app, &edit.id);
+    // The live edit's export looked before it began to wait (exports.rs `prepare`); a share's frozen one looks here.
+    let gone = if follow_live {
+        Vec::new()
+    } else {
+        crate::missing_media::before_export(app, edit).await
+    };
     let mut previous = None;
     while !cancelled() && !state(app).stopping.load(Ordering::Acquire) {
         if follow_live {
@@ -270,6 +311,9 @@ pub(crate) async fn wait(
             edit.clone_from(&live.project);
         }
         let Some(line) = check(app, edit).await else {
+            if !gone.is_empty() {
+                crate::missing_media::take_live(app, edit, &gone).await;
+            }
             return true;
         };
         if previous.as_ref() != Some(&line) {
@@ -359,7 +403,16 @@ pub(crate) async fn check(app: &Arc<App>, edit: &mut Project) -> Option<String> 
     .await
     .ok()?;
     let lost: Vec<&str> = lost.iter().map(|media| media.name.as_str()).collect();
-    let waits = || (!lost.is_empty()).then(|| crate::missing_media::waits_for(&lost));
+    let coming = crate::archive::back_running(app, &edit.id);
+    let waits = || {
+        (!lost.is_empty()).then(|| {
+            if coming {
+                crate::missing_media::coming_line(lost.len())
+            } else {
+                crate::missing_media::waits_for(&lost)
+            }
+        })
+    };
     if files.is_empty() {
         return hold.or_else(waits);
     }

@@ -1315,7 +1315,7 @@ pub(crate) async fn revoice_for(
             speed = 1.0;
         }
         let own = project.clips.iter_mut().find(|own| own.id == placed_id).ok_or("the voice-over changed while the take was spoken")?;
-        if let ClipContent::Audio { media: played, source_in, speed: own_speed, mutes, .. } = &mut own.content {
+        if let ClipContent::Audio { media: played, source_in, speed: own_speed, mutes, lowered, .. } = &mut own.content {
             played.clone_from(&media_id);
             *source_in = 0.0;
             #[allow(clippy::cast_possible_truncation)]
@@ -1323,6 +1323,7 @@ pub(crate) async fn revoice_for(
                 *own_speed = f64::from(speed as f32);
             }
             mutes.clear();
+            lowered.clear();
         }
         if let Some(ScriptBlock::Narration { text: written, .. }) = project
             .script

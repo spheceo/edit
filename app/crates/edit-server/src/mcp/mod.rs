@@ -50,9 +50,10 @@ const READ_ELSEWHERE: [&str; 3] = ["get_edit_context", "get_project", "look_at_e
 
 /// Tools that can outlast an agent's wait for one call (~5 min): one with the same project and arguments runs once
 /// (`once`).
-pub const LONG: [&str; 9] = [
+pub const LONG: [&str; 10] = [
     "build_edit_stage",
     "caption_speakers",
+    "lower_gunfire",
     "mute_house_words",
     "transcribe",
     "add_subtitles",

@@ -2147,6 +2147,92 @@ async fn a_cloud_transport_stream_waits_for_room_before_starting_its_download() 
     assert!(world.lock().unwrap().gets.iter().all(|(k, _)| k != key));
 }
 
+/// Dec 21: nine exports in a row ran for three minutes each into footage a dead VPN kept them from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_of_cloud_footage_waits_for_the_connection_and_starts_by_itself() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("No connection").await;
+    let bytes = std::fs::read(video(home.path(), "original.ts", 1, 18)).unwrap();
+    let size = bytes.len();
+    let key = "edit/excerpts/drive/tape/0-1000.ts";
+    world.lock().unwrap().objects.insert(key.into(), bytes);
+    let path = cloud_media::playback_path(key, client.app.port());
+    change(&client, &id, move |p| {
+        p.settings.width = 320;
+        p.settings.height = 240;
+        p.settings.fps = 30;
+        p.tracks = serde_json::from_value(json!([{"id":"v","kind":"video"}])).unwrap();
+        p.media = vec![media(json!({
+            "id":"m","name":"tape.ts","kind":"video","width":320,"height":240,
+            "duration":1.0,"fps":30,"path":path,
+            "cloud":{"source":"drive:tape","original":key,"size":size}
+        }))];
+        p.clips = serde_json::from_value(json!([
+            {"id":"c","track":"v","type":"video","media":"m","start":0,"duration":15}
+        ]))
+        .unwrap();
+    })
+    .await;
+    // Nothing listens there: the first request that fails is enough for an export to ask before it starts.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    client.app.relay.set_url(&format!("http://{silent}"));
+    client.app.relay.note_unreachable("offline");
+
+    // One already in the line when the connection went: put to wait at once, nothing read or rendered.
+    let project = (*client.app.store.get(&id).unwrap().project).clone();
+    let output = home.path().join("out.mp4");
+    let (app, into) = (Arc::clone(&client.app), output.clone());
+    tokio::task::spawn_blocking(move || {
+        let options = edit_server::exports::options_of(None).unwrap();
+        edit_server::exports::start(&app, project, options, &into, Default::default(), None)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let job = || client.app.jobs.get(&format!("export:{id}"));
+    until("the started export waiting", || {
+        job().is_some_and(|row| row.state == edit_server::jobs::State::Waiting)
+    })
+    .await;
+    assert_eq!(job().unwrap().why.unwrap(), "Waiting for the connection");
+    let route = format!("/api/projects/{id}/export");
+    until_async("it says so", || async {
+        let waiting = client.get(&route).await.json()["export"]["waiting"].clone();
+        waiting == "in line · Waiting for the connection"
+    })
+    .await;
+    let cancel = client.post(&format!("{route}/cancel"), json!({})).await;
+    assert_eq!(cancel.json(), json!({"cancelled":true}));
+    assert!(job().is_none());
+    let shown = client.get(&route).await.json()["export"].clone();
+    assert_eq!(shown["state"], "cancelled", "{shown}");
+
+    // One asked for now is taken, waits, and starts by itself.
+    let asked = client.post(&route, json!({"path":output})).await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.text());
+    until_async("the asked export waiting", || async {
+        client.get(&route).await.json()["export"]["waiting"] == "Waiting for the connection"
+    })
+    .await;
+    assert!(world.lock().unwrap().gets.iter().all(|(k, _)| k != key));
+    assert!(!output.exists());
+    client.app.relay.set_url(&base);
+    assert!(client.app.relay.health(PATIENCE).await.is_some());
+    until_async("the export done", || async {
+        let row = client.get(&route).await.json()["export"].clone();
+        assert_ne!(row["state"], "failed", "{row}");
+        row["state"] == "done"
+    })
+    .await;
+    assert!(output.exists());
+}
+
 /// Transport streams made from Drive excerpts must be local before the
 /// first picture or its linked sound. The proxy and unused source are absent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4955,6 +5041,214 @@ async fn a_drive_copy_uses_the_relay_with_verified_local_fallback() {
                 .any(|(route, body)| route == "mock:objectPut" && body["key"] == key),
             file == "fallback"
         );
+    }
+}
+
+/// Dec 22: an edit's footage was gone from the cloud with nothing saying so, and 17 exports each failed on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_fetches_back_footage_the_cloud_lost_and_then_starts() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let mut config = home.config();
+    config.port = base.rsplit_once(':').unwrap().1.parse().unwrap();
+    let app = edit_server::App::open(&config).unwrap();
+    let client = with_cloud(
+        Client {
+            router: edit_server::http::router(Arc::clone(&app)),
+            token: app.api_token.clone().unwrap(),
+            app,
+        },
+        &base,
+        false,
+    );
+    let app = Arc::clone(&client.app);
+    let id = client.new_project("Lost").await;
+    app.cloud_projects.adopt(&id);
+    let made = tempfile::tempdir().unwrap();
+    let lost = video(made.path(), "lost.mp4", 2, 23);
+    world.lock().unwrap().drive.insert(
+        "LOSTfile00000001".to_owned(),
+        ("lost.mp4".to_owned(), std::fs::read(&lost).unwrap()),
+    );
+    let (m1, source) = cleared_media(
+        &world,
+        app.port(),
+        "m1",
+        &lost,
+        Some("drive:LOSTfile00000001".into()),
+    );
+    world.lock().unwrap().media.get_mut(&source).unwrap()["updatedAt"] =
+        json!(now_ms() - 7 * 3_600_000);
+    let one = m1.clone();
+    change(&client, &id, move |project| {
+        project.settings.width = 320;
+        project.settings.height = 240;
+        project.media.push(one);
+        on_timeline(project, &["m1"]);
+    })
+    .await;
+    // Nobody has it open: Edit wouldn't fetch it by itself.
+    app.cloud_projects.with(&id, |entry| {
+        entry.lock = edit_server::cloud_projects::Lock::Unknown;
+        entry.saved.rev = 1;
+    });
+    assert!(!app.cloud_projects.holds_here(&id));
+
+    let route = format!("/api/projects/{id}/export");
+    let output = home.path().join("out.mp4");
+    let start = client
+        .post(
+            &route,
+            json!({ "path": output, "options": { "format": "h264" } }),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let began = std::time::Instant::now();
+    loop {
+        let row = client.get(&route).await.json()["export"].clone();
+        assert_ne!(row["state"], "failed", "{row}");
+        if row["state"] == "done" {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "{row}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(edit_engine::media::probe(&output).unwrap().duration > 0.9);
+    let original = &m1.cloud.as_ref().unwrap().original;
+    assert_eq!(
+        world.lock().unwrap().objects[original],
+        std::fs::read(&lost).unwrap()
+    );
+    let left = edit_server::missing_media::state(&app, &id, false).unwrap();
+    assert_eq!(left["missing"], json!([]), "{left}");
+}
+
+/// A fetch back dropped because the project was closed here is said, never forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_back_cut_off_by_closing_the_project_is_kept_as_missing() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let id = client.new_project("Closed").await;
+    app.cloud_projects.adopt(&id);
+    let made = tempfile::tempdir().unwrap();
+    let lost = video(made.path(), "lost.mp4", 1, 23);
+    let (m1, source) = cleared_media(
+        &world,
+        app.port(),
+        "m1",
+        &lost,
+        Some("drive:LOSTfile00000001".into()),
+    );
+    change(&client, &id, move |project| {
+        project.media.push(m1);
+        on_timeline(project, &["m1"]);
+    })
+    .await;
+    app.cloud_projects.with(&id, |entry| {
+        entry.lock = edit_server::cloud_projects::Lock::Unknown;
+        entry.saved.rev = 1;
+    });
+    let mut args = serde_json::Map::new();
+    args.insert("media".into(), json!("m1"));
+    args.insert("source".into(), json!(source));
+    let part = refetch::heal_key(&id, &source);
+    let key = app.jobs.begin(
+        refetch::HEAL,
+        &id,
+        args,
+        part.rsplit(':').next().unwrap(),
+        Some("fetching again"),
+    );
+    let job = app.jobs.get(&key).unwrap();
+    let resume = Arc::clone(&refetch::resumers(&app)[refetch::HEAL]);
+    assert!(resume(job).await.is_err());
+    until("its footage said to be missing", || {
+        edit_server::missing_media::state(&app, &id, false).unwrap()["missing"][0]["name"]
+            == "lost.mp4"
+    })
+    .await;
+    // Put back by another Mac meanwhile: crossed off, though it isn't this one's to fetch.
+    let cloud = project_of(&client, &id).unwrap().media[0]
+        .cloud
+        .clone()
+        .unwrap();
+    {
+        let mut world = world.lock().unwrap();
+        let bytes = std::fs::read(&lost).unwrap();
+        world.objects.insert(cloud.original, bytes.clone());
+        world.objects.insert(cloud.proxy.unwrap(), bytes);
+    }
+    edit_server::missing_media::try_again(&app, &id, false).await;
+    let left = edit_server::missing_media::state(&app, &id, false).unwrap();
+    assert_eq!(left["missing"], json!([]), "{left}");
+}
+
+/// Dec 21: recordings already in the cloud under another name were tried again every half hour, for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_drive_recording_in_the_cloud_under_another_name_isnt_sent_again() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let data = b"same footage";
+    for (file, theirs) in [("renamed", &data[..]), ("replaced", b"another version")] {
+        let source = format!("drive:{file}");
+        let there = format!("edit/originals/drive/{file}/{file}.mp4");
+        let path = home.path().join(file);
+        std::fs::write(&path, data).unwrap();
+        {
+            let mut world = world.lock().unwrap();
+            world.objects.insert(there.clone(), theirs.to_vec());
+            world.media.insert(
+                source.clone(),
+                json!({
+                    "source": source, "name": file, "originalKey": there, "originalReady": true,
+                    "proxyReady": false, "size": theirs.len(), "updatedAt": now_ms(),
+                }),
+            );
+        }
+        cloud_media::upload_later(
+            &client.app,
+            cloud_media::Upload {
+                file: path.to_string_lossy().into_owned(),
+                source: source.clone(),
+                size: data.len() as u64,
+                duration: 1.,
+                original_key: format!("edit/originals/drive/{file}/Footage.mp4"),
+                upload_original: true,
+                proxy: None,
+                local: None,
+                remove_after: None,
+                name: Some("Footage.mp4".into()),
+            },
+        );
+        let uploads = || {
+            client
+                .app
+                .jobs
+                .list()
+                .into_iter()
+                .filter(|job| job.kind == "upload")
+                .collect::<Vec<_>>()
+        };
+        until("its upload is over", || uploads().is_empty()).await;
+        let world = world.lock().unwrap();
+        assert_eq!(world.objects[&there], theirs);
+        assert_eq!(world.media[&source]["originalKey"], there);
+        assert!(!world
+            .calls
+            .iter()
+            .any(|(route, _)| route == "jobs/drive" || route == "mock:objectPut"));
     }
 }
 

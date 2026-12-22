@@ -57,7 +57,9 @@ type RefusedHook = Box<dyn Fn(&str, u16) + Send + Sync>;
 /// This server's relay.
 pub struct Relay {
     pub accounts: Arc<Accounts>,
-    http: reqwest::Client,
+    pub(crate) line: crate::network::Line,
+    /// Asks on a connection of its own each time: while nothing answers, a kept one may be what's dead.
+    alone: reqwest::Client,
     base: RwLock<String>,
     reach: Mutex<Reach>,
     pub(crate) outages: crate::outages::Outages,
@@ -130,13 +132,14 @@ fn sign_in_unchecked(answer: &Answer) -> bool {
 
 impl Relay {
     pub fn new(accounts: Arc<Accounts>) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
+        let alone = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
             .build()
             .unwrap_or_default();
         Self {
             accounts,
-            http,
+            line: crate::network::Line::new(),
+            alone,
             base: RwLock::new(base_from_env()),
             reach: Mutex::new(Reach::default()),
             outages: crate::outages::Outages::default(),
@@ -172,8 +175,8 @@ impl Relay {
     }
 
     /// The HTTP client relay calls share (cloud.rs's presigned requests use their own).
-    pub fn http(&self) -> &reqwest::Client {
-        &self.http
+    pub fn http(&self) -> reqwest::Client {
+        self.line.client()
     }
 
     pub fn reach(&self) -> Reach {
@@ -226,8 +229,14 @@ impl Relay {
     /// The relay's `/health` (no sign-in needed), within `timeout`; `None` when it can't be reached.
     pub async fn health(&self, timeout: Duration) -> Option<Health> {
         let url = format!("{}/health", self.url());
+        let down = self.outages.down(crate::outages::Destination::Relay);
+        let client = if down {
+            self.alone.clone()
+        } else {
+            self.http()
+        };
         match service::request(
-            &self.http,
+            &client,
             SERVICE,
             Method::GET,
             &url,
@@ -320,7 +329,7 @@ impl Relay {
                 body.to_string().into_bytes()
             });
             let asked = service::request(
-                &self.http,
+                &self.http(),
                 SERVICE,
                 method.clone(),
                 &format!("{base}{route}"),

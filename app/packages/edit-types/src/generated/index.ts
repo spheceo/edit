@@ -31,6 +31,7 @@ export type * from "./Language";
 export type * from "./Leader";
 export type * from "./LeaderAttach";
 export type * from "./LibraryKind";
+export type * from "./Lowered";
 export type * from "./Marker";
 export type * from "./Media";
 export type * from "./MediaKind";

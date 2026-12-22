@@ -193,7 +193,7 @@ async fn ask(
     let mut headers = app.relay.signed_headers().await?;
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     crate::service::request(
-        app.relay.http(),
+        &app.relay.http(),
         "the voices relay",
         method,
         &format!("{}{route}", app.relay.url()),

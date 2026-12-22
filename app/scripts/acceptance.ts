@@ -125,6 +125,8 @@ async function startServer(): Promise<boolean> {
     return false;
   }
   check("edit --version", true, said);
+  // Gone first: a writer goes over the last run's without emptying it, and nativeChecks reads from where that ended.
+  rmSync(join(OUT, "server.log"), { force: true });
   const log = Bun.file(join(OUT, "server.log")).writer();
   const server = (running.server = Bun.spawn([...serverCommand, "serve", "--home", home, "--port", String(PORT)], { env: serverEnv, stdout: "pipe", stderr: "pipe" }));
   for (const stream of [server.stdout, server.stderr] as ReadableStream<Uint8Array>[]) {

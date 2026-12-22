@@ -1115,6 +1115,21 @@ fn hardware_video(
     } else {
         30.0
     };
+    // FFmpeg turns a phone's video upright only for frames it decodes to memory: these stay on the GPU, so it's
+    // turned here (without it, a portrait clip's preview was sideways and squashed while its export was upright).
+    let turned = match crate::probe::info(source)
+        .ok()?
+        .first(crate::probe::Kind::Video)?
+        .rotation
+        .unwrap_or(0)
+        .rem_euclid(360)
+    {
+        0 => "",
+        90 => "transpose_vt=dir=cclock,",
+        180 => "transpose_vt=dir=reversal,",
+        270 => "transpose_vt=dir=clock,",
+        _ => return None,
+    };
     let gop = (fps / 2.0).round().max(1.0).to_string();
     let rate = format!("{}k", bitrate / 1000);
     let ceiling = format!("{}k", bitrate * 5 / 4 / 1000);
@@ -1146,7 +1161,7 @@ fn hardware_video(
         .args([
             "-vf",
             &format!(
-                "scale_vt=w={width}:h={height}:color_matrix=bt709:color_primaries=bt709:color_transfer=bt709"
+                "{turned}scale_vt=w={width}:h={height}:color_matrix=bt709:color_primaries=bt709:color_transfer=bt709"
             ),
             "-fps_mode",
             "cfr",
@@ -1176,8 +1191,6 @@ fn hardware_video(
         })
         .args(["-movflags", "+faststart"])
         .arg(partial);
-    // A rotated phone video: FFmpeg turns it on the GPU, or fails and the
-    // other paths do it.
     let mut watch = FrameWatch::new(HARDWARE_FRAME_WAIT);
     match run_watched(&mut command, pause, Some(&mut watch), |_| {}) {
         Ok(_) => Some(true),
@@ -1541,6 +1554,102 @@ mod background_tests {
             run_background(Command::new("sh").args(["-c", "echo first >&2; echo why >&2; exit 3"]))
                 .unwrap_err();
         assert_eq!(error, "why");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod hardware_tests {
+    use super::*;
+
+    /// Each corner its own grey, so a picture turned the wrong way (or not at all) can't pass.
+    #[test]
+    fn a_turned_phone_video_is_upright_in_its_hardware_preview() {
+        let dir = std::env::temp_dir().join(format!("edit-turned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = |args: &[&str]| {
+            let out = crate::util::ffmpeg_command()
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let source = dir.join("0.mp4");
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=gray:size=640x360:rate=30:duration=0.5,format=yuv420p,\
+             geq=lum='40+50*gte(X,W/2)+100*gte(Y,H/2)':cb=128:cr=128",
+            "-c:v",
+            "libx264",
+            source.to_str().unwrap(),
+        ]);
+        let grey = |path: &Path| {
+            ffmpeg(&[
+                "-i",
+                path.to_str().unwrap(),
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "gray",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+        };
+        for (turn, size) in [
+            ("0", (640, 360)),
+            ("90", (360, 640)),
+            ("-90", (360, 640)),
+            ("180", (640, 360)),
+        ] {
+            let turned = dir.join(format!("turned{turn}.mp4"));
+            ffmpeg(&[
+                "-display_rotation",
+                turn,
+                "-i",
+                source.to_str().unwrap(),
+                "-c",
+                "copy",
+                turned.to_str().unwrap(),
+            ]);
+            let info = probe(&turned).unwrap();
+            assert_eq!((info.width, info.height), size, "{turn}");
+            let made = dir.join(format!("made{turn}.mp4"));
+            let done = hardware_video(
+                &turned,
+                &info,
+                (640, 640),
+                2_000_000,
+                false,
+                &made,
+                Pause::Never,
+            );
+            if turn == "0" && done != Some(true) {
+                // A Mac without the hardware encoder (a virtual one): the other paths make its previews.
+                break;
+            }
+            assert_eq!(done, Some(true), "{turn}");
+            let shown = probe(&made).unwrap();
+            assert_eq!((shown.width, shown.height), size, "{turn}");
+            let (a, b) = (grey(&turned), grey(&made));
+            assert_eq!(a.len(), b.len(), "{turn}");
+            let delta = a
+                .iter()
+                .zip(&b)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum::<u64>() as f64
+                / a.len() as f64;
+            assert!(delta < 6.0, "turned {turn}: {delta} off");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

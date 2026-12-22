@@ -1283,6 +1283,7 @@ async fn a_shared_thumbnails_review_comes_back_as_comments_claude_answers() {
     edit.script(
         &json!([
             ["comments", {}],
+            ["change_layers", { "changes": [{ "id": "l", "size": 200 }] }],
             ["reply_to_comment", { "comment": "#1", "text": "As big as fits, see /home/me/x.png" }],
             ["settle_comment", { "comment": "#1", "note": "Bigger words" }],
         ]),
@@ -1321,9 +1322,15 @@ async fn a_shared_thumbnails_review_comes_back_as_comments_claude_answers() {
     let replies = asked("reviews:reply");
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert!(replies[0].contains("[path removed]"), "{replies:?}");
-    // Not done there until it's shared again.
+    // Not done there until the link is updated to show it.
     assert!(asked("reviews:resolve").is_empty());
+    assert_eq!(
+        done["thumb"]["review"]["design"]["layers"][0]["text"],
+        "ROOM"
+    );
     edit.post(&share, json!({})).await;
+    let now = edit.get(&page).await;
+    assert_eq!(now["thumb"]["review"]["design"], now["thumb"]["design"]);
     let began = Instant::now();
     while asked("reviews:resolve").is_empty() {
         assert!(began.elapsed() < PATIENCE, "never marked done");

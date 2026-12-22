@@ -530,7 +530,7 @@ function Header({ thumb, running, link, behind, onLink, onTitle, onDownload }: {
         </Button>
       </div>
       <UpdateLink disabled={empty} link={link} behind={behind} onLink={onLink} />
-      <UpdateButton />
+      <UpdateButton size="sm" />
       <div className="ml-1.5 flex">
         <AppMenu />
       </div>

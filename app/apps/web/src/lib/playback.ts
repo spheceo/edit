@@ -1409,6 +1409,35 @@ class Preview {
     });
   }
 
+  /**
+   * The out point set, moved or cleared while the window plays, told to it at once, so this play ends there and on that
+   * frame. The marks alone, onto the edit it has: whatever else changed goes when the play stops (`syncNative`).
+   */
+  private syncMarks() {
+    const has = this.nativeHas, project = this.project;
+    if (has === null || project === null || (has.project.mark_out ?? null) === (project.mark_out ?? null)) return;
+    if (this.nativeSending || has.project.id !== project.id || has.revision !== this.nativeAccepted) return;
+    const marked: Project = { ...has.project };
+    for (const mark of ["mark_in", "mark_out"] as const) {
+      if (project[mark] == null) delete marked[mark]; else marked[mark] = project[mark];
+    }
+    const revision = ++this.nativeRevision;
+    this.nativeSending = true;
+    this.nativeStats.patches++;
+    nativePreview.patch(has.revision, revision, JSON.stringify(patches.diff(has.project, marked))).then((accepted) => {
+      this.nativeSending = false;
+      this.nativeAccepted = accepted;
+      if (this.nativeHas === has) this.nativeHas = { ...has, project: marked, revision: accepted };
+      if (this.nativeStale) this.invalidate();
+    }, () => {
+      // Out of step: the whole edit once the play stops.
+      this.nativeSending = false;
+      this.nativeHas = null;
+      this.nativeStale = true;
+      this.invalidate();
+    });
+  }
+
   /** The playhead's frame drawn by the window; one at a time, the newest asked for next. */
   private drawNative() {
     if (!this.project || this.error) return;
@@ -1530,6 +1559,7 @@ class Preview {
     const tick = () => {
       this.loop = 0;
       if (!playhead.playing || generation !== this.nativePlay || !this.native) return;
+      this.syncMarks();
       // The window not answering where it is (its thread stuck in a read): the spinner, until it says.
       if (this.nativePolling && performance.now() - this.nativeAskedAt > STALL_MS) this.setBuffering(true, true);
       if (!this.nativePolling) {
@@ -2299,10 +2329,12 @@ class Preview {
       // The window stops its clock (and lets go of a hold); where it rested is the playhead (it's told after, a frame
       // at most from the last position).
       const generation = ++this.nativePlay;
+      const jumps = this.seekSerial;
       const paused = nativePreview.pause();
       this.nativeQuiet = paused.catch(() => null);
       paused.then((at) => {
-        if (at === null || playhead.playing || generation !== this.nativePlay || !this.native) return;
+        // Jumped since (a comment opened, a step to the next frame): where that landed, not where the play was.
+        if (at === null || playhead.playing || generation !== this.nativePlay || jumps !== this.seekSerial || !this.native) return;
         if (playhead.frame !== at) { playhead.frame = at; playhead.emit(); }
         this.invalidate();
       }, () => {});

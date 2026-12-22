@@ -349,7 +349,7 @@ struct Reading {
 
 /// What's playing: the clock's sound starts at the speaker's count
 /// `played_at_start` (ahead of what it has played, after a change of speed:
-/// the sound kept comes first), and it stops at frame `until`.
+/// the sound kept comes first), and it stops before frame `until`.
 struct Playing {
     clock: Clock,
     until: i64,
@@ -362,6 +362,8 @@ struct Playing {
 struct Mixer {
     from: f64,
     rate: f64,
+    /// The timeline frame its sound ends at: a play can't go on past it.
+    until: i64,
     cancel: Arc<AtomicBool>,
 }
 
@@ -825,6 +827,7 @@ impl Player {
     /// picture is the new edit's, the sound catches up at the next play, not
     /// kept armed through a pause).
     fn changed(&mut self) {
+        self.stop_where_it_says();
         self.invalidate_picture();
         self.warmed_from = None;
         let _ = self.pictures.send(PictureWork::Forget);
@@ -1301,7 +1304,7 @@ impl Player {
             self.read_before = None;
             self.reading = self.read_ahead(frame, frame, HELD_READERS);
         }
-        self.arm(frame as f64 / fps, until);
+        self.arm(frame as f64 / fps);
         self.warmed_from = None;
         self.warm_ahead(frame, false);
         let drawn = self.draw(frame);
@@ -1417,13 +1420,36 @@ impl Player {
     // ----------------------------------------------------------------------
     // Playing
 
-    /// Where the clock stops for a play from `from`: the out point when the
-    /// play starts before it, else the edit's end (as the page's tick did).
+    /// Where the clock stops for a play from `from` (`stops_at`).
     fn until(project: &Project, from: i64) -> i64 {
-        let duration = project.duration();
-        match project.mark_out {
-            Some(out) if from < out && out < duration => out,
-            _ => duration,
+        stops_at(project.duration(), project.mark_out, from, None)
+    }
+
+    /// The edit changed while it plays: the play stops where it says now (an out point set, moved or cleared, a cut
+    /// made shorter), and no later than the sound being mixed goes, as past that the clock would have nothing to run on.
+    fn stop_where_it_says(&mut self) {
+        let now = self.clock_frame();
+        let mixed = [
+            self.sound.mixer.as_ref(),
+            self.sound.change.as_ref().map(|change| &change.mixer),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|mixer| mixer.until)
+        .min();
+        let (Some(playing), Some(project)) = (self.playing.as_mut(), self.project.as_ref()) else {
+            return;
+        };
+        let until = stops_at(
+            project.duration(),
+            project.mark_out,
+            now,
+            Some(playing.until),
+        );
+        let until = until.min(mixed.unwrap_or(i64::MAX));
+        if until != playing.until {
+            trace(|| format!("playing at {now}: stops at {until}, not {}", playing.until));
+            playing.until = until;
         }
     }
 
@@ -1451,7 +1477,7 @@ impl Player {
             self.read_before = None;
             self.reading = self.read_ahead(frame, frame, PLAYING_READERS);
         }
-        let from = self.arm(from, until);
+        let from = self.arm(from);
         let played_at_start = self
             .sound
             .feed
@@ -1556,8 +1582,7 @@ impl Player {
             // Changed and changed back before the first reached the speaker: what's playing is right.
             return;
         }
-        let (clock, played_at_start, until) =
-            (playing.clock, playing.played_at_start, playing.until);
+        let (clock, played_at_start) = (playing.clock, playing.played_at_start);
         let Some(feed) = self.sound.feed.clone() else {
             // No speaker: the clock is the wall's, and goes on from here at the new speed.
             let from = clock.at(self
@@ -1583,7 +1608,7 @@ impl Player {
             landed: Arc::clone(&landed),
         };
         let from = joining.timeline(feed.speaker.state().played);
-        if let Some(mixer) = self.mix(feed, Start::Joining(joining), from, until) {
+        if let Some(mixer) = self.mix(feed, Start::Joining(joining), from) {
             self.sound.change = Some(Change { mixer, landed });
         }
         trace(|| format!("speed {rate}× while playing, its sound mixed from {from:.3} s"));
@@ -1805,15 +1830,15 @@ impl Player {
             return;
         };
         if frame < until {
-            self.arm(frame as f64 / fps, until);
+            self.arm(frame as f64 / fps);
         }
         self.warm_ahead(frame, false);
     }
 
-    /// Has the sound mixed from `from` seconds of the timeline to frame
-    /// `until` into the speaker, unless a mixer is there (within a frame)
-    /// already; where the sound is armed from.
-    fn arm(&mut self, from: f64, until: i64) -> f64 {
+    /// Has the sound mixed from `from` seconds of the timeline into the
+    /// speaker, unless a mixer is there (within a frame) already; where the
+    /// sound is armed from.
+    fn arm(&mut self, from: f64) -> f64 {
         let Some(project) = &self.project else {
             return from;
         };
@@ -1872,14 +1897,16 @@ impl Player {
         };
         self.sound.disarm();
         let generation = feed.flush();
-        self.sound.mixer = self.mix(feed, Start::Flushed(generation), from, until);
+        self.sound.mixer = self.mix(feed, Start::Flushed(generation), from);
         from
     }
 
-    /// Starts a mixer: the timeline from `from` seconds to frame `until` at
-    /// the player's speed, into the speaker as `start` says.
-    fn mix(&self, feed: Arc<Feed>, start: Start, from: f64, until: i64) -> Option<Mixer> {
+    /// Starts a mixer: the timeline from `from` seconds to the edit's end
+    /// (not the out point, which can go while it plays) at the player's
+    /// speed, into the speaker as `start` says.
+    fn mix(&self, feed: Arc<Feed>, start: Start, from: f64) -> Option<Mixer> {
         let project = self.project.as_ref()?;
+        let until = project.duration();
         // What the mixer before it couldn't read is its own trouble.
         feed.problem.lock().take();
         let (fps, rate) = (project.fps(), self.rate);
@@ -1915,7 +1942,12 @@ impl Player {
                 mix_into(&feed, start, parts, (from, total), rate, &stop);
             });
         trace(|| format!("sound armed from {from:.3} s at {rate}×, {count} parts, {seconds:.1} s"));
-        Some(Mixer { from, rate, cancel })
+        Some(Mixer {
+            from,
+            rate,
+            until,
+            cancel,
+        })
     }
 }
 
@@ -2134,6 +2166,16 @@ fn decoded_for(decoded: (u32, u32), layer: (u32, u32), playing: bool) -> ((u32, 
     }
 }
 
+/// The frame a play now at `now` stops before, in an edit `duration` long with its out point at `out` (the last frame
+/// in): just past the out point when it's ahead, else the edit's end. `was`: where it was to stop, so an edit made in
+/// the out point's own frame doesn't let the play past it.
+fn stops_at(duration: i64, out: Option<i64>, now: i64, was: Option<i64>) -> i64 {
+    match out.map(|out| out + 1) {
+        Some(end) if end < duration && (now + 1 < end || was == Some(end)) => end,
+        _ => duration,
+    }
+}
+
 /// Where the playhead is: the clock's position playing, else the frame it was last put on, whether or not its picture
 /// has come. Read off the picture, a play that had just ended said frame 0 until its last picture was decoded, and the
 /// page paused at the start.
@@ -2143,7 +2185,7 @@ fn resting_at(clock: Option<f64>, at: Option<i64>, drawn: Option<i64>) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{decoded_for, resting_at, speaker_dead, SPEAKER_DEAD};
+    use super::{decoded_for, resting_at, speaker_dead, stops_at, SPEAKER_DEAD};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -2160,6 +2202,26 @@ mod tests {
         assert!(speaker_dead(Some(still), 900, later(500) + SPEAKER_DEAD, || false).is_none());
         // Nothing played for long, but the engine runs (a play held, short of sound): never taken for dead.
         assert!(speaker_dead(Some(still), 900, later(9000), || true).is_some());
+    }
+
+    #[test]
+    fn a_play_stops_on_the_out_point_set_before_it_or_while_it_plays() {
+        // Set before the play: its last frame is the out point itself, as the page's player stops and as it exports.
+        assert_eq!(stops_at(300, Some(89), 0, None), 90);
+        assert_eq!(stops_at(300, None, 0, None), 300);
+        // Set while it plays, ahead of the playhead; behind it, the play goes on.
+        assert_eq!(stops_at(300, Some(89), 60, Some(300)), 90);
+        assert_eq!(stops_at(300, Some(89), 120, Some(300)), 300);
+        // Moved, then cleared.
+        assert_eq!(stops_at(300, Some(120), 60, Some(90)), 121);
+        assert_eq!(stops_at(300, None, 60, Some(90)), 300);
+        // Another change made while its last frame shows: it still stops there.
+        assert_eq!(stops_at(300, Some(89), 89, Some(90)), 90);
+        // Played on from the out point itself: to the end.
+        assert_eq!(stops_at(300, Some(89), 89, None), 300);
+        // On or past the edit's last frame it's the edit's end.
+        assert_eq!(stops_at(300, Some(299), 0, None), 300);
+        assert_eq!(stops_at(300, Some(500), 0, None), 300);
     }
 
     #[test]

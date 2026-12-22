@@ -875,6 +875,49 @@ describe("preview seeks and lifetime", () => {
     expect(line!.message).toMatch(/^preview: played 2\.5 s from 0:00 in the window: 75 frames shown, 0 passed over/);
   });
 
+  it("tells the playing window of an out point set, moved or cleared at once, the marks alone, and of the rest of the edit when the play stops", async () => {
+    const { produce } = await import("immer");
+    const sent = await inWindow();
+    const patchAt = (at: number) => JSON.parse(String(sent("preview_patch")[at]!.patch));
+    let p = fixture();
+    preview.setProject(p, {}); await settle(); draw(); await settle();
+    preview.play(); await settle(); draw(); await settle();
+    expect(sent("preview_patch")).toHaveLength(0);
+    // A clip moved while it plays waits; the out point set after it doesn't.
+    p = produce(p, (draft) => { draft.clips[0].start = 5; });
+    preview.setProject(p, {}); draw(); await settle();
+    expect(sent("preview_patch")).toHaveLength(0);
+    p = produce(p, (draft) => { draft.mark_out = 40; });
+    preview.setProject(p, {}); draw(); await settle(); draw(); await settle();
+    expect(sent("preview_patch")).toHaveLength(1);
+    expect(sent("preview_patch")[0]).toMatchObject({ base: 1, revision: 2 });
+    expect(JSON.stringify(patchAt(0))).toContain('"mark_out":40');
+    expect(patchAt(0).lists?.clips?.put ?? []).toEqual([]);
+    p = produce(p, (draft) => { delete draft.mark_out; });
+    preview.setProject(p, {}); draw(); await settle(); draw(); await settle();
+    expect(sent("preview_patch")).toHaveLength(2);
+    expect(playhead.playing).toBe(true);
+    expect(sent("preview_play")).toHaveLength(1);
+    preview.pause(); await settle(); draw(); await settle(); draw(); await settle();
+    expect(sent("preview_patch")).toHaveLength(3);
+    expect(patchAt(2).lists.clips.put).toEqual([JSON.parse(JSON.stringify(p.clips[0]))]);
+    expect(sent("preview_project")).toHaveLength(1);
+  });
+
+  it("a jump right after a pause lands where it was asked, not where the window's play stopped (a comment opened while it plays)", async () => {
+    await inWindow();
+    preview.setProject(fixture(), {}); await settle(); draw(); await settle();
+    preview.play(); await settle();
+    windowClock.frame = 20; draw(); await settle();
+    preview.pause(); preview.seek(50); await settle(); draw(); await settle();
+    expect(playhead.frame).toBe(50);
+    // A pause alone rests where the window stopped.
+    preview.play(); await settle();
+    windowClock.frame = 57; draw(); await settle(); windowClock.frame = 58;
+    preview.pause(); await settle();
+    expect(playhead.frame).toBe(58);
+  });
+
   it("plays at 2× on the window's clock: the window is told the speed before it plays, and at once when it changes mid-play", async () => {
     const calls: string[] = [];
     const sent = await inWindow((command) => { calls.push(command); return null; });

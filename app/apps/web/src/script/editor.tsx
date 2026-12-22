@@ -3,6 +3,7 @@ import { mayAskForFootage } from "@edit/types/footage_ask";
 import { scriptBuilt } from "@edit/types/models";
 import { chatDraftKey, useChatDraft } from "./agent";
 import { AgentChat, Empty, ResetAsk, type ChatTimes } from "../components/AgentPanel";
+import { ChannelLogo } from "../components/Channels";
 import { ChatDock } from "../components/ChatDock";
 import { useUntaughtLane } from "../components/Untaught";
 import { addQuote, inlineQuote, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
@@ -11,7 +12,6 @@ import { bringScriptFootage, buildStatus, completeTranscription, correctWord, ed
 import type { ChatFile } from "../lib/chatFiles";
 import { navigate } from "../lib/route";
 import { breathe, clock, insertAt, isCutIn, keptMs, markedQuote, missingFootage, purposes, splitClip } from "./clips";
-import { Avatar } from "./avatar";
 import { StatusChips } from "../components/MemoryChip";
 import { ComingCloud } from "../components/FootageReady";
 import { MissingCloud } from "../components/MissingCloud";
@@ -676,7 +676,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
           <span>Scripts</span>
           <span>/</span>
           <h1>{script.title}</h1>
-          <Avatar creator={script.createdBy} size={24} />
+          <ChannelLogo channel={script.channel} />
           {saving && <span className={saving === "saved" ? "save-state ok" : "save-state"}>{saving === "saved" ? "Saved" : "Saving…"}</span>}
         </div>
         <div className="top-actions">

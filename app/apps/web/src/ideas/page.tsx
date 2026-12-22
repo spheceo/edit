@@ -16,7 +16,7 @@ import { ChatDock } from "../components/ChatDock";
 import { picturesOnly, postFile } from "../lib/chatFiles";
 import { keepTile, shrink } from "../lib/tiles";
 import { AppMenu } from "../components/AppMenu";
-import { StartedBy } from "../components/StartedBy";
+import { ChannelLogo } from "../components/Channels";
 import { UpdateButton } from "../components/UpdateButton";
 import { toggleMenu } from "../components/ContextMenu";
 import { Button, ConfirmDialog, cx, DialogActions, DialogTitle, IconButton, Modal, Pulse } from "../components/ui";
@@ -197,6 +197,7 @@ function Header({
         <ArrowLeft size={15} strokeWidth={1.9} />
         Ideas
       </button>
+      <ChannelLogo channel={idea?.channel} />
       <span className="ml-auto flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/25">
         {saving === "saving" ? (
           <>
@@ -211,7 +212,6 @@ function Header({
         ) : null}
       </span>
       <UpdateButton />
-      {idea !== null && <StartedBy by={{ sub: idea.createdBy, name: idea.createdBy }} size={24} title={`Started by ${idea.createdBy}`} className="hidden sm:inline-grid" />}
       {idea?.card != null && (
         <a href={idea.card.url} target="_blank" rel="noreferrer" title={place?.list ?? idea.card.list} className={cx("inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] transition-colors hover:bg-white/[0.05] hover:text-white/80", place?.approved ? "text-emerald-200/80" : asked ? "text-amber-200/80" : "text-white/40")}>
           <ExternalLink size={12} strokeWidth={1.9} />

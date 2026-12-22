@@ -15,6 +15,7 @@ import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
 import { ChatDock } from "../components/ChatDock";
 import { attachFiles, picturesOnly, type Uploader } from "../lib/chatFiles";
 import { AppMenu } from "../components/AppMenu";
+import { ChannelLogo } from "../components/Channels";
 import { UpdateButton } from "../components/UpdateButton";
 import { openMenu, toggleMenu, type MenuItem } from "../components/ContextMenu";
 import { Draft, Pin, PIN_CURSOR } from "../components/CommentPins";
@@ -498,6 +499,7 @@ function Header({ thumb, running, onShare, onTitle, onDownload }: { thumb: Thumb
         className="h-8 min-w-0 shrink rounded-md bg-transparent px-2 text-[14px] font-semibold text-fg outline-none transition-colors placeholder:text-faint hover:bg-hover focus:bg-active"
         style={{ width: titleWidth, maxWidth: "38vw" }}
       />
+      <ChannelLogo channel={thumb?.channel} />
       <div className="flex-1" />
       {thumb !== null && <OpenArtCredits running={running} />}
       <ShareLink disabled={empty} onShare={onShare} />

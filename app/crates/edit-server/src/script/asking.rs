@@ -76,7 +76,7 @@ pub struct Trouble {
 }
 
 impl Trouble {
-    pub(super) fn new(said: impl Into<String>) -> Self {
+    fn new(said: impl Into<String>) -> Self {
         Self {
             said: said.into(),
             again: false,
@@ -273,7 +273,7 @@ pub async fn ask(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
             Ok(answer) => return Ok(answer),
             Err(trouble) => trouble,
         };
-        if trouble.overthought && super::trial::Trial::of(app, &job.id).is_none() {
+        if trouble.overthought {
             if let Some(lower) = lower_effort(&turn.effort) {
                 diag::warn(
                     "script",
@@ -409,10 +409,6 @@ async fn ask_now(
                 .to_string(),
         );
     }
-    let budget = super::trial::Trial::of(app, &job.id)
-        .map(|trial| super::trial::Budget::reserve(&trial, &turn.label))
-        .transpose()?;
-    options.max_budget_usd = budget.as_ref().map(|budget| budget.cap);
     let message = claude::user_message(&turn.prompt, &[]);
     let stage = format!(
         "{}: {} model={} effort={} attempt={attempt} plan_wait_s={:.3} memory_wait_s={:.3}",
@@ -498,9 +494,6 @@ async fn ask_now(
         .unwrap_or(total)
     };
     let cost_usd = reported.map_or_else(|| "?".to_owned(), |_| format!("{cost:.4}"));
-    if let (Some(budget), Some(_)) = (budget, reported) {
-        budget.settle(cost).map_err(Trouble::new)?;
-    }
     let metrics = format!(
         "{} cost_usd={cost_usd}; {}",
         calls.summary(&result),

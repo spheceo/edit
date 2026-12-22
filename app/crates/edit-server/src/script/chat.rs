@@ -164,10 +164,7 @@ pub fn clear(dir: &Path) {
 
 /// The recent conversation, as context for Claude.
 pub fn recent(dir: &Path) -> String {
-    recent_from(&read(dir))
-}
-
-pub(super) fn recent_from(turns: &[Value]) -> String {
+    let turns = read(dir);
     turns
         .get(turns.len().saturating_sub(SENT)..)
         .unwrap_or(&[])

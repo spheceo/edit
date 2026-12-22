@@ -26,12 +26,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::jobs::{Job, Outcome};
 use super::{
-    archive, asking, audit, build, chat, edits, fixing, media, missing, naming, ready, research,
-    reuse, reviews, revise, stamp, store, styles, tidy, turn_tools, versions,
+    archive, audit, build, chat, edits, fixing, media, missing, naming, ready, research, reuse,
+    reviews, revise, stamp, store, styles, tidy, turn_tools, versions,
 };
 use crate::mcp::scoped::Server;
 use crate::{channels, diag, lanes, App};
@@ -387,13 +387,15 @@ async fn evidence_of(
     Ok(found)
 }
 
-async fn prepare_brief(
+/// Claude plans the whole script and the timeline is replaced with it. The script is read again afterwards, so an edit
+/// made during the build to anything but the timeline stays.
+async fn build_once(
     app: &Arc<App>,
     job: &Job,
     data: &Path,
     dir: &Path,
     asked: &Message,
-) -> Result<(build::Brief, String), String> {
+) -> Outcome {
     let note = asked.text.as_str();
     build::check_note(note, true).map_err(|error| failed(job, dir, error, None))?;
     lanes::refresh(app).await;
@@ -436,56 +438,14 @@ async fn prepare_brief(
     } else {
         format!("{}\n\n{}", note.trim(), brought.writer)
     };
-    Ok((
-        build::Brief {
-            // Footage not in the case is said with the note, so the writer never writes around it unsaid.
-            note: archive::with_gone(missing::with_missing(&told, &script), dir),
-            script,
-            research: Some(found),
-            names,
-            peaks,
-            review: asked.review,
-        },
-        brought.report,
-    ))
-}
-
-/// Claude plans the whole script and the timeline is replaced with it. The script is read again afterwards, so an edit
-/// made during the build to anything but the timeline stays.
-async fn build_once(
-    app: &Arc<App>,
-    job: &Job,
-    data: &Path,
-    dir: &Path,
-    asked: &Message,
-) -> Outcome {
-    use super::trial::{Mode, Trial};
-    let trial = Trial::of(app, &job.id);
-    let live;
-    let (brief, brought_report) = match &trial {
-        Some(trial) if trial.mode == Mode::Outline => trial.load("brief.json")?,
-        _ => {
-            let prepared = prepare_brief(app, job, data, dir, asked).await?;
-            if let Some(trial) = &trial {
-                let choice = app.agent.choice();
-                if asking::lower_effort(&choice.effort).is_none() {
-                    return Err("The baseline effort has no lower setting.".into());
-                }
-                trial.keep("effort.json", &choice.effort)?;
-                trial.keep("revision-model.json", &choice.revision)?;
-                trial.keep("brief.json", &prepared)?;
-            }
-            prepared
-        }
-    };
-    let expected = if trial
-        .as_ref()
-        .is_some_and(|trial| trial.mode == Mode::Outline)
-    {
-        live = read(dir)?;
-        &live
-    } else {
-        &brief.script
+    let brief = build::Brief {
+        // Footage not in the case is said with the note, so the writer never writes around it unsaid.
+        note: archive::with_gone(missing::with_missing(&told, &script), dir),
+        script,
+        research: Some(found),
+        names,
+        peaks,
+        review: asked.review,
     };
     let built = build::build(app, job, &brief, dir)
         .await
@@ -497,13 +457,7 @@ async fn build_once(
         .map_err(|error| failed(job, dir, error.message, Some(built.cost)))?;
     job.stage("Saving");
     let mut muted = 0;
-    let (_, saved) = save(app, job, dir, expected, |script| {
-        if trial
-            .as_ref()
-            .is_some_and(|trial| trial.mode == Mode::Outline)
-        {
-            super::trial::restore_evidence(script, &brief.script);
-        }
+    let (_, saved) = save(app, job, dir, &brief.script, |script| {
         let fields = store::object(script);
         fields.insert("clips".to_owned(), json!(clips));
         fields.insert("proposals".to_owned(), json!([]));
@@ -516,8 +470,8 @@ async fn build_once(
     })
     .map_err(|error| failed(job, dir, error, Some(built.cost)))?;
     let mut report = Vec::new();
-    if !brought_report.is_empty() {
-        report.push(brought_report);
+    if !brought.report.is_empty() {
+        report.push(brought.report);
     }
     report.push(built.report.trim().to_owned());
     report.push(research::line(
@@ -598,16 +552,6 @@ pub(crate) async fn build(
     asked: &Message,
     said: Option<&str>,
 ) -> Outcome {
-    if let Some(trial) = super::trial::Trial::of(app, id) {
-        match trial.mode {
-            super::trial::Mode::Fresh => {
-                job.stage("Reading the baseline draft with fresh eyes");
-                return revise::replay_fresh(app, job, &trial).await;
-            }
-            super::trial::Mode::Baseline => trial.keep("build-chat.json", &chat::read(dir))?,
-            super::trial::Mode::Outline => {}
-        }
-    }
     let data = super::data_of(app);
     if let Some(said) = said {
         chat::asked(dir, said, false, &[]);
@@ -669,7 +613,6 @@ async fn final_read(
     if resumed && store::written(&built) {
         chat::asked(dir, chat::FRESH_EYES, true, &[]);
     }
-    let trial = super::trial::Trial::of(app, id);
     let mut fresh = Revision {
         request: fresh_eyes_request(store::text(&built, "kind") == "courtroom", taught),
         focus: Value::Null,
@@ -677,7 +620,7 @@ async fn final_read(
         own: true,
     };
     let mut read_through = revise(app, job, id, dir, &fresh).await;
-    if let (Err(error), None) = (&read_through, &trial) {
+    if let Err(error) = &read_through {
         job.check()?;
         diag::warn(
             "script",
@@ -693,17 +636,10 @@ async fn final_read(
     match read_through {
         Ok((again, more)) => {
             let report = format!("{report}\n\nFresh eyes: {again}");
-            if let Some(trial) = trial {
-                trial.output(&read(dir)?)?;
-                return Ok((report, cost + more));
-            }
             settle(app, job, id, dir, report, cost + more, None).await
         }
         Err(error) => {
             job.check()?;
-            if trial.is_some() {
-                return Err(error);
-            }
             diag::warn(
                 "script",
                 &format!(
@@ -831,20 +767,7 @@ pub(crate) async fn revise(
     if !store::written(&script) {
         return Err("Build the script first; then ask for changes.".to_owned());
     }
-    let earlier = match asked
-        .own
-        .then(|| super::trial::Trial::of(app, id))
-        .flatten()
-    {
-        Some(trial) if trial.mode == super::trial::Mode::Outline => {
-            let mut turns: Vec<Value> = trial.load("build-chat.json")?;
-            if let Some(report) = chat::read(dir).pop() {
-                turns.push(report);
-            }
-            chat::recent_from(&turns)
-        }
-        _ => chat::recent(dir),
-    };
+    let earlier = chat::recent(dir);
     if let Some(said) = &asked.said {
         chat::asked(dir, said, false, &[]);
     }
@@ -893,35 +816,9 @@ async fn turn(
 ) -> Outcome {
     let data = super::data_of(app);
     let peaks = peaks_of(dir, script, job).await?;
-    let trial = asked
-        .own
-        .then(|| super::trial::Trial::of(app, &job.id))
-        .flatten();
-    let found = match &trial {
-        Some(trial) if trial.mode == super::trial::Mode::Outline => {
-            trial.load("fresh-research.json")?
-        }
-        trial => {
-            let found = research::shown(dir);
-            if let Some(trial) = trial {
-                trial.keep("fresh-research.json", &found)?;
-            }
-            found
-        }
-    };
+    let found = research::shown(dir);
     let found = (!found.is_null()).then_some(found);
-    let names = match &trial {
-        Some(trial) if trial.mode == super::trial::Mode::Outline => {
-            trial.load("fresh-names.json")?
-        }
-        _ => {
-            let names = or_stopped(job, super::names::of(app, dir, script, found.as_ref())).await?;
-            if let Some(trial) = &trial {
-                trial.keep("fresh-names.json", &names)?;
-            }
-            names
-        }
-    };
+    let names = or_stopped(job, super::names::of(app, dir, script, found.as_ref())).await?;
     let request = archive::with_gone(missing::with_missing(&asked.request, script), dir);
     let ask = revise::Ask {
         request: &request,
@@ -937,16 +834,7 @@ async fn turn(
         .await
         .map_err(|error| failed(job, dir, error, None))?;
     job.check()?;
-    let noted = if trial.is_some() {
-        if done.start_over {
-            return Err(
-                "Fresh eyes asked to start over instead of reviewing the draft.".to_owned(),
-            );
-        }
-        String::new()
-    } else {
-        revise::keep_lesson(app, script, done.lesson.as_ref()).await
-    };
+    let noted = revise::keep_lesson(app, script, done.lesson.as_ref()).await;
     job.check()?;
     let cost = done.cost;
     // Starting over waits for the producer to confirm it in the chat.
@@ -960,6 +848,14 @@ async fn turn(
     if now.get("revision") != script.get("revision") {
         return Err(failed(job, dir, CHANGED.to_owned(), Some(cost)));
     }
+    let duration = now.get("durationMs").and_then(Value::as_f64).unwrap_or(0.0);
+    let clips = edits::check_clips(done.clips, duration).map_err(|error| {
+        let said = format!(
+            "Claude's edits left the timeline unusable ({}), so nothing was applied. Ask again.",
+            error.message
+        );
+        failed(job, dir, said, Some(cost))
+    })?;
     let pending = done.proposals.len();
     // A pass of Edit's own that doesn't say what's left hasn't checked it.
     let blockers = match done.blockers {
@@ -968,10 +864,17 @@ async fn turn(
         )]),
         said => said,
     };
-    let clips =
-        revision_clips(&now, done.clips).map_err(|said| failed(job, dir, said, Some(cost)))?;
     let (before, after) = save(app, job, dir, script, |script| {
-        apply_revision(script, clips, done.corrections, done.proposals, blockers);
+        let fields = store::object(script);
+        fields.insert("clips".to_owned(), json!(clips));
+        fields.insert("corrections".to_owned(), Value::Object(done.corrections));
+        fields.insert("proposals".to_owned(), json!(done.proposals));
+        audit::with_mute_notes(script);
+        // A script from before there were checks is left as it was.
+        if let Some(blockers) = blockers.filter(|_| script.get("check").is_some()) {
+            let pending = script.pointer("/check/pending") == Some(&json!(true));
+            ready::set(script, blockers, pending);
+        }
     })
     .map_err(|error| failed(job, dir, error, Some(cost)))?;
     let pulled = tools
@@ -1003,38 +906,6 @@ async fn turn(
         ),
     };
     Ok((format!("{answer}{pending}"), cost))
-}
-
-pub(super) fn revision_clips(script: &Value, clips: Vec<Value>) -> Result<Vec<Value>, String> {
-    let duration = script
-        .get("durationMs")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    edits::check_clips(clips, duration).map_err(|error| {
-        format!(
-            "Claude's edits left the timeline unusable ({}), so nothing was applied. Ask again.",
-            error.message
-        )
-    })
-}
-
-pub(super) fn apply_revision(
-    script: &mut Value,
-    clips: Vec<Value>,
-    corrections: Map<String, Value>,
-    proposals: Vec<Value>,
-    blockers: Option<Vec<Value>>,
-) {
-    let fields = store::object(script);
-    fields.insert("clips".to_owned(), json!(clips));
-    fields.insert("corrections".to_owned(), Value::Object(corrections));
-    fields.insert("proposals".to_owned(), json!(proposals));
-    audit::with_mute_notes(script);
-    // A script from before there were checks is left as it was.
-    if let Some(blockers) = blockers.filter(|_| script.get("check").is_some()) {
-        let pending = script.pointer("/check/pending") == Some(&json!(true));
-        ready::set(script, blockers, pending);
-    }
 }
 
 // Local only. A stopped or finished build clears this marker. Only a job

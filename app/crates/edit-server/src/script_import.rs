@@ -953,8 +953,10 @@ pub fn spans(ranges: &[(f64, f64)], duration: f64) -> Vec<(f64, f64)> {
 /// The extension of an excerpt cut from a file with `ext` (script.ts `excerptExtension`).
 pub fn excerpt_extension(ext: &str) -> String {
     let lower = ext.to_lowercase();
+    // The picture is copied and the sound made AAC: an AVI can't seek AAC (a DVR's excerpt slipped out of sync) and
+    // an MXF can't hold it (the cut failed).
     if [
-        "vob", "mpg", "mpeg", "m2p", "ps", "dat", "webm", "ogv", "asf", "wmv",
+        "vob", "mpg", "mpeg", "m2p", "ps", "dat", "webm", "ogv", "asf", "wmv", "avi", "mxf",
     ]
     .contains(&lower.as_str())
     {
@@ -2394,6 +2396,8 @@ mod tests {
         );
         assert_eq!(excerpt_extension("WAV"), "m4a");
         assert_eq!(excerpt_extension("mov"), "mov");
+        assert_eq!(excerpt_extension("AVI"), "mp4");
+        assert_eq!(excerpt_extension("mxf"), "mp4");
     }
 
     #[test]

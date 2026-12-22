@@ -62,6 +62,7 @@ vi.mock("../lib/devices", async (original) => ({
 
 vi.mock("../lib/route", () => ({
   navigate: (...args: unknown[]) => mocks.navigate(...args),
+  usePath: () => "/",
 }));
 
 vi.mock("../lib/upload", () => ({

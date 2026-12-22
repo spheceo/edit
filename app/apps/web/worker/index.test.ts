@@ -65,6 +65,19 @@ async function setup() {
   const relay = vi.fn(async (req: Request) => {
     expect(req.headers.get("authorization")).toBe("Bearer " + access);
     if (req.method === "DELETE") return Response.json({ forgotten: true });
+    if (new URL(req.url).pathname === "/v1/cloud/convex") {
+      const { kind, path } = await req.json();
+      expect(kind).toBe("query");
+      const by = { sub: "person", name: "Web user" };
+      return Response.json({ status: "success", value: path === "edit:listProjects" ? [
+        { projectId: "one", name: "A case", updatedAt: 20, updatedBy: "Mac mini #3f2a9c01", createdBy: by, summary: {}, lock: { token: "private" } },
+        { projectId: "test", name: "A trial", updatedAt: 90, updatedBy: "Mac mini", createdBy: by, summary: { dev: true } },
+      ] : [
+        { scriptId: "two", title: "Another case", updatedAt: 30, updatedBy: "PC", createdBy: null, summary: null },
+        { scriptId: "its-own", title: "a case ", updatedAt: 40, updatedBy: "PC", createdBy: by, summary: {} },
+        { scriptId: "gone", title: "Deleted", updatedAt: 50, deletedAt: 60, updatedBy: "PC", createdBy: by, summary: {} },
+      ] });
+    }
     expect(new URL(req.url).pathname).toBe("/v1/devices");
     return Response.json({ devices: [mini, sleeping, { ...mini, machine: "badname123", hostname: "elsewhere.example" },
       { ...mini, machine: "other-123", sub: "another", hostname: (await labelOf("edit", "person", "other-123")) + ".spheceo.com" },
@@ -209,10 +222,21 @@ describe("Edit's web client", () => {
       expect((await ask("/api/devices/" + id + "/api/projects")).status).toBe(404);
     }
     expect((await ask("/api/devices/asleep-123/api/projects", { method: "POST" })).status).toBe(503);
-    for (const route of ["/remote/admin", "/api/account", "/api/host/mode", "/api/update", "/api/device-effects/a/scene.html", "/api/devices/other-123/api/projects"]) {
+    for (const route of ["/remote/admin", "/api/account", "/api/host/mode", "/api/device-effects/a/scene.html", "/api/devices/other-123/api/projects"]) {
       expect((await ask(PATH + route)).status).toBe(404);
     }
     expect(relay).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("lists the person's work from the cloud with no computer asked, and only what the list shows", async () => {
+    const { ask, send, signIn } = await setup();
+    expect((await ask("/api/work")).status).toBe(401);
+    await signIn();
+    expect(await (await ask("/api/work")).json()).toEqual({ work: [
+      { id: "two", kind: "script", name: "Another case", by: null, on: "PC", at: 30 },
+      { id: "one", kind: "edit", name: "A case", by: { sub: "person", name: "Web user" }, on: "Mac mini", at: 20 },
+    ] });
     expect(send).not.toHaveBeenCalled();
   });
 

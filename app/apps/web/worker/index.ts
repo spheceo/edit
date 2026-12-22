@@ -40,7 +40,7 @@ function routeOf(path: string) {
   const match = /^\/api\/devices\/([^/]+)(\/(?:api|fonts|v1\/3dtiles)\/.+)$/u.exec(path);
   if (!match || !MACHINE.test(match[1])) return null;
   const [, machine, route] = match;
-  if (/^\/api\/(?:account|devices|device-effects|window|update|host\/(?:mode|stop|open))(?:\/|$)/u.test(route)) return null;
+  if (/^\/api\/(?:account|devices|device-effects|window|host\/(?:mode|stop|open))(?:\/|$)/u.test(route)) return null;
   return { machine, route };
 }
 
@@ -187,6 +187,7 @@ export async function handle(request: Request, env: Env, send: typeof fetch = fe
     }
     if (status) return await ask("account");
     if (path === "/api/devices" && method === "GET") return await ask("devices");
+    if (path === "/api/work" && method === "GET") return await ask("work");
     const forgotten = method === "DELETE" && /^\/api\/devices\/([^/]+)$/u.exec(path)?.[1];
     if (forgotten && MACHINE.test(forgotten)) return await ask("forget?machine=" + forgotten);
     return await forward(request, url, session, String(objectId), send);

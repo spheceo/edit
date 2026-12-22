@@ -395,7 +395,6 @@ fn routed_path(path: &str, machine: &str) -> ApiResult<String> {
             "api/devices",
             "api/device-effects",
             "api/window",
-            "api/update",
             "api/host/mode",
             "api/host/stop",
             "api/host/open",
@@ -621,6 +620,7 @@ mod tests {
             path("api/projects/p/files/%20a%2Fb").unwrap(),
             "/api/projects/p/files/%20a%2Fb"
         );
+        assert_eq!(path("api/update").unwrap(), "/api/update");
         for invalid in [
             "api/../remote/hello",
             "api/%2E./remote/admin",
@@ -629,7 +629,6 @@ mod tests {
             "api/devices/another/api/projects",
             "api/device-effects/a/scene.html",
             "api/window",
-            "api/update",
             "api/host/mode",
             "remote/admin",
         ] {

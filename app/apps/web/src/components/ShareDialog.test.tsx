@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
+import { thisMachine } from "../lib/platform";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -102,7 +103,7 @@ describe("ShareDialog's steps while it runs (Sphe, Nov 17: design B)", () => {
     const rows = [...document.querySelectorAll('ol[aria-label="Export steps"] > li')].map((row) => row.textContent);
     expect(rows).toEqual(["Graphics 1–2done", "Graphic 3 of 5 · the map at 41:1292% · a moment", "Graphics 4–5~40 s", "Video · 1:48:29~3 min", "Save to ~/Downloads/Edita moment"]);
     expect(document.querySelector('[data-state="current"]')).not.toBeNull();
-    expect(document.querySelector("h2")?.textContent).toBe("Saving to this computer");
+    expect(document.querySelector("h2")?.textContent).toBe(`Saving to ${thisMachine()}`);
     expect(document.body.textContent).toContain("20%about 4 min left");
     expect(document.querySelector('[role="radiogroup"][aria-label="Where it goes"]')).toBeNull();
     expect(document.body.textContent).toContain("It carries on if you close this.");
@@ -180,8 +181,8 @@ describe("ShareDialog's marked parts (Sphe, Nov 17: three cards, each a picture 
 
     vi.spyOn(api, "exportFolder").mockResolvedValue({ shown: "~/Movies/Edit", home: "/home/me", chosen: true } as never);
     const sent = vi.spyOn(api, "exportRanges").mockResolvedValue({ mode: "joined", total: 1, done: 0, current: null, finished: false, outputs: [] } as never);
-    // The action says what it does (Nov 21): a save is "Save to this computer".
-    const exportButton = [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === "Save to this computer")!;
+    // The action says what it does (Nov 21): a save is "Save to this PC".
+    const exportButton = [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === `Save to ${thisMachine()}`)!;
     act(() => exportButton.click());
     await settle();
     expect(sent).toHaveBeenCalledWith("p1", "joined", expect.anything(), null);
@@ -205,7 +206,7 @@ describe("ShareDialog's marked parts (Sphe, Nov 17: three cards, each a picture 
 
 describe("ShareDialog once an export has ended (Astra, Nov 18: one obvious next action)", () => {
   const labels = () => [...document.querySelectorAll("button")].map((one) => one.textContent?.trim());
-  const primary = () => [...document.querySelectorAll("button")].filter((one) => ["Retry", "Export again", "Save to this computer", "Share for feedback"].includes(one.textContent?.trim() ?? "")).map((one) => one.textContent?.trim());
+  const primary = () => [...document.querySelectorAll("button")].filter((one) => ["Retry", "Export again", `Save to ${thisMachine()}`, "Share for feedback"].includes(one.textContent?.trim() ?? "")).map((one) => one.textContent?.trim());
 
   // The action says what it will do (Nov 21): the other destination, with no link yet, is "Share for feedback".
   it("a failed export: Retry alone, and it retries; picking another destination makes it that destination's action", async () => {
@@ -276,7 +277,7 @@ describe("ShareDialog once an export has ended (Astra, Nov 18: one obvious next 
     act(() => useEditor.setState({ exportState: { state: "cancelled", progress: 0, path: "/x.mp4" } as never }));
     await settle();
     expect(document.body.textContent).not.toContain("Cancelled");
-    expect(primary()).toEqual(["Save to this computer"]);
+    expect(primary()).toEqual([`Save to ${thisMachine()}`]);
   });
 });
 
@@ -284,7 +285,7 @@ describe("ShareDialog once an export has ended (Astra, Nov 18: one obvious next 
 // then are given the option to replace V2 and not the option to share as V3." One action, its words the server's
 // answer (reviews.ts `nextShare`, the review's `next`), never worked out here.
 describe("ShareDialog's Send for feedback says what it will do, as the server answers", () => {
-  const primary = () => [...document.querySelectorAll("button")].map((one) => one.textContent?.trim()).filter((one) => one === "Save to this computer" || one === "Share for feedback" || /^(Replace|Share as) v\d+$/.test(one ?? ""));
+  const primary = () => [...document.querySelectorAll("button")].map((one) => one.textContent?.trim()).filter((one) => one === `Save to ${thisMachine()}` || one === "Share for feedback" || /^(Replace|Share as) v\d+$/.test(one ?? ""));
   async function linked(next: { version: number; replace: boolean }) {
     localStorage.setItem("edit.export.where", "feedback");
     // An edit with something in it, so the action can be pressed.
@@ -337,7 +338,7 @@ describe("ShareDialog's Send for feedback says what it will do, as the server an
   it("saving to this computer instead: Save to this computer", async () => {
     await linked({ version: 3, replace: false });
     act(() => document.querySelector<HTMLButtonElement>('[role="radio"][aria-checked="false"]')!.click());
-    expect(primary()).toEqual(["Save to this computer"]);
+    expect(primary()).toEqual([`Save to ${thisMachine()}`]);
   });
 });
 

@@ -1,10 +1,11 @@
 import { CircleArrowUp } from "lucide-react";
 import { useEffect } from "react";
 
+import { buildName } from "../lib/devices";
 import { installUpdate, useUpdate, watchUpdates } from "../lib/update";
 import { Button } from "./ui";
 
-/** "Update to v0.2.0" when a release is out; shows progress, then Edit restarts into it. */
+/** "Update to 0.2.0" when a release is out; shows progress, then Edit restarts into it. */
 export function UpdateButton() {
   const status = useUpdate((state) => state.status);
   const busy = useUpdate((state) => state.from !== null);
@@ -17,13 +18,13 @@ export function UpdateButton() {
     ) : busy || status.phase === "restarting" ? (
       "Restarting…"
     ) : (
-      `Update to ${status.latest}`
+      `Update to ${buildName(status.latest)}`
     );
   return (
     <Button
       variant="subtle"
       onClick={() => void installUpdate()}
-      title={`Edit ${status.current} → ${status.latest}. Edit restarts itself; your work is saved.`}
+      title={`${buildName(status.current)} → ${buildName(status.latest)}. Edit restarts itself; your work is saved.`}
     >
       <CircleArrowUp size={14} strokeWidth={2.2} />
       {label}

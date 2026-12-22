@@ -16,7 +16,7 @@ async fn reading_other_macs_requires_both_sign_in_and_admin() {
             accounts.hold_token_for_tests("test-access");
         }
         let refused = if signed_in {
-            "test@example.com isn't an admin: only an admin reads another Mac's log"
+            "test@example.com isn't an admin: only an admin reads another computer's log"
         } else {
             log_read::NOT_SIGNED_IN
         };

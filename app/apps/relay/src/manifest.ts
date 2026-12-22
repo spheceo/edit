@@ -32,7 +32,7 @@ export const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" he
 
 /** Edit V2 (Nov 11, Sphe: a "teacher" permission, admins have it by default; Dec 17: one switch for all teaching). */
 export const TEACH_CAPABILITIES = [
-  { id: "agent.teach", label: "Teacher", description: "Teaches the in-app agent and the scripts: its skills, the shared templates, and lessons from reviewers' feedback. Every Mac reads what a teacher saves." },
+  { id: "agent.teach", label: "Teacher", description: "Teaches the in-app agent and the scripts: its skills, the shared templates, and lessons from reviewers' feedback. Every computer reads what a teacher saves." },
 ];
 
 /** Kinds once offered (Dec 17), never offered again nor given to other work. */

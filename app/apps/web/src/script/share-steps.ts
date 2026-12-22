@@ -1,7 +1,7 @@
 import { explain } from "@edit/types/problems";
 import type { ShareFailed, ShareStep, Sharing } from "@edit/types/script";
 
-import { THIS_MACHINE } from "../lib/platform";
+import { thisMachine } from "../lib/platform";
 
 /**
  * A script share's steps in words, as its dialog and its row on Home say
@@ -52,7 +52,7 @@ export function stepName(step: ShareStep, given: { version?: number; durationMs?
   // Waiting for it to go up from here (Nov 22: a share asked for then was refused; it waits and carries on by itself now).
   if (step.kind === "check") return step.waits === true ? "Its preview going up to the cloud" : "Its preview in the cloud";
   if (step.kind === "script") return "The script";
-  if (step.kind === "fetch") return `Its preview to ${THIS_MACHINE}`;
+  if (step.kind === "fetch") return `Its preview to ${thisMachine()}`;
   if (step.kind === "footage") return given.durationMs ? `Footage for the review page · ${clock(given.durationMs)}` : "Footage for the review page";
   return given.version ? `Publish v${given.version}` : "Publish";
 }
@@ -103,7 +103,7 @@ export function failedLine(failed: ShareFailed): string {
   const where: Record<ShareStep["kind"], string> = {
     check: "while checking its preview in the cloud",
     script: "while sending the script",
-    fetch: `while bringing its preview to ${THIS_MACHINE}`,
+    fetch: `while bringing its preview to ${thisMachine()}`,
     footage: "while sending the footage",
     publish: "while publishing",
   };

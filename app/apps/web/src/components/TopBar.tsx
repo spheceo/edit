@@ -22,7 +22,7 @@ import { StartedBy } from "./StartedBy";
 import { StatusChips } from "./MemoryChip";
 import { UpdateButton } from "./UpdateButton";
 import { Button, cx, IconButton } from "./ui";
-import { MOD, SHIFT_MOD, THIS_MACHINE } from "../lib/platform";
+import { MOD, SHIFT_MOD, thisMachine } from "../lib/platform";
 
 /** `footage`: what the editor follows of the footage still coming here (FootageReady.tsx `useFootage`), shown at the cloud. */
 export function TopBar({ onShare, footage = null }: { onShare: () => void; footage?: Ready | null }) {
@@ -130,7 +130,7 @@ function SyncState({ footage }: { footage: Ready | null }) {
   if (footageShowing(footage)) return <FootageCloud answer={footage} />;
   if (!label) return null;
   const Icon = { ok: CloudCheck, busy: CloudSync, warn: label.text === "Read-only" ? Lock : CloudOff, bad: CloudAlert }[label.tone];
-  const title = cloud?.missing ?? cloud?.message ?? (cloud?.sync === "readonly" ? `${cloud.holder} is editing` : cloud?.sync === "offline" ? `Changes are saved on ${THIS_MACHINE} and go to the cloud when it’s back` : label.text);
+  const title = cloud?.missing ?? cloud?.message ?? (cloud?.sync === "readonly" ? `${cloud.holder} is editing` : cloud?.sync === "offline" ? `Changes are saved on ${thisMachine()} and go to the cloud when it’s back` : label.text);
   return (
     <span
       role="status"

@@ -19,17 +19,25 @@ export interface Directory {
 }
 
 /**
- * The oldest nightly this UI works with. The website is one UI for computers on any nightly, so one before this is
- * asked to update rather than left to fail at whatever it's missing. scripts/web-fits.ts finds it for each deploy, from
- * 151 on; a UI built without it (a desktop's own) takes 151.
+ * The oldest nightly, and the oldest release once there is one, this UI works with. The website is one UI for computers
+ * on any build, so one before these is asked to update rather than left to fail at whatever it's missing.
+ * scripts/web-fits.ts finds them for each deploy ("160 0.0.2"), from 151 on; a UI built without them (a desktop's own)
+ * takes 151.
  */
-export const OLDEST = Number(import.meta.env.VITE_OLDEST ?? 151);
+const [nightly, release] = String(import.meta.env.VITE_OLDEST ?? "151").split(" ");
+export const OLDEST = { nightly: Number(nightly), release: release ?? null };
 
-/** Whether a computer's Edit is too old for this UI. One run from source isn't a nightly, and is the newest there is. */
-export function tooOld(device: Pick<Device, "build">): boolean {
-  const number = /^nightly-(\d+)$/u.exec(device.build ?? "")?.[1];
-  return number !== undefined && Number(number) < OLDEST;
+/** Whether a computer's Edit is too old for this UI. One run from source (v0.0.0) is the newest there is. */
+export function tooOld(device: Pick<Device, "build">, oldest = OLDEST): boolean {
+  const build = device.build ?? "";
+  const number = /^nightly-(\d+)$/u.exec(build)?.[1];
+  if (number !== undefined) return Number(number) < oldest.nightly;
+  if (oldest.release === null || build === "v0.0.0" || !/^v\d+\.\d+\.\d+$/u.test(build)) return false;
+  return build.slice(1).localeCompare(oldest.release, "en", { numeric: true }) < 0;
 }
+
+/** A build as people read it: "nightly-151" is "Nightly 151", "v0.1.0" is "0.1.0". */
+export const buildName = (build: string) => build.replace(/^nightly-/u, "Nightly ").replace(/^v(?=\d)/u, "");
 
 export type Machine = string | null;
 
@@ -83,6 +91,25 @@ export async function directory(signal?: AbortSignal): Promise<Directory> {
   return body as Directory;
 }
 
+/** A piece of the person's work as the website lists it with no computer to ask (worker/session.ts `work`). */
+export interface Work {
+  id: string;
+  kind: "edit" | "script";
+  name: string;
+  /** Who started it. */
+  by: { sub: string; name: string } | null;
+  /** The computer that last saved it. */
+  on: string | null;
+  at: number;
+}
+
+export async function workInCloud(): Promise<Work[]> {
+  const answer = await fetch("/api/work", { cache: "no-store" });
+  const body = await answer.json() as { work?: Work[]; error?: string };
+  if (!answer.ok || !Array.isArray(body.work)) throw new Error(body.error ?? "Couldn’t load your projects.");
+  return body.work;
+}
+
 /** Takes a computer off the person's list. Edit opened there again puts it back. */
 export async function forgetDevice(machine: string): Promise<void> {
   const answer = await fetch("/api/devices/" + machine, { method: "DELETE" });
@@ -91,12 +118,23 @@ export async function forgetDevice(machine: string): Promise<void> {
   throw new Error(body?.error ?? "Couldn’t remove that computer.");
 }
 
-/** The computer last picked by hand on this browser: where the website opens while it's online. */
-const PICKED = "edit.web.computer";
-export const rememberPick = (machine: Machine) => { if (machine) localStorage.setItem(PICKED, machine); };
+/**
+ * The computer last used from here: picked by hand, or worked on (a project opened there). Edit opens on it while it's
+ * online. One it only fell back to isn't it: a computer that was starting again gets its place back. None on a desktop:
+ * its own.
+ */
+const LAST = "edit.web.computer";
+export function remember(machine: Machine) {
+  if (machine) localStorage.setItem(LAST, machine);
+  else if (machine === null) localStorage.removeItem(LAST);
+}
+export const lastUsed = () => localStorage.getItem(LAST);
+
+/** Home and its lists, which belong to no computer; anything else is work on one. */
+export const isHome = (path: string) => /^\/(?:ideas|thumbnails|channels)?$/u.test(path);
 
 /**
- * Where the website opens when its address names no computer: the one last picked here while it's reachable, else the
+ * Where the website opens when its address names no computer: the one last used from here while it's reachable, else the
  * first online one, else the first whose state isn't known. One whose Edit is too old only when they all are. Null:
  * every one is offline.
  */
@@ -104,7 +142,7 @@ export function firstComputer(list: Directory): string | null {
   const answering = list.devices.filter((device) => device.online !== false);
   const current = answering.filter((device) => !tooOld(device));
   const reachable = current.length > 0 ? current : answering;
-  const last = localStorage.getItem(PICKED);
+  const last = lastUsed();
   return (reachable.find((device) => device.machine === last && device.online) ?? reachable.find((device) => device.online) ?? reachable[0])?.machine ?? null;
 }
 

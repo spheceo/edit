@@ -48,7 +48,7 @@ import { pictureItems, viewImageFrom } from "./ImageViewer";
 import { BackgroundRow } from "./BackgroundRow";
 import { ClaudeSetupCard } from "./ClaudeSetupCard";
 import { ClaudeMark } from "./ClaudeMark";
-import { MOD, THIS_MACHINE } from "../lib/platform";
+import { MOD, thisMachine } from "../lib/platform";
 import { UntaughtLine, useUntaughtChannel } from "./Untaught";
 
 export { ClaudeMark };
@@ -1019,7 +1019,7 @@ function SetupClaude() {
       </div>
     );
   }
-  return <Empty title="Getting Claude ready" detail={`Edit is checking Claude Code on ${THIS_MACHINE}. This takes a moment.`} />;
+  return <Empty title="Getting Claude ready" detail={`Edit is checking Claude Code on ${thisMachine()}. This takes a moment.`} />;
 }
 
 export function Empty({ title, detail, children }: { title: string; detail: string; children?: ReactNode }) {

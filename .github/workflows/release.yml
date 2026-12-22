@@ -450,8 +450,8 @@ jobs:
           npx wrangler deploy --env=""
 
   # edit.spheceo.com, from the same commit as the build and after its relay, which it may need (Dec 22: until then it
-  # was deployed by hand and fell behind). The site is told the oldest nightly it works with (scripts/web-fits.ts):
-  # a computer before that is asked to update, and when not even the latest will do, nothing is deployed.
+  # was deployed by hand and fell behind). The site is told the oldest builds it works with (scripts/web-fits.ts): a
+  # computer before them is asked to update. When the latest release can't use it, a nightly leaves the site as it is.
   website:
     needs: [checked, publish, cloud]
     if: >-
@@ -482,17 +482,26 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.0
-      - name: Build for the nightlies it works with
+      - name: Build for the computers it works with
+        id: site
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           bun install --frozen-lockfile
           VITE_OLDEST="$(bun scripts/web-fits.ts)"
+          if [ -z "$VITE_OLDEST" ]; then
+            said="The latest release can't use this website yet: it goes out with the next one."
+            if [ "$RELEASE" != true ]; then echo "::error::$said"; exit 1; fi
+            echo "::notice::$said"
+            exit 0
+          fi
           export VITE_OLDEST
-          echo "Computers on nightly-$VITE_OLDEST and later can use it."
+          echo "The oldest nightly (and release) that can use it: $VITE_OLDEST"
           bun run --cwd apps/web build
+          echo "built=true" >> "$GITHUB_OUTPUT"
       - name: Deploy the website
+        if: steps.site.outputs.built == 'true'
         working-directory: app/apps/web
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

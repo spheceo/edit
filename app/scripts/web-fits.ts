@@ -1,16 +1,19 @@
-// The oldest nightly the website works with. edit.spheceo.com serves one UI to every computer, whichever nightly
-// it's on, so a UI that needs a newer server would break work in progress on an older one. release.yml's `website`
-// job (after every nightly, or on its own with `just deploy-web`) runs this first and builds the site with the
+// The oldest builds the website works with. edit.spheceo.com serves one UI to every computer, whichever build it's
+// on, so a UI that needs a newer server would break work in progress on an older one. release.yml's `website` job
+// (after every nightly and release, or on its own with `just deploy-web`) runs this first and builds the site with the
 // answer: a computer before it is asked to update instead (apps/web/src/lib/devices.ts `tooOld`).
 //
-//   VITE_OLDEST="$(bun scripts/web-fits.ts)"
+//   VITE_OLDEST="$(bun scripts/web-fits.ts)"     "151", or "160 0.0.2" once there are releases
 //
-// It holds the web here against a nightly's own code:
+// People on Stable only get releases, so the newest one must work with the site: until it does, the site stays as it
+// is (nothing is printed), and a UI that needs more goes out with the next release. A nightly from before a newer
+// release that fits is asked to update, as that release is what it's offered.
+//
+// It holds the web here against a build's own code:
 // - its types: the web must still typecheck against the `@edit/types` that server was built with, so a
 //   field it doesn't send, or sends in another shape, is found where it's read;
 // - its routes: nothing the web calls may be missing there.
-// When even the newest nightly out doesn't have what it needs, it fails and nothing is deployed: the change goes
-// out with the next nightly.
+// When nothing out has what it needs, it fails and nothing is deployed: the change goes out with the next build.
 //
 // It can't see a route that behaves differently with the same types.
 
@@ -58,7 +61,7 @@ export function calls(address: string, path: string): boolean {
 
 /** The routes `web` calls that `now` answers and `then` doesn't. The site's Worker answers a few itself. */
 export function missingRoutes(web: string[], now: Set<string>, then: Set<string>): string[] {
-  const own = /^\/api\/(?:account|devices|device-effects|window|update|host)(?:\/|$)/u;
+  const own = /^\/api\/(?:account|devices|device-effects|window|work|host)(?:\/|$)/u;
   return [...now].filter((route) => {
     const path = route.slice(route.indexOf(" ") + 1);
     return !then.has(route) && !own.test(path) && web.some((address) => calls(address, path));
@@ -103,9 +106,8 @@ function typeProblems(tag: string): string[] {
   }
 }
 
-/** Why the web here doesn't work with nightly `number`'s server; nothing when it does. */
-function problemsWith(number: number): string[] {
-  const tag = `nightly-${number}`;
+/** Why the web here doesn't work with the server tagged `tag`; nothing when it does. */
+function problemsWith(tag: string): string[] {
   if (git("tag", "--list", tag) === "") git("fetch", "--quiet", "origin", `refs/tags/${tag}:refs/tags/${tag}`);
   const then = routesOf(git("grep", "-h", "", tag, "--", "crates/edit-server/src/*.rs"));
   const now = routesOf(sources(join(APP, "crates/edit-server/src"), (name) => name.endsWith(".rs")).join("\n"));
@@ -114,39 +116,65 @@ function problemsWith(number: number): string[] {
   return [...missingRoutes(web, now, then).map((route) => `calls ${route}, which it doesn't have`), ...typeProblems(tag)];
 }
 
+/** A build that's out: its tag, and when it was published. */
+export interface Out {
+  tag: string;
+  at: string;
+}
+
 /**
- * The oldest of `nightlies` (oldest first) that fits, taking every one after a nightly that fits to fit too; `null`
- * when the newest doesn't. A look takes seconds, so the usual answer, the first, is tried before halving.
+ * The oldest of `builds` (oldest first) that fits, taking every one after a build that fits to fit too; `null` when the
+ * newest doesn't. A look takes seconds, so the usual answer, the first, is tried before halving.
  */
-export function oldestThatFits(nightlies: number[], fits: (nightly: number) => boolean): number | null {
-  let high = nightlies.length - 1;
-  if (high < 0 || !fits(nightlies[high]!)) return null;
-  if (high === 0 || fits(nightlies[0]!)) return nightlies[0]!;
+export function oldestThatFits(builds: Out[], fits: (tag: string) => boolean): string | null {
+  let high = builds.length - 1;
+  if (high < 0 || !fits(builds[high]!.tag)) return null;
+  if (high === 0 || fits(builds[0]!.tag)) return builds[0]!.tag;
   let low = 0;
   while (high - low > 1) {
     const middle = (low + high) >> 1;
-    if (fits(nightlies[middle]!)) high = middle;
+    if (fits(builds[middle]!.tag)) high = middle;
     else low = middle;
   }
-  return nightlies[high]!;
+  return builds[high]!.tag;
+}
+
+const nightlyOf = (tag: string) => Number(/^nightly-(\d+)$/u.exec(tag)?.[1] ?? NaN);
+
+/**
+ * What the site is built with (`VITE_OLDEST`): the oldest nightly it works with, then the oldest release once there are
+ * any. "held": people on Stable couldn't use it yet. "early": nobody could.
+ */
+export function oldestOf(nightlies: Out[], releases: Out[], fits: (tag: string) => boolean): string {
+  const release = oldestThatFits(releases, fits);
+  if (releases.length > 0 && release === null) return "held";
+  const newest = nightlies.at(-1);
+  const nightly = oldestThatFits(nightlies, fits);
+  if (nightly !== null) return [nightlyOf(nightly), release?.slice(1)].filter((one) => one !== undefined).join(" ");
+  // Every nightly is behind a release that fits: that's what they're offered.
+  if (newest && release !== null && releases.at(-1)!.at > newest.at) return `${nightlyOf(newest.tag) + 1} ${release.slice(1)}`;
+  return "early";
 }
 
 async function main() {
   const { OLDEST } = await import("../apps/web/src/lib/devices");
-  // What's out, not what's tagged: a nightly whose Check failed has a tag and is on nobody's computer.
-  const releases = JSON.parse(execFileSync("gh", ["release", "list", "--limit", "200", "--json", "tagName,isDraft"], { cwd: APP, encoding: "utf8" })) as { tagName: string; isDraft: boolean }[];
-  const out = releases
-    .filter((one) => !one.isDraft)
-    .map((one) => Number(/^nightly-(\d+)$/u.exec(one.tagName)?.[1] ?? 0))
-    .filter((number) => number >= OLDEST)
-    .sort((a, b) => a - b);
-  const oldest = oldestThatFits(out, (number) => {
-    const problems = problemsWith(number);
-    console.error([problems.length === 0 ? `Works with nightly-${number}.` : `Doesn't work with nightly-${number}:`, ...problems.slice(0, 30).map((one) => "  " + one)].join("\n"));
+  // What's out, not what's tagged: a build whose Check failed has a tag and is on nobody's computer.
+  const listed = JSON.parse(execFileSync("gh", ["release", "list", "--limit", "300", "--json", "tagName,isDraft,publishedAt"], { cwd: APP, encoding: "utf8" })) as { tagName: string; isDraft: boolean; publishedAt: string }[];
+  const out = listed.filter((one) => !one.isDraft).map((one): Out => ({ tag: one.tagName, at: one.publishedAt })).sort((a, b) => a.at.localeCompare(b.at));
+  const nightlies = out.filter((one) => nightlyOf(one.tag) >= OLDEST.nightly);
+  const releases = out.filter((one) => /^v\d+\.\d+\.\d+$/u.test(one.tag) && one.tag !== "v0.0.0");
+  const looked = new Map<string, boolean>();
+  const oldest = oldestOf(nightlies, releases, (tag) => {
+    const before = looked.get(tag);
+    if (before !== undefined) return before;
+    const problems = problemsWith(tag);
+    console.error([problems.length === 0 ? `Works with ${tag}.` : `Doesn't work with ${tag}:`, ...problems.slice(0, 30).map((one) => "  " + one)].join("\n"));
+    looked.set(tag, problems.length === 0);
     return problems.length === 0;
   });
-  if (oldest === null) {
-    console.error("The website isn't deployed: no nightly out has what it needs. It goes out with the next one.");
+  if (oldest === "held") return console.error(`The website stays as it is: people on Stable have ${releases.at(-1)!.tag}, which it wouldn't work with. It goes out with the next release.`);
+  if (oldest === "early") {
+    console.error("The website isn't deployed: no build out has what it needs. It goes out with the next one.");
     process.exit(1);
   }
   console.log(oldest);

@@ -184,7 +184,7 @@ pub fn display_name(holder: &str) -> String {
     holder.to_owned()
 }
 
-/// "Lauana's MacBook Pro #3f2a…" → "Lauana's Mac"; a computer named otherwise as it is.
+/// "Lauana's MacBook Pro #3f2a…" → "Lauana's Mac"; a computer named otherwise ("Sphe's PC") as it is.
 pub fn made_on_name(holder: Option<&str>) -> Option<String> {
     let name = display_name(holder?).trim().to_owned();
     if name.is_empty() {
@@ -194,7 +194,8 @@ pub fn made_on_name(holder: Option<&str>) -> Option<String> {
         if let Some(at) = name.find(mark) {
             let after = name.get(at + mark.len()..).unwrap_or("");
             if after.is_empty() || !after.starts_with(|char: char| char.is_alphanumeric()) {
-                if let Some(owner) = name.get(..at).filter(|owner| !owner.is_empty()) {
+                let mac = after.contains("Mac");
+                if let Some(owner) = name.get(..at).filter(|owner| mac && !owner.is_empty()) {
                     return Some(format!("{owner}'s Mac"));
                 }
             }
@@ -3228,6 +3229,10 @@ mod tests {
         assert_eq!(
             made_on_name(Some("Lauana's MacBook Pro #3f2a1b2c")),
             Some("Lauana's Mac".to_owned())
+        );
+        assert_eq!(
+            made_on_name(Some("Sphe's PC")),
+            Some("Sphe's PC".to_owned())
         );
         assert_eq!(holder_label("  ", "abcdefgh"), "Someone #abcdefgh");
     }

@@ -1,8 +1,10 @@
 //! Self-update from the repo's GitHub Releases (update.ts): releases (`v0.0.1`) and nightlies (`nightly-12`). The
-//! channel (`<home>/update.json`, Settings → Updates) picks which: Nightly offers whichever of the two came out last,
-//! Stable releases only.
+//! channel (`<home>/update.json`, Settings → Computers) picks which: Nightly offers whichever of the two came out last,
+//! Stable releases only. Stable can be picked once a release is out (`stable`); a nightly newer than it stays until the
+//! next one, as an older Edit may not read what a newer one saved. A computer whose channel nobody set follows the build
+//! first installed on it: a nightly's says so as it starts (`keep_channel`), so an update to a release never moves it.
 //!
-//!   GET  /api/update          whether a newer build is out: {current, latest, channel, phase, progress, error, enabled}
+//!   GET  /api/update          whether a newer build is out: {current, latest, channel, stable, phase, progress, error, enabled}
 //!   POST /api/update          downloads it, checks its SHA-256, swaps it in (the one it replaces kept as `<exe>.prev`)
 //!                             and starts again in place once the server has stopped cleanly (an exec: same pid,
 //!                             flags and ports)
@@ -46,6 +48,9 @@ const ASK_ANYWAY_MS: u64 = 30 * 60_000;
 /// ...or this soon while the feed has a tag the API's answer lacks (its build is still uploading).
 const ASK_WHILE_BUILDING_MS: u64 = 3 * 60_000;
 
+/// The one release from before Stable was a channel (Oct 21): not one to move to.
+const BEFORE_STABLE: &str = "v0.0.0";
+
 /// The newest release with a build for this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
@@ -59,12 +64,16 @@ pub struct Release {
 struct Answered {
     tags: String,
     release: Option<Release>,
+    stable: Option<String>,
+    stable_at: u64,
     at: u64,
     since: u64,
 }
 
 struct State {
     latest: Option<Release>,
+    /// The newest release's tag, whichever channel this is on: Stable is there to pick.
+    stable: Option<String>,
     checked: Option<Instant>,
     check_error: Option<String>,
     phase: &'static str,
@@ -111,6 +120,7 @@ impl Default for Updater {
             watching_idle: AtomicBool::new(false),
             state: Mutex::new(State {
                 latest: None,
+                stable: None,
                 checked: None,
                 check_error: None,
                 phase: "idle",
@@ -196,13 +206,27 @@ pub fn running_bundle() -> Option<PathBuf> {
     app_bundle(&std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
-/// The channel set in `<home>/update.json`: nightly unless set to stable.
+/// The channel set in `<home>/update.json`; until one is, the one this build came from.
 pub fn read_channel(home: &Path) -> String {
-    let stable = std::fs::read(home.join("update.json"))
+    channel_for(home, current_build())
+}
+
+fn channel_for(home: &Path, build: &str) -> String {
+    let set = std::fs::read(home.join("update.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|value| value.get("channel").and_then(Value::as_str) == Some("stable"));
+        .and_then(|value| Some(value.get("channel")?.as_str()? == "stable"));
+    let stable = set.unwrap_or_else(|| newer(build, BEFORE_STABLE));
     if stable { "stable" } else { "nightly" }.to_owned()
+}
+
+/// Writes down a nightly's channel where nobody set one, so it stays on Nightly when a release is the next build out.
+fn keep_channel(home: &Path) {
+    if nightly().is_some() && !home.join("update.json").exists() {
+        if let Err(error) = write_channel(home, "nightly") {
+            diag::warn("update", &format!("keeping the channel: {error}"));
+        }
+    }
 }
 
 pub fn write_channel(home: &Path, channel: &str) -> Result<(), String> {
@@ -520,8 +544,32 @@ async fn published_asset(
     Ok(None)
 }
 
-/// The newest build on `channel` ahead of this one; `None` when this one is current.
-async fn check(updater: &Updater, channel: &str) -> Result<Option<Release>, String> {
+/// The releases among the feed's `tags`.
+fn releases_in(tags: &str) -> impl Iterator<Item = &str> {
+    tags.split(' ').filter(|tag| tag.starts_with('v'))
+}
+
+/// The newest release's tag, once there's one to move to.
+async fn newest_stable(api: &str) -> Result<Option<String>, String> {
+    let (code, body) = fetch_text(&format!("{api}/latest")).await?;
+    if code == 404 {
+        return Ok(None);
+    }
+    if code != 200 {
+        return Err(format!("GitHub answered {code}: {}", body.trim()));
+    }
+    Ok(parse(&body)?
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .filter(|tag| newer(tag, BEFORE_STABLE))
+        .map(str::to_owned))
+}
+
+/// What a check found: the newest build on the channel ahead of this one (`None` when this one is current), and the
+/// newest release.
+type Found = (Option<Release>, Option<String>);
+
+async fn check(updater: &Updater, channel: &str) -> Result<Found, String> {
     let (api, feed) = {
         let sources = updater.sources.read();
         (sources.api.clone(), sources.feed.clone())
@@ -548,7 +596,7 @@ async fn check(updater: &Updater, channel: &str) -> Result<Option<Release>, Stri
             ASK_ANYWAY_MS
         };
         if last.tags == *tags && now.saturating_sub(last.at) < again {
-            return Ok(last.release.clone());
+            return Ok((last.release.clone(), last.stable.clone()));
         }
     }
     let release = match ask(channel, &api).await {
@@ -565,6 +613,21 @@ async fn check(updater: &Updater, channel: &str) -> Result<Option<Release>, Stri
             _ => return Err(error),
         },
     };
+    // Asked half-hourly, or once the feed has another release: GitHub allows 60 asks an hour. Not reached: as last known,
+    // never a failed check.
+    let kept = last.as_ref().filter(|last| {
+        now.saturating_sub(last.stable_at) < ASK_ANYWAY_MS
+            && tags
+                .as_deref()
+                .is_some_and(|tags| releases_in(tags).eq(releases_in(&last.tags)))
+    });
+    let (stable, stable_at) = match kept {
+        Some(last) => (last.stable.clone(), last.stable_at),
+        None => match newest_stable(&api).await {
+            Ok(stable) => (stable, now),
+            Err(_) => (last.as_ref().and_then(|last| last.stable.clone()), 0),
+        },
+    };
     if let Some(tags) = tags {
         let since = match &last {
             Some(last) if last.tags == tags => last.since,
@@ -575,12 +638,14 @@ async fn check(updater: &Updater, channel: &str) -> Result<Option<Release>, Stri
             Answered {
                 tags,
                 release: release.clone(),
+                stable: stable.clone(),
+                stable_at,
                 at: now,
                 since,
             },
         );
     }
-    Ok(release)
+    Ok((release, stable))
 }
 
 fn channel_of(app: &App) -> String {
@@ -598,6 +663,7 @@ fn snapshot(app: &App) -> Value {
         "current": current_build(),
         "latest": state.latest.as_ref().map(|release| release.tag.clone()),
         "channel": channel,
+        "stable": state.stable,
         "phase": state.phase,
         "progress": state.progress,
         "error": state.error,
@@ -635,8 +701,9 @@ pub(crate) async fn refreshed(app: &App) -> Result<Value, String> {
         }
         state.checked = Some(Instant::now());
         match found {
-            Ok(found) => {
+            Ok((found, stable)) => {
                 state.latest = found;
+                state.stable = stable;
                 state.check_error = None;
             }
             Err(error) => {
@@ -659,6 +726,7 @@ pub(crate) fn start(app: &Arc<App>) {
     if !app.updater.enabled() {
         return;
     }
+    keep_channel(app.store.home());
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
         while let Some(app) = weak.upgrade() {
@@ -1325,6 +1393,19 @@ pub fn exec_if_asked() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_channel_nobody_set_is_the_builds_own() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(channel_for(home.path(), "nightly-160"), "nightly");
+        assert_eq!(channel_for(home.path(), "v0.0.0"), "nightly");
+        assert_eq!(channel_for(home.path(), "v0.0.1"), "stable");
+        // One set stays, whatever's installed: a release taken on Nightly is followed by the next nightly.
+        write_channel(home.path(), "nightly").unwrap();
+        assert_eq!(channel_for(home.path(), "v0.0.1"), "nightly");
+        write_channel(home.path(), "stable").unwrap();
+        assert_eq!(channel_for(home.path(), "nightly-160"), "stable");
+    }
 
     #[test]
     fn an_app_bundle_is_found_from_its_programs() {

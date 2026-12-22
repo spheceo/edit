@@ -100,7 +100,7 @@ describe("Home's script rows and sharing", () => {
       { script: row("b", "Two"), shareFailed: { error: "ENOSPC: no space left on device, write", at: 1, step: "fetch" } },
     ]);
     expect(status("a")).toBe("Share againSharing stopped while sending the footage. Its preview changed while uploading.");
-    expect(status("b")).toMatch(/^Share againSharing stopped while bringing its preview to .+\. Your Mac's disk is full\. Free some space/);
+    expect(status("b")).toMatch(/^Share againSharing stopped while bringing its preview to .+\. Your computer's disk is full\. Free some space/);
   });
 
   it("a cancelled share says Cancelled on its row, with Share again, until the next share", () => {

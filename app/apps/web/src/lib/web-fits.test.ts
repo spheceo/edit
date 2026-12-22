@@ -1,7 +1,7 @@
 // The check before the website is deployed (scripts/web-fits.ts): what it takes as a route the web calls.
 import { describe, expect, it } from "vitest";
 
-import { aboutServer, addressesOf, calls, missingRoutes, oldestThatFits, routesOf } from "../../../../scripts/web-fits";
+import { aboutServer, addressesOf, calls, missingRoutes, oldestOf, oldestThatFits, routesOf, type Out } from "../../../../scripts/web-fits";
 
 const server = `Router::new()
   .route("/api/thumbnails", get(list).post(create))
@@ -28,14 +28,28 @@ describe("whether the website works with a nightly", () => {
     expect(missingRoutes(web, now, now)).toEqual([]);
   });
 
-  it("answers the oldest nightly that fits, and none when the newest doesn't", () => {
-    const out = [151, 152, 154, 155, 158, 160];
-    for (const first of out) expect(oldestThatFits(out, (nightly) => nightly >= first)).toBe(first);
-    expect(oldestThatFits(out, () => false)).toBeNull();
+  const out = (...tags: string[]) => tags.map((tag, at) => ({ tag, at: String(at) }));
+
+  it("answers the oldest build that fits, and none when the newest doesn't", () => {
+    const tags = ["nightly-151", "nightly-152", "nightly-154", "nightly-155", "nightly-158", "nightly-160"];
+    for (const [first, tag] of tags.entries()) expect(oldestThatFits(out(...tags), (one) => tags.indexOf(one) >= first)).toBe(tag);
+    expect(oldestThatFits(out(...tags), () => false)).toBeNull();
     expect(oldestThatFits([], () => true)).toBeNull();
     let looks = 0;
-    oldestThatFits(out, () => ++looks > 0);
+    oldestThatFits(out(...tags), () => ++looks > 0);
     expect(looks).toBe(2);
+  });
+
+  it("never leaves people on Stable behind", () => {
+    const [n151, n152, v1, n153, v2] = out("nightly-151", "nightly-152", "v0.0.1", "nightly-153", "v0.0.2") as [Out, Out, Out, Out, Out];
+    // Nightlies alone, as before the first release.
+    expect(oldestOf([n151, n152], [], (tag) => tag === "nightly-152")).toBe("152");
+    expect(oldestOf([n151, n152], [], () => false)).toBe("early");
+    // The newest release can't use it: it waits, whatever the nightlies can.
+    expect(oldestOf([n151, n152, n153], [v1], (tag) => tag === "nightly-153")).toBe("held");
+    expect(oldestOf([n151, n152, n153], [v1], (tag) => tag !== "nightly-151")).toBe("152 0.0.1");
+    // A release after every nightly is what the nightlies are offered.
+    expect(oldestOf([n151, n152, n153], [v1, v2], (tag) => tag === "v0.0.2")).toBe("154 0.0.2");
   });
 
   it("minds a shape the nightly doesn't send, not a constant the web brings along", () => {

@@ -31,7 +31,7 @@ import type { BuildStatus, ChatTurn, Clip, Highlight, Research, Script } from ".
 import { FOOTAGE_SHORTCUTS, Shortcuts } from "./shortcuts";
 import { bandsOf, ReviewButton, ReviewDialog, useReview } from "./review";
 import { Icon, Menu } from "./ui";
-import { MOD, SHIFT_MOD, THE_MACHINE } from "../lib/platform";
+import { MOD, SHIFT_MOD, thisMachine } from "../lib/platform";
 
 export type View = "video" | "script" | "split";
 const VIEWS: { value: View; label: string }[] = [
@@ -635,7 +635,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
       const done = window.document.execCommand("copy");
       area.remove();
       if (!done) {
-        setError(`This browser would not copy the script. Open Edit on ${THE_MACHINE}, or select the text by hand.`);
+        setError(`This browser would not copy the script. Open Edit on ${thisMachine()}, or select the text by hand.`);
         return;
       }
     }

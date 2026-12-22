@@ -1,13 +1,23 @@
-// The words that name the machine Edit runs on, and its shortcut keys: a
-// Mac's ("this Mac", Finder, ⌘) on a Mac, a Linux desktop's elsewhere ("this
-// computer", Files, Ctrl+). From the platform this page runs on, which is the
-// machine running Edit in its window (another device's browser is the rare case).
+// What the page calls the computer Edit's work is on, and this browser's own names for things. They can be two
+// computers: the website, or a desktop looking at another one. Here it's "this Mac" or "this PC", from the browser;
+// elsewhere "your Mac" or "your PC", from the model that computer reports, and "your computer" until it has.
 
-const MAC = typeof navigator === "undefined" || /Mac|iPhone|iPad/.test(navigator.platform);
+import { hosted, selected } from "./devices";
 
-export const THIS_MACHINE = MAC ? "this Mac" : "this computer";
-export const THE_MACHINE = MAC ? "the Mac" : "the computer";
-export const THEIR_MACHINE = MAC ? "their Mac" : "their computer";
+const PLATFORM = typeof navigator === "undefined" ? "Mac" : navigator.platform;
+const MAC = /Mac|iPhone|iPad/.test(PLATFORM);
+const HERE = /Mac/.test(PLATFORM) ? "this Mac" : /Linux (x86|i\d86)|Win/.test(PLATFORM) ? "this PC" : "this computer";
+
+let away = "your computer";
+
+/** The model of the computer this page works on ("Macmini9,1", "XPS 15 9530"), once the list of them has it. */
+export function worksOn(model: string | null | undefined) {
+  away = !model ? "your computer" : /mac/i.test(model) ? "your Mac" : "your PC";
+}
+
+/** "this Mac", "your PC": the computer the footage, exports and agent this page shows are on. */
+export const thisMachine = () => (hosted || selected !== null ? away : HERE);
+
 export const FILE_MANAGER = MAC ? "Finder" : "Files";
 /** A shortcut's modifier as labels show it: "⌘Z" on a Mac, "Ctrl+Z" elsewhere. */
 export const MOD = MAC ? "⌘" : "Ctrl+";

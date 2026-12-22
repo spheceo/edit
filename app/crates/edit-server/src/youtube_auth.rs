@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 
 use crate::diag;
+use crate::export_capacity::THIS_MACHINE;
 
 /// The cookies that say a YouTube account is signed in.
 const SIGNED_IN: [&str; 3] = ["LOGIN_INFO", "SAPISID", "__Secure-3PAPISID"];
@@ -31,12 +32,6 @@ const SIGNED_IN: [&str; 3] = ["LOGIN_INFO", "SAPISID", "__Secure-3PAPISID"];
 const CHECK_VIDEO: &str = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
 /// The Keychain dialog waits for the person: time to answer it.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3 * 60);
-
-const THIS_MACHINE: &str = if cfg!(target_os = "macos") {
-    "this Mac"
-} else {
-    "this computer"
-};
 
 /// Where reading Chrome's YouTube sign-in works: macOS and Linux.
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
@@ -698,7 +693,12 @@ pub fn check(home: &Path) -> SignIn {
     {
         checked(
             false,
-            Some("The Mac didn't let Edit read Chrome's sign-in (the Keychain dialog was denied or closed).".to_owned()),
+            Some(if cfg!(target_os = "macos") {
+                "The Mac didn't let Edit read Chrome's sign-in (the Keychain dialog was denied or closed)."
+            } else {
+                "The PC didn't let Edit read Chrome's sign-in (its keyring is locked, or said no)."
+            }
+            .to_owned()),
         )
     } else {
         checked(

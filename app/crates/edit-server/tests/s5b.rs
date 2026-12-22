@@ -2177,6 +2177,61 @@ async fn the_update_is_found_per_channel_checked_and_swapped_in() {
     until("the restart is asked for", edit_server::update::restarting).await;
 }
 
+/// Stable is there to pick once a release is out, and moves a nightly onto it, releases only from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stable_can_be_picked_once_a_release_is_out() {
+    let _turn = SERIAL.lock().await;
+    let build = |tag: &str| {
+        json!({
+            "tag_name": tag, "published_at": if tag.starts_with('v') { "2026-12-01T00:00:00Z" } else { "2026-12-02T00:00:00Z" },
+            "draft": false,
+            "assets": ([
+                format!("edit-{}.tar.gz", edit_server::update::asset_target()),
+                format!("Edit-{}.zip", edit_server::update::asset_target()),
+            ].map(|name| json!({
+                "name": name, "browser_download_url": "http://127.0.0.1:9/edit", "size": 1,
+                "digest": format!("sha256:{}", "0".repeat(64)),
+            }))),
+        })
+    };
+    let newest = Arc::new(std::sync::Mutex::new("v0.0.0"));
+    let latest = Arc::clone(&newest);
+    let github = Router::new()
+        .route(
+            "/releases",
+            get(move || async move { Json(json!([build("nightly-99999")])) }),
+        )
+        .route(
+            "/releases/latest",
+            get(move || async move { Json(build(*latest.lock().unwrap())) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}/releases", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, github).await.unwrap() });
+    let home = Home::new();
+    let client = Client::open(&home);
+    let look = || {
+        client.app.updater.use_sources(|sources| {
+            sources.api.clone_from(&api);
+            sources.feed = None;
+            sources.enabled = Some(true);
+        });
+        client.get("/api/update")
+    };
+    // The first release, from before Stable was a channel, isn't one to move to.
+    let status = look().await.json();
+    assert_eq!(status["stable"], Value::Null, "{status}");
+    *newest.lock().unwrap() = "v9.9.9";
+    let status = look().await.json();
+    assert_eq!(status["stable"], "v9.9.9", "{status}");
+    assert_eq!(status["latest"], "nightly-99999");
+    let moved = client
+        .put("/api/update/channel", json!({ "channel": "stable" }))
+        .await
+        .json();
+    assert_eq!(moved["latest"], "v9.9.9", "{moved}");
+}
+
 /// The window may disconnect before GitHub answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn update_check_finishes_after_the_client_disconnects() {
@@ -3259,7 +3314,6 @@ async fn devices_only_names_this_persons_computers_and_never_falls_back_to_local
         "mini-12345/api/account/sign-out",
         "mini-12345/api/devices/other-1234/api/projects",
         "mini-12345/remote/admin",
-        "mini-12345/api/update",
     ] {
         assert_eq!(
             client.get(&format!("{route}/{path}")).await.status,
@@ -3277,6 +3331,11 @@ async fn devices_only_names_this_persons_computers_and_never_falls_back_to_local
     let answer = client.delete(&format!("{route}/mini-12345")).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
     assert_eq!(*forgotten.lock().unwrap(), ["mini-12345"]);
+    // Its update is asked of it, like any other request.
+    let update = client
+        .post("/api/devices/mini-12345/api/update", json!({}))
+        .await;
+    assert_eq!(update.status, StatusCode::SERVICE_UNAVAILABLE);
     let made = client
         .post(
             "/api/devices/mini-12345/api/projects",

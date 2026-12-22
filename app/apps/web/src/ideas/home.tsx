@@ -166,7 +166,7 @@ export function NoIdeas({ onNew }: { onNew: () => void }) {
       <IdeasGlyph size={22} className="text-muted" />
       <div className="mt-3 text-[14px] font-medium">No ideas yet</div>
       <p className="mt-1 max-w-[380px] text-[12.5px] text-muted">Paste a YouTube interrogation or bodycam video, or an article: Claude writes the titles and the thumbnail guide, and you send it to the board.</p>
-      <Button className="mt-4" variant="light" onClick={onNew}>
+      <Button className="mt-4" variant="primary" onClick={onNew}>
         New idea
       </Button>
     </div>

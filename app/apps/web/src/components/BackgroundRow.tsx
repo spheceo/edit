@@ -73,7 +73,7 @@ export function BackgroundRow({ projectId, marked, running }: { projectId: strin
                   {shortSpan(Math.max(0, now - run.started_at))}
                 </span>
               </span>
-              <button type="button" disabled={stopping === run.key} onClick={() => void stop(run.key)} className="shrink-0 leading-5 font-medium text-fg transition-colors hover:text-primary disabled:opacity-45">
+              <button type="button" disabled={stopping === run.key} onClick={() => void stop(run.key)} className="shrink-0 leading-5 font-medium text-fg transition-colors hover:text-danger disabled:opacity-45">
                 Stop
               </button>
             </div>

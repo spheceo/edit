@@ -728,7 +728,7 @@ function ShowFile({ path }: { path: string }) {
       </Button>
     );
   return (
-    <a className="inline-flex h-[34px] items-center gap-1.5 rounded-lg border border-primary bg-primary px-3.5 text-[13px] font-medium text-white transition-colors hover:border-primary-hover hover:bg-primary-hover" href={machinePath(`/api/exports/file?path=${encodeURIComponent(path)}`)} download>
+    <a className="inline-flex h-[34px] items-center gap-1.5 rounded-lg border border-primary bg-primary px-3.5 text-[13px] font-semibold text-bg transition-colors hover:border-primary-hover hover:bg-primary-hover" href={machinePath(`/api/exports/file?path=${encodeURIComponent(path)}`)} download>
       <Download size={13} /> Download
     </a>
   );

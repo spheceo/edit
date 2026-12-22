@@ -43,11 +43,13 @@
   --color-playhead: #ff3d6e;
   --color-agent: #a78bfa;
 
-  --color-primary: #ff0033;
-  --color-primary-hover: #ff2a55;
+  /* White acts (Sphe, Dec 22: the logo has the colour, the rest is black and white); red is only for errors and deleting. */
+  --color-primary: #ededed;
+  --color-primary-hover: #ffffff;
   --color-danger: #ff5c70;
-  --color-danger-soft: #ff00331f;
-  --color-danger-solid: #ff0033;
+  --color-danger-soft: #ff5c701f;
+  --color-danger-solid: #d93a4f;
+  --color-danger-solid-hover: #e5495e;
   --color-success: #7fd18b;
   --color-success-soft: #7fd18b1a;
   --color-warning: #f5a05a;
@@ -234,13 +236,13 @@ html.viewer-full [data-viewer-full] *:not(.invisible, .invisible *) {
   }
 }
 
-/* An export's red fill while it waits on its graphics: a light sweep across it (the Exports card, its bars). */
+/* An export's fill while it waits on its graphics: a shade sweeping across it (the Exports card, its bars). */
 .fill-shimmer {
-  background: linear-gradient(90deg, var(--color-primary) 0%, var(--color-primary) 35%, #ff4d6a 50%, var(--color-primary) 65%, var(--color-primary) 100%);
+  background: linear-gradient(90deg, var(--color-primary) 0%, var(--color-primary) 35%, #a3a3a3 50%, var(--color-primary) 65%, var(--color-primary) 100%);
   background-size: 200% 100%;
   animation: shimmer 1.6s linear infinite;
 }
-/* An export step under way: a red ring turning. */
+/* An export step under way: a ring turning. */
 @keyframes step-spin {
   to { transform: rotate(360deg); }
 }

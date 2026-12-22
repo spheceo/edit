@@ -144,7 +144,7 @@ function DocExportRow({ script, onChange }: { script: Script; onChange: (script:
   );
 }
 
-/** The topbar's Share button, the same red Share as the edit page. Open notes still show as a count. */
+/** The topbar's Share button, the same white Share as the edit page. Open notes still show as a count. */
 export function ReviewButton({ script, open, approved, onClick }: { script: Script; open: number; approved: ReviewApproval | null; onClick: () => void }) {
   const shared = !!script.review;
   return (

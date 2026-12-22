@@ -122,7 +122,7 @@ export function ChannelsActions() {
   const { channel, group } = useOpen();
   if (open === null)
     return teacher ? (
-      <Button variant="light" onClick={() => dialog("add")}>
+      <Button variant="primary" onClick={() => dialog("add")}>
         <Plus size={15} strokeWidth={2.2} /> Add channel
       </Button>
     ) : null;
@@ -630,7 +630,7 @@ function GroupPage({ group, members, work }: { group: Group; members: Channel[];
         }
       />
       <AddToGroup open={which === "add-to-group"} group={group} onClose={() => dialog(null)} />
-      <ConfirmDialog open={which === "ungroup"} onClose={() => dialog(null)} onConfirm={ungroup} busy={busy} tone="light" title="Ungroup these channels?" detail="Each keeps a copy of the shared style as its own." confirm="Ungroup" />
+      <ConfirmDialog open={which === "ungroup"} onClose={() => dialog(null)} onConfirm={ungroup} busy={busy} tone="primary" title="Ungroup these channels?" detail="Each keeps a copy of the shared style as its own." confirm="Ungroup" />
     </>
   );
 }

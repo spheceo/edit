@@ -555,7 +555,7 @@ export function Home() {
               <UpdateButton />
               {/* One main action a screen, in white (the user, Oct 30). */}
               {inIdeas ? (
-                <Button variant="light" onClick={() => setIdeaOpen(true)}>
+                <Button variant="primary" onClick={() => setIdeaOpen(true)}>
                   <Plus size={15} strokeWidth={2.2} /> New idea
                 </Button>
               ) : inChannels ? (
@@ -563,11 +563,11 @@ export function Home() {
               ) : inExports ? (
                 <ExportsActions />
               ) : inThumbnails ? (
-                <Button variant="light" onClick={() => setThumbOpen(true)}>
+                <Button variant="primary" onClick={() => setThumbOpen(true)}>
                   <Plus size={15} strokeWidth={2.2} /> New thumbnail
                 </Button>
               ) : newWork !== null ? (
-                <Button variant="light" onClick={() => startNew(newWork)}>
+                <Button variant="primary" onClick={() => startNew(newWork)}>
                   <Plus size={15} strokeWidth={2.2} /> {newWork === "script" ? "New script" : "New edit"}
                 </Button>
               ) : null}
@@ -698,7 +698,7 @@ function FirstEdit({ cloudOn, onNew }: { cloudOn: boolean; onNew: (() => void) |
           : "Projects live on this machine. Import footage, cut it, and let an agent build the polish."}
       </p>
       {onNew !== null && (
-        <Button className="mt-6" variant="light" onClick={onNew}>
+        <Button className="mt-6" variant="primary" onClick={onNew}>
           <Plus size={15} strokeWidth={2.2} /> New project
         </Button>
       )}

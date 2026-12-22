@@ -254,7 +254,7 @@ export function Draft({ at, bounds, scale, n, placeholder = "What should change 
           className="block w-full resize-none bg-transparent px-1.5 py-1 text-[13px] leading-snug text-fg outline-none placeholder:text-faint"
         />
         <div className="flex items-center justify-end gap-1.5 pt-1">
-          <Button variant="light" size="sm" disabled={text.trim() === ""} onClick={save}>
+          <Button variant="primary" size="sm" disabled={text.trim() === ""} onClick={save}>
             Comment
           </Button>
         </div>

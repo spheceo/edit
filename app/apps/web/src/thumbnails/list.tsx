@@ -60,7 +60,7 @@ export function ThumbnailGrid({ filters, onMake }: { filters: Filters; onMake: (
         <ThumbnailGlyph size={36} className="text-faint" />
         <h2 className="mt-5 text-[20px] font-semibold tracking-[-0.02em]">Make a thumbnail with Claude</h2>
         <p className="mt-2 max-w-[400px] text-muted">Give it a frame or a thumbnail to start from, or describe one. It makes pictures on the team's OpenArt account, cleans the base of overlays, and lays out the REC overlay and captions as the team does.</p>
-        <Button variant="light" className="mt-6" onClick={onMake}>
+        <Button variant="primary" className="mt-6" onClick={onMake}>
           <Plus size={15} strokeWidth={2.2} /> New thumbnail
         </Button>
       </div>

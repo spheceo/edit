@@ -479,6 +479,15 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
       expect((await sweepStorage(env, now + 5 * DAY))?.classes.intermediates.objects).toBe(1);
       expect(await queue()).toEqual([{ kind: "edit-sweep:intermediates", target: proxy }]);
       expect(await flags()).toEqual({ originalReady: 1, proxyReady: 0 });
+      // Used again before it was deleted, the same object still there: it stays, and the deletion is dropped.
+      const [waiting] = (await d1.db.prepare('SELECT * FROM "cleanup"').all<Record<string, unknown>>()).results;
+      const ready = (on: number) => d1.db.prepare('UPDATE "editMedia" SET "proxyReady" = ? WHERE "_id" = ?').bind(on, mid).run();
+      await ready(1);
+      expect(await emptyCleanups(env)).toEqual({ deleted: 0, failed: 0 });
+      expect(deleted).toEqual([]);
+      expect(await queue()).toEqual([]);
+      await ready(0);
+      await d1.db.prepare(`INSERT INTO "cleanup" (${Object.keys(waiting!).map((name) => `"${name}"`).join(", ")}) VALUES (${Object.keys(waiting!).map(() => "?").join(", ")})`).bind(...Object.values(waiting!)).run();
       expect(await emptyCleanups(env)).toEqual({ deleted: 1, failed: 0 });
       expect(deleted).toEqual([proxy]);
     } finally {

@@ -1,10 +1,12 @@
 //! The timeline a shared version carries, for the review page to draw under its player: what the edit's own timeline
 //! shows (the web's `timelineRows.ts`, kind for kind), so a reviewer can point at the graphic or the sound they mean.
 //!
-//! `{ rows: [{ kind, blocks: [[startMs, endMs, name]] }], covers?: [[startMs, endMs, name]] }`, at
-//! `<export>/timeline.json` and named in the version's meta as `timelineKey`. Only what the video itself has: nothing
-//! on a hidden or a muted track, and names only, never a clip's id or a file's path. Left out because the page has them
-//! already: the subtitles (the transcript's words, in the language watched) and the blurs and mutes (`marks`).
+//! `{ rows: [{ kind, blocks: [[startMs, endMs, name, level?]] }], covers?: [[startMs, endMs, name]] }`, at
+//! `<export>/timeline.json` and named in the version's meta as `timelineKey`. A picture's `level` is its track's place
+//! in the edit, the highest on top, so the page draws what covers something else above it. Only what the video itself
+//! has: nothing on a hidden or a muted track, and names only, never a clip's id or a file's path. Left out because the
+//! page has them already: the subtitles (the transcript's words, in the language watched) and the blurs and mutes
+//! (`marks`).
 
 use edit_core::{Clip, ClipContent, LibraryKind, Media, MediaKind, Project};
 use serde_json::{json, Value};
@@ -24,6 +26,8 @@ const ROWS: [&str; 9] = [
     "music",
     "sfx",
 ];
+/// The rows whose blocks cover one another: these say their track's level. Sounds only mix.
+const PICTURES: [&str; 5] = ["graphics", "captions", "cutins", "footage", "looks"];
 /// A name's most characters: the review page's own limit for a label.
 const NAME_MOST: usize = 200;
 
@@ -128,7 +132,16 @@ pub fn file(project: &Project) -> Option<Vec<u8>> {
         if end <= start {
             continue;
         }
-        let block = json!([start, end, name_of(project, clip)]);
+        let name = name_of(project, clip);
+        let level = project
+            .tracks
+            .iter()
+            .position(|track| track.id == clip.track)
+            .filter(|_| PICTURES.contains(&kind));
+        let block = level.map_or_else(
+            || json!([start, end, name]),
+            |level| json!([start, end, name, level]),
+        );
         if kind == "cover" {
             covers.push(block);
         } else if let Some(row) = ROWS
@@ -166,6 +179,7 @@ mod tests {
         project.tracks = serde_json::from_value(json!([
             { "id": "v1", "kind": "video" }, { "id": "off", "kind": "video", "hidden": true },
             { "id": "subs", "kind": "video", "subtitles": true },
+            { "id": "v2", "kind": "video" },
             { "id": "a1", "kind": "audio" }, { "id": "mute", "kind": "audio", "muted": true },
         ]))
         .expect("tracks");
@@ -215,7 +229,7 @@ mod tests {
             json!({ "media": "cam", "name": "An unused take" }),
         );
         clip("text", "subs", 0, json!({ "text": "Hello" }));
-        clip("text", "v1", 0, json!({ "text": "TWO\n  WEEKS EARLIER" }));
+        clip("text", "v2", 0, json!({ "text": "TWO\n  WEEKS EARLIER" }));
         clip(
             "adjustment",
             "v1",
@@ -237,11 +251,11 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&sent).expect("json"),
             json!({ "rows": [
-                { "kind": "graphics", "blocks": [[2000, 3000, "Speed card"]] },
-                { "kind": "captions", "blocks": [[0, 1000, "TWO WEEKS EARLIER"]] },
-                { "kind": "cutins", "blocks": [[1000, 2000, "Cut-in 2 · Street"]] },
-                { "kind": "footage", "blocks": [[0, 1000, "cam name"]] },
-                { "kind": "looks", "blocks": [[1000, 2000, "Grade"]] },
+                { "kind": "graphics", "blocks": [[2000, 3000, "Speed card", 0]] },
+                { "kind": "captions", "blocks": [[0, 1000, "TWO WEEKS EARLIER", 3]] },
+                { "kind": "cutins", "blocks": [[1000, 2000, "Cut-in 2 · Street", 0]] },
+                { "kind": "footage", "blocks": [[0, 1000, "cam name", 0]] },
+                { "kind": "looks", "blocks": [[1000, 2000, "Grade", 0]] },
                 { "kind": "footsound", "blocks": [[0, 1000, "cam name"]] },
                 { "kind": "voiceover", "blocks": [[1000, 2000, "Voice-over 1"]] },
                 { "kind": "music", "blocks": [[2000, 3000, "song name"]] },

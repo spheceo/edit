@@ -8,6 +8,7 @@ export { BrowserSession } from "./session";
 
 export interface Env {
   ASSETS: Service;
+  RELAY: Service;
   SESSIONS: { idFromName(name: string): unknown; idFromString(id: string): unknown; get(id: unknown): Service };
   SIGN_IN: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
@@ -166,6 +167,12 @@ export async function handle(request: Request, env: Env, send: typeof fetch = fe
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+  // Edit's MCP server is the relay's (its src/bots/): this is only its address. Nothing of a browser's sign-in goes along.
+  if (path === "/mcp" || path === "/mcp/" || path.startsWith("/files/") || path.startsWith("/.well-known/oauth-protected-resource")) {
+    const headers = new Headers(request.headers);
+    headers.delete("cookie");
+    return env.RELAY.fetch(new Request(request, { headers })).catch(() => json({ error: "Edit isn't answering just now. Try again in a moment." }, 502));
+  }
   if (path === "/auth/callback") return arrive(request, url, env);
   if (!path.startsWith("/api/")) return path === "/api" ? missing() : env.ASSETS.fetch(request);
   if (path.startsWith(PREVIEWS)) return preview(request, url, env, send).catch(offline);

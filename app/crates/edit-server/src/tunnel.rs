@@ -15,6 +15,9 @@
 //!   GET  /remote/diagnostics  admins: this computer's report (remote_actions.rs)
 //!   GET  /remote/logs         admins: the log, picked as `edit logs` picks it
 //!   POST /remote/admin        admins: unstick, resume, restart, update, update-when-idle, hold, release, say, open, sh
+//!   GET  /files/{ticket}/…    a clip a bot was made, by its link (bots.rs)
+//!
+//! A bot the person connected knocks with a token of its own, and gets only what bots.rs lists.
 //!
 //! One Edit per computer holds the tunnel of a relay: a lock in `~/.edit-tunnels` names the holder, and the default
 //! home's Edit (prod) comes before `~/.edit-dev`'s, which comes before any other (a trial's, a test's).
@@ -104,6 +107,8 @@ pub struct Caller {
     until: u64,
     /// The credential's own expiry bounds a personal live stream even after the HTTP upgrade.
     pub(crate) expires: u64,
+    /// A bot of theirs, not themselves (bots.rs).
+    pub(crate) bot: Option<crate::bots::Bot>,
 }
 
 struct Running {
@@ -221,8 +226,20 @@ impl Tunnel {
                 email: None,
                 until: now_ms() + CHECKED_MS,
                 expires: now_ms() + SESSION_MS,
+                bot: None,
             },
         );
+    }
+
+    /// Tests: a token taken as one of this person's bots.
+    pub fn trust_bot_for_tests(&self, token: &str, sub: &str, admin: bool) {
+        self.trust_for_tests(token, sub, admin);
+        if let Some(caller) = self.checked.lock().get_mut(token) {
+            caller.bot = Some(crate::bots::Bot {
+                name: "Test bot".to_owned(),
+                connection: "test".to_owned(),
+            });
+        }
     }
 
     /// The door's sessions and checked tokens forgotten (a sign-in change).
@@ -990,6 +1007,8 @@ pub struct Claims {
     pub email: Option<String>,
     /// Seconds since the epoch.
     pub exp: Option<u64>,
+    /// The bot it was made for (bots.rs); never in a person's own.
+    pub bot: Option<crate::bots::Bot>,
 }
 
 fn unbase64(text: &str) -> Option<Vec<u8>> {
@@ -1121,12 +1140,28 @@ pub fn verify(
             .map(str::to_owned)
     };
     let sub = text("sub").ok_or_else(|| bad("names nobody"))?;
+    let bot = match payload.get("bot") {
+        None | Some(Value::Null) => None,
+        Some(bot) => {
+            let said = |name: &str| {
+                bot.get(name)
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+            };
+            Some(crate::bots::Bot {
+                name: said("name").unwrap_or_else(|| "A bot".to_owned()),
+                connection: said("connection").ok_or_else(|| bad("a bot with no connection"))?,
+            })
+        }
+    };
     Ok(Claims {
         sub,
         admin: payload.get("admin") == Some(&Value::Bool(true)),
         name: text("name"),
         email: text("email"),
         exp,
+        bot,
     })
 }
 
@@ -1197,9 +1232,23 @@ async fn person_of(app: &App, token: &str) -> Option<Caller> {
         }
     }
     let issuer = app.accounts.url();
-    let mut claims = verify(token, &keys_for(app, false).await, &issuer, "edit", now);
+    // A bot's token is made for the MCP server alone, and says it's a bot's; the person's for "edit", and doesn't.
+    let resource = crate::bots::resource(&app.relay.url());
+    let read = |keys: &[Jwk]| match verify(token, keys, &issuer, "edit", now) {
+        Err(Refused::Bad(_)) => {
+            verify(token, keys, &issuer, &resource, now).and_then(|claims| match claims.bot {
+                Some(_) => Ok(claims),
+                None => Err(Refused::Bad("for the MCP server, but no bot's".to_owned())),
+            })
+        }
+        Ok(claims) if claims.bot.is_some() => Err(Refused::Bad(
+            "a bot's, but not for the MCP server".to_owned(),
+        )),
+        read => read,
+    };
+    let mut claims = read(&keys_for(app, false).await);
     if claims == Err(Refused::NoKey) {
-        claims = verify(token, &keys_for(app, true).await, &issuer, "edit", now);
+        claims = read(&keys_for(app, true).await);
     }
     let claims = claims.ok()?;
     let expires = claims.exp.map_or(now + SESSION_MS, |exp| {
@@ -1212,6 +1261,7 @@ async fn person_of(app: &App, token: &str) -> Option<Caller> {
         email: claims.email,
         until: (now + CHECKED_MS).min(expires),
         expires,
+        bot: claims.bot,
     };
     let mut checked = app.tunnel.checked.lock();
     if checked.len() > 256 {
@@ -1273,6 +1323,13 @@ fn answered(value: Value) -> Response {
 
 /// Every request through the tunnel: answered here (a refusal, `/remote/*`), or let in to the routes.
 pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
+    // A clip a bot was made, by its unguessable link (bots.rs).
+    if matches!(*request.method(), Method::GET | Method::HEAD)
+        && request.uri().path().starts_with("/files/")
+    {
+        let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+        return crate::bots::file(&app, &method, request.headers(), &path).await;
+    }
     let owner = app
         .accounts
         .person()
@@ -1293,6 +1350,14 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
     // The personal picker always names its computer. Even an admin using it must match
     // both the account and the machine. A stale tunnel must not accept somebody else's job.
     let device = request.headers().get("x-edit-device");
+    if who.bot.is_some()
+        && (device.is_none() || !crate::bots::permitted(request.method(), request.uri().path()))
+    {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "Bots can't do this. The person does it themselves in Edit.",
+        );
+    }
     if who.sub != owner && (!who.admin || device.is_some()) {
         return refuse(
             StatusCode::FORBIDDEN,
@@ -1315,6 +1380,12 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
             );
         }
         request.extensions_mut().insert(who.clone());
+    }
+    if who.bot.is_some() {
+        request = match bots_request(request).await {
+            Ok(request) => request,
+            Err(refused) => return refused,
+        };
     }
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
@@ -1414,6 +1485,21 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
             response
         }
     }
+}
+
+/// A bot's request as the routes get it: only the fields a bot may send, and from afar, as the person's own would be.
+async fn bots_request(request: Request) -> Result<Request, Response> {
+    let (mut parts, body) = request.into_parts();
+    let kept = axum::body::to_bytes(body, crate::bots::BODY)
+        .await
+        .ok()
+        .and_then(|bytes| crate::bots::only_fields(&bytes))
+        .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "Send a JSON object."))?;
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts
+        .headers
+        .insert("x-edit-from-afar", HeaderValue::from_static("1"));
+    Ok(Request::from_parts(parts, axum::body::Body::from(kept)))
 }
 
 async fn logs(app: &Arc<App>, query: &str) -> Response {

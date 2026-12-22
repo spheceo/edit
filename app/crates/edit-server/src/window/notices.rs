@@ -100,6 +100,11 @@ impl Window {
         }
     }
 
+    /// Who else hears what the person is told, whether or not a page is there to show it.
+    pub(crate) fn on_notice(&self, hear: impl Fn(&Notice) + Send + Sync + 'static) {
+        let _ = self.heard.set(Box::new(hear));
+    }
+
     pub fn notify(&self, notice: Notice) -> bool {
         let mut state = self.viewers.lock();
         state
@@ -109,6 +114,9 @@ impl Window {
             return false;
         }
         state.recent.insert(notice.key.clone(), Instant::now());
+        if let Some(hear) = self.heard.get() {
+            hear(&notice);
+        }
         let message = |how: &str| json!({"type":"notice","how":how,"notice":notice}).to_string();
         let mut focused = state.pages.values().filter(|page| page.focused).peekable();
         if focused.clone().any(|page| shows(&page.path, &notice.path)) {

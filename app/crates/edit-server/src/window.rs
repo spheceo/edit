@@ -15,6 +15,7 @@
 
 pub(crate) mod notices;
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -143,6 +144,8 @@ pub struct Window {
     viewers: Mutex<notices::Viewers>,
     state: Mutex<State>,
     hold: Mutex<Duration>,
+    /// Hears every notice, shown or not (bots.rs).
+    heard: OnceLock<Box<dyn Fn(&Notice) + Send + Sync>>,
 }
 
 impl Default for Window {
@@ -151,6 +154,7 @@ impl Default for Window {
             state: Mutex::new(State::default()),
             viewers: Mutex::default(),
             hold: Mutex::new(HOLD),
+            heard: OnceLock::new(),
         }
     }
 }

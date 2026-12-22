@@ -204,6 +204,15 @@ new_sqlite_classes = ["Devices"]
 tag = "v10-no-backend"
 deleted_classes = ["Backend"]
 
+# What a person's bots are told of (bots/events.ts): one object per person, keeping what happened and who asked to hear.
+[[durable_objects.bindings]]
+name = "BOTS"
+class_name = "BotEvents"
+
+[[migrations]]
+tag = "v11-bots"
+new_sqlite_classes = ["BotEvents"]
+
 # ── dev: edit-relay-dev (Oct 31) ──────────────────────────────────────────
 # What `just dev` and agents call (EDIT_RELAY_URL), with Infisical dev's
 # secrets (`bun scripts/push-secrets.ts --yes`) and dev's own Convex and R2. Deploy: `npx wrangler deploy --env dev`.
@@ -313,6 +322,10 @@ class_name = "Review"
 [[env.dev.durable_objects.bindings]]
 name = "DEVICES"
 class_name = "Devices"
+
+[[env.dev.durable_objects.bindings]]
+name = "BOTS"
+class_name = "BotEvents"
 
 [[env.dev.workflows]]
 name = "edit-drive-to-r2-dev"

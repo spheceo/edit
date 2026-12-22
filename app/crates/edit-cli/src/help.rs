@@ -139,6 +139,9 @@ USAGE
   edit clean watermark <project> --media <id|name> --range a-b [--astra] [--json]
   edit clean overlays <project> --media <id|name> --range a-b [--guide JSON] [--remove-timestamp] [--astra] [--json]
                           Preview up to 30 seconds with an optional Codex video and audio review
+  edit report "<what's wrong>" ["<what happened>"] [--project <id>]
+                          Report a problem with Edit itself on its GitHub, with private diagnostics for the
+                          team. The report is public: a project's id, never a video's or person's name
   edit jobs [--all] [cancel <key>]
                           This machine's work under way and just ended, with progress and time left
                           (--all: what ended earlier too); any key it lists cancels, saying what was kept

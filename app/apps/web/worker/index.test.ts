@@ -88,6 +88,7 @@ async function setup() {
   const ids = new Map<string, string>();
   const env: Env = {
     ASSETS: { fetch: async () => new Response("Edit") },
+    RELAY: { fetch: relay },
     SIGN_IN: { limit: async () => ({ success: true }) },
     SESSIONS: {
       idFromName: (name) => {
@@ -431,4 +432,16 @@ describe("Edit's web client", () => {
     expect((await (await ask("/api/account")).json()).signed_in).toBe(false);
     expect(send).toHaveBeenCalledTimes(1);
   });
+});
+
+it("hands Edit's MCP server to the relay, without the browser's sign-in", async () => {
+  const asked: Request[] = [];
+  const env = { RELAY: { fetch: async (request: Request) => (asked.push(request), Response.json({ ok: true })) }, ASSETS: { fetch: async () => new Response("Edit") } } as unknown as Env;
+  const ask = (path: string, init: RequestInit = {}) => handle(new Request(SITE + path, init), env);
+  await ask("/mcp", { method: "POST", body: "{}", headers: { authorization: "Bearer bot", cookie: "__Host-edit_web=x", origin: "https://chatgpt.com" } });
+  await ask("/.well-known/oauth-protected-resource/mcp");
+  await ask("/files/00000000000000aa/ticket/clip.mp4", { headers: { range: "bytes=0-1" } });
+  expect(asked.map((one) => new URL(one.url).pathname)).toEqual(["/mcp", "/.well-known/oauth-protected-resource/mcp", "/files/00000000000000aa/ticket/clip.mp4"]);
+  expect([asked[0].method, asked[0].headers.get("authorization"), asked[0].headers.get("cookie")]).toEqual(["POST", "Bearer bot", null]);
+  expect(await (await ask("/mcp-notes")).text()).toBe("Edit");
 });

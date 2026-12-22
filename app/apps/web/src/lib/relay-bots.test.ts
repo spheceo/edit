@@ -1,0 +1,459 @@
+// Edit's MCP server (apps/relay/src/bots/): who may call it, what its tools ask of the person's computers, and what it
+// tells the bots that asked to be told.
+
+import { createHmac } from "node:crypto";
+import { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet, type JWK } from "jose";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
+import { bots, BotEvents, type BotsEnv } from "../../../relay/src/bots";
+import { goodAddress } from "../../../relay/src/bots/events";
+import { alike, publicly } from "../../../relay/src/bots/reports";
+import relay, { type Env } from "../../../relay/src/index";
+
+const ISSUER = "https://accounts.example.test";
+const HERE = "https://edit.spheceo.com/mcp";
+const MODERN = "2026-07-28";
+const PROJECT = "p1797921731351-7";
+let key: CryptoKey;
+let jwk: JWK;
+
+beforeAll(async () => {
+  const pair = await generateKeyPair("RS256", { extractable: true });
+  key = pair.privateKey;
+  jwk = { ...(await exportJWK(pair.publicKey)), kid: "k1", alg: "RS256", use: "sig" };
+});
+
+type Json = any; // Answers off the wire, asserted on.
+
+const token = (claims: Record<string, unknown> = {}, aud = HERE) =>
+  new SignJWT({ perms: ["use"], admin: false, bot: { name: "Grok Bot", site: "grok.com", connection: "bot-1" }, ...claims })
+    .setProtectedHeader({ alg: "RS256", kid: "k1" })
+    .setIssuer(ISSUER)
+    .setAudience(aud)
+    .setSubject("person-1")
+    .setIssuedAt()
+    .setExpirationTime("1h")
+    .sign(key);
+
+/** A Durable Object's storage, in memory. */
+function memory() {
+  const kept = new Map<string, unknown>();
+  let alarm: number | null = null;
+  return {
+    get: async <T,>(name: string) => structuredClone(kept.get(name)) as T | undefined,
+    put: async (name: string, value: unknown) => void kept.set(name, structuredClone(value)),
+    delete: async (name: string) => kept.delete(name),
+    list: async <T,>({ prefix }: { prefix: string }) => new Map([...kept].filter(([name]) => name.startsWith(prefix)).sort(([a], [b]) => (a < b ? -1 : 1))) as Map<string, T>,
+    getAlarm: async () => alarm,
+    setAlarm: async (at: number) => void (alarm = at),
+    ring: () => (alarm = null),
+    due: () => alarm,
+  };
+}
+
+interface Asked {
+  host: string;
+  method: string;
+  path: string;
+  body: Json;
+  headers: Headers;
+}
+
+let clock = 0;
+let asked: Asked[];
+/** What the internet answers: a computer's routes by "METHOD path", or whole hosts. */
+let answers: Record<string, (one: Asked) => Response | unknown>;
+let devices: Json[];
+let store: ReturnType<typeof memory>;
+let object: BotEvents;
+let env: BotsEnv;
+
+const send = async (input: string | URL | Request, init: RequestInit = {}) => {
+  const url = new URL(String(input));
+  const one: Asked = { host: url.host, method: init.method ?? "GET", path: url.pathname + url.search, body: typeof init.body === "string" ? JSON.parse(init.body) : undefined, headers: new Headers(init.headers) };
+  asked.push(one);
+  const answer = answers[`${one.host} ${one.method} ${url.pathname}`] ?? answers[`${one.method} ${url.pathname}`] ?? answers[one.host];
+  if (answer === undefined) return Response.json({ error: "not found" }, { status: 404 });
+  const said = answer(one);
+  return said instanceof Response ? said : Response.json(said);
+};
+
+const live = (score: number, total = 16) => ({ score, memory: { used: 4 * 1024 ** 3, total: total * 1024 ** 3 }, build: "nightly-1", agents: 0, exports: 0, working: [] });
+const state = (more: Json = {}) => ({ id: PROJECT, name: "Secret Case", agent: { running: false, queued: 0 }, lock: { cloud: true, here: true, holder: null }, questions: [], waiting: [], import: null, export: null, share: null, renders: null, ...more });
+const MINI = "edit-00000000000000aa.spheceo.com";
+const BOOK = "edit-00000000000000bb.spheceo.com";
+
+beforeEach(() => {
+  useKeys(createLocalJWKSet({ keys: [jwk] }));
+  readCutOffsWith(async () => Response.json({ revoked: [] }));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  clock = Date.parse("2026-12-22T12:00:00Z");
+  asked = [];
+  devices = [
+    { machine: "machine-mini", name: "Mac mini", hostname: MINI, online: true },
+    { machine: "machine-book", name: "MacBook Pro", hostname: BOOK, online: true },
+  ];
+  answers = {
+    [`${MINI} GET /api/bots/computer`]: () => live(20),
+    [`${BOOK} GET /api/bots/computer`]: () => live(90),
+    "GET /api/channels": () => ({ channels: [{ key: "ch-1", title: "The Fear Factory" }, { key: "ch-2", title: "Bodycam Files" }] }),
+    "GET /api/host/projects": () => ({ projects: [{ id: PROJECT, name: "Secret Case", channel: "ch-2", here: true, modified_ms: 5 }] }),
+    "GET /api/host/jobs": () => ({ jobs: [] }),
+    "accounts.example.test": () => ({ connected: true }),
+  };
+  store = memory();
+  env = {
+    ACCOUNTS_ISSUER: ISSUER,
+    GITHUB_ISSUES_TOKEN: "key",
+    DEVICES: { idFromName: (name) => name, get: () => ({ fetch: async () => Response.json({ devices }) }) },
+    BOTS: { idFromName: (name) => name, get: () => object },
+  };
+  object = new BotEvents({ storage: store }, env, send as typeof fetch, () => clock);
+});
+
+afterEach(() => {
+  useKeys(null);
+  readCutOffsWith(null);
+  vi.restoreAllMocks();
+});
+
+const post = async (message: Json, headers: Record<string, string> = {}, bearer?: string) =>
+  bots(new Request(HERE, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${bearer ?? (await token())}`, ...headers }, body: JSON.stringify(message) }), new URL(HERE), env, send);
+const rpc = async (method: string, params: Json = {}, bearer?: string): Promise<Json> => (await post({ jsonrpc: "2.0", id: 1, method, params }, {}, bearer)).json();
+/** A tool's answer: its JSON, or `{refused}`. */
+const use = async (name: string, args: Json = {}, bearer?: string): Promise<Json> => {
+  const { result } = await rpc("tools/call", { name, arguments: args }, bearer);
+  if (result.isError) return { refused: result.content[0].text };
+  return result.content.length > 1 ? result.content : JSON.parse(result.content[0].text);
+};
+const tell = (event: Json) => object.fetch(new Request("https://bots/tell", { method: "POST", body: JSON.stringify({ sub: "person-1", at: clock, machine: "machine-mini", computer: "Mac mini", ...event }) }));
+/** Rings the alarm until nothing is due by `until`. */
+const ring = async (until = clock) => {
+  for (let times = 0; times < 20 && store.due() !== null && store.due()! <= until; times++) {
+    clock = Math.max(clock, store.due()!);
+    store.ring();
+    await object.alarm();
+  }
+  clock = Math.max(clock, until);
+};
+
+describe("who may call it", () => {
+  it("says where to sign in, to a bot that hasn't", async () => {
+    const answer = await bots(new Request(HERE, { method: "POST", body: "{}" }), new URL(HERE), env, send);
+    expect(answer.status).toBe(401);
+    expect(answer.headers.get("www-authenticate")).toContain('resource_metadata="https://edit.spheceo.com/.well-known/oauth-protected-resource/mcp"');
+    const where = new URL("/.well-known/oauth-protected-resource/mcp", HERE);
+    expect(await (await bots(new Request(where), where, env, send)).json()).toMatchObject({ resource: HERE, authorization_servers: [ISSUER] });
+  });
+
+  it("takes only a bot's token made for it: never a person's, another server's, or one from before a sign-out", async () => {
+    expect((await post({}, {}, await token({ bot: undefined }))).status).toBe(401);
+    expect((await post({}, {}, await token({}, "edit"))).status).toBe(401);
+    expect((await post({}, {}, await token({}, "https://elsewhere.example/mcp"))).status).toBe(401);
+    expect((await post({ jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(200);
+    readCutOffsWith(async () => Response.json({ revoked: [{ sub: "person-1", at: Date.now() + 1000, aud: "edit" }] }));
+    expect((await post({ jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(401);
+  });
+
+  it("gives a bot's token nothing of the relay's own, whatever audience it claims", async () => {
+    for (const bearer of [await token(), await token({}, "edit")]) {
+      for (const path of ["/v1/devices", "/v1/devices/machine-mini", "/v1/cloud/convex", "/v1/bots/events", "/v1/bots/report", "/v1/transcribe"]) {
+        const answer = await relay.fetch(new Request(`https://relay${path}`, { method: path.endsWith("mini") ? "DELETE" : "POST", body: path.endsWith("mini") ? undefined : "{}", headers: { authorization: `Bearer ${bearer}` } }), env as Env);
+        expect(answer.status, path).toBe(401);
+      }
+    }
+  });
+
+  it("refuses a person who may not use Edit, and a page that isn't https", async () => {
+    const answer = await post({ jsonrpc: "2.0", id: 1, method: "ping" }, {}, await token({ perms: [] }));
+    expect(answer.status).toBe(403);
+    expect((await answer.json()).error).toContain("You do not have permission");
+    expect((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { origin: "http://evil.example" })).status).toBe(403);
+  });
+});
+
+describe("the protocol", () => {
+  it("answers a client that shakes hands first", async () => {
+    expect((await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {} })).result).toMatchObject({ protocolVersion: "2025-06-18", serverInfo: { name: "edit" } });
+    expect((await rpc("initialize", { protocolVersion: "1999-01-01" })).result.protocolVersion).toBe("2025-11-25");
+    expect((await post({ jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(202);
+    const { tools } = (await rpc("tools/list")).result;
+    expect(tools.length).toBeGreaterThan(12);
+    for (const tool of tools) expect(tool.inputSchema.type).toBe("object");
+  });
+
+  it("answers one that doesn't, whose headers must agree with what it sends", async () => {
+    const _meta = { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {} };
+    const ask = (method: string, params: Json, headers: Record<string, string>) => post({ jsonrpc: "2.0", id: 1, method, params: { _meta, ...params } }, { "mcp-protocol-version": MODERN, "mcp-method": method, ...headers });
+    expect((await (await ask("server/discover", {}, {})).json()).result).toMatchObject({ resultType: "complete", supportedVersions: [MODERN] });
+    expect((await (await ask("tools/list", {}, { "mcp-method": "ping" })).json()).error.code).toBe(-32020);
+    expect((await (await ask("tools/call", { name: "list_channels" }, { "mcp-name": "list_work" })).json()).error.code).toBe(-32020);
+    expect((await ask("tools/call", { name: "list_channels" }, { "mcp-name": "=?base64?bGlzdF9jaGFubmVscw==?=" })).status).toBe(200);
+    expect((await ask("nothing/here", {}, {})).status).toBe(404);
+    expect((await (await ask("ping", { _meta: { ..._meta, "io.modelcontextprotocol/protocolVersion": "2099-01-01" } }, { "mcp-protocol-version": "2099-01-01" })).json()).error).toMatchObject({ code: -32022, data: { supported: [MODERN] } });
+  });
+});
+
+describe("its tools", () => {
+  it("send each call to the person's own computers with the bot's own token, and never say where they are", async () => {
+    const answer = await use("list_computers");
+    expect(answer.computers.map((one: Json) => [one.name, one.suggested])).toEqual([["Mac mini", false], ["MacBook Pro", true]]);
+    expect(JSON.stringify(answer)).not.toContain("spheceo.com");
+    expect(asked.map((one) => one.headers.get("x-edit-device"))).toEqual(["machine-mini", "machine-book"]);
+    expect(asked[0].headers.get("authorization")).toMatch(/^Bearer eyJ/u);
+  });
+
+  it("start an edit from a script's document on the freest computer, for the channel last used", async () => {
+    answers["POST /api/scripts/preview"] = () => ({ title: "A Doc" });
+    answers["POST /api/projects"] = () => ({ rev: 1, project: { id: PROJECT } });
+    answers[`POST /api/projects/${PROJECT}/script`] = () => ({});
+    answers[`POST /api/projects/${PROJECT}/first-prompt`] = () => ({});
+    const made = await use("start_work", { kind: "edit", links: ["https://docs.google.com/document/d/abc"], instructions: "Keep it short" });
+    expect(made).toMatchObject({ work: `edit:${PROJECT}`, computer: "MacBook Pro", channel: "Bodycam Files" });
+    const posts = asked.filter((one) => one.method === "POST");
+    expect(posts.every((one) => one.host === BOOK)).toBe(true);
+    expect(posts.map((one) => one.body)).toEqual([{ url: "https://docs.google.com/document/d/abc" }, { name: "A Doc", channel: "ch-2" }, { url: "https://docs.google.com/document/d/abc" }, { text: "Start the editing workflow.\n\nKeep it short" }]);
+  });
+
+  it("make nothing from a document that can't be read", async () => {
+    answers["POST /api/scripts/preview"] = () => Response.json({ error: "That Doc isn't shared." }, { status: 400 });
+    expect((await use("start_work", { kind: "edit", links: ["https://docs.google.com/document/d/abc"] })).refused).toBe("That Doc isn't shared.");
+    expect(asked.some((one) => one.path === "/api/projects")).toBe(false);
+  });
+
+  it("start an edit from a video by way of its script", async () => {
+    answers["POST /api/script/scripts/youtube"] = () => ({ id: "6f1c2a9e-1" });
+    answers["POST /api/script/scripts/6f1c2a9e-1/auto-edit"] = () => ({ ok: true });
+    const made = await use("start_work", { kind: "edit", links: ["https://www.youtube.com/watch?v=abc"], channel: "fear factory", computer: "mini" });
+    expect(made).toMatchObject({ work: "script:6f1c2a9e-1", computer: "Mac mini", channel: "The Fear Factory" });
+    expect(asked.at(-1)?.body).toMatchObject({ start: true });
+  });
+
+  it("pass on what the person may not do as the computer said it, and try nothing else", async () => {
+    answers["POST /api/projects"] = () => Response.json({ error: "This channel isn't yours." }, { status: 403 });
+    const before = "POST /api/projects";
+    expect((await use("start_work", { kind: "edit", instructions: "Make something" })).refused).toBe("You do not have permission: This channel isn't yours.");
+    expect(asked.filter((one) => `${one.method} ${one.path}` === before)).toHaveLength(1);
+  });
+
+  it("have no way to sign out, delete, change people or teach, and take no arguments they don't name", async () => {
+    const { tools } = (await rpc("tools/list")).result;
+    expect(tools.map((one: Json) => one.name).filter((name: string) => /delete|sign|teach|person|people|remove|setting/u.test(name))).toEqual([]);
+    expect((await rpc("tools/call", { name: "delete_project", arguments: {} })).error.code).toBe(-32602);
+    expect((await use("send_message", { work: `edit:${PROJECT}`, text: "hi", model: "x" })).refused).toContain("takes no model");
+    for (const work of ["edit:../../account", "edit:a/b", "edit:p1?x=1", "channel:abc", "https://evil.example/p/p123"]) expect((await use("get_status", { work })).refused, work).toContain("isn't a piece of work");
+  });
+
+  it("queue a message, or steer with it", async () => {
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: true } });
+    answers[`${BOOK} GET /api/host/projects/${PROJECT}/state`] = () => Response.json({ error: "no such project" }, { status: 404 });
+    answers[`POST /api/projects/${PROJECT}/agent`] = () => ({ ok: true, queued: { id: "q1" } });
+    answers[`POST /api/projects/${PROJECT}/agent/queue/q1/steer`] = () => ({ ok: true });
+    expect((await use("send_message", { work: `edit:${PROJECT}`, text: "Slower" })).now).toContain("Queued");
+    expect(asked.some((one) => one.path.endsWith("/steer"))).toBe(false);
+    expect((await use("send_message", { work: `https://edit.spheceo.com/p/${PROJECT}?machine=x`, text: "Slower", how: "steer" })).now).toContain("now");
+    expect(asked.at(-1)).toMatchObject({ host: MINI, path: `/api/projects/${PROJECT}/agent/queue/q1/steer` });
+  });
+
+  it("say what's wrong and when Edit tries again", async () => {
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state();
+    answers[`GET /api/host/projects/${PROJECT}/chat`] = () => ({ messages: [{ at: clock, who: "agent", text: "Laid out." }] });
+    answers["GET /api/host/jobs"] = () => ({ jobs: [{ key: "k", kind: "export", project: PROJECT, state: "waiting", why: "the network is down", retry_at: clock + 60_000 }] });
+    expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "retrying", problems: [{ why: "the network is down", retries_at: "2026-12-22T12:01:00.000Z" }], last_reply: { text: "Laid out." } });
+  });
+
+  it("show frames as pictures and clips as links through this server", async () => {
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state();
+    answers[`GET /api/bots/projects/${PROJECT}/frame`] = () => new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/jpeg", "x-edit-length": "90.0" } });
+    expect(await use("get_frames", { work: `edit:${PROJECT}`, at: [12.5] })).toEqual([{ type: "text", text: "At 12.5 s of 90.0 s" }, { type: "image", data: "AQID", mimeType: "image/jpeg" }]);
+    const ticket = "t".repeat(43);
+    answers[`POST /api/bots/projects/${PROJECT}/clip`] = () => ({ file: `${ticket}/clip.mp4`, kind: "video", bytes: 1_000_000, start: 1, end: 5 });
+    const clip = await use("get_clip", { work: `edit:${PROJECT}`, start: 1, end: 5 });
+    expect(clip.url).toMatch(new RegExp(`^https://edit.spheceo.com/files/00000000000000(aa|bb)/${ticket}/clip.mp4$`, "u"));
+    answers[`GET /files/${ticket}/clip.mp4`] = (one) => new Response("bytes", { status: 206, headers: { "content-type": "video/mp4", "content-range": String(one.headers.get("range")), "set-cookie": "x" } });
+    const file = await bots(new Request(clip.url, { headers: { range: "bytes=0-4", authorization: "Bearer x" } }), new URL(clip.url), env, send);
+    expect([file.status, file.headers.get("content-range"), file.headers.get("set-cookie")]).toEqual([206, "bytes=0-4", null]);
+    expect(asked.at(-1)?.headers.get("authorization")).toBeNull();
+    for (const path of ["/files/evil/x/clip.mp4", `/files/00000000000000aa/${ticket}/../../api/projects`, `/files/00000000000000aa/${ticket}/project.json`]) expect((await bots(new Request(`https://edit.spheceo.com${path}`), new URL(`https://edit.spheceo.com${path}`), env, send)).status).toBe(404);
+  });
+
+  it("move work: stopped and let go there, taken here, with what was queued", async () => {
+    answers[`${MINI} GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: true } });
+    answers[`GET /api/projects/${PROJECT}/agent`] = () => ({ queue: [{ id: "q1", text: "And make it blue" }] });
+    for (const path of ["agent/stop", "cloud/release", "cloud/take", "agent"]) answers[`POST /api/projects/${PROJECT}/${path}`] = () => ({ ok: true });
+    expect(await use("move_work", { work: `edit:${PROJECT}` })).toMatchObject({ from: "Mac mini", computer: "MacBook Pro", carrying_on: true });
+    expect(asked.filter((one) => one.method === "POST").map((one) => [one.host, one.path.split(PROJECT)[1], one.body?.text])).toEqual([
+      [MINI, "/agent/stop", undefined],
+      [MINI, "/cloud/release", undefined],
+      [BOOK, "/cloud/take", undefined],
+      [BOOK, "/agent", "Carry on with the work where it stopped on the other computer."],
+      [BOOK, "/agent", "And make it blue"],
+    ]);
+  });
+
+  it("leave work where it is, going, when it can't be moved", async () => {
+    answers[`${MINI} GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: true } });
+    answers[`GET /api/projects/${PROJECT}/agent`] = () => ({ queue: [] });
+    answers[`POST /api/projects/${PROJECT}/agent/stop`] = () => ({ ok: true });
+    answers[`POST /api/projects/${PROJECT}/agent`] = () => ({ ok: true });
+    answers[`POST /api/projects/${PROJECT}/cloud/release`] = () => Response.json({ error: "an import runs on it here" }, { status: 409 });
+    expect((await use("move_work", { work: `edit:${PROJECT}` })).refused).toContain("stays on Mac mini");
+    expect(asked.at(-1)).toMatchObject({ host: MINI, path: `/api/projects/${PROJECT}/agent` });
+  });
+
+  it("say so when nothing is online, or a computer went", async () => {
+    answers[`${MINI} POST /api/projects`] = () => new Response("bad gateway", { status: 530 });
+    expect((await use("start_work", { kind: "edit", instructions: "x", computer: "Mac mini", channel: "bodycam" })).refused).toContain("can't be reached");
+    devices = devices.map((one) => ({ ...one, online: false }));
+    expect((await use("list_channels")).refused).toContain("None of your computers is online");
+  });
+});
+
+describe("problems", () => {
+  it("say nothing private in public", () => {
+    const given = 'Export of "Secret Case" on /Users/jo/Movies/x.mp4 failed for jo@example.com, see https://x.example/a?k=1 and https://edit.spheceo.com/p/p123?machine=abc. Ask @someone. 10.0.0.4';
+    expect(publicly(given, ["Secret Case"])).toBe('Export of "[name]" on [path] failed for [email], see [link] and edit:p123 Ask @​someone. [address]');
+  });
+
+  it("are new issues once, then comments on the open one", async () => {
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state();
+    answers["POST /api/bots/diagnostics"] = () => ({ report: "r-12" });
+    answers["GET /repos/spheceo/edit/issues"] = () => [];
+    answers["POST /repos/spheceo/edit/issues"] = () => ({ number: 7, html_url: "https://github.com/spheceo/edit/issues/7" });
+    const problem = { title: "Export of Secret Case stops at 90%", what: "Secret Case never finished.", work: `edit:${PROJECT}` };
+    expect(await use("report_problem", problem)).toEqual({ issue: "https://github.com/spheceo/edit/issues/7", number: 7, added_to_existing: false });
+    const filed = asked.at(-1)!;
+    expect(filed.body.title).toBe("Export of [name] stops at 90%");
+    expect(filed.body.body).toContain(`edit:${PROJECT}`);
+    expect(filed.body.body).toContain("r-12");
+    expect(JSON.stringify(filed.body)).not.toContain("Secret Case");
+    answers["GET /repos/spheceo/edit/issues"] = () => [{ number: 7, title: filed.body.title, html_url: "https://github.com/spheceo/edit/issues/7" }];
+    answers["POST /repos/spheceo/edit/issues/7/comments"] = () => ({});
+    expect(await use("report_problem", problem)).toMatchObject({ number: 7, added_to_existing: true });
+    expect(alike("Export stops at 90%", "The thumbnail page is blank")).toBe(false);
+  });
+
+  it("can't be filed without end", async () => {
+    answers["GET /repos/spheceo/edit/issues"] = () => [];
+    answers["POST /repos/spheceo/edit/issues"] = () => ({ number: 7, html_url: "x" });
+    let last: Json;
+    for (let times = 0; times < 21; times++) last = await use("report_problem", { title: `Problem ${times}`, what: "x" });
+    expect(last.refused).toContain("the most there can be");
+  });
+});
+
+describe("telling bots", () => {
+  const SECRET = `whsec_${Buffer.from("a".repeat(32)).toString("base64")}`;
+  const HOOK = "https://hooks.example.com/edit";
+  const mark = () => object.fetch(new Request("https://bots/mine", { method: "POST", body: JSON.stringify({ sub: "person-1", connection: "bot-1", work: "edit:p123", machine: "machine-mini", computer: "Mac mini" }) }));
+  const subscribe = (more: Json = {}) => rpc("events/subscribe", { name: "work.updated", arguments: {}, cursor: null, delivery: { mode: "webhook", url: HOOK, secret: SECRET }, ...more });
+  const delivered = () => asked.filter((one) => one.host === "hooks.example.com" && one.body.type !== "verification");
+  beforeEach(() => {
+    answers["hooks.example.com"] = (one) => (one.body.type === "verification" ? { challenge: one.body.challenge } : new Response(null, { status: 204 }));
+  });
+
+  it("proves the address, then signs what it sends there", async () => {
+    await mark();
+    const { result } = await subscribe();
+    expect(result).toMatchObject({ cursor: "0", truncated: false, refreshBefore: "2026-12-23T12:00:00.000Z" });
+    expect((await subscribe()).result.id).toBe(result.id);
+    expect(asked.filter((one) => one.body?.type === "verification")).toHaveLength(1);
+    await tell({ id: "e1", what: "finished", work: "edit:p123", text: "Done" });
+    await tell({ id: "e1", what: "finished", work: "edit:p123", text: "Done" });
+    await tell({ id: "e2", what: "finished", work: "edit:p999", text: "Somebody else's" });
+    await ring();
+    expect(delivered()).toHaveLength(1);
+    const [one] = delivered();
+    expect(one.body).toMatchObject({ eventId: "e1", name: "work.updated", cursor: "1", data: { what: "finished", work: "edit:p123" } });
+    const signed = createHmac("sha256", "a".repeat(32)).update(`${one.headers.get("webhook-id")}.${one.headers.get("webhook-timestamp")}.${JSON.stringify(one.body)}`).digest("base64");
+    expect(one.headers.get("webhook-signature")).toBe(`v1,${signed}`);
+    expect(one.headers.get("x-mcp-subscription-id")).toBe(result.id);
+  });
+
+  it("sends nothing to an address that didn't answer for itself, or is no public one", async () => {
+    answers["hooks.example.com"] = () => ({ challenge: "wrong" });
+    expect((await subscribe()).error).toMatchObject({ code: -32027, data: { reason: "challenge_failed" } });
+    for (const url of ["http://hooks.example.com", "https://localhost/x", "https://127.0.0.1/x", "https://[::1]/x", "https://edit-0.spheceo.com/api", "https://a:b@example.com", "https://intranet/x", "https://example.com:8443/x", "https://2130706433/x"]) expect(goodAddress(url), url).toBeNull();
+    expect((await subscribe({ delivery: { mode: "webhook", url: HOOK, secret: "whsec_short" } })).error.code).toBe(-32602);
+  });
+
+  it("tries again with the same id, and lets a gone address be", async () => {
+    await mark();
+    await subscribe();
+    let answer = 500;
+    answers["hooks.example.com"] = () => new Response(null, { status: answer });
+    await tell({ id: "e1", what: "failed", work: "edit:p123", text: "It broke" });
+    await ring();
+    answer = 200;
+    await ring(clock + 11_000);
+    const ids = delivered().map((one) => one.headers.get("webhook-id"));
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(1);
+    answer = 410;
+    await tell({ id: "e2", what: "failed", work: "edit:p123", text: "Again" });
+    await ring(clock + 3_600_000);
+    expect(delivered()).toHaveLength(3);
+  });
+
+  it("posts to a routine's webhook with its key", async () => {
+    await mark();
+    expect(await use("notify_me", { url: HOOK, key: "k-1" })).toMatchObject({ set_up: true });
+    await tell({ id: "e1", what: "needs_answer", work: "edit:p123", text: "Which one?" });
+    await ring();
+    expect(delivered()[0].headers.get("authorization")).toBe("Bearer k-1");
+    expect(delivered()[0].body).toMatchObject({ what: "needs_answer", work: "edit:p123", text: "Which one?" });
+    expect((await use("notify_me")).hooks[0].last_error).toBeNull();
+    expect(await use("stop_notifying")).toEqual({ stopped: 1 });
+  });
+
+  it("stops at once for a bot that was disconnected", async () => {
+    await mark();
+    await use("notify_me", { url: HOOK, key: "k-1" });
+    answers["accounts.example.test"] = () => ({ connected: false });
+    await tell({ id: "e1", what: "finished", work: "edit:p123", text: "Done" });
+    await ring();
+    expect(delivered()).toHaveLength(0);
+    expect((await use("notify_me")).hooks).toEqual([]);
+  });
+
+  it("holds what it can't check yet, and sends it once it can", async () => {
+    await mark();
+    await use("notify_me", { url: HOOK, key: "k-1" });
+    answers["accounts.example.test"] = () => new Response("down", { status: 503 });
+    await tell({ id: "e1", what: "finished", work: "edit:p123", text: "Done" });
+    await ring();
+    expect(delivered()).toHaveLength(0);
+    answers["accounts.example.test"] = () => ({ connected: true });
+    await ring(clock + 61_000);
+    expect(delivered()).toHaveLength(1);
+  });
+
+  it("follows a script into the edit it became", async () => {
+    await object.fetch(new Request("https://bots/mine", { method: "POST", body: JSON.stringify({ sub: "person-1", connection: "bot-1", work: "script:abc", machine: "machine-mini", computer: "Mac mini" }) }));
+    await tell({ work: "edit:p555", of: "script:abc" });
+    await tell({ id: "e1", what: "finished", work: "edit:p555", text: "Done" });
+    expect((await use("recent_events")).events).toMatchObject([{ what: "finished", work: "edit:p555" }]);
+  });
+
+  it("says once when a computer goes offline in the middle", async () => {
+    await mark();
+    await use("notify_me", { url: HOOK, key: "k-1" });
+    devices[0].online = false;
+    await ring(clock + 600_000);
+    expect(delivered().map((one) => one.body.what)).toEqual(["offline"]);
+  });
+
+  it("answers a bot that can't be woken with what's new since it last looked", async () => {
+    await mark();
+    await tell({ id: "e1", what: "finished", work: "edit:p123", text: "Done" });
+    const first = await use("recent_events");
+    expect(first.events).toHaveLength(1);
+    await tell({ id: "e2", what: "feedback", work: "edit:p123", text: "A note" });
+    await tell({ id: "e3", what: "finished", work: "edit:p999", text: "Not its own" });
+    expect((await use("recent_events", { cursor: first.cursor })).events).toMatchObject([{ what: "feedback" }]);
+    expect((await use("recent_events", { cursor: first.cursor, which: "all" })).events).toHaveLength(2);
+    const polled = (await rpc("events/poll", { name: "work.updated", arguments: { which: "all" }, cursor: "0", maxEvents: 2 })).result;
+    expect(polled).toMatchObject({ hasMore: true, cursor: "2" });
+    expect((await rpc("events/poll", { name: "work.updated", cursor: null })).result.events).toEqual([]);
+  });
+});

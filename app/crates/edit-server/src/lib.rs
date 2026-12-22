@@ -17,6 +17,7 @@ pub mod archive;
 pub mod ask_claude;
 pub mod avatars;
 pub mod awake;
+pub mod bots;
 pub mod broll;
 pub mod browser;
 pub mod burned_subtitles;
@@ -271,6 +272,8 @@ pub struct App {
     /// the log's shipping to the team's cloud.
     pub machines: machines_line::Lines,
     pub tunnel: tunnel::Tunnel,
+    /// The bots the person connected: their clips' links (bots.rs).
+    pub(crate) bots: bots::Bots,
     pub(crate) devices: routes::devices::Directory,
     pub(crate) transfers: routes::transfers::Transfers,
     pub updater: update::Updater,
@@ -341,6 +344,7 @@ impl App {
             mcp: mcp::Mcp::default(),
             machines: machines_line::Lines::default(),
             tunnel: tunnel::Tunnel::default(),
+            bots: bots::Bots::default(),
             devices: routes::devices::Directory::default(),
             transfers: routes::transfers::Transfers::default(),
             updater: update::Updater::default(),
@@ -622,6 +626,9 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     // Slice 5b: the team's live feed, this computer's tunnel, the log and report kept in the cloud, and the
     // update-when-idle watch (each skips what a trial server or a test's home shouldn't do).
     team_feed::start(&app);
+    if follows_real_work(std::env::var("EDIT_TRIALS").ok().as_deref()) {
+        bots::attach(&app);
+    }
     // Lessons a restart left waiting in the teaching queue (teaching_queue.ts `start`).
     teaching::start_queue(&app);
     agent::attach(&app);

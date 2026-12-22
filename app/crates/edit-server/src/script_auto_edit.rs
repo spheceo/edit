@@ -124,6 +124,7 @@ async fn settle_one(app: &Arc<App>, id: &str) {
     match crate::script_handoff::import_script(app, id, &json!({ "hold": hold })).await {
         Ok(project) => {
             forget(&home, id);
+            crate::bots::became(app, id, &project);
             diag::info(
                 "script",
                 &format!("{title}: its script is written, so its edit was made ({project})"),

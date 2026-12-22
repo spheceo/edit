@@ -2,6 +2,7 @@
 //!
 //!   edit export <id> [--review [--into <review>]] [--wait[=review|full]] [--json]
 //!   edit do <id> "<instruction>" [--model <name>] [--effort <level>] [--wait] [--hold-narration]
+//!   edit report "<what's wrong>" ["<what happened>"] [--project <id>] [--json]
 //!   edit render <id|link> [--effect <name>] [--force] [--wait] [--timeout 2h] [--notify] [--json]
 
 use crate::client::Client;
@@ -18,6 +19,40 @@ async fn follow(client: &Client, what: &str, id: &str, json: bool) -> Res<()> {
         args.push("--json".to_owned());
     }
     wait::run(client, "wait", &args).await
+}
+
+/// A problem with Edit itself, filed on its public GitHub: this computer's diagnostics go to the team alone.
+pub async fn report(client: &Client, args: &[String]) -> Res<()> {
+    let given = Flags::parse(args);
+    const USAGE: &str =
+        "edit report \"<what's wrong>\" [\"<what happened, and what should have>\"] [--project <id>] [--json]";
+    if given.want_help() {
+        out(&format!("usage: {USAGE}\nThe report is public: give the project's id, never a video's or person's name."));
+        return Ok(());
+    }
+    let Some(title) = given.rest.first().filter(|one| !one.trim().is_empty()) else {
+        return Err(Fail::new(format!("Usage: {USAGE}")));
+    };
+    let what = given
+        .rest
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut body = obj! { "title" => title.as_str(), "what" => what.as_str() };
+    if let Some(project) = given.get("project") {
+        let found = client.resolve_project(&project).await?;
+        body.set("work", J::from(format!("edit:{}", found.id).as_str()));
+    }
+    let res = client.api("POST", "/api/report", Some(&body)).await?;
+    let words = if res.get("added_to_existing").is_true() {
+        format!("Added to the open report: {}", res.get("issue").text())
+    } else {
+        format!("Reported: {}", res.get("issue").text())
+    };
+    say(given.json, &res, &words);
+    Ok(())
 }
 
 pub async fn export(client: &Client, args: &[String]) -> Res<()> {

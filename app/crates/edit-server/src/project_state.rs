@@ -518,6 +518,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
         "questions": questions_of(app, project),
         "agent": {
             "running": running,
+            "paused": app.agent.paused(id),
             "since": since,
             "line": line,
             "queued": queued,

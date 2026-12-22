@@ -15,6 +15,7 @@ import { google, mayUseDrive } from "./google";
 import { holdsAnyChannel, isAdmin } from "./authz";
 import { machinesRoute, machinesSqlRoute, type MachinesEnv } from "./machines";
 import { devicesRoute, type DevicesEnv } from "./devices";
+import { bots, isBots, type BotsEnv } from "./bots";
 import { feedback, type FeedbackEnv } from "./feedback";
 import { answerOf, INTERNAL_PORTS } from "./db/ports";
 import { ISOLATE_DAILY_SECONDS_PER_CLIENT, ISOLATE_DAILY_SECONDS_TOTAL, ISOLATE_MAX_BYTES, ISOLATE_MAX_SECONDS, ISOLATE_MIN_SECONDS, wavSeconds } from "./isolate";
@@ -22,6 +23,7 @@ import { ISOLATE_DAILY_SECONDS_PER_CLIENT, ISOLATE_DAILY_SECONDS_TOTAL, ISOLATE_
 export { DriveToR2 } from "./jobs";
 export { Machines } from "./machines";
 export { Devices } from "./devices";
+export { BotEvents } from "./bots";
 export { Review } from "./feedback";
 
 declare const FixedLengthStream:{ new(size: number): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } };
@@ -66,7 +68,7 @@ declare const FixedLengthStream:{ new(size: number): { readable: ReadableStream<
  * Worker never buffers or parses either (keeps CPU tiny on any plan).
  */
 
-export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv, MachinesEnv, FeedbackEnv, DevicesEnv {
+export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv, MachinesEnv, FeedbackEnv, DevicesEnv, BotsEnv {
   /** The team's Browser Use account (kept for later use; nothing in Edit uses it right now). */
   BROWSER_USE_API_KEY?: string;
   /** Transcription and the existing house voice. */
@@ -201,6 +203,8 @@ export default {
     if (url.pathname.startsWith("/v1/cloud/")) return cloud(request, url, env, ctx);
     // The farm and remote support, as the person asking (machines.ts): calls, and the socket their live answers come on.
     if (url.pathname.startsWith("/v1/machines/")) return machinesRoute(request, url, env);
+    // Edit's MCP server, for the assistants people connect to it (bots/index.ts).
+    if (isBots(url.pathname)) return bots(request, url, env);
     // A person's computers, reached from afar through their own tunnels (devices.ts).
     if (url.pathname === "/v1/devices" || url.pathname.startsWith("/v1/devices/")) return devicesRoute(request, url, env);
     // The review site's reviews: its Worker's calls and its pages' live sockets (feedback.ts), with its service token.

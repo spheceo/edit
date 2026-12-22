@@ -65,9 +65,9 @@ pub fn starts_server(command: Option<&str>, rest: &[String]) -> Option<bool> {
                     !["save", "stop"].contains(&second.as_str()) && !second.starts_with('-')
                 }),
         ),
-        "start" | "login" | "open" | "export" | "do" | "on" | "brief" | "finish" | "frame"
-        | "sheet" | "frames" | "clip" | "import" | "new" | "stills" | "render" | "take"
-        | "overlay" => Some(true),
+        "start" | "login" | "open" | "export" | "report" | "do" | "on" | "brief" | "finish"
+        | "frame" | "sheet" | "frames" | "clip" | "import" | "new" | "stills" | "render"
+        | "take" | "overlay" => Some(true),
         _ => None,
     }
 }
@@ -276,6 +276,7 @@ pub async fn main(args: &[String]) -> Res<()> {
         "remote" => commands::program::remote(&rest),
         "mcp" => commands::misc::mcp(&client, &rest).await,
         "export" => commands::act::export(&client, &rest).await,
+        "report" => commands::act::report(&client, &rest).await,
         "do" => commands::act::do_turn(&client, &rest).await,
         "render" => commands::act::render(&client, &rest).await,
         "wait" | "watches" => crate::wait::run(&client, command, &rest).await,

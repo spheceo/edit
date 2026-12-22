@@ -150,7 +150,7 @@ fn measured_free(dir: &Path) -> Option<u64> {
 
 // statvfs's fields are u64 on Linux, narrower on macOS.
 #[allow(clippy::useless_conversion)]
-fn disk_space(dir: &Path) -> Option<(u64, u64)> {
+pub(crate) fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

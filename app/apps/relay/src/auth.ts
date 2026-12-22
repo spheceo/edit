@@ -32,7 +32,7 @@ export interface AuthEnv {
 }
 
 /** A person as their token names them (name, email and Google photo when the token carries them). */
-export type Caller = { kind: "person"; sub: string; perms: string[]; admin: boolean; name?: string; email?: string; picture?: string } | { kind: "open" };
+export type Caller = { kind: "person"; sub: string; perms: string[]; admin: boolean; name?: string; email?: string; picture?: string; bot?: { name: string; site: string; connection: string } } | { kind: "open" };
 
 const ISSUER = "https://accounts.spheceo.com";
 /** Allowed clock skew between the accounts site and here (the contract's 60 s). */
@@ -229,6 +229,13 @@ export async function caller(request: Request, env: AuthEnv, audience = "edit"):
     if (name !== undefined) found.name = name;
     if (email !== undefined) found.email = email;
     if (picture !== undefined && picture.startsWith("https://")) found.picture = picture;
+    // A bot the person connected (bots/index.ts): its token is for the MCP server alone, never for what a person's Edit
+    // may ask, and signing the person out of Edit ends it too.
+    const bot = payload.bot as { name?: unknown; site?: unknown; connection?: unknown } | null | undefined;
+    if (bot === undefined) return found;
+    const connection = text(bot?.connection);
+    if (!audience.endsWith("/mcp") || connection === undefined || (await cutOff(env, payload.sub, typeof payload.iat === "number" ? payload.iat : 0, "edit"))) return null;
+    found.bot = { name: text(bot?.name) ?? "A bot", site: text(bot?.site) ?? "", connection };
     return found;
   } catch (error) {
     if (error instanceof KeysUnread) throw error;

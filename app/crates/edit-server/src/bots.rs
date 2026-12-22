@@ -1,0 +1,1085 @@
+//! The bots a person connected to Edit (Grok Bot, ChatGPT, Claude: any MCP client), as this computer sees them.
+//!
+//! A bot never speaks to a computer itself. It calls Edit's MCP server (the relay's `/mcp`, apps/relay/src/bots/),
+//! which reaches the person's computers through their tunnels with the bot's own access token. That token is made for
+//! the MCP server alone (its audience is the server's address, not "edit"), so the door (tunnel.rs) tells a bot from
+//! the person and holds it to what's here:
+//!
+//!  - its person's own computers only, an admin's bot too, and always the computer the call names;
+//!  - the routes in `ALLOWED` only: starting work, talking to the in-app agent, its frames and clips, exports and
+//!    sharing. Nothing that signs out, deletes, changes people, teaching or settings, or reads files. A route added to
+//!    Edit is closed to bots until it's written here;
+//!  - the fields in `FIELDS` only, so a bot can't use a route's file paths or attachments.
+//!
+//! What the person may not do (their channels, their kinds of video) is refused by the routes themselves, as it is
+//! for them.
+//!
+//!   GET  /api/bots/computer                  what this computer is, how busy it is and how free (`score`, 0..100)
+//!   GET  /api/bots/projects/{id}/frame       ?at=seconds&max=px: the edit's frame then, as a JPEG (`x-edit-length`)
+//!   POST /api/bots/projects/{id}/clip        {start, end, kind: video|audio}: that stretch as a file, `{file, …}`
+//!   POST /api/bots/diagnostics               {why}: this computer's report sent to the team's cloud, `{report}`
+//!   POST /api/report                         {title, what, work?}: a problem filed on Edit's GitHub (`edit report`)
+//!   GET  /files/{ticket}/{name}              a clip, by the unguessable ticket its answer gave (an hour), through the
+//!                                            tunnel's door with no sign-in: bots download with nothing but a link
+//!
+//! Clips are rendered to a temporary folder and sent through the tunnel; nothing goes to R2.
+//!
+//! What a bot is told of (`attach`): each thing Edit tells the person of (`Window::notify`: a turn, idea, thumbnail,
+//! script, share ended), and the feed's exports, notes and trouble that won't pass by itself. Each goes to the relay
+//! (`POST /v1/bots/events`), which wakes the bots that asked. Work Edit tries again by itself is never sent.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use edit_engine::export::{ExportOptions, Format, Quality};
+use parking_lot::Mutex;
+use serde_json::{json, Map, Value};
+use tokio::sync::mpsc;
+
+use crate::events::{EditEvent, Severity};
+use crate::files::now_ms;
+use crate::headroom::{Headroom, Power};
+use crate::http::body::Body;
+use crate::http::error::{bad, failed, ApiResult};
+use crate::routes::{blocking, live_or_404};
+use crate::window::Notice;
+use crate::{diag, App};
+
+/// The bot a token was made for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bot {
+    pub name: String,
+    pub connection: String,
+}
+
+/// The MCP server's address, which a bot's token is made for: the team's own for the team's relay.
+pub fn resource(relay: &str) -> String {
+    if relay == crate::relay::DEFAULT_RELAY {
+        "https://edit.spheceo.com/mcp".to_owned()
+    } else {
+        format!("{relay}/mcp")
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ what a bot may ask
+
+/// Every route a bot's call may reach (`*`: one part of the path).
+const ALLOWED: &[(&str, &str)] = &[
+    ("GET", "/api/bots/computer"),
+    ("GET", "/api/bots/projects/*/frame"),
+    ("POST", "/api/bots/projects/*/clip"),
+    ("POST", "/api/bots/diagnostics"),
+    ("GET", "/api/channels"),
+    ("GET", "/api/host/projects"),
+    ("GET", "/api/host/projects/*/state"),
+    ("GET", "/api/host/projects/*/feedback"),
+    ("GET", "/api/host/projects/*/chat"),
+    ("POST", "/api/host/projects/*/answer"),
+    ("GET", "/api/host/inflight"),
+    ("GET", "/api/host/jobs"),
+    ("GET", "/api/host/scripts"),
+    ("GET", "/api/host/scripts/*/feedback"),
+    ("GET", "/api/host/scripts/*/outline"),
+    ("POST", "/api/host/scripts/pull"),
+    ("POST", "/api/scripts/preview"),
+    ("POST", "/api/projects"),
+    ("POST", "/api/projects/*/script"),
+    ("POST", "/api/projects/*/first-prompt"),
+    ("GET", "/api/projects/*/agent"),
+    ("POST", "/api/projects/*/agent"),
+    ("POST", "/api/projects/*/agent/stop"),
+    ("POST", "/api/projects/*/agent/pause"),
+    ("POST", "/api/projects/*/agent/resume"),
+    ("POST", "/api/projects/*/agent/queue/*/steer"),
+    ("POST", "/api/projects/*/agent/queue/*/cancel"),
+    ("GET", "/api/projects/*/export"),
+    ("POST", "/api/projects/*/export"),
+    ("POST", "/api/projects/*/export/cancel"),
+    ("GET", "/api/projects/*/exports"),
+    ("GET", "/api/projects/*/review"),
+    ("POST", "/api/projects/*/share"),
+    ("POST", "/api/projects/*/cloud/take"),
+    ("POST", "/api/projects/*/cloud/open"),
+    ("POST", "/api/projects/*/cloud/release"),
+    ("POST", "/api/projects/*/footage/pull"),
+    ("GET", "/api/projects/*/cloud"),
+    ("POST", "/api/script/scripts/youtube"),
+    ("POST", "/api/script/scripts/drive"),
+    ("POST", "/api/script/scripts/compilation"),
+    ("GET", "/api/script/scripts/*"),
+    ("GET", "/api/script/scripts/*/chat"),
+    ("POST", "/api/script/scripts/*/build"),
+    ("POST", "/api/script/scripts/*/revise"),
+    ("POST", "/api/script/scripts/*/stop"),
+    ("POST", "/api/script/scripts/*/share"),
+    ("POST", "/api/script/scripts/*/auto-edit"),
+    ("POST", "/api/script/handoff/*/import"),
+    ("POST", "/api/script/trello/card"),
+    ("GET", "/api/ideas"),
+    ("POST", "/api/ideas"),
+    ("GET", "/api/ideas/*"),
+    ("POST", "/api/ideas/*/chat"),
+    ("POST", "/api/ideas/*/stop"),
+    ("GET", "/api/thumbnails"),
+    ("POST", "/api/thumbnails"),
+    ("GET", "/api/thumbnails/*"),
+    ("GET", "/api/thumbnails/*/render"),
+    ("POST", "/api/thumbnails/*/chat"),
+    ("POST", "/api/thumbnails/*/stop"),
+    ("POST", "/api/thumbnails/*/share"),
+];
+
+/// Every field a bot's call may carry. Never a path, a file, attachments, a model or export options.
+const FIELDS: &[&str] = &[
+    "text", "send_id", "name", "title", "channel", "style", "url", "urls", "link", "links",
+    "steer", "footage", "brief", "build", "note", "request", "question", "value", "start", "end",
+    "kind", "person", "trello", "why", "ref", "case", "prompt", "card",
+];
+
+/// The most a bot's call may send.
+pub const BODY: usize = 256 * 1024;
+
+/// Whether a bot's call may reach `path`.
+pub fn permitted(method: &Method, path: &str) -> bool {
+    let fits = |pattern: &str| {
+        let mut asked = path.split('/');
+        for part in pattern.split('/') {
+            match asked.next() {
+                Some(given) if part == "*" && !given.is_empty() => {}
+                Some(given) if part == given => {}
+                _ => return false,
+            }
+        }
+        asked.next().is_none()
+    };
+    // The router reads an encoded path decoded; none a bot needs has anything encoded.
+    !path.contains('%')
+        && ALLOWED
+            .iter()
+            .any(|(verb, pattern)| *verb == method.as_str() && fits(pattern))
+}
+
+/// A bot's JSON with only the fields it may send; `None` when it isn't a JSON object.
+pub fn only_fields(body: &[u8]) -> Option<Vec<u8>> {
+    if body.is_empty() {
+        return Some(Vec::new());
+    }
+    let given: Map<String, Value> = serde_json::from_slice(body).ok()?;
+    let kept: Map<String, Value> = given
+        .into_iter()
+        .filter(|(name, _)| FIELDS.contains(&name.as_str()))
+        .collect();
+    serde_json::to_vec(&kept).ok()
+}
+
+// ------------------------------------------------------------------------------------------------ this App's side
+
+/// A clip waiting to be fetched: its folder goes with it.
+struct Ticket {
+    dir: Arc<tempfile::TempDir>,
+    name: String,
+    until: u64,
+}
+
+/// Something a bot may be told of.
+enum Heard {
+    Notice(Notice),
+    Feed(EditEvent),
+}
+
+#[derive(Default)]
+pub struct Bots {
+    tickets: Mutex<HashMap<String, Ticket>>,
+    /// One clip is made at a time.
+    making: tokio::sync::Mutex<()>,
+    /// Whether this Edit tells bots anything (`attach`; a trial server doesn't).
+    telling: AtomicBool,
+}
+
+/// How long a clip's link works.
+const TICKET_MS: u64 = 60 * 60_000;
+/// The most clips kept at once.
+const TICKETS: usize = 12;
+
+impl Bots {
+    fn keep(&self, dir: tempfile::TempDir, name: &str) -> Result<String, String> {
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| "no randomness for a link".to_owned())?;
+        let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let now = now_ms();
+        let mut tickets = self.tickets.lock();
+        tickets.retain(|_, one| one.until > now);
+        while tickets.len() >= TICKETS {
+            let oldest = tickets
+                .iter()
+                .min_by_key(|(_, one)| one.until)
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else { break };
+            tickets.remove(&oldest);
+        }
+        tickets.insert(
+            ticket.clone(),
+            Ticket {
+                dir: Arc::new(dir),
+                name: name.to_owned(),
+                until: now + TICKET_MS,
+            },
+        );
+        Ok(ticket)
+    }
+
+    /// The clip `path` (`/files/{ticket}/{name}`) names, while its link works.
+    fn found(&self, path: &str) -> Option<(Arc<tempfile::TempDir>, PathBuf)> {
+        let (ticket, name) = path.strip_prefix("/files/")?.split_once('/')?;
+        let mut tickets = self.tickets.lock();
+        let now = now_ms();
+        tickets.retain(|_, one| one.until > now);
+        let one = tickets.get(ticket).filter(|one| one.name == name)?;
+        Some((Arc::clone(&one.dir), one.dir.path().join(&one.name)))
+    }
+}
+
+/// A clip by its link, for the door: no sign-in, the ticket is the key.
+pub async fn file(app: &App, method: &Method, headers: &HeaderMap, path: &str) -> Response {
+    let Some((held, file)) = app.bots.found(path) else {
+        return (StatusCode::NOT_FOUND, "This link has expired.").into_response();
+    };
+    let mut answer = crate::http::files::serve_file(method, headers, file).await;
+    // Opened by now: its folder may go while it's still being read.
+    drop(held);
+    answer.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    answer
+}
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/api/bots/computer", get(computer))
+        .route("/api/bots/projects/{id}/frame", get(frame))
+        .route("/api/bots/projects/{id}/clip", post(clip))
+        .route("/api/bots/diagnostics", post(diagnostics))
+        .route("/api/report", post(report))
+}
+
+// ------------------------------------------------------------------------------------------------ this computer
+
+/// What doesn't change while Edit runs.
+#[derive(Clone, Default)]
+struct Specs {
+    os: Option<String>,
+    chip: Option<String>,
+    gpu: Vec<String>,
+}
+
+/// `PRETTY_NAME` of /etc/os-release.
+fn linux_name(release: &str) -> Option<String> {
+    release
+        .lines()
+        .find_map(|line| line.strip_prefix("PRETTY_NAME="))
+        .map(|name| name.trim_matches('"').to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+/// `model name` of /proc/cpuinfo.
+fn linux_chip(info: &str) -> Option<String> {
+    info.lines()
+        .find(|line| line.starts_with("model name"))
+        .and_then(|line| line.split_once(':'))
+        .map(|(_, name)| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+fn read_specs() -> Specs {
+    let time = Duration::from_secs(5);
+    let said = |command: &[&str]| {
+        crate::process::output_of(command, time)
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+    };
+    if cfg!(target_os = "macos") {
+        let chip = said(&["sysctl", "-n", "machdep.cpu.brand_string"]);
+        return Specs {
+            os: said(&["sw_vers", "-productVersion"]).map(|version| format!("macOS {version}")),
+            // Apple silicon's graphics are the chip's own.
+            gpu: chip.clone().into_iter().collect(),
+            chip,
+        };
+    }
+    Specs {
+        os: std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| linux_name(&text)),
+        chip: std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|text| linux_chip(&text)),
+        gpu: crate::process::which("nvidia-smi")
+            .and_then(|_| {
+                said(&[
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.total",
+                    "--format=csv,noheader",
+                ])
+            })
+            .map(|text| text.lines().map(|line| line.trim().to_owned()).collect())
+            .unwrap_or_default(),
+    }
+}
+
+async fn specs() -> Specs {
+    static READ: OnceLock<Specs> = OnceLock::new();
+    if let Some(read) = READ.get() {
+        return read.clone();
+    }
+    let read = tokio::task::spawn_blocking(read_specs)
+        .await
+        .unwrap_or_default();
+    READ.get_or_init(|| read).clone()
+}
+
+/// How free this computer is for more work, 0 (full) to 100 (nothing on it): the tighter of its processors and its
+/// memory counts most, then its graphics and the agents already on it; a laptop on its battery comes later.
+pub fn score(room: &Headroom, agents: usize, exports: usize) -> u8 {
+    let share = |used: f64, of: f64| {
+        if of > 0.0 {
+            (used / of).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let cpu = share(room.load.now, room.load.cores as f64);
+    let total = room.memory.total_bytes as f64;
+    let memory = share(total - room.memory.available_bytes as f64, total);
+    let gpu = room.gpu_busy.unwrap_or(0.0).clamp(0.0, 1.0);
+    let work = (agents as f64 * 0.25 + exports as f64 * 0.35).min(1.0);
+    let busy = 0.45 * cpu.max(memory) + 0.15 * cpu.min(memory) + 0.15 * gpu + 0.25 * work;
+    let battery = if room.power == Power::Battery {
+        0.15
+    } else {
+        0.0
+    };
+    ((1.0 - busy - battery).clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let (kind, model) = crate::tunnel::hardware().await;
+    let specs = specs().await;
+    let working = crate::project_state::in_flight_all(&app).await?;
+    let worker = Arc::clone(&app);
+    let (machine, disk, agents, exports) = blocking(move || {
+        (
+            crate::accounts::machine_id(),
+            crate::cache_cleanup::disk_space(worker.store.home()),
+            worker.agent.running_projects().len(),
+            worker.exports.running().len(),
+        )
+    })
+    .await?;
+    let room = app.platform.headroom.headroom();
+    let used = room
+        .memory
+        .total_bytes
+        .saturating_sub(room.memory.available_bytes);
+    Ok(Json(json!({
+        "machine": machine,
+        "name": app.machine,
+        "kind": kind,
+        "model": model,
+        "build": crate::config::current_build(),
+        "os": specs.os,
+        "chip": specs.chip,
+        "cores": room.load.cores,
+        "gpu": specs.gpu,
+        "memory": { "used": used, "total": room.memory.total_bytes, "level": room.memory.level },
+        "storage": disk.map(|(free, total)| json!({ "free": free, "total": total })),
+        "load": { "cpu": room.load.now / room.load.cores.max(1) as f64, "trend": room.load.trend, "gpu": room.gpu_busy },
+        "power": room.power,
+        "in_use": room.user_active,
+        "score": score(&room, agents, exports),
+        "agents": agents,
+        "exports": exports,
+        "working": working,
+    }))
+    .into_response())
+}
+
+// ------------------------------------------------------------------------------------------------ frames and clips
+
+/// The most a frame's longest side is, in pixels.
+const FRAME_MOST: u32 = 1920;
+
+async fn frame(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> ApiResult<Response> {
+    let asked = |name: &str| {
+        query
+            .as_deref()
+            .and_then(|query| crate::http::host::query_param(query, name))
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    let at = asked("at").ok_or_else(|| bad("at is a time in seconds"))?;
+    let max = asked("max").map_or(1024, |max| (max as u32).clamp(160, FRAME_MOST));
+    let live = {
+        let app = Arc::clone(&app);
+        blocking(move || live_or_404(&app, &id)).await??
+    };
+    let fps = live.project.fps();
+    let length = live.project.duration();
+    let number = (at * fps).round() as i64;
+    if number >= length {
+        return Err(bad(format!(
+            "the edit is {:.1} seconds long",
+            length as f64 / fps
+        )));
+    }
+    let (images, _) = crate::render::frames_with_effects(&app, &live, vec![number], max)
+        .await
+        .map_err(failed)?;
+    let image = images
+        .into_iter()
+        .next()
+        .ok_or_else(|| failed("the frame didn't render"))?;
+    let (bytes, mime) = blocking(move || edit_engine::render::encode_for_agent(&image))
+        .await?
+        .map_err(failed)?;
+    let mut answer = ([(header::CONTENT_TYPE, mime)], bytes).into_response();
+    if let Ok(length) = HeaderValue::from_str(&format!("{:.2}", length as f64 / fps)) {
+        answer.headers_mut().insert("x-edit-length", length);
+    }
+    Ok(answer)
+}
+
+/// The longest clips a bot is made, in seconds.
+pub const VIDEO_SECONDS: f64 = 60.0;
+pub const AUDIO_SECONDS: f64 = 600.0;
+/// A clip not made by now is given up on.
+const CLIP_WAIT: Duration = Duration::from_secs(240);
+
+/// Stops the render when nobody waits for it any more.
+struct Stop(Arc<AtomicBool>);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+async fn clip(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> ApiResult<Response> {
+    let body = Body::read(request).await?;
+    let number = |name: &str| -> ApiResult<f64> {
+        body.value(name)?
+            .and_then(|value| value.as_f64())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(|| bad(format!("{name} is a time in seconds")))
+    };
+    let (start, end) = (number("start")?, number("end")?);
+    let sound = match body.string("kind")?.as_deref() {
+        None | Some("video") => false,
+        Some("audio") => true,
+        Some(_) => return Err(bad("kind is video or audio")),
+    };
+    let most = if sound { AUDIO_SECONDS } else { VIDEO_SECONDS };
+    if end <= start {
+        return Err(bad("end comes after start"));
+    }
+    if end - start > most {
+        return Err(bad(format!(
+            "that's {:.0} seconds: {} clips go up to {most:.0}",
+            end - start,
+            if sound { "audio" } else { "video" }
+        )));
+    }
+    let live = {
+        let (app, id) = (Arc::clone(&app), id.clone());
+        blocking(move || live_or_404(&app, &id)).await??
+    };
+    let fps = live.project.fps();
+    let from = (start * fps).round() as i64;
+    let to = live.project.duration().min((end * fps).round() as i64);
+    if to <= from {
+        return Err(bad(format!(
+            "the edit is {:.1} seconds long",
+            live.project.duration() as f64 / fps
+        )));
+    }
+    let _turn =
+        app.bots.making.try_lock().map_err(|_| {
+            bad("another clip is being made on this computer: ask again in a moment")
+        })?;
+    if !app.exports.running().is_empty() {
+        return Err(bad(
+            "an export is running on this computer: ask for the clip once it's done, or for frames now",
+        ));
+    }
+    let options = ExportOptions {
+        format: if sound { Format::Mp3 } else { Format::H264 },
+        size: Some(480),
+        range: Some([from, to]),
+        quality: Quality::Balanced,
+        audio: true,
+        loudness: None,
+        ..Default::default()
+    };
+    let name = if sound { "clip.mp3" } else { "clip.mp4" };
+    let stop = Stop(Arc::default());
+    let cancel = Arc::clone(&stop.0);
+    let worker = Arc::clone(&app);
+    let project = Arc::clone(&live.project);
+    let made = tokio::time::timeout(
+        CLIP_WAIT,
+        blocking(move || -> Result<(tempfile::TempDir, u64), String> {
+            let dir = tempfile::Builder::new()
+                .prefix("edit-clip-")
+                .tempdir()
+                .map_err(|error| error.to_string())?;
+            let project = crate::missing_media::playable(worker.store.home(), &project);
+            let project = crate::cloud_media::for_export_checked(&worker, &project)?;
+            let plan = edit_engine::render::export_plan(&project, &options)?;
+            let out = dir.path().join(name);
+            edit_engine::media::as_background(|| {
+                edit_engine::render::export_file_of(
+                    &project,
+                    &options,
+                    &plan,
+                    &out,
+                    &worker.store.cache_dir(),
+                    &Default::default(),
+                    &crate::exports::contents_of(&project),
+                    &cancel,
+                    |_| {},
+                )
+            })?;
+            let bytes = std::fs::metadata(&out)
+                .map_err(|error| error.to_string())?
+                .len();
+            Ok((dir, bytes))
+        }),
+    )
+    .await
+    .map_err(|_| failed("the clip took too long to make: ask for a shorter one"))??;
+    let (dir, bytes) = made.map_err(failed)?;
+    let ticket = app.bots.keep(dir, name).map_err(failed)?;
+    Ok(Json(json!({
+        "file": format!("{ticket}/{name}"),
+        "kind": if sound { "audio" } else { "video" },
+        "bytes": bytes,
+        "start": from as f64 / fps,
+        "end": to as f64 / fps,
+        "expires_in": TICKET_MS / 1000,
+    }))
+    .into_response())
+}
+
+// ------------------------------------------------------------------------------------------------ problems
+
+/// This computer's report in the team's cloud (admins read it). What's returned names it in the public issue: the
+/// number its file's name ends in, without the computer's name before it.
+async fn send_diagnostics(app: &App, why: &str) -> Result<String, String> {
+    let report = crate::remote_actions::report(app, why).await;
+    let key = crate::problem_reports::send_agent(app, &diag::scrub(&report)).await?;
+    Ok(report_id(&key))
+}
+
+fn report_id(key: &str) -> String {
+    let name = key.strip_suffix(".txt").unwrap_or(key);
+    name.rsplit('-').next().unwrap_or(name).to_owned()
+}
+
+async fn diagnostics(
+    State(app): State<Arc<App>>,
+    request: axum::extract::Request,
+) -> ApiResult<Response> {
+    let why = Body::optional(request)
+        .await?
+        .string("why")?
+        .unwrap_or_default();
+    let why: String = why.chars().take(4_000).collect();
+    let report = send_diagnostics(&app, &format!("A bot reported a problem: {why}"))
+        .await
+        .map_err(failed)?;
+    Ok(Json(json!({ "report": report })).into_response())
+}
+
+/// `edit report`: the diagnostics sent, then the issue filed by the relay, which holds the GitHub key.
+async fn report(
+    State(app): State<Arc<App>>,
+    request: axum::extract::Request,
+) -> ApiResult<Response> {
+    let body = Body::read(request).await?;
+    let title = body.required_string("title")?;
+    let what = body.string("what")?.unwrap_or_default();
+    let work = body.string("work")?;
+    if title.trim().is_empty() {
+        return Err(bad("say what's wrong in a few words"));
+    }
+    // Names the public issue mustn't have; the relay takes them out.
+    let mut hide = vec![app.machine.clone()];
+    if let Some(id) = work.as_deref().and_then(|work| work.strip_prefix("edit:")) {
+        if let Some(live) = app.store.get(id) {
+            hide.push(live.project.name.clone());
+        }
+    }
+    let sent = send_diagnostics(&app, &format!("Reported: {title}\n{what}")).await;
+    if let Err(why) = &sent {
+        diag::warn("bots", &format!("a problem report's diagnostics: {why}"));
+    }
+    let issue = app
+        .relay
+        .json(
+            reqwest::Method::POST,
+            "/v1/bots/report",
+            Some(&json!({
+                "title": title,
+                "what": what,
+                "work": work,
+                "hide": hide,
+                "report": sent.ok(),
+                "build": crate::config::current_build(),
+            })),
+            "problem reports",
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(|error| failed(error.message()))?;
+    Ok(Json(issue).into_response())
+}
+
+// ------------------------------------------------------------------------------------------------ what a bot is told of
+
+/// The work a page's path names, as bots name it.
+fn work_of(path: &str) -> Option<String> {
+    let mut parts = path.trim_start_matches('/').split(['/', '?']);
+    let kind = match parts.next()? {
+        "p" => "edit",
+        "scripts" => "script",
+        "ideas" => "idea",
+        "thumbnails" => "thumbnail",
+        _ => return None,
+    };
+    let id = parts.next().filter(|id| !id.is_empty())?;
+    Some(format!("{kind}:{id}"))
+}
+
+/// A notice as an event: `None` for one about no work.
+fn event_of_notice(notice: &Notice) -> Option<Value> {
+    let work = work_of(&notice.path)?;
+    let title = notice.title.to_lowercase();
+    let what = if title.contains("needs you") {
+        "needs_answer"
+    } else if ["stopped", "failed", "couldn't", "didn't"]
+        .iter()
+        .any(|word| title.contains(word))
+    {
+        "failed"
+    } else {
+        "finished"
+    };
+    Some(json!({
+        "id": notice.key,
+        "what": what,
+        "work": work,
+        "text": format!("{}: {}", notice.title, notice.body),
+    }))
+}
+
+/// A line of the feed as an event: exports, notes, and trouble that needs somebody. Everything else is progress, or
+/// something Edit tries again by itself.
+fn event_of_feed(event: &EditEvent) -> Option<Value> {
+    let project = event.project.as_ref()?;
+    let field = |name: &str| event.data.as_ref().and_then(|data| data.get(name));
+    let state = field("state").and_then(Value::as_str);
+    let what = match (event.kind.as_str(), event.severity) {
+        // The turn's end is a notice's to say.
+        ("agent", _) if state.is_none() => return None,
+        ("notes", _) => "feedback",
+        ("export", Severity::Info) if field("path").is_some() => "finished",
+        _ if state == Some("waiting") && field("retry_at").is_none() => "needs_answer",
+        (_, Severity::Error) if field("retry_at").is_none() => "failed",
+        _ => return None,
+    };
+    let text = if what == "finished" {
+        "the export is done".to_owned()
+    } else {
+        event.text.clone()
+    };
+    Some(json!({
+        "id": format!("feed:{}:{}:{}", project.id, event.at, event.seq),
+        "what": what,
+        "work": format!("edit:{}", project.id),
+        "text": format!("{}: {text}", project.name),
+    }))
+}
+
+/// Starts telling the relay what the person's bots may want to know. Ends with the app.
+pub fn attach(app: &Arc<App>) {
+    app.bots.telling.store(true, Ordering::Relaxed);
+    let (send, mut heard) = mpsc::unbounded_channel();
+    app.platform.window.on_notice({
+        let send = send.clone();
+        move |notice| {
+            let _ = send.send(Heard::Notice(notice.clone()));
+        }
+    });
+    let mut feed = app.feed.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match feed.recv().await {
+                Ok(event) => {
+                    if send.send(Heard::Feed(event)).is_err() {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        // Ends when the app, which holds the sender, is dropped.
+        while let Some(one) = heard.recv().await {
+            let event = match &one {
+                Heard::Notice(notice) => event_of_notice(notice),
+                Heard::Feed(event) => event_of_feed(event),
+            };
+            let Some(mut event) = event else { continue };
+            let Some(app) = weak.upgrade() else { return };
+            if !app.accounts.has_session() {
+                continue;
+            }
+            if let Some(fields) = event.as_object_mut() {
+                fields.insert("at".to_owned(), json!(now_ms()));
+            }
+            send_on(&app, event);
+        }
+    });
+}
+
+/// A script that became an edit by itself: a bot that started the script is told of the edit from here on.
+pub fn became(app: &Arc<App>, script: &str, project: &str) {
+    if app.bots.telling.load(Ordering::Relaxed) && app.accounts.has_session() {
+        send_on(
+            app,
+            json!({ "work": format!("edit:{project}"), "of": format!("script:{script}") }),
+        );
+    }
+}
+
+/// Tells the relay on its own time, with which computer this is: one that doesn't answer holds back nothing after it.
+fn send_on(app: &Arc<App>, mut event: Value) {
+    if let Some(fields) = event.as_object_mut() {
+        fields.insert("machine".to_owned(), json!(crate::accounts::machine_id()));
+        fields.insert("computer".to_owned(), json!(app.machine));
+    }
+    let app = Arc::clone(app);
+    tokio::spawn(async move { tell(&app, &event).await });
+}
+
+/// Tells the relay, a few times over a minute or so; a relay that's away longer reads the work's state when it's back.
+async fn tell(app: &Arc<App>, event: &Value) {
+    let mut said = String::new();
+    for wait in [0, 5, 20, 60] {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        match app
+            .relay
+            .json(
+                reqwest::Method::POST,
+                "/v1/bots/events",
+                Some(event),
+                "bots' notifications",
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(_) => return,
+            Err(error) => said = error.message().to_owned(),
+        }
+    }
+    diag::warn("bots", &format!("telling the person's bots: {said}"));
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::headroom::{Load, MemoryNow, Trend};
+    use crate::memory::Level;
+    use tower::ServiceExt;
+
+    #[test]
+    fn a_reports_public_name_says_nothing_of_the_computer() {
+        assert_eq!(
+            report_id("edit/reports/2026-12-22/jos-macbook-1797949038915.txt"),
+            "1797949038915"
+        );
+    }
+
+    #[test]
+    fn a_bot_reaches_only_what_is_listed() {
+        for (method, path) in [
+            (Method::POST, "/api/projects"),
+            (Method::POST, "/api/projects/p1/agent"),
+            (Method::POST, "/api/projects/p1/agent/queue/q1/steer"),
+            (Method::GET, "/api/bots/projects/p1/frame"),
+            (Method::POST, "/api/script/scripts/youtube"),
+        ] {
+            assert!(permitted(&method, path), "{path}");
+        }
+        for (method, path) in [
+            // Projects, scripts, ideas and thumbnails: never deleted, never written by hand.
+            (Method::DELETE, "/api/projects/p1"),
+            (Method::PUT, "/api/projects/p1"),
+            (Method::GET, "/api/projects/p1"),
+            (Method::DELETE, "/api/script/scripts/s1"),
+            (Method::DELETE, "/api/ideas/i1"),
+            (Method::DELETE, "/api/projects/p1/agent"),
+            // The account, the computer, people and what channels are taught.
+            (Method::POST, "/api/account/sign-out"),
+            (Method::POST, "/api/shell/open"),
+            (Method::POST, "/api/channels"),
+            (Method::PUT, "/api/channels/c1"),
+            (Method::POST, "/mcp"),
+            (Method::POST, "/api/mcp"),
+            (Method::GET, "/remote/diagnostics"),
+            (Method::POST, "/remote/admin"),
+            (Method::POST, "/remote/session"),
+            // This computer's files.
+            (Method::GET, "/api/projects/p1/exports/file"),
+            (Method::POST, "/api/projects/p1/upload"),
+            (Method::POST, "/api/projects/p1/exports/delete"),
+            // Ways round the list.
+            (Method::POST, "/api/projects/"),
+            (Method::POST, "/api/projects//agent"),
+            (Method::POST, "/api/projects/p1/agent/"),
+            (
+                Method::GET,
+                "/api/bots/projects/p1/frame/../../exports/file",
+            ),
+            (Method::GET, "/api/bots/projects/p1%2Fx/frame"),
+            (Method::GET, "/"),
+        ] {
+            assert!(!permitted(&method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_bot_sends_only_plain_fields() {
+        let kept = only_fields(
+            br#"{"text":"hi","attachments":"[\"/etc/passwd\"]","path":"~/x.mp4","options":{},"model":"x","file":"y"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&kept).unwrap(),
+            json!({ "text": "hi" })
+        );
+        assert!(only_fields(b"[1]").is_none());
+        assert_eq!(only_fields(b"").unwrap(), b"");
+    }
+
+    fn room(load: f64, available: u64) -> Headroom {
+        Headroom {
+            load: Load {
+                now: load,
+                trend: Trend::Flat,
+                cores: 10,
+            },
+            memory: MemoryNow {
+                available_bytes: available,
+                total_bytes: 100,
+                level: Level::Ok,
+            },
+            power: Power::Mains,
+            ..Headroom::default()
+        }
+    }
+
+    #[test]
+    fn a_freer_computer_scores_higher() {
+        let idle = score(&room(0.0, 100), 0, 0);
+        assert_eq!(idle, 100);
+        let half = score(&room(5.0, 50), 0, 0);
+        assert!(half < idle);
+        assert!(score(&room(5.0, 50), 2, 0) < half);
+        assert!(score(&room(1.0, 5), 0, 0) < half, "memory nearly gone");
+        assert_eq!(score(&room(40.0, 0), 4, 2), 15);
+        let mut laptop = room(0.0, 100);
+        laptop.power = Power::Battery;
+        assert_eq!(score(&laptop, 0, 0), 85);
+    }
+
+    fn feed(kind: &str, severity: Severity, data: Option<Value>) -> EditEvent {
+        EditEvent {
+            seq: 1,
+            at: 2,
+            severity,
+            kind: kind.to_owned(),
+            project: Some(crate::events::Named {
+                id: "p1".to_owned(),
+                name: "Case".to_owned(),
+            }),
+            text: "said".to_owned(),
+            data,
+        }
+    }
+
+    #[test]
+    fn only_what_needs_somebody_wakes_a_bot() {
+        let what = |event: &EditEvent| {
+            event_of_feed(event).map(|event| event["what"].as_str().unwrap().to_owned())
+        };
+        let waiting = |retry: Option<u64>| {
+            let mut data = json!({ "state": "waiting" });
+            if let Some(at) = retry {
+                data["retry_at"] = json!(at);
+            }
+            feed("export", Severity::Warn, Some(data))
+        };
+        assert_eq!(what(&waiting(Some(5))), None, "Edit tries again by itself");
+        assert_eq!(what(&waiting(None)).as_deref(), Some("needs_answer"));
+        assert_eq!(
+            what(&feed(
+                "export",
+                Severity::Info,
+                Some(json!({ "path": "/x" }))
+            ))
+            .as_deref(),
+            Some("finished")
+        );
+        assert_eq!(what(&feed("export", Severity::Info, None)), None);
+        assert_eq!(
+            what(&feed("import", Severity::Error, None)).as_deref(),
+            Some("failed")
+        );
+        assert_eq!(
+            what(&feed(
+                "agent",
+                Severity::Error,
+                Some(json!({ "ended": true }))
+            )),
+            None,
+            "its notice says it"
+        );
+        assert_eq!(
+            what(&feed("notes", Severity::Info, None)).as_deref(),
+            Some("feedback")
+        );
+        let notice = |title: &str, path: &str| Notice {
+            key: "k".into(),
+            title: title.into(),
+            body: "Case".into(),
+            path: path.into(),
+        };
+        let done = event_of_notice(&notice("Changes are done", "/p/p1")).unwrap();
+        assert_eq!(done["what"], "finished");
+        assert_eq!(done["work"], "edit:p1");
+        let stopped = event_of_notice(&notice("Claude stopped on the idea", "/ideas/i1")).unwrap();
+        assert_eq!(stopped["what"], "failed");
+        assert_eq!(stopped["work"], "idea:i1");
+        assert!(event_of_notice(&notice("Hello", "/")).is_none());
+    }
+
+    #[test]
+    fn a_bots_token_is_for_the_mcp_server_of_its_relay() {
+        assert_eq!(
+            resource(crate::relay::DEFAULT_RELAY),
+            "https://edit.spheceo.com/mcp"
+        );
+        assert_eq!(resource("https://dev.example"), "https://dev.example/mcp");
+    }
+
+    #[tokio::test]
+    async fn the_door_holds_a_bot_to_its_list_and_its_person() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        app.accounts.signed_in_for_tests(&["use"], false);
+        app.tunnel.trust_bot_for_tests("bot", "person-test", false);
+        app.tunnel.trust_bot_for_tests("stranger", "someone", true);
+        let door = crate::tunnel::door_router(Arc::clone(&app));
+        let ask = |token: &'static str, method: Method, path: &'static str, device: bool| {
+            let door = door.clone();
+            async move {
+                let mut request = axum::extract::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json");
+                if device {
+                    request = request.header("x-edit-device", crate::accounts::machine_id());
+                }
+                door.oneshot(request.body(axum::body::Body::from("{}")).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(
+            ask("bot", Method::GET, "/api/bots/computer", true).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            ask("bot", Method::GET, "/api/bots/computer", false).await,
+            StatusCode::FORBIDDEN,
+            "a bot names its computer"
+        );
+        assert_eq!(
+            ask("bot", Method::DELETE, "/api/projects/p1", true).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            ask("bot", Method::POST, "/remote/session", true).await,
+            StatusCode::FORBIDDEN,
+            "a bot can't turn its token into the person's session"
+        );
+        assert_eq!(
+            ask("stranger", Method::GET, "/api/bots/computer", true).await,
+            StatusCode::FORBIDDEN,
+            "an admin's bot has only the admin's own computers"
+        );
+        assert_eq!(
+            ask("bot", Method::GET, "/files/guess/clip.mp4", true).await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn a_clips_link_is_its_ticket_and_name() {
+        let bots = Bots::default();
+        let ticket = bots.keep(tempfile::tempdir().unwrap(), "clip.mp4").unwrap();
+        assert!(ticket.len() >= 43);
+        assert!(bots.found(&format!("/files/{ticket}/clip.mp4")).is_some());
+        assert!(bots.found(&format!("/files/{ticket}/other")).is_none());
+        assert!(bots.found("/files/x/clip.mp4").is_none());
+        for _ in 0..TICKETS {
+            bots.keep(tempfile::tempdir().unwrap(), "clip.mp4").unwrap();
+        }
+        assert_eq!(bots.tickets.lock().len(), TICKETS);
+    }
+
+    #[test]
+    fn linux_specs_are_read() {
+        assert_eq!(
+            linux_name("NAME=x\nPRETTY_NAME=\"Omarchy\"\n").as_deref(),
+            Some("Omarchy")
+        );
+        assert_eq!(
+            linux_chip("processor : 0\nmodel name\t: AMD Ryzen 9\n").as_deref(),
+            Some("AMD Ryzen 9")
+        );
+    }
+}

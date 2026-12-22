@@ -24,7 +24,7 @@ import { copyImage, copyLater, saveFile } from "../lib/files";
 import { useAccount, workKey } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
-import { addPicture, sourceUrl, thumbnailsApi, working, type Design, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
+import { addPicture, sourceUrl, thumbnailsApi, working, type Design, type ImageLayer, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
 import { drawThumbnail, type Context as DrawContext } from "@edit/types/thumbnail_render";
 import { captionShadow, HEIGHT, WIDTH } from "@edit/types/thumbnails";
 import { Loader } from "../components/Logo";
@@ -289,6 +289,23 @@ export function ThumbnailScreen({ id }: { id: string }) {
     setThumb((was) => (was === null ? was : { ...was, comments: (was.comments ?? []).filter((one) => one.id !== comment) }));
     behind(thumbnailsApi.removeComment(id, comment), () => setThumb((was) => (was === null ? was : { ...was, comments: [...(was.comments ?? []), gone].sort((a, b) => a.n - b.n) })), "remove the comment");
   };
+  /** Quality moved: drawn at once, and saved when it's been let be a moment, so a drag is one change. */
+  const lowering = useRef<{ before: Design; timer: number } | null>(null);
+  const setQuality = (layers: string[], value: number) => {
+    if (thumb === null) return;
+    if (lowering.current === null) {
+      lowering.current = { before: thumb.design, timer: 0 };
+      switching.current++;
+    }
+    const { before, timer } = lowering.current;
+    window.clearTimeout(timer);
+    setThumb({ ...thumb, design: { ...thumb.design, layers: thumb.design.layers.map((layer) => (layer.kind === "image" && layers.includes(layer.id) ? { ...layer, quality: value === 10 ? undefined : value } : layer)) } });
+    lowering.current.timer = window.setTimeout(() => {
+      lowering.current = null;
+      switching.current--;
+      behind(thumbnailsApi.change(id, { quality: { layers, value } }), () => setThumb((was) => (was === null ? was : { ...was, design: before })), "change the quality");
+    }, 400);
+  };
   const takeFinal = (version: string) => {
     if (thumb === null) return;
     const before = thumb;
@@ -395,7 +412,14 @@ export function ThumbnailScreen({ id }: { id: string }) {
                 canvas={canvas}
                 empty={design.layers.length === 0}
                 run={viewing === thumb.activeVersion ? thumb.run : null}
-                tool={design.layers.length > 0 && <CommentButton commenting={commenting} onToggle={() => setCommenting((was) => !was)} />}
+                tool={
+                  design.layers.length > 0 && (
+                    <>
+                      {!running && viewing === thumb.activeVersion && <Quality thumb={thumb} onChange={setQuality} />}
+                      <CommentButton commenting={commenting} onToggle={() => setCommenting((was) => !was)} />
+                    </>
+                  )
+                }
                 onContextMenu={(event) => {
                   const image = showing();
                   if (image !== null) openMenu(event, imageMenu(image), { width: 190 });
@@ -554,6 +578,24 @@ function OpenArtCredits({ running }: { running: boolean }) {
 
 // ---------------------------------------------------------------- the canvas
 
+/**
+ * How good the footage looks, as Photoshop's JPEG quality (Sphe, Dec 22: "you can select the jpeg quality… higher
+ * means less pixelation, lower means more"): 10 is as it is, lower breaks it up like a poor camera's. Only the
+ * footage and people cut out of it: the caption, the overlays and graphics stay sharp over it.
+ */
+export function Quality({ thumb, onChange }: { thumb: Thumbnail; onChange: (layers: string[], value: number) => void }) {
+  const footage = thumb.design.layers.filter((layer) => layer.kind === "image" && !layer.source.startsWith("asset:") && thumb.images.find((one) => one.id === layer.source)?.from !== "graphic") as ImageLayer[];
+  if (footage.length === 0) return null;
+  const value = footage[0]!.quality ?? 10;
+  return (
+    <label className="flex h-8 items-center gap-2 px-1 text-[12.5px] text-secondary">
+      Quality
+      <input type="range" min={0} max={10} step={1} value={value} onChange={(event) => onChange(footage.map((layer) => layer.id), Number(event.target.value))} className="h-1 w-24 cursor-pointer accent-white" />
+      <span className="w-4 text-fg tabular">{value}</span>
+    </label>
+  );
+}
+
 /** Commenting on the thumbnail, just above its top right corner (Sphe, Dec 22), as the edit page's is in its player's. */
 function CommentButton({ commenting, onToggle }: { commenting: boolean; onToggle: () => void }) {
   return (
@@ -628,7 +670,7 @@ function Stage({ canvas, empty, run, tool, onContextMenu, children }: { canvas: 
           )}
         </AnimatePresence>
         {children(size.width / WIDTH)}
-        <div className="absolute right-0 bottom-full mb-1">{tool}</div>
+        <div className="absolute right-0 bottom-full mb-1 flex items-center gap-2">{tool}</div>
       </div>
     </div>
   );

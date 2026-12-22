@@ -523,6 +523,16 @@ pub fn layer_of(
         {
             put(&mut layer, "adjust", Value::Object(adjust));
         }
+        put_quality(
+            &mut layer,
+            number(
+                given.get("quality"),
+                was_f("quality", 10.0),
+                0.0,
+                10.0,
+                "quality",
+            )?,
+        );
         if let Some(shadow) = shadow_of(
             given.get("shadow"),
             before.and_then(|one| obj(one, "shadow")),
@@ -813,6 +823,31 @@ pub fn design_of(
     Ok(Design { layers: out })
 }
 
+/// How good a picture looks, as Photoshop's JPEG quality (thumbnail_render.ts `lowerQuality`): 10 is as it is, and not kept.
+fn put_quality(layer: &mut Obj, quality: f64) {
+    layer.remove("quality");
+    if quality.round() < 10.0 {
+        put(layer, "quality", num(quality.round()));
+    }
+}
+
+/// The page's own Quality (`{layers: [ids], value: 0…10}`): those pictures at it, everything else as it was.
+pub fn with_quality(design: &Design, asked: &Value) -> Result<Design, String> {
+    let ids = asked.get("layers").and_then(Value::as_array);
+    let (Some(ids), Some(value)) = (ids, asked.get("value").and_then(Value::as_f64)) else {
+        return Err("quality names its layers and a value from 0 to 10.".to_owned());
+    };
+    let mut layers = design.layers.clone();
+    for layer in layers.iter_mut().filter(|one| kind_of(one) == "image") {
+        if layer.get("id").is_some_and(|id| ids.contains(id)) {
+            if let Some(layer) = layer.as_object_mut() {
+                put_quality(layer, value.clamp(0.0, 10.0));
+            }
+        }
+    }
+    Ok(Design { layers })
+}
+
 /// change_layers on a design: changes in place, layers added on top, some removed, a new order.
 pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Result<Design, String> {
     let ids = |layers: &[Value]| {
@@ -949,6 +984,9 @@ pub fn describe(design: &Design) -> String {
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect();
                     extra.push(format!("adjust {}", Value::Object(kept)));
+                }
+                if let Some(quality) = layer.get("quality") {
+                    extra.push(format!("quality {}", js_text(quality)));
                 }
                 if layer.get("shadow").is_some_and(|one| !one.is_null()) {
                     extra.push("shadow".to_owned());
@@ -1663,6 +1701,34 @@ mod tests {
         assert_eq!(changed.layers[0]["adjust"]["exposure"], 5);
         let stacked = changed_add(&design);
         assert!(stacked.unwrap_err().contains("stacks the same picture"));
+    }
+
+    #[test]
+    fn a_pictures_quality_is_kept_below_ten_and_lowered_on_the_footage_alone() {
+        let layer = |quality: Value, before: Option<&Value>| {
+            let given =
+                json!({ "id": "base", "kind": "image", "source": "pic", "quality": quality });
+            layer_of(&given, before, &sources()).unwrap()
+        };
+        let low = layer(json!(3), None);
+        assert_eq!(low["quality"], 3);
+        assert!(layer(json!(10), Some(&low)).get("quality").is_none());
+        let moved = json!({ "id": "base", "kind": "image", "source": "pic", "zoom": 2 });
+        let moved = layer_of(&moved, Some(&low), &sources()).unwrap();
+        assert_eq!(moved["quality"], 3, "another change keeps it");
+
+        let overlay = json!({ "id": "rec", "kind": "image", "source": "asset:bodycam-rec" });
+        let design = Design {
+            layers: vec![low, layer_of(&overlay, None, &sources()).unwrap()],
+        };
+        assert!(describe(&design).contains("quality 3"));
+        let at =
+            |value: Value| with_quality(&design, &json!({ "layers": ["base"], "value": value }));
+        let worse = at(json!(0)).unwrap();
+        assert_eq!(worse.layers[0]["quality"], 0);
+        assert_eq!(worse.layers[1], design.layers[1]);
+        assert!(at(json!(10)).unwrap().layers[0].get("quality").is_none());
+        assert!(at(json!("low")).is_err());
     }
 
     fn changed_add(design: &Design) -> Result<Design, String> {

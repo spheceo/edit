@@ -29,6 +29,7 @@ export interface Context {
   font: string;
   textAlign: string;
   textBaseline: string;
+  imageSmoothingQuality: string;
   save(): void;
   restore(): void;
   clearRect(x: number, y: number, width: number, height: number): void;
@@ -159,6 +160,7 @@ function drawPicture(context: Context, layer: ImageLayer, surfaces: Surfaces, wi
   context.drawImage(picture, sx, sy, sw, sh, dx, dy, dw, dh);
   context.restore();
   if (touched(layer.adjust)) adjustPixels(context, layer.adjust, width, height);
+  if (layer.quality !== undefined) lowerQuality(context, layer.quality, surfaces, width, height);
   return true;
 }
 
@@ -252,6 +254,158 @@ function sharpen(data: Uint8ClampedArray, width: number, height: number, amount:
         const around =
           (source[at - 4 + channel]! + source[at + 4 + channel]! + source[at - width * 4 + channel]! + source[at + width * 4 + channel]!) / 4;
         data[at + channel] = clamp(Math.round(centre + (centre - around) * strength), 0, 255);
+      }
+    }
+  }
+}
+
+/**
+ * Each quality below 10 (untouched): how tall the picture is made, and how many times coarser than Photoshop's
+ * Save for Web at 10 it's then saved. Compression alone at full size barely shows, even at Photoshop's lowest;
+ * a picture that has been through a poor camera was also small. Sphe picked these by eye on a bodycam thumbnail
+ * (Dec 22: "this is exactly how it worked").
+ */
+const QUALITIES: [tall: number, coarser: number][] = [[192, 5], [240, 5], [288, 4.5], [336, 4], [384, 3.5], [432, 3], [486, 2.5], [540, 2], [612, 1.5], [720, 1.5]];
+
+/** Photoshop's Save for Web quantization tables at quality 10 (JPEGsnoop's list of what programs save with): light, then colour. */
+const LIGHT = [
+  20, 16, 25, 39, 50, 46, 62, 68, 16, 18, 23, 38, 38, 53, 65, 68, 25, 23, 31, 38, 53, 65, 68, 68, 39, 38, 38, 53, 65, 68, 68, 68,
+  50, 38, 53, 65, 68, 68, 68, 68, 46, 53, 65, 68, 68, 68, 68, 68, 62, 65, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68,
+];
+const COLOUR = [
+  21, 25, 32, 38, 54, 68, 68, 68, 25, 28, 24, 38, 54, 68, 68, 68, 32, 24, 32, 43, 66, 68, 68, 68, 38, 38, 43, 53, 68, 68, 68, 68,
+  54, 54, 66, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68,
+];
+
+/** The picture as a low-quality JPEG leaves it (`QUALITIES`): made small, saved, and blown back up. Its see-through parts stay so. */
+function lowerQuality(context: Context, quality: number, surfaces: Surfaces, width: number, height: number): void {
+  const [tall, coarser] = QUALITIES[Math.max(0, Math.round(quality))] ?? [0, 0];
+  if (tall === 0) return;
+  const h = Math.max(1, Math.round((height * tall) / 720));
+  const w = Math.max(1, Math.round((width * h) / height));
+  const small = surfaces.canvas(w, h);
+  const paint = small.getContext("2d") as Context | null;
+  if (paint === null) return;
+  paint.imageSmoothingQuality = "high";
+  paint.drawImage(context.canvas as Canvas, 0, 0, width, height, 0, 0, w, h);
+  const pixels = paint.getImageData(0, 0, w, h);
+  saveAsJpeg(pixels, coarser);
+  paint.putImageData(pixels, 0, 0);
+  context.save();
+  context.clearRect(0, 0, width, height);
+  context.imageSmoothingQuality = "high";
+  context.drawImage(small, 0, 0, w, h, 0, 0, width, height);
+  context.restore();
+}
+
+/**
+ * What saving as a JPEG loses, in place: the colour halved each way, then each 8×8 block's frequencies rounded to
+ * the tables' steps. Worked out here, not by the browser's encoder, so it's the same drawing everywhere and at once.
+ */
+export function saveAsJpeg(pixels: Pixels, coarser: number): void {
+  const { data, width, height } = pixels;
+  const across = Math.ceil(width / 16) * 16;
+  const down = Math.ceil(height / 16) * 16;
+  const light = new Float32Array(across * down);
+  const blue = new Float32Array((across * down) / 4);
+  const red = new Float32Array((across * down) / 4);
+  for (let top = 0; top < down; top += 16) {
+    for (let left = 0; left < across; left += 16) {
+      // Beside a cutout, what's see-through counts as the colour next to it, or its black would bleed into the edge.
+      let [r, g, b, seen] = [0, 0, 0, 0];
+      for (let y = top; y < Math.min(top + 16, height); y++) {
+        for (let x = left; x < Math.min(left + 16, width); x++) {
+          const at = (y * width + x) * 4;
+          if (data[at + 3] === 0) continue;
+          r += data[at]!;
+          g += data[at + 1]!;
+          b += data[at + 2]!;
+          seen++;
+        }
+      }
+      if (seen === 0) continue;
+      const around = [r / seen, g / seen, b / seen];
+      for (let y = top; y < top + 16; y++) {
+        for (let x = left; x < left + 16; x++) {
+          const at = (Math.min(y, height - 1) * width + Math.min(x, width - 1)) * 4;
+          const clear = data[at + 3] === 0;
+          const [r, g, b] = clear ? (around as [number, number, number]) : [data[at]!, data[at + 1]!, data[at + 2]!];
+          const half = (y >> 1) * (across / 2) + (x >> 1);
+          light[y * across + x] = 0.299 * r + 0.587 * g + 0.114 * b - 128;
+          blue[half]! += (-0.168736 * r - 0.331264 * g + 0.5 * b) / 4;
+          red[half]! += (0.5 * r - 0.418688 * g - 0.081312 * b) / 4;
+        }
+      }
+    }
+  }
+  // Flat areas keep steps small enough that the whole picture's light and colour don't shift.
+  const steps = (table: number[], flat: number) => table.map((step, index) => Math.min(index === 0 ? flat : 255, Math.round(step * coarser)));
+  roundBlocks(light, across, down, steps(LIGHT, 90));
+  roundBlocks(blue, across / 2, down / 2, steps(COLOUR, 28));
+  roundBlocks(red, across / 2, down / 2, steps(COLOUR, 28));
+  // The colour spread back between its samples, as decoders do.
+  const between = (plane: Float32Array, x: number, y: number) => {
+    const wide = across / 2;
+    const px = clamp(x / 2 - 0.25, 0, wide - 1);
+    const py = clamp(y / 2 - 0.25, 0, down / 2 - 1);
+    const [x0, y0] = [Math.floor(px), Math.floor(py)];
+    const [x1, y1] = [Math.min(x0 + 1, wide - 1), Math.min(y0 + 1, down / 2 - 1)];
+    const above = plane[y0 * wide + x0]! * (1 - px + x0) + plane[y0 * wide + x1]! * (px - x0);
+    const below = plane[y1 * wide + x0]! * (1 - px + x0) + plane[y1 * wide + x1]! * (px - x0);
+    return above * (1 - py + y0) + below * (py - y0);
+  };
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const at = (y * width + x) * 4;
+      if (data[at + 3] === 0) continue;
+      const l = light[y * across + x]! + 128;
+      const cb = between(blue, x, y);
+      const cr = between(red, x, y);
+      data[at] = l + 1.402 * cr;
+      data[at + 1] = l - 0.344136 * cb - 0.714136 * cr;
+      data[at + 2] = l + 1.772 * cb;
+    }
+  }
+}
+
+/** Each 8×8 block to its frequencies (a DCT), those rounded to `steps`, and back. */
+function roundBlocks(plane: Float32Array, width: number, height: number, steps: number[]): void {
+  const waves = Float32Array.from({ length: 64 }, (_, index) => {
+    const wave = index >> 3;
+    return (wave === 0 ? Math.SQRT1_2 : 1) * 0.5 * Math.cos(((2 * (index & 7) + 1) * wave * Math.PI) / 16);
+  });
+  const block = new Float32Array(64);
+  const half = new Float32Array(64);
+  for (let top = 0; top < height; top += 8) {
+    for (let left = 0; left < width; left += 8) {
+      for (let wave = 0; wave < 8; wave++) {
+        for (let y = 0; y < 8; y++) {
+          let sum = 0;
+          for (let x = 0; x < 8; x++) sum += plane[(top + y) * width + left + x]! * waves[wave * 8 + x]!;
+          half[y * 8 + wave] = sum;
+        }
+      }
+      for (let tall = 0; tall < 8; tall++) {
+        for (let wide = 0; wide < 8; wide++) {
+          let sum = 0;
+          for (let y = 0; y < 8; y++) sum += half[y * 8 + wide]! * waves[tall * 8 + y]!;
+          const step = steps[tall * 8 + wide]!;
+          block[tall * 8 + wide] = Math.round(sum / step) * step;
+        }
+      }
+      for (let y = 0; y < 8; y++) {
+        for (let wide = 0; wide < 8; wide++) {
+          let sum = 0;
+          for (let tall = 0; tall < 8; tall++) sum += block[tall * 8 + wide]! * waves[tall * 8 + y]!;
+          half[y * 8 + wide] = sum;
+        }
+      }
+      for (let y = 0; y < 8; y++) {
+        for (let x = 0; x < 8; x++) {
+          let sum = 0;
+          for (let wide = 0; wide < 8; wide++) sum += half[y * 8 + wide]! * waves[wide * 8 + x]!;
+          plane[(top + y) * width + left + x] = sum;
+        }
       }
     }
   }

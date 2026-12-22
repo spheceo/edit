@@ -43,8 +43,10 @@ web-install:
 web: wasm web-install
     bun run --cwd apps/web build
 
-# The browser client at edit.spheceo.com, independent of the relay and the desktop release.
+# The browser client at edit.spheceo.com, independent of the relay and the desktop release. Stops when the
+# nightlies on people's computers couldn't serve it (scripts/web-fits.ts).
 deploy-web: web
+    bun scripts/web-fits.ts
     cd apps/web && ../relay/node_modules/.bin/wrangler deploy
 
 # Build everything and serve on :7700 (Edit's Rust server, crates/edit-server; the UI from apps/web/dist)

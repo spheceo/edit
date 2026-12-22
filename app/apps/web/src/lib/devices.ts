@@ -18,6 +18,18 @@ export interface Directory {
   devices: Device[];
 }
 
+/**
+ * The oldest nightly this UI works with. The website is one UI for computers on any nightly, so one before this is
+ * asked to update rather than left to fail at whatever it's missing. scripts/web-fits.ts checks it before each deploy.
+ */
+export const OLDEST = 151;
+
+/** Whether a computer's Edit is too old for this UI. One run from source isn't a nightly, and is the newest there is. */
+export function tooOld(device: Pick<Device, "build">): boolean {
+  const number = /^nightly-(\d+)$/u.exec(device.build ?? "")?.[1];
+  return number !== undefined && Number(number) < OLDEST;
+}
+
 export type Machine = string | null;
 
 export const hosted = typeof location !== "undefined" && location.hostname === "edit.spheceo.com";
@@ -84,10 +96,13 @@ export const rememberPick = (machine: Machine) => { if (machine) localStorage.se
 
 /**
  * Where the website opens when its address names no computer: the one last picked here while it's reachable, else the
- * first online one, else the first whose state isn't known. Null: every one is offline.
+ * first online one, else the first whose state isn't known. One whose Edit is too old only when they all are. Null:
+ * every one is offline.
  */
 export function firstComputer(list: Directory): string | null {
-  const reachable = list.devices.filter((device) => device.online !== false);
+  const answering = list.devices.filter((device) => device.online !== false);
+  const current = answering.filter((device) => !tooOld(device));
+  const reachable = current.length > 0 ? current : answering;
   const last = localStorage.getItem(PICKED);
   return (reachable.find((device) => device.machine === last && device.online) ?? reachable.find((device) => device.online) ?? reachable[0])?.machine ?? null;
 }

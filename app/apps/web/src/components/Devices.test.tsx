@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Devices, useWhere } from "./Devices";
-import type { Device, Machine } from "../lib/devices";
+import { firstComputer, OLDEST, tooOld, type Device, type Machine } from "../lib/devices";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const calls = vi.hoisted(() => ({
@@ -112,6 +112,20 @@ describe("opening a workspace", () => {
     expect(buttons.find((b) => b.textContent?.includes("Mini"))?.disabled).toBe(true);
     act(() => buttons.find((b) => b.textContent?.includes("Laptop"))!.click());
     expect(calls.switchMachine).toHaveBeenCalledWith(laptop.machine, "/");
+  });
+
+  it("asks for an update where Edit is too old for this page, opens once it's done, and picks another by itself", async () => {
+    const old = { ...mini, build: `nightly-${OLDEST - 1}` };
+    calls.selected = mini.machine;
+    await show([old, laptop]);
+    expect(node.querySelector("h1")!.textContent).toBe("Update Edit on Mini");
+    expect(node.textContent).not.toContain("Workspace");
+    calls.directory.mockResolvedValue({ devices: [{ ...mini, build: `nightly-${OLDEST}` }, laptop], local: null });
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(node.textContent).toBe("Workspace");
+    expect(firstComputer({ devices: [old, laptop], local: null })).toBe(laptop.machine);
+    expect(firstComputer({ devices: [old], local: null })).toBe(mini.machine);
+    for (const build of [null, "v0.0.1", `nightly-${OLDEST + 40}`]) expect(tooOld({ build })).toBe(false);
   });
 
   it("unblocks the original project when its computer comes back", async () => {

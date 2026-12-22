@@ -2218,6 +2218,19 @@ async fn a_cloud_transport_stream_export_resumes_the_original_before_rendering()
     );
     assert!(!output.exists());
     assert_eq!(std::fs::read(&file).unwrap(), b"short");
+    // Its row is crossed off before it says it's cancelled, or a Retry pressed
+    // at once is refused as already in the queue.
+    let early = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (said, app, project) = (Arc::clone(&early), Arc::downgrade(&client.app), id.clone());
+    client.app.jobs.on_ended(move |ended| {
+        let now = app.upgrade().and_then(|app| app.exports.now(&project));
+        if ended.key == format!("export:{project}")
+            && ended.cancelled
+            && now.is_some_and(|one| one.state == "cancelled")
+        {
+            said.store(true, std::sync::atomic::Ordering::Release);
+        }
+    });
     // Stop even when the server hasn't answered. Retry must reuse the partial
     // and the saved range, without replacing anything until the GET finishes.
     let cancel = client.post(&format!("{route}/cancel"), json!({})).await;
@@ -2226,6 +2239,7 @@ async fn a_cloud_transport_stream_export_resumes_the_original_before_rendering()
         client.get(&route).await.json()["export"]["state"] == "cancelled"
     })
     .await;
+    assert!(!early.load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(std::fs::read(&file).unwrap(), b"short");
     assert_eq!(std::fs::metadata(&part).unwrap().len(), 1024);
     let _ = release.send(());

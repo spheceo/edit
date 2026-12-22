@@ -10,7 +10,7 @@
 // page's buttons.
 
 import { pageOn } from "../lib/devices";
-import { ArrowLeft, ArrowUpToLine, ChevronDown, Ellipsis, ExternalLink, FileText, Film, Image as ImageIcon, Layers, Lightbulb, Link2, Plus, Search, X } from "lucide-react";
+import { ArrowLeft, ArrowUpToLine, ChevronDown, Ellipsis, ExternalLink, Layers, Link2, Plus, Search, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { create } from "zustand";
@@ -43,6 +43,7 @@ import { thumbnailsApi } from "../lib/thumbnails";
 import { useEditor } from "../lib/store";
 import { AddChannel, AddToGroup, ChannelAvatar, ChannelsFailed, facts, GroupAvatar, InPlace, LABEL, LabelField, LinkChannel, MakeGroup, TAUGHT_WORD, useVoices } from "./Channels";
 import { toggleMenu, type MenuItem } from "./ContextMenu";
+import { EditGlyph, IdeasGlyph, ScriptGlyph, ThumbnailGlyph } from "./Glyphs";
 import { COLUMNS, NAME, PILL, ROW } from "./HomeTable";
 import { Loader } from "./Logo";
 import { Button, ConfirmDialog, cx, IconButton, Select, spring, Switch } from "./ui";
@@ -220,7 +221,7 @@ function useWork(work: ChannelWork[]): ChannelWork[] {
 }
 
 const WORK_WORD: Record<ChannelWork["kind"], [string, string]> = { edit: ["edit", "edits"], script: ["script", "scripts"], idea: ["idea", "ideas"], thumbnail: ["thumbnail", "thumbnails"] };
-const WORK_ICON = { edit: Film, script: FileText, idea: Lightbulb, thumbnail: ImageIcon } as const;
+const WORK_ICON = { edit: EditGlyph, script: ScriptGlyph, idea: IdeasGlyph, thumbnail: ThumbnailGlyph } as const;
 
 /** "1 edit · 2 scripts", or null with nothing. */
 function workWords(work: ChannelWork[]): string | null {

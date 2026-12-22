@@ -10,7 +10,7 @@
 // ever a button. What's new or changed since you last opened it
 // (lib/seen-status.ts) is a dot before its name, as unread mail is.
 
-import { Captions, CircleCheck, Check, Ellipsis, FileText, Film, Lightbulb, StickyNote, Undo2 } from "lucide-react";
+import { Captions, CircleCheck, Check, Ellipsis, StickyNote, Undo2 } from "lucide-react";
 import { createContext, useContext, useState, type ReactNode } from "react";
 
 import type { Done, DoneEntry, DoneKey } from "../lib/done";
@@ -22,6 +22,7 @@ import { STYLES, type Creator, type Style } from "../lib/types";
 import { ChannelAvatar } from "./Channels";
 import { computerIcon, type Where } from "./Devices";
 import { openMenu, toggleMenu, type MenuItem } from "./ContextMenu";
+import { EditGlyph, IdeasGlyph, ScriptGlyph } from "./Glyphs";
 import { StartedBy } from "./StartedBy";
 import { useEditor } from "../lib/store";
 import { Button, cx, Modal } from "./ui";
@@ -100,7 +101,7 @@ export function LengthCell({ children, title }: { children?: ReactNode; title?: 
 export function KindMark({ kind }: { kind: "edit" | "subtitles" | "script" | "idea" }) {
   const { cross } = useContext(TableShape);
   if (!cross) return null;
-  const [Icon, label] = kind === "script" ? [FileText, "Script"] : kind === "idea" ? [Lightbulb, "Idea"] : kind === "subtitles" ? [Captions, "Subtitled video"] : [Film, "Edit"];
+  const [Icon, label] = kind === "script" ? [ScriptGlyph, "Script"] : kind === "idea" ? [IdeasGlyph, "Idea"] : kind === "subtitles" ? [Captions, "Subtitled video"] : [EditGlyph, "Edit"];
   return (
     <span title={label} className="shrink-0 text-muted">
       <Icon size={14} />

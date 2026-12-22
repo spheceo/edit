@@ -4,9 +4,10 @@
 
 import { useChannelChoice } from "../components/Channels";
 import { channelStyle } from "../lib/channels";
+import { IdeasGlyph } from "../components/Glyphs";
 import { ProblemView } from "../components/ProblemView";
 import { BOX, channelOf, NewShell, Option, TextBox, useNewComputer } from "../components/NewWork";
-import { ArrowUpRight, Check, CircleAlert, ExternalLink, Eye, Lightbulb, MessageSquare, Send, TriangleAlert } from "lucide-react";
+import { ArrowUpRight, Check, CircleAlert, ExternalLink, Eye, MessageSquare, Send, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import { Button, cx, Pulse } from "../components/ui";
@@ -162,7 +163,7 @@ export function CardTableRow({ card, onOpened }: { card: ChangeCard; onOpened?: 
 export function NoIdeas({ onNew }: { onNew: () => void }) {
   return (
     <div className="flex flex-col items-center px-4 py-16 text-center">
-      <Lightbulb size={22} className="text-muted" />
+      <IdeasGlyph size={22} className="text-muted" />
       <div className="mt-3 text-[14px] font-medium">No ideas yet</div>
       <p className="mt-1 max-w-[380px] text-[12.5px] text-muted">Paste a YouTube interrogation or bodycam video, or an article: Claude writes the titles and the thumbnail guide, and you send it to the board.</p>
       <Button className="mt-4" variant="light" onClick={onNew}>

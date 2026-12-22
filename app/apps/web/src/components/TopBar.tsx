@@ -1,5 +1,5 @@
 import type { FootageReady as Ready } from "@edit/types/footage_ready";
-import { ChevronLeft, Cloud, CloudAlert, CloudCheck, CloudOff, CloudSync, CloudUpload, Copy, ExternalLink, FileText, Lock, Redo2, Share, Undo2 } from "lucide-react";
+import { ChevronLeft, Cloud, CloudAlert, CloudCheck, CloudOff, CloudSync, CloudUpload, Copy, ExternalLink, Lock, Redo2, Share, Undo2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -16,6 +16,7 @@ import { agentWords, MissingCloud, useEditMissing } from "./MissingCloud";
 import { DocChangesButton } from "./DocChangesBar";
 import { LanguageSwitch } from "./LanguageSwitch";
 import { toggleMenu } from "./ContextMenu";
+import { ScriptGlyph } from "./Glyphs";
 import { Tile } from "./Logo";
 import { StartedBy } from "./StartedBy";
 import { StatusChips } from "./MemoryChip";
@@ -62,7 +63,7 @@ export function TopBar({ onShare, footage = null }: { onShare: () => void; foota
         <UpdateButton />
         {scriptId && (
           <Button variant="subtle" onClick={() => navigate(`/scripts/${scriptId}`)} title="This video's script, in Script mode">
-            <FileText size={14} /> Script
+            <ScriptGlyph size={14} /> Script
           </Button>
         )}
         <DriveButton />

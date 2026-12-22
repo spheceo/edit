@@ -853,6 +853,7 @@ mod tests {
                 effect: None,
                 effect_key: None,
                 effect_from: None,
+                typing: Vec::new(),
                 stacked_alpha: false,
                 cleans: None,
                 cleaned_from: None,
@@ -972,6 +973,7 @@ mod tests {
                     effect: None,
                     effect_key: None,
                     effect_from: None,
+                    typing: Vec::new(),
                     stacked_alpha: false,
                     cleans: None,
                     cleaned_from: None,
@@ -1195,8 +1197,8 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "4161ceff48b01547";
-    const SOUND_SOURCE_SEEN: &str = "4bf6f5e1c4cf021d";
+    const RENDER_SOURCE_SEEN: &str = "9cf77c5883dc6769";
+    const SOUND_SOURCE_SEEN: &str = "d59e1e53d0e2bbc9";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {

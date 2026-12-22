@@ -1349,6 +1349,7 @@ mod tests {
             effect: None,
             effect_key: None,
             effect_from: None,
+            typing: Vec::new(),
             stacked_alpha: false,
             cleans: None,
             cleaned_from: None,

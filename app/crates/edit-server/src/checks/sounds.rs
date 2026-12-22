@@ -445,7 +445,8 @@ pub fn risers(view: &View) -> Vec<Value> {
 
 // ------------------------------------------------------------------ typing
 
-/// Each typewriter line's typing: its first frame and the one after its last letter (spaces aren't typed).
+/// Each typewriter line's typing: its first frame and the one after its last letter (spaces aren't typed). A coded
+/// effect's lines are the ones its page says it types (`window.typing`), where its clip shows them.
 fn typed_lines(view: &View) -> Vec<(i64, i64)> {
     let mut lines: Vec<(i64, i64)> = view
         .clips()
@@ -467,6 +468,22 @@ fn typed_lines(view: &View) -> Vec<(i64, i64)> {
             Some((clip.start, clip.start + length))
         })
         .collect();
+    for clip in view.clips().filter(|clip| is_video(clip)) {
+        let (Some(media), Some((source_in, speed))) = (view.media(clip), source_of(clip)) else {
+            continue;
+        };
+        if speed <= 0.0 {
+            continue;
+        }
+        let shown = |at: f64| clip.start + view.frames((at - source_in) / speed);
+        lines.extend(
+            media
+                .typing
+                .iter()
+                .map(|[from, to]| (shown(*from), shown(*to).min(clip.end())))
+                .filter(|(from, to)| *from >= clip.start && from < to),
+        );
+    }
     lines.sort_unstable();
     lines
 }
@@ -532,13 +549,13 @@ pub fn typing_off(view: &View) -> Vec<Value> {
             let under = lines
                 .iter()
                 .find(|(from, to)| *from < clip.end() && clip.start < *to);
-            // Over a coded effect its lines type as its code says, which isn't known here.
+            // Over a coded effect that doesn't say when its lines type (`window.typing`), it isn't known here.
             let coded = view.clips().any(|other| {
                 is_video(other)
                     && super::view::shared(other, clip) > 0
                     && view
                         .media(other)
-                        .is_some_and(|media| media.effect.is_some())
+                        .is_some_and(|media| media.effect.is_some() && media.typing.is_empty())
             });
             let mut issue = Map::new();
             issue.insert("kind".to_owned(), json!("typing_sound_off"));

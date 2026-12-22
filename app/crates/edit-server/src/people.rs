@@ -5,7 +5,9 @@
 //! subtitle label: "Officer:", "Tabitha:") one colour everywhere: their subtitles' labels, their intro captions and
 //! their quotes, by their role (the team's code: officers teal, suspects yellow, medics purple…), people near in time
 //! never alike. A person keeps the colour they have while it's their role's; the agent's part is who is who (one
-//! label per person) and, where the story says, their role.
+//! label per person) and, where the story says, their role. A colour picked for a person (update_clips with person and
+//! color: a channel's own code, "officers are blue") is `chosen` in the cast and stays theirs over their role's:
+//! everyone else keeps clear of it.
 //!
 //! A subtitled (Repack-style) video's subtitles carry no label: each is the person its clip name says ("Subtitle ·
 //! Lauren Wambles (Suspect)") and its text is in their colour. Both kinds end up in `project.people` with a stable id
@@ -65,6 +67,8 @@ struct Person {
     spans: Vec<(i64, i64)>,
     /// Their role as the cast has it (set by hand, or as first worked out), which decides their colour.
     role: Option<String>,
+    /// The colour picked for them, which stays whatever their role's is.
+    chosen: Option<String>,
 }
 
 /// What a clip says of whose words it is.
@@ -180,6 +184,9 @@ pub fn one_colour_per_person(project: &mut Project) -> Value {
         if let Some(person) = people.get_mut(&cast_key(entry)) {
             if !entry.role.is_empty() {
                 person.role = Some(entry.role.clone());
+            }
+            if entry.chosen {
+                person.chosen = Some(entry.color.clone());
             }
         }
     }
@@ -298,6 +305,7 @@ fn cast(
             label: label.unwrap_or_default(),
             role: if role == "other" { String::new() } else { role },
             color: colour.clone(),
+            chosen: person.chosen.is_some(),
             names: person.names.keys().cloned().collect(),
         });
     }
@@ -367,11 +375,13 @@ fn assign(people: &BTreeMap<String, Person>, fps: f64) -> BTreeMap<String, Strin
     let near = |a: &Person, b: &Person| gap_between(&a.spans, &b.spans) < APART_IN_TIME * fps;
     let mut taken: Vec<(String, &Person)> = Vec::new();
     let mut out: BTreeMap<String, String> = BTreeMap::new();
-    // A shade of one's role: free unless someone near in time has it.
+    // A shade of one's role: free unless someone near in time has it, or was given one that looks like it.
     let shade_free = |taken: &[(String, &Person)], colour: &str, person: &Person| {
-        taken
-            .iter()
-            .all(|(other, holder)| other != colour || !near(person, holder))
+        taken.iter().all(|(other, holder)| {
+            let alike = other == colour
+                || (holder.chosen.is_some() && speakers::apart(colour, other) < speakers::DISTINCT);
+            !alike || !near(person, holder)
+        })
     };
     // An extra colour: apart from everyone's taken near in time.
     let extra_free = |taken: &[(String, &Person)], colour: &str, person: &Person| {
@@ -379,8 +389,17 @@ fn assign(people: &BTreeMap<String, Person>, fps: f64) -> BTreeMap<String, Strin
             !near(person, holder) || speakers::apart(colour, other) >= speakers::DISTINCT
         })
     };
-    // First everyone who keeps their own colour, so a newcomer never moves them on.
+    // First the colours picked for people, then everyone who keeps their own, so a newcomer never moves them on.
     for one in &order {
+        if let Some(chosen) = &one.person.chosen {
+            taken.push((chosen.clone(), one.person));
+            out.insert(one.key.clone(), chosen.clone());
+        }
+    }
+    for one in &order {
+        if out.contains_key(one.key) {
+            continue;
+        }
         let Some(own) = most(&one.person.colours) else {
             continue;
         };
@@ -758,6 +777,34 @@ mod tests {
             ["a-0", "b-0"].map(|id| colour(&edit, id)),
             ["#fff47a", "#ffff00"]
         );
+    }
+
+    #[test]
+    fn a_colour_picked_for_someone_stays_and_others_keep_clear_of_it() {
+        let mut edit = project(vec![
+            labelled("o1", 0, "Hale (Officer)", "Hale:", "#00e5c7"),
+            labelled("o2", 40, "Hale (Officer)", "Hale:", "#00e5c7"),
+            labelled("s1", 80, "Ray (Sergeant)", "Ray:", "#0090e5"),
+        ]);
+        one_colour_per_person(&mut edit);
+        assert_eq!(colour(&edit, "s1"), "#0090e5");
+        let hale = edit.people.iter_mut().find(|one| one.label == "Hale:");
+        let hale = hale.unwrap();
+        hale.color = "#0090e5".into();
+        hale.chosen = true;
+        one_colour_per_person(&mut edit);
+        assert_eq!(
+            ["o1", "o2"].map(|id| colour(&edit, id)),
+            ["#0090e5", "#0090e5"]
+        );
+        // The sergeant beside him gives up the leaders' blue.
+        assert!(apart(&colour(&edit, "s1"), "#0090e5") >= DISTINCT);
+        // New lines of his, and another run, keep it.
+        edit.clips
+            .push(labelled("o3", 120, "Hale (Officer)", "Hale:", "#00e5c7"));
+        one_colour_per_person(&mut edit);
+        assert_eq!(colour(&edit, "o3"), "#0090e5");
+        assert!(edit.people.iter().any(|one| one.chosen));
     }
 
     fn repack(id: &str, start: i64, who: &str, colour: &str) -> Clip {

@@ -556,6 +556,33 @@ fn a_typing_sound_starts_on_its_lines_first_letter_and_stops_on_its_last() {
     assert!(coded.kinds("typing_sound_off").is_empty());
 }
 
+#[test]
+fn a_typing_sound_over_a_coded_effect_is_cut_to_the_line_its_page_types() {
+    let mut edit = typing();
+    edit.remove("line");
+    // Its second line types from 2 s to 2.6 s, and the clip starts 1 s in: from frame 70 + 30.
+    edit.media(
+        "lines",
+        "video",
+        "cutin-key-lines",
+        10.0,
+        json!({ "effect": "cutin-key-lines", "has_audio": false, "typing": [[0.1, 0.5], [2.0, 2.6]] }),
+    )
+    .clip(
+        "video",
+        "cut",
+        "v1",
+        (70, 200),
+        json!({ "media": "lines", "source_in": 1.0 }),
+    );
+    assert_eq!(edit.kinds("typing_sound_off").len(), 1);
+    let mut project = edit.project();
+    assert_eq!(super::sounds::fit_typing(&mut project), 1);
+    let sound = project.clip("snd").unwrap();
+    assert_eq!((sound.start, sound.duration), (100, 18));
+    assert_eq!(super::sounds::fit_typing(&mut project), 0);
+}
+
 // ---------------------------------------------------------------- what's said
 
 const TEASER: &[(&str, f64, f64)] = &[

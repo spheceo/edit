@@ -25,6 +25,10 @@ role?: string,
  */
 color: string, 
 /**
+ * Their colour was picked for them (a channel whose officers are blue), so it stays whatever their role's is.
+ */
+chosen?: boolean, 
+/**
  * The transcripts' names their words came from ("Agent", "Travis Lawson (Agent)").
  */
 names?: Array<string>, };

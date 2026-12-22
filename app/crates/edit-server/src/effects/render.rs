@@ -89,6 +89,8 @@ pub struct Running {
     upload: RenderUpload,
     cancelled: AtomicBool,
     pub drawn: AtomicU64,
+    /// When its page says its lines type on.
+    typing: Mutex<Vec<[f64; 2]>>,
     pub frames: AtomicU64,
     pub engine: Mutex<&'static str>,
     placing: AtomicBool,
@@ -645,6 +647,7 @@ fn queue_render(
             upload,
             cancelled: AtomicBool::new(false),
             drawn: AtomicU64::new(0),
+            typing: Mutex::new(Vec::new()),
             frames: AtomicU64::new(0),
             engine: Mutex::new(""),
             placing: AtomicBool::new(false),
@@ -899,14 +902,15 @@ async fn draw_turn(
     Ok(out)
 }
 
-/// Whether WebKit draws effect folder `dir` here. On Linux, maps with native Canvas2D shadows and WebGL with
-/// footage need Chrome. Edit's shared roof glow draws the same in both engines.
+/// Whether WebKit draws effect folder `dir` here. WebGL with footage needs Chrome, where the preview's stills are
+/// drawn: WebKit's came out without its grade on a Mac (#205), and with other colours. Maps with native Canvas2D
+/// shadows need it too; Edit's shared roof glow draws the same in both engines.
 /// Mac maps wait for a comparison through the Rust server.
 pub fn webkit_draws(dir: &Path, map: bool) -> bool {
-    if !cfg!(target_os = "linux") {
-        return !map;
+    if map && !cfg!(target_os = "linux") {
+        return false;
     }
-    if !map && chunks::software(dir) {
+    if !map && chunks::needs_no_card(dir) {
         return true;
     }
     let Ok(files) = super::files_in(dir) else {
@@ -1268,6 +1272,7 @@ fn in_browser(
     if loaded.duration <= 0.0 {
         return Err("its page has no window.duration".to_owned());
     }
+    *render.typing.lock() = loaded.typing;
     let count = (loaded.duration * frame.fps - 1e-6).ceil().max(1.0) as u64;
     render.frames.store(count, Ordering::Release);
     render.drawn.store(0, Ordering::Release);
@@ -1566,6 +1571,7 @@ fn place_checked(
                 media.has_audio = probe.has_audio;
                 if !restoring {
                     media.effect_key = Some(key.clone());
+                    media.typing = render.typing.lock().clone();
                 }
                 media.stacked_alpha = stacked;
                 if let Some(copy) = &media.cloud {
@@ -1573,6 +1579,9 @@ fn place_checked(
                 }
                 media.cloud.clone_from(&cloud);
                 placed = true;
+            }
+            if placed && !restoring {
+                crate::checks::sounds::fit_typing(edited);
             }
             if placed && render.replacing() {
                 swap = Some(replace::Swap::begin(out, &target)?);
@@ -1740,6 +1749,19 @@ mod tests {
         std::fs::write(dir.path().join("roof.js"), "ctx.shadowBlur = 90;").unwrap();
         assert!(!webkit_draws(dir.path(), true));
         std::fs::write(dir.path().join(ENTRY), r#"<script src="roof.js"></script>"#).unwrap();
+        assert!(webkit_draws(dir.path(), false));
+    }
+
+    #[test]
+    fn webgl_over_footage_draws_in_chrome() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = |code: &str| std::fs::write(dir.path().join(ENTRY), code).unwrap();
+        page("<video src=\"beneath.mp4\"></video><script>canvas.getContext('2d')</script>");
+        std::fs::write(dir.path().join("beneath.mp4"), b"footage").unwrap();
+        assert!(webkit_draws(dir.path(), false));
+        page("<video src=\"beneath.mp4\"></video><script>canvas.getContext('webgl')</script>");
+        assert!(!webkit_draws(dir.path(), false));
+        std::fs::remove_file(dir.path().join("beneath.mp4")).unwrap();
         assert!(webkit_draws(dir.path(), false));
     }
 

@@ -62,6 +62,12 @@ effect_key?: string,
  */
 effect_from?: string, 
 /**
+ * For a coded effect whose lines type on: when each does, `[from, to]` in
+ * its own seconds (its page's `window.typing`), so the typing sounds over
+ * it are cut to its lines as they are to a typewriter title's.
+ */
+typing?: Array<[number, number]>, 
+/**
  * The file carries its transparency: an ordinary video twice `height`,
  * the picture (its colour premultiplied by its alpha) on top and the
  * alpha as grey below, so a coded effect with see-through parts plays

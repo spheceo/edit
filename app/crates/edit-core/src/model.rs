@@ -209,6 +209,9 @@ pub struct Person {
     pub role: String,
     /// Their one colour, "#rrggbb": by their role (the team's code); white or a near-white grey only for a bystander, a witness or a narrator.
     pub color: String,
+    /// Their colour was picked for them (a channel whose officers are blue), so it stays whatever their role's is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
     /// The transcripts' names their words came from ("Agent", "Travis Lawson (Agent)").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
@@ -629,6 +632,11 @@ pub struct Media {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub effect_from: Option<String>,
+    /// For a coded effect whose lines type on: when each does, `[from, to]` in
+    /// its own seconds (its page's `window.typing`), so the typing sounds over
+    /// it are cut to its lines as they are to a typewriter title's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typing: Vec<[f64; 2]>,
     /// The file carries its transparency: an ordinary video twice `height`,
     /// the picture (its colour premultiplied by its alpha) on top and the
     /// alpha as grey below, so a coded effect with see-through parts plays

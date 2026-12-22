@@ -483,8 +483,17 @@ pub async fn update_clips(call: ToolCall) -> Answer {
             return Err("role needs person: whose role it is".into());
         }
     }
+    let color = call.string("color").map(str::to_lowercase);
+    if let Some(color) = &color {
+        if edit_core::parse_hex(color).is_none() {
+            return Err("color is #rrggbb".into());
+        }
+        if call.arg("person").is_none() {
+            return Err("color needs person: whose colour it is".into());
+        }
+    }
     let patch = match call.args.get("patch") {
-        None if role.is_some() => json!({}),
+        None if role.is_some() || color.is_some() => json!({}),
         Some(patch) if patch.is_object() => patch.clone(),
         _ => return Err("patch must be an object".into()),
     };
@@ -540,6 +549,11 @@ pub async fn update_clips(call: ToolCall) -> Answer {
             person_id = Some(found.id.clone());
             if let Some(role) = &role {
                 found.role.clone_from(role);
+                found.chosen = false;
+            }
+            if let Some(color) = &color {
+                found.color.clone_from(color);
+                found.chosen = true;
             }
         }
         let fps = project.fps();
@@ -603,8 +617,9 @@ pub async fn update_clips(call: ToolCall) -> Answer {
             return Err(short);
         }
         // A relabel, recolour or role: one colour per person, everywhere.
-        let cast = ((touches_people(&patch) || role.is_some()) && !changed.is_empty())
-            .then(|| people::one_colour_per_person(project));
+        let cast = ((touches_people(&patch) || role.is_some() || color.is_some())
+            && !changed.is_empty())
+        .then(|| people::one_colour_per_person(project));
         Ok((changed, cast, capped))
     })?;
     if changed.is_empty() {
@@ -615,7 +630,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
     let mut said = String::new();
     if let Some(cast) = cast {
         said = format!(
-            "\npeople (each in their role's colour everywhere; two share one only when their lines are never within {} minutes of each other, so never on screen near each other): {}",
+            "\npeople (each in their role's colour, or the one picked for them, everywhere; two share one only when their lines are never within {} minutes of each other, so never on screen near each other): {}",
             people::APART_IN_TIME / 60.0,
             stable_stringify(&cast)
         );
@@ -628,7 +643,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
                 .into_iter()
                 .any(|one| one["recoloured"] != json!(0))
         {
-            said.push_str("\nA colour set by hand that isn't the person's role's goes back to it: that's the team's colour code, not a fault. For another colour, give the person another role (person + role).");
+            said.push_str("\nA colour set by hand that isn't the person's role's goes back to it: that's the team's colour code, not a fault. For another colour, give the person another role (person + role), or pick theirs (person + color) when the channel or the team asks for it: that one stays.");
         }
     }
     let zoom = if capped.is_empty() {

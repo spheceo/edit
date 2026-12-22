@@ -1522,6 +1522,44 @@ async fn effect_spec_edits_are_atomic_and_preview_with_the_same_renderer() {
     server.stop().await;
 }
 
+/// A page that carries on without the WebGL it asked for (#205): never a picture without it, and why is said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_refused_its_webgl_is_never_drawn_without_it() {
+    let home = Home::new();
+    let server = edit_server::serve(home.config()).await.unwrap();
+    let app = Arc::clone(&server.app);
+    if !app.effects.browsers.has_chrome() {
+        return;
+    }
+    app.effects.browsers.use_webkit(None);
+    app.effects.browsers.allow_gpu(false);
+    let client = Client {
+        router: edit_server::http::router(Arc::clone(&app)),
+        token: app.api_token.clone().unwrap(),
+        app,
+    };
+    let id = project(&client, "Graded", 320, 180, false).await;
+    let page = |first: &str| {
+        format!(
+            "<!doctype html><canvas id=c width=320 height=180></canvas><script>\
+             const canvas = document.getElementById('c'); {first}\
+             const gl = canvas.getContext('webgl');\
+             window.duration = 1; window.ready = Promise.resolve();\
+             window.seek = (t) => {{ document.body.style.background = gl ? '#00cc00' : '#cc0000'; }};\
+             </script>"
+        )
+    };
+    let dir = folder(&client, &id, "grade");
+    // A canvas already drawn on in 2D is given no WebGL, as every canvas is where the browser has none.
+    std::fs::write(dir.join("scene.html"), page("canvas.getContext('2d');")).unwrap();
+    let said = match tool(&client, &id, "look_at_effect", json!({ "name": "grade" })).await {
+        Ok(parts) => words(&parts),
+        Err(said) => said,
+    };
+    assert!(said.contains("no WebGL"), "{said}");
+    server.stop().await;
+}
+
 /// A page looked at, added and rendered in Chrome (headless, over its DevTools pipe), from a server answering on a
 /// port of its own as Edit's does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1549,6 +1587,7 @@ async fn a_page_is_looked_at_added_and_rendered_in_chrome() {
         dir.join("scene.html"),
         r##"<!doctype html><html><body style="margin:0;background:#c00"><script>
 window.duration = 2;
+window.typing = [[0.5, 1.25], [1.5, 1.4], "no"];
 window.ready = Promise.resolve();
 window.seek = (t) => { document.body.style.background = t < 1 ? "#cc0000" : "#0000cc"; };
 </script></body></html>"##,
@@ -1591,6 +1630,7 @@ window.seek = (t) => { document.body.style.background = t < 1 ? "#cc0000" : "#00
     assert_eq!(started.status, StatusCode::OK, "{}", started.text());
     let done = rendered(&client, &id, "red-card").await;
     assert!(!done.stacked_alpha, "its page paints every pixel");
+    assert_eq!(done.typing, [[0.5, 1.25]], "when its line types on");
     let first = client.get(&format!("/api/projects/{id}/frame/10")).await;
     assert!(
         near(middle(&first.bytes), [204, 0, 0]),

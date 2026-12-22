@@ -545,7 +545,7 @@
     "name": "update_clip"
   },
   {
-    "description": "Change many clips with one JSON merge patch (as update_clip) in one step: the same restyle, relabel or move on every clip it picks. Pick them by clip_ids, by label (subtitles and captions whose speaker label text is exactly this, e.g. \"Latricia Crawley:\") or by person (every clip of one person of the cast: one call recolours someone), optionally only on one track and within start/end (timeline seconds). E.g. one person's short name on all their subtitles: {label: \"Latricia Crawley:\", patch: {style: {label: {text: \"Latricia:\"}}}}. A relabel or recolour then gives every person (label) one colour across the video, kept apart from everyone else's (subtitles, intro captions, \"Quote · <label>\" clips); the result lists them. With person and role, sets who they are in the story (their colour follows the team's code). A relabel to a label another cast person already has joins the two people into one, and isn't stopped: check the cast's labels first.",
+    "description": "Change many clips with one JSON merge patch (as update_clip) in one step: the same restyle, relabel or move on every clip it picks. Pick them by clip_ids, by label (subtitles and captions whose speaker label text is exactly this, e.g. \"Latricia Crawley:\") or by person (every clip of one person of the cast: one call recolours someone), optionally only on one track and within start/end (timeline seconds). E.g. one person's short name on all their subtitles: {label: \"Latricia Crawley:\", patch: {style: {label: {text: \"Latricia:\"}}}}. A relabel or recolour then gives every person (label) one colour across the video, kept apart from everyone else's (subtitles, intro captions, \"Quote · <label>\" clips); the result lists them. With person and role, sets who they are in the story (their colour follows the team's code). With person and color, gives them that colour for good, over their role's: use it when the channel's instructions or the team name a colour for someone (officers blue), once per person, before the first export. A relabel to a label another cast person already has joins the two people into one, and isn't stopped: check the cast's labels first.",
     "inputSchema": {
       "properties": {
         "clip_ids": {
@@ -593,6 +593,10 @@
             "bystander",
             "other"
           ],
+          "type": "string"
+        },
+        "color": {
+          "description": "With person: their colour as #rrggbb, kept over their role's everywhere they're named, new lines included. Only when the channel's instructions or the team ask for one; setting role alone goes back to the team's code. The patch may be left out.",
           "type": "string"
         },
         "merge": {

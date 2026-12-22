@@ -28,7 +28,12 @@ fn render_bytes(frame: Frame, frames: u64) -> u64 {
 /// Only pages which can stay off the graphics card (no WebGL, no map) qualify for a simultaneous software turn (drawn
 /// there in WebKit on the CPU, else Chrome's software). Fail closed on unreadable sources.
 pub(super) fn software(dir: &Path) -> bool {
-    if !cfg!(target_os = "linux") || !dir.join(super::ENTRY).is_file() {
+    cfg!(target_os = "linux") && needs_no_card(dir)
+}
+
+/// Whether the page draws with no WebGL (nor a map or a library that uses it). An unreadable source counts as WebGL.
+pub(super) fn needs_no_card(dir: &Path) -> bool {
+    if !dir.join(super::ENTRY).is_file() {
         return false;
     }
     let Ok(files) = super::super::files_in(dir) else {

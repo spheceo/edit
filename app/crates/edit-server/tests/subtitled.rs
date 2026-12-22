@@ -1012,7 +1012,7 @@ async fn one_colour_per_person_and_a_relabel_never_merges_two_people_unasked() {
     );
     let said = edit.ok("update_clips", relabel(true)).await;
     assert!(
-        said.contains("people (each in their role's colour everywhere; two share one only when their lines are never within 2 minutes of each other"),
+        said.contains("people (each in their role's colour, or the one picked for them, everywhere; two share one only when their lines are never within 2 minutes of each other"),
         "{said}"
     );
     assert_eq!(colours(&edit).len(), 2);

@@ -340,6 +340,8 @@ pub const WAITS: Waits = Waits {
 #[derive(Clone, Debug, Default)]
 pub struct Loaded {
     pub duration: f64,
+    /// When each of its lines types on (`window.typing`, its own seconds).
+    pub typing: Vec<[f64; 2]>,
     pub seek: bool,
     pub ms: u64,
     pub longest: f64,
@@ -436,6 +438,10 @@ pub fn load(
     )?;
     Ok(Loaded {
         duration: done.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        typing: done
+            .get("typing")
+            .and_then(|typing| serde_json::from_value(typing.clone()).ok())
+            .unwrap_or_default(),
         seek: done.get("seek").and_then(Value::as_bool).unwrap_or(false),
         ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         longest: done.get("longest").and_then(Value::as_f64).unwrap_or(0.0),

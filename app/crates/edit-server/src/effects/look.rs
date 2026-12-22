@@ -32,6 +32,7 @@ pub struct Warm {
     /// The version of the page it is (its code's, its address's): another is loaded afresh.
     pub version: String,
     pub duration: f64,
+    pub typing: Vec<[f64; 2]>,
     pub seek: bool,
     pub problems: Vec<String>,
     pub errors: Vec<String>,
@@ -330,6 +331,9 @@ pub struct Still {
 #[derive(Clone, Debug, Serialize)]
 pub struct Look {
     pub duration: f64,
+    /// When each of its lines types on (`window.typing`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub typing: Vec<[f64; 2]>,
     pub stills: Vec<Still>,
     pub interval: f64,
     pub problems: Vec<String>,
@@ -414,6 +418,7 @@ fn load_page(
     Ok(Warm {
         version: version.to_owned(),
         duration: loaded.duration,
+        typing: loaded.typing,
         seek: loaded.seek,
         problems: said.problems,
         errors: said.errors,
@@ -572,6 +577,7 @@ pub fn look(
             }
             let look = Look {
                 duration: warm.duration,
+                typing: warm.typing.clone(),
                 stills,
                 interval,
                 problems: said.problems,
@@ -839,13 +845,12 @@ pub fn clear_still(app: &App, project: &str, name: &str) -> Result<PathBuf, Stri
 /// Adding one that's there already takes its length again from the page.
 pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f64), String> {
     let dir = folder(&app.store, project, name)?;
-    let duration = match std::fs::read_to_string(dir.join(FAST_ENTRY)) {
+    let (duration, typing) = match std::fs::read_to_string(dir.join(FAST_ENTRY)) {
         Ok(scene) if !dir.join(ENTRY).exists() => {
-            edit_engine::fast_effect::FastEffect::parse(&scene)
-                .map_err(|error| {
-                    format!("{name} isn't ready for the timeline: its {FAST_ENTRY}: {error}")
-                })?
-                .duration
+            let effect = edit_engine::fast_effect::FastEffect::parse(&scene).map_err(|error| {
+                format!("{name} isn't ready for the timeline: its {FAST_ENTRY}: {error}")
+            })?;
+            (effect.duration, Vec::new())
         }
         _ => {
             let first = {
@@ -873,7 +878,7 @@ pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f
                     }
                 ));
             }
-            first.duration
+            (first.duration, first.typing)
         }
     };
     let existing = app.store.get(project).and_then(|live| {
@@ -926,6 +931,7 @@ pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f
                 media.effect_from = Some(from);
             }
             media.duration = duration;
+            media.typing = typing;
             if media.effect_key.is_none() {
                 media.width = width;
                 media.height = height;

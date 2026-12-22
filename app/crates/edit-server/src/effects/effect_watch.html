@@ -97,15 +97,100 @@
     Watched.prototype = Original.prototype;
     window.Worker = Watched;
   }
+  /**
+   * When the page says its lines type on (`window.typing`: [[from, to], …] in its own seconds), for the sounds laid
+   * over them. Read here and not in the runtime, which is in every render's key.
+   */
+  const typing = () =>
+    (Array.isArray(window.typing) ? window.typing : [])
+      .filter((line) => Array.isArray(line) && line.length === 2 && line.every(Number.isFinite) && line[0] >= 0 && line[0] < line[1])
+      .slice(0, 500);
   edit.ready.then((value) => {
     readyAt = performance.now();
     // The stretch that made it ready is counted once it ends: after this task.
     setTimeout(() => {
       if (tasks !== null) stretches(tasks.takeRecords());
-      loaded = { ...value, longest: Math.round(longest) };
+      loaded = { ...value, typing: typing(), longest: Math.round(longest) };
     });
   });
   /** Where it is: `loaded` once it's ready, how long since it last got anywhere (ms), and what it threw. */
   edit.waiting = () => ({ loaded, quiet: performance.now() - lastWork, unheard, errors: [...edit.errors] });
+})();
+
+// WebGL that didn't draw. A page that finds none often carries on without it (its footage shown ungraded), and the
+// render came out without what the preview had, with nothing said (#205). So a frame drawn while the browser refused
+// WebGL or lost it is no frame: seek answers with why, and the render goes to Chrome or fails saying so, as a look
+// does. A picture or video WebGL couldn't read is the same in WebKit, which Chrome then draws; in Chrome, where the
+// preview shows the same, it's told to the agent.
+(() => {
+  const edit = window.__edit;
+  if (!edit) return;
+  const chrome = / (Headless)?Chrome\//.test(navigator.userAgent);
+  let refused = false;
+  let unread = "";
+  const contexts = new Set();
+  const letGo = new WeakSet();
+  for (const kind of [window.HTMLCanvasElement, window.OffscreenCanvas]) {
+    if (!kind) continue;
+    const own = kind.prototype.getContext;
+    kind.prototype.getContext = function (type, ...given) {
+      const context = own.call(this, type, ...given);
+      if (/^(webgl2?|experimental-webgl)$/.test(type)) {
+        // One refused and another given (webgl2, then webgl) is WebGL all the same.
+        refused = context === null;
+        if (context && ![...contexts].some((one) => one.deref() === context)) contexts.add(new WeakRef(context));
+      }
+      return context;
+    };
+  }
+  for (const kind of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+    if (!kind) continue;
+    // A context the page gives back itself (a probe, a page going) isn't one lost.
+    const extension = kind.prototype.getExtension;
+    kind.prototype.getExtension = function (name) {
+      const found = extension.call(this, name);
+      if (found && String(name).toLowerCase() === "webgl_lose_context" && !Object.hasOwn(found, "loseContext")) {
+        const lose = found.loseContext.bind(found);
+        found.loseContext = () => {
+          letGo.add(this);
+          lose();
+        };
+      }
+      return found;
+    };
+    for (const name of ["texImage2D", "texSubImage2D"]) {
+      const own = kind.prototype[name];
+      kind.prototype[name] = function (...given) {
+        try {
+          return own.apply(this, given);
+        } catch (error) {
+          unread = String((error && error.message) || error);
+          throw error;
+        }
+      };
+    }
+  }
+  const wrong = () => {
+    if (refused) return "its WebGL didn't start (this computer's browser has no WebGL)";
+    for (const one of contexts) {
+      const context = one.deref();
+      if (!context) contexts.delete(one);
+      else if (context.isContextLost() && !letGo.has(context)) return "its WebGL lost its drawing (the graphics card ran out of memory, or too many were open at once)";
+    }
+    if (!unread) return null;
+    if (!chrome) return `its WebGL couldn't read a picture or video: ${unread}`;
+    const text = `WebGL couldn't read a picture or video (${unread}): what's drawn from it is missing from the picture.`;
+    if (!edit.problems.includes(text)) edit.problems.push(text);
+    return null;
+  };
+  const checked = (drawn) => {
+    const error = drawn && drawn.error ? null : wrong();
+    return error ? { error } : drawn;
+  };
+  const seek = edit.seek;
+  edit.seek = (t) => {
+    const drawn = seek(t);
+    return drawn && typeof drawn.then === "function" ? drawn.then(checked) : checked(drawn);
+  };
 })();
 </script>

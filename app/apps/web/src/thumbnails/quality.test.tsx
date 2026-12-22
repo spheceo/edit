@@ -1,14 +1,7 @@
-// @vitest-environment happy-dom
-// A thumbnail's footage at a lower quality, as Photoshop's JPEG quality.
-import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { expect, it, vi } from "vitest";
+// A thumbnail's footage at a lower quality, as Photoshop's JPEG quality (the agent's `quality` on a picture's layer).
+import { expect, it } from "vitest";
 
 import { saveAsJpeg } from "@edit/types/thumbnail_render";
-import type { Thumbnail } from "@edit/types/thumbnails";
-import { Quality } from "./page";
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 /** A soft slope of grey with fine texture, 40×24, see-through left of `clear`. */
 function picture(clear = 0) {
@@ -42,24 +35,4 @@ it("leaves a cutout's see-through parts alone, and no dark edge beside them", ()
     expect(now.data[(y * now.width + 19) * 4 + 3]).toBe(0);
     expect(now.data[(y * now.width + 20) * 4]).toBeGreaterThan(95);
   }
-});
-
-it("lowers the footage and people cut out of it, never an overlay, a graphic or the words", () => {
-  const image = (id: string, source: string) => ({ id, name: id, kind: "image", source, opacity: 100, x: 0, y: 0, width: 1280, height: 720, fit: "cover" });
-  const layers = [image("base", "i1"), image("cut", "i2"), image("rec", "asset:bodycam-rec"), image("label", "i3"), { id: "words", name: "words", kind: "text", text: "hi" }];
-  const thumb = { design: { layers }, images: [{ id: "i1", from: "openart" }, { id: "i2", from: "cutout" }, { id: "i3", from: "graphic" }] } as unknown as Thumbnail;
-  const onChange = vi.fn();
-  const node = document.createElement("div");
-  const root = createRoot(node);
-  act(() => root.render(<Quality thumb={thumb} onChange={onChange} />));
-  const slider = node.querySelector("input")!;
-  expect(slider.value).toBe("10");
-  act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider, "3");
-    slider.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  expect(onChange).toHaveBeenCalledWith(["base", "cut"], 3);
-  act(() => root.render(<Quality thumb={{ ...thumb, design: { layers: [layers[2]] } } as Thumbnail} onChange={onChange} />));
-  expect(node.textContent).toBe("");
-  act(() => root.unmount());
 });

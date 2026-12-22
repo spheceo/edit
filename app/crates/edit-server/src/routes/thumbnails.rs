@@ -12,7 +12,7 @@
 //!                                                   overlay is `bodycam-rec`)
 //!   GET    /api/thumbnails/assets/{asset}/file      an overlay's bytes
 //!   GET    /api/thumbnails/{id}                     {thumb, rev, undone?}, its turn as it goes on this Mac
-//!   PUT    /api/thumbnails/{id}                     {title?, brief?, quality?: {layers, value}}: the rest of the layout is Claude's
+//!   PUT    /api/thumbnails/{id}                     {title?, brief?}: the layout is Claude's
 //!   DELETE /api/thumbnails/{id}
 //!   POST   /api/thumbnails/{id}/chat                {text, images?, version?}
 //!   POST   /api/thumbnails/{id}/comments            {x, y, text, version?}
@@ -44,7 +44,7 @@ use crate::ideas::{by, may_idea, may_ideas, workspaces_of};
 use crate::routes::ideas::read_json;
 use crate::team_docs::{now, Failure};
 use crate::thumbnails::design::{
-    add_comment, edit_comment, record, same_design, switch_version, take_final, with_quality,
+    add_comment, edit_comment, record, same_design, switch_version, take_final,
 };
 use crate::thumbnails::types::{fresh, new_id, Render, ThumbImage, Thumbnail};
 use crate::thumbnails::{assets, cloud, openart, render, review, run, size};
@@ -417,18 +417,12 @@ async fn patch(
         string_of(&body, "title").map(|title| trimmed(title, 120)),
         string_of(&body, "brief").map(|brief| trimmed(brief, GUIDE_MOST)),
     );
-    let quality = body.get("quality").cloned();
-    let who = by(&app);
     let (thumb, rev) = change(&app, &id, move |thumb| {
         if let Some(title) = &title {
             thumb.title = title.clone();
         }
         if let Some(brief) = &brief {
             thumb.brief = brief.clone();
-        }
-        if let Some(quality) = &quality {
-            let next = with_quality(&thumb.design, quality)?;
-            record(thumb, next, &who);
         }
         Ok(true)
     })
@@ -589,7 +583,7 @@ async fn show_version(
     Ok(answer(&thumb, rev))
 }
 
-/// The version being looked at, on the thumbnail's review link.
+/// The version being looked at put on the thumbnail's review link, in place of what it showed.
 async fn share(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,

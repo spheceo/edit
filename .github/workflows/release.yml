@@ -11,8 +11,12 @@ name: Release
 # a nightly whose Linux leg fails still ships the Mac's (`upload`), and Linux
 # installs stay on the nightly before (update.ts).
 #
-# A manual release or nightly is a test build only. The relay option deploys
-# the checked main commit without making a tag, desktop build or release.
+# Once published, a build deploys the live relay (`cloud`), then the website
+# (`website`), so edit.spheceo.com always has what the latest nightly has.
+#
+# A manual release or nightly is a test build only. The relay and website
+# options deploy that one alone, from the checked main commit, without making
+# a tag, desktop build or release (`just deploy-web` runs the website's).
 
 on:
   push:
@@ -20,9 +24,9 @@ on:
   workflow_dispatch:
     inputs:
       as:
-        description: "Test a release or nightly build, or deploy only the live relay from main"
+        description: "Test a release or nightly build, or deploy only the live relay or the website from main"
         type: choice
-        options: [release, nightly, relay]
+        options: [release, nightly, relay, website]
         default: release
 
 # Read-only by default: only the jobs that make and publish the release get
@@ -53,7 +57,7 @@ jobs:
   # no override: fix Check, then tag again. A test build (run by hand) isn't
   # gated.
   checked:
-    if: (github.event_name == 'push' && github.ref_type == 'tag') || inputs.as == 'relay'
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || inputs.as == 'relay' || inputs.as == 'website'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     permissions:
@@ -63,10 +67,10 @@ jobs:
       run:
         working-directory: .
     steps:
-      - name: Require main for a relay-only deployment
-        if: inputs.as == 'relay' && github.ref != 'refs/heads/main'
+      - name: Require main for a relay-only or website-only deployment
+        if: (inputs.as == 'relay' || inputs.as == 'website') && github.ref != 'refs/heads/main'
         run: |
-          echo "::error::The live relay can only be deployed on its own from main."
+          echo "::error::The live relay and the website can only be deployed on their own from main."
           exit 1
       - name: Check passed for ${{ github.sha }} on the Mac and Linux
         env:
@@ -188,7 +192,7 @@ jobs:
           gh release create "$TAG" --draft --prerelease --title "Edit $TAG" --notes-file notes.md
 
   build:
-    if: inputs.as != 'relay'
+    if: inputs.as != 'relay' && inputs.as != 'website'
     # The Mac's and Linux's, for a nightly as for a release (Nov 30; from Nov 11
     # until then nightlies were the Mac's alone). Linux on 22.04: glibc 2.35, so
     # the server runs on 22.04 and newer; its window is Chrome's (`edit app`).
@@ -444,3 +448,53 @@ jobs:
           cd apps/relay
           npx wrangler d1 migrations apply edit --remote --env=""
           npx wrangler deploy --env=""
+
+  # edit.spheceo.com, from the same commit as the build and after its relay, which it may need (Dec 22: until then it
+  # was deployed by hand and fell behind). The site is told the oldest nightly it works with (scripts/web-fits.ts):
+  # a computer before that is asked to update, and when not even the latest will do, nothing is deployed.
+  website:
+    needs: [checked, publish, cloud]
+    if: >-
+      !cancelled() && needs.checked.result == 'success'
+      && ((github.event_name == 'push' && needs.publish.result == 'success' && needs.cloud.result == 'success')
+          || (github.event_name == 'workflow_dispatch' && inputs.as == 'website' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Every tag: the nightlies out are read from theirs.
+          fetch-depth: 0
+          persist-credentials: false
+      - id: keys
+        run: scripts/ci-keys.sh >> "$GITHUB_OUTPUT"
+      - id: wasm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/apps/web/src/engine/pkg
+          key: ${{ steps.keys.outputs.wasm }}
+      - if: steps.wasm.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - if: steps.wasm.outputs.cache-hit != 'true'
+        run: scripts/build-wasm.sh
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.0
+      - name: Build for the nightlies it works with
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          VITE_OLDEST="$(bun scripts/web-fits.ts)"
+          export VITE_OLDEST
+          echo "Computers on nightly-$VITE_OLDEST and later can use it."
+          bun run --cwd apps/web build
+      - name: Deploy the website
+        working-directory: app/apps/web
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: ../relay/node_modules/.bin/wrangler deploy

@@ -1,7 +1,7 @@
 // The check before the website is deployed (scripts/web-fits.ts): what it takes as a route the web calls.
 import { describe, expect, it } from "vitest";
 
-import { aboutServer, addressesOf, calls, missingRoutes, routesOf } from "../../../../scripts/web-fits";
+import { aboutServer, addressesOf, calls, missingRoutes, oldestThatFits, routesOf } from "../../../../scripts/web-fits";
 
 const server = `Router::new()
   .route("/api/thumbnails", get(list).post(create))
@@ -26,6 +26,16 @@ describe("whether the website works with a nightly", () => {
     const web = ["/api/activity", "/api/devices", "/api/ideas/\0"];
     expect(missingRoutes(web, now, new Set(["GET /api/ideas/{id}"]))).toEqual(["GET /api/activity", "PUT /api/ideas/{id}"]);
     expect(missingRoutes(web, now, now)).toEqual([]);
+  });
+
+  it("answers the oldest nightly that fits, and none when the newest doesn't", () => {
+    const out = [151, 152, 154, 155, 158, 160];
+    for (const first of out) expect(oldestThatFits(out, (nightly) => nightly >= first)).toBe(first);
+    expect(oldestThatFits(out, () => false)).toBeNull();
+    expect(oldestThatFits([], () => true)).toBeNull();
+    let looks = 0;
+    oldestThatFits(out, () => ++looks > 0);
+    expect(looks).toBe(2);
   });
 
   it("minds a shape the nightly doesn't send, not a constant the web brings along", () => {

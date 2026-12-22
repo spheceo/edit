@@ -20,9 +20,10 @@ export interface Directory {
 
 /**
  * The oldest nightly this UI works with. The website is one UI for computers on any nightly, so one before this is
- * asked to update rather than left to fail at whatever it's missing. scripts/web-fits.ts checks it before each deploy.
+ * asked to update rather than left to fail at whatever it's missing. scripts/web-fits.ts finds it for each deploy, from
+ * 151 on; a UI built without it (a desktop's own) takes 151.
  */
-export const OLDEST = 151;
+export const OLDEST = Number(import.meta.env.VITE_OLDEST ?? 151);
 
 /** Whether a computer's Edit is too old for this UI. One run from source isn't a nightly, and is the newest there is. */
 export function tooOld(device: Pick<Device, "build">): boolean {

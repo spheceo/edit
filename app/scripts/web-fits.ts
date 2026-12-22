@@ -1,15 +1,16 @@
-// Whether the website works with the Edit already on the team's computers. edit.spheceo.com serves one
-// UI to every computer, whichever nightly it's on, so a deploy that needs a newer server breaks work in
-// progress. `just deploy-web` runs this first and stops on any answer but yes.
+// The oldest nightly the website works with. edit.spheceo.com serves one UI to every computer, whichever nightly
+// it's on, so a UI that needs a newer server would break work in progress on an older one. release.yml's `website`
+// job (after every nightly, or on its own with `just deploy-web`) runs this first and builds the site with the
+// answer: a computer before it is asked to update instead (apps/web/src/lib/devices.ts `tooOld`).
 //
-//   bun scripts/web-fits.ts
+//   VITE_OLDEST="$(bun scripts/web-fits.ts)"
 //
-// The site opens a computer from nightly OLDEST on (apps/web/src/lib/devices.ts), and says "Update Edit"
-// for one before it. So this holds the web here against that nightly's own code:
+// It holds the web here against a nightly's own code:
 // - its types: the web must still typecheck against the `@edit/types` that server was built with, so a
 //   field it doesn't send, or sends in another shape, is found where it's read;
 // - its routes: nothing the web calls may be missing there.
-// When it doesn't fit, a nightly goes out with the change first; then OLDEST becomes that nightly.
+// When even the newest nightly out doesn't have what it needs, it fails and nothing is deployed: the change goes
+// out with the next nightly.
 //
 // It can't see a route that behaves differently with the same types.
 
@@ -113,24 +114,42 @@ function problemsWith(number: number): string[] {
   return [...missingRoutes(web, now, then).map((route) => `calls ${route}, which it doesn't have`), ...typeProblems(tag)];
 }
 
+/**
+ * The oldest of `nightlies` (oldest first) that fits, taking every one after a nightly that fits to fit too; `null`
+ * when the newest doesn't. A look takes seconds, so the usual answer, the first, is tried before halving.
+ */
+export function oldestThatFits(nightlies: number[], fits: (nightly: number) => boolean): number | null {
+  let high = nightlies.length - 1;
+  if (high < 0 || !fits(nightlies[high]!)) return null;
+  if (high === 0 || fits(nightlies[0]!)) return nightlies[0]!;
+  let low = 0;
+  while (high - low > 1) {
+    const middle = (low + high) >> 1;
+    if (fits(nightlies[middle]!)) high = middle;
+    else low = middle;
+  }
+  return nightlies[high]!;
+}
+
 async function main() {
   const { OLDEST } = await import("../apps/web/src/lib/devices");
-  const newest = Math.max(0, ...[...git("ls-remote", "--tags", "origin", "nightly-*").matchAll(/refs\/tags\/nightly-(\d+)$/gmu)].map((one) => Number(one[1])));
-  const stop = (why: string): never => {
-    console.error(why);
+  // What's out, not what's tagged: a nightly whose Check failed has a tag and is on nobody's computer.
+  const releases = JSON.parse(execFileSync("gh", ["release", "list", "--limit", "200", "--json", "tagName,isDraft"], { cwd: APP, encoding: "utf8" })) as { tagName: string; isDraft: boolean }[];
+  const out = releases
+    .filter((one) => !one.isDraft)
+    .map((one) => Number(/^nightly-(\d+)$/u.exec(one.tagName)?.[1] ?? 0))
+    .filter((number) => number >= OLDEST)
+    .sort((a, b) => a - b);
+  const oldest = oldestThatFits(out, (number) => {
+    const problems = problemsWith(number);
+    console.error([problems.length === 0 ? `Works with nightly-${number}.` : `Doesn't work with nightly-${number}:`, ...problems.slice(0, 30).map((one) => "  " + one)].join("\n"));
+    return problems.length === 0;
+  });
+  if (oldest === null) {
+    console.error("The website isn't deployed: no nightly out has what it needs. It goes out with the next one.");
     process.exit(1);
-  };
-  if (newest < OLDEST) stop(`Not deployed: the website needs nightly-${OLDEST} on people's computers, and the latest out is nightly-${newest}.`);
-  const problems = problemsWith(OLDEST);
-  if (problems.length === 0) return console.log(`The website works with nightly-${OLDEST} and later (the latest is nightly-${newest}).`);
-  const fits = newest > OLDEST && problemsWith(newest).length === 0;
-  stop([
-    `Not deployed: this would break the website for a computer on nightly-${OLDEST}.`,
-    ...problems.slice(0, 30).map((one) => "  " + one),
-    fits
-      ? `It works with nightly-${newest}: set OLDEST to ${newest} in apps/web/src/lib/devices.ts once the team has it, and older computers are asked to update.`
-      : "No nightly out has what it needs: make one first, then set OLDEST in apps/web/src/lib/devices.ts to it.",
-  ].join("\n"));
+  }
+  console.log(oldest);
 }
 
 if (process.argv[1]?.endsWith("web-fits.ts")) await main();

@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { api } from "../lib/api";
 import { leftWords, type StepRow } from "../lib/export-steps";
-import { THIS_MACHINE } from "../lib/platform";
+import { thisMachine } from "../lib/platform";
 import { navigate } from "../lib/route";
 import type { ScriptJob } from "../lib/types";
 import { StepList } from "./ExportSteps";
@@ -205,7 +205,7 @@ export function FootageDialog({ answer, onOpen }: { answer: Ready; onOpen: () =>
   return (
     <Modal open onClose={onOpen} width={440}>
       <div className="px-6 pb-[18px] pt-[22px]">
-        <h2 className="text-[17px] font-semibold tracking-[-0.3px]">Getting the footage ready for {THIS_MACHINE}</h2>
+        <h2 className="text-[17px] font-semibold tracking-[-0.3px]">Getting the footage ready for {thisMachine()}</h2>
         <p className="mt-1.5 text-[12.5px] leading-normal text-muted">
           {answer.made_on ? `This edit was made on ${answer.made_on}. ` : ""}
           Edit is bringing {answer.made_on ? "its" : "this edit's"} footage here so it plays smoothly. It opens by itself when it's ready.

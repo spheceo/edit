@@ -1334,9 +1334,10 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
         reg.recent.remove(&old);
         reg.held.remove(&old);
     }
-    // Readers of "done" can immediately start another export. Remove the
-    // completed run in the same critical section as the status change.
-    let completed = if state == "done" {
+    // Whoever reads that it ended can start another at once (Retry on a
+    // cancelled one). Remove the run in the same critical section as the
+    // status change.
+    let completed = if matches!(state, "done" | "cancelled" | "failed") {
         reg.jobs.remove(id)
     } else {
         None
@@ -2115,6 +2116,11 @@ fn cancel_queued(app: &Arc<App>, id: &str) {
     running
         .span
         .end("cancelled", Some("cancelled while it waited its turn"));
+    // Its row first, as `run`'s end: the next export can be asked for as soon as this one says it's cancelled.
+    if !running.stretch {
+        app.jobs.cancelled(&running.key);
+        app.jobs.end(&running.key);
+    }
     publish_ended(
         app,
         Activity {
@@ -2127,10 +2133,6 @@ fn cancel_queued(app: &Arc<App>, id: &str) {
             ..Activity::default()
         },
     );
-    if !running.stretch {
-        app.jobs.cancelled(&running.key);
-        app.jobs.end(&running.key);
-    }
     if let Some(snapshot) = &running.snapshot {
         let _ = std::fs::remove_file(snapshot);
     }
@@ -2614,7 +2616,8 @@ fn run(app: &Arc<App>, job: Render) {
         }
     };
     let mut archive = None;
-    let mut completed = None;
+    // How it ended, said once nothing of it is left to refuse the next one.
+    let mut ended = None;
     let mut waits = false;
     match result {
         Ok(()) if !cancelled => {
@@ -2655,7 +2658,7 @@ fn run(app: &Arc<App>, job: Render) {
             if drive {
                 crate::drive::start(app, &project, &shown_path);
             }
-            completed = Some(done);
+            ended = Some(("done", 1.0, done));
             let mut attrs = Map::new();
             if let Some(bytes) = bytes {
                 attrs.insert("bytes".to_owned(), json!(bytes));
@@ -2716,7 +2719,7 @@ fn run(app: &Arc<App>, job: Render) {
         }
         Ok(()) | Err(_) if cancelled => {
             crate::diag::info("export", &format!("{} export cancelled", project.name));
-            emit("cancelled", 0.0, Map::new());
+            ended = Some(("cancelled", 0.0, Map::new()));
             span.end("cancelled", Some("cancelled"));
             if !stretch {
                 app.jobs.cancelled(&key);
@@ -2799,7 +2802,7 @@ fn run(app: &Arc<App>, job: Render) {
             } else {
                 let mut extra = Map::new();
                 extra.insert("error".to_owned(), Value::String(said.clone()));
-                emit("failed", 0.0, extra);
+                ended = Some(("failed", 0.0, extra));
                 span.end("failed", Some(&said));
             }
         }
@@ -2817,10 +2820,11 @@ fn run(app: &Arc<App>, job: Render) {
     if let Some(snapshot) = snapshot.filter(|_| !waits) {
         let _ = std::fs::remove_file(snapshot);
     }
-    // Never expose success before the record, clip map and durable job
-    // handoff have settled. No work on the old project key after this point.
-    if let Some(done) = completed {
-        emit("done", 1.0, done);
+    // Never say it ended before the record, clip map and durable job have
+    // settled: a Retry right after "cancelled" was refused as already in the
+    // queue. No work on the old project key after this point.
+    if let Some((state, progress, extra)) = ended {
+        emit(state, progress, extra);
     } else {
         let running = app.exports.reg.lock().jobs.remove(&id);
         if let Some(running) = running {

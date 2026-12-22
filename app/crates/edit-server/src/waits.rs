@@ -53,7 +53,7 @@ const HANDOFF_GRACE_MS: u64 = 30_000;
 pub const THE_MACHINE: &str = if cfg!(target_os = "macos") {
     "the Mac"
 } else {
-    "the computer"
+    "the PC"
 };
 
 fn lenient_ms<'de, D: Deserializer<'de>>(from: D) -> Result<u64, D::Error> {

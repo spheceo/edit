@@ -48,7 +48,7 @@ import { Button, ConfirmDialog, cx, Modal, ProgressRing, Pulse, spring } from ".
 import { aboutWords, sizeWords } from "./FootageReady";
 import { isListed, promoteItem, TestBadge } from "./TestProjects";
 import { MoveToChannel, moveItem } from "./MoveToChannel";
-import { THIS_MACHINE } from "../lib/platform";
+import { thisMachine } from "../lib/platform";
 
 /** How long a project someone started stays in their Needs you before it goes to review. */
 const NEW_FOR_MS = 3 * 24 * 3600_000;
@@ -597,7 +597,7 @@ export function Home() {
             )}
             {cloud?.on && cloud.error && (
               <p className="mb-2 px-3 text-[12px] text-warning">
-                {cloud.offline ? `Can’t reach the cloud: showing what’s on ${THIS_MACHINE}.` : "The cloud’s list didn’t load."}
+                {cloud.offline ? `Can’t reach the cloud: showing what’s on ${thisMachine()}.` : "The cloud’s list didn’t load."}
               </p>
             )}
             {inIdeas && ideasHome === null && ideasError !== null && <ProblemView error={ideasError} doing="load the ideas" onReload={refreshIdeas} className="mb-2 px-3" />}
@@ -957,7 +957,7 @@ function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boo
         title={`Delete “${project.name}”?`}
         detail={
           inCloud
-            ? `It’s deleted from the cloud too, for everyone on the team. A copy is kept in ${THIS_MACHINE}’s Edit data folder; footage files stay where they are.`
+            ? `It’s deleted from the cloud too, for everyone on the team. A copy is kept in ${thisMachine()}’s Edit data folder; footage files stay where they are.`
             : "The project and its edit are removed (a copy is kept in Edit’s data folder). Your footage files stay where they are."
         }
         confirm={inCloud ? "Delete everywhere" : "Delete project"}
@@ -976,7 +976,7 @@ function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boo
         ? {
             tone: "warn",
             text: mostlyMissing ? "Footage missing" : `${missing} ${missing === 1 ? "file" : "files"} missing`,
-            title: `${missing} of ${used} footage files the edit plays aren’t on ${THIS_MACHINE} (deleted, or on a drive that isn’t plugged in)`,
+            title: `${missing} of ${used} footage files the edit plays aren’t on ${thisMachine()} (deleted, or on a drive that isn’t plugged in)`,
           }
         : null;
   return { drive, missing, used, mostlyMissing, mostlyRemote, editor, cloudNews, status, notice, open, items, driveMenu, nameInput, dialogs };
@@ -1067,7 +1067,7 @@ function EditStatus({ state, projectId, onChanged, editor = null, notice = null,
     );
   if (sync?.dirty || sync?.sync === "offline")
     return (
-      <Status icon={<CloudOff size={13} />} tone="text-warning" title={`Changes saved on ${THIS_MACHINE} haven’t reached the cloud yet.`}>
+      <Status icon={<CloudOff size={13} />} tone="text-warning" title={`Changes saved on ${thisMachine()} haven’t reached the cloud yet.`}>
         Not synced
       </Status>
     );
@@ -1859,7 +1859,7 @@ function CloudTableRow({ project, where, script = null, fresh, onChanged }: { pr
         open={deleting}
         onClose={() => setDeleting(false)}
         title={`Delete “${project.name}”?`}
-        detail={`It’s deleted from the cloud, for everyone on the team. It isn’t on ${THIS_MACHINE}, so no copy is kept here.`}
+        detail={`It’s deleted from the cloud, for everyone on the team. It isn’t on ${thisMachine()}, so no copy is kept here.`}
         confirm="Delete everywhere"
         onConfirm={() => void remove()}
       />

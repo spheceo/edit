@@ -59,13 +59,13 @@ it("offers the nightly across screens and reloads only when the new build answer
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  const button = () => container.querySelector<HTMLButtonElement>('button[title^="Edit nightly-146 →"]');
+  const button = () => container.querySelector<HTMLButtonElement>('button[title^="Nightly 146 →"]');
   const homeHeader = () => container.querySelector("main > header")!;
   const expectHomeOffer = (page: string) => {
     expect(homeHeader().querySelector("h1 span")?.textContent).toBe(page);
     expect(homeHeader().textContent).toContain("Low memory");
     expect(homeHeader().contains(button())).toBe(true);
-    expect(button()?.textContent).toBe("Update to nightly-147");
+    expect(button()?.textContent).toBe("Update to Nightly 147");
   };
   try {
     await act(async () => root.render(<Home />));
@@ -83,14 +83,14 @@ it("offers the nightly across screens and reloads only when the new build answer
     }
 
     await act(async () => root.render(<IdeaScreen id="idea" />));
-    expect(button()?.textContent).toBe("Update to nightly-147");
+    expect(button()?.textContent).toBe("Update to Nightly 147");
     await act(async () => root.render(<ThumbnailScreen id="thumbnail" />));
     expect(button()?.closest("header")).toBe(container.querySelector("header"));
-    expect(button()?.textContent).toBe("Update to nightly-147");
+    expect(button()?.textContent).toBe("Update to Nightly 147");
     history.replaceState(null, "", "/scripts/abc");
     await act(async () => root.render(<ScriptMode />));
     expect(button()?.closest("header")).toBe(container.querySelector("header"));
-    expect(button()?.textContent).toBe("Update to nightly-147");
+    expect(button()?.textContent).toBe("Update to Nightly 147");
 
     const reload = vi.spyOn(location, "reload").mockImplementation(() => {});
     await act(async () => button()!.click());

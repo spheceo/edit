@@ -115,25 +115,25 @@ const RULES: Rule[] = [
   })],
   [/Cloud export daily compute reservation limit/i, () => ({
     title: "Today's cloud exports are used up",
-    fix: "Try again tomorrow, or ask whoever looks after Edit to export it on their Mac.",
+    fix: "Try again tomorrow, or ask whoever looks after Edit to export it on their computer.",
   })],
   [/Too many (transcriptions|lines|lookups|maps|model calls|requests) at once|transcription busy/i, () => ({
     title: "Lots of people are using this at once",
     fix: tryAgainLater,
   })],
 
-  // This Mac.
+  // The computer Edit is on.
   [/ENOSPC|No space left on device|disk is full|not enough (disk )?space/i, () => ({
-    title: "Your Mac's disk is full",
-    fix: "Free some space (empty the Bin, move old footage or exports to another drive), then try again.",
+    title: "Your computer's disk is full",
+    fix: "Free some space (empty the bin, move old footage or exports to another drive), then try again.",
     action: "retry",
   })],
   [/EACCES|EPERM|Permission denied|Operation not permitted/i, () => ({
     title: "Edit isn't allowed to use that file or folder",
-    fix: "Use a folder in your home folder, or allow Edit in System Settings → Privacy & Security → Files and Folders.",
+    fix: "Use a folder in your home folder, or on a Mac allow Edit in System Settings → Privacy & Security → Files and Folders.",
   })],
   [/EMFILE|ENFILE|Too many open files|os error 24\b/i, () => ({
-    title: "Your Mac ran out of room for open files",
+    title: "Your computer ran out of room for open files",
     fix: "Quit Edit and open it again, then try again.",
     action: "retry",
   })],
@@ -246,7 +246,7 @@ const RULES: Rule[] = [
   // Secretly v2, in Exports), sending him to check a connection that was fine.
   [/Native (sound )?encoder|encoder stopped early|encoder pixel buffer/i, () => ({
     title: "The export's encoder stopped answering",
-    fix: "Your Mac was too busy (often two exports at once, or little free memory). Export again once nothing else is exporting; quitting Edit and opening it again first helps.",
+    fix: "Your computer was too busy (often two exports at once, or little free memory). Export again once nothing else is exporting; quitting Edit and opening it again first helps.",
   })],
   [/The download ended early|Download stopped|stood still|download stalled/i, () => ({
     title: "The download was cut off",
@@ -272,7 +272,7 @@ const RULES: Rule[] = [
   })],
   [/isn't in the cloud/i, () => ({
     title: "That file isn't in the cloud yet",
-    fix: "It's still uploading from the Mac that added it: give it a few minutes.",
+    fix: "It's still uploading from the computer that added it: give it a few minutes.",
   })],
   [/revision conflict|saved elsewhere since rev/i, () => ({
     title: "This edit changed at the same moment",

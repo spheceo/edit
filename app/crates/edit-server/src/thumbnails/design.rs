@@ -831,23 +831,6 @@ fn put_quality(layer: &mut Obj, quality: f64) {
     }
 }
 
-/// The page's own Quality (`{layers: [ids], value: 0…10}`): those pictures at it, everything else as it was.
-pub fn with_quality(design: &Design, asked: &Value) -> Result<Design, String> {
-    let ids = asked.get("layers").and_then(Value::as_array);
-    let (Some(ids), Some(value)) = (ids, asked.get("value").and_then(Value::as_f64)) else {
-        return Err("quality names its layers and a value from 0 to 10.".to_owned());
-    };
-    let mut layers = design.layers.clone();
-    for layer in layers.iter_mut().filter(|one| kind_of(one) == "image") {
-        if layer.get("id").is_some_and(|id| ids.contains(id)) {
-            if let Some(layer) = layer.as_object_mut() {
-                put_quality(layer, value.clamp(0.0, 10.0));
-            }
-        }
-    }
-    Ok(Design { layers })
-}
-
 /// change_layers on a design: changes in place, layers added on top, some removed, a new order.
 pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Result<Design, String> {
     let ids = |layers: &[Value]| {
@@ -1704,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pictures_quality_is_kept_below_ten_and_lowered_on_the_footage_alone() {
+    fn a_pictures_quality_is_kept_below_ten() {
         let layer = |quality: Value, before: Option<&Value>| {
             let given =
                 json!({ "id": "base", "kind": "image", "source": "pic", "quality": quality });
@@ -1722,13 +1705,6 @@ mod tests {
             layers: vec![low, layer_of(&overlay, None, &sources()).unwrap()],
         };
         assert!(describe(&design).contains("quality 3"));
-        let at =
-            |value: Value| with_quality(&design, &json!({ "layers": ["base"], "value": value }));
-        let worse = at(json!(0)).unwrap();
-        assert_eq!(worse.layers[0]["quality"], 0);
-        assert_eq!(worse.layers[1], design.layers[1]);
-        assert!(at(json!(10)).unwrap().layers[0].get("quality").is_none());
-        assert!(at(json!("low")).is_err());
     }
 
     fn changed_add(design: &Design) -> Result<Design, String> {

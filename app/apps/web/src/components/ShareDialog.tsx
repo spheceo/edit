@@ -12,7 +12,7 @@ import { shareStatus, shownPath } from "../lib/export-face";
 import { aboutLeft } from "../lib/export-steps";
 import { chaptersInSpan, DEFAULTS, scriptChapters, type ExportOptions } from "../lib/exporting";
 import { onThisMac, showInFinder } from "../lib/files";
-import { FILE_MANAGER, THIS_MACHINE } from "../lib/platform";
+import { FILE_MANAGER, thisMachine } from "../lib/platform";
 import { preview } from "../lib/playback";
 import { readSetting, writeSetting } from "../lib/storage";
 import { flushSave, useEditor } from "../lib/store";
@@ -418,7 +418,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
   // to share as V3"): sending for feedback to a link with versions, the server's answer; the first share; a save.
   // The edit as the latest version's: the cloud hands that version back, so it's never promised as a new one (Nov 22).
   const action =
-    where === "feedback" ? (link !== null && next !== null ? (next.unchanged === true ? `Share v${next.version} again` : next.replace ? `Replace v${next.version}` : `Share as v${next.version}`) : "Share for feedback") : `Save to ${THIS_MACHINE}`;
+    where === "feedback" ? (link !== null && next !== null ? (next.unchanged === true ? `Share v${next.version} again` : next.replace ? `Replace v${next.version}` : `Share as v${next.version}`) : "Share for feedback") : `Save to ${thisMachine()}`;
   // A cancel is said while the dialog that saw it stays open; opened again, it's the dialog as before (the MacBook Air,
   // Nov 22: "Cancelled" was still there after closing and reopening).
   const asItStands = shareStatus({ exportState, sharing, share: lastShare, linked: link !== null, stopped, only });
@@ -510,7 +510,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
         {running ? (
           // While it runs: nothing to choose; what's happening, one number and one bar, each step where it is.
           <>
-            <h2 className="text-[18px] font-semibold tracking-[-0.3px]">{showBatch || !runningShare ? `Saving to ${THIS_MACHINE}` : sharingWords}</h2>
+            <h2 className="text-[18px] font-semibold tracking-[-0.3px]">{showBatch || !runningShare ? `Saving to ${thisMachine()}` : sharingWords}</h2>
             {showBatch ? (
               <Overall percent={batch.total > 0 ? batch.done / batch.total : 0} words={batch.current === "joining them" ? "joining them" : `${batch.current ?? "starting"} · ${Math.min(batch.done + 1, batch.total)} of ${batch.total}`} />
             ) : steps !== null ? (
@@ -586,7 +586,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
             <div className="mt-4 grid grid-cols-2 gap-3" role="radiogroup" aria-label="Where it goes">
               <Choice
                 icon={<HardDriveDownload size={16} />}
-                title={`Save to ${THIS_MACHINE}`}
+                title={`Save to ${thisMachine()}`}
                 detail={`The video file, in ${folder?.shown ?? "your exports folder"}. Nothing is uploaded.`}
                 selected={where === "here"}
                 onClick={() => setWhere("here")}

@@ -8,13 +8,14 @@
 
 import { machinePath } from "../lib/devices";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, Link2, MessageSquare, MessageSquarePlus } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, Link2, MessageSquare, MessageSquarePlus, RefreshCw } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
 import { ChatDock } from "../components/ChatDock";
 import { attachFiles, picturesOnly, type Uploader } from "../lib/chatFiles";
 import { AppMenu } from "../components/AppMenu";
+import { ChannelLogo } from "../components/Channels";
 import { UpdateButton } from "../components/UpdateButton";
 import { openMenu, toggleMenu, type MenuItem } from "../components/ContextMenu";
 import { Draft, Pin, PIN_CURSOR } from "../components/CommentPins";
@@ -24,7 +25,7 @@ import { copyImage, copyLater, saveFile } from "../lib/files";
 import { useAccount, workKey } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
-import { addPicture, sourceUrl, thumbnailsApi, working, type Design, type ImageLayer, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
+import { addPicture, sourceUrl, thumbnailsApi, working, type Design, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
 import { drawThumbnail, type Context as DrawContext } from "@edit/types/thumbnail_render";
 import { captionShadow, HEIGHT, WIDTH } from "@edit/types/thumbnails";
 import { Loader } from "../components/Logo";
@@ -131,6 +132,12 @@ function settleCaptions(design: Design): Design {
     return { ...layer, shadow: shadow === undefined ? undefined : { ...shadow } };
   });
   return changed ? { ...design, layers } : design;
+}
+
+/** Whether two layouts are the same, whatever order their fields came in. */
+export function sameDesign(a: Design, b: Design): boolean {
+  const flat = (design: Design) => JSON.stringify(design, (_, value: unknown) => (value !== null && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([one], [other]) => (one < other ? -1 : 1))) : value));
+  return flat(a) === flat(b);
 }
 
 // ---------------------------------------------------------------- the screen
@@ -289,23 +296,6 @@ export function ThumbnailScreen({ id }: { id: string }) {
     setThumb((was) => (was === null ? was : { ...was, comments: (was.comments ?? []).filter((one) => one.id !== comment) }));
     behind(thumbnailsApi.removeComment(id, comment), () => setThumb((was) => (was === null ? was : { ...was, comments: [...(was.comments ?? []), gone].sort((a, b) => a.n - b.n) })), "remove the comment");
   };
-  /** Quality moved: drawn at once, and saved when it's been let be a moment, so a drag is one change. */
-  const lowering = useRef<{ before: Design; timer: number } | null>(null);
-  const setQuality = (layers: string[], value: number) => {
-    if (thumb === null) return;
-    if (lowering.current === null) {
-      lowering.current = { before: thumb.design, timer: 0 };
-      switching.current++;
-    }
-    const { before, timer } = lowering.current;
-    window.clearTimeout(timer);
-    setThumb({ ...thumb, design: { ...thumb.design, layers: thumb.design.layers.map((layer) => (layer.kind === "image" && layers.includes(layer.id) ? { ...layer, quality: value === 10 ? undefined : value } : layer)) } });
-    lowering.current.timer = window.setTimeout(() => {
-      lowering.current = null;
-      switching.current--;
-      behind(thumbnailsApi.change(id, { quality: { layers, value } }), () => setThumb((was) => (was === null ? was : { ...was, design: before })), "change the quality");
-    }, 400);
-  };
   const takeFinal = (version: string) => {
     if (thumb === null) return;
     const before = thumb;
@@ -385,14 +375,24 @@ export function ThumbnailScreen({ id }: { id: string }) {
             (error: unknown) => toastError(error, "rename it"),
           )
         }
-        onShare={async () => {
+        link={thumb?.review?.url ?? null}
+        // What the link shows isn't what's showing here. Not while Claude is still at it.
+        behind={thumb?.review !== undefined && design !== null && !(running && viewing === thumb.activeVersion) && !(thumb.review.design !== undefined && sameDesign(settleCaptions(thumb.review.design), design))}
+        onLink={async (update) => {
+          const up = thumb?.review?.url;
           try {
-            const { text, copied } = await copyLater(thumbnailsApi.share(id, viewing).then(({ url }) => url));
+            if (update) {
+              await thumbnailsApi.share(id, viewing);
+              await load();
+              return true;
+            }
+            const { text, copied } = await copyLater(up !== undefined ? Promise.resolve(up) : thumbnailsApi.share(id, viewing).then(({ url }) => url));
+            if (up === undefined) await load();
             // Up either way: the link is said when the clipboard won't take it.
-            if (!copied) useEditor.getState().toast(`It's up: ${text}`);
+            if (!copied) useEditor.getState().toast(`Its link: ${text}`);
             return copied;
           } catch (error) {
-            toastError(error, "share it");
+            toastError(error, update ? "update the link" : "share it");
             return false;
           }
         }}
@@ -414,10 +414,7 @@ export function ThumbnailScreen({ id }: { id: string }) {
                 run={viewing === thumb.activeVersion ? thumb.run : null}
                 tool={
                   design.layers.length > 0 && (
-                    <>
-                      {!running && viewing === thumb.activeVersion && <Quality thumb={thumb} onChange={setQuality} />}
-                      <CommentButton commenting={commenting} onToggle={() => setCommenting((was) => !was)} />
-                    </>
+                    <CommentButton commenting={commenting} onToggle={() => setCommenting((was) => !was)} />
                   )
                 }
                 onContextMenu={(event) => {
@@ -464,7 +461,7 @@ function exportImage(image: Picture, type: Format): void {
 let scratch: CanvasRenderingContext2D | null = null;
 
 /** The way back, its name, the team's OpenArt credits and Download: nothing else (Sphe, Nov 4: undo and redo are the agent's, the ⋯ went; delete is on the list). */
-function Header({ thumb, running, onShare, onTitle, onDownload }: { thumb: Thumbnail | null; running: boolean; onShare: () => Promise<boolean>; onTitle: (title: string) => void; onDownload: (type: "image/png" | "image/jpeg") => void }) {
+function Header({ thumb, running, link, behind, onLink, onTitle, onDownload }: { thumb: Thumbnail | null; running: boolean; link: string | null; behind: boolean; onLink: (update: boolean) => Promise<boolean>; onTitle: (title: string) => void; onDownload: (type: "image/png" | "image/jpeg") => void }) {
   const [title, setTitle] = useState(thumb?.title ?? "");
   useEffect(() => setTitle(thumb?.title ?? ""), [thumb?.title]);
   const empty = thumb === null || thumb.design.layers.length === 0;
@@ -498,9 +495,10 @@ function Header({ thumb, running, onShare, onTitle, onDownload }: { thumb: Thumb
         className="h-8 min-w-0 shrink rounded-md bg-transparent px-2 text-[14px] font-semibold text-fg outline-none transition-colors placeholder:text-faint hover:bg-hover focus:bg-active"
         style={{ width: titleWidth, maxWidth: "38vw" }}
       />
+      <ChannelLogo channel={thumb?.channel} />
       <div className="flex-1" />
       {thumb !== null && <OpenArtCredits running={running} />}
-      <ShareLink disabled={empty} onShare={onShare} />
+      <ReviewLink disabled={empty} link={link} behind={behind} onLink={onLink} />
       {/* A JPEG by default (Sphe, Nov 4); the arrow beside it has PNG. */}
       <div className="mr-1.5 flex">
         <Button variant="subtle" size="sm" className="rounded-r-none" disabled={empty} onClick={() => onDownload("image/jpeg")}>
@@ -529,30 +527,36 @@ function Header({ thumb, running, onShare, onTitle, onDownload }: { thumb: Thumb
 }
 
 /**
- * The version being looked at on the thumbnail's review link, and the link
- * copied (Dec 21, as a video's Copy link on the review site): whoever has it
- * draws on the thumbnail there, and what they say comes in as comments here.
+ * The thumbnail's one review link: whoever has it draws on the thumbnail there, and what they say comes in as comments
+ * here. Share puts the thumbnail up and copies the link; from then on it's Copy link, which changes nothing, and
+ * Update link beside it only while the link shows something else than what's showing here (Sphe, Dec 22: "when I click
+ * Share, I don't know whether I have created the link or I am now creating a duplicate… when you just see that there
+ * are some changes that are not pushed to the link, you push those changes to the link and it just updates there").
  */
-function ShareLink({ disabled, onShare }: { disabled: boolean; onShare: () => Promise<boolean> }) {
-  const [state, setState] = useState<"idle" | "sharing" | "copied">("idle");
+export function ReviewLink({ disabled, link, behind, onLink }: { disabled: boolean; link: string | null; behind: boolean; onLink: (update: boolean) => Promise<boolean> }) {
+  const [state, setState] = useState<"idle" | "sharing" | "copied" | "updating" | "updated">("idle");
   useEffect(() => {
-    if (state !== "copied") return;
+    if (state !== "copied" && state !== "updated") return;
     const back = setTimeout(() => setState("idle"), 1_800);
     return () => clearTimeout(back);
   }, [state]);
+  const busy = disabled || state === "sharing" || state === "updating";
+  const go = (update: boolean) => {
+    // Copying a link that's there already is done at once: only what goes up is waited for in words.
+    if (update || link === null) setState(update ? "updating" : "sharing");
+    void onLink(update).then((done) => setState(!done ? "idle" : update ? "updated" : "copied"));
+  };
   return (
-    <Button
-      variant="subtle"
-      size="sm"
-      title="Put this version up for feedback and copy its link"
-      disabled={disabled || state === "sharing"}
-      onClick={() => {
-        setState("sharing");
-        void onShare().then((copied) => setState(copied ? "copied" : "idle"));
-      }}
-    >
-      {state === "copied" ? <Check size={14} /> : <Link2 size={14} />} {state === "copied" ? "Copied" : state === "sharing" ? "Sharing…" : "Share"}
-    </Button>
+    <>
+      {link !== null && (behind || state === "updating" || state === "updated") && (
+        <Button variant="subtle" size="sm" title="The link shows the thumbnail as it was. Show it as it is now" disabled={busy} onClick={() => state !== "updated" && go(true)}>
+          {state === "updated" ? <Check size={14} /> : <RefreshCw size={14} />} {state === "updating" ? "Updating…" : state === "updated" ? "Updated" : "Update link"}
+        </Button>
+      )}
+      <Button variant="subtle" size="sm" title={link === null ? "Put it up for feedback and copy its link" : "Copy its feedback link"} disabled={busy} onClick={() => go(false)}>
+        {state === "copied" ? <Check size={14} /> : <Link2 size={14} />} {state === "copied" ? "Link copied" : state === "sharing" ? "Sharing…" : link === null ? "Share" : "Copy link"}
+      </Button>
+    </>
   );
 }
 
@@ -577,24 +581,6 @@ function OpenArtCredits({ running }: { running: boolean }) {
 }
 
 // ---------------------------------------------------------------- the canvas
-
-/**
- * How good the footage looks, as Photoshop's JPEG quality (Sphe, Dec 22: "you can select the jpeg quality… higher
- * means less pixelation, lower means more"): 10 is as it is, lower breaks it up like a poor camera's. Only the
- * footage and people cut out of it: the caption, the overlays and graphics stay sharp over it.
- */
-export function Quality({ thumb, onChange }: { thumb: Thumbnail; onChange: (layers: string[], value: number) => void }) {
-  const footage = thumb.design.layers.filter((layer) => layer.kind === "image" && !layer.source.startsWith("asset:") && thumb.images.find((one) => one.id === layer.source)?.from !== "graphic") as ImageLayer[];
-  if (footage.length === 0) return null;
-  const value = footage[0]!.quality ?? 10;
-  return (
-    <label className="flex h-8 items-center gap-2 px-1 text-[12.5px] text-secondary">
-      Quality
-      <input type="range" min={0} max={10} step={1} value={value} onChange={(event) => onChange(footage.map((layer) => layer.id), Number(event.target.value))} className="h-1 w-24 cursor-pointer accent-white" />
-      <span className="w-4 text-fg tabular">{value}</span>
-    </label>
-  );
-}
 
 /** Commenting on the thumbnail, just above its top right corner (Sphe, Dec 22), as the edit page's is in its player's. */
 function CommentButton({ commenting, onToggle }: { commenting: boolean; onToggle: () => void }) {

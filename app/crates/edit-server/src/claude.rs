@@ -51,7 +51,7 @@ pub const EDIT_COMPACT_WINDOW: u64 = 400_000;
 pub const FULL_COMPACT_WINDOW: u64 = 1_000_000;
 
 /// What to say when Claude Code's sign-in ran out mid-turn (`auth status` can still say signed in).
-pub const SIGN_IN_AGAIN: &str = "Claude Code's sign-in on this Mac has expired or was signed out. Open Terminal, run `claude`, type /login and sign in, then send your message again.";
+pub const SIGN_IN_AGAIN: &str = "Claude Code's sign-in on this computer has expired or was signed out. Open a terminal, run `claude`, type /login and sign in, then send your message again.";
 
 /// Said when there's no `claude` to start.
 pub const NOT_INSTALLED: &str = "Claude Code isn't installed. Install it with `curl -fsSL https://claude.ai/install.sh | bash`, then `claude auth login`.";

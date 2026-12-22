@@ -145,6 +145,33 @@ async function ownDevices(rows: Listed[], sub: string) {
   return result;
 }
 
+type Row = Record<string, unknown>;
+const text = (value: unknown) => (typeof value === "string" && value !== "" ? value : null);
+
+/**
+ * The person's edits and scripts as the relay lists them (only what they may see), newest first, for the page with every
+ * computer offline. A test project isn't listed unless brought forth, nor a script whose edit is there, as on Home.
+ */
+export function workOf(edits: Row[], scripts: Row[]) {
+  const listed = (row: Row) => {
+    const summary = (row.summary ?? {}) as Row;
+    return !row.deletedAt && ((summary.dev !== true && summary.test !== true) || summary.shown === true);
+  };
+  const piece = (kind: "edit" | "script", id: unknown, name: unknown, row: Row) => {
+    const by = row.createdBy as Row | null | undefined;
+    return {
+      kind, id: String(id), name: text(name) ?? "Untitled", at: Number(row.updatedAt) || 0,
+      by: text(by?.sub) && { sub: by!.sub, name: text(by!.name) ?? "" },
+      // A computer signs its saves "Mac mini #3f2a9c01" (cloud_projects.rs `display_name`).
+      on: text(row.updatedBy)?.replace(/ #[a-z0-9]{8,32}$/u, "") ?? null,
+    };
+  };
+  const made = edits.filter(listed).map((row) => piece("edit", row.projectId, row.name, row));
+  const names = new Set(made.map((one) => one.name.trim().toLowerCase()));
+  const written = scripts.filter(listed).map((row) => piece("script", row.scriptId, row.title, row)).filter((one) => !names.has(one.name.trim().toLowerCase()));
+  return [...made, ...written].sort((a, b) => b.at - a.at);
+}
+
 export class BrowserSession {
   private directory?: { expires: number; sub: string; rows: Listed[] };
 
@@ -247,6 +274,16 @@ export class BrowserSession {
     return account(undefined, body.error === "access_denied" ? "Sign-in was declined." : "Sign in again to continue.");
   }
 
+  private async listed(path: string, access: string): Promise<Row[]> {
+    const answer = await this.env.RELAY.fetch(new Request(RELAY + "/v1/cloud/convex", {
+      method: "POST", headers: { authorization: "Bearer " + access, "content-type": "application/json" },
+      body: JSON.stringify({ kind: "query", path, args: {} }), signal: AbortSignal.timeout(12_000), redirect: "manual",
+    }));
+    const body = await answer.json() as { status?: string; value?: unknown };
+    if (!answer.ok || body.status !== "success" || !Array.isArray(body.value)) throw new Error("List unavailable");
+    return body.value;
+  }
+
   private async handle(url: URL, request: Request): Promise<Response> {
     const path = url.pathname;
     const effect = path === "/effect" ? await this.state.storage.get<Effect>("effect:" + url.searchParams.get("ticket")) : undefined;
@@ -264,6 +301,10 @@ export class BrowserSession {
     if (path === "/account") return current instanceof Response ? current : account(current);
     if (!current || current instanceof Response || !("access" in current)) return json({ error: "Sign in to Edit." }, 401);
     const { sub } = current.person;
+    if (path === "/work") {
+      const [edits, scripts] = await Promise.all([this.listed("edit:listProjects", current.access), this.listed("scripts:listScripts", current.access)]);
+      return json({ work: workOf(edits, scripts) });
+    }
     if (!this.directory || this.directory.expires <= Date.now() || this.directory.sub !== sub) {
       const answer = await this.env.RELAY.fetch(new Request(RELAY + "/v1/devices", {
         headers: { authorization: "Bearer " + current.access }, signal: AbortSignal.timeout(12_000), redirect: "manual",

@@ -826,7 +826,7 @@ async fn the_log_the_diagnostics_and_the_timings_answer_as_the_bun_server_does()
     );
     assert_eq!(
         client.get("/api/host/logs?mac=studio").await.json()["error"],
-        "reading another Mac's log needs Edit signed in (edit login)"
+        "reading another computer's log needs Edit signed in (edit login)"
     );
     assert_eq!(
         client.get("/api/host/logs?job=no-such-job").await.json()["error"],

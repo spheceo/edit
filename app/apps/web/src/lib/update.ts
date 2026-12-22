@@ -1,10 +1,9 @@
 // Self-update. The server asks the relay for new releases; one click has it
 // download the new version and restart into it, and this page reloads once
-// the new version answers (see apps/server/src/update.ts).
+// the new version answers (see crates/edit-server/src/update.rs).
 
 import { create } from "zustand";
 
-import { request } from "./api";
 import { hosted } from "./devices";
 import { useEditor } from "./store";
 
@@ -17,6 +16,8 @@ export interface UpdateStatus {
   latest: string | null;
   /** Nightly offers every nightly as it's out; Stable, releases only. */
   channel: UpdateChannel;
+  /** The newest release: there's a Stable to pick. Absent from builds before it was said. */
+  stable?: string | null;
   phase: "idle" | "downloading" | "restarting";
   /** 0–1 while downloading. */
   progress: number;
@@ -82,11 +83,6 @@ async function poll() {
 /** Mount once: keeps the update status fresh. */
 export function watchUpdates() {
   if (!hosted && timer === undefined) void poll();
-}
-
-/** Switches channel; the server asks GitHub again straight away. */
-export async function chooseChannel(channel: UpdateChannel): Promise<void> {
-  useUpdate.setState({ status: await request<UpdateStatus>("PUT", "/api/update/channel", { channel }, null) });
 }
 
 /** Downloads the newest version; the server restarts into it and the page reloads. */

@@ -2,8 +2,11 @@
 //! (feedback.spheceo.com), where people draw on it and say what they'd change.
 //!
 //! - **Shared** (`share`): the drawing goes to R2 in the thumbnail's own folder (`<id>/review/`, named by its hash) and
-//!   onto its review as the next version (`reviews:publish`); the same drawing again is the same version. Comments
-//!   settled since are marked done there with what Claude said it did.
+//!   onto its review (`reviews:publish`). It's one link that shows the picture last put on it (Sphe, Dec 22: "you push
+//!   those changes to the link and it just updates there"): the review counts versions underneath, never shown. The
+//!   layout put up is kept (`design`), so the page offers Update link only when the one showing differs from it.
+//! - **Comments settled here are marked done there** with what Claude said it did, once the link shows the thumbnail
+//!   as it stands: as it's updated, or as the review is next read when settling one changed nothing.
 //! - **What they say comes in as comments** (`sync`), pinned at what they drew, so the page, Claude and its tools treat
 //!   them as any other. Read when the thumbnail's page asks for it (at most every 30 seconds), before Claude's turn,
 //!   and when Claude looks at the comments. Their replies come in too; a fix they say didn't hold opens its comment
@@ -20,7 +23,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::design::{add_comment, comment_mut};
+use super::design::{add_comment, comment_mut, same_design};
 use super::types::{Design, Reply, ThumbComment, Thumbnail, HEIGHT, WIDTH};
 use super::{cloud, render};
 use crate::team_docs::Failure;
@@ -38,6 +41,9 @@ struct Review {
     /// Which of the thumbnail's versions each of the review's is (none: it had no versions then).
     #[serde(default)]
     shares: Vec<Share>,
+    /// The layout the link shows (none: put up before this was kept, or by an older Edit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    design: Option<Design>,
     /// The notes brought in, and the comment each became.
     #[serde(default)]
     notes: Vec<Taken>,
@@ -298,7 +304,10 @@ pub async fn sync(app: &Arc<App>, thumb: &Thumbnail, polled: bool, wait: Duratio
     let going = tokio::spawn(async move {
         let done = async {
             let given = read(&app, &thumb.id).await?;
-            bring(&app, &thumb, given).await
+            match up_to_date(&thumb) {
+                Some(n) => carried(&app, &thumb, n, given).await,
+                None => bring(&app, &thumb, given).await,
+            }
         };
         if let Err(error) = done.await {
             diag::warn(
@@ -335,6 +344,14 @@ fn chosen(thumb: &Thumbnail, version: Option<&str>) -> (Option<String>, Design) 
         Some(one) => (Some(one.id.clone()), one.design.clone()),
         None => (thumb.active_version.clone(), thumb.design.clone()),
     }
+}
+
+/// The review's version showing now, when the link shows the thumbnail's own as it stands.
+fn up_to_date(thumb: &Thumbnail) -> Option<i64> {
+    let review = review_of(thumb)?;
+    let last = review.shares.last()?;
+    let (_, design) = chosen(thumb, last.version.as_deref());
+    same_design(&review.design?, &design).then_some(last.n)
 }
 
 /// The version put on the thumbnail's review link, and the comments settled since marked done there: the link.
@@ -388,6 +405,7 @@ pub async fn share(app: &Arc<App>, id: &str, version: Option<&str>) -> Result<St
                 let mut review = review_of(thumb).unwrap_or_default();
                 let before = review.clone();
                 review.url.clone_from(&link);
+                review.design = Some(design.clone());
                 if !review.shares.iter().any(|one| one.n == n) {
                     review.shares.push(Share {
                         n,
@@ -406,7 +424,8 @@ pub async fn share(app: &Arc<App>, id: &str, version: Option<&str>) -> Result<St
     // It's up: what follows failing only leaves the notes as they were, for the next share.
     let (app, id) = (Arc::clone(app), id.to_owned());
     tokio::spawn(async move {
-        if let Err(error) = carried(&app, &thumb, n).await {
+        let done = async { carried(&app, &thumb, n, read(&app, &thumb.id).await?).await };
+        if let Err(error) = done.await {
             diag::warn(
                 "thumbnails",
                 &format!("{id}'s settled review comments: {}", error.message()),
@@ -427,9 +446,9 @@ fn to_resolve<'a>(comment: &'a ThumbComment, note: &Value) -> Option<&'a super::
         .filter(|done| text_of(note, "status") == Some("open") && done.at >= missed)
 }
 
-/// The comments settled in Edit marked done on the review, fixed in its version `n`.
-async fn carried(app: &Arc<App>, thumb: &Thumbnail, n: i64) -> Result<(), Failure> {
-    let given = read(app, &thumb.id).await?;
+/// The comments settled in Edit marked done on the review as it was `given`, fixed in its version `n`; then what's
+/// new there brought in.
+async fn carried(app: &Arc<App>, thumb: &Thumbnail, n: i64, given: Value) -> Result<(), Failure> {
     for note in given
         .get("notes")
         .and_then(Value::as_array)
@@ -553,6 +572,30 @@ mod tests {
         assert!(!take_in(&mut thumb, &second));
         // A review that couldn't be read takes nothing away.
         assert!(!take_in(&mut thumb, &Value::Null));
+    }
+
+    #[test]
+    fn the_link_is_up_to_date_while_it_shows_what_its_version_is() {
+        let words = |text: &str| Design {
+            layers: vec![json!({ "id": "l", "kind": "text", "text": text })],
+        };
+        let mut thumb = fresh("t1", "me", "Room", "");
+        thumb.design = words("ROOM");
+        assert_eq!(up_to_date(&thumb), None, "never shared");
+        let mut review = Review {
+            shares: vec![Share {
+                n: 1,
+                version: None,
+            }],
+            ..Review::default()
+        };
+        keep(&mut thumb, &review);
+        assert_eq!(up_to_date(&thumb), None, "shared before what's up was kept");
+        review.design = Some(words("ROOM"));
+        keep(&mut thumb, &review);
+        assert_eq!(up_to_date(&thumb), Some(1));
+        thumb.design = words("THE ROOM");
+        assert_eq!(up_to_date(&thumb), None);
     }
 
     #[test]

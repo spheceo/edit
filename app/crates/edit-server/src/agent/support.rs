@@ -221,9 +221,6 @@ impl Support {
             return;
         }
         if crate::update::release_build()
-            && build
-                .strip_prefix("nightly-")
-                .is_some_and(|n| n.parse::<u64>().is_ok())
             && std::env::var_os("CI").is_none()
             && self.mark_build(build)
         {

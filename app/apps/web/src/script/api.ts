@@ -270,9 +270,6 @@ export function onReviews(then: () => void): () => void {
 export const bringScriptFootage = (id: string, links: Record<string, string> = {}) =>
   http<unknown>(`/api/script/scripts/${id}/restore`, json({ links }));
 
-/** A script starter's photo, kept on this Mac: a src for <img>, or null (show initials). */
-export const avatarSrc = async (_sub: string, picture: string): Promise<string | null> => machinePath(`/api/avatar?url=${encodeURIComponent(picture)}`);
-
 
 /** Remembers the channel picked for a Trello card's board/list, so later cards propose it (#104). */
 export function rememberTrelloChannel(place: { channel: string; board?: string | null; boardName?: string | null; list?: string | null; listName?: string | null }, machine?: Machine): Promise<{ ok: boolean }> {

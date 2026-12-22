@@ -35,7 +35,7 @@ export const thumbnailsApi = {
   list: () => call<{ thumbnails: ThumbRow[] }>("GET", "/api/thumbnails"),
   create: (title = "", brief = "", channel: string | null = null, machine?: Machine) => call<{ id: string }>("POST", "/api/thumbnails", { title, brief, ...(channel !== null ? { channel } : {}) }, machine),
   get: (id: string) => call<{ thumb: Thumbnail; rev: number; undone?: boolean }>("GET", base(id)),
-  change: (id: string, change: { title?: string; brief?: string; quality?: { layers: string[]; value: number } }, machine?: Machine) => call<{ thumb: Thumbnail; rev: number }>("PUT", base(id), change, machine),
+  change: (id: string, change: { title?: string; brief?: string; }, machine?: Machine) => call<{ thumb: Thumbnail; rev: number }>("PUT", base(id), change, machine),
   remove: (id: string) => call<void>("DELETE", base(id)),
   /** A message, with the version the person is looking at (the one the turn works on). */
   chat: (id: string, text: string, images: string[], version?: string, machine?: Machine) => call<{ ok: true }>("POST", `${base(id)}/chat`, { text, images, ...(version !== undefined ? { version } : {}) }, machine),
@@ -47,7 +47,7 @@ export const thumbnailsApi = {
   editComment: (id: string, comment: string, change: { x?: number; y?: number; text?: string }) => call<{ thumb: Thumbnail; rev: number }>("PUT", `${base(id)}/comments/${encodeURIComponent(comment)}`, change),
   removeComment: (id: string, comment: string) => call<{ thumb: Thumbnail; rev: number }>("DELETE", `${base(id)}/comments/${encodeURIComponent(comment)}`),
   takeFinal: (id: string, version: string) => call<{ thumb: Thumbnail; rev: number }>("POST", `${base(id)}/versions/final`, { version }),
-  /** The version being looked at, put on the thumbnail's review link: the link. */
+  /** The version being looked at, put on the thumbnail's one review link in place of what it showed: the link. */
   share: (id: string, version?: string) => call<{ url: string }>("POST", `${base(id)}/share`, version !== undefined ? { version } : {}),
   /** The team's OpenArt credits, all accounts together. */
   openart: () => call<OpenArtState>("GET", "/api/thumbnails/openart"),

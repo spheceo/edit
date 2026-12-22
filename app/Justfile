@@ -212,8 +212,9 @@ publish: check
     fi
     # Put the version back if anything fails before the release commit.
     trap 'git checkout -- Cargo.toml Cargo.lock apps/web/package.json' ERR
-    sed -i '' "s/^version = \"$current\"/version = \"$version\"/" Cargo.toml
-    sed -i '' "s/\"version\": \"$current\"/\"version\": \"$version\"/" apps/web/package.json
+    # perl: sed -i isn't the same command on a Mac and on Linux.
+    perl -pi -e "s/^version = \"\Q$current\E\"/version = \"$version\"/" Cargo.toml
+    perl -pi -e "s/\"version\": \"\Q$current\E\"/\"version\": \"$version\"/" apps/web/package.json
     cargo update --workspace -q
     git commit -q -m "Release $tag" Cargo.toml Cargo.lock apps/web/package.json
     trap - ERR

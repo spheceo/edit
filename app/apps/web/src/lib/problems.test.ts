@@ -39,7 +39,7 @@ describe("explain", () => {
   it("says a Mac out of open files plainly instead of the generic fallback", () => {
     // Dec 21 on Mathias's Mac: an export's sound mix shown as "Something unexpected got in the way".
     const said = explain("the chunked export failed: ffmpeg: Too many open files (os error 24); then the whole export: ffmpeg: Too many open files (os error 24)", "export it");
-    expect(said).toMatchObject({ title: "Your Mac ran out of room for open files", known: true });
+    expect(said).toMatchObject({ title: "Your computer ran out of room for open files", known: true });
   });
 
   it("falls back to what was being done for anything technical it doesn't know", () => {
@@ -79,7 +79,7 @@ describe("explain", () => {
     expect(explain("Download stopped ((56) The socket connection was closed). It resumes where it left off when you retry.").action).toBeUndefined();
     // Only after something they do: share it, then try again.
     expect(explain("This Drive file isn't shared. Set it so anyone with the link can view.").action).toBe("retry");
-    expect(explain("write failed: ENOSPC: no space left on device").title).toBe("Your Mac's disk is full");
+    expect(explain("write failed: ENOSPC: no space left on device").title).toBe("Your computer's disk is full");
   });
 
   // Nov 2, JJ's Exports: "Native encoder stalled" read "The download was cut off … Check your connection".

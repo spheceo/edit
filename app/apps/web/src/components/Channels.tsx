@@ -38,6 +38,25 @@ export function ChannelAvatar({ channel, size = 32 }: { channel: { title: string
 }
 
 /**
+ * The channel a piece of work is for, by its logo beside the title on its page: the edit's, the script's, the
+ * thumbnail's, the idea's (Sphe, Dec 22: who started it there is "kind of useless… just show the channel logo").
+ * Nothing for work on no channel, or one this person isn't given.
+ */
+export function ChannelLogo({ channel: key, size = 24 }: { channel: string | null | undefined; size?: number }) {
+  const channel = useChannels((state) => state.channels?.find((one) => one.key === key));
+  const unread = useChannels((state) => state.channels === null);
+  useEffect(() => {
+    if (key && unread) void loadChannels();
+  }, [key, unread]);
+  if (channel === undefined) return null;
+  return (
+    <span role="img" aria-label={channel.title} title={channel.title} className="inline-flex shrink-0">
+      <ChannelAvatar channel={channel} size={size} />
+    </span>
+  );
+}
+
+/**
  * A group's picture: its first two channels' pictures, the first in front at
  * the top left, the second down and to the right behind it. `size` is each
  * picture's; `ring` the colour around the front one (what it stands on).

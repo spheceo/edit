@@ -32,7 +32,7 @@ pub fn duration(text: &str) -> Option<u64> {
 }
 
 /// Shown before listing any reports when Edit is signed out.
-pub const NOT_SIGNED_IN: &str = "reading another Mac's log needs Edit signed in (edit login)";
+pub const NOT_SIGNED_IN: &str = "reading another computer's log needs Edit signed in (edit login)";
 
 /// A machine name from the reports index becomes a directory on this computer.
 pub(crate) fn report_machine(key: &str) -> Option<String> {
@@ -74,7 +74,9 @@ pub(crate) fn named_mac(name: &str, macs: &[String]) -> Result<String, String> {
             } else {
                 macs.join(", ")
             };
-            Err(format!("no Mac called {name} has sent a report: {names}"))
+            Err(format!(
+                "no computer called {name} has sent a report: {names}"
+            ))
         }
         _ => Err(format!("{name} could be {}", found.join(" or "))),
     }

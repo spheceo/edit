@@ -1,5 +1,5 @@
 // The account menu and its dialogs. Settings covers the account, notifications,
-// running in the background, YouTube, exports, storage, the app's icon, and updates.
+// running in the background, YouTube, exports, storage, the app's icon, and the person's computers with their updates.
 
 import { hosted, machineFetch, selected } from "../lib/devices";
 import { ChevronDown, Ellipsis, LogIn, LogOut, ScrollText, Settings, UserRound } from "lucide-react";
@@ -9,16 +9,16 @@ import { loadAccount, signIn, signOut, useAccount } from "../lib/account";
 import { chooseAppIcon, ICON_STYLES, iconUrl, useAppIcon } from "../lib/appIcon";
 import { closeDialog, openDialog, useDialogs } from "../lib/dialogs";
 import { copyText } from "../lib/diagnostics";
-import { chooseChannel, useUpdate, watchUpdates, type UpdateChannel } from "../lib/update";
 import { permission, sendTest, turnOn, type Permission, type TurnedOn } from "../lib/notices";
 import { toggleMenu, type MenuItem } from "./ContextMenu";
 import { api, request, type YoutubeSignIn } from "../lib/api";
+import { ComputerRows } from "./Devices";
 import { ProblemView } from "./ProblemView";
 import { StartedBy } from "./StartedBy";
 import { ExportFolderPrompt, ExportsSettings } from "./ExportFolder";
 import { StorageSettings } from "./StorageSettings";
 import { Button, cx, IconButton, Modal, Select, Switch, Tabs } from "./ui";
-import { FILE_MANAGER, MOD, THIS_MACHINE } from "../lib/platform";
+import { FILE_MANAGER, MOD, thisMachine } from "../lib/platform";
 
 /** `row`: as Home's sidebar has it (the study portal's): the photo, the name and a chevron across the sidebar's top. */
 export function AppMenu({ row = false }: { row?: boolean } = {}) {
@@ -210,7 +210,7 @@ function LogsView() {
 
 /**
  * The YouTube sign-in from Chrome: how it stands and what to do next, in a
- * line (what it's for on hover). Check brings up the Mac's Keychain dialog
+ * line (what it's for on hover). On a Mac, Check brings up its Keychain dialog
  * now, while the line says to choose Always Allow, not in the middle of an
  * import.
  */
@@ -237,10 +237,12 @@ function YoutubeGroup() {
     "Sign in to YouTube in Chrome, then Check."
   ) : state.allowed === true ? (
     <>Using Chrome’s “{state.profile.name}” profile.</>
-  ) : (
+  ) : / Mac$/u.test(thisMachine()) ? (
     <>
-      Press Check, then choose <b>Always Allow</b> on your Mac.
+      Press Check, then choose <b>Always Allow</b> on {thisMachine()}.
     </>
+  ) : (
+    `Press Check to use Chrome’s sign-in on ${thisMachine()}.`
   );
   return (
     <Group title="YouTube">
@@ -347,7 +349,7 @@ function BackgroundGroup() {
     void request<{ host: boolean; tunnel: { state: string; why: string | null } | null }>("GET", "/api/host/status")
       .then((now) => {
         setHost(now.host);
-        if (now.tunnel?.state === "trouble") setTrouble(`Your phone can’t reach ${THIS_MACHINE} right now: ${now.tunnel.why ?? "the tunnel isn’t up"}.`);
+        if (now.tunnel?.state === "trouble") setTrouble(`Your phone can’t reach ${thisMachine()} right now: ${now.tunnel.why ?? "the tunnel isn’t up"}.`);
       })
       .catch(() => setHost(null));
   }, []);
@@ -367,7 +369,7 @@ function BackgroundGroup() {
     <Group title="Background">
       <Row
         name="Keep running when closed"
-        detail={host ? `Edit stays on after you close it, so your phone can reach ${THIS_MACHINE}.` : `Your phone can reach ${THIS_MACHINE} only while Edit is open.`}
+        detail={host ? `Edit stays on after you close it, so your phone can reach ${thisMachine()}.` : `Your phone can reach ${thisMachine()} only while Edit is open.`}
         bad={trouble ?? undefined}
       >
         <span className={cx(busy && "pointer-events-none opacity-60")}>
@@ -412,54 +414,25 @@ function AppIconGroup() {
   );
 }
 
-/** Edit's settings, with the build number and Done at the foot. */
+/** Edit's settings. */
 function SettingsDialog() {
   const person = useAccount((state) => (state.account?.signed_in ? state.account.person : null));
-  const status = useUpdate((state) => state.status);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(watchUpdates, []);
-  const pick = (channel: UpdateChannel) => {
-    setError(null);
-    chooseChannel(channel).catch((reason: Error) => setError(reason.message));
-  };
-  const said =
-    status && !status.enabled
-      ? "A dev build: it doesn’t update itself. Pull and rebuild."
-      : status?.latest
-        ? `${status.latest} is out: update from the button at the top. Edit restarts itself; your work is saved.`
-        : status?.channel === "stable"
-          ? "Up to date. Stable moves only on a release."
-          : "Up to date. Edit looks for a new build every minute.";
   return (
     <>
       <DialogHeader title="Settings" />
       <div className="flex max-h-[72vh] flex-col gap-[18px] overflow-y-auto px-6">
         {person && <p className="text-[13px] text-muted">Signed in as {person.email}</p>}
+        <Group title="Computers">
+          <ComputerRows channel />
+        </Group>
         <NotificationsGroup />
         {selected === null && !hosted && <BackgroundGroup />}
         <YoutubeGroup />
         <ExportsSettings />
         <StorageSettings />
         {!hosted && <AppIconGroup />}
-        {!hosted && <Group title="Updates">
-          <Row name="Channel" detail={said} bad={error ?? undefined}>
-            <Select
-              value={status?.channel ?? "nightly"}
-              options={[
-                { value: "nightly", label: "Nightly" },
-                // Shown, not pickable yet (Sphe, Nov 2: "you shouldnt be able to pick stable yet. it will be an option but you cant click it or enable it").
-                { value: "stable", label: "Stable", disabled: true, hint: "Soon" },
-              ]}
-              onChange={pick}
-              className="h-[34px] min-w-[128px] shrink-0 justify-between rounded-lg border border-line-strong bg-bg pr-2.5 pl-3 text-[13px] hover:border-muted"
-            />
-          </Row>
-        </Group>}
       </div>
       <div className="flex items-center gap-3 px-6 pt-5 pb-6">
-        {!hosted && <span className="text-[13px] text-faint" title={status?.enabled ? "Built by the release workflow" : "A dev build: it never updates itself"}>
-          Edit {status?.current ?? ""}
-        </span>}
         <Button variant="primary" className="ml-auto" onClick={closeDialog}>
           Done
         </Button>

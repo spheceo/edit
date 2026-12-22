@@ -71,7 +71,7 @@ async fn running(client: &Client) -> bool {
         && client.health(Duration::from_millis(1500)).await.is_some()
 }
 
-const NOT_SIGNED_IN: &str = "reading another Mac's log needs Edit signed in (edit login)";
+const NOT_SIGNED_IN: &str = "reading another computer's log needs Edit signed in (edit login)";
 
 async fn read_trace(client: &Client, route: &str, pairs: &[(&str, Option<String>)]) -> Res<J> {
     if running(client).await {

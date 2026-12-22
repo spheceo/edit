@@ -23,6 +23,7 @@ use regex::Regex;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 
+use crate::export_capacity::THIS_MACHINE;
 use crate::App;
 
 /// A narration's cut-in card lasts this long until there's a voice-over.
@@ -46,11 +47,6 @@ const REUSE_DEPTH: usize = 6;
 const MOST_SOURCES: usize = 40;
 const DOC_MOST_BYTES: usize = 20_000_000;
 const GOOGLE_API: &str = "https://www.googleapis.com/";
-const THIS_MACHINE: &str = if cfg!(target_os = "macos") {
-    "this Mac"
-} else {
-    "this computer"
-};
 
 type Pattern = LazyLock<Option<Regex>>;
 

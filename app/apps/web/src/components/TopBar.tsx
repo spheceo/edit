@@ -11,6 +11,7 @@ import { navigate } from "../lib/route";
 import { returnToComposer } from "../lib/sentNow";
 import { useEditor } from "../lib/store";
 import { AppMenu } from "./AppMenu";
+import { ChannelLogo } from "./Channels";
 import { BackCloud, FootageCloud, footageShowing } from "./FootageReady";
 import { agentWords, MissingCloud, useEditMissing } from "./MissingCloud";
 import { DocChangesButton } from "./DocChangesBar";
@@ -18,17 +19,15 @@ import { LanguageSwitch } from "./LanguageSwitch";
 import { toggleMenu } from "./ContextMenu";
 import { ScriptGlyph } from "./Glyphs";
 import { Tile } from "./Logo";
-import { StartedBy } from "./StartedBy";
 import { StatusChips } from "./MemoryChip";
 import { UpdateButton } from "./UpdateButton";
 import { Button, cx, IconButton } from "./ui";
-import { MOD, SHIFT_MOD, THIS_MACHINE } from "../lib/platform";
+import { MOD, SHIFT_MOD, thisMachine } from "../lib/platform";
 
 /** `footage`: what the editor follows of the footage still coming here (FootageReady.tsx `useFootage`), shown at the cloud. */
 export function TopBar({ onShare, footage = null }: { onShare: () => void; footage?: Ready | null }) {
   const name = useEditor((state) => state.project?.name ?? "");
-  const createdBy = useEditor((state) => state.project?.created_by);
-  const projectId = useEditor((state) => state.project?.id);
+  const channel = useEditor((state) => state.project?.channel);
   const down = useConnection((state) => state.down);
   const exportState = useEditor((state) => state.exportState);
   // Made from a script in Script mode: the same project's other mode (`script:<id>`; `writer:<id>` from before the
@@ -42,7 +41,7 @@ export function TopBar({ onShare, footage = null }: { onShare: () => void; foota
       </IconButton>
       <Tile size={22} />
       <NameField value={name} />
-      <StartedBy by={createdBy} projectId={projectId} size={32} />
+      <ChannelLogo channel={channel} />
       {/* Only worth a word when the server is away. */}
       <AnimatePresence>
         {down && (
@@ -130,7 +129,7 @@ function SyncState({ footage }: { footage: Ready | null }) {
   if (footageShowing(footage)) return <FootageCloud answer={footage} />;
   if (!label) return null;
   const Icon = { ok: CloudCheck, busy: CloudSync, warn: label.text === "Read-only" ? Lock : CloudOff, bad: CloudAlert }[label.tone];
-  const title = cloud?.missing ?? cloud?.message ?? (cloud?.sync === "readonly" ? `${cloud.holder} is editing` : cloud?.sync === "offline" ? `Changes are saved on ${THIS_MACHINE} and go to the cloud when it’s back` : label.text);
+  const title = cloud?.missing ?? cloud?.message ?? (cloud?.sync === "readonly" ? `${cloud.holder} is editing` : cloud?.sync === "offline" ? `Changes are saved on ${thisMachine()} and go to the cloud when it’s back` : label.text);
   return (
     <span
       role="status"

@@ -159,12 +159,12 @@ pub fn no_room(
     None
 }
 
-/// "the Mac" / "the computer", as a sentence's middle names the machine.
+/// "the Mac" / "the PC", as a sentence's middle names the machine.
 fn the_machine(this_machine: &str) -> &'static str {
     if this_machine.contains("Mac") {
         "the Mac"
     } else {
-        "the computer"
+        "the PC"
     }
 }
 
@@ -180,11 +180,11 @@ pub fn standing(machine: &Machine) -> String {
     )
 }
 
-/// "this Mac" or "this computer", as the Bun server's `THIS_MACHINE`.
+/// This computer, as people call it: a Mac's a Mac, anything else a PC (the page's words: web platform.ts).
 pub const THIS_MACHINE: &str = if cfg!(target_os = "macos") {
     "this Mac"
 } else {
-    "this computer"
+    "this PC"
 };
 
 #[cfg(test)]

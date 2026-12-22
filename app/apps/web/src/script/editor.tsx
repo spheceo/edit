@@ -3,6 +3,7 @@ import { mayAskForFootage } from "@edit/types/footage_ask";
 import { scriptBuilt } from "@edit/types/models";
 import { chatDraftKey, useChatDraft } from "./agent";
 import { AgentChat, Empty, ResetAsk, type ChatTimes } from "../components/AgentPanel";
+import { ChannelLogo } from "../components/Channels";
 import { ChatDock } from "../components/ChatDock";
 import { useUntaughtLane } from "../components/Untaught";
 import { addQuote, inlineQuote, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
@@ -11,7 +12,6 @@ import { bringScriptFootage, buildStatus, completeTranscription, correctWord, ed
 import type { ChatFile } from "../lib/chatFiles";
 import { navigate } from "../lib/route";
 import { breathe, clock, insertAt, isCutIn, keptMs, markedQuote, missingFootage, purposes, splitClip } from "./clips";
-import { Avatar } from "./avatar";
 import { StatusChips } from "../components/MemoryChip";
 import { ComingCloud } from "../components/FootageReady";
 import { MissingCloud } from "../components/MissingCloud";
@@ -31,7 +31,7 @@ import type { BuildStatus, ChatTurn, Clip, Highlight, Research, Script } from ".
 import { FOOTAGE_SHORTCUTS, Shortcuts } from "./shortcuts";
 import { bandsOf, ReviewButton, ReviewDialog, useReview } from "./review";
 import { Icon, Menu } from "./ui";
-import { MOD, SHIFT_MOD, THE_MACHINE } from "../lib/platform";
+import { MOD, SHIFT_MOD, thisMachine } from "../lib/platform";
 
 export type View = "video" | "script" | "split";
 const VIEWS: { value: View; label: string }[] = [
@@ -635,7 +635,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
       const done = window.document.execCommand("copy");
       area.remove();
       if (!done) {
-        setError(`This browser would not copy the script. Open Edit on ${THE_MACHINE}, or select the text by hand.`);
+        setError(`This browser would not copy the script. Open Edit on ${thisMachine()}, or select the text by hand.`);
         return;
       }
     }
@@ -676,7 +676,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
           <span>Scripts</span>
           <span>/</span>
           <h1>{script.title}</h1>
-          <Avatar creator={script.createdBy} size={24} />
+          <ChannelLogo channel={script.channel} />
           {saving && <span className={saving === "saved" ? "save-state ok" : "save-state"}>{saving === "saved" ? "Saved" : "Saving…"}</span>}
         </div>
         <div className="top-actions">

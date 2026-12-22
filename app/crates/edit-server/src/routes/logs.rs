@@ -175,7 +175,7 @@ async fn mac_of(app: &App, query: &HashMap<String, String>) -> ApiResult<Option<
             .and_then(Value::as_str)
             .unwrap_or("this sign-in");
         return Err(bad(format!(
-            "{who} isn't an admin: only an admin reads another Mac's log"
+            "{who} isn't an admin: only an admin reads another computer's log"
         )));
     }
     let prefix = "edit/reports/latest/";
@@ -453,7 +453,7 @@ mod tests {
         );
         assert_eq!(
             named_mac("unknown", &[]).unwrap_err().message,
-            "no Mac called unknown has sent a report: none have"
+            "no computer called unknown has sent a report: none have"
         );
     }
 }

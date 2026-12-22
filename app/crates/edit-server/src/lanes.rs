@@ -6,7 +6,7 @@
 //!   lessons (a memory always, a script's parts whole, the others' read when they fit), a script's style
 //!   (`script::styles`), that the lane couldn't be read when it couldn't (never taken for untaught), that it isn't
 //!   taught yet when it isn't, and how to keep what it's taught (`Teach`).
-//! - **The tools each serves** (`tools_for`, `call`): remember, forget, read_skill, other_channels, channel_videos. A
+//! - **The tools each serves** (`tools_for`, `call`): remember, forget, read_skill, other_channels. A
 //!   teacher's to keep with, under the checks `crate::teaching` holds (length, a clash, a reach past the words, one
 //!   note rewriting two lessons).
 //! - **Script styles kept** (`keep_style`, `keep_default_style`) and another channel's style brought in
@@ -405,17 +405,7 @@ fn lane_text(
             } else {
                 NOT_TEACHER.to_owned()
             };
-            let videos = if lane == "script" {
-                ""
-            } else if found
-                .as_ref()
-                .is_some_and(|one| one.get("youtubeId").is_none_or(Value::is_null))
-            {
-                " channel_videos shows what any channel's videos (by its link) get on YouTube: their titles, views, length and thumbnails. This one has none yet."
-            } else {
-                " channel_videos shows what this channel's videos (or any channel's, by its link) get on YouTube: their titles, views, length and thumbnails."
-            };
-            lines.push(format!("{keep} When they point you at another channel's way, or ask to start from another channel's style, find it with other_channels and bring it in as this channel's own, to change here.{videos}"));
+            lines.push(format!("{keep} When they point you at another channel's way, or ask to start from another channel's style, find it with other_channels and bring it in as this channel's own, to change here."));
         }
     }
     lines.join("\n\n")
@@ -593,18 +583,12 @@ pub fn for_arg() -> Value {
     json!({ "type": "string", "enum": ["group", "channel"], "description": "In a grouped channel: \"group\" (the default) keeps it for every channel in the group; \"channel\" for this channel alone, when the person says it's for this one." })
 }
 
-pub const TOOL_NAMES: [&str; 5] = [
-    "remember",
-    "forget",
-    "read_skill",
-    "other_channels",
-    "channel_videos",
-];
+pub const TOOL_NAMES: [&str; 4] = ["remember", "forget", "read_skill", "other_channels"];
 
 /// The tools a lane's agent has, as MCP lists them.
 pub fn tools_for(lane: &str) -> Vec<Value> {
     let (word, many) = (word_of(lane), many_of(lane));
-    let mut tools = vec![
+    vec![
         json!({
             "name": "remember",
             "description": format!("Keep a lesson for this channel's {many}: what the person said holds beyond this one, or said yes to keeping when you asked (never what they let pass unanswered), in their words and scoped exactly to them (never wider; a wider rule or a rewrite of another lesson needs their explicit yes first). A lesson is a line or two, always in your instructions from the next turn; a longer part with a note (when to read it), up to a whole guide (at most {} characters), is read with read_skill when it fits. The same name changes the lesson: with change, just the lines that change (any lesson, however long). A teacher's to do.", teaching::grouped(teaching::part_most(lane))),
@@ -648,19 +632,7 @@ pub fn tools_for(lane: &str) -> Vec<Value> {
                 "settled": { "type": "string", "description": "Only after a bring left lessons for contradicting this channel's: the person's answer on which holds, quoted" },
             } },
         }),
-    ];
-    if lane != "script" {
-        tools.push(json!({
-            "name": "channel_videos",
-            "description": "What a channel's videos get on YouTube: this channel's by default, or any channel's (one of the team's by name, or a link to any channel or one of its videos). top: its most viewed; recent: its newest. Each with its views, length, age, link and thumbnail.",
-            "inputSchema": { "type": "object", "properties": {
-                "channel": { "type": "string", "description": "Leave out for this channel; else a team channel's name or any YouTube link" },
-                "order": { "type": "string", "enum": ["top", "recent"] },
-                "count": { "type": "number", "description": "1 to 50 (25)" },
-            } },
-        }));
-    }
-    tools
+    ]
 }
 
 fn need_cloud(app: &App) -> Result<(), String> {
@@ -736,7 +708,6 @@ pub async fn call(
         "other_channels" => Ok(other_channels(app, &place.channel, place.lane, args)
             .await?
             .said),
-        "channel_videos" => channel_videos(app, place, args).await,
         _ => Err(format!("no tool {name}")),
     }
 }
@@ -1391,147 +1362,6 @@ pub async fn other_channels(
             .collect(),
         unread,
     })
-}
-
-// ── YouTube's numbers ──
-
-/// `views` as a person reads it (1.2K, 34M).
-fn compact(views: f64) -> String {
-    for (size, letter) in [(1e9, "B"), (1e6, "M"), (1e3, "K")] {
-        // 999,950 and over rounds into the next size up.
-        if views >= size * 0.999_95 {
-            let tenths = (views / size * 10.0).round() / 10.0;
-            return format!("{tenths}{letter}");
-        }
-    }
-    format!("{views}")
-}
-
-/// One of a channel's videos in a line: its views, length and age.
-fn video_line(video: &Value, now_ms: f64) -> String {
-    let mut said = Vec::new();
-    if let Some(views) = video.get("views").and_then(Value::as_f64) {
-        said.push(format!("{} views", compact(views)));
-    }
-    if let Some(seconds) = video.get("seconds").and_then(Value::as_u64) {
-        said.push(if seconds <= 180 {
-            format!("a short ({seconds} s)")
-        } else {
-            format!("{}:{:02}", seconds / 60, seconds % 60)
-        });
-    }
-    let at = crate::remote_cli::iso_ms(field(video, "publishedAt"));
-    if at.is_finite() && at > 0.0 {
-        let days = ((now_ms - at) / 86_400_000.0).round().max(0.0);
-        said.push(if days < 14.0 {
-            format!("{days} days ago")
-        } else if days < 60.0 {
-            format!("{} weeks ago", (days / 7.0).round())
-        } else if days < 730.0 {
-            format!("{} months ago", (days / 30.0).round())
-        } else {
-            format!("{} years ago", (days / 365.0).round())
-        });
-    }
-    format!(
-        "\"{}\" ({}) https://youtu.be/{}",
-        field(video, "title"),
-        said.join(" · "),
-        field(video, "id")
-    )
-}
-
-async fn channel_videos(app: &Arc<App>, place: &Place, args: &Value) -> Result<String, String> {
-    let order = if field(args, "order") == "recent" {
-        "recent"
-    } else {
-        "top"
-    };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let count = args
-        .get("count")
-        .and_then(Value::as_f64)
-        .map_or(25, |count| count.round().clamp(1.0, 50.0) as usize);
-    let asked = filled(args, "channel");
-    let link = if let Some(words) = asked {
-        let plain = words.trim_start_matches('@').to_lowercase();
-        let ours = app.channels.known().into_iter().find(|one| {
-            channels::key_of(one) == plain
-                || field(one, "handle").to_lowercase() == plain
-                || field(one, "title").to_lowercase() == plain
-        });
-        match &ours {
-            Some(ours) => match field(ours, "youtubeId") {
-                "" if channels::masked(ours) => {
-                    return Ok(format!(
-                        "{}'s videos aren't shown to this account.",
-                        field(ours, "title")
-                    ))
-                }
-                "" => {
-                    return Ok(format!(
-                        "{} isn't on YouTube yet: it has no videos to read.",
-                        field(ours, "title")
-                    ))
-                }
-                id => id.to_owned(),
-            },
-            None => words.to_owned(),
-        }
-    } else {
-        let mine = app
-            .channels
-            .channel_of(Some(&place.channel))
-            .ok_or("This channel isn't among the ones this account sees now (put away, or no longer given), so its videos can't be read: say so to the person; read another channel's with channel.")?;
-        let title = field(&mine, "title");
-        match field(&mine, "youtubeId") {
-            "" if channels::masked(&mine) => {
-                return Ok(format!("{title}'s own videos aren't shown to this account. Read another channel's with channel."))
-            }
-            "" => {
-                return Ok(format!("{title} isn't on YouTube yet: it has no videos of its own. Read another channel's with channel."))
-            }
-            id => id.to_owned(),
-        }
-    };
-    let found = channels::videos_of(app, &link, order, count)
-        .await
-        .map_err(|error| error.message)?;
-    let title = found
-        .pointer("/channel/title")
-        .and_then(Value::as_str)
-        .unwrap_or("That channel");
-    let videos = found
-        .get("videos")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if videos.is_empty() {
-        return Ok(format!("{title} has no videos on YouTube."));
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let now = crate::files::now_ms() as f64;
-    let lines: Vec<String> = videos
-        .iter()
-        .enumerate()
-        .map(|(at, video)| {
-            let thumbnail = match field(video, "thumbnail") {
-                "" => String::new(),
-                _ if place.lane != "thumbnails" => String::new(),
-                link => format!("\n   thumbnail: {link}"),
-            };
-            format!("{}. {}{thumbnail}", at + 1, video_line(video, now))
-        })
-        .collect();
-    Ok(format!(
-        "{title}'s {} videos:\n{}",
-        if order == "top" {
-            "most viewed"
-        } else {
-            "newest"
-        },
-        lines.join("\n")
-    ))
 }
 
 #[cfg(test)]

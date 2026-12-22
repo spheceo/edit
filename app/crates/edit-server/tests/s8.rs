@@ -83,6 +83,22 @@ fn table_of(path: &str) -> (&str, &str, &'static str) {
     )
 }
 
+/// A channel's videos, as the relay reads them from YouTube.
+async fn channel_videos(State(world): State<Shared>, RawQuery(query): RawQuery) -> Response {
+    world
+        .lock()
+        .unwrap()
+        .asked
+        .push(format!("channel {}", query.unwrap_or_default()));
+    Json(
+        json!({ "channel": { "youtubeId": "UCx", "title": "Dr Insanity" }, "videos": [
+        { "id": "aaaaaaaaaaa", "title": "The Biggest One", "views": 12_300_000, "seconds": 2390 },
+        { "id": "bbbbbbbbbbb", "title": "The Next One", "views": 8_000_000, "seconds": 1800 },
+    ] }),
+    )
+    .into_response()
+}
+
 async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
     let path = body["path"].as_str().unwrap_or_default().to_owned();
     let args = body["args"].clone();
@@ -372,6 +388,7 @@ async fn mock() -> (String, Shared) {
     let router = Router::new()
         .route("/v1/ideas/convex", post(convex))
         .route("/v1/ideas/youtube", get(youtube))
+        .route("/v1/channels/videos", get(channel_videos))
         .route("/v1/ideas/trello/approved", get(approved))
         .route("/v1/cloud/r2/{*route}", post(r2))
         .route("/r2/{*key}", put(object_put).get(object_get))
@@ -448,7 +465,8 @@ def call(tool, arguments):
     with urllib.request.urlopen(request, timeout=60) as answer:
         result = json.loads(answer.read())["result"]
     said = "".join(item.get("text", "") for item in result.get("content", []))
-    log({"mcp": tool, "url": config["url"], "error": bool(result.get("isError")), "text": said})
+    log({"mcp": tool, "url": config["url"], "error": bool(result.get("isError")), "text": said,
+         "pictures": sum(1 for item in result.get("content", []) if item.get("type") == "image")})
     return said
 
 def turn(message):
@@ -1390,6 +1408,114 @@ async fn a_shared_thumbnails_review_comes_back_as_comments_claude_answers() {
     edit.post(&share, json!({})).await;
     assert_eq!(shown(), json!([{ "name": "", "n": 3, "was": [3] }]));
     assert_eq!(asked("reviews:publish").len(), published, "no new picture");
+}
+
+/// Dec 22: a note linked a channel and two videos for reference, and Claude "couldn't open the reference thumbnails".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thumbnails_claude_sees_the_channel_and_the_videos_a_message_links() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let (relay, world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    // A picture that really draws, and a video's card.
+    let (picture, _) = edit_engine::render::encode_for_agent(&edit_engine::render::RgbaImage {
+        width: 1280,
+        height: 720,
+        pixels: [200, 40, 40, 255].repeat(1280 * 720),
+    })
+    .unwrap();
+    edit.app.ideas.hooks.lock().picture = Some(Arc::new(move |url: String| {
+        let picture = picture.clone();
+        async move {
+            Ok(if url.contains("/oembed?") {
+                json!({ "title": "He Thought He Got Away", "author_name": "Dr Insanity" })
+                    .to_string()
+                    .into_bytes()
+            } else if url.ends_with("/maxresdefault.jpg") {
+                // Not every video has one this large.
+                Vec::new()
+            } else {
+                picture
+            })
+        }
+        .boxed()
+    }));
+    let id = edit
+        .post("/api/thumbnails", json!({ "title": "The Hidden Room" }))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let channel = "https://www.youtube.com/@DrInsanityCrime/videos";
+    edit.script(
+        &json!([
+            ["channel_videos", { "channel": channel }],
+            ["read_youtube", { "url": channel }],
+            ["read_youtube", { "url": "https://www.youtube.com/watch?v=oUhQqS62A9w&t=1s", "words": false }],
+            ["read_page", { "url": "youtu.be/oUhQqS62A9w", "words": false }],
+            ["grab_frames", { "video": "https://youtu.be/oUhQqS62A9w", "thumbnail": true }],
+            ["channel_videos", {}],
+        ]),
+        "Matched to them.",
+    );
+    edit.post(
+        &format!("/api/thumbnails/{id}/chat"),
+        json!({ "text": format!("Take a look at these for reference: {channel}") }),
+    )
+    .await;
+    let page = edit
+        .until(&format!("/api/thumbnails/{id}"), |page| {
+            ended(&page["thumb"]["run"])
+        })
+        .await;
+    let log = edit.log();
+    let called = calls(&log);
+    assert_eq!(called.len(), 6, "{page}\n{called:#?}");
+    let pictures: Vec<i64> = log
+        .iter()
+        .filter_map(|entry| entry["pictures"].as_i64())
+        .collect();
+    for (_, failed, text) in &called[..2] {
+        assert!(!failed && text.contains("Dr Insanity's most viewed videos."));
+        assert!(text.contains("numbered as here (1 to 2)"), "{text}");
+        assert!(text
+            .contains("1. \"The Biggest One\" (12.3M views · 39:50) https://youtu.be/aaaaaaaaaaa"));
+    }
+    for (_, failed, text) in &called[2..4] {
+        assert!(
+            !failed && text.contains("He Thought He Got Away · Dr Insanity"),
+            "{text}"
+        );
+        assert!(text.contains("(1280×720)"), "{text}");
+    }
+    assert!(
+        !called[4].1 && called[4].2.contains("the video's thumbnail (1280×720)"),
+        "{called:#?}"
+    );
+    // A thumbnail of no channel has none of its own to list.
+    assert!(
+        called[5].1 && called[5].2.starts_with("Name the channel"),
+        "{called:#?}"
+    );
+    assert_eq!(pictures, [1, 1, 1, 1, 0, 0]);
+    assert_eq!(
+        page["thumb"]["images"][0]["name"],
+        "YouTube thumbnail of oUhQqS62A9w"
+    );
+    let system = log
+        .iter()
+        .find_map(|entry| entry["system"].as_str())
+        .unwrap();
+    assert!(system.contains(edit_server::web_tools::LINKS));
+    let asked = world.lock().unwrap().asked.clone();
+    assert!(
+        asked
+            .iter()
+            .any(|one| one.starts_with("channel ") && one.contains("DrInsanityCrime")),
+        "{asked:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

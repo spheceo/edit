@@ -142,7 +142,7 @@ pub fn references_in(text: &str) -> (Vec<Reference>, String) {
         seen.push(key);
         references.push(match id {
             Some(id) => Reference::Video(id),
-            None if channel_link(url) => Reference::Channel(url.to_owned()),
+            None if crate::ideas::youtube::is_channel(url) => Reference::Channel(url.to_owned()),
             None => Reference::Page(url.to_owned()),
         });
     }
@@ -241,25 +241,6 @@ pub fn split(text: &str) -> (String, String) {
     let start: String = chars.iter().take(room * 6 / 10).collect();
     let end: String = chars.iter().skip(chars.len() - room * 4 / 10).collect();
     (format!("{start} … {end}{links}"), whole.to_owned())
-}
-
-/// A YouTube channel's link (its handle, id or name), not a video's.
-fn channel_link(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    let host = parsed.host_str().unwrap_or_default().to_lowercase();
-    let host = host
-        .strip_prefix("www.")
-        .or_else(|| host.strip_prefix("m."))
-        .unwrap_or(&host);
-    let mut path = parsed.path().split('/').filter(|part| !part.is_empty());
-    host == "youtube.com"
-        && match path.next() {
-            Some(first) if first.starts_with('@') => first.len() > 1,
-            Some("channel" | "c" | "user") => path.next().is_some(),
-            _ => false,
-        }
 }
 
 // ------------------------------------------------------------------------------------- a video, rebuilt as its script

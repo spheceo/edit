@@ -253,6 +253,10 @@ pub fn table() -> HashMap<&'static str, Registered> {
         handler!(crate::broll::record_broll_observations),
     );
     add("capture_evidence", handler!(crate::broll::capture_evidence));
+    // What every chat can open (web_tools.rs)
+    for name in crate::web_tools::NAMES {
+        add(name, handler!(crate::web_tools::edit));
+    }
     // effect_tools.ts (S6c)
     for (name, _) in crate::effect_tools::TOOLS {
         add(name, handler!(effect));

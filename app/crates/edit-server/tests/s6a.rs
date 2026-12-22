@@ -177,7 +177,7 @@ async fn initialize_batches_notifications_and_the_tool_list() {
 
     // Every tool tools.json declares, the 15 core ones loaded upfront and every other deferred.
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 133);
+    assert_eq!(tools.len(), 136);
     let names: BTreeSet<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -408,6 +408,33 @@ async fn scoped_servers_answer_by_their_token() {
     )
     .await;
     assert_eq!(elsewhere.json()["error"]["code"], -32001);
+    // What the web's tools are is the same in every chat (web_tools.rs), after its own.
+    for (server, path) in [
+        (Server::Ideas, "/mcp/ideas/web"),
+        (Server::Thumbnails, "/mcp/thumbnails/web"),
+        (Server::Script, "/mcp/script/web"),
+        (Server::ScriptTurn, "/mcp/script-turn/web"),
+    ] {
+        client.app.mcp.scoped.open(server, "web", Arc::new(Ideas));
+        let listed = post(
+            &client,
+            path,
+            &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
+            None,
+        )
+        .await
+        .json();
+        let names: BTreeSet<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        for name in edit_server::web_tools::NAMES {
+            assert!(names.contains(name), "{path}: {name}");
+        }
+        client.app.mcp.scoped.close(server, "web");
+    }
     client.app.mcp.scoped.close(Server::Ideas, "tok");
     let ended = post(
         &client,

@@ -761,6 +761,11 @@ fn tool(name: &str, description: &str, properties: &Value, required: &[&str]) ->
 }
 
 impl scoped::Session for Draft {
+    fn channel(&self) -> Option<String> {
+        let channel = store::text(&self.shared.script, "channel");
+        (!channel.is_empty()).then(|| channel.to_owned())
+    }
+
     /// The same list in every phase of a fast build, so the tools stay in the prompt cache from one to the next.
     fn tools(&self) -> Vec<Value> {
         let items = json!({ "type": "array", "minItems": 1, "maxItems": MAX_ITEMS_PER_CALL, "items": plan::item_schema() });
@@ -851,7 +856,7 @@ fn steps_system(app: &App, script: &Value, format: &Format) -> String {
     } else {
         ("its shape, the intro replay, the format's rules and length targets", " If finish says the length is off target, fix it once; calling finish again keeps it as it is.")
     };
-    format!("{base}\n\nWRITING THE PLAN WITH SCRIPT MODE'S TOOLS\nWrite the plan in timeline order with add_section: one call per footage block and its cut-in, or two, at most {MAX_ITEMS_PER_CALL} items a call. Each call adds after the last item unless you name `after` (an item ID). Each item is checked as it arrives (its word IDs in order, recording boundaries, narration, em dashes, reused cases, a note's words); a note for the video editor goes in an item's notes, never in its narration. If one is refused, the call adds nothing: fix that item and call again.{opening} When the whole plan is in, call review_plan: it checks the whole script as the app will save it ({checks}) and gives the totals. Fix what it reports with replace_items or remove_items, naming items by ID; never send the whole plan again. Then call finish with your report and its blockers. Only the tools save the plan: don't write it out in a reply.{off_target}")
+    format!("{base}\n\nWRITING THE PLAN WITH SCRIPT MODE'S TOOLS\nWrite the plan in timeline order with add_section: one call per footage block and its cut-in, or two, at most {MAX_ITEMS_PER_CALL} items a call. Each call adds after the last item unless you name `after` (an item ID). Each item is checked as it arrives (its word IDs in order, recording boundaries, narration, em dashes, reused cases, a note's words); a note for the video editor goes in an item's notes, never in its narration. If one is refused, the call adds nothing: fix that item and call again.{opening} When the whole plan is in, call review_plan: it checks the whole script as the app will save it ({checks}) and gives the totals. Fix what it reports with replace_items or remove_items, naming items by ID; never send the whole plan again. Then call finish with your report and its blockers. Only the tools save the plan: don't write it out in a reply.{off_target}\n\nThe web's tools are for what the producer's note links or asks to be looked up; the script itself is written from the footage. {}", crate::web_tools::LINKS)
 }
 
 /// The request after the evidence.

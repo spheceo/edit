@@ -272,6 +272,7 @@ pub fn classify_cache(relative: &str) -> Class {
             | "watch-cast"
             | "watch-projects"
             | "youtube-captions"
+            | "youtube-thumbnails"
     ) || top.starts_with("cesium-")
     {
         return keep(Kind::CacheSupport);

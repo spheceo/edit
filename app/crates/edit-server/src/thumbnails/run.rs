@@ -138,6 +138,10 @@ struct Tools {
 }
 
 impl scoped::Session for Tools {
+    fn channel(&self) -> Option<String> {
+        self.working.channel.clone()
+    }
+
     fn tools(&self) -> Vec<Value> {
         let mut all = tools();
         all.extend(graphics::tools());
@@ -702,7 +706,7 @@ const TOOLS_JSON: &str = r##"[
   },
   {
     "name": "grab_frames",
-    "description": "Full-size frames of a YouTube video (up to 1080p) at these times (\"m:ss\", 1–6), each the sharpest within a second of the time asked, added to the thumbnail's images (a base, a subject to cut out, a reference for make_picture). video: its link. Read the files it names.",
+    "description": "Full-size frames of a YouTube video (up to 1080p) at these times (\"m:ss\", 1–6), each the sharpest within a second of the time asked, added to the thumbnail's images (a base, a subject to cut out, a reference for make_picture). thumbnail: true adds the video's own thumbnail, with or without times. video: its link. Read the files it names.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -717,11 +721,13 @@ const TOOLS_JSON: &str = r##"[
           },
           "minItems": 1,
           "maxItems": 6
+        },
+        "thumbnail": {
+          "type": "boolean"
         }
       },
       "required": [
-        "video",
-        "times"
+        "video"
       ]
     }
   },
@@ -1797,19 +1803,24 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
     ))
 }
 
-/// The YouTube video `given` (its link) names, looked up once a turn as Ideas looks up a case's video.
+/// The YouTube video `given` names, by its link or its id.
+fn video_id_of(given: Option<&Value>) -> Result<String, String> {
+    let given = given.and_then(Value::as_str).map(str::trim).unwrap_or("");
+    crate::ideas::youtube::video_id(given)
+        .or_else(|| {
+            crate::team_docs::matches(crate::re!(r"^[A-Za-z0-9_-]{11}$"), given)
+                .then(|| given.to_owned())
+        })
+        .ok_or_else(|| "video is a YouTube video's link.".to_owned())
+}
+
+/// The YouTube video `given` names, looked up once a turn as Ideas looks up a case's video.
 async fn video_of(
     app: &Arc<App>,
     working: &Working,
     given: Option<&Value>,
 ) -> Result<frames::Video, String> {
-    let given = given.and_then(Value::as_str).map(str::trim).unwrap_or("");
-    let id = crate::ideas::youtube::video_id(given)
-        .or_else(|| {
-            crate::team_docs::matches(crate::re!(r"^[A-Za-z0-9_-]{11}$"), given)
-                .then(|| given.to_owned())
-        })
-        .ok_or("video is a YouTube video's link.")?;
+    let id = video_id_of(given)?;
     let mut videos = working.videos.lock().await;
     if let Some(found) = videos.get(&id) {
         return Ok(found.clone());
@@ -1823,7 +1834,7 @@ async fn video_of(
 async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
     let refused = || {
         format!(
-            "times are 1–{} times in the video, as \"m:ss\".",
+            "times are 1–{} times in the video, as \"m:ss\"; or thumbnail: true for its thumbnail.",
             frames::MAX_FRAMES
         )
     };
@@ -1832,36 +1843,66 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
         .and_then(Value::as_array)
         .map(|list| list.iter().map(frames::seconds_of).collect())
         .unwrap_or_default();
-    if asked.is_empty() || asked.len() > frames::MAX_FRAMES {
+    let wants_thumbnail = args.get("thumbnail") == Some(&json!(true));
+    if (asked.is_empty() && !wants_thumbnail) || asked.len() > frames::MAX_FRAMES {
         return Err(refused());
     }
     let asked: Vec<f64> = asked
         .into_iter()
         .collect::<Option<Vec<f64>>>()
         .ok_or_else(refused)?;
-    let found = video_of(app, working, args.get("video")).await?;
-    let late: Vec<String> = asked
-        .iter()
-        .filter(|one| **one > found.duration)
-        .map(|one| clock(*one))
-        .collect();
-    if !late.is_empty() {
-        return Err(format!(
-            "The video is {} long: {} is past its end.",
-            clock(found.duration),
-            late.join(", ")
+    // Each picture: its name, what's said of it, and its file.
+    let mut got: Vec<(String, String, PathBuf)> = Vec::new();
+    if wants_thumbnail {
+        let id = video_id_of(args.get("video"))?;
+        let found = crate::web_tools::thumbnail(app, &id)
+            .await
+            .ok_or("YouTube has no thumbnail to give of that video just now.")?;
+        let path = working.folder.join(format!("thumbnail-{id}.jpg"));
+        std::fs::copy(&found.path, &path).map_err(|error| error.to_string())?;
+        got.push((
+            format!("YouTube thumbnail of {id}"),
+            "the video's thumbnail".to_owned(),
+            path,
         ));
     }
-    let got = frames::grab(app, &found, &asked, &working.folder, &working.stop).await?;
+    if !asked.is_empty() {
+        let found = video_of(app, working, args.get("video")).await?;
+        let late: Vec<String> = asked
+            .iter()
+            .filter(|one| **one > found.duration)
+            .map(|one| clock(*one))
+            .collect();
+        if !late.is_empty() {
+            return Err(format!(
+                "The video is {} long: {} is past its end.",
+                clock(found.duration),
+                late.join(", ")
+            ));
+        }
+        for one in frames::grab(app, &found, &asked, &working.folder, &working.stop).await? {
+            let (at, asked) = (clock(one.at), clock(one.asked));
+            let said = if at == asked {
+                String::new()
+            } else {
+                format!(" (asked {asked})")
+            };
+            got.push((
+                format!("frame at {at}"),
+                format!("the frame at {at}{said}"),
+                one.path,
+            ));
+        }
+    }
     let mut added = Vec::new();
-    for one in &got {
-        let bytes = std::fs::read(&one.path).map_err(|error| error.to_string())?;
+    for (name, _, path) in &got {
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
         let (width, height) =
             size::size_of(&bytes).map_or((WIDTH, HEIGHT), |(w, h)| (f64::from(w), f64::from(h)));
         let key = cloud::put(app, &working.id, bytes, "image/jpeg", "jpg").await?;
         added.push(ThumbImage {
             id: short_id(),
-            name: format!("frame at {}", clock(one.at)),
+            name: name.clone(),
             key,
             from: "frame".to_owned(),
             width,
@@ -1877,20 +1918,14 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
         Ok(true)
     })
     .await?;
-    let mut lines = vec!["Added to the thumbnail's images. Read each frame:".to_owned()];
-    for (image, one) in added.iter().zip(&got) {
-        let (at, asked) = (clock(one.at), clock(one.asked));
+    let mut lines = vec!["Added to the thumbnail's images. Read each:".to_owned()];
+    for (image, (_, said, path)) in added.iter().zip(&got) {
         lines.push(format!(
-            "- {}, the frame at {at}{} ({}×{}): {}",
+            "- {}, {said} ({}×{}): {}",
             image.id,
-            if at == asked {
-                String::new()
-            } else {
-                format!(" (asked {asked})")
-            },
             image.width,
             image.height,
-            one.path.display()
+            path.display()
         ));
     }
     Ok(lines.join("\n"))
@@ -3045,7 +3080,8 @@ async fn turn(
 /// How a thumbnail turn works and what its tools do; how a channel's thumbnails look is its Thumbnails lane alone.
 pub fn system(app: &App, channel: Option<&str>) -> String {
     format!(
-        "{SYSTEM}{}",
+        "{SYSTEM}\n\n{} A comment's links count as the person's. For a thumbnail given as a reference, look at it full size, beside ours: its crop and how big the subject is, its light, contrast, colour and sharpness, its captions and overlays. grab_frames with thumbnail: true adds a video's thumbnail to the images, to compare against or work from.{}",
+        crate::web_tools::LINKS,
         lanes::section(app, channel, "thumbnails", lanes::Teach::Tools, None)
     )
 }

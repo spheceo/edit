@@ -82,6 +82,9 @@ pub fn link_of(raw: &str) -> Result<Link, String> {
             id,
         });
     }
+    if crate::ideas::youtube::is_many(url) {
+        return Err("That's a YouTube channel or playlist, not one video: give the link of the video to bring in.".to_owned());
+    }
     let host = parsed.host_str().unwrap_or_default().to_lowercase();
     if host == "drive.google.com" && parsed.path().contains("/folders/") {
         return Err("That's a Drive folder: give the link of the one video in it.".to_owned());
@@ -516,6 +519,12 @@ mod tests {
 
     #[test]
     fn a_pasted_link_is_read_whatever_it_is() {
+        for many in [
+            "https://www.youtube.com/@DrInsanityCrime/videos",
+            "https://www.youtube.com/playlist?list=PLabc",
+        ] {
+            assert!(link_of(many).is_err_and(|said| said.contains("not one video")));
+        }
         assert_eq!(
             link_of("<https://youtu.be/dQw4w9WgXcQ?t=3>.").ok(),
             Some(Link::YouTube {

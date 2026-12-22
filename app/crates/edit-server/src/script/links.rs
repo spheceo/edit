@@ -92,11 +92,29 @@ pub fn keys_in(script: &Value) -> HashSet<String> {
 
 // ------------------------------------------------------------------------------------------- what a message brings
 
+/// Whether a message gives its links as a reference ("take a look at these for reference") and says nothing of adding
+/// them: only then are they not footage.
+fn for_reference(text: &str) -> bool {
+    let given = crate::re!(
+        r"(?i)\b(?:(?:use|using|take|treat)\s+(?:\w+\s+){0,3})?(?:for|as)\s+(?:an?\s+|your\s+|our\s+|some\s+)?(?:references?|inspiration|inspo|examples?|comparison)\b|\breferences?\s*:"
+    );
+    let adds = crate::re!(
+        r"(?i)\b(?:add|adding|use|using|include|insert|import|bring|put|place|download|footage|clips?|recordings?|bodycam|interrogation)\b"
+    );
+    // The words alone: a link's own never count.
+    let words = crate::team_docs::replaced(crate::re!(r"https?://\S+"), text, " ");
+    crate::team_docs::matches(given, &words)
+        && !crate::team_docs::matches(adds, &crate::team_docs::replaced(given, &words, " "))
+}
+
 /// The footage links in a message, each once: a Drive folder is all its recordings; a Doc isn't footage, nor are Edit's
-/// own links (a script, a review) or a Trello card. Any other page may have a video on it, and is left as words when it
-/// hasn't (`not_footage`).
+/// own links (a script, a review), a Trello card or a YouTube channel. Any other page may have a video on it, and is left
+/// as words when it hasn't (`not_footage`). Links given only to look at (`for_reference`) are Claude's to open.
 pub fn footage_links(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    if for_reference(text) {
+        return out;
+    }
     let text = super::imports::secure(text);
     let links = Regex::new(r#"https?://[^\s<>"'\]]+"#).ok();
     for raw in links.iter().flat_map(|links| links.find_iter(&text)) {
@@ -1223,6 +1241,30 @@ mod tests {
                 "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp?usp=sharing",
                 "https://news.example/story",
             ]
+        );
+    }
+
+    #[test]
+    fn links_to_look_at_and_channels_are_never_footage() {
+        let video = "https://youtu.be/dQw4w9WgXcQ";
+        for looked_at in [
+            format!("The pacing could be better. Take a look at these for reference: {video}"),
+            format!("Use this one as a reference for the hook {video}"),
+            format!("Reference: {video}"),
+        ] {
+            assert!(footage_links(&looked_at).is_empty(), "{looked_at}");
+        }
+        for footage in [
+            format!("{video} open on this"),
+            format!("Add {video}, and use the old cut as a reference"),
+            format!("Take a look at {video}, it should come first"),
+            format!("For reference, the bodycam is {video}"),
+        ] {
+            assert_eq!(footage_links(&footage).len(), 1, "{footage}");
+        }
+        assert!(
+            footage_links("How do https://www.youtube.com/@DrInsanityCrime/videos open?")
+                .is_empty()
         );
     }
 

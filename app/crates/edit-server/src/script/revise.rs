@@ -91,7 +91,7 @@ pub fn system_prompt(app: &App, script: &Value, tools: bool) -> String {
         String::new()
     };
     let note = if tools {
-        format!("\n{TOOLS_NOTE}")
+        format!("\n{TOOLS_NOTE}\n{}", crate::web_tools::LINKS)
     } else {
         String::new()
     };

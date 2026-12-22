@@ -1157,11 +1157,12 @@ pub(crate) fn raw_frame(
 fn sheet_frame(path: &str, time: f64, (w, h): (u32, u32)) -> Result<RgbaImage, String> {
     let at = format!("{time:.3}");
     let filter = format!("scale={w}:{h},format=rgba");
-    let argv = ffmpeg_argv(&[
-        "-v",
-        "error",
-        "-ss",
-        &at,
+    let mut args = vec!["-v", "error"];
+    // Never a seek to the start: FFmpeg gives nothing of a still picture it's asked to seek in.
+    if time > 0.0 {
+        args.extend(["-ss", &at]);
+    }
+    args.extend([
         "-i",
         path,
         "-frames:v",
@@ -1172,6 +1173,7 @@ fn sheet_frame(path: &str, time: f64, (w, h): (u32, u32)) -> Result<RgbaImage, S
         "rawvideo",
         "-",
     ]);
+    let argv = ffmpeg_argv(&args);
     let out = crate::process::run(&argv, Duration::from_secs(60))
         .map_err(|error| format!("couldn't read a frame at {} ({error})", clock(time)))?;
     if out.stdout.len() != (w * h * 4) as usize {

@@ -56,7 +56,7 @@ afterEach(async () => {
 
 describe("accounts through the relay", () => {
   it("can't be called: every accounts function is the accounts Worker's alone", () => {
-    expect(ACCOUNTS_FUNCTIONS).toHaveLength(30);
+    expect(ACCOUNTS_FUNCTIONS).toHaveLength(31);
     for (const name of ACCOUNTS_FUNCTIONS) for (const kind of ["query", "mutation", "action"]) expect(callable(name, kind)).toBe(false);
   });
 });

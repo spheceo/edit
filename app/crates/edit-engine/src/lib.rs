@@ -1,7 +1,7 @@
 //! Edit's native engine: the work that stays in Rust whoever serves the
 //! editor. Frame renders and exports (`render`, `export`, `mix`), probing and
 //! preview making (`media`), sound measurement (`loudness`), tracking
-//! (`track`, `motion`), face detection (`faces`), redaction checks
+//! (`track`, `motion`), gunfire (`gunfire`), face detection (`faces`), redaction checks
 //! (`censor`), camera angles (`seats`), the desktop profile's pictures
 //! (`desktop`) and, on macOS, AVFoundation/ImageIO/Vision (`mac_media`).
 //!
@@ -22,6 +22,7 @@ pub mod face_model;
 pub mod faces;
 pub mod fast_effect;
 pub mod gpu;
+pub mod gunfire;
 pub mod log;
 pub mod loudness;
 #[cfg(target_os = "macos")]

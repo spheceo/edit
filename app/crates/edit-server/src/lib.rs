@@ -75,6 +75,7 @@ pub mod folder_access;
 pub mod folders;
 pub mod footage_map;
 mod google;
+pub mod gunfire_pass;
 pub mod headroom;
 pub mod hearing;
 pub mod hearing_log;

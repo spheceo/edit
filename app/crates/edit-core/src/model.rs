@@ -946,6 +946,18 @@ pub struct Mute {
     pub to: f64,
 }
 
+/// A stretch of an audio clip's source played quieter, in seconds of the
+/// media: gunfire, still heard but no longer loud (the server's `gunfire_pass.rs`).
+/// Apart from `Mute`, whose stretches are silent and rewritten with the words.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct Lowered {
+    pub from: f64,
+    pub to: f64,
+    /// How much quieter, in dB (below 0).
+    pub db: f64,
+}
+
 /// Where an audio clip's file has words, around and inside it
 /// (`ClipContent::Audio::room`), in seconds of the media: a crossfade at a
 /// cut fades a sound only where it has none.
@@ -992,6 +1004,31 @@ pub fn mute_gain(mutes: &[Mute], time: f64) -> f64 {
             (1.0 - (std::f64::consts::PI * (distance / MUTE_FADE_SECONDS).min(1.0)).cos()) / 2.0;
         gain.min(ramp)
     })
+}
+
+/// How long a lowered stretch takes to go down before it starts and to come
+/// back after it ends (seconds), straight in dB: down before a shot is heard,
+/// back up as its ringing would fade.
+pub const LOWER_SECONDS: f64 = 0.012;
+pub const RAISE_SECONDS: f64 = 0.06;
+
+/// The gain a clip's lowered stretches leave at `time` (seconds of the
+/// source): the quietest one's there, 1 away from them all.
+pub fn lowered_gain(lowered: &[Lowered], time: f64) -> f64 {
+    let db = lowered.iter().fold(0.0, |least: f64, part| {
+        let away = if time < part.from {
+            (part.from - time) / LOWER_SECONDS
+        } else {
+            (time - part.to).max(0.0) / RAISE_SECONDS
+        };
+        least.min(part.db * (1.0 - away.min(1.0)))
+    });
+    10f64.powf(db / 20.0)
+}
+
+/// The gain a clip's mutes and lowered stretches leave together.
+pub fn held_gain(mutes: &[Mute], lowered: &[Lowered], time: f64) -> f64 {
+    mute_gain(mutes, time) * lowered_gain(lowered, time)
 }
 
 /// How much of a picture is cut off each side, as shares of its width and height.
@@ -1065,6 +1102,9 @@ pub enum ClipContent {
         /// media, like source_in, each ramped over MUTE_FADE_SECONDS outside it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mutes: Vec<Mute>,
+        /// Stretches of the source played quieter (gunfire): seconds of the media, like `mutes`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lowered: Vec<Lowered>,
         /// Plays only this side of the source, in both ears: footage whose
         /// sound is in one ear (JJ, Nov 6: "we only have audio in the left ear").
         /// None (or `Stereo`, chosen): the source's own stereo.
@@ -2649,12 +2689,23 @@ impl Project {
                     return Err(format!("clip {} gradient from and to must differ", clip.id));
                 }
             }
-            if let ClipContent::Audio { mutes, .. } = &clip.content {
+            if let ClipContent::Audio { mutes, lowered, .. } = &clip.content {
                 if mutes.iter().any(|mute| {
                     !(mute.from.is_finite() && mute.to.is_finite() && mute.from < mute.to)
                 }) {
                     return Err(format!(
                         "clip {} mutes must be finite with from before to",
+                        clip.id
+                    ));
+                }
+                if lowered.iter().any(|part| {
+                    !(part.from.is_finite()
+                        && part.to.is_finite()
+                        && part.from < part.to
+                        && (-60.0..0.0).contains(&part.db))
+                }) {
+                    return Err(format!(
+                        "clip {} lowered stretches must run from before to, by -60 to 0 dB",
                         clip.id
                     ));
                 }
@@ -2847,6 +2898,7 @@ fn content_finite(content: &ClipContent) -> bool {
         ClipContent::Audio {
             volume_db,
             mutes,
+            lowered,
             room,
             ..
         } => {
@@ -2854,6 +2906,9 @@ fn content_finite(content: &ClipContent) -> bool {
                 && mutes
                     .iter()
                     .all(|mute| mute.from.is_finite() && mute.to.is_finite())
+                && lowered
+                    .iter()
+                    .all(|part| [part.from, part.to, part.db].iter().all(|v| v.is_finite()))
                 && room.is_none_or(|room| {
                     [room.from, room.to, room.words_from, room.words_to]
                         .iter()
@@ -3368,6 +3423,43 @@ mod validation_tests {
     }
 
     #[test]
+    fn lowered_stretches_go_down_before_and_come_back_slowly() {
+        let part = |from, to| Lowered {
+            from,
+            to,
+            db: -30.0,
+        };
+        let shots = [part(2.0, 2.5), part(2.52, 3.0)];
+        let db = |time| 20.0 * lowered_gain(&shots, time).log10();
+        assert!((db(2.2) + 30.0).abs() < 1e-9);
+        assert_eq!(lowered_gain(&shots, 1.98), 1.0);
+        assert!((db(1.994) + 15.0).abs() < 1e-6);
+        assert!((db(3.03) + 15.0).abs() < 1e-6);
+        assert_eq!(lowered_gain(&shots, 3.07), 1.0);
+        // Between two close ones it doesn't come back up.
+        assert!(db(2.51) < -24.0);
+        // A mute inside one is still silence.
+        assert_eq!(held_gain(&[Mute { from: 2.1, to: 2.3 }], &shots, 2.2), 0.0);
+        let loose = serde_json::json!({"version":1,"id":"p","name":"p","next_id":3,
+            "settings":{"width":1920,"height":1080,"fps":30},
+            "tracks":[{"id":"a1","kind":"audio"}],
+            "media":[{"id":"m","name":"m","path":"/m.mp3","kind":"audio","duration":9.0,"has_audio":true}],
+            "clips":[{"id":"c","type":"audio","track":"a1","start":0,"duration":30,"media":"m","lowered":[{"from":1.0,"to":1.5,"db":-30.0}]}]});
+        let mut project: Project = serde_json::from_value(loose.clone()).unwrap();
+        assert!(project.validate().is_ok());
+        assert_eq!(
+            serde_json::to_value(&project).unwrap()["clips"][0]["lowered"],
+            loose["clips"][0]["lowered"]
+        );
+        for db in [0.0, 6.0, f64::NAN] {
+            if let ClipContent::Audio { lowered, .. } = &mut project.clips[0].content {
+                lowered[0].db = db;
+            }
+            assert!(project.validate().is_err(), "{db}");
+        }
+    }
+
+    #[test]
     fn mutes_ramp_and_must_run_forwards() {
         let mutes = [Mute { from: 2.0, to: 2.5 }];
         assert_eq!(mute_gain(&mutes, 2.2), 0.0);
@@ -3382,6 +3474,7 @@ mod validation_tests {
             speed: 1.0,
             volume_db: 0.0,
             mutes: Vec::new(),
+            lowered: Vec::new(),
             channel: None,
             crossfade: 0,
             room: None,

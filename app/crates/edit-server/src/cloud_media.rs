@@ -106,13 +106,14 @@ const SHARED: &str = "cloud-shared.json";
 /// The media keys the watcher's answers in a cache folder were asked under.
 pub const WATCH_KEYS: &str = "watch/keys.json";
 /// What an archive keeps of a media's cache folder besides the analysis: cheap to keep, slow or paid to make again.
-const KEPT_ON_ARCHIVE: [&str; 6] = [
+const KEPT_ON_ARCHIVE: [&str; 7] = [
     "watch",
     SHARED,
     "text-v1.json",
     "cuts-v1.json",
     "censor-v1.bin",
     "loudness-v1.bin",
+    "gunfire-v1.json",
 ];
 
 // ---------------------------------------------------------------------------

@@ -217,6 +217,7 @@ pub fn in_language(project: &Project, code: &str) -> Project {
                     // Its take from the start, at the speed that fits it; the original's mutes and quiet edges were the
                     // edit's own words'.
                     clip.remove("mutes");
+                    clip.remove("lowered");
                     clip.remove("room");
                     clip.insert("media".to_owned(), Value::String(take.to_owned()));
                     clip.insert("source_in".to_owned(), Value::from(0));

@@ -4,7 +4,8 @@
 //! (`review_edit`, with a sheet of review frames when asked) and `finish_edit`.
 //!
 //! The audit is checks/'s, the same one a plan's result reads.
-//! `finish_edit` puts one-sided speech in both ears (ears.rs) and does the house words (house_pass.rs) first.
+//! `finish_edit` puts one-sided speech in both ears (ears.rs) and does the house words (house_pass.rs) and
+//! the gunfire (gunfire_pass.rs) first.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -913,6 +914,7 @@ pub async fn finish_edit(call: ToolCall) -> Answer {
     live(&call.app, &call.project)?;
     let sided = crate::ears::fix(&call.app, &call.project).await?;
     let words = crate::house_pass::pass(&call.app, &call.project).await?;
+    let gunfire = crate::gunfire_pass::pass(&call.app, &call.project).await?;
     let latest = live(&call.app, &call.project)?;
     crate::sharpness::ensure(&call.app, &latest.project).await;
     call.app.media.ensure_project(&latest.project);
@@ -920,6 +922,7 @@ pub async fn finish_edit(call: ToolCall) -> Answer {
         "rev": latest.rev,
         "stereo_clips_fixed": sided,
         "house_words": words.map(|words| words.said()),
+        "gunfire": gunfire.map(|gunfire| gunfire.said()),
         "audit": crate::checks::audited(&call.app, &latest).await?,
     }))))
 }

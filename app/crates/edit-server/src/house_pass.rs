@@ -87,7 +87,7 @@ impl Passed {
 type Adds = BTreeMap<String, (String, Vec<Mute>)>;
 
 /// The sound the pass hears: footage's, narration's (true), and recordings' (a 911 call).
-fn heard_sound(project: &Project, end: i64) -> Vec<(&Clip, bool)> {
+pub(crate) fn heard_sound(project: &Project, end: i64) -> Vec<(&Clip, bool)> {
     let narration = voiceover_sound(project, 0, end);
     let mut out: Vec<(&Clip, bool)> = footage_sound(project, 0, end)
         .into_iter()

@@ -888,6 +888,8 @@ pub struct AudioSegment {
     pub cross_out: f64,
     /// Stretches silenced, in seconds of the source (see `Mute`).
     pub mutes: Vec<Mute>,
+    /// Stretches played quieter, in seconds of the source (see `Lowered`).
+    pub lowered: Vec<Lowered>,
     /// Only this side of the source, in both ears (the clip's `channel`).
     pub channel: Option<SoundChannel>,
     /// The clip's voice polish (`voice.rs`), run on its sound before volume and fades.
@@ -1009,6 +1011,7 @@ pub fn audio_segments(project: &Project) -> Vec<AudioSegment> {
                 speed,
                 volume_db,
                 mutes,
+                lowered,
                 channel,
                 voice,
                 ..
@@ -1030,6 +1033,7 @@ pub fn audio_segments(project: &Project) -> Vec<AudioSegment> {
                     cross_in: 0.0,
                     cross_out: 0.0,
                     mutes: mutes.clone(),
+                    lowered: lowered.clone(),
                     channel: *channel,
                     voice: *voice,
                 },
@@ -1665,6 +1669,7 @@ mod tests {
                 speed: 1.0,
                 volume_db: -3.0,
                 mutes: Vec::new(),
+                lowered: Vec::new(),
                 channel: None,
                 crossfade: 0,
                 room: None,
@@ -1778,6 +1783,7 @@ mod tests {
                 speed: 1.0,
                 volume_db: 0.0,
                 mutes: Vec::new(),
+                lowered: Vec::new(),
                 channel: None,
                 crossfade: if start > 0 { ASKED } else { 0 },
                 room: room.map(|(before, after, inside)| SoundRoom {

@@ -5,6 +5,7 @@ import type { Crop } from "./Crop";
 import type { Glitch } from "./Glitch";
 import type { Grade } from "./Grade";
 import type { Gradient } from "./Gradient";
+import type { Lowered } from "./Lowered";
 import type { Mute } from "./Mute";
 import type { PhotoFrame } from "./PhotoFrame";
 import type { Rgba } from "./Rgba";
@@ -36,6 +37,10 @@ frame?: PhotoFrame, blend?: BlendMode, } | { "type": "audio", media: string, sou
  * media, like source_in, each ramped over MUTE_FADE_SECONDS outside it.
  */
 mutes?: Array<Mute>, 
+/**
+ * Stretches of the source played quieter (gunfire): seconds of the media, like `mutes`.
+ */
+lowered?: Array<Lowered>, 
 /**
  * Plays only this side of the source, in both ears: footage whose
  * sound is in one ear (JJ, Nov 6: "we only have audio in the left ear").

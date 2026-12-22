@@ -490,6 +490,14 @@ fn add_prepared(
         app.media
             .ensure(&item.path, &item.probe, prepared.contains_key(&item.path));
     }
+    for media in live
+        .project
+        .media
+        .iter()
+        .filter(|media| added.contains(&media.id))
+    {
+        crate::gunfire_pass::warm(media);
+    }
     if let Some(owner) = app.cloud_media.owner.upgrade() {
         crate::hearing::after_import(&owner, id, &added, origin);
     }

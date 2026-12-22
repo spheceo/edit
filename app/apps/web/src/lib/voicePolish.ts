@@ -7,20 +7,21 @@
 
 import { polishVoice } from "../engine/pkg/edit_wasm";
 import { AUDIO_CHUNK_SECONDS, type PcmChunk } from "./decoder.protocol";
-import { muteGain } from "./mutes";
+import { heldGain, isHeld } from "./mutes";
 import type { VoicePolish } from "@edit/types";
-import type { Mute } from "./types";
+import type { Lowered, Mute } from "./types";
 
 /** Seconds of a clip's sound run before a stretch (edit-core voice.rs `POLISH_PREROLL`). */
 export const POLISH_PREROLL = 4;
 
-/** What a sound's polish needs of its clip: where its sound starts in the source, its speed, mutes and side. */
+/** What a sound's polish needs of its clip: where its sound starts in the source, its speed, mutes, lowered stretches and side. */
 export interface Polishing {
   voice: VoicePolish;
   /** Source seconds of the sound's first sample (a crossfade's lead included). */
   source_in: number;
   speed: number;
   mutes?: Mute[];
+  lowered?: Lowered[];
 }
 
 /** Where a polished sound's decoding starts for a play from source second `time`: its preroll's start. */
@@ -56,6 +57,7 @@ export function polishedChunk(
     const skip = Math.min(channels[0]?.length ?? 0, Math.max(0, Math.ceil(((from - piece.start) / stretch) * piece.sampleRate - 1e-6)));
     pieces.push({ pcm: piece, channels, skip });
   }
+  const held = isHeld(sound);
   const total = pieces.reduce((sum, piece) => sum + (piece.channels[0]?.length ?? 0) - piece.skip, 0);
   const left = new Float32Array(total);
   const right = new Float32Array(total);
@@ -63,7 +65,7 @@ export function polishedChunk(
   for (const piece of pieces) {
     const [l, r = l] = piece.channels as [Float32Array, Float32Array?];
     for (let index = piece.skip; index < l.length; index++, at++) {
-      const gain = sound.mutes?.length ? muteGain(sound.mutes, piece.pcm.start + (index / piece.pcm.sampleRate) * stretch) : 1;
+      const gain = held ? heldGain(sound, piece.pcm.start + (index / piece.pcm.sampleRate) * stretch) : 1;
       left[at] = l[index]! * gain;
       right[at] = r[index]! * gain;
     }

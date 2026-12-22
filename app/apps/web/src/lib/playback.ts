@@ -8,7 +8,7 @@ import { AUDIO_CHUNK_SECONDS } from "./decoder.protocol";
 import { crossfadeGain, crossfades, type SoundEdges } from "@edit/types/crossfades";
 import { clipEnd, projectDuration, validateClips, validateProject, volumeAt } from "./edit";
 import { peopleProblem } from "./people";
-import { mutePoints } from "./mutes";
+import { heldPoints, isHeld } from "./mutes";
 import { polishedChunk, polishFrom } from "./voicePolish";
 import type { PcmChunk } from "./decoder.protocol";
 import { bounded, heardRun, nativeAvailable, nativePreview, NativeTimeout, playLine, sourcesRetryMs, type NativeDrawn, type NativeExcerpt, type NativeRun, type NativeWhere } from "./nativePreview";
@@ -2564,7 +2564,7 @@ class Preview {
           return decoded.channels.map((channel) => side ?? channel);
         };
         // A polished voice (#32): its mutes go in before the polish, as the export's.
-        const voiced = clip.voice === undefined ? null : polishedChunk({ voice: clip.voice, source_in: clip.source_in, speed: clip.speed, mutes: clip.mutes }, chunk, stretch, (one) => this.decoder.pcm(url, one, stretch), sided);
+        const voiced = clip.voice === undefined ? null : polishedChunk({ voice: clip.voice, source_in: clip.source_in, speed: clip.speed, mutes: clip.mutes, lowered: clip.lowered }, chunk, stretch, (one) => this.decoder.pcm(url, one, stretch), sided);
         (voiced ?? sided(pcm)).forEach((channel, index) => buffer.copyToChannel(channel, index));
         const source = audio.createBufferSource();
         source.buffer = buffer;
@@ -2592,14 +2592,14 @@ class Preview {
           const curving = (crossIn > 0 && local < crossIn) || (crossOut > 0 && clip.duration - local < crossOut);
           sample = Math.min(end, sample + (curving ? 0.25 : 1));
         }
-        // Mutes (source seconds) on a gain of their own, at their exact times with the export's cosine ramps.
+        // Mutes and lowered stretches (source seconds) on a gain of their own, at their exact times with the export's cosine ramps.
         let mute: GainNode | undefined;
-        if (clip.mutes?.length && voiced === null) {
+        if (isHeld(clip) && voiced === null) {
           mute = audio.createGain();
           const playedFrom = start + late * pace;
           const sourceAt = (frameAt: number) => clip.source_in + (frameAt - clip.start) / fps * clip.speed;
           const contextAt = (time: number) => at + ((time - clip.source_in) / clip.speed * fps + clip.start - playedFrom) / pace;
-          mutePoints(clip.mutes, sourceAt(playedFrom), sourceAt(end)).forEach(([time, value], index) => {
+          heldPoints(clip, sourceAt(playedFrom), sourceAt(end)).forEach(([time, value], index) => {
             if (index === 0) mute!.gain.setValueAtTime(value, at);
             else mute!.gain.linearRampToValueAtTime(value, contextAt(time));
           });

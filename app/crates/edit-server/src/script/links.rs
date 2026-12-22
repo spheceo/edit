@@ -198,6 +198,8 @@ struct Piece {
     exact: bool,
     /// The compilation's reused case this is the video of (reuse.rs), by its link.
     reuse: Option<String>,
+    /// The input of the script's brief it was imported as, when it's one of its own coming late.
+    source: Option<u64>,
 }
 
 /// A compilation's reused case to bring in: its link, where its video is, and its title.
@@ -227,6 +229,7 @@ async fn pieces_of(app: &App, url: &str) -> Result<Vec<Piece>, String> {
         from,
         exact: true,
         reuse: None,
+        source: None,
     };
     if super::imports::drive_of(url).is_ok() {
         let (_, listed) = super::imports::drive_recordings(app, url).await?;
@@ -453,6 +456,7 @@ async fn bring(
             from,
             exact: true,
             reuse: None,
+            source: None,
         });
     }
     failed.extend(add_all(app, job, id, dir, &pieces).await?);
@@ -760,6 +764,7 @@ pub async fn add_videos(
                 from: From::YouTube,
                 exact: false,
                 reuse: None,
+                source: None,
             })
         })
         .collect();
@@ -1008,6 +1013,16 @@ async fn join_on(
             fields.insert("mediaSource".to_owned(), json!(source));
             fields.insert("originalKey".to_owned(), json!(key));
         }
+        // The case of the brief it's footage of (ready.rs); a reused one is none of them.
+        if one.piece.reuse.is_none() {
+            let source = one
+                .piece
+                .source
+                .or_else(|| super::ready::claim(&before, &parts, &part));
+            if let Some(source) = source {
+                store::object(&mut part).insert("source".to_owned(), json!(source));
+            }
+        }
         parts.push(part);
         if one.piece.exact && one.heard.is_some() {
             exact.push(json!([start, start + one.length_ms]));
@@ -1164,6 +1179,13 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A recording that came late: the brief's input it was imported as, its link and its title.
+pub(super) struct Late<'a> {
+    pub source: Option<u64>,
+    pub url: &'a str,
+    pub title: &'a str,
+}
+
 /// Append one recovered recording. Its cached download stays in the
 /// import folder and none of the original pieces need to be heard again.
 pub(super) async fn rejoin(
@@ -1171,10 +1193,10 @@ pub(super) async fn rejoin(
     job: &Job,
     id: &str,
     dir: &Path,
-    url: &str,
-    title: &str,
+    late: Late<'_>,
     path: PathBuf,
 ) -> Result<(), String> {
+    let Late { source, url, title } = late;
     let key = key_of(url).ok_or("The recovered recording has no link.")?;
     let before = store::read(dir).map_err(|e| e.message)?;
     if store::written(&before) {
@@ -1191,6 +1213,7 @@ pub(super) async fn rejoin(
         from: From::Recovered(path),
         exact: false,
         reuse: None,
+        source,
     };
     let ready = prepare(app, job, dir, &piece, &[]).await?;
     job.check()?;

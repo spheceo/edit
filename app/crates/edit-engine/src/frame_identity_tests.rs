@@ -51,10 +51,7 @@ const FIXTURES: &[Fixture] = &[
         rotated: true,
         ..cfr("rotated", "25", 25.0)
     },
-    Fixture {
-        encoder: Some(&["-c:v", "libaom-av1", "-cpu-used", "8", "-crf", "30"]),
-        ..cfr("av1", "25", 25.0)
-    },
+    cfr("av1", "25", 25.0),
     Fixture {
         encoder: Some(&["-c:v", "prores_ks", "-profile:v", "0"]),
         ..cfr("prores", "25", 25.0)
@@ -128,6 +125,11 @@ fn make(path: &Path, rate: &str, encoder: &[&str], pts: Option<&str>, seconds: u
 
 impl Fixture {
     fn path(&self, open_gop: bool) -> PathBuf {
+        // Edit's FFmpeg reads AV1 and never writes it, so this one is kept: `make`'s input at 25 fps for 4 s,
+        // through `-c:v libaom-av1 -cpu-used 8 -crf 30`.
+        if self.name == "av1" {
+            return Path::new(env!("CARGO_MANIFEST_DIR")).join("src/test_footage/av1.mp4");
+        }
         // AVFoundation rejects random access into the open GOPs written by
         // libx264 here. Keep the B-frame reordering in both sets of fixtures.
         let h264 = [
@@ -152,8 +154,7 @@ impl Fixture {
             dir.push("closed-gop");
             std::fs::create_dir_all(&dir).unwrap();
         }
-        let extension = if self.name == "av1" { "mp4" } else { "mov" };
-        let path = dir.join(format!("{}.{extension}", self.name));
+        let path = dir.join(format!("{}.mov", self.name));
         if self.rotated {
             let plain = dir.join("unrotated.mov");
             make(&plain, self.rate, encoder, None, 4, false);

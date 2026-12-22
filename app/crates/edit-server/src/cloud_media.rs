@@ -2328,7 +2328,12 @@ pub(crate) fn for_export_checked(app: &Arc<App>, project: &Project) -> Result<Pr
     let mut out = project.clone();
     let cache = app.store.cache_dir();
     let mut stills = Vec::new();
+    // Media left in the list but on no track isn't read, so a drive it's on can be away.
+    let used = crate::missing_media::used_ids(project);
     for media in &mut out.media {
+        if !used.contains(media.id.as_str()) {
+            continue;
+        }
         let image = media.kind == MediaKind::Image;
         if !image && playback_key(&media.path).is_none() {
             continue;
@@ -4394,6 +4399,50 @@ pub fn footage_by_source(project: &Project) -> BTreeMap<String, Vec<Media>> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn a_drive_away_holds_up_an_export_only_for_footage_the_edit_uses() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = crate::Config::new(home.path());
+        config.port = 0;
+        let app = App::open(&config).unwrap();
+        let away = PathBuf::from("/Volumes/edit-test-export-away/spare.mp4");
+        let here = home.path().join("spare.mp4");
+        std::fs::write(&here, "footage").unwrap();
+        let cache = app.store.cache_dir();
+        let known = BTreeMap::from([(
+            "edit/originals/spare.mp4".to_owned(),
+            LocalOriginal {
+                path: away.to_string_lossy().into_owned(),
+                size: 7,
+                mtime_ms: 1.0,
+                used_ms: None,
+            },
+        )]);
+        write_local_originals(&cache, &known.into_iter().collect()).unwrap();
+        let mut project = Project::new("away".into(), "Away".into(), Default::default());
+        project.media.push(
+            serde_json::from_value(json!({
+                "id":"spare","name":"spare.mp4","kind":"video","duration":1,
+                "path":playback_path("edit/proxies/spare.mp4", 0),
+                "cloud":{"source":"spare","original":"edit/originals/spare.mp4",
+                         "proxy":"edit/proxies/spare.mp4","size":7}
+            }))
+            .unwrap(),
+        );
+        // The drive stops answering while the file is looked at.
+        let _pause = crate::drives::pause_stat(away, here);
+        assert!(for_export_checked(&app, &project).is_ok());
+        project.clips.push(
+            serde_json::from_value(json!({
+                "id":"c1","track":"v1","start":0,"duration":30,"type":"video","media":"spare"
+            }))
+            .unwrap(),
+        );
+        assert!(for_export_checked(&app, &project)
+            .unwrap_err()
+            .contains("drive isn't answering"));
+    }
 
     #[test]
     fn open_footage_follows_project_heartbeats_only() {

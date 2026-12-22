@@ -31,7 +31,10 @@ export const markActivity: Port = {
       SELECT ?, ? WHERE EXISTS (${exists})
       ON CONFLICT("key") DO UPDATE SET "${field}" = excluded."${field}" WHERE "${field}" < excluded."${field}"`)
       .bind(key, when, key.slice(key.indexOf(":") + 1)).run();
-    return { recorded: result.meta.changes > 0 };
+    if (result.meta.changes > 0) return { recorded: true };
+    // An older visit is settled. One to a project not saved to the cloud yet isn't: `missing` asks for it again.
+    const row = await ctx.db.prepare(exists).bind(key.slice(key.indexOf(":") + 1)).first();
+    return row === null ? { recorded: false, missing: true } : { recorded: false };
   },
 };
 

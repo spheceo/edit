@@ -170,7 +170,9 @@ pub fn render(
 
 // One frame in flight per worker. An ordered ring keeps a slow frame from
 // growing an unbounded queue. Dropping the channels also ends every worker
-// on cancellation or an encoder error. Geometry is shared across workers.
+// on cancellation or an encoder error. Geometry is shared across workers, and
+// the fills steadied over time pass their history on in frame order, so any
+// number of workers gives the same picture.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process(
     mut input: impl Read,
@@ -186,11 +188,17 @@ pub(super) fn process(
     thread::scope(|scope| {
         let mut joins = vec![];
         let mut ring = Vec::new();
+        // Padding ahead of the first emitted frame never reaches a repair.
+        let first = emit.start.saturating_sub(decoded.start);
+        let start = policy.as_ref().map_or(0., Repair::start);
+        let mut policies = policy
+            .map_or_else(Vec::new, |p| p.split(n, first))
+            .into_iter();
         for _ in 0..n {
             let (tx, work) = mpsc::sync_channel::<(edit_clean::overlays::Picture, bool)>(1);
             let (done, rx) = mpsc::sync_channel(1);
             let mut worker = plan.clone();
-            let mut policy = policy.clone();
+            let mut policy = policies.next();
             joins.push(scope.spawn(move || {
                 while let Ok((input, use_frame)) = work.recv() {
                     let result = match (use_frame, policy.as_mut()) {
@@ -206,7 +214,7 @@ pub(super) fn process(
             }));
             ring.push((tx, rx));
         }
-        let mut window = plan.window(fps);
+        let mut window = plan.window(fps, start);
         let (mut read, mut sent, mut written) = (0usize, 0usize, 0usize);
         let mut eof = false;
         while !eof || written < read {
@@ -272,4 +280,77 @@ pub(super) fn process(
             .saturating_sub(decoded.start.max(emit.start));
         Ok((sent, stats))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edit_clean::{CustomRegion, Method, RemoveOptions, Searches};
+
+    #[test]
+    fn a_steadied_fill_is_the_same_however_many_workers_share_the_frames() {
+        let (w, h, count) = (160, 96, 24);
+        // Brightness jumps from frame to frame, so a fill steadied by the wrong frame shows.
+        let source: Vec<u8> = (0..count)
+            .flat_map(|i| {
+                let light = 60 + (i * 53) % 120;
+                (0..w * h * 3 / 2).map(move |p| (light + (p % w) / 4 + p / w / 8) as u8)
+            })
+            .collect();
+        let region = |x: f64, method, start: Option<f64>| CustomRegion {
+            bbox: [x, 40., x + 36., 70.],
+            start,
+            end: start.map(|s| s + 0.35),
+            method: Some(method),
+            id: None,
+            subs: false,
+            track: false,
+        };
+        let ask = RemoveOptions {
+            custom_regions: vec![
+                region(10., Method::Smooth, None),
+                region(90., Method::Texture, Some(0.2)),
+            ],
+            ..RemoveOptions::default()
+        };
+        let (selected, methods) = ask.resolve(&[], (w, h)).unwrap();
+        let searches = Searches::new(&ask, &selected, 0., 2.4);
+        let plan = Plan::empty((w, h));
+        let run = |workers: usize| {
+            let policy = Repair::new(
+                0.,
+                2.4,
+                &[],
+                &searches,
+                &selected,
+                &methods,
+                &[],
+                ask.smooth,
+            );
+            let mut out = vec![];
+            // Two frames of padding on each side, as a chunk in the middle of a recording has.
+            let (sent, stats) = process(
+                source.as_slice(),
+                &mut out,
+                &plan,
+                10.,
+                Some(policy),
+                workers,
+                0..count,
+                2..count - 2,
+            )
+            .unwrap();
+            assert_eq!(sent, count - 4);
+            (out, stats)
+        };
+        let (alone, stats) = run(1);
+        let frame = w * h * 3 / 2;
+        assert!(alone != source[2 * frame..(count - 2) * frame]);
+        assert_eq!((stats.smooth, stats.texture), (20, 4));
+        for workers in [2, 3, 6] {
+            let (shared, counted) = run(workers);
+            assert!(shared == alone, "{workers} workers");
+            assert_eq!(counted, stats);
+        }
+    }
 }

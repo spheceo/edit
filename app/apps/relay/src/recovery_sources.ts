@@ -1,7 +1,7 @@
 // Check the actual source with Edit's team account immediately before
 // retiring footage. Cache only in this sweep. A missing key, expired grant,
 // quota error, changed file, unsupported host or network failure means keep.
-import { linkOf } from "./db/ports/footage-plan";
+import { linkOf, RECOVERY_CHECKS } from "./db/ports/footage-plan";
 import { docsToken } from "./docs";
 import type { JobsEnv } from "./jobs";
 import type { ChannelsEnv } from "./channels";
@@ -61,9 +61,9 @@ export function recoveryCheck(env: JobsEnv & ChannelsEnv): NonNullable<FileStore
   return async (source, size, savedAt, sha256) => {
     if (!linkOf(source) || !Number.isFinite(savedAt) || savedAt <= 0) return false;
     const base = source.split("#")[0]!;
-    // Bound both subrequests and memory on a backlog. Later nights will
-    // resume from the media still present after this one.
-    if (!answers.has(base) && answers.size >= 500) return false;
+    // Bound both subrequests and memory on a backlog. The callers start each
+    // day where the last one stopped (footage-plan.ts `rotated`).
+    if (!answers.has(base) && answers.size >= RECOVERY_CHECKS) return false;
     const result = answers.get(base) ?? check(base).catch(() => null);
     answers.set(base, result);
     const found = await result;

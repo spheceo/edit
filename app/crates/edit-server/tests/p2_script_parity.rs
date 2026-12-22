@@ -1707,6 +1707,14 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
             "{bad}"
         );
     }
+    // The cases a paste names without a link are read as a card's are.
+    let unlinked = client
+        .post(
+            "/api/script/unlinked",
+            json!({ "lines": ["Case 1: The arrest", "https://youtu.be/dQw4w9WgXcQ", "Case 2: The park"] }),
+        )
+        .await;
+    assert_eq!(unlinked.json(), json!(["Case 2: The park"]));
     // A compilation needs two cases.
     let one = client.post("/api/script/scripts/compilation", json!({ "title": "One", "urls": ["https://youtu.be/dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ"] })).await;
     assert_eq!(one.status, StatusCode::BAD_REQUEST);

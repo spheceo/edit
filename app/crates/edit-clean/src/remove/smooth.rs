@@ -30,7 +30,14 @@ pub struct SmoothRemover {
     statics: Vec<(Rect, Vec<bool>)>,
     /// Timed spans: `(start, end, padded steady rect)`, sorted by start.
     spans: Vec<(f64, f64, Rect)>,
-    /// Causal temporal state for in-place `apply(&mut Frame)` calls: `(rect, prev Y/Cb/Cr fill)`.
+    /// Causal temporal state for in-place `apply(&mut Frame)` calls.
+    history: History,
+}
+
+/// What the frame before was filled with: `(rect, Y/Cb/Cr fill)` per region. Kept apart from the
+/// remover so frames shared out between threads can hand one history on in frame order.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct History {
     causal: Vec<(Rect, Vec<f32>)>,
     last_pts: Option<f64>,
 }
@@ -89,8 +96,7 @@ impl SmoothRemover {
             with_texture,
             statics,
             spans,
-            causal: Vec::new(),
-            last_pts: None,
+            history: History::default(),
         })
     }
 
@@ -101,8 +107,7 @@ impl SmoothRemover {
 
     /// Reset causal temporal state (e.g. after a seek or chunk jump).
     pub fn reset(&mut self) {
-        self.causal.clear();
-        self.last_pts = None;
+        self.history = History::default();
     }
 
     /// Remove all configured overlays from `frame` in place.
@@ -111,21 +116,43 @@ impl SmoothRemover {
     /// consecutive frames so it needs zero lookahead and works directly inside streaming
     /// `FnMut(&mut Frame)` pipelines. For centered `t-r..=t+r` smoothing, use [`SmoothQueue`].
     pub fn apply(&mut self, frame: &mut Frame) {
+        let before = std::mem::take(&mut self.history);
+        if let Some(after) = self.apply_after(frame, || Some(before)) {
+            self.history = after;
+        }
+    }
+
+    /// [`Self::apply`] with the history handed in. `before` may wait for another thread to finish
+    /// the frame before, so the first region's fill (nearly all of the work) is made ahead of it.
+    /// `None`, with the frame as it was, when `before` has nothing to give.
+    pub(crate) fn apply_after(
+        &self,
+        frame: &mut Frame,
+        before: impl FnOnce() -> Option<History>,
+    ) -> Option<History> {
         let t = frame.pts.seconds();
+        let regions = self.active_regions(frame.w, frame.h, t);
+        let fill = |frame: &Frame, (rect, mask): &(Rect, Vec<bool>)| {
+            compute_crop_fill_temporal(
+                &[frame],
+                &[1.0],
+                frame,
+                *rect,
+                mask,
+                self.opts,
+                self.with_texture,
+            )
+        };
+        let mut first = regions.first().map(|region| fill(frame, region));
+        let mut history = before()?;
         // Reset causal state on backward seek or large timestamp gap (> 0.25 s).
-        if self
+        if history
             .last_pts
             .is_some_and(|prev| t < prev || t - prev > 0.25)
         {
-            self.causal.clear();
+            history.causal.clear();
         }
-        self.last_pts = Some(t);
-
-        let regions = self.active_regions(frame.w, frame.h, t);
-        if regions.is_empty() {
-            self.causal.clear();
-            return;
-        }
+        history.last_pts = Some(t);
 
         let blend_prev = if self.opts.temporal_radius == 0 {
             0.0f32
@@ -135,18 +162,10 @@ impl SmoothRemover {
         };
 
         let mut next_causal = Vec::with_capacity(regions.len());
-        for (rect, mask) in regions {
-            let mut crop = compute_crop_fill_temporal(
-                &[frame],
-                &[1.0],
-                frame,
-                rect,
-                &mask,
-                self.opts,
-                self.with_texture,
-            );
+        for region in &regions {
+            let mut crop = first.take().unwrap_or_else(|| fill(frame, region));
             if blend_prev > 0.0 {
-                if let Some((_, prev_fill)) = self
+                if let Some((_, prev_fill)) = history
                     .causal
                     .iter()
                     .find(|(r, p)| *r == crop.padded && p.len() == crop.fill.len())
@@ -162,7 +181,8 @@ impl SmoothRemover {
                 next_causal.push((crop.padded, crop.fill));
             }
         }
-        self.causal = next_causal;
+        history.causal = next_causal;
+        Some(history)
     }
 
     /// Active `(rect, local core mask)` regions at timestamp `t`.

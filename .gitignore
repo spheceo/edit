@@ -24,7 +24,7 @@ node_modules/
 # The release binary's entry (apps/server/scripts/embed.ts writes it)
 /app/apps/server/src/embedded.gen.ts
 
-# FFmpeg and qjs fetched for a release (scripts/ffmpeg.sh, scripts/fetch-quickjs.sh)
+# FFmpeg and qjs built and fetched for a release (scripts/build-slim-ffmpeg.sh, scripts/fetch-quickjs.sh)
 /app/ffmpeg/
 /app/ci-tools/
 /app/quickjs/

@@ -1538,6 +1538,38 @@ async fn template_base(
     )
 }
 
+/// The files of effect `name` to keep, copied aside while no settings change can touch it: a change publishes its
+/// pictures, sidecars and page one by one, and sending them up takes longer than that, so a version read straight from
+/// the folder could hold an old picture beside the page that names the new one.
+async fn snapshot(
+    app: &Arc<App>,
+    project: &str,
+    name: &str,
+    dir: &Path,
+    entry: &'static str,
+    also: Vec<String>,
+) -> Result<(effects::Scratch, Needed), String> {
+    let gate = library::save_gate(app.store.home(), &library::effect_key(project, name));
+    let guard = gate.lock_owned().await;
+    let kept = effects::Scratch::new(&app.store.cache_dir(), "library-effect-save")
+        .map_err(|error| error.to_string())?;
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let files = needed(&dir, entry, &also)?;
+        for path in &files.keep {
+            let to = kept.path().join(path);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            std::fs::copy(dir.join(path), to).map_err(|error| format!("{path}: {error}"))?;
+        }
+        Ok((kept, files))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 pub async fn save_to_library(call: Call) -> Answer {
     let (app, project, args) = (&call.app, call.project.as_str(), &call.args);
     project_of(app, project)?;
@@ -1641,7 +1673,7 @@ pub async fn save_to_library(call: Call) -> Answer {
         None
     };
     for_library(&dir)?;
-    let files = needed(&dir, entry, &also)?;
+    let (kept, files) = snapshot(app, project, &name, &dir, entry, also).await?;
     let saving = library::Saving {
         latest,
         category: Some(line(args, "category", 40)?),
@@ -1651,7 +1683,8 @@ pub async fn save_to_library(call: Call) -> Answer {
         ..library::Saving::default()
     };
     let key = library::own_key(kind, &place, &as_name);
-    let (n, made) = library::save(app, &key, &as_name, &dir, saving, Some(&files.keep)).await?;
+    let (n, made) =
+        library::save(app, &key, &as_name, kept.path(), saving, Some(&files.keep)).await?;
     skills::forget(app);
     let handed = given(&dir);
     let left = if files.left.is_empty() {
@@ -2619,6 +2652,42 @@ pub async fn intro_sounds(app: &Arc<App>, project: &edit_core::Project) -> Vec<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_library_version_is_one_moment_of_the_effect() {
+        let home = tempfile::tempdir().unwrap();
+        let app = crate::App::open(&crate::Config::new(home.path())).unwrap();
+        let dir = home.path().join("date");
+        std::fs::create_dir_all(&dir).unwrap();
+        let publish = |picture: &str| {
+            std::fs::write(dir.join("a.png"), picture).unwrap();
+            std::fs::write(
+                dir.join(effects::ENTRY),
+                format!("<img src=\"a.png\" alt=\"{picture}\">"),
+            )
+            .unwrap();
+        };
+        publish("old");
+        // A settings change under way: its picture is in, its page not yet.
+        let gate = library::save_gate(app.store.home(), &library::effect_key("p1", "date"));
+        let changing = gate.lock_owned().await;
+        std::fs::write(dir.join("a.png"), "new").unwrap();
+        let saving = tokio::spawn({
+            let (app, dir) = (Arc::clone(&app), dir.clone());
+            async move { snapshot(&app, "p1", "date", &dir, effects::ENTRY, Vec::new()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!saving.is_finished(), "read half a change");
+        publish("new");
+        drop(changing);
+        let (kept, files) = saving.await.unwrap().unwrap();
+        // The next change, while the version is still being sent up, isn't in it.
+        publish("later");
+        assert_eq!(files.keep.len(), 2);
+        let read = |name: &str| std::fs::read_to_string(kept.path().join(name)).unwrap();
+        assert_eq!(read("a.png"), "new");
+        assert!(read(effects::ENTRY).contains("alt=\"new\""));
+    }
 
     #[test]
     fn effect_names_are_unique_across_the_visible_edit_style() {

@@ -578,7 +578,7 @@ fn the_motion_window_is_bounded_and_drains_in_order_even_on_short_inputs() {
     }
     let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
     for count in [3, 18] {
-        let mut window = plan.window(30.);
+        let mut window = plan.window(30., 0.);
         assert_eq!(window.radius, 7);
         let mut output = Vec::new();
         for mut frame in shot.iter().take(count).cloned() {
@@ -631,6 +631,65 @@ fn a_hidden_moving_pattern_is_recovered_from_visible_neighbours() {
     motion::Motion::new(&shot, rect).apply(&mut target, &[], |_, _| true);
     let after = error(&target);
     assert!(after * 5 < before * 4, "{after} vs {before}");
+}
+
+#[test]
+fn a_plate_later_in_a_recording_is_filled_as_well_as_one_at_its_start() {
+    let mut plain = frames();
+    let mut shot = plain.clone();
+    for (i, f) in shot.iter_mut().enumerate() {
+        for (p, v) in f.y.iter_mut().enumerate() {
+            let x = (p % 640) as f32 + 16. * i as f32;
+            let y = (p / 640) as f32;
+            *v = (105. + 34. * (x * 0.08 + y * 0.02).sin() + 24. * (x * 0.021 - y * 0.055).cos())
+                as u8;
+        }
+    }
+    for f in plain.iter_mut().chain(&mut shot) {
+        paint(f, (44, 236, 126, 306), [47, 184, 91]);
+        stripes(f, [225, 128, 128]);
+    }
+    let ask = crate::RemoveOptions::default();
+    let fill = |start: f64| {
+        let mut plan = Plan::fit(None, &plain, 3., &Options::default()).unwrap();
+        // The scene behind the plate moves, so what its neighbours show is what fills it.
+        plan.motion = plan.motion.map(|m| motion::Motion::new(&shot, m.rect));
+        assert!(plan.motion.is_some());
+        let mut found = vec![];
+        crate::detect::record(&mut found, &plan, start, [start, start + 3.]);
+        let (selected, methods) = ask.resolve(&found, (640, 360)).unwrap();
+        let searches = crate::Searches::new(&ask, &selected, start, start + 3.);
+        let mut repair = crate::Repair::new(
+            start,
+            start + 3.,
+            &plan.regions,
+            &searches,
+            &selected,
+            &methods,
+            &[],
+            ask.smooth,
+        );
+        let mut window = plan.window(6. / 0.23, start);
+        for f in &shot {
+            let mut f = f.clone();
+            f.pts = Time {
+                value: ((start + f.pts.seconds()) * 1_000_000.).round() as i64,
+                scale: 1_000_000,
+            };
+            if window.pending.len() > window.radius {
+                break;
+            }
+            window.push(f).unwrap();
+        }
+        let picture = window.pop(true).unwrap();
+        assert_eq!(picture.nearby.len(), window.radius + 1);
+        let out = plan.repair_selected(picture, &mut repair).unwrap();
+        assert!(repair.stats.math > 0, "{:?}", repair.stats);
+        out
+    };
+    let (first, later) = (fill(0.), fill(20.));
+    assert!(first.y != shot[0].y);
+    assert!(first.y == later.y && first.uv == later.uv);
 }
 
 #[test]

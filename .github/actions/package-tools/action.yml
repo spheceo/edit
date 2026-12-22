@@ -21,7 +21,7 @@ runs:
         path: |
           app/ffmpeg
           app/quickjs
-        key: ffmpeg-${{ inputs.target }}-${{ hashFiles('app/scripts/ffmpeg.sh', 'app/scripts/fetch-quickjs.sh') }}
+        key: ffmpeg-${{ inputs.target }}-${{ hashFiles('app/scripts/build-slim-ffmpeg.sh', 'app/scripts/fetch-quickjs.sh') }}
     - if: runner.os == 'Linux'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
@@ -47,7 +47,7 @@ runs:
       run: |
         set -euo pipefail
         target="${{ inputs.target }}"
-        scripts/ffmpeg.sh "$target" ffmpeg
+        scripts/build-slim-ffmpeg.sh ffmpeg
         scripts/fetch-quickjs.sh "$target" quickjs
         scripts/fetch-firecrawl.sh "$target" firecrawl
         if [[ "$target" == *-apple-* ]]; then

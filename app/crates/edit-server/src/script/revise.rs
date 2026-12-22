@@ -24,7 +24,7 @@ use super::jobs::Job;
 use super::plan::{self, intro_range, word_at, CUT_IN_MS};
 use super::tidy::{self, num, part_at, Clip, Word};
 use super::turn_tools::{self, TOOLS_NOTE};
-use super::{edits, fixing, store};
+use super::{edits, fixing, ready, store};
 use crate::lanes::{self, Place, Teach};
 use crate::mcp::scoped::Server;
 use crate::{diag, App};
@@ -57,6 +57,8 @@ pub struct Revised {
     pub lesson: Option<Value>,
     /// What it did for each review note it pulled.
     pub feedback: Vec<fixing::Feedback>,
+    /// What still keeps the script from being ready to edit (ready.rs); None when the answer doesn't say.
+    pub blockers: Option<Vec<Value>>,
 }
 
 /// What a revision is asked, and from where.
@@ -117,8 +119,8 @@ const OPS: [&str; 13] = [
     "remove_note",
 ];
 
-/// The answer's shape.
-fn schema() -> Value {
+/// The answer's shape. `checks`: a turn that must say what still keeps the script from being ready to edit.
+fn schema(checks: bool) -> Value {
     let mut edit = Map::new();
     edit.insert("op".to_owned(), json!({ "type": "string", "enum": OPS }));
     edit.insert(
@@ -146,6 +148,11 @@ fn schema() -> Value {
     ] {
         edit.insert(name.to_owned(), json!({ "type": "string" }));
     }
+    let required: &[&str] = if checks {
+        &["edits", "answer", "blockers"]
+    } else {
+        &["edits", "answer"]
+    };
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -170,8 +177,9 @@ fn schema() -> Value {
                 "required": ["lesson", "quote", "scope"],
             },
             "feedback": fixing::feedback_schema(),
+            "blockers": ready::schema(),
         },
-        "required": ["edits", "answer"],
+        "required": required,
     })
 }
 
@@ -1282,6 +1290,14 @@ pub async fn revise(
     } else {
         ""
     };
+    // A pass of Edit's own always says whether the script is ready; the producer's turn, while something is open.
+    let checks =
+        ask.direct || (script.get("check").is_some() && !ready::standing(script).is_empty());
+    let brief = if checks {
+        format!("\n\n{}", ready::asks(script))
+    } else {
+        String::new()
+    };
     let mut choice = app.agent.choice();
     let trial = ask
         .direct
@@ -1308,14 +1324,14 @@ pub async fn revise(
         effort: choice.effort,
         system,
         prompt: format!(
-            "THE EVIDENCE\n\n{evidence}\n\n{}\n\n{earlier}{}The producer asks: {asked}{writes}",
+            "THE EVIDENCE\n\n{evidence}\n\n{}\n\n{earlier}{}The producer asks: {asked}{writes}{brief}",
             current(script, &format, Words::Ends),
             seen(script, ask.focus)
         ),
         tools: ask
             .tools
             .map(|(token, _)| (Server::ScriptTurn, token.to_owned())),
-        schema: Some(schema()),
+        schema: Some(schema(checks)),
         touched: ask.tools.map(|(_, session)| session.touched()),
         ..Turn::default()
     };
@@ -1357,7 +1373,7 @@ impl FreshInput {
             effort: effort.to_owned(),
             system: self.system.clone(),
             prompt: self.prompt.clone(),
-            schema: Some(schema()),
+            schema: Some(schema(true)),
             ..Turn::default()
         })
     }
@@ -1390,7 +1406,13 @@ pub(super) async fn replay_fresh(
         return Err("Fresh eyes asked to start over instead of reviewing the draft.".to_owned());
     }
     let clips = super::scripting::revision_clips(&script, done.clips)?;
-    super::scripting::apply_revision(&mut script, clips, done.corrections, done.proposals);
+    super::scripting::apply_revision(
+        &mut script,
+        clips,
+        done.corrections,
+        done.proposals,
+        done.blockers,
+    );
     trial.output(&script)?;
     Ok((done.answer, done.cost))
 }
@@ -1413,7 +1435,7 @@ fn fresh_replay_uses_the_same_prompt_and_model() {
     assert_eq!(turn.effort, "medium");
     assert_eq!(turn.system, input.system);
     assert_eq!(turn.prompt, input.prompt);
-    assert_eq!(turn.schema, Some(schema()));
+    assert_eq!(turn.schema, Some(schema(true)));
     assert_eq!(restored.peaks, input.peaks);
     assert_eq!(restored.script, input.script);
 }
@@ -1490,6 +1512,7 @@ fn carried_out(
             start_over: true,
             lesson,
             feedback: Vec::new(),
+            blockers: None,
         });
     }
     let marked = selected(ask.focus);
@@ -1516,6 +1539,7 @@ fn carried_out(
         start_over: false,
         lesson,
         feedback: fixing::feedback_of(plan),
+        blockers: ready::blockers_in(plan, script).ok(),
     })
 }
 

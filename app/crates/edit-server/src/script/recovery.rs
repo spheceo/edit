@@ -5,7 +5,7 @@
 use super::{
     chat, exact,
     jobs::{Job, Outcome, Work},
-    links, reuse,
+    links, ready, reuse,
     scripting::{self, Message, Revision},
     store, style_learn, work,
 };
@@ -273,7 +273,10 @@ fn launch(app: &Arc<App>, id: &str, script: &Value, saved: Kept) -> Result<Value
                     }
                 }
             }
-            Box::pin(saved.task.run(&doing, job, &which, &dir, resumed)).await
+            let done = Box::pin(saved.task.run(&doing, job, &which, &dir, resumed)).await;
+            // Stopped or failed between the draft's save and its final read: the check doesn't stay running.
+            ready::close(&doing, &dir);
+            done
         },
     )
 }

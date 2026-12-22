@@ -98,7 +98,7 @@ bundle: web ffmpeg quickjs firecrawl speech webkit
 ffmpeg:
     #!/usr/bin/env bash
     host="$(rustc -vV | sed -n 's/^host: //p')"
-    scripts/ffmpeg.sh "$host" "target/ffmpeg/$host"
+    scripts/build-slim-ffmpeg.sh "target/ffmpeg/$host"
 
 # edit-webkit, the WebKit effects are drawn in (apps/server/src/webkit_page.ts): the Mac's
 # own (scripts/edit-webkit.swift), or WebKitGTK on Linux (scripts/edit-webkit-linux.c, with

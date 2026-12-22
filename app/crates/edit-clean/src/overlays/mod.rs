@@ -17,7 +17,7 @@ mod patch;
 mod plate;
 mod texture;
 
-use crate::{mask::Rect, Frame};
+use crate::{mask::Rect, Frame, Time};
 pub use logos::Reference;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc};
@@ -134,6 +134,7 @@ pub struct Plan {
 /// All other plans pass each frame straight through.
 pub struct Window {
     size: (usize, usize),
+    start: f64,
     rect: Option<Rect>,
     radius: usize,
     recent: VecDeque<Arc<motion::View>>,
@@ -161,8 +162,10 @@ impl Window {
             return Err("Invalid overlay frame".into());
         }
         if let Some(rect) = self.rect {
-            self.recent
-                .push_back(Arc::new(motion::View::new(&frame, rect)));
+            // On the clock the plan was fitted on, as `repair_selected` puts the frame itself.
+            let mut view = motion::View::new(&frame, rect);
+            view.at = since(self.start, frame.pts).seconds();
+            self.recent.push_back(Arc::new(view));
             if self.recent.len() > 2 * self.radius + 1 {
                 self.recent.pop_front();
             }
@@ -184,6 +187,14 @@ impl Window {
             .cloned()
             .collect();
         Some(Picture { frame, nearby })
+    }
+}
+
+/// A source time on the clock of the window that starts at `start`.
+fn since(start: f64, pts: Time) -> Time {
+    Time {
+        value: ((pts.seconds() - start) * 1_000_000.).round() as i64,
+        scale: 1_000_000,
     }
 }
 
@@ -347,7 +358,9 @@ impl Plan {
         })
     }
 
-    pub fn window(&self, fps: f64) -> Window {
+    /// `start` is the source time the plan's own clock starts at: `Repair::start`, or 0 for a plan
+    /// fitted on the whole excerpt.
+    pub fn window(&self, fps: f64, start: f64) -> Window {
         let rect = self.motion.as_ref().map(|m| m.rect);
         let (w, h) = self.size;
         // Cap the extra full-resolution buffers at 32 MiB even on 4K video.
@@ -359,6 +372,7 @@ impl Plan {
         };
         Window {
             size: self.size,
+            start,
             rect,
             radius,
             recent: VecDeque::new(),
@@ -375,10 +389,7 @@ impl Plan {
         policy: &mut crate::Repair,
     ) -> Result<Frame, String> {
         let source_pts = input.frame.pts;
-        input.frame.pts = crate::Time {
-            value: ((source_pts.seconds() - policy.start()) * 1_000_000.).round() as i64,
-            scale: 1_000_000,
-        };
+        input.frame.pts = since(policy.start(), source_pts);
         self.apply_with(&mut input.frame, &input.nearby, Some(policy))?;
         input.frame.pts = source_pts;
         Ok(input.frame)

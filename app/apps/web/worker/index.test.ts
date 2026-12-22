@@ -380,6 +380,32 @@ describe("Edit's web client", () => {
     expect(send).toHaveBeenCalledTimes(3);
   });
 
+  it("hands on a redirect to a cloud-only export or a YouTube picture, and no other", async () => {
+    const { ask, signIn, send } = await setup();
+    await signIn();
+    const redirect = (location: string, status = 302) => send.mockResolvedValueOnce(new Response(null, { status, headers: { location, "set-cookie": "local=value" } }));
+    for (const location of ["https://account.r2.cloudflarestorage.com/bucket/edit/exports/p/a.mp4?X-Amz-Signature=1", "https://i.ytimg.com/vi/a/hq720.jpg"]) {
+      redirect(location);
+      const answer = await ask(PATH + "/api/projects/p/exports/file?path=a.mp4", { headers: { range: "bytes=0-3" } });
+      expect(answer.status).toBe(302);
+      expect(answer.headers.get("location")).toBe(location);
+      expect(answer.headers.get("cache-control")).toBe("private, no-store");
+      expect(answer.headers.get("referrer-policy")).toBe("no-referrer");
+      expect(answer.headers.get("set-cookie")).toBeNull();
+    }
+    for (const location of [
+      "http://i.ytimg.com/vi/a.jpg", "https://i.ytimg.com.elsewhere.example/a", "https://i.ytimg.com:8443/a", "https://person@i.ytimg.com/a",
+      "https://r2.cloudflarestorage.com.elsewhere.example/a", "/api/projects", "//elsewhere.example/a", "",
+    ]) {
+      redirect(location);
+      expect((await ask(PATH + "/api/projects/p/exports/file?path=a.mp4")).status, location).toBe(502);
+    }
+    redirect("https://i.ytimg.com/vi/a.jpg", 307);
+    expect((await ask(PATH + "/api/projects/p/upload", { method: "POST", body: "a file" })).status).toBe(502);
+    redirect("https://i.ytimg.com/vi/a.jpg");
+    expect((await ask(PATH + "/api/projects/p/upload", { method: "POST", body: "a file" })).status).toBe(502);
+  });
+
   it("lets the browser keep a computer's pictures, and nothing else, until sign-out", async () => {
     const { ask, signIn, send } = await setup();
     await signIn();

@@ -5,7 +5,7 @@ import { motion } from "motion/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { makesVideos, useAccount, workKey, writesScripts } from "../lib/account";
-import { api, type ProjectStatus, type ScriptRow } from "../lib/api";
+import { api, type ProjectStatus, type Readiness, type ScriptRow } from "../lib/api";
 import { shareChip } from "../lib/export-face";
 import { importBadge } from "../lib/import_progress";
 import { cloudApi, type CloudList, type CloudProject, type CloudStatus } from "../lib/cloud";
@@ -281,7 +281,7 @@ export function Home() {
   const withKind = (one: ScriptRow): ScriptRow => {
     const here = localScripts.find((local) => local.id === one.id);
     // Its note: this Mac's copy's when it has one (a note just left here), else the list's.
-    return { ...one, compilation: one.compilation ?? here?.compilation, runFailed: one.runFailed ?? here?.runFailed ?? null, note: here !== undefined ? here.note : one.note };
+    return { ...one, compilation: one.compilation ?? here?.compilation, runFailed: one.runFailed ?? here?.runFailed ?? null, readiness: here?.readiness ?? one.readiness ?? null, note: here !== undefined ? here.note : one.note };
   };
   // An import running (or stopped) on this Mac isn't in the cloud's list until
   // it's in: listed from here meanwhile, so it shows in Importing at once (JJ,
@@ -311,6 +311,7 @@ export function Home() {
     style: null,
     ...("channel" in one && one.channel ? { channel: one.channel } : {}),
     ...("runFailed" in one && one.runFailed ? { runFailed: one.runFailed } : {}),
+    ...("readiness" in one && one.readiness ? { readiness: one.readiness } : {}),
     ...("compilation" in one && one.compilation !== undefined ? { compilation: one.compilation } : {}),
     ...("note" in one && one.note ? { note: one.note } : {}),
   }));
@@ -507,7 +508,10 @@ export function Home() {
   const inExports = !searching && shownWhere === "exports";
   // The open place's stages, steps over its list (empty ones greyed, so the order still reads).
   const shownPlace = searching ? null : placeOf(shownWhere).place;
-  const steps = shownPlace === null ? [] : PLACES.find((one) => one.key === shownPlace)!.stages.map((one) => ({ ...one, count: countOf(`${shownPlace}:${one.key}`) }));
+  const steps = shownPlace === null ? [] : PLACES.find((one) => one.key === shownPlace)!.stages
+    .map((one) => ({ ...one, count: countOf(`${shownPlace}:${one.key}`) }))
+    // Nothing usually needs anyone: that step is there only while something does.
+    .filter((one) => one.key !== "attention" || one.count > 0 || placeOf(shownWhere).stage === "attention");
   const nothingAtAll = projects !== null && items.length === 0 && !ideasAllowed;
   const loading = projects === null;
   const choose = (place: Where) => {
@@ -809,10 +813,16 @@ export type Importing = { word: string; stopped: boolean; percent?: number; step
  * editing, these projects are done editing … a natural progression of our
  * projects here instead of dumping the whole list").
  */
-export type Stage = "toscript" | "scripting" | "ready" | "importing" | "editing" | "review" | "done";
+export type Stage = "toscript" | "scripting" | "attention" | "ready" | "importing" | "editing" | "review" | "done";
 
 export function stageOf(row: Listed, state: ProjectStatus | undefined): Stage {
-  if (row.local === null && row.cloud === null) return row.importing ? "importing" : row.script.built ? "ready" : row.writing ? "scripting" : "toscript";
+  if (row.local === null && row.cloud === null) {
+    if (row.importing) return "importing";
+    // Written, then checked before it's said to be ready (script/ready.rs): until then it's still being written.
+    if (!row.script.built) return row.writing ? "scripting" : "toscript";
+    const checked = row.script.readiness?.state;
+    return checked === "writing" ? "scripting" : checked === "attention" ? "attention" : "ready";
+  }
   if (state === undefined) return "editing";
   if (state.importing !== null) return "importing";
   if (state.approved !== null) return "done";
@@ -1133,6 +1143,7 @@ export type ScriptIssueRow = {
   compilation?: boolean;
   /** Its last Claude run ended without finishing: when, and what it said. */
   runFailed?: { at: number; error: string } | null;
+  readiness?: Readiness | null;
   /** When it was started. */
   createdAt?: number;
   /** Being shared for review on this Mac (it runs on its own), with its steps; and the last share that stopped, why. */
@@ -1576,7 +1587,10 @@ export function ScriptTableRow({ script, where = null, importing, writing, shari
   const mayShare = useGrants().shares && here && script.built && !importing && !writing && sharing === null;
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const failed = script.runFailed ?? null;
+  // What its check left for someone (script/ready.rs); a check still running on another computer says Writing here too.
+  const missing = script.readiness?.state === "attention" ? script.readiness.reasons : null;
+  const working = writing || script.readiness?.state === "writing";
+  const failed = missing === null ? (script.runFailed ?? null) : null;
   // Its ⋯ (and right click), as an edit's: open it, and (when this Mac has it) rename or delete it; Done's too.
   const marked = useDoneRow(doneKey("script", script.id), script.title || "Untitled script");
   // The person's own change from Home: not Changed for them.
@@ -1705,7 +1719,7 @@ export function ScriptTableRow({ script, where = null, importing, writing, shari
           <Status strong={importing.stopped} icon={importing.stopped ? <TriangleAlert size={13} /> : importing.percent !== undefined ? <ProgressRing value={importing.percent / 100} size={13} /> : <Pulse size={13} />} tone={importing.stopped ? "text-warning" : "text-info"} title={importing.step}>
             {importing.word}
           </Status>
-        ) : writing ? (
+        ) : working ? (
           <Status icon={<Pulse size={13} />} tone="text-agent">
             Writing
           </Status>
@@ -1733,7 +1747,11 @@ export function ScriptTableRow({ script, where = null, importing, writing, shari
             {starting ? "Starting…" : script.built ? "Start edit" : "Write script"}
           </button>
         )}
-        {!marked.entry && !importing && !writing && stopped !== null && (
+        {!marked.entry && !importing && !working && missing !== null && missing.length > 0 && (
+          // Why it isn't ready to edit, beneath; Start edit stays, for whoever goes on without it.
+          <span className="basis-full text-[12px] leading-snug text-warning">{missing.join(" ")}</span>
+        )}
+        {!marked.entry && !importing && !working && stopped !== null && (
           // Its share stopped, was cancelled or refused: said beneath in plain words, what happened and what to do (Nov 22).
           <span className="basis-full text-[12px] leading-snug text-muted">
             {(({ where, why }) => [where, why].filter(Boolean).join(" "))(stoppedWords(stopped))}

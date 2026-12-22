@@ -430,6 +430,9 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     if let Some(built) = script.get("builtAt") {
         row.insert("builtAt".to_owned(), built.clone());
     }
+    if let Some(readiness) = super::ready::of(script) {
+        row.insert("readiness".to_owned(), readiness);
+    }
     if text(script, "status") == "error"
         && text(script, "stuckOn") == crate::config::current_build()
     {
@@ -707,7 +710,13 @@ impl Lists {
             let Some(listed) = listed else {
                 continue;
             };
-            rows.push(listed.row);
+            let mut row = listed.row;
+            // As the cloud's list shows it: a check another computer started and never finished isn't still running.
+            let readiness = super::ready::shown(&row, now_ms());
+            if let Some(kept) = row.get_mut("readiness") {
+                *kept = readiness;
+            }
+            rows.push(row);
         }
         if dirty || !index_path(data).exists() {
             self.save_index(data, &names);

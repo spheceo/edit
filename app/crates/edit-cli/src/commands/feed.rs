@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use regex::Regex;
 
-use crate::client::{alive, Client};
+use crate::client::Client;
 use crate::events;
 use crate::flags::Flags;
 use crate::json::J;
-use crate::wait::{came_back, form, ndjson, Unread, VALUED};
+use crate::wait::{came_back, form, ndjson, still_there, Unread, VALUED};
 use crate::words::{duration, js_round, now_ms};
 use crate::{obj, out, Fail, Res};
 
@@ -180,7 +180,7 @@ async fn run_given(client: &Client, args: &[String]) -> Res<()> {
         if !follow {
             return Ok(());
         }
-        if pid.is_some_and(|pid| alive(pid as i32)) {
+        if still_there(client, pid) {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }

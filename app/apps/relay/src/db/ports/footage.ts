@@ -2,7 +2,7 @@ import type { D1Statement } from "../d1";
 import { stringify } from "../cjson";
 import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
-import { CLEANUP_KIND, DAY, INACTIVE_DAYS, baseOf, clearedIds, clearedMedia, due, dueForKeptSource, footageOf, identities, isMasterKey, keptSourcePrefix, lastActive, plan, refetchable, registrySources, type RegistryRow, type SweepProject, type SweepScript, type Unit } from "./footage-plan";
+import { CLEANUP_KIND, DAY, INACTIVE_DAYS, baseOf, clearedIds, clearedMedia, due, dueForKeptSource, footageOf, identities, isMasterKey, keptSourcePrefix, lastActive, plan, refetchable, registrySources, rotated, type RegistryRow, type SweepProject, type SweepScript, type Unit } from "./footage-plan";
 import { docsOf, guard, isStale, retried, v, validate, type Doc } from "./rows";
 import { activityColumns, activityOf, activityValues, idleOwners, referenceStamp, sameActivity, sameReferences } from "./activity";
 import { SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "../../script_names";
@@ -333,18 +333,26 @@ async function run(ctx: PortCtx, scriptShared: { scriptId: string; text: string 
   // unit, even where another project could fetch its own copy. Retry on
   // later passes, including when another unit has already been cleared.
   const saved = new Map(projects.map((project) => [project.projectId, project.updatedAt]));
-  const checks = planned.flatMap((one) => one.units.flatMap((unit) => unit.media.map((media) => ({
-    base: unit.base, source: unit.kind === "local" ? media.origin : media.source,
-    size: media.size, savedAt: saved.get(one.projectId)!,
-    // Whole Drive downloads recorded by hash can be checked byte-for-byte.
-    // An excerpt or a remux has its own bytes, distinct from the source.
-    sha256: unit.kind === "local" && media.origin?.startsWith("drive:") && !media.origin.includes("#")
-      && !isMasterKey(unit.base, media.original) ? /^sha256:([a-f0-9]{64})$/.exec(unit.base)?.[1] : undefined,
-  }))));
+  const named = planned.flatMap((one) => one.units.flatMap((unit) => unit.media.map((media) => {
+    const source = unit.kind === "local" ? media.origin : media.source;
+    // The project keeps its master's size. The source link gives the file it was made from, whose size is on the
+    // kept source's own row; without that row there's nothing to compare Drive's file with.
+    const master = unit.kind === "local" && isMasterKey(unit.base, media.original);
+    const size = master ? input.registry.get(`${unit.base}#source`)?.size : media.size;
+    return {
+      base: unit.base, source, size, savedAt: saved.get(one.projectId)!,
+      unknown: master && size === undefined && source?.startsWith("drive:") === true && !source.includes("#"),
+      // Whole Drive downloads recorded by hash can be checked byte-for-byte.
+      // An excerpt or a remux has its own bytes, distinct from the source.
+      sha256: unit.kind === "local" && media.origin?.startsWith("drive:") && !media.origin.includes("#")
+        && !master ? /^sha256:([a-f0-9]{64})$/.exec(unit.base)?.[1] : undefined,
+    };
+  })));
+  const checks = rotated(named, ({ source }) => baseOf(source ?? ""), found.now);
   const missing = new Set<string>();
   for (let at = 0; at < checks.length; at += BODIES) {
-    await Promise.all(checks.slice(at, at + BODIES).map(async ({ base, source, size, savedAt, sha256 }) => {
-      if (!source || !(await files.canRestore?.(source, source.includes("#") ? undefined : size, savedAt, sha256).catch(() => false))) missing.add(base);
+    await Promise.all(checks.slice(at, at + BODIES).map(async ({ base, source, size, savedAt, sha256, unknown }) => {
+      if (!source || unknown || !(await files.canRestore?.(source, source.includes("#") ? undefined : size, savedAt, sha256).catch(() => false))) missing.add(base);
     }));
   }
   for (const one of planned) one.units = one.units.filter((unit) => !missing.has(unit.base));

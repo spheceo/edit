@@ -4,13 +4,14 @@
 //! requests for smooth/texture. A tracked box uses inverse alpha when possible.
 
 use crate::{
-    mask::{overlaps, Rect},
+    mask::{bottom_censor, overlaps, Rect},
     overlays::{Guide, Options, Region, Target},
+    remove::smooth::History,
     Detection, Frame, Kind, Method, RemoveOptions, RemovePlan, SmoothOptions, SmoothRemover, Time,
     TrackedMark,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 /// A hand box: (start, end, box).
 type HandBox = (f64, f64, Rect);
@@ -87,7 +88,6 @@ enum Owner {
 }
 
 /// One window of a source. The caller passes source timestamps to repair_selected.
-#[derive(Clone)]
 pub struct Repair<'a> {
     start: f64,
     selected: &'a [Detection],
@@ -95,14 +95,130 @@ pub struct Repair<'a> {
     tracked: &'a [Option<Arc<TrackedMark>>],
     owners: Vec<Owner>,
     explicit: Vec<Fill>,
+    turns: Turns,
     smooth: SmoothOptions,
     pub stats: PipelineStats,
 }
 
-#[derive(Clone)]
 struct Fill {
     index: usize,
     current: Option<(Method, SmoothRemover)>,
+}
+
+/// The fills' histories, in the order of `Repair::explicit`. Each frame takes them all from the
+/// frame before and hands them to the next, so a fill is steadied by its real neighbour however
+/// many threads the frames are shared between. A thread that stops drops its end, which ends the
+/// next one's wait.
+struct Turns {
+    before: mpsc::Receiver<Turn>,
+    after: mpsc::Sender<Turn>,
+}
+
+/// A fill's history, and the method that made it.
+type Turn = (Option<Method>, History);
+
+impl Turns {
+    /// One pair of ends per thread in a ring, with a blank history for each fill at `first`.
+    fn ring(threads: usize, first: usize, fills: usize) -> Vec<Self> {
+        let (mut after, mut before): (Vec<_>, Vec<_>) =
+            (0..threads.max(1)).map(|_| mpsc::channel()).unzip();
+        if let Some(start) = after.get(first % threads.max(1)) {
+            for _ in 0..fills {
+                let _ = start.send(Turn::default());
+            }
+        }
+        after.rotate_left(1);
+        before
+            .drain(..)
+            .zip(after)
+            .map(|(before, after)| Self { before, after })
+            .collect()
+    }
+
+    fn take(&self) -> Option<Turn> {
+        self.before.recv().ok()
+    }
+
+    /// This frame leaves a fill's history as it was.
+    fn pass(&self) -> Result<(), &'static str> {
+        self.hand_on(self.take().ok_or("Overlay worker stopped")?);
+        Ok(())
+    }
+
+    /// Nobody waits for a turn after the last frame.
+    fn hand_on(&self, turn: Turn) {
+        let _ = self.after.send(turn);
+    }
+}
+
+/// A censor bar burned into the bottom of the source, under a hand-drawn box that reaches there.
+enum Censor {
+    /// The box follows the bar: filling it would repaint only a strip of scene around the bar.
+    Boxed,
+    /// The box runs across part of the bar, which is put back after the fill.
+    Crossed(Pixels),
+}
+
+/// The bar is part of the footage, not an overlay: it hides something, and a fill over it would
+/// smear the scene into it.
+fn censor(f: &Frame, remover: &SmoothRemover, time: f64) -> Option<Censor> {
+    let boxes: Vec<Rect> = remover
+        .active_regions(f.w, f.h, time)
+        .into_iter()
+        .map(|(rect, _)| rect)
+        .filter(|rect| rect.3 == f.h)
+        .collect();
+    if boxes.is_empty() {
+        return None;
+    }
+    let bar = bottom_censor(f)?;
+    let follows = |b: &Rect| {
+        let shared = bar.2.min(b.2).saturating_sub(bar.0.max(b.0));
+        shared * 3 >= (bar.2 - bar.0).max(b.2 - b.0) * 2
+    };
+    Some(if boxes.iter().any(follows) {
+        Censor::Boxed
+    } else {
+        Censor::Crossed(Pixels::of(f, bar))
+    })
+}
+
+/// A copy of what a rect on whole chroma pixels holds.
+struct Pixels {
+    rect: Rect,
+    y: Vec<u8>,
+    uv: Vec<u8>,
+}
+
+impl Pixels {
+    fn rows((l, t, r, b): Rect, w: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+        (t..b).map(move |y| y * w + l..y * w + r)
+    }
+    fn of(f: &Frame, rect: Rect) -> Self {
+        let (l, t, r, b) = rect;
+        let copy = |plane: &[u8], rect| {
+            Self::rows(rect, f.w)
+                .flat_map(|row| plane[row].iter().copied())
+                .collect()
+        };
+        Self {
+            rect,
+            y: copy(&f.y, rect),
+            uv: copy(&f.uv, (l, t / 2, r, b / 2)),
+        }
+    }
+    fn restore(self, f: &mut Frame) {
+        let (l, t, r, b) = self.rect;
+        let w = f.w;
+        for (plane, rect, saved) in [
+            (&mut f.y, self.rect, &self.y),
+            (&mut f.uv, (l, t / 2, r, b / 2), &self.uv),
+        ] {
+            for (row, before) in Self::rows(rect, w).zip(saved.chunks_exact(r - l)) {
+                plane[row].copy_from_slice(before);
+            }
+        }
+    }
 }
 
 /// Bind the clipped guide list to its source IDs, independent of the order
@@ -152,6 +268,26 @@ impl Searches {
             }
         }
         out
+    }
+
+    /// Everything these searches put into the picture, in one line.
+    pub fn key(&self, selected: &[Detection]) -> String {
+        self.options
+            .guides
+            .iter()
+            .zip(&self.owners)
+            .map(|(g, owner)| {
+                let owner = match owner {
+                    Owner::Detection(i) => selected.get(*i).map_or("", |d| &d.id).to_owned(),
+                    Owner::Guide(i) => i.to_string(),
+                    Owner::Timestamp | Owner::Skip => String::new(),
+                };
+                let place = g.bounds.map(f64::to_bits);
+                let (start, end) = (g.start.to_bits(), g.end.to_bits());
+                format!("{:?}/{owner}:{place:?}@{start}-{end}", g.kind)
+            })
+            .collect::<Vec<_>>()
+            .join(";")
     }
 }
 
@@ -205,7 +341,7 @@ impl<'a> Repair<'a> {
                     .map_or(Owner::Skip, Owner::Detection)
             })
             .collect();
-        let explicit = selected
+        let explicit: Vec<_> = selected
             .iter()
             .enumerate()
             .filter(|(index, d)| {
@@ -224,13 +360,40 @@ impl<'a> Repair<'a> {
             methods,
             tracked,
             owners,
+            turns: Turns::ring(1, 0, explicit.len()).remove(0),
             explicit,
             smooth,
             stats: PipelineStats::default(),
         }
     }
 
-    pub(crate) fn start(&self) -> f64 {
+    /// The same repair for `threads` threads that take frames in turn, `first` being the one given
+    /// the first frame to repair. Every frame after it must go through its thread's repair.
+    pub fn split(&self, threads: usize, first: usize) -> Vec<Self> {
+        Turns::ring(threads, first, self.explicit.len())
+            .into_iter()
+            .map(|turns| Self {
+                start: self.start,
+                selected: self.selected,
+                methods: self.methods,
+                tracked: self.tracked,
+                owners: self.owners.clone(),
+                explicit: self
+                    .explicit
+                    .iter()
+                    .map(|fill| Fill {
+                        index: fill.index,
+                        current: None,
+                    })
+                    .collect(),
+                turns,
+                smooth: self.smooth,
+                stats: PipelineStats::default(),
+            })
+            .collect()
+    }
+
+    pub fn start(&self) -> f64 {
         self.start
     }
 
@@ -265,48 +428,20 @@ impl<'a> Repair<'a> {
         !self.explicit.is_empty()
     }
 
-    pub(crate) fn explicit(&mut self, f: &mut Frame) {
+    pub(crate) fn explicit(&mut self, f: &mut Frame) -> Result<(), String> {
         let pts = f.pts;
         let time = self.start + pts.seconds();
         f.pts = Time {
             value: (time * 1_000_000.).round() as i64,
             scale: 1_000_000,
         };
-        for fill in &mut self.explicit {
-            let i = fill.index;
-            let d = &self.selected[i];
-            let active = d.spans.iter().find(|s| s.start <= time && time < s.end);
-            if !d.spans.is_empty() && active.is_none() {
+        for k in 0..self.explicit.len() {
+            let Some(method) = self.explicit_fill(k, f, time) else {
+                self.turns.pass()?;
                 continue;
-            }
-            let mut method = self.methods.method_at(i, d, time);
-            if method == Method::Keep {
-                self.stats.kept += 1;
-                continue;
-            }
-            if matches!(method, Method::Math | Method::Auto) {
-                if !d.manual {
-                    continue;
-                }
-                if let Some(mark) = self
-                    .tracked
-                    .get(i)
-                    .and_then(Option::as_ref)
-                    .filter(|m| m.confident)
-                {
-                    if mark.apply(f, active.map_or(d.bbox, |s| s.bbox)) {
-                        self.stats.record(&d.id, Method::Math);
-                    }
-                    continue;
-                }
-                // Auto on a hand-drawn fill box allows filling an opaque
-                // object. A track or a math-only request never does.
-                if method == Method::Math {
-                    self.stats.kept += 1;
-                    continue;
-                }
-                method = Method::Smooth;
-            }
+            };
+            let fill = &mut self.explicit[k];
+            let d = &self.selected[fill.index];
             if fill.current.as_ref().is_none_or(|(m, _)| *m != method) {
                 let make = if method == Method::Texture {
                     SmoothRemover::fit_textured
@@ -315,12 +450,78 @@ impl<'a> Repair<'a> {
                 };
                 fill.current = make((f.w, f.h), &[d], self.smooth).map(|remover| (method, remover));
             }
-            if let Some((_, remover)) = &mut fill.current {
-                remover.apply(f);
-                self.stats.record(&d.id, method);
+            let Some((_, remover)) = &fill.current else {
+                self.turns.pass()?;
+                continue;
+            };
+            let bar = if d.manual {
+                censor(f, remover, time)
+            } else {
+                None
+            };
+            if let Some(Censor::Boxed) = bar {
+                self.stats.kept += 1;
+                self.turns.pass()?;
+                continue;
             }
+            let after = remover
+                .apply_after(f, || {
+                    let (made_by, history) = self.turns.take()?;
+                    Some(if made_by == Some(method) {
+                        history
+                    } else {
+                        History::default()
+                    })
+                })
+                .ok_or("Overlay worker stopped")?;
+            self.turns.hand_on((Some(method), after));
+            if let Some(Censor::Crossed(pixels)) = bar {
+                pixels.restore(f);
+            }
+            self.stats.record(&d.id, method);
         }
         f.pts = pts;
+        Ok(())
+    }
+
+    /// The fill this frame needs from the `k`th explicit box. `None` when its time isn't now, it is
+    /// kept, or its tracked mark takes care of it.
+    fn explicit_fill(&mut self, k: usize, f: &mut Frame, time: f64) -> Option<Method> {
+        let i = self.explicit[k].index;
+        let d = &self.selected[i];
+        let active = d.spans.iter().find(|s| s.start <= time && time < s.end);
+        if !d.spans.is_empty() && active.is_none() {
+            return None;
+        }
+        let method = self.methods.method_at(i, d, time);
+        if method == Method::Keep {
+            self.stats.kept += 1;
+            return None;
+        }
+        if !matches!(method, Method::Math | Method::Auto) {
+            return Some(method);
+        }
+        if !d.manual {
+            return None;
+        }
+        if let Some(mark) = self
+            .tracked
+            .get(i)
+            .and_then(Option::as_ref)
+            .filter(|m| m.confident)
+        {
+            if mark.apply(f, active.map_or(d.bbox, |s| s.bbox)) {
+                self.stats.record(&d.id, Method::Math);
+            }
+            return None;
+        }
+        // Auto on a hand-drawn fill box allows filling an opaque
+        // object. A track or a math-only request never does.
+        if method == Method::Math {
+            self.stats.kept += 1;
+            return None;
+        }
+        Some(Method::Smooth)
     }
 
     /// Learn the moving see-through marks under hand boxes once for a video (#80): boxes of
@@ -361,9 +562,11 @@ impl<'a> Repair<'a> {
             }
             let d = d.at_size(frame_size);
             let own = d.spans[0];
-            let wanted =
-                plan.method_at(idx, &d, (own.start + own.end.min(own.start + 3600.0)) * 0.5);
-            if !matches!(wanted, Method::Math | Method::Auto) {
+            let wanted = plan
+                .methods_over(idx, &d, own.start, own.end.min(own.start + 3600.0))
+                .iter()
+                .any(|(_, _, method)| matches!(method, Method::Math | Method::Auto));
+            if !wanted {
                 continue;
             }
             // Its own boxes, not the overlapping ones `share_overlaps` lent it. A detected

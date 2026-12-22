@@ -885,6 +885,42 @@ async fn a_batch_runs_calls_in_order_with_references() {
 // ── Looking, exporting and waiting ──
 
 #[tokio::test]
+async fn only_the_commands_tools_have_a_project_route() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Remote").await;
+    let ask = |name: &str, args: Value| {
+        let path = format!("/api/projects/{id}/tools/{name}");
+        let client = &client;
+        async move { post(client, &path, &args, None).await }
+    };
+    // The same answer /mcp gives, without its envelope.
+    for (name, args) in [
+        ("render_frame", json!({ "frame": "x" })),
+        ("feedback_done", json!({ "note": "n1", "summary": "cut" })),
+        ("feedback_unfixed", json!({ "note": "n1", "reason": "no" })),
+        ("feedback_answer", json!({ "note": "n1", "answer": "yes" })),
+    ] {
+        let answer = ask(name, args.clone()).await;
+        assert_eq!(answer.status, 200, "{name}: {}", answer.text());
+        let (failed, said) = tool(&client, &id, name, args).await;
+        let result = answer.json();
+        assert_eq!(result["isError"], failed, "{name}");
+        // `tool` gives the words alone, joined; a picture comes before them.
+        let words: Vec<&str> = result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|one| one["text"].as_str())
+            .collect();
+        assert_eq!(words.join("\n"), said, "{name}");
+    }
+    for name in ["export", "delete_clips", "remember", "get_project"] {
+        assert_eq!(ask(name, json!({})).await.status, 404, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn render_frame_still_frame_export_and_wait() {
     let home = Home::new();
     let client = Client::open(&home);

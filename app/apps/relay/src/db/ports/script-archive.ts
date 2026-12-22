@@ -1,3 +1,4 @@
+import { rotated } from "./footage-plan";
 import { activityColumns, activityOf, activityValues, sameActivity } from "./activity";
 import type { D1, D1Result, D1Statement } from "../d1";
 import type { Port, PortCtx } from "../port-kit";
@@ -251,7 +252,8 @@ export async function archiveScripts(given: PortCtx, on = SCRIPT_ARCHIVE.on, kno
     count(waiting, why);
     keep.push({ scriptId: one.script.scriptId, changedAt: one.script.changedAt, why });
   };
-  for (const one of candidates) {
+  // Every script's sources share one run's checks (recovery_sources.ts), so a long list starts further on each day.
+  for (const one of rotated(candidates, ({ script }) => script.scriptId, now, ARCHIVES)) {
     const before = remembered.get(one.script.scriptId);
     if (before !== undefined && before.changedAt === one.script.changedAt) {
       recalled += 1;

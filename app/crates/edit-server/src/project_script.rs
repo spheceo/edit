@@ -895,10 +895,7 @@ async fn apply_doc(
             ),
         }
     }
-    let (_, (mut report, touched, footage)) = app.store.update(id, "agent", |project| {
-        if project.script != original.script {
-            return Err("The script changed while pulling the Doc. Pull it again.".into());
-        }
+    let revise = |project: &mut Project| {
         let mut touched = HashSet::new();
         let mut footage = Vec::new();
         for block in was {
@@ -931,7 +928,7 @@ async fn apply_doc(
         }
         let report = compare(project, now);
         if let Some(script) = project.script.as_mut() {
-            for (i, j) in pairs {
+            for &(i, j) in &pairs {
                 let (Some(old), Some(new)) = (was.get(i), now.get(j)) else {
                     continue;
                 };
@@ -973,15 +970,28 @@ async fn apply_doc(
                 touched.extend(clip.iter().cloned());
             }
         }
-        Ok((report, touched, footage))
+        (report, touched, footage)
+    };
+    // The words of the new ranges come first, on a copy: transcribing takes a while, and the new times and the cuts
+    // they make are one save. Saved apart, a cut that couldn't be made left the script saying the shot was shorter
+    // and the timeline with the old one, and pulling again found nothing to change (Dec 21).
+    let mut ahead = (*app.store.get(id).ok_or("no such project")?.project).clone();
+    let (_, touched, _) = revise(&mut ahead);
+    let heard = crate::script_import::hear(app, &ahead, Some(&touched)).await;
+    let (_, report) = app.store.update(id, "agent", |project| {
+        if project.script != original.script {
+            return Err("The script changed while pulling the Doc. Pull it again.".into());
+        }
+        let (mut report, touched, footage) = revise(project);
+        if !footage.is_empty() {
+            crate::script::store::object(&mut report).insert("footage".into(), json!(footage));
+        }
+        if !touched.is_empty() {
+            let recut = crate::script_import::recut(project, &heard, Some(&touched));
+            crate::script::store::object(&mut report).insert("recut".into(), json!(recut));
+        }
+        Ok(report)
     })?;
-    if !footage.is_empty() {
-        crate::script::store::object(&mut report).insert("footage".into(), json!(footage));
-    }
-    if !touched.is_empty() {
-        let recut = crate::script_import::realign_ranges(app, id, Some(&touched)).await?;
-        crate::script::store::object(&mut report).insert("recut".into(), json!(recut));
-    }
     Ok(report)
 }
 
@@ -1105,6 +1115,69 @@ mod tests {
             updated.clip("next").unwrap().duration,
             live.project.clip("next").unwrap().duration
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_doc_cut_that_cant_be_made_is_still_there_to_pull_again() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let live = app
+            .store
+            .create_as(
+                "Doc edit",
+                edit_core::Style::Bodycam,
+                Default::default(),
+                true,
+            )
+            .unwrap();
+        let id = &live.project.id;
+        let (live, ()) = app.store.update(id, "agent", |project| {
+            project.media = serde_json::from_value(json!([
+                {"id":"m","name":"Source","path":"source.mp4","kind":"video","duration":100}
+            ])).unwrap();
+            project.settings.fps = 30;
+            // Cut to its first second, the shot pulls the second title back onto the first.
+            project.clips = serde_json::from_value(json!([
+                {"type":"video","media":"m","id":"picture","track":"v1","start":0,"duration":60,"source_in":10},
+                {"type":"text","text":"One","id":"one","track":"v2","start":10,"duration":10},
+                {"type":"text","text":"Two","id":"two","track":"v2","start":40,"duration":10}
+            ])).unwrap();
+            project.script = Some(edit_core::Script {
+                source: None,
+                blocks: serde_json::from_value(json!([
+                    {"kind":"footage","file":"f","url":"url","label":"first","start":10,"end":12,"clip":"picture","media":"m"}
+                ])).unwrap(),
+            });
+            Ok(())
+        }).unwrap();
+        let mut revised = live.project.script.as_ref().unwrap().blocks.clone();
+        if let Some(ScriptBlock::Footage { end, .. }) = revised.first_mut() {
+            *end = 11.0;
+        }
+        let why = apply_doc(&app, id, &live.project, &revised)
+            .await
+            .unwrap_err();
+        assert!(why.contains("overlap"), "{why}");
+        // Nothing of it was saved, so the Doc still differs and the next pull tries the same cut.
+        let kept = app.store.get(id).unwrap().project;
+        assert_eq!(kept.script, live.project.script);
+        assert_eq!(kept.clip("picture").unwrap().duration, 60);
+        app.store
+            .update(id, "user", |project| {
+                project.clips.retain(|clip| clip.id != "one");
+                Ok(())
+            })
+            .unwrap();
+        let now = app.store.get(id).unwrap().project;
+        let report = apply_doc(&app, id, &now, &revised).await.unwrap();
+        assert_eq!(
+            report.get("recut").and_then(Value::as_array).unwrap().len(),
+            1
+        );
+        let updated = app.store.get(id).unwrap().project;
+        assert_eq!(updated.clip("picture").unwrap().duration, 30);
+        assert_eq!(updated.clip("two").unwrap().start, 10);
     }
 
     #[test]

@@ -753,7 +753,7 @@ fn case_sections(description: &str) -> Vec<(Option<u32>, String)> {
 }
 
 /// Cases in the description lead; supported sources elsewhere supplement them.
-pub fn card_links(description: &str, more: &[String]) -> Vec<Link> {
+fn card_sections(description: &str, more: &[String]) -> Vec<(Option<u32>, String)> {
     let mut sections = case_sections(description);
     let excluded: Vec<String> = more
         .iter()
@@ -799,6 +799,83 @@ pub fn card_links(description: &str, more: &[String]) -> Vec<Link> {
             }
         }
     }
+    sections
+}
+
+/// The cases a card numbers and gives no link for, as it titles them ("Case 3: the park"), so a compilation missing one
+/// is known before its footage comes in (ready.rs). Links outside the cases, or after the whole list of them, are for
+/// the cases without their own, whichever: only as many as they fall short are missing.
+pub fn unlinked_cases(description: &str, more: &[String]) -> Vec<String> {
+    let sections = card_sections(description, more);
+    let mut loose = 0;
+    // Each case once: its number, its title, how many links it has, and whether it says it's reused (which needs none).
+    let mut cases: Vec<(u32, String, usize, bool)> = Vec::new();
+    for (number, body) in &sections {
+        let links = links_in(body).len();
+        let Some(number) = *number else {
+            loose += links;
+            continue;
+        };
+        let reused = says_reuse(body);
+        if let Some(known) = cases.iter_mut().find(|known| known.0 == number) {
+            known.2 += links;
+            known.3 |= reused;
+        } else {
+            let title = body.lines().next().unwrap_or("");
+            let title = clip(lead_word(title).trim_matches(['*', '_', ':', ' ']), 180);
+            cases.push((number, title, links, reused));
+        }
+    }
+    // All of them listed first, then the links: the last one's are everyone's, unless its own line has one.
+    let numbered = sections.iter().rev().find(|(number, _)| number.is_some());
+    let listed_first = numbered.is_some_and(|(_, body)| {
+        !body
+            .lines()
+            .any(|row| case_line(row) && (!links_in(row).is_empty() || says_reuse(row)))
+    });
+    if let Some(((last, _, links, reused), others)) = cases.split_last_mut() {
+        let its_own = sections
+            .iter()
+            .filter(|(number, _)| *number == Some(*last))
+            .count()
+            == 1;
+        if listed_first && its_own && !others.is_empty() && others.iter().all(|one| one.2 == 0) {
+            if *links > 0 {
+                *reused = false;
+            }
+            loose += std::mem::take(links);
+        }
+    }
+    let without: Vec<String> = cases
+        .into_iter()
+        .filter(|(_, _, links, reused)| *links == 0 && !reused)
+        .map(|(_, title, _, _)| title)
+        .collect();
+    let short = without.len().saturating_sub(loose);
+    if short == without.len() {
+        return without;
+    }
+    let Some((last, first)) = without.split_last() else {
+        return Vec::new();
+    };
+    let which = format!("{} and {last}", first.join(", "));
+    (0..short)
+        .map(|at| format!("{} of {which}", if at == 0 { "One" } else { "Another" }))
+        .collect()
+}
+
+/// `unlinked_cases` of a paste, every link of which is imported wherever it stands.
+pub fn unlinked_in(lines: &[String]) -> Vec<String> {
+    let outside: Vec<String> = lines
+        .iter()
+        .filter(|line| !case_line(line))
+        .cloned()
+        .collect();
+    unlinked_cases(&lines.join("\n"), &outside)
+}
+
+pub fn card_links(description: &str, more: &[String]) -> Vec<Link> {
+    let sections = card_sections(description, more);
     let all: Vec<Link> = sections
         .iter()
         .flat_map(|(_, body)| links_in(body))
@@ -1042,6 +1119,10 @@ pub fn pasted_card(
         "lines".to_owned(),
         json!(links.iter().map(line).collect::<Vec<_>>()),
     );
+    card.insert(
+        "unlinked".to_owned(),
+        json!(unlinked_cases(&text(value.get("desc")), &more)),
+    );
     card.insert("videos".to_owned(), json!(videos));
     card.insert("reuses".to_owned(), json!(links.len() - videos));
     if videos == 1 {
@@ -1203,6 +1284,95 @@ fn trello_stages_follow_board_names_and_prefer_review() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_case_a_card_numbers_without_a_link_is_named() {
+        let desc = "Case 1:\nhttps://youtu.be/aaaaaaaaaaa\n**Case 2: The park**\nBodycam, asked for on Nov 3\nCase 3 - Reuse from the last one\nCase 4: https://youtu.be/bbbbbbbbbbb";
+        assert_eq!(unlinked_cases(desc, &[]), ["Case 2: The park"]);
+        // Its link can be on an attachment that names it, or anywhere else on the card.
+        let named = ["Case 2 https://youtu.be/ccccccccccc".to_owned()];
+        assert!(unlinked_cases(desc, &named).is_empty());
+        let loose = ["https://youtu.be/ccccccccccc".to_owned()];
+        assert!(unlinked_cases(desc, &loose).is_empty());
+        assert!(unlinked_cases("Notes only", &[]).is_empty());
+        // The cases listed first, then their links: as many as there are links are in, whichever they are.
+        let listed = "Case 1: The arrest\nCase 2: The park\nCase 3: The diner\nhttps://youtu.be/aaaaaaaaaaa\nhttps://youtu.be/bbbbbbbbbbb";
+        assert_eq!(
+            unlinked_cases(listed, &[]),
+            ["One of Case 1: The arrest, Case 2: The park and Case 3: The diner"]
+        );
+        assert!(unlinked_cases(listed, &loose).is_empty());
+        // "Reuse" in a note after the list is no link.
+        let noted = listed.replace("The diner\n", "The diner\nNotes: we reuse the B-roll\n");
+        assert_eq!(unlinked_cases(&noted, &[]).len(), 1);
+        // The last one's own line has its link: it's the others that have none.
+        let own = "Case 1: The arrest\nCase 2: The park https://youtu.be/aaaaaaaaaaa";
+        assert_eq!(unlinked_cases(own, &[]), ["Case 1: The arrest"]);
+    }
+
+    #[test]
+    fn the_cases_a_paste_names_without_a_link() {
+        const A: &str = "https://youtu.be/aaaaaaaaaaa";
+        const B: &str = "https://youtu.be/bbbbbbbbbbb";
+        const C: &str = "https://youtu.be/ccccccccccc";
+        let read = |rows: &[&str]| {
+            unlinked_in(&rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>())
+        };
+        let none: [&str; 0] = [];
+        let (one, two, three) = (
+            "Case 1: The arrest",
+            "Case 2: The park",
+            "Case 3: The diner",
+        );
+        let which = |how: &str| format!("{how} of {one}, {two} and {three}");
+        // A case's link is on its line or below it, up to the next case.
+        assert_eq!(read(&[one, A, two, "Notes on it", B]), none);
+        assert_eq!(
+            read(&[&format!("{one} {A}"), two, &format!("{three} {B}")]),
+            [two]
+        );
+        assert_eq!(read(&[one, A, two]), [two]);
+        assert_eq!(read(&[one, &format!("{two} {A}")]), [one]);
+        assert_eq!(read(&["Case 1", "Case 2", one, A, two, B]), none);
+        assert_eq!(read(&["Case 4: The diner"]), ["Case 4: The diner"]);
+        assert_eq!(read(&[A, B]), none);
+        // Links outside the cases are any of theirs: only as many as they fall short are missing.
+        assert_eq!(read(&[one, two, A, B]), none);
+        assert_eq!(read(&[A, B, one]), none);
+        assert_eq!(read(&[one, two, three, A, B]), [which("One")]);
+        assert_eq!(
+            read(&[one, two, three, A]),
+            [which("One"), which("Another")]
+        );
+        assert_eq!(
+            read(&[A, one, two, three]),
+            [which("One"), which("Another")]
+        );
+        assert_eq!(read(&[one, two, three, &format!("{A} {B}"), C]), none);
+        // A reused case needs no link, nor does one with its earlier script's Doc; the word in a note is only a word.
+        assert_eq!(read(&[one, A, two, "Reuse this one"]), none);
+        assert_eq!(
+            read(&[
+                &format!("{one} {A}"),
+                &format!(
+                    "{two} https://docs.google.com/document/d/abcdefghijklmnopqrstuvwxyz/edit"
+                )
+            ]),
+            none
+        );
+        assert_eq!(
+            read(&[one, two, "Case 3 - Reuse: The diner", A, B]),
+            [one, two]
+        );
+        assert_eq!(
+            read(&[one, two, three, "Notes: we reuse the B-roll", A, B]),
+            [which("One")]
+        );
+        assert_eq!(
+            read(&["We reuse the B-roll", one, two, three, A, B]),
+            [which("One")]
+        );
+    }
 
     #[test]
     fn a_compilation_card_reads_its_cases_and_reuses() {

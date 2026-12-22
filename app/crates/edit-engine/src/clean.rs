@@ -410,6 +410,47 @@ fn expand_track_seed_regions(
     Ok(())
 }
 
+/// A hand box with no times is on for the whole video. Say so where any of it is filled by `math`,
+/// which has to find the mark first: with no span it was never looked for, so nothing was cleaned
+/// and nothing said so. Opaque fills need no search and keep the box as drawn.
+fn time_math_boxes(selected: &mut [Detection], plan: &RemovePlan, duration: f64) {
+    for (i, d) in selected.iter_mut().enumerate() {
+        let math = d.manual
+            && d.spans.is_empty()
+            && plan
+                .methods_over(i, d, 0., duration)
+                .iter()
+                .any(|(_, _, method)| *method == edit_clean::Method::Math);
+        if math {
+            d.spans.push(edit_clean::Span {
+                opaque: false,
+                start: 0.,
+                end: duration,
+                bbox: d.bbox,
+            });
+        }
+    }
+}
+
+/// What detection searches for to clean frames `start..end`, for the chunk's cache key. A window is
+/// fitted on more than the chunk's own frames, so this takes in a guide just outside them.
+fn search_keys(
+    prepared: &Prepared,
+    options: &RemoveOptions,
+    selected: &[Detection],
+    start: usize,
+    end: usize,
+) -> Vec<String> {
+    let mut keys = vec![];
+    let mut at = start;
+    while at < end {
+        let section = prepared.section(at);
+        keys.push(Searches::new(options, selected, section.offset, section.end).key(selected));
+        at = section.last.max(at + 1);
+    }
+    keys
+}
+
 /// Hand-tracked regions need independent samples. Automatically followed
 /// marks already have a fitted moving mask in each analysis window.
 fn moving_mark_sample_times(selected: &[Detection], plan: &RemovePlan, duration: f64) -> Vec<f64> {
@@ -418,29 +459,24 @@ fn moving_mark_sample_times(selected: &[Detection], plan: &RemovePlan, duration:
         if !d.manual {
             continue;
         }
+        // A whole-video manual box can have an open end. Clip it first,
+        // otherwise every sample is infinite.
         let spans: Vec<edit_clean::Span> = d
             .spans
             .iter()
-            .filter(|s| {
-                matches!(
-                    plan.method_at(i, d, (s.start + s.end.min(duration)) * 0.5),
-                    edit_clean::Method::Auto | edit_clean::Method::Math
-                )
+            .filter(|s| s.start < duration)
+            .flat_map(|s| {
+                plan.methods_over(i, d, s.start, s.end.min(duration))
+                    .into_iter()
+                    .filter(|(_, _, method)| {
+                        matches!(method, edit_clean::Method::Auto | edit_clean::Method::Math)
+                    })
+                    .map(|(start, end, _)| edit_clean::Span { start, end, ..*s })
             })
-            .cloned()
             .collect();
         if spans.is_empty() {
             continue;
         }
-        // A whole-video manual box can have an open end. Clip it before
-        // calculating the midpoint, otherwise every sample is infinite.
-        let spans: Vec<_> = spans
-            .into_iter()
-            .filter_map(|mut span| {
-                span.end = span.end.min(duration);
-                (span.start < span.end).then_some(span)
-            })
-            .collect();
         times.extend(active_span_sample_times(&spans, STATIC_SAMPLES / 2));
     }
     times.retain(|t| *t >= 0.0 && *t < duration);
@@ -631,9 +667,11 @@ fn clean_video_with_encoder(
     }
     .validate_source(duration)?;
     expand_track_seed_regions(&req.input, &mut options, (src_w, src_h), fps, duration)?;
-    let (selected, plan) = options
+    let (mut selected, plan) = options
         .resolve(&detections, (w, h))
         .map_err(|e| e.to_string())?;
+    time_math_boxes(&mut selected, &plan, duration);
+    let selected = selected;
 
     std::fs::create_dir_all(&req.work_dir)
         .map_err(|e| format!("create work dir {}: {e}", req.work_dir.display()))?;
@@ -696,27 +734,16 @@ fn clean_video_with_encoder(
                     from - USED_MARGIN_SECONDS < c_end && to + USED_MARGIN_SECONDS > c_start
                 })
             });
-            let hints: Vec<_> = options
-                .guides
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| g.start < c_end && g.end > c_start)
-                .map(|(index, g)| {
-                    (
-                        index,
-                        g.kind as u8,
-                        g.start.to_bits(),
-                        g.end.to_bits(),
-                        g.bounds.map(f64::to_bits),
-                    )
-                })
-                .collect();
-            let has_work = plan.chunk_has_work(&selected, c_start, c_end)
-                || options.remove_timestamp
-                || !hints.is_empty();
+            let hinted = options.remove_timestamp
+                || options
+                    .guides
+                    .iter()
+                    .any(|g| g.start < c_end && g.end > c_start);
+            let has_work = hinted || plan.chunk_has_work(&selected, c_start, c_end);
+            let searches = search_keys(prepared, &options, &selected, f_start, f_end);
             let path_for = |work: bool| {
                 let key = hash_hex(&(
-                    "clean-v3",
+                    "clean-v4",
                     &source_key,
                     ci,
                     f_start,
@@ -726,7 +753,7 @@ fn clean_video_with_encoder(
                     enc_profile.profile_name(),
                     work,
                     if work { &chunk_fp } else { "" },
-                    work.then_some((&hints, options.remove_timestamp)),
+                    work.then_some((&searches, options.remove_timestamp)),
                 ));
                 req.work_dir
                     .join(format!("{}{ci:04}-{key}.mp4", chunk_prefix()))
@@ -745,7 +772,7 @@ fn clean_video_with_encoder(
             };
             // Guided cache hits must prove at least one requested frame
             // actually matched. Never turn a failed guide into success on retry.
-            let guided = has_work && (options.remove_timestamp || !hints.is_empty());
+            let guided = has_work && hinted;
             let cached = valid_chunk(&chunk_path, f_end - f_start)
                 && (!guided || matches_in(&chunk_path).is_some());
             PlannedChunk {
@@ -806,11 +833,15 @@ fn clean_video_with_encoder(
             let required = d.spans.iter().any(|s| {
                 let end = s.end.min(duration);
                 s.start < end
-                    && plan.method_at(i, d, (s.start + end) * 0.5) == edit_clean::Method::Math
-                    && req
-                        .used
-                        .as_ref()
-                        .is_none_or(|ranges| ranges.iter().any(|[a, b]| s.start < *b && end > *a))
+                    && plan
+                        .methods_over(i, d, s.start, end)
+                        .iter()
+                        .any(|(start, end, method)| {
+                            *method == edit_clean::Method::Math
+                                && req.used.as_ref().is_none_or(|ranges| {
+                                    ranges.iter().any(|[a, b]| start < b && end > a)
+                                })
+                        })
             });
             if required {
                 return Err(format!("Could not verify the moving or hand-boxed mark {}. Use a tighter timed guide. The timeline is unchanged for this source.",d.id));
@@ -2232,6 +2263,89 @@ mod tests {
             used: None,
             source_id: source_id.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn a_math_box_with_no_times_is_looked_for_like_one_drawn_for_the_whole_video() {
+        let dir = std::env::temp_dir().join(format!("edit-clean-untimed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("source.mp4");
+        small_clip(&input);
+        // Nothing see-through is under this box, so there is no mark to undo and the clean must
+        // say so. Without times it used to report a cleaned file with every frame as it was.
+        for times in [(Some(0.), Some(12.)), (None, None)] {
+            let work = dir.join("chunks");
+            let mut ask = request(&input, &work, "out.mp4", 0.5, None);
+            let region = &mut ask.options.custom_regions[0];
+            region.method = Some(edit_clean::Method::Math);
+            (region.start, region.end) = times;
+            let said = clean_video(&ask, None, |_| {}).unwrap_err();
+            assert!(
+                said.contains("Could not verify the moving or hand-boxed mark custom1"),
+                "{times:?}: {said}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_override_inside_a_whole_video_box_is_looked_for_where_it_applies() {
+        let region = edit_clean::CustomRegion {
+            bbox: [0.1, 0.7, 0.5, 0.9],
+            start: None,
+            end: None,
+            method: Some(edit_clean::Method::Smooth),
+            id: None,
+            subs: false,
+            track: false,
+        };
+        let mut options = RemoveOptions {
+            custom_regions: vec![region],
+            ..RemoveOptions::default()
+        };
+        let timed = |options: &RemoveOptions| {
+            let (mut selected, plan) = options.resolve(&[], (640, 360)).unwrap();
+            time_math_boxes(&mut selected, &plan, 60.);
+            let at = moving_mark_sample_times(&selected, &plan, 60.);
+            (selected[0].spans.len(), at)
+        };
+        // An opaque fill needs no search.
+        assert_eq!(timed(&options), (0, vec![]));
+        options.range_overrides = vec![edit_clean::TimeRangeOverride {
+            start: 40.,
+            end: 44.,
+            selector: None,
+            method: edit_clean::Method::Math,
+        }];
+        let (spans, at) = timed(&options);
+        assert_eq!(spans, 1);
+        assert!(!at.is_empty() && at.iter().all(|t| (40.0..44.0).contains(t)));
+    }
+
+    #[test]
+    fn a_chunk_is_keyed_by_every_guide_its_windows_are_fitted_on() {
+        let prepared = Prepared::new(Path::new("clip"), (1920, 1080), 30., 60.);
+        let key = |start: f64, first: usize| {
+            let options = RemoveOptions {
+                guides: vec![edit_clean::overlays::Guide {
+                    kind: edit_clean::overlays::Target::Subtitle,
+                    bounds: [0.2, 0.7, 0.8, 0.85],
+                    start,
+                    end: start + 2.,
+                }],
+                ..RemoveOptions::default()
+            };
+            search_keys(&prepared, &options, &[], first, first + 300)
+        };
+        let bare = search_keys(&prepared, &RemoveOptions::default(), &[], 0, 300);
+        // The first ten seconds are fitted on a little more than ten seconds.
+        assert_ne!(key(10.1, 0), bare);
+        assert_ne!(key(10.1, 0), key(10.2, 0));
+        assert_eq!(key(11., 0), bare);
+        // Chunks that don't line up with the windows read both.
+        assert_eq!(key(18., 150).len(), 2);
+        assert_ne!(key(18., 150), key(30., 150));
     }
 
     fn chunks_in(work: &Path) -> Vec<String> {

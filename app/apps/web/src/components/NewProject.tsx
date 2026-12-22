@@ -64,6 +64,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const trelloPlace = useRef<{ board?: string | null; boardName?: string | null; list?: string | null; listName?: string | null } | null>(null);
   /** What each footage line was found to be, while the dialog is open: a line checked once isn't checked again. */
   const checkedLines = useRef(new Map<string, Source[]>());
+  /** The cases the paste names without a link: the script says they're missing until their footage is added. */
+  const unlinked = useRef<string[]>([]);
   /** Reuse ticked or unticked by hand, by link: kept when the list is shown again. */
   const ticked = useRef(new Map<string, boolean>());
   const [preview, setPreview] = useState<{ url: string; result?: Preview; error?: string } | null>(null);
@@ -74,7 +76,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
    * sends only that (never a second project), then does what was left
    * (`open` it, or say its import is under way).
    */
-  const [made, setMade] = useState<{ project: string; message: string; then: "open" | "importing" } | null>(null);
+  // `attach`: a Doc whose import may or may not have started there, as the connection dropped before the answer.
+  const [made, setMade] = useState<{ project: string; message: string; then: "open" | "importing"; attach?: { url: string; recordingError?: string } } | null>(null);
   const toast = useEditor((state) => state.toast);
 
   const input = text.trim();
@@ -170,6 +173,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         const scriptApi = await import("../script/api");
         if (!alive) return;
         const lines: string[] = [];
+        const named: string[] = [];
+        const pasted: string[] = [];
         for (const line of input.split(/\n+/).map((one) => one.trim()).filter(Boolean)) {
           if (TRELLO.test(line)) {
             const card = await scriptApi.trelloCard(line.match(LINK)?.[0] ?? line, machine);
@@ -180,8 +185,16 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
             const cardChannel = card.channel ?? null;
             if (alive && cardChannel !== null && useChannels.getState().channels?.some((one) => one.key === cardChannel)) setPickedKey((was) => was ?? cardChannel);
             lines.push(...card.lines);
-          } else lines.push(line);
+            named.push(...(card.unlinked ?? []));
+          } else {
+            lines.push(line);
+            pasted.push(line);
+          }
         }
+        // Read as a card's are, by the server; one from before this reads none.
+        if (pasted.some((line) => /\bcase\b/i.test(line))) named.push(...(await scriptApi.unlinkedCases(pasted, machine).catch(() => [])));
+        if (!alive) return;
+        unlinked.current = named;
         // The links at once; what each is (YouTube takes a few seconds a video) as it comes. A line already checked in this
         // dialog keeps its answer, so taking a link out (or adding one) checks only what's new (Nov 8, Marius: "it would be
         // good if it doesn't have to recheck all just because you remove one link").
@@ -293,6 +306,26 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     else importing(`“${title.trim()}”: importing its footage, then editing`);
   };
 
+  /** The Doc's import started on a project just made; `again`: it may have started already, so that's asked first. */
+  const attach = async (project: string, url: string, recordingError: string | undefined, message: string, again: boolean) => {
+    try {
+      if (again && (await api.project(project, machine)).project.script) return;
+      await api.attachScript(project, url, recordingError, machine);
+    } catch (refused) {
+      const status = refused instanceof ApiError ? refused.status : 0;
+      // The first try's import got there meanwhile.
+      if (again && status === 409) return;
+      if (machine === null || (status >= 400 && status < 500)) {
+        setMade(null);
+        await api.deleteProject(project, machine).catch(() => undefined);
+      } else {
+        // The import may have started with only its answer lost: the next try goes on with this project and its recording.
+        setMade({ project, message, then: "importing", attach: { url, recordingError } });
+      }
+      throw refused;
+    }
+  };
+
   const create = async () => {
     if (busy || (!ready && made === null)) return;
     if (channel === null && made === null) return;
@@ -301,6 +334,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     const extra = prompt.trim();
     try {
       if (made !== null) {
+        if (made.attach) await attach(made.project, made.attach.url, made.attach.recordingError, made.message, true);
         if (canAutoStart && !autoStart) {
           const done = made;
           setMade(null);
@@ -337,11 +371,12 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         // The script workflow starts once the footage is in when `build` is given; omitted, the import stops ready to script.
         const buildNote = autoStart ? extra : undefined;
         const work =
-          footage.length === 1 && footage.length === sources!.length
+          // One link beside cases named without theirs is a compilation still missing them.
+          footage.length === 1 && footage.length === sources!.length && (videos.shape === "case" || unlinked.current.length === 0)
             ? DRIVE.test(footage[0]!.url)
               ? scriptApi.importDrive(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key, machine)
               : scriptApi.importYoutube(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key, machine)
-            : scriptApi.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", undefined, buildNote, channel.key, machine);
+            : scriptApi.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", undefined, buildNote, channel.key, machine, unlinked.current);
         // The server answers once the script exists, or refuses (a bad link, no access, three imports running);
         // the import then runs on Home. It used to answer only when the whole import ended, so this guessed with a
         // 1.5 s timer and a busy Mac's refusal after it was lost (JJ, Nov 1: a compilation started twice, no row and
@@ -378,18 +413,11 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         }
         return;
       }
-      try {
-        await api.attachScript(project.id, input, recordingError, machine);
-      } catch (refused) {
-        // Losing the tunnel can also mean a successful import lost its reply.
-        if (machine === null || (refused instanceof ApiError && refused.status >= 400 && refused.status < 500)) {
-          await api.deleteProject(project.id, machine).catch(() => undefined);
-        }
-        throw refused;
-      }
+      const message = `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`;
+      await attach(project.id, input, recordingError, message, false);
       if (autoStart) {
         // The edit workflow starts once the import is in, with what was added to it.
-        await begin(project.id, `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`, "importing");
+        await begin(project.id, message, "importing");
       } else {
         onClose();
         importing(`“${title.trim()}”: importing its footage`);
@@ -617,7 +645,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       }
       error={
         error !== null ? (
-          <ProblemView error={error} doing={made !== null ? "start the agent on the new project" : writing ? "start the script" : "make the project"} />
+          <ProblemView error={error} doing={made !== null && !made.attach ? "start the agent on the new project" : writing ? "start the script" : "make the project"} />
         ) : blocked && !reading ? (
           <p className="text-[12.5px] text-muted">Take out the video that can’t be imported, or tick it as a reuse.</p>
         ) : undefined

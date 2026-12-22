@@ -374,13 +374,13 @@ fn parse(text: &str) -> Lines {
 }
 
 /// The same lines for a compilation, or (`one_case`) one Courtroom case across several videos.
-pub fn lines_for(given: &[String], one_case: bool) -> Result<Lines, String> {
+pub fn lines_for(given: &[String], one_case: bool, unlinked: usize) -> Result<Lines, String> {
     let lines = lines_in(given)?;
     if one_case && !lines.reuses.is_empty() {
         return Err("A reused case belongs in a compilation, not one Courtroom case.".to_owned());
     }
     let (new, reused) = (lines.urls.len(), lines.reuses.len());
-    if new == 0 || new > 20 || new + reused < 2 {
+    if new == 0 || new > 20 || new + reused + unlinked < 2 {
         return Err(if one_case {
             "One case across videos takes 2 to 20 links; for one video, use YouTube."
         } else {
@@ -650,11 +650,28 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
         })
         .unwrap_or_default();
     let one_case = body.get("case") == Some(&json!(true));
-    let lines = lines_for(&given, one_case).map_err(bad)?;
+    // The cases it names without a link (one case has none of its own).
+    let unlinked: Vec<String> = body
+        .get("unlinked")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|_| !one_case)
+        .filter_map(Value::as_str)
+        .map(|one| crate::diag::gist(one, 180))
+        .filter(|one| !one.is_empty())
+        .take(20)
+        .collect();
+    let lines = lines_for(&given, one_case, unlinked.len()).map_err(bad)?;
     let mut script = new_script(app, &title, "compilation", &lines.urls.join("\n"));
     {
         let fields = store::object(&mut script);
         fields.insert("compilation".to_owned(), json!(!one_case));
+        // What it's asked to cover, kept before anything downloads (ready.rs).
+        fields.insert(
+            "brief".to_owned(),
+            super::ready::asked(&lines.urls, &unlinked),
+        );
         if one_case {
             fields.insert("kind".to_owned(), json!("courtroom"));
         }
@@ -1389,15 +1406,20 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
         if kind == "skip_missing" {
             let which = choice.get("id").and_then(Value::as_str).unwrap_or("");
             let left = skip_missing(&dir, &script, which)?;
-            let title = missing
+            let gone = missing
                 .iter()
                 .find(|one| store::text(one, "id") == which)
-                .map_or("", |one| store::text(one, "title"));
+                .cloned()
+                .unwrap_or_default();
+            let title = store::text(&gone, "title");
             let saved = app.script.update(
                 &dir,
                 |script| {
                     store::object(script).insert("missing".to_owned(), json!(left));
                     super::missing::add_note(script, &super::missing::left_out_note(title));
+                    if let Some(source) = gone.get("source").and_then(Value::as_u64) {
+                        super::ready::leave(script, source);
+                    }
                 },
                 true,
             )?;
@@ -1749,6 +1771,8 @@ struct Item {
     url: String,
     /// The extension its download keeps.
     ext: String,
+    /// The input of the script's brief it's of, by its number there (ready.rs).
+    source: Option<u64>,
 }
 
 /// A recording brought in: where FFmpeg reads it (a file here, or the cloud's address) and what it holds.
@@ -1845,6 +1869,7 @@ async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<V
                 store::text(one, "id")
             ),
             ext: extension(store::text(one, "name")),
+            source: None,
         })
         .collect();
     if items.is_empty() {
@@ -1895,10 +1920,11 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
         Some(kept) => kept,
         None => {
             let mut listed: Vec<Value> = Vec::new();
-            for url in store::text(script, "sourceUrl")
+            for (url, source) in store::text(script, "sourceUrl")
                 .split('\n')
                 .map(str::trim)
                 .filter(|one| !one.is_empty())
+                .zip(1_u64..)
             {
                 // Expand before assigning indices. Every recording keeps its own
                 // file, preview piece and retry/skip ID across restarts.
@@ -1906,7 +1932,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
                     let (_, recordings) = drive_recordings(app, url).await.map_err(Failure::new)?;
                     if !recordings.is_empty() {
                         for recording in recordings {
-                            listed.push(json!({"url":format!("https://drive.google.com/file/d/{}/view",recording.id),"title":stem(&recording.name)}));
+                            listed.push(json!({"url":format!("https://drive.google.com/file/d/{}/view",recording.id),"title":stem(&recording.name),"source":source}));
                         }
                         continue;
                     }
@@ -1920,7 +1946,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
                         .await
                         .unwrap_or_else(|_| url.to_owned())
                 };
-                listed.push(json!({"url": url, "title": title}));
+                listed.push(json!({"url": url, "title": title, "source": source}));
             }
             let videos = json!({"videos": listed, "skipped": []});
             let _ = std::fs::create_dir_all(dir.join("compilation"));
@@ -1952,7 +1978,8 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
             let Ok((_, files)) = drive_recordings(app, &url).await else {
                 continue;
             };
-            let mut entries=files.into_iter().map(|file|json!({"url":format!("https://drive.google.com/file/d/{}/view",file.id),"title":stem(&file.name),"after":index}));
+            let source = super::ready::source_of(script, row);
+            let mut entries=files.into_iter().map(|file|json!({"url":format!("https://drive.google.com/file/d/{}/view",file.id),"title":stem(&file.name),"after":index,"source":source}));
             if let Some(first) = entries.next() {
                 *row = first;
                 rows.extend(entries);
@@ -1994,6 +2021,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
             title,
             url,
             ext: "mp4".to_owned(),
+            source: super::ready::source_of(script, video),
         });
     }
     items.sort_by_key(|item| {
@@ -2113,7 +2141,19 @@ pub(crate) async fn fetch_missing(
                 result = fetch_item(app,dir,id,sub,item) => result,
             } {
                 Ok(got) => {
-                    super::links::rejoin(app, job, id, dir, &item.url, &item.title, got.read).await
+                    super::links::rejoin(
+                        app,
+                        job,
+                        id,
+                        dir,
+                        super::links::Late {
+                            source: item.source,
+                            url: &item.url,
+                            title: &item.title,
+                        },
+                        got.read,
+                    )
+                    .await
                 }
                 Err(e) => Err(e),
             },
@@ -2171,6 +2211,7 @@ async fn pipeline(
                     title: store::text(&script, "title").to_owned(),
                     url,
                     ext: "mp4".to_owned(),
+                    source: None,
                 },
                 read,
                 found,
@@ -2181,7 +2222,13 @@ async fn pipeline(
                 drive_items(app, dir, &mut script).await?
             } else {
                 read_reuses(app, dir, &mut script).await?;
-                compilation_items(app, dir, &script).await?
+                let items = compilation_items(app, dir, &script).await?;
+                let named: Vec<_> = items
+                    .iter()
+                    .map(|item| (item.source, item.title.clone()))
+                    .collect();
+                super::ready::name(&mut script, &named);
+                items
             };
             save(app, dir, &script)?;
             let sub = if kind == "drive" {
@@ -2238,7 +2285,7 @@ async fn pipeline(
                         } else {
                             item.index.to_string()
                         };
-                        missing.push(json!({"id": which, "title": item.title, "error": error}));
+                        missing.push(json!({"id": which, "title": item.title, "error": error, "source": item.source}));
                     }
                 }
             }
@@ -2311,6 +2358,7 @@ async fn pipeline(
                     title: store::text(&script, "title").to_owned(),
                     url: String::new(),
                     ext: extension(&path.to_string_lossy()),
+                    source: None,
                 },
                 read: path,
                 found,
@@ -2414,6 +2462,9 @@ async fn pipeline(
             let mut part = json!({"title": one.item.title, "startMs": at, "durationMs": held, "audio": !one.found.video});
             if !one.item.url.is_empty() {
                 store::object(&mut part).insert("url".to_owned(), json!(one.item.url));
+            }
+            if let Some(source) = one.item.source {
+                store::object(&mut part).insert("source".to_owned(), json!(source));
             }
             parts.push(part);
             pieces.push(piece);
@@ -2729,10 +2780,14 @@ mod tests {
             "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp".to_owned(),
             "https://youtu.be/dQw4w9WgXcQ".to_owned(),
         ];
-        let lines = lines_for(&given, false).unwrap();
+        let lines = lines_for(&given, false, 0).unwrap();
         assert_eq!(lines.urls.len(), 2, "{lines:?}");
         assert_eq!(lines.dropped.len(), 2);
-        assert!(lines_for(&["https://example.com/v".to_owned()], false)
+        // One link is a compilation beside a case named without its own.
+        let alone = ["https://youtu.be/aaaaaaaaaaa".to_owned()];
+        assert!(lines_for(&alone, false, 0).is_err());
+        assert_eq!(lines_for(&alone, false, 1).unwrap().urls.len(), 1);
+        assert!(lines_for(&["https://example.com/v".to_owned()], false, 0)
             .unwrap_err()
             .starts_with("Unsupported compilation source"));
     }

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
@@ -284,11 +284,44 @@ pub fn who_of(app: &App, by: Option<&str>, session: Option<&str>) -> Who {
     }
 }
 
-/// `/mcp` (POST JSON-RPC; GET refused as Bun refuses it) and the scoped per-token servers.
+/// The tools the `edit` command runs on another of the person's computers (`--machine`): a computer's tunnel doesn't
+/// carry `/mcp`, so each has a project route of its own, and nothing else the agent can do is reachable that way.
+const REMOTE_TOOLS: [&str; 4] = [
+    "render_frame",
+    "feedback_done",
+    "feedback_unfixed",
+    "feedback_answer",
+];
+
+/// `/mcp` (POST JSON-RPC; GET refused as Bun refuses it), a project's remote tools and the scoped per-token servers.
 pub fn routes() -> axum::Router<Arc<App>> {
     axum::Router::new()
         .route("/mcp", axum::routing::post(handle).get(reject_get))
+        .route(
+            "/api/projects/{id}/tools/{name}",
+            axum::routing::post(remote_tool),
+        )
         .merge(scoped::routes())
+}
+
+/// `POST /api/projects/{id}/tools/{name}`: one of `REMOTE_TOOLS` on this project, its arguments as the body, answered
+/// as `/mcp`'s result (`{content, isError}`), pictures as their bytes.
+async fn remote_tool(
+    State(app): State<Arc<App>>,
+    Path((id, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !REMOTE_TOOLS.contains(&name.as_str()) {
+        return plain(StatusCode::NOT_FOUND, "No such project tool.");
+    }
+    let args = match read_json(&headers, &body) {
+        Ok(args) => args,
+        Err(refused) => return *refused,
+    };
+    let who = who_of(&app, None, None);
+    let result = run_tool(&app, &name, args, Some(id), who.caller).await;
+    axum::Json(result).into_response()
 }
 
 /// `GET /mcp`.
@@ -481,27 +514,36 @@ pub async fn dispatch(
                 None | Some(Value::Null) => json!({}),
                 Some(args) => args.clone(),
             };
-            let started = Instant::now();
-            let answer = call(app, &tool, args, scope.clone(), who.caller.clone()).await;
-            crate::diag::info(
-                "agent",
-                &format!("tool {tool} ({} ms)", started.elapsed().as_millis()),
-            );
-            match answer {
-                Ok(content) => {
-                    json!({ "content": registry::content_json(&content), "isError": false })
-                }
-                Err(Failure::Refused(content)) => {
-                    json!({ "content": registry::content_json(&content), "isError": true })
-                }
-                Err(Failure::Said(said)) => {
-                    json!({ "content": [{ "type": "text", "text": said }], "isError": true })
-                }
-            }
+            run_tool(app, &tool, args, scope.clone(), who.caller.clone()).await
         }
         _ => return Some(error(&id, -32601, format!("unknown method {method}"))),
     };
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// Tool `name` run, as an MCP result: `{content, isError}`.
+async fn run_tool(
+    app: &Arc<App>,
+    name: &str,
+    args: Value,
+    scope: Option<String>,
+    caller: Caller,
+) -> Value {
+    let started = Instant::now();
+    let answer = call(app, name, args, scope, caller).await;
+    crate::diag::info(
+        "agent",
+        &format!("tool {name} ({} ms)", started.elapsed().as_millis()),
+    );
+    match answer {
+        Ok(content) => json!({ "content": registry::content_json(&content), "isError": false }),
+        Err(Failure::Refused(content)) => {
+            json!({ "content": registry::content_json(&content), "isError": true })
+        }
+        Err(Failure::Said(said)) => {
+            json!({ "content": [{ "type": "text", "text": said }], "isError": true })
+        }
+    }
 }
 
 /// The project a call works on. A scoped connection edits only its own project but may read another with

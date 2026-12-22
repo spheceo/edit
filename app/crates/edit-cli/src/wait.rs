@@ -136,7 +136,7 @@ pub enum Read {
 pub enum Unread {
     /// The server refused the request (its words): nothing to retry.
     Refused(String),
-    /// Nothing answered.
+    /// Nothing answered, or the computer `--machine` chose can't be reached now (its Edit stopped, its tunnel down).
     Unreachable,
 }
 
@@ -149,6 +149,9 @@ pub async fn ndjson(
     let mut response = client.stream(url).await.map_err(|_| Unread::Unreachable)?;
     let status = response.status();
     if !status.is_success() {
+        if client.remote() && matches!(status.as_u16(), 502..=504) {
+            return Err(Unread::Unreachable);
+        }
         let text = response.text().await.unwrap_or_default();
         let words = J::parse(&text)
             .ok()
@@ -182,13 +185,19 @@ pub async fn ndjson(
     }
 }
 
-/// Waits for Edit to answer again on the client's port, up to `within`.
+/// Whether the server at the other end of a dropped stream is still the process `pid`: only a local pid can be looked
+/// at from here, so another computer's is asked for again (`came_back`).
+pub fn still_there(client: &Client, pid: Option<f64>) -> bool {
+    !client.remote() && pid.is_some_and(|pid| alive(pid as i32))
+}
+
+/// Waits for Edit to answer again (on the client's port, or on the computer `--machine` chose), up to `within`.
 pub async fn came_back(client: &Client, within: Duration) -> bool {
     let until = tokio::time::Instant::now() + within;
     while tokio::time::Instant::now() < until {
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         if client
-            .health(left.clamp(Duration::from_secs(1), Duration::from_secs(5)))
+            .target_health(left.clamp(Duration::from_secs(1), Duration::from_secs(5)))
             .await
             .is_some()
         {
@@ -350,7 +359,7 @@ pub async fn wait_on(
                         };
                     }
                     // The stream ended with no end: the server stopped, or only the connection dropped (its process still there).
-                    None if now.pid.is_some_and(|pid| alive(pid as i32)) => None,
+                    None if still_there(client, now.pid) => None,
                     None => {
                         let pid = now
                             .pid
@@ -361,7 +370,11 @@ pub async fn wait_on(
                             .as_ref()
                             .map(|reason| format!(": {reason}"))
                             .unwrap_or_default();
-                        Some(format!("Edit stopped{pid}{reason}"))
+                        Some(if client.remote() && now.reason.is_none() {
+                            "lost the connection to that computer".to_owned()
+                        } else {
+                            format!("Edit stopped{pid}{reason}")
+                        })
                     }
                 }
             };
@@ -370,6 +383,10 @@ pub async fn wait_on(
                 continue;
             };
             err(&format!("{} edit: {stopped}", clock(now_ms())));
+            if client.remote() {
+                // Its health can answer while the stream still fails: never asked in a tight loop.
+                tokio::time::sleep(LOOK).await;
+            }
             if !came_back(client, BACK).await {
                 return Waited {
                     code: GONE,

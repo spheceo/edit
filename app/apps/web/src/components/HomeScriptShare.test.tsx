@@ -20,7 +20,7 @@ vi.mock("../script/api", async (original) => {
   const real = await original<typeof import("../script/api")>();
   return { ...real, shareScript: (id: string) => shareScript(id) };
 });
-const { ScriptTableRow } = await import("./Home");
+const { ScriptTableRow, stageOf } = await import("./Home");
 const { ContextMenuHost } = await import("./ContextMenu");
 
 const row = (id: string, title: string, extra: Partial<ScriptRow> = {}): ScriptRow =>
@@ -64,7 +64,7 @@ function show(rows: Given[]) {
     ),
   );
 }
-const status = (id: string) => container.querySelector(`[data-row="${id}"] [role=cell]:nth-child(2)`)?.textContent ?? "";
+const status = (id: string) => container.querySelector(`[data-row="${id}"] [role=cell]:nth-child(2)`)?.textContent?.trim() ?? "";
 const menuItems = () => [...document.querySelectorAll("[data-menu] [role=menuitem], [data-menu] button")].map((one) => one.textContent?.trim() ?? "");
 async function shareFromMenu(id: string) {
   act(() => container.querySelector<HTMLButtonElement>(`[data-row="${id}"] button[title=More]`)!.click());
@@ -134,5 +134,29 @@ describe("Home's script rows and sharing", () => {
     expect(status("b")).toBe("Publishing");
     expect(status("c")).toBe("Share againClaude is still working on this script. Share it when that's done.");
     expect(status("d")).toContain("Write script");
+  });
+});
+
+describe("Whether a script is ready to edit", () => {
+  const stage = (script: ScriptRow, more: { writing?: boolean } = {}) => stageOf({ at: 1, local: null, cloud: null, script, ...more }, undefined);
+
+  it("a written script is ready once its check found nothing left, and one from before there were checks as it was", () => {
+    expect(stage(row("a", "One"))).toBe("ready");
+    expect(stage(row("a", "One", { readiness: { state: "ready", reasons: [] } }))).toBe("ready");
+    expect(stage(row("a", "One", { built: false }))).toBe("toscript");
+  });
+
+  it("one still being checked says Writing, on a computer that isn't the one writing it too", () => {
+    const script = row("a", "One", { readiness: { state: "writing", reasons: [] } });
+    expect(stage(script)).toBe("scripting");
+    show([{ script }]);
+    expect(status("a")).toBe("Writing");
+  });
+
+  it("one with something left says what beneath, and its edit can still be started", () => {
+    const script = row("a", "One", { readiness: { state: "attention", reasons: ["None of “Park” is in the script.", "7 rewrites to accept or decline."] }, runFailed: { at: 1, error: "It stopped." } });
+    expect(stage(script)).toBe("attention");
+    show([{ script }]);
+    expect(status("a")).toBe("Start editNone of “Park” is in the script. 7 rewrites to accept or decline.");
   });
 });

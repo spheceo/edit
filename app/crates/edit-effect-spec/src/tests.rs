@@ -251,6 +251,9 @@ fn local_media_slots_and_structured_edits_preserve_the_composition() {
     for bad in [
         json!({"avatar":"new.jpg"}),
         json!({"items.0.img":"absent"}),
+        json!({"items.-":{"img":"absent"}}),
+        json!({"items.-":{"img":"new.jpg"}}),
+        json!({"items":[{"img":"portrait"},{"img":"absent"}]}),
         json!({"files":{"other":"new.png"}}),
         json!({"files.portrait":"https://away/image.jpg"}),
         json!({"files.other":34}),
@@ -268,9 +271,14 @@ fn local_media_slots_and_structured_edits_preserve_the_composition() {
         "post.text":"Changed", "text":"The exhibit was called image.jpg"}),
         )
         .unwrap();
+    // A row added with its picture, in the same change or with one already there.
+    sheet
+        .set(&json!({"items.-":{"img":"third"},"files.third":"third.png"}))
+        .unwrap();
+    sheet.set(&json!({"items.-":{"img":"other"}})).unwrap();
     assert_eq!(sheet.values()["avatar"], "portrait");
     assert_eq!(sheet.values()["post"]["name"], "Name");
-    assert_eq!(sheet.media(true).unwrap().len(), 2);
+    assert_eq!(sheet.media(true).unwrap().len(), 3);
     assert_eq!(
         sheet.values(),
         Sheet::open(sheet.compile().unwrap()).unwrap().values()

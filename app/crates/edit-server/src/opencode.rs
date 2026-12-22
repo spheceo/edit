@@ -406,24 +406,42 @@ impl Session {
                         return Some(first);
                     }
                 }
-                None => return self.finish_result(),
+                None => return self.finish_result().await,
             }
         }
     }
 
     /// The run's final `result` message, once, and `None` afterwards.
-    fn finish_result(&self) -> Option<Value> {
+    async fn finish_result(&self) -> Option<Value> {
         if self.finished.swap(true, Ordering::AcqRel) {
             return None;
         }
+        let failed = self.exit_failure().await;
         let stderr = self.stderr();
         let interrupted = self.interrupted.load(Ordering::Acquire);
         let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let messages = self.translator.lock().finish(interrupted, &stderr, elapsed);
+        let messages =
+            self.translator
+                .lock()
+                .finish(interrupted, failed.as_deref(), &stderr, elapsed);
         let mut messages = messages.into_iter();
         let first = messages.next();
         self.pending.lock().extend(messages);
         first
+    }
+
+    /// How the process exited once its output ended, when that wasn't normally; one still there after `EXIT_GRACE`
+    /// is left for `finish` to end.
+    async fn exit_failure(&self) -> Option<String> {
+        let mut child = self.child.lock().take()?;
+        match tokio::time::timeout(EXIT_GRACE, child.wait()).await {
+            Ok(Ok(status)) => (!status.success()).then(|| status.to_string()),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                *self.child.lock() = Some(child);
+                None
+            }
+        }
     }
 
     /// Stops the turn: kills its process group and waits up to `time` for it to exit.
@@ -561,6 +579,8 @@ struct Translator {
     cache_read: u64,
     cache_write: u64,
     saw_step_finish: bool,
+    /// A step began and hasn't finished: the run isn't done, whatever the steps before it said.
+    in_step: bool,
     last_reason: Option<String>,
     error: Option<String>,
     tools_seen: HashSet<String>,
@@ -585,6 +605,7 @@ impl Translator {
             cache_read: 0,
             cache_write: 0,
             saw_step_finish: false,
+            in_step: false,
             last_reason: None,
             error: None,
             tools_seen: HashSet::new(),
@@ -626,6 +647,7 @@ impl Translator {
                     .unwrap_or("")
                     .to_owned();
                 self.message = Some(id);
+                self.in_step = true;
                 self.block = 0;
                 self.calls += 1;
                 out.push(self.stream(0, json!({ "type": "message_start", "message": {} })));
@@ -709,6 +731,7 @@ impl Translator {
             "step_finish" => {
                 self.steps += 1;
                 self.saw_step_finish = true;
+                self.in_step = false;
                 if let Some(cost) = part.get("cost").and_then(Value::as_f64) {
                     self.cost += cost;
                 }
@@ -745,9 +768,15 @@ impl Translator {
         out
     }
 
-    /// A run whose events ended: its error if any, or success if it finished normally. The optional `interrupted`
-    /// flag marks a turn Edit stopped itself.
-    fn finish(&mut self, interrupted: bool, stderr: &str, elapsed_ms: u64) -> Vec<Value> {
+    /// A run whose events ended: its error if any, or success if its last step finished and it exited normally.
+    /// `interrupted` marks a turn Edit stopped itself; `failed` is how it exited, when that wasn't normally.
+    fn finish(
+        &mut self,
+        interrupted: bool,
+        failed: Option<&str>,
+        stderr: &str,
+        elapsed_ms: u64,
+    ) -> Vec<Value> {
         if self.finished {
             return Vec::new();
         }
@@ -756,14 +785,21 @@ impl Translator {
             Some("OpenCode stopped.".to_owned())
         } else if let Some(error) = self.error.clone() {
             Some(error)
-        } else if !self.saw_step_finish {
-            Some(if stderr.is_empty() {
-                "OpenCode ended without an answer".to_owned()
+        } else if let Some(ended) = failed
+            .map(|status| format!("OpenCode ended with an error ({status})"))
+            .or_else(|| {
+                (!self.saw_step_finish).then(|| "OpenCode ended without an answer".to_owned())
+            })
+            .or_else(|| {
+                // A step that asked for tools is always followed by one that answers.
+                (self.in_step || self.last_reason.as_deref() == Some("tool-calls"))
+                    .then(|| "OpenCode ended before its last step finished".to_owned())
+            })
+        {
+            Some(if stderr.trim().is_empty() {
+                ended
             } else {
-                format!(
-                    "OpenCode ended without an answer: {}",
-                    diag::gist(stderr, 300)
-                )
+                format!("{ended}: {}", diag::gist(stderr, 300))
             })
         } else {
             match self.last_reason.as_deref() {
@@ -898,7 +934,7 @@ mod tests {
             ),
             5,
         ));
-        out.extend(translator.finish(false, "", 1234));
+        out.extend(translator.finish(false, None, "", 1234));
         assert_eq!(out[0]["type"], "system");
         assert_eq!(out[0]["session_id"], "ses_1");
         assert!(out
@@ -935,8 +971,82 @@ mod tests {
         assert_eq!(result["errors"][0], "Model unavailable: opencode-go/nope");
 
         let mut stopped = Translator::new("opencode-go/glm-5.3-flash".into());
-        let done = stopped.finish(true, "", 10);
+        let done = stopped.finish(true, Some("signal: 9"), "", 10);
         assert_eq!(done[0]["errors"][0], "OpenCode stopped.");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_dies_in_a_later_step_is_an_error() {
+        let start =
+            json!({ "type": "step_start", "sessionID": "ses_1", "part": { "messageID": "m" } });
+        let done = |reason: &str| json!({ "type": "step_finish", "sessionID": "ses_1", "part": { "reason": reason } });
+        let cases = [
+            // One step done, the next begun: what the review found reported as success.
+            (
+                vec![start.clone(), done("tool-calls"), start.clone()],
+                1,
+                Some("exit status: 1"),
+            ),
+            (
+                vec![start.clone(), done("tool-calls"), start.clone()],
+                0,
+                Some("before its last step"),
+            ),
+            (
+                vec![start.clone(), done("tool-calls")],
+                0,
+                Some("before its last step"),
+            ),
+            (vec![start.clone(), done("stop")], 3, Some("exit status: 3")),
+            (
+                vec![
+                    start.clone(),
+                    done("tool-calls"),
+                    start.clone(),
+                    done("stop"),
+                ],
+                0,
+                None,
+            ),
+        ];
+        for (events, code, error) in cases {
+            let mut translator = Translator::new(GLM.into());
+            for event in &events {
+                translator.on_event(event.clone(), 1);
+            }
+            let child = tokio::process::Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .spawn()
+                .unwrap();
+            let (sender, receiver) = mpsc::unbounded_channel();
+            drop(sender);
+            let session = Session {
+                stdin: Arc::default(),
+                lines: tokio::sync::Mutex::new(receiver),
+                pending: Mutex::default(),
+                translator: Mutex::new(translator),
+                finished: AtomicBool::new(false),
+                child: Mutex::new(Some(child)),
+                pid: None,
+                stderr: Arc::default(),
+                closed: AtomicBool::new(false),
+                interrupted: AtomicBool::new(false),
+                started: Instant::now(),
+            };
+            let result = session.next().await.unwrap();
+            assert_eq!(
+                result["is_error"],
+                error.is_some(),
+                "{events:?} {code}: {result}"
+            );
+            if let Some(error) = error {
+                assert!(
+                    result["errors"][0].as_str().unwrap().contains(error),
+                    "{result}"
+                );
+            }
+            assert!(session.next().await.is_none());
+        }
     }
 
     #[test]

@@ -433,6 +433,7 @@ pub fn reset_script(mode: &ScriptMode, data: &Path, id: &str, accept: bool) -> A
             let fields = fields(script);
             fields.insert("clips".to_owned(), json!([]));
             fields.insert("proposals".to_owned(), json!([]));
+            fields.remove("check");
             Ok(())
         },
         Author::You,

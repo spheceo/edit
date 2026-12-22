@@ -501,6 +501,8 @@ export type TrelloCard = {
   footage: string | null;
   article: string | null;
   lines: string[];
+  /** The cases it numbers with no link for them. */
+  unlinked?: string[];
   videos: number;
   reuses: number;
   problem: string | null;

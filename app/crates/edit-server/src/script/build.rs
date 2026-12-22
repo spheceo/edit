@@ -10,6 +10,7 @@
 //!
 //! - A turn that ends without `finish` is asked once more in its session; a plan whole but for that call is kept as
 //!   finish would keep it (`keep_anyway`).
+//! - `finish` gives the report and `blockers`, what still keeps the script from being ready to edit (ready.rs).
 //! - A plan off its format's target is kept on the second finish, the producer told; a FOIA case opening with no date
 //!   anyone gives is too.
 //! - Each phase is kept as it ends (`.build-progress.json`, the same build only, six hours), so one cut off or failed
@@ -28,6 +29,7 @@ use super::blocks::stamp as clock;
 use super::jobs::Job;
 use super::names;
 use super::plan::{self, Compiled, Refusal, Source};
+use super::ready;
 use super::store;
 use super::tidy::{self, num};
 use crate::files::now_ms;
@@ -46,7 +48,7 @@ const PROGRESS_MS: u64 = 6 * 3_600_000;
 pub const PROGRESS_FILE: &str = ".build-progress.json";
 
 /// What a turn that ended without `finish` is told when it's asked once more.
-const UNFINISHED: &str = "You ended your turn without calling finish, so the plan isn't saved yet. Call review_plan, fix what it reports by ID, then call finish with your report.";
+const UNFINISHED: &str = "You ended your turn without calling finish, so the plan isn't saved yet. Call review_plan, fix what it reports by ID, then call finish with your report and its blockers.";
 /// What the producer is told of a case opening kept without its date.
 const UNDATED_NOTE: &str = "No source gives this case's date (not the footage, and no article matched it), so the case opening has none: add it before this goes out.";
 
@@ -72,6 +74,8 @@ pub struct Built {
     pub report: String,
     pub cost: f64,
     pub plan: Value,
+    /// What still keeps it from being ready to edit, as `finish` said (ready.rs); one kept without its finish says so.
+    pub blockers: Vec<Value>,
 }
 
 /// Which part of a build a draft is for.
@@ -143,6 +147,7 @@ struct Kept {
     report: String,
     /// How it misses its target, when it does.
     miss: Option<String>,
+    blockers: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -277,7 +282,10 @@ impl Draft {
             }
             "read_plan" => Ok(self.read(state)),
             "review_plan" => Ok(self.review(state, false).0),
-            "finish" => self.finish(state, store::text(args, "report")),
+            "finish" => {
+                let blockers = ready::blockers_in(args, &self.shared.script)?;
+                self.finish(state, store::text(args, "report"), blockers)
+            }
             "set_outline" => self.set_outline(state, args),
             "finish_section" => {
                 if state.items.is_empty() {
@@ -537,7 +545,12 @@ impl Draft {
         (said, Some((done, miss)))
     }
 
-    fn finish(&self, state: &mut State, given: &str) -> Result<String, String> {
+    fn finish(
+        &self,
+        state: &mut State,
+        given: &str,
+        blockers: Vec<Value>,
+    ) -> Result<String, String> {
         let report = given.trim();
         if report.is_empty() {
             return Err("Give your report for the producer.".to_owned());
@@ -552,11 +565,21 @@ impl Draft {
         };
         let report = saved_report(state, report);
         if miss.is_none() {
-            state.done = Some(Kept { done, report, miss });
+            state.done = Some(Kept {
+                done,
+                report,
+                miss,
+                blockers,
+            });
             return Ok("Saved. The script is done: end your turn now.".to_owned());
         }
         state.off_target_finishes += 1;
-        state.best = Some(Kept { done, report, miss });
+        state.best = Some(Kept {
+            done,
+            report,
+            miss,
+            blockers,
+        });
         if state.off_target_finishes >= 2 {
             return Ok(
                 "Kept as it is, off target. The script is done: end your turn now.".to_owned(),
@@ -566,8 +589,9 @@ impl Draft {
     }
 
     /// The draft's plan saved as `finish` saves it, when Claude stopped without calling it even when asked again: the
-    /// plan is whole, so a build isn't thrown away for the one call it lacks. False when it doesn't pass.
-    fn keep_anyway(&self, report: &str) -> bool {
+    /// plan is whole, so a build isn't thrown away for the one call it lacks. `blockers`: what that leaves unchecked.
+    /// False when it doesn't pass.
+    fn keep_anyway(&self, report: &str, blockers: Vec<Value>) -> bool {
         let state = &mut *self.state.lock();
         let (mut said, mut outcome) = self.review(state, false);
         if outcome.is_none() && state.undated_refused {
@@ -582,7 +606,12 @@ impl Draft {
             return false;
         };
         let report = saved_report(state, report);
-        let kept = Kept { done, report, miss };
+        let kept = Kept {
+            done,
+            report,
+            miss,
+            blockers,
+        };
         if kept.miss.is_none() {
             state.done = Some(kept);
         } else {
@@ -623,6 +652,7 @@ impl Draft {
                 ),
                 cost: 0.0,
                 plan: plan_value(&state),
+                blockers: kept.blockers.clone(),
             });
         }
         if let Some(failure) = failure {
@@ -740,6 +770,8 @@ impl scoped::Session for Draft {
     fn tools(&self) -> Vec<Value> {
         let items = json!({ "type": "array", "minItems": 1, "maxItems": MAX_ITEMS_PER_CALL, "items": plan::item_schema() });
         let opening = json!({ "type": "string", "enum": ["one-run", "two-split"] });
+        let mut blockers = ready::schema();
+        store::object(&mut blockers).insert("description".to_owned(), json!(ready::RULE));
         let mut tools = vec![
             tool("add_section", "Adds items to the plan in timeline order: a footage block and its cut-in, or two. Each item is checked as it arrives; if one is refused, nothing is added. Answers with the id each item got.", &json!({ "items": items, "after": { "type": "string", "description": "The item ID the new items go after, or \"start\". Left out: after the last item." } }), &["items"]),
             tool("replace_items", "Replaces the items from one ID to another, both included, with new ones. If one is refused, nothing changes.", &json!({ "from": { "type": "string" }, "to": { "type": "string" }, "items": items }), &["from", "to", "items"]),
@@ -747,7 +779,7 @@ impl scoped::Session for Draft {
             tool("set_opening", "Says how the script opens: \"two-split\" when the first cut-in is an intro and the case opening comes after it, \"one-run\" when the first cut-in opens the case.", &json!({ "opening": opening }), &["opening"]),
             tool("read_plan", "The plan as it is: each item with its ID, a clip's times and first and last words, a cut-in's narration.", &json!({}), &[]),
             tool("review_plan", "Checks the whole plan as the app will save it and gives its totals, or says what to fix.", &json!({}), &[]),
-            tool("finish", "Checks the whole plan and saves it as the script.", &json!({ "report": { "type": "string", "description": "Your report for the producer: a few short sentences, moments as [m:ss]." } }), &["report"]),
+            tool("finish", "Checks the whole plan and saves it as the script.", &json!({ "report": { "type": "string", "description": "Your report for the producer: a few short sentences, moments as [m:ss]." }, "blockers": blockers }), &["report", "blockers"]),
         ];
         if self.state.lock().phase != Phase::Steps {
             tools.push(tool("set_outline", "The outline phase: the whole script's sections in timeline order, each for a writer who sees only the evidence and this outline.", &json!({
@@ -824,7 +856,7 @@ fn steps_system(app: &App, script: &Value, format: &Format) -> String {
     } else {
         ("its shape, the intro replay, the format's rules and length targets", " If finish says the length is off target, fix it once; calling finish again keeps it as it is.")
     };
-    format!("{base}\n\nWRITING THE PLAN WITH SCRIPT MODE'S TOOLS\nWrite the plan in timeline order with add_section: one call per footage block and its cut-in, or two, at most {MAX_ITEMS_PER_CALL} items a call. Each call adds after the last item unless you name `after` (an item ID). Each item is checked as it arrives (its word IDs in order, recording boundaries, narration, em dashes, reused cases, a note's words); a note for the video editor goes in an item's notes, never in its narration. If one is refused, the call adds nothing: fix that item and call again.{opening} When the whole plan is in, call review_plan: it checks the whole script as the app will save it ({checks}) and gives the totals. Fix what it reports with replace_items or remove_items, naming items by ID; never send the whole plan again. Then call finish with your report. Only the tools save the plan: don't write it out in a reply.{off_target}\n\nThe web's tools are for what the producer's note links or asks to be looked up; the script itself is written from the footage. {}", crate::web_tools::LINKS)
+    format!("{base}\n\nWRITING THE PLAN WITH SCRIPT MODE'S TOOLS\nWrite the plan in timeline order with add_section: one call per footage block and its cut-in, or two, at most {MAX_ITEMS_PER_CALL} items a call. Each call adds after the last item unless you name `after` (an item ID). Each item is checked as it arrives (its word IDs in order, recording boundaries, narration, em dashes, reused cases, a note's words); a note for the video editor goes in an item's notes, never in its narration. If one is refused, the call adds nothing: fix that item and call again.{opening} When the whole plan is in, call review_plan: it checks the whole script as the app will save it ({checks}) and gives the totals. Fix what it reports with replace_items or remove_items, naming items by ID; never send the whole plan again. Then call finish with your report and its blockers. Only the tools save the plan: don't write it out in a reply.{off_target}\n\nThe web's tools are for what the producer's note links or asks to be looked up; the script itself is written from the footage. {}", crate::web_tools::LINKS)
 }
 
 /// The request after the evidence.
@@ -850,9 +882,10 @@ fn fast_system(app: &App, script: &Value, format: &Format) -> String {
 /// price.
 fn fast_system_for(app: &App, brief: &Brief, format: &Format) -> String {
     format!(
-        "{}\n\nTHE EVIDENCE AND THE ASK (the same for every phase)\n\n{}\n\n{}",
+        "{}\n\nTHE EVIDENCE AND THE ASK (the same for every phase)\n\n{}\n\n{}\n\n{}",
         fast_system(app, &brief.script, format),
         plan::evidence(&brief.script, brief.research.as_ref(), &brief.names),
+        ready::told(&brief.script),
         request(&brief.note)
     )
 }
@@ -864,6 +897,7 @@ fn finish_system_for(app: &App, brief: &Brief, format: &Format) -> String {
         "the complete transcript is at the end of these instructions",
         "the joined plan is read with read_plan; the complete transcript is not in these instructions",
     );
+    let base = format!("{base}\n\n{}", ready::told(&brief.script));
     match brief.note.trim() {
         "" => base,
         note => format!("{base}\n\nTHE PRODUCER'S ASK\n{note}"),
@@ -916,7 +950,7 @@ fn finish_phase(outline: &Outline, notes: &[String], empty: &[usize]) -> String 
         let names: Vec<String> = empty.iter().map(|index| (index + 1).to_string()).collect();
         format!("\n\nSection {} came back empty: write it first, with add_section after the item before it.", names.join(", "))
     };
-    format!("YOUR PHASE: THE FINISH\nThe sections were written at once from this outline and joined in order; the whole plan is in (read_plan lists it).\n{}{notes}{missing}\n\nCall review_plan and fix what it reports by ID. Read the cut-ins where the sections meet: their writers didn't see each other's words, so cut a fact told twice and make each one follow on from what came before. Then call finish with the outline's report, corrected if the plan changed: {}", outline.list(), outline.report)
+    format!("YOUR PHASE: THE FINISH\nThe sections were written at once from this outline and joined in order; the whole plan is in (read_plan lists it).\n{}{notes}{missing}\n\nCall review_plan and fix what it reports by ID. Read the cut-ins where the sections meet: their writers didn't see each other's words, so cut a fact told twice and make each one follow on from what came before. Then call finish with the outline's report, corrected if the plan changed, and its blockers, checked against THE BRIEF: {}", outline.list(), outline.report)
 }
 
 // ------------------------------------------------------------------------------------------------- the build
@@ -1014,8 +1048,9 @@ async fn in_steps(
     let turn = Turn {
         system: steps_system(app, &brief.script, &shared.format),
         prompt: format!(
-            "{}\n\n{}",
+            "{}\n\n{}\n\n{}",
             plan::evidence(&brief.script, brief.research.as_ref(), &brief.names),
+            ready::told(&brief.script),
             request(&brief.note)
         ),
         max_turns: Some(MAX_TURNS),
@@ -1265,7 +1300,7 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
     // Asked without its review, the sections are joined and checked as finish would save them.
     if !brief.review {
         job.stage("Joining the sections");
-        if !joined.keep_anyway(&outline.report) {
+        if !joined.keep_anyway(&outline.report, Vec::new()) {
             return Err("The joined sections don't pass the script's checks. Build again; nothing was changed.".to_owned());
         }
         let mut built = joined.built(None, None)?;
@@ -1289,7 +1324,13 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
             failure.unwrap_or_else(|| "The trial's joined review did not finish.".to_owned())
         );
     }
-    let kept = joined.unfinished() && joined.keep_anyway(&outline.report);
+    let kept = joined.unfinished()
+        && joined.keep_anyway(
+            &outline.report,
+            vec![ready::unread(
+                "The sections were joined without their final check.",
+            )],
+        );
     let mut built = joined.built(failure.clone(), answer.as_ref())?;
     if let Some(failure) = failure.filter(|_| kept) {
         diag::warn(

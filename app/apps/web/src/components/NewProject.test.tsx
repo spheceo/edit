@@ -18,9 +18,11 @@ const mocks = vi.hoisted(() => ({
   scriptPreview: vi.fn(),
   navigate: vi.fn(),
   switchMachine: vi.fn(),
+  project: vi.fn(),
   directory: vi.fn(),
   toast: vi.fn(),
   checkVideos: vi.fn(),
+  unlinkedCases: vi.fn(),
   importYoutube: vi.fn(),
   importDrive: vi.fn(),
   importCompilation: vi.fn(),
@@ -38,6 +40,7 @@ vi.mock("../lib/api", async () => {
       importScript: (...args: unknown[]) => mocks.importScript(...args),
       createProject: (...args: unknown[]) => mocks.createProject(...args),
       attachScript: (...args: unknown[]) => mocks.attachScript(...args),
+      project: (...args: unknown[]) => mocks.project(...args),
       deleteProject: (...args: unknown[]) => mocks.deleteProject(...args),
       firstPrompt: (...args: unknown[]) => mocks.firstPrompt(...args),
       scriptPreview: (...args: unknown[]) => mocks.scriptPreview(...args),
@@ -47,6 +50,7 @@ vi.mock("../lib/api", async () => {
 
 vi.mock("../script/api", () => ({
   checkVideos: (...args: unknown[]) => mocks.checkVideos(...args),
+  unlinkedCases: (...args: unknown[]) => mocks.unlinkedCases(...args),
   importYoutube: (...args: unknown[]) => mocks.importYoutube(...args),
   importDrive: (...args: unknown[]) => mocks.importDrive(...args),
   importCompilation: (...args: unknown[]) => mocks.importCompilation(...args),
@@ -92,6 +96,7 @@ vi.mock("../lib/channels", async (original) => ({
   loadChannels: vi.fn(async () => {}),
 }));
 
+import { ApiError } from "../lib/api";
 import { useEditor } from "../lib/store";
 import { NewProject } from "./NewProject";
 import { ContextMenuHost } from "./ContextMenu";
@@ -164,6 +169,7 @@ beforeEach(() => {
   mocks.importScript.mockResolvedValue({ project: "proj-from-script" });
   mocks.createProject.mockResolvedValue({ project: { id: "proj-doc" } });
   mocks.attachScript.mockResolvedValue({ ok: true });
+  mocks.project.mockResolvedValue({ project: { id: "proj-doc" } });
   mocks.deleteProject.mockResolvedValue({ ok: true });
   mocks.firstPrompt.mockResolvedValue({ ok: true });
   mocks.scriptPreview.mockResolvedValue({ title: "Doc Title", style: "bodycam", files: 2, narration: 10, seconds: 600 });
@@ -245,6 +251,39 @@ describe("NewProject auto-start after import", () => {
     expect(mocks.firstPrompt).toHaveBeenLastCalledWith("proj-from-script", "Start the editing workflow.", mini);
     expect(mocks.switchMachine).toHaveBeenCalledWith(mini, "/p/proj-from-script");
     expect(mocks.navigate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["the import never started", { project: { id: "proj-doc" } }, 2],
+    ["the import had started and only its answer was lost", { project: { id: "proj-doc", script: { blocks: [] } } }, 1],
+  ])("a dropped connection keeps the project and its recording for the next try (%s)", async (_, found, attached) => {
+    mocks.scriptRows.mockResolvedValue({ scripts: [] });
+    mocks.upload.mockResolvedValue({ media: "recording" });
+    await renderOnLaptop();
+    await act(async () => findButton(/Laptop/).click());
+    await act(async () => findButton(/Studio/).click());
+    const url = "https://docs.google.com/document/d/abc123/edit";
+    await act(async () => {
+      setInputValue(field("Script"), url);
+      const data = new DataTransfer();
+      data.items.add(new File(["voice"], "narrator.wav"));
+      document.querySelector("[data-script]")!.dispatchEvent(Object.assign(new Event("drop", { bubbles: true }), { dataTransfer: data }));
+    });
+    await act(async () => { vi.advanceTimersByTime(350); });
+    // The tunnel drops as the import is asked for, and is still down on the first look after it.
+    mocks.attachScript.mockRejectedValueOnce(new ApiError("The tunnel isn’t answering.", 502, null));
+    mocks.project.mockRejectedValueOnce(new ApiError("The tunnel isn’t answering.", 502, null)).mockResolvedValue(found);
+    await act(async () => findButton("Start the edit").click());
+    await act(async () => findButton("Try again").click());
+    expect(mocks.attachScript).toHaveBeenCalledTimes(1);
+    await act(async () => findButton("Try again").click());
+    expect(mocks.project).toHaveBeenLastCalledWith("proj-doc", mini);
+    expect(mocks.createProject).toHaveBeenCalledTimes(1);
+    expect(mocks.upload).toHaveBeenCalledTimes(1);
+    expect(mocks.deleteProject).not.toHaveBeenCalled();
+    expect(mocks.attachScript).toHaveBeenCalledTimes(attached);
+    expect(mocks.attachScript).toHaveBeenLastCalledWith("proj-doc", url, undefined, mini);
+    expect(mocks.firstPrompt).toHaveBeenCalledWith("proj-doc", "Start the editing workflow.", mini);
   });
 
   it("queues firstPrompt by default when starting an edit from a script, and skips it when turned off", async () => {
@@ -436,7 +475,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, undefined, undefined, "ch-test", null);
+    expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, undefined, undefined, "ch-test", null, []);
   });
 
   it("asks for the channel first when there are several, and goes on with one press", async () => {
@@ -478,6 +517,57 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
     expect(findButton("Start the edit").disabled).toBe(false);
+  });
+
+  it("sends the cases a paste names without a link, so the script knows they're missing", async () => {
+    mocks.unlinkedCases.mockResolvedValue(["Case 4: The diner"]);
+    mocks.trelloCard.mockResolvedValue({ name: "Cops Thought No One Was Watching", lines: ["https://youtu.be/vid1", "https://youtu.be/vid2"], unlinked: ["Case 3: The park"], channel: "ch-test" });
+    mocks.checkVideos.mockImplementation((lines: string[]) => Promise.resolve(lines.map((url) => ({ url, title: url.slice(-4), durationMs: 600_000, reuse: false, problem: null, warning: null }))));
+    await renderDialog({ work: "script" });
+    await act(async () => {
+      setInputValue(document.querySelector("textarea")!, "https://trello.com/c/e2ILZPKP/12-cops\nCase 4: The diner");
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(550);
+    });
+    await flush();
+    await flush();
+    await act(async () => {
+      findButton("Write the script").click();
+    });
+    await flush();
+    expect(mocks.importCompilation.mock.calls.at(-1)?.at(-1)).toEqual(["Case 3: The park", "Case 4: The diner"]);
+  });
+
+  it.each([
+    ["one linked case beside one that isn't is a compilation missing it", "Case 1: The arrest\nhttps://youtu.be/vid1\nCase 2: The park", ["Case 2: The park"]],
+    ["a heading over its link isn't missing it", "Case 1: The arrest\nhttps://youtu.be/vid1\nCase 2: The park\nhttps://youtu.be/vid2", []],
+    ["one video under its heading is its own case", "Case 1: The arrest\nhttps://youtu.be/vid1", null],
+  ])("%s", async (_, paste, unlinked) => {
+    mocks.unlinkedCases.mockResolvedValue(unlinked ?? []);
+    mocks.checkVideos.mockImplementation((lines: string[]) => Promise.resolve(lines.map((url) => ({ url, title: url.slice(-4), durationMs: 600_000, reuse: false, problem: null, warning: null }))));
+    mocks.importCompilation.mockClear();
+    mocks.importYoutube.mockClear();
+    await renderDialog({ work: "script" });
+    await act(async () => {
+      setInputValue(document.querySelector("textarea")!, paste);
+      setInputValue(document.querySelector<HTMLInputElement>("input[type=text], input:not([type])")!, "Cops");
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(550);
+    });
+    await flush();
+    await flush();
+    await act(async () => {
+      [...document.querySelectorAll("button")].find((one) => one.textContent?.includes(channel.title))?.click();
+    });
+    await act(async () => {
+      findButton("Write the script").click();
+    });
+    await flush();
+    expect(mocks.unlinkedCases).toHaveBeenLastCalledWith(paste.split("\n"), null);
+    expect(mocks.importCompilation.mock.calls.at(-1)?.at(-1) ?? null).toEqual(unlinked);
+    expect(mocks.importYoutube).toHaveBeenCalledTimes(unlinked === null ? 1 : 0);
   });
 
   it("picks a pasted Trello card's channel when none is picked yet (#104)", async () => {

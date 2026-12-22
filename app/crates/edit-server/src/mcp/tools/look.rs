@@ -54,6 +54,39 @@ async fn draw_before(
     .await
 }
 
+/// The media the renderer reads for `frames`: what's on screen, not everything a clip names there. A hidden track's
+/// and one under full-frame footage aren't drawn (`evaluate_seen`), so either can be away (Dec 21: an offline clip on a
+/// hidden track refused a look at a frame that was all here). A coded effect may be drawn live with what's under it
+/// showing, so it covers nothing here.
+fn pictured(project: &Project, frames: &[i64]) -> std::collections::HashSet<String> {
+    use edit_core::Layer;
+    let coded = |layer: &Layer| {
+        matches!(layer, Layer::Video { media, .. }
+            if project.media(media).is_some_and(|media| media.effect.is_some()))
+    };
+    let mut seen = std::collections::HashSet::new();
+    for &frame in frames {
+        let scene = edit_core::evaluate(project, frame);
+        let top = scene
+            .layers
+            .iter()
+            .rposition(|layer| !coded(layer) && edit_core::covers_frame(project, &scene, layer))
+            .unwrap_or(0);
+        for layer in scene.layers.iter().skip(top) {
+            match layer {
+                Layer::Video { media, .. } => {
+                    seen.insert(media.clone());
+                }
+                Layer::Waveform { sources, .. } => {
+                    seen.extend(sources.iter().map(|one| one.media.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    seen
+}
+
 async fn draw_with<T, F>(
     app: &Arc<App>,
     live: &Live,
@@ -64,17 +97,7 @@ async fn draw_with<T, F>(
 where
     F: std::future::Future<Output = Result<T, String>>,
 {
-    let visible: std::collections::HashSet<_> = live
-        .project
-        .clips
-        .iter()
-        .filter(|clip| {
-            frames
-                .iter()
-                .any(|f| *f >= clip.start && *f < clip.start.saturating_add(clip.duration))
-        })
-        .filter_map(|clip| clip.media_id())
-        .collect();
+    let visible = pictured(&live.project, &frames);
     let mut project = (*live.project).clone();
     let mut footage = Vec::new();
     for media in project

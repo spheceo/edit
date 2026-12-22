@@ -38,7 +38,7 @@ impl Pixel {
 }
 
 pub(super) struct View {
-    at: f64,
+    pub(super) at: f64,
     pixels: Vec<Option<Pixel>>,
 }
 

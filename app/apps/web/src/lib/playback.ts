@@ -1431,12 +1431,15 @@ class Preview {
       clearTimeout(slow);
       this.nativeBusy = false;
       if (!this.native) return;
-      this.nativeDrawn = wanted;
+      // An edit sent while the frame was being read: the window skipped it, or drew it as the edit was before. It's
+      // asked again, behind the edit; taken as drawn, the old picture stayed up until the playhead moved.
+      const old = answer !== undefined && answer !== null && (answer.skipped || answer.revision < this.nativeRevision);
+      this.nativeDrawn = old ? null : wanted;
       this.nativeFailures = 0;
       this.nativeFrame(answer);
       this.setBuffering(false);
       if (!this.framed) { this.framed = true; this.notify(); }
-      if (this.nativeWanted !== wanted || this.nativeStale) this.drawNative();
+      if (this.nativeWanted !== wanted || this.nativeStale || old) this.drawNative();
     }, (error: unknown) => {
       clearTimeout(slow);
       this.nativeBusy = false;

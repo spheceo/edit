@@ -69,6 +69,8 @@ Rust is for the engine, player, and project model; TypeScript is for what waits 
 - `just app` / `just check` / `just trial-server` (`:7710`, `~/.edit-trials`) / `just nightly` (with permission only)
 - Data lives in `~/.edit` (prod) or `~/.edit-dev` (`just dev`). Copy a prod project to dev read-only: `just copy-to-dev --list` / `<id or name>`.
 - On Linux, processes started in an agent shell end with the turn (even under `setsid nohup`); use `systemd-run --user --same-dir --unit=<name> …` to outlive a turn. A source server serves `apps/web/dist` (rebuild with `just wasm && just web`, no restart needed).
+- Don't pass `--release` to `cargo test`, `check` or `clippy` unless what you're testing depends on optimised code (performance, or a bug that only shows in release): the release test build of `edit-server` peaks near 9 GB of RAM.
+- On `mandalorian`, only one `edit-server` compile runs at a time across all checkouts (`~/.cargo/bin/rustc-queue`). "rustc-queue: another edit-server compile is running" means yours is waiting its turn: let it wait, allow for that in timeouts, and don't bypass the queue or kill another agent's build.
 
 ## Dev vs Prod
 | | Dev (`just dev`, trial server, agents) | Prod (installed nightlies & releases) |

@@ -550,8 +550,7 @@ mod tests {
     #[test]
     fn a_window_that_loses_the_home_mid_switch_goes_at_once() {
         let home = tempfile::tempdir().unwrap();
-        let path = home.path().to_path_buf();
-        let (quitting, _) = hold(&path).expect("the first window takes the home");
+        let (quitting, _) = hold(home.path()).expect("the first window takes the home");
         // Named as another program's: this test's own pid is never a holder.
         quitting.lock.set_len(0).unwrap();
         (&quitting.lock).rewind().unwrap();
@@ -568,10 +567,10 @@ mod tests {
                 .unwrap();
             (&stream).write_all(b"closing\n").unwrap();
             std::thread::sleep(Duration::from_millis(300));
-            // Another window takes the home first. The lock goes to it without a moment free: let go, `claim` below,
-            // looking every 100 ms, could take the home before it on a busy machine.
-            let _ = std::fs::remove_file(&socket);
+            // Another window takes the home first: the lock names it, never free in between (let go of for even a
+            // moment, the window under test could take it, rightly, and there'd be nothing to lose).
             drop(listener);
+            let _ = std::fs::remove_file(&socket);
             let listener = UnixListener::bind(&socket).unwrap();
             lock.set_len(0).unwrap();
             (&lock).rewind().unwrap();

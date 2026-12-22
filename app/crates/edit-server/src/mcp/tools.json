@@ -1494,7 +1494,7 @@
     "name": "add_from_library"
   },
   {
-    "description": "Search the web privately from this machine (its own Chrome, headless, a throwaway profile: nothing in anyone's search history). Returns titles, links and snippets. Use it to learn a case from the news (names, the place, the date, what happened) before collecting images.",
+    "description": "Search the web privately from this machine (its own Chrome, headless, a throwaway profile: nothing in anyone's search history). Returns titles, links and snippets. Use it to learn a case from the news (names, the place, the date, what happened).",
     "inputSchema": {
       "properties": {
         "project_id": {
@@ -1513,11 +1513,11 @@
     "name": "search_web"
   },
   {
-    "description": "The readable text of a web page (a news story from search_web), the same private way.",
+    "description": "The readable text of a web page (a link the person gave, a news story from search_web), read privately from this machine.",
     "inputSchema": {
       "properties": {
         "limit": {
-          "description": "Characters to return (default 12000).",
+          "description": "Characters to return, 500 to 60000 (default 12000).",
           "type": "integer"
         },
         "project_id": {
@@ -1534,6 +1534,83 @@
       "type": "object"
     },
     "name": "read_page"
+  },
+  {
+    "description": "A YouTube video from its link, without downloading it: its thumbnail as a picture you see, its title, channel, views, length and date, its description and top comments, and what's said in it (its captions, with times). phrase narrows the words to the lines with those words. words: false gives the title, channel and thumbnail alone, at once: for when its look is what matters.",
+    "inputSchema": {
+      "properties": {
+        "phrase": {
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "words": {
+          "description": "false: its title, channel and thumbnail alone.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "name": "read_youtube"
+  },
+  {
+    "description": "What a YouTube channel's videos get: this work's own channel by default, or any channel's (one of the team's by name, or a link to any channel or one of its videos). top: its most viewed; recent: its newest. Each with its views, length, age and link, and their thumbnails on one numbered sheet you see.",
+    "inputSchema": {
+      "properties": {
+        "channel": {
+          "description": "Leave out for this channel; else a team channel's name or any YouTube link",
+          "type": "string"
+        },
+        "count": {
+          "description": "1 to 50 (25)",
+          "type": "number"
+        },
+        "order": {
+          "enum": [
+            "top",
+            "recent"
+          ],
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "channel_videos"
+  },
+  {
+    "description": "Search YouTube: each video's title, channel, link, length and views. Name the channel in the query for its video on a case (\"Red File Stephanie Lazarus\"); results vary, so when a named channel's video isn't among them, search again with other words (the channel with the victim's name, the case's headline words, count 15) before saying it isn't there.",
+    "inputSchema": {
+      "properties": {
+        "count": {
+          "description": "Videos, 1 to 15 (default 8).",
+          "type": "integer"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "search_youtube"
   },
   {
     "description": "A reviewer's comments on an export of this edit, read from its Frame.io share link (headless, about half a minute): every comment and reply with its timecode, its time and frame on this timeline (the export starts at frame 0) and the clips there (id, track, span, what it is), so each note is matched to what it's about. For a round of FEEDBACK (the feedback skill).",

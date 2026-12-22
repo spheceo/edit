@@ -30,8 +30,6 @@ macro_rules! tool {
 
 /// Each tool here, by name.
 pub const TOOLS: &[(&str, Handler)] = &[
-    ("search_web", tool!(search_web)),
-    ("read_page", tool!(read_page)),
     ("read_review", tool!(super::frame_review::read)),
     ("add_article", tool!(add_article)),
     ("case_articles", tool!(case_articles)),
@@ -81,36 +79,6 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 // ---------------------------------------------------------------------------------------------------- research
-
-async fn search_web(call: ToolCall) -> Answer {
-    let query = call.string("query").ok_or("query is required")?;
-    let found = crate::research_web::search_web(&call.app, query).await?;
-    if found.is_empty() {
-        return Ok(text("nothing found"));
-    }
-    Ok(text(
-        found
-            .iter()
-            .enumerate()
-            .map(|(index, hit)| {
-                format!(
-                    "{}. {}\n   {}\n   {}",
-                    index + 1,
-                    hit.title,
-                    hit.url,
-                    hit.snippet
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    ))
-}
-
-async fn read_page(call: ToolCall) -> Answer {
-    let url = call.string("url").ok_or("url is required")?;
-    let limit = clamp(call.int("limit"), 12_000, 500, 60_000);
-    Ok(text(crate::research_web::read_page(url, limit).await?))
-}
 
 async fn add_article(call: ToolCall) -> Answer {
     let url = call.string("url").ok_or("url is required")?;

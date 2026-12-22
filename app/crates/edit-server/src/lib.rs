@@ -188,6 +188,7 @@ pub mod voiceover;
 pub mod voices;
 pub mod waits;
 pub mod watch;
+pub mod web_tools;
 pub mod window;
 pub mod word_cuts;
 pub mod wyhash;

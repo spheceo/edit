@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use edit_core::Project;
 
+use crate::web_tools::LINKS;
 use crate::App;
 
 /// The video agent's tool and engine mechanics for graphics, footage, maps, sound, and the library.
@@ -417,7 +418,7 @@ pub fn agent_instructions_for(app: &App, project: &Project, provider: &str) -> S
         VIDEO_INSTRUCTIONS.to_owned()
     };
     format!(
-        "{preamble}{PICTURES}\n\n{video}\n\n{}{addons}{keeping}{memory}{skills}{state}\n\nTHIS PROJECT: \"{}\" ({}x{} at {} fps).",
+        "{preamble}{PICTURES}\n\n{video}\n\n{LINKS}\n\n{}{addons}{keeping}{memory}{skills}{state}\n\nTHIS PROJECT: \"{}\" ({}x{} at {} fps).",
         channel.unwrap_or_default(),
         project.name,
         settings.width,

@@ -275,6 +275,7 @@ pub async fn source(app: &App, id: &str, dir: &Path) -> Result<(Value, bool), St
         "channel": or_value(&info, "channel", "uploader"),
         "date": field(&info, "upload_date"),
         "duration": field(&info, "duration"),
+        "views": field(&info, "view_count"),
         "description": field(&info, "description"),
         "lines": caption_lines(&track),
         "comments": comments,

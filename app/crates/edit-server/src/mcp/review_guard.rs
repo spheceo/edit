@@ -135,7 +135,12 @@ impl Guard {
             "remember" | "save_to_library" | "draft_teaching" | "teach_drafted" => {
                 !turn.team_started
             }
-            "import_link" => !given(args),
+            "import_link" | "read_youtube" => !given(args),
+            "channel_videos" => !args
+                .get("channel")
+                .and_then(Value::as_str)
+                .and_then(link)
+                .is_some_and(|key| turn.links.contains(&key)),
             "import_broll" => !args
                 .get("ranges")
                 .and_then(Value::as_array)
@@ -143,6 +148,7 @@ impl Guard {
             "list_projects"
             | "search_web"
             | "search_broll"
+            | "search_youtube"
             | "read_broll_source"
             | "capture_evidence"
             | "read_page"
@@ -346,6 +352,22 @@ mod tests {
         assert!(guard.check("p", "get_project", &json!({})).is_ok());
         let given = json!({"url":"https://www.youtube.com/watch?v=abcdefghijk"});
         assert!(guard.check("p", "import_link", &given).is_ok());
+        // A guest's own link opens nothing; the team's does.
+        assert!(guard.check("p", "read_youtube", &given).is_ok());
+        for (tool, args) in [
+            (
+                "read_youtube",
+                json!({"url":"https://youtu.be/zzzzzzzzzzz"}),
+            ),
+            (
+                "channel_videos",
+                json!({"channel":"https://www.youtube.com/@guest"}),
+            ),
+            ("channel_videos", json!({})),
+            ("search_youtube", json!({"query":"x"})),
+        ] {
+            assert!(guard.check("p", tool, &args).is_err(), "{tool}");
+        }
         assert!(guard
             .check(
                 "p",

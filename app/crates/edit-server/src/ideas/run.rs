@@ -166,6 +166,13 @@ struct Tools {
 }
 
 impl scoped::Session for Tools {
+    fn channel(&self) -> Option<String> {
+        self.working
+            .place
+            .as_ref()
+            .map(|place| place.channel.clone())
+    }
+
     fn tools(&self) -> Vec<Value> {
         let mut all = tools();
         if self.working.place.is_some() {
@@ -1500,7 +1507,8 @@ fn idea_text(idea: &Idea) -> String {
 /// Tool mechanics, followed by the channel's Ideas lane.
 pub fn system(app: &App, channel: Option<&str>) -> String {
     format!(
-        "{SYSTEM}{}",
+        "{SYSTEM}\n\n{}{}",
+        crate::web_tools::LINKS,
         lanes::section(app, channel, "ideas", lanes::Teach::Tools, None)
     )
 }
@@ -1510,7 +1518,7 @@ const SYSTEM: &str = r#"# Role
 
 You help a producer title a YouTube video about one case for this channel: you repackage it into titles and a thumbnail guide. How this channel's titles, thumbnails and summaries are written is what it has been taught, below, and nothing else: there is no house style beside it. Where it says nothing, do plainly what the producer asks.
 
-Edit has already done the fetching: the case's details (title, description, views, outlier score), its transcript (or the article it comes from), whether the channel's Trello board already has it, the titles approved on its board and the length they run, its competitors, and the thumbnails you may look at, all in the message. You never fetch (but for the case's own video's pictures, with `scan_video` and `grab_frames`), and never push to Trello: the person sends the idea with a button once it's right.
+Edit has already done the fetching: the case's details (title, description, views, outlier score), its transcript (or the article it comes from), whether the channel's Trello board already has it, the titles approved on its board and the length they run, its competitors, and the thumbnails you may look at, all in the message. The case itself you never fetch (but for its own video's pictures, with `scan_video` and `grab_frames`); what the producer links or asks you to look up, you open (LINKS AND THE WEB, below). You never push to Trello: the person sends the idea with a button once it's right.
 
 # A repackaging run
 

@@ -167,12 +167,7 @@ async fn read_page(url: &str) -> Result<Option<(String, String, String)>, String
 /// A picture's bytes into `path`: a YouTube thumbnail (its CDN), or a Trello attachment (through the relay, which
 /// holds the key). Whether it came.
 pub async fn picture(app: &Arc<App>, url: &str, path: &Path) -> bool {
-    let hook = app.ideas.hooks.lock().picture.clone();
-    let bytes = match hook {
-        Some(hook) => hook(url.to_owned()).await,
-        None => fetch_picture(app, url).await,
-    };
-    match bytes {
+    match picture_bytes(app, url).await {
         Ok(bytes) if !bytes.is_empty() => std::fs::write(path, bytes).is_ok(),
         Ok(_) => false,
         Err(error) => {
@@ -188,8 +183,19 @@ pub async fn picture(app: &Arc<App>, url: &str, path: &Path) -> bool {
     }
 }
 
+/// A picture's bytes (a YouTube thumbnail, or a video's embed card, from where YouTube never asks for a sign-in; else
+/// the board's); empty when there's none.
+pub(crate) async fn picture_bytes(app: &App, url: &str) -> Result<Vec<u8>, String> {
+    let hook = app.ideas.hooks.lock().picture.clone();
+    match hook {
+        Some(hook) => hook(url.to_owned()).await,
+        None => fetch_picture(app, url).await,
+    }
+}
+
 async fn fetch_picture(app: &App, url: &str) -> Result<Vec<u8>, String> {
-    if url.starts_with("https://i.ytimg.com/") {
+    if url.starts_with("https://i.ytimg.com/") || url.starts_with("https://www.youtube.com/oembed?")
+    {
         let answer = app
             .relay
             .http()

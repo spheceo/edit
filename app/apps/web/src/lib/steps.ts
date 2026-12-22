@@ -27,6 +27,7 @@ const KINDS: Record<string, StepKind> = {
   read_page: "web",
   search_youtube: "web",
   read_youtube: "web",
+  channel_videos: "web",
   pull_feedback: "notes",
   find_images: "picture",
   WebSearch: "web",
@@ -130,6 +131,12 @@ export function stepTitle(entry: AgentEntry): string {
     case "read_page":
     case "WebFetch":
       return `Read ${host(str(a.url))}`;
+    case "search_youtube":
+      return `Searched YouTube for “${str(a.query)}”`;
+    case "read_youtube":
+      return "Looked at a YouTube video";
+    case "channel_videos":
+      return "Looked at a YouTube channel";
     case "get_edit_context":
       return count(a.clip_ids) > 0 ? `Read ${many(count(a.clip_ids), "clip")} of the edit` : "Read the edit";
     case "read_skill":

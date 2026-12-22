@@ -3,6 +3,8 @@
 //! they start and takes them back as they end (S7's script mode, S8's Ideas and Thumbnails); a token no session holds
 //! answers that the session has ended. During initialization the default protocol version is offered when the client
 //! leaves it out or asks for one these tools don't support.
+//!
+//! Every session also has the web's tools (web_tools.rs), added here so no chat can be without them.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -18,7 +20,7 @@ use axum::Router;
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 
-use crate::App;
+use crate::{web_tools, App};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", DEFAULT_PROTOCOL_VERSION];
@@ -89,6 +91,10 @@ pub type ToolFuture = Pin<Box<dyn Future<Output = ToolResult> + Send>>;
 pub trait Session: Send + Sync {
     fn tools(&self) -> Vec<Value>;
     fn call(&self, name: &str, args: Value) -> ToolFuture;
+    /// The channel it works for, by its key: the one `channel_videos` means when none is named.
+    fn channel(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The sessions by workspace and token.
@@ -120,6 +126,7 @@ impl Servers {
 
 /// The answer to one message on a scoped server; None for a notification.
 pub async fn answer_scoped(
+    app: &Arc<App>,
     message: &Value,
     server: Server,
     session: Option<Arc<dyn Session>>,
@@ -147,7 +154,11 @@ pub async fn answer_scoped(
         Some("ping") => Some(reply(json!({}))),
         Some("tools/list") => Some(match session {
             None => failure(-32001, server.ended()),
-            Some(session) => reply(json!({ "tools": session.tools() })),
+            Some(session) => {
+                let mut tools = session.tools();
+                tools.extend(web_tools::tools());
+                reply(json!({ "tools": tools }))
+            }
         }),
         Some("tools/call") => {
             let Some(session) = session else {
@@ -162,7 +173,18 @@ pub async fn answer_scoped(
                 .filter(|args| args.is_object())
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            Some(reply(session.call(name, args).await.to_json()))
+            let result = if web_tools::NAMES.contains(&name) {
+                match web_tools::answer(app, session.channel().as_deref(), name, &args).await {
+                    Ok(content) => ToolResult {
+                        content: content.iter().map(web_tools::Content::to_json).collect(),
+                        is_error: false,
+                    },
+                    Err(error) => ToolResult::text(error, true),
+                }
+            } else {
+                session.call(name, args).await
+            };
+            Some(reply(result.to_json()))
         }
         other => id.is_some().then(|| {
             let said = match other {
@@ -194,7 +216,7 @@ async fn scoped_request(
     };
     let mut answers = Vec::new();
     for message in &messages {
-        if let Some(answer) = answer_scoped(message, server, session.clone()).await {
+        if let Some(answer) = answer_scoped(&app, message, server, session.clone()).await {
             answers.push(answer);
         }
     }

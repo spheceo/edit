@@ -64,6 +64,36 @@ pub fn video_id(url: &str) -> Option<String> {
     .then_some(id)
 }
 
+/// Whether a link is to a YouTube channel (its handle, id or name, any of its tabs), not a video.
+pub fn is_channel(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let mut path = parsed.path().split('/').filter(|part| !part.is_empty());
+    on_youtube(&parsed)
+        && match path.next() {
+            Some(first) if first.starts_with('@') => first.len() > 1,
+            Some("channel" | "c" | "user") => path.next().is_some(),
+            _ => false,
+        }
+}
+
+/// Whether a link is to a list of videos (a channel, a playlist): never one to download.
+pub fn is_many(url: &str) -> bool {
+    is_channel(url)
+        || reqwest::Url::parse(url)
+            .is_ok_and(|parsed| on_youtube(&parsed) && parsed.path().starts_with("/playlist"))
+}
+
+fn on_youtube(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    ["www.", "m.", "music."]
+        .iter()
+        .find_map(|prefix| host.strip_prefix(prefix))
+        .unwrap_or(host)
+        == "youtube.com"
+}
+
 /// The proxy's address from the relay, kept ten minutes ("" when there's none).
 static PROXY: LazyLock<Mutex<Option<(i64, String)>>> = LazyLock::new(Default::default);
 /// A single refusal can be a transient fault. Two explicit refusals within ten minutes start the cooldown.

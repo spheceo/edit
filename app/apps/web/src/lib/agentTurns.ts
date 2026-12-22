@@ -127,11 +127,19 @@ const IDEA_TOOLS: Record<string, string> = {
   remember: "Kept a lesson for this channel",
   read_skill: "Read a lesson",
   other_channels: "Looked at another channel",
-  channel_videos: "Looked at the channel's videos",
 };
 
 /** A script's tools carry their own human label in the entry's text (script/chat/turn.ts). */
 const SCRIPT_TOOLS = new Set(["build_script", "plan_part", "read_timeline", "read_passages", "find_words", "remove_words", "insert_words", "arrange_word_clips", "arrange_time_clips", "insert_cut_in", "set_reuse_link", "move_clips", "reorder_clip", "trim_clip", "split_clip", "delete_items", "close_gaps", "set_label", "correct_word", "history", "select_clips", "move_playhead", "start_export", "inspect_frames", "read_assets", "curate_assets", "read_doc_comments", "find_silences", "read_audio", "review_cuts", "polish_clips", "remove_silences", "load_writing_skill", "read_script", "write_cut_ins", "set_outline", "set_opening", "add_section", "finish_section", "read_plan", "review_plan", "replace_items", "remove_items", "finish"]);
+
+/** What every chat can open (the server's web_tools.rs), as what it is doing and what it did. */
+export const WEB_TOOLS: Record<string, [string, string]> = {
+  read_youtube: ["Looking at a YouTube video", "Looked at a YouTube video"],
+  channel_videos: ["Looking at a YouTube channel", "Looked at a YouTube channel"],
+  search_youtube: ["Searching YouTube", "Searched YouTube"],
+  read_page: ["Reading a page", "Read a page"],
+  search_web: ["Searching the web", "Searched the web"],
+};
 
 /** A thumbnail tool, as what it is doing and what it did. */
 const THUMB_TOOLS: Record<string, [string, string]> = {
@@ -165,7 +173,8 @@ const THUMB_TOOLS: Record<string, [string, string]> = {
   remember: ["Keeping a lesson for this channel", "Kept a lesson for this channel"],
   read_skill: ["Reading a lesson", "Read a lesson"],
   other_channels: ["Looking at another channel", "Looked at another channel"],
-  channel_videos: ["Looking at the channel's videos", "Looked at the channel's videos"],
+  scan_video: ["Looking through the video", "Looked through the video"],
+  grab_frames: ["Taking pictures from the video", "Took pictures from the video"],
   Read: ["Looking closely at a picture", "Looked at a picture"],
 };
 
@@ -215,7 +224,7 @@ export function thumbActivity(run: ThumbRun | null, now = Date.now()): string {
   if (run === null || run.state === "queued") return "Waiting for a turn";
   const calls = run.trace?.flatMap((part) => (part.kind === "tools" ? part.calls : [])) ?? run.tools ?? [];
   const live = [...calls].reverse().find((call) => call.state === "running");
-  if (live !== undefined) return THUMB_TOOLS[live.name]?.[0] ?? "Working";
+  if (live !== undefined) return (THUMB_TOOLS[live.name] ?? WEB_TOOLS[live.name])?.[0] ?? "Working";
   if (run.trace?.at(-1)?.kind === "text") return "Writing";
   return thinkingWord(run.startedAt, now - run.startedAt);
 }

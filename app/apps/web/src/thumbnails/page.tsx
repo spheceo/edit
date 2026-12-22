@@ -8,7 +8,7 @@
 
 import { machinePath } from "../lib/devices";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, Link2, MessageSquare } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, Link2, MessageSquare, MessageSquarePlus } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
@@ -362,8 +362,6 @@ export function ThumbnailScreen({ id }: { id: string }) {
       <Header
         thumb={thumb}
         running={running}
-        commenting={commenting}
-        onCommenting={() => setCommenting((was) => !was)}
         onTitle={(title) =>
           void thumbnailsApi.change(id, { title }).then(
             ({ thumb, rev }) => show(thumb, rev),
@@ -397,6 +395,7 @@ export function ThumbnailScreen({ id }: { id: string }) {
                 canvas={canvas}
                 empty={design.layers.length === 0}
                 run={viewing === thumb.activeVersion ? thumb.run : null}
+                tool={design.layers.length > 0 && <CommentButton commenting={commenting} onToggle={() => setCommenting((was) => !was)} />}
                 onContextMenu={(event) => {
                   const image = showing();
                   if (image !== null) openMenu(event, imageMenu(image), { width: 190 });
@@ -440,8 +439,8 @@ function exportImage(image: Picture, type: Format): void {
 
 let scratch: CanvasRenderingContext2D | null = null;
 
-/** The way back, its name, the comment tool, the team's OpenArt credits and Download: nothing else (Sphe, Nov 4: undo and redo are the agent's, the ⋯ went; delete is on the list). */
-function Header({ thumb, running, commenting, onCommenting, onShare, onTitle, onDownload }: { thumb: Thumbnail | null; running: boolean; commenting: boolean; onCommenting: () => void; onShare: () => Promise<boolean>; onTitle: (title: string) => void; onDownload: (type: "image/png" | "image/jpeg") => void }) {
+/** The way back, its name, the team's OpenArt credits and Download: nothing else (Sphe, Nov 4: undo and redo are the agent's, the ⋯ went; delete is on the list). */
+function Header({ thumb, running, onShare, onTitle, onDownload }: { thumb: Thumbnail | null; running: boolean; onShare: () => Promise<boolean>; onTitle: (title: string) => void; onDownload: (type: "image/png" | "image/jpeg") => void }) {
   const [title, setTitle] = useState(thumb?.title ?? "");
   useEffect(() => setTitle(thumb?.title ?? ""), [thumb?.title]);
   const empty = thumb === null || thumb.design.layers.length === 0;
@@ -476,17 +475,6 @@ function Header({ thumb, running, commenting, onCommenting, onShare, onTitle, on
         style={{ width: titleWidth, maxWidth: "38vw" }}
       />
       <div className="flex-1" />
-      {thumb !== null && thumb.design.layers.length > 0 && (
-        <button
-          type="button"
-          title={commenting ? "Stop commenting (Esc)" : "Comment on the thumbnail (C)"}
-          aria-pressed={commenting}
-          onClick={onCommenting}
-          className={cx("mr-1 flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] transition-colors", commenting ? "bg-fg text-black" : "text-secondary hover:bg-hover hover:text-fg")}
-        >
-          <MessageSquare size={14} /> Comment
-        </button>
-      )}
       {thumb !== null && <OpenArtCredits running={running} />}
       <ShareLink disabled={empty} onShare={onShare} />
       {/* A JPEG by default (Sphe, Nov 4); the arrow beside it has PNG. */}
@@ -566,7 +554,22 @@ function OpenArtCredits({ running }: { running: boolean }) {
 
 // ---------------------------------------------------------------- the canvas
 
-function Stage({ canvas, empty, run, onContextMenu, children }: { canvas: React.RefObject<HTMLCanvasElement | null>; empty: boolean; run: ThumbRun | null; onContextMenu: (event: React.MouseEvent) => void; children: (scale: number) => ReactNode }) {
+/** Commenting on the thumbnail, just above its top right corner (Sphe, Dec 22), as the edit page's is in its player's. */
+function CommentButton({ commenting, onToggle }: { commenting: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      title={commenting ? "Stop commenting (Esc)" : "Comment on the thumbnail (C)"}
+      aria-pressed={commenting}
+      onClick={onToggle}
+      className={cx("flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] transition-colors", commenting ? "bg-fg text-black" : "text-secondary hover:bg-hover hover:text-fg")}
+    >
+      <MessageSquarePlus size={14} /> Comment
+    </button>
+  );
+}
+
+function Stage({ canvas, empty, run, tool, onContextMenu, children }: { canvas: React.RefObject<HTMLCanvasElement | null>; empty: boolean; run: ThumbRun | null; tool: ReactNode; onContextMenu: (event: React.MouseEvent) => void; children: (scale: number) => ReactNode }) {
   const area = useRef<HTMLDivElement>(null);
   const running = run !== null && (run.state === "running" || run.state === "queued");
   // The canvas as big as the space allows, at 16:9.
@@ -575,8 +578,9 @@ function Stage({ canvas, empty, run, onContextMenu, children }: { canvas: React.
     const node = area.current;
     if (node === null) return;
     const observer = new ResizeObserver(() => {
-      // Inside the room kept under it for the working pill.
-      const height = node.clientHeight - parseFloat(getComputedStyle(node).paddingBottom || "0");
+      // Inside the room kept over it for its tool, and under it for the working pill.
+      const { paddingTop, paddingBottom } = getComputedStyle(node);
+      const height = node.clientHeight - parseFloat(paddingTop || "0") - parseFloat(paddingBottom || "0");
       const width = Math.min(node.clientWidth, (height * WIDTH) / HEIGHT);
       setSize({ width, height: (width * HEIGHT) / WIDTH });
     });
@@ -586,7 +590,7 @@ function Stage({ canvas, empty, run, onContextMenu, children }: { canvas: React.
   const doing = thumbActivity(run);
   const fade = { initial: { opacity: 0 }, animate: { opacity: 1 }, exit: { opacity: 0 }, transition: { duration: 0.5, ease: [0.2, 0, 0, 1] } } as const;
   return (
-    <div ref={area} className="relative flex min-h-0 w-full flex-1 items-center justify-center pb-4">
+    <div ref={area} className="relative flex min-h-0 w-full flex-1 items-center justify-center pt-9 pb-4">
       {/* While Claude works: the page breathes behind the thumbnail. */}
       <AnimatePresence>{running && <motion.div key="aura" {...fade} className="pointer-events-none absolute -inset-x-4 -inset-y-2"><div className="working-aura" /></motion.div>}</AnimatePresence>
       <div style={{ width: size.width, height: size.height }} onContextMenu={onContextMenu} className="relative isolate shrink-0 rounded-xl select-none">
@@ -624,6 +628,7 @@ function Stage({ canvas, empty, run, onContextMenu, children }: { canvas: React.
           )}
         </AnimatePresence>
         {children(size.width / WIDTH)}
+        <div className="absolute right-0 bottom-full mb-1">{tool}</div>
       </div>
     </div>
   );

@@ -153,8 +153,8 @@ function mark(colour: string, fills: number): string {
 }
 
 async function bars(): Promise<void> {
-  // 22 points at 2x: a menu bar icon's own size.
-  await svgToPng(mark("#000", 0.8), 44, join(WINDOW, "menu-bar.png"));
+  // 18 points at 2x, the size tray-icon shows any picture at: another size was scaled to it, and soft.
+  await svgToPng(mark("#000", 0.8), 36, join(WINDOW, "menu-bar.png"));
   await svgToPng(mark("#fff", 0.9), 64, join(LINUX, "tray.png"));
 }
 

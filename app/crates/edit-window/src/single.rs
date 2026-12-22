@@ -131,6 +131,12 @@ pub fn claim(home: &Path, page: Option<&str>, replacing: bool) -> Option<Held> {
     }
 }
 
+/// Whether another window has the home now.
+pub fn taken(home: &Path) -> bool {
+    std::fs::File::open(home.join("window.lock"))
+        .is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
 /// The program the home's lock names (read without taking it): the window holding the home, or the one before it.
 fn holder(home: &Path) -> Option<u32> {
     let said = std::fs::read_to_string(home.join("window.lock")).ok()?;
@@ -364,6 +370,7 @@ mod tests {
             let _ = told.send(page);
             true
         });
+        assert!(taken(home.path()));
         assert!(claim(home.path(), None, false).is_none());
         assert_eq!(heard.recv_timeout(Duration::from_secs(5)).unwrap(), None);
         assert!(claim(home.path(), Some("/p/abc?at=3"), false).is_none());
@@ -372,6 +379,7 @@ mod tests {
             Some("/p/abc?at=3".to_owned())
         );
         let dev = tempfile::tempdir().unwrap();
+        assert!(!taken(dev.path()));
         assert!(
             claim(dev.path(), None, false).is_some(),
             "another home is another window's"

@@ -87,6 +87,30 @@ const LOOKS: [Duration; 3] = [
     Duration::from_secs(90),
 ];
 
+/// Opens Edit.app as only its icon, onto this server: its home said, or it would be the icon of `~/.edit`'s Edit.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn icon_command(bundle: &Path, home: &Path, port: u16) -> Vec<String> {
+    let (bundle, home, port) = (
+        bundle.to_string_lossy(),
+        home.to_string_lossy(),
+        port.to_string(),
+    );
+    [
+        "/usr/bin/open",
+        "-n",
+        "-g",
+        &bundle,
+        "--args",
+        "--background",
+        "--home",
+        &home,
+        "--port",
+        &port,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 /// Puts the icon where it was picked to be. Ends by itself.
 pub async fn show(app: Weak<App>) {
     #[cfg(target_os = "linux")]
@@ -107,18 +131,7 @@ pub async fn show(app: Weak<App>) {
             return;
         }
         if let Some(bundle) = crate::update::running_bundle() {
-            let port = app.port().to_string();
-            let open = [
-                "/usr/bin/open",
-                "-n",
-                "-g",
-                &bundle.to_string_lossy(),
-                "--args",
-                "--background",
-                "--port",
-                &port,
-            ]
-            .map(str::to_owned);
+            let open = icon_command(&bundle, app.store.home(), app.port());
             let _ = tokio::task::spawn_blocking(move || {
                 crate::process::run(&open, Duration::from_secs(20))
             })
@@ -293,5 +306,31 @@ mod tests {
             assert!(icon.data.as_chunks::<4>().0.contains(&[255; 4]));
         }
         assert!(in_menu_bar("both") && in_menu_bar("menu-bar") && !in_menu_bar("dock"));
+    }
+
+    /// Without its home, a login's icon for another home's Edit opened onto `~/.edit`'s.
+    #[test]
+    fn the_icon_a_login_opens_is_its_own_homes() {
+        let said = icon_command(
+            Path::new("/Applications/Edit.app"),
+            Path::new("/tmp/other home"),
+            7711,
+        );
+        let args: Vec<&str> = said.iter().map(String::as_str).collect();
+        assert_eq!(
+            args.get(3..),
+            Some(
+                [
+                    "/Applications/Edit.app",
+                    "--args",
+                    "--background",
+                    "--home",
+                    "/tmp/other home",
+                    "--port",
+                    "7711"
+                ]
+                .as_slice()
+            )
+        );
     }
 }

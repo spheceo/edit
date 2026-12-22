@@ -145,6 +145,11 @@ fn main() -> ExitCode {
     // One window per home: one open already is brought forward instead, and this program goes before it's a window.
     let replacing = args.iter().any(|arg| arg == "--replacing") || flag("--relaunched").is_some();
     let asked_page = flag("--page").and_then(|page| single::page_path(&page));
+    let background = args.iter().any(|arg| arg == "--background");
+    // Only the icon was asked for (a login), and an Edit that's open has it: nobody asked for its window.
+    if background && !replacing && single::taken(&home) {
+        return ExitCode::SUCCESS;
+    }
     // First, before anything slow (the login shell below): a second Edit is gone at once.
     let Some(held) = single::claim(&home, asked_page.as_deref(), replacing) else {
         eprintln!("edit: Edit is already open for {}", home.display());
@@ -153,14 +158,14 @@ fn main() -> ExitCode {
     // Opened from Finder: the login shell's PATH and keys for the server inside, before any thread starts (it takes
     // none of the home's: `home` above stands).
     edit_server::config::adopt_shell_env();
-    // Host mode (the installed home's login service) serves, started now if it isn't; the window is only its window.
-    let host = home == edit_server::files::user_home().join(".edit") && host_mode();
-    let (server, port) =
-        if host && start_service(port) && serving::running_port(&home) == Some(port) {
-            (None, port)
-        } else {
-            serve_here(&home, port)
-        };
+    // Host mode (the home's login service) serves, started now if it isn't; the window is only its window.
+    let host = host_mode(&home);
+    let served = if host {
+        service_port(&home, port)
+    } else {
+        None
+    };
+    let (server, port) = served.map_or_else(|| serve_here(&home, port), |port| (None, port));
     let base = format!("http://127.0.0.1:{port}/");
     // Opened again (`relaunch`, an update): the page it was on.
     let page = flag("--page")
@@ -176,7 +181,7 @@ fn main() -> ExitCode {
         edit_server::app_icon::read(&home),
         Some(Showing {
             place: edit_server::show_in::read(&home),
-            background: args.iter().any(|arg| arg == "--background"),
+            background,
         }),
     );
 }
@@ -724,8 +729,11 @@ fn relaunch(handle: &AppHandle, ours: &Ours, build: &str) -> bool {
         open.arg("-g");
     }
     let port = ours.port.to_string();
+    // Its home too: without it, another home's window came back as `~/.edit`'s.
     open.arg(&bundle)
         .arg("--args")
+        .arg("--home")
+        .arg(edit_server::config::default_home())
         .args(["--port", &port, "--relaunched", build]);
     if let Some(page) = &page {
         open.args(["--page", page.as_str()]);
@@ -900,6 +908,10 @@ fn open_in_browser(url: &Url) {
 /// Brings the window to the front, out of the Dock if it was minimized; opened again if Edit is only in the menu bar.
 fn bring_forward(handle: &AppHandle) {
     #[cfg(target_os = "macos")]
+    if handle.state::<menu_bar::Place>().wanted_again() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
     if handle.get_webview_window("main").is_none() {
         let handle = handle.clone();
         let _ = handle.clone().run_on_main_thread(move || {
@@ -926,8 +938,14 @@ fn bring_forward(handle: &AppHandle) {
 
 /// Brings the window forward on `path`, as a notice's click does (the page follows `edit:open`).
 fn show_page(handle: &AppHandle, path: &str) {
-    let Some(window) = handle.get_webview_window("main") else {
-        // Closed, with Edit in the menu bar: opened on that page.
+    #[cfg(target_os = "macos")]
+    let open = handle
+        .get_webview_window("main")
+        .filter(|_| !handle.state::<menu_bar::Place>().wanted_again());
+    #[cfg(not(target_os = "macos"))]
+    let open = handle.get_webview_window("main");
+    let Some(window) = open else {
+        // Closed (or closing), with Edit in the menu bar: opened on that page.
         #[cfg(target_os = "macos")]
         {
             let place = handle.state::<menu_bar::Place>();
@@ -948,39 +966,42 @@ fn show_page(handle: &AppHandle, path: &str) {
 
 /// The login service might have been set up over SSH, before a desktop login.
 #[cfg(target_os = "macos")]
-fn host_mode() -> bool {
-    edit_cli::host::host_on(&edit_cli::host::default_home())
+fn host_mode(home: &Path) -> bool {
+    edit_cli::host::host_on(&home.to_string_lossy())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn host_mode() -> bool {
+fn host_mode(_home: &Path) -> bool {
     false
 }
 
-/// The login service serving on `port`: already, or started now (true once it answers). False when
-/// launchd couldn't start it, or it didn't answer in 30 s.
+/// The port the home's login service serves on: already, or started now (once it answers). None when launchd
+/// couldn't start it, it didn't answer in 30 s, or something else has `port`.
 #[cfg(target_os = "macos")]
-fn start_service(port: u16) -> bool {
-    if TcpListener::bind(("127.0.0.1", port)).is_err() {
-        return true;
+fn service_port(home: &Path, port: u16) -> Option<u16> {
+    if let Some(serving) = serving::running_port(home) {
+        return Some(serving);
     }
-    if !edit_cli::host::start_service(&edit_cli::host::default_home()) {
+    if TcpListener::bind(("127.0.0.1", port)).is_err() {
+        return None;
+    }
+    if !edit_cli::host::start_service(&home.to_string_lossy()) {
         eprintln!("edit: launchd couldn't start Edit's login service; starting the server here");
-        return false;
+        return None;
     }
     let asked = Instant::now();
     while asked.elapsed() < Duration::from_secs(30) {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return true;
+        if let Some(serving) = serving::running_port(home) {
+            return Some(serving);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    false
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
-fn start_service(_port: u16) -> bool {
-    false
+fn service_port(_home: &Path, _port: u16) -> Option<u16> {
+    None
 }
 
 /// Reads Edit's per-run API token from `<home>/logs/running.json`, if present for `port`.

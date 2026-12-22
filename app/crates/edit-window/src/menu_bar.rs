@@ -11,6 +11,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSMenu};
 use tauri::menu::MenuBuilder;
 use tauri::tray::TrayIconBuilder;
 use tauri::{ActivationPolicy, AppHandle, Manager, Url};
@@ -27,6 +29,8 @@ pub struct Place {
     leaving: Arc<AtomicBool>,
     /// The window is being closed (its preview taken down first).
     closing: AtomicBool,
+    /// Asked for again while it was: opened anew once it's gone.
+    again: AtomicBool,
 }
 
 impl Place {
@@ -37,6 +41,7 @@ impl Place {
             host,
             leaving,
             closing: AtomicBool::new(false),
+            again: AtomicBool::new(false),
         }
     }
 
@@ -44,6 +49,15 @@ impl Place {
         self.show
             .lock()
             .map_or_else(|_| "dock".to_owned(), |show| show.clone())
+    }
+
+    /// Whether the window is on its way out, noting that it's wanted again.
+    pub fn wanted_again(&self) -> bool {
+        let closing = self.closing.load(Ordering::SeqCst);
+        if closing {
+            self.again.store(true, Ordering::SeqCst);
+        }
+        closing
     }
 
     pub fn page(&self) -> Option<Url> {
@@ -77,12 +91,34 @@ fn in_dock(show: &str, window: bool) -> bool {
 
 /// The Dock's tile there or not, for a window that's open (or opening) or not. On the main thread.
 pub fn dock(handle: &AppHandle, window: bool) {
-    let policy = if in_dock(&handle.state::<Place>().picked(), window) {
+    let tile = in_dock(&handle.state::<Place>().picked(), window);
+    let had = has_tile();
+    let _ = handle.set_activation_policy(if tile {
         ActivationPolicy::Regular
     } else {
         ActivationPolicy::Accessory
-    };
-    let _ = handle.set_activation_policy(policy);
+    });
+    if tile && !had {
+        own_menus();
+    }
+}
+
+/// Whether macOS has this program as an ordinary app, with a Dock tile and menus of its own.
+fn has_tile() -> bool {
+    MainThreadMarker::new().is_none_or(|main| {
+        NSApplication::sharedApplication(main).activationPolicy()
+            == NSApplicationActivationPolicy::Regular
+    })
+}
+
+/// Edit's own menus at the top of the screen. macOS draws them as an app comes to the front, so one that was in front
+/// already as it got its Dock tile kept the last app's there until it was left and come back to. Hiding the bar and
+/// showing it again, in one go, draws it anew without taking the keyboard from anything.
+fn own_menus() {
+    if let Some(main) = MainThreadMarker::new() {
+        NSMenu::setMenuBarVisible(false, main);
+        NSMenu::setMenuBarVisible(true, main);
+    }
 }
 
 /// Edit shown where `show` says from now on.
@@ -164,10 +200,16 @@ pub fn close(handle: &AppHandle) {
             eprintln!("edit: the preview, closing the window: {error}");
         }
         let _ = window.destroy();
-        handle
-            .state::<Place>()
-            .closing
-            .store(false, Ordering::SeqCst);
+        // Gone from the app only once the main thread has let go of it: opened again before that, nothing opened.
+        let since = std::time::Instant::now();
+        while handle.get_webview_window("main").is_some() && since.elapsed().as_secs() < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let place = handle.state::<Place>();
+        place.closing.store(false, Ordering::SeqCst);
+        if place.again.swap(false, Ordering::SeqCst) {
+            crate::bring_forward(&handle);
+        }
     });
 }
 

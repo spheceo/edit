@@ -41,7 +41,7 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColor", "CGColorSpace"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
 # The Dock's icon while Edit runs (src/dock_icon.rs): NSApplication, NSImage.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSResponder", "NSGraphics", "NSApplication", "NSImage", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSResponder", "NSGraphics", "NSApplication", "NSImage", "NSMenu", "NSRunningApplication", "objc2-core-foundation", "objc2-quartz-core"] }
 
 # Signals the server and what it started (its process group) when the window quits.
 [target.'cfg(unix)'.dependencies]

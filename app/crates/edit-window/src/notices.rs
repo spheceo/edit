@@ -30,7 +30,7 @@ use objc2_user_notifications::{
     UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
     UNUserNotificationCenterDelegate,
 };
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 use crate::Notice;
 
@@ -110,20 +110,11 @@ fn path_of(identifier: &str) -> Option<&str> {
         .filter(|path| path.starts_with('/'))
 }
 
-/// Brings the window forward on `path`.
+/// Brings the window forward on `path` (opened again, if only Edit's icon in the menu bar was left).
 fn open(path: &str) {
-    let Some(window) = APP.get().and_then(|app| app.get_webview_window("main")) else {
-        return;
-    };
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
-    let Ok(detail) = serde_json::to_string(path) else {
-        return;
-    };
-    let _ = window.eval(format!(
-        "window.dispatchEvent(new CustomEvent('edit:open', {{ detail: {detail} }}))"
-    ));
+    if let Some(app) = APP.get() {
+        crate::show_page(app, path);
+    }
 }
 
 /// Gets ready to post: a click is handled, and macOS asks the person once

@@ -56,8 +56,27 @@ afterEach(async () => {
 
 describe("accounts through the relay", () => {
   it("can't be called: every accounts function is the accounts Worker's alone", () => {
-    expect(ACCOUNTS_FUNCTIONS).toHaveLength(31);
+    expect(ACCOUNTS_FUNCTIONS).toHaveLength(34);
     for (const name of ACCOUNTS_FUNCTIONS) for (const kind of ["query", "mutation", "action"]) expect(callable(name, kind)).toBe(false);
+  });
+});
+
+describe("bots connected to Edit", () => {
+  const run = (name: string, args: Record<string, unknown>) => PORTS.get(`accounts:${name}`)!.run(ctx, args) as Promise<unknown>;
+
+  it("lists and ends a person's own bots, never an app's sign-in or another person's", async () => {
+    const bot = await insert("accountSessions", { ...session("bot-abc-1", "a"), label: "Grok Bot · grok.com" });
+    const edit = await insert("accountSessions", session("k5", "a"));
+    await insert("accountSessions", { ...session("bot-old-1", "a"), expiresAt: T0 - 1 });
+    expect(((await run("bots", { personId: PERSON })) as { id: string; label: string }[]).map((one) => [one.id, one.label])).toEqual([[bot, "Grok Bot · grok.com"]]);
+    expect(await run("botConnected", { sessionKey: "bot-abc-1" })).toBe(true);
+    expect(await run("botConnected", { sessionKey: "k5" })).toBe(false);
+    expect(await run("botConnected", { sessionKey: "bot-old-1" })).toBe(false);
+    const stranger = encode(10_001, new Uint8Array(16).fill(2));
+    expect(await run("endBot", { personId: stranger, sessionId: bot })).toEqual({ ended: 0 });
+    expect(await run("endBot", { personId: PERSON, sessionId: edit })).toEqual({ ended: 0 });
+    expect(await run("endBot", { personId: PERSON, sessionId: bot })).toEqual({ ended: 1 });
+    expect(await run("botConnected", { sessionKey: "bot-abc-1" })).toBe(false);
   });
 });
 

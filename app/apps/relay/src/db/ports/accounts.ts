@@ -822,7 +822,7 @@ const person = queryPort({ ...ACTOR, personId: "string" }, async (tx, args) => {
   const now = tx.now;
   const sessions = (await sessionsOf(tx, found._id))
     .filter((session) => session.expiresAt > now)
-    .map((session) => ({ id: session._id, app: session.app, label: session.label, createdAt: session.createdAt, lastUsedAt: session.lastUsedAt, expiresAt: session.expiresAt }))
+    .map((session) => ({ id: session._id, app: session.app, label: session.label, createdAt: session.createdAt, lastUsedAt: session.lastUsedAt, expiresAt: session.expiresAt, ...(isBot(session) ? { bot: true } : {}) }))
     .sort((a, b) => b.lastUsedAt - a.lastUsedAt);
   const history = await tx.read("accountAudit", { index: ["personId", "at"], eq: { personId: found._id }, order: "desc", limit: 50 });
   return { ...view(found), sessions, audit: history.map(auditView) };
@@ -919,6 +919,40 @@ const endSession = mutationPort({ ...ACTOR, sessionId: "string" }, async (tx, ar
   return { ended: 1 };
 });
 
+/**
+ * A bot someone connected to Edit (Grok Bot, ChatGPT, Claude: accounts' src/bots.ts) signs in as an Edit session whose
+ * key begins with this. Accounts alone makes keys, so nothing else can pass for one.
+ */
+const isBot = (session: Session) => session.key.startsWith("bot-");
+
+/** The bots a person has connected, the last used first: their own to see and disconnect. */
+const bots = queryPort({ personId: "string", proof: "string?" }, async (tx, args) => {
+  await vouched(tx.ctx, "person", args.personId, args.proof);
+  const now = tx.now;
+  return (await sessionsOf(tx, args.personId, "edit"))
+    .filter((session) => isBot(session) && session.expiresAt > now)
+    .map((session) => ({ id: session._id, label: session.label, createdAt: session.createdAt, lastUsedAt: session.lastUsedAt }))
+    .sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+});
+
+/** Whether a bot is still connected, by its session's key (its token carries it; the secret half never leaves accounts). */
+const botConnected = queryPort({ sessionKey: "string" }, async (tx, args) => {
+  const session = (await tx.first("accountSessions", { index: ["key"], eq: { key: args.sessionKey } })) as Session | null;
+  return session !== null && isBot(session) && session.expiresAt > tx.now;
+});
+
+/** Disconnects one of the person's own bots; anything else of theirs, or anyone else's, is left alone. */
+const endBot = mutationPort({ personId: "string", proof: "string?", sessionId: "string" }, async (tx, args) => {
+  await vouched(tx.ctx, "person", args.personId, args.proof);
+  const id = await normalizeId(tx.ctx, "accountSessions", args.sessionId);
+  const session = id ? ((await tx.get("accountSessions", id)) as Session | null) : null;
+  if (!session || session.personId !== args.personId || !isBot(session)) return { ended: 0 };
+  await tx.delete("accountSessions", session._id);
+  const owner = (await tx.get("accountPeople", session.personId)) as Person | null;
+  await audit(tx, owner, "sessions.end", owner, { app: session.app, label: session.label });
+  return { ended: 1 };
+});
+
 const addPermission = mutationPort({ ...ACTOR, app: "string", feature: "string", label: "string" }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const name = /^[a-z][a-z0-9-]{0,31}$/;
@@ -995,6 +1029,9 @@ export const accountsPorts: [string, Port][] = [
   ["accounts:setAdmin", setAdmin],
   ["accounts:signOutEverywhere", signOutEverywhere],
   ["accounts:endSession", endSession],
+  ["accounts:bots", bots],
+  ["accounts:botConnected", botConnected],
+  ["accounts:endBot", endBot],
   ["accounts:addPermission", addPermission],
   ["accounts:seed", seed],
 ];

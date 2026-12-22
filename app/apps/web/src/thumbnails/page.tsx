@@ -507,9 +507,9 @@ function Header({ thumb, running, link, behind, onLink, onTitle, onDownload }: {
       <ChannelLogo channel={thumb?.channel} />
       <div className="flex-1" />
       {thumb !== null && <OpenArtCredits running={running} />}
-      <ReviewLink disabled={empty} link={link} behind={behind} onLink={onLink} />
+      <ReviewLink disabled={empty} link={link} onLink={onLink} />
       {/* A JPEG by default (Sphe, Nov 4); the arrow beside it has PNG. */}
-      <div className="mr-1.5 flex">
+      <div className="flex">
         <Button variant="subtle" size="sm" className="rounded-r-none" disabled={empty} onClick={() => onDownload("image/jpeg")}>
           <Download size={14} /> Download
         </Button>
@@ -529,8 +529,11 @@ function Header({ thumb, running, link, behind, onLink, onTitle, onDownload }: {
           <ChevronDown size={13} />
         </Button>
       </div>
+      <UpdateLink disabled={empty} link={link} behind={behind} onLink={onLink} />
       <UpdateButton />
-      <AppMenu />
+      <div className="ml-1.5 flex">
+        <AppMenu />
+      </div>
     </header>
   );
 }
@@ -538,35 +541,48 @@ function Header({ thumb, running, link, behind, onLink, onTitle, onDownload }: {
 /**
  * The thumbnail's one review link: whoever has it draws on the thumbnail there, and what they say comes in as comments
  * here. Share puts the thumbnail up and copies the link; from then on it's Copy link, which changes nothing, and
- * Update link beside it only while a version was changed, added or removed since (Sphe, Dec 22: "when I click
+ * UpdateLink shows only while a version was changed, added or removed since (Sphe, Dec 22: "when I click
  * Share, I don't know whether I have created the link or I am now creating a duplicate… when you just see that there
  * are some changes that are not pushed to the link, you push those changes to the link and it just updates there").
  */
-export function ReviewLink({ disabled, link, behind, onLink }: { disabled: boolean; link: string | null; behind: boolean; onLink: (update: boolean) => Promise<boolean> }) {
-  const [state, setState] = useState<"idle" | "sharing" | "copied" | "updating" | "updated">("idle");
-  useEffect(() => {
-    if (state !== "copied" && state !== "updated") return;
-    const back = setTimeout(() => setState("idle"), 1_800);
-    return () => clearTimeout(back);
-  }, [state]);
-  const busy = disabled || state === "sharing" || state === "updating";
-  const go = (update: boolean) => {
+export function ReviewLink({ disabled, link, onLink }: { disabled: boolean; link: string | null; onLink: (update: boolean) => Promise<boolean> }) {
+  const [state, setState] = useState<"idle" | "busy" | "done">("idle");
+  useSettle(state, setState);
+  const go = () => {
     // Copying a link that's there already is done at once: only what goes up is waited for in words.
-    if (update || link === null) setState(update ? "updating" : "sharing");
-    void onLink(update).then((done) => setState(!done ? "idle" : update ? "updated" : "copied"));
+    if (link === null) setState("busy");
+    void onLink(false).then((done) => setState(done ? "done" : "idle"));
   };
   return (
-    <>
-      {link !== null && (behind || state === "updating" || state === "updated") && (
-        <Button variant="subtle" size="sm" title="The link shows the thumbnail as it was. Show it as it is now" disabled={busy} onClick={() => state !== "updated" && go(true)}>
-          {state === "updated" ? <Check size={14} /> : <RefreshCw size={14} />} {state === "updating" ? "Updating…" : state === "updated" ? "Updated" : "Update link"}
-        </Button>
-      )}
-      <Button variant="subtle" size="sm" title={link === null ? "Put it up for feedback and copy its link" : "Copy its feedback link"} disabled={busy} onClick={() => go(false)}>
-        {state === "copied" ? <Check size={14} /> : <Link2 size={14} />} {state === "copied" ? "Link copied" : state === "sharing" ? "Sharing…" : link === null ? "Share" : "Copy link"}
-      </Button>
-    </>
+    <Button variant="subtle" size="sm" title={link === null ? "Put it up for feedback and copy its link" : "Copy its feedback link"} disabled={disabled || state === "busy"} onClick={go}>
+      {state === "done" ? <Check size={14} /> : <Link2 size={14} />} {state === "done" ? "Link copied" : state === "busy" ? "Sharing…" : link === null ? "Share" : "Copy link"}
+    </Button>
   );
+}
+
+/** Puts what changed on the review link. After Download, before the profile (Sphe, Dec 22). */
+export function UpdateLink({ disabled, link, behind, onLink }: { disabled: boolean; link: string | null; behind: boolean; onLink: (update: boolean) => Promise<boolean> }) {
+  const [state, setState] = useState<"idle" | "busy" | "done">("idle");
+  useSettle(state, setState);
+  if (link === null || (!behind && state === "idle")) return null;
+  const go = () => {
+    setState("busy");
+    void onLink(true).then((done) => setState(done ? "done" : "idle"));
+  };
+  return (
+    <Button variant="subtle" size="sm" title="The link shows the thumbnail as it was. Show it as it is now" disabled={disabled || state === "busy"} onClick={() => state !== "done" && go()}>
+      {state === "done" ? <Check size={14} /> : <RefreshCw size={14} />} {state === "busy" ? "Updating…" : state === "done" ? "Updated" : "Update link"}
+    </Button>
+  );
+}
+
+/** What a button says it did, said for a moment. */
+function useSettle(state: "idle" | "busy" | "done", setState: (state: "idle") => void) {
+  useEffect(() => {
+    if (state !== "done") return;
+    const back = setTimeout(() => setState("idle"), 1_800);
+    return () => clearTimeout(back);
+  }, [state, setState]);
 }
 
 /**

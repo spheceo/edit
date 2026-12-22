@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import type { Design, Thumbnail } from "../lib/thumbnails";
-import { linkShows, ReviewLink, sameDesign } from "./page";
+import { linkShows, ReviewLink, sameDesign, UpdateLink } from "./page";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -22,24 +22,24 @@ const press = (label: string) => act(async () => [...node.querySelectorAll("butt
 
 it("puts it up once, then only copies the link", async () => {
   const onLink = vi.fn(async () => true);
-  act(() => root.render(<ReviewLink disabled={false} link={null} behind={false} onLink={onLink} />));
+  act(() => root.render(<ReviewLink disabled={false} link={null} onLink={onLink} />));
   expect(words()).toEqual(["Share"]);
   await press("Share");
   expect(onLink).toHaveBeenLastCalledWith(false);
-  act(() => root.render(<ReviewLink disabled={false} link="https://x/r/1" behind={false} onLink={onLink} />));
+  act(() => root.render(<ReviewLink disabled={false} link="https://x/r/1" onLink={onLink} />));
   expect(words()).toEqual(["Link copied"]);
 });
 
-it("offers Update link beside Copy link while the link shows something else", async () => {
+it("offers Update link only while the link shows something else", async () => {
   const onLink = vi.fn(async () => true);
-  act(() => root.render(<ReviewLink disabled={false} link="https://x/r/1" behind={false} onLink={onLink} />));
-  expect(words()).toEqual(["Copy link"]);
-  act(() => root.render(<ReviewLink disabled={false} link="https://x/r/1" behind onLink={onLink} />));
-  expect(words()).toEqual(["Update link", "Copy link"]);
+  act(() => root.render(<UpdateLink disabled={false} link="https://x/r/1" behind={false} onLink={onLink} />));
+  expect(words()).toEqual([]);
+  act(() => root.render(<UpdateLink disabled={false} link="https://x/r/1" behind onLink={onLink} />));
+  expect(words()).toEqual(["Update link"]);
   await press("Update link");
   expect(onLink).toHaveBeenLastCalledWith(true);
-  act(() => root.render(<ReviewLink disabled={false} link="https://x/r/1" behind={false} onLink={onLink} />));
-  expect(words()).toEqual(["Updated", "Copy link"]);
+  act(() => root.render(<UpdateLink disabled={false} link="https://x/r/1" behind={false} onLink={onLink} />));
+  expect(words()).toEqual(["Updated"]);
 });
 
 it("tells a layout from another by what's in it, not the order it came in", () => {

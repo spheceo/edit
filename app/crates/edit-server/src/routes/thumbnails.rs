@@ -44,7 +44,7 @@ use crate::ideas::{by, may_idea, may_ideas, workspaces_of};
 use crate::routes::ideas::read_json;
 use crate::team_docs::{now, Failure};
 use crate::thumbnails::design::{
-    add_comment, edit_comment, record, same_design, switch_version, take_final,
+    add_comment, edit_comment, same_design, switch_version, take_final,
 };
 use crate::thumbnails::types::{fresh, new_id, Render, ThumbImage, Thumbnail};
 use crate::thumbnails::{assets, cloud, openart, render, review, run, size};

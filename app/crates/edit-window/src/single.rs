@@ -568,22 +568,14 @@ mod tests {
                 .unwrap();
             (&stream).write_all(b"closing\n").unwrap();
             std::thread::sleep(Duration::from_millis(300));
+            // Another window takes the home first. The lock goes to it without a moment free: let go, `claim` below,
+            // looking every 100 ms, could take the home before it on a busy machine.
             let _ = std::fs::remove_file(&socket);
-            drop(lock);
             drop(listener);
-            // Another window takes the home first (in a loop: a `sleep` other tests spawn may hold it while it forks).
-            let (winner, _) = (0..100)
-                .find_map(|_| {
-                    hold(&path).or_else(|| {
-                        std::thread::sleep(Duration::from_millis(20));
-                        None
-                    })
-                })
-                .expect("the other window takes the home");
-            winner.lock.set_len(0).unwrap();
-            (&winner.lock).rewind().unwrap();
-            writeln!(&winner.lock, "3").unwrap();
-            let listener = winner.listener.expect("its socket");
+            let listener = UnixListener::bind(&socket).unwrap();
+            lock.set_len(0).unwrap();
+            (&lock).rewind().unwrap();
+            writeln!(&lock, "3").unwrap();
             let (stream, _) = listener.accept().unwrap();
             let mut line = String::new();
             BufReader::new(stream.try_clone().unwrap())

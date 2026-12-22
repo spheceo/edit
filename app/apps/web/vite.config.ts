@@ -222,6 +222,7 @@ export default defineConfig({
       "/api": { ...quietWhileRestarting, ws: true },
       "/fonts": quietWhileRestarting,
       "/mcp": quietWhileRestarting,
+      "/callback": quietWhileRestarting,
     },
   },
   build: {

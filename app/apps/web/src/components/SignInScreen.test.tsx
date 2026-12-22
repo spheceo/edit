@@ -32,14 +32,14 @@ const signedOut = (available: boolean | null): Account => ({
 });
 
 const settle = () => act(async () => { for (let n = 0; n < 5; n++) await Promise.resolve(); });
-/** The screen's sign-in button: Google's on the Mac running Edit, a code's from elsewhere. */
-const google = () => [...document.querySelectorAll("button")].find((one) => /Continue with Google|Sign in with a code/u.test(one.textContent ?? ""));
+const button = (name: string) => [...document.querySelectorAll("button")].find((one) => one.textContent === name);
+const google = () => button("Continue with Google");
 
 /** The gate on the server's answers: `/api/account` gives `shown`, `/api/account/check` gives `checked`. */
 async function open(shown: Account, checked: Account = shown) {
   const fetched = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const url = String(input);
-    const body = url.endsWith("/api/account") ? shown : url.endsWith("/api/account/check") ? checked : {};
+    const body = /\/api\/account(?:\/device)?$/u.test(url) ? shown : url.endsWith("/api/account/check") ? checked : {};
     return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
   });
   const container = document.createElement("div");
@@ -80,5 +80,43 @@ describe("the sign-in screen and the accounts site", () => {
     expect(fetched.mock.calls.some(([url, init]) => String(url).endsWith("/api/account/check") && init?.method === "POST")).toBe(true);
     expect(document.body.textContent).not.toContain("Can’t reach");
     expect(google()?.disabled).toBe(false);
+  });
+});
+
+// Sphe, Dec 22: "the default login should be Continue with Google", a code small below it.
+describe("the ways in", () => {
+  const at = (hostname: string, protocol = "https:") => {
+    const assign = vi.fn();
+    vi.spyOn(window, "location", "get").mockReturnValue({ hostname, protocol, pathname: "/ideas", search: "", assign } as unknown as Location);
+    return assign;
+  };
+  const code: Account = { ...signedOut(true), signing_in: true, device: { user_code: "BCDF-GHJK", verification_uri: "https://accounts.spheceo.com/device", verification_uri_complete: null, expires_in: 600 } };
+
+  it("leads with Google over a code nobody here asked for, and shows the code to whoever does", async () => {
+    at("mandalorian.tail863066.ts.net");
+    await open(code);
+    expect(google()).toBeDefined();
+    expect(document.body.textContent).not.toContain("BCDF-GHJK");
+    await act(async () => button("Sign in with a code")!.click());
+    await settle();
+    expect(document.body.textContent).toContain("BCDF-GHJK");
+    expect(google()).toBeDefined();
+  });
+
+  it("goes to Google itself away from the computer running Edit, naming the page to come back to", async () => {
+    const assign = at("mandalorian.tail863066.ts.net");
+    const fetched = await open(signedOut(true));
+    fetched.mockImplementation(async () => Response.json({ url: "https://accounts.spheceo.com/app/authorize?x" }));
+    await act(async () => google()!.click());
+    await settle();
+    expect(JSON.parse(String(fetched.mock.calls.find(([url]) => String(url).endsWith("/sign-in"))![1]!.body))).toEqual({ back: "/ideas" });
+    expect(assign).toHaveBeenCalledWith("https://accounts.spheceo.com/app/authorize?x");
+  });
+
+  it("offers only the code at an address Google can't come back to", async () => {
+    at("192.168.68.104", "http:");
+    await open(signedOut(true));
+    expect(google()).toBeUndefined();
+    expect(button("Sign in with a code")).toBeDefined();
   });
 });

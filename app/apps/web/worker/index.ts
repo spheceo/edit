@@ -122,10 +122,28 @@ async function tunnel(request: Request, url: URL, target: Target, send: typeof f
   return new Response(answer.body, { status: answer.status, headers: out });
 }
 
+// Google's answer, through Accounts: a page opened from another site, so it's met before the checks
+// on requests to the API. The session takes only the answer to the sign-in this browser began.
+async function arrive(request: Request, url: URL, env: Env) {
+  const id = cookieOf(request);
+  let back = "/";
+  if (request.method === "GET" && id) {
+    const answer = await env.SESSIONS.get(env.SESSIONS.idFromName(id)).fetch(new Request("https://session/arrive" + url.search));
+    if (answer.ok) back = (await answer.json()).back;
+  }
+  return new Response(null, { status: 303, headers: { location: back, "cache-control": "private, no-store", "referrer-policy": "no-referrer" } });
+}
+
+function cookieOf(request: Request) {
+  const id = request.headers.get("cookie")?.split(";").map((item) => item.trim()).find((item) => item.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1);
+  return id && /^[0-9a-f-]{36}$/u.test(id) ? id : null;
+}
+
 export async function handle(request: Request, env: Env, send: typeof fetch = fetch): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+  if (path === "/auth/callback") return arrive(request, url, env);
   if (!path.startsWith("/api/")) return path === "/api" ? missing() : env.ASSETS.fetch(request);
   if (path.startsWith(PREVIEWS)) return preview(request, url, env, send).catch(offline);
   const origin = request.headers.get("origin");
@@ -134,21 +152,23 @@ export async function handle(request: Request, env: Env, send: typeof fetch = fe
   if ((!read || request.headers.has("upgrade") || origin !== null) && origin !== url.origin ||
       (site && site !== "same-origin" && site !== "none")) return json({ error: "Open Edit to make this request." }, 403);
 
-  const start = path === "/api/account/device" && method === "POST";
+  const google = path === "/api/account/sign-in" && method === "POST";
+  const start = google || (path === "/api/account/device" && method === "POST");
   const logout = path === "/api/account/sign-out" && method === "POST";
   const status = (path === "/api/account" && method === "GET") || (path === "/api/account/check" && method === "POST");
   if (start && !(await env.SIGN_IN.limit({ key: request.headers.get("cf-connecting-ip") ?? "unknown" })).success) {
     return json({ error: "Too many sign-in attempts. Try again in a minute." }, 429);
   }
-  const cookie = request.headers.get("cookie")?.split(";").map((item) => item.trim()).find((item) => item.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1);
-  const id = start ? crypto.randomUUID() : cookie;
-  if (!id || !/^[0-9a-f-]{36}$/u.test(id)) return status || logout ? account() : json({ error: "Sign in to Edit." }, 401);
+  const id = start ? crypto.randomUUID() : cookieOf(request);
+  if (!id) return status || logout ? account() : json({ error: "Sign in to Edit." }, 401);
   const objectId = env.SESSIONS.idFromName(id);
   const session = env.SESSIONS.get(objectId);
   const ask = (route: string) => session.fetch(new Request("https://session/" + route));
   try {
     if (start) {
-      const answer = await ask("start");
+      const answer = google
+        ? await session.fetch(new Request("https://session/leave", { method: "POST", body: JSON.stringify({ back: (await request.json().catch(() => null))?.back }) }))
+        : await ask("start");
       return answer.ok ? withCookie(answer, id) : answer;
     }
     if (logout) return withCookie(await ask("sign-out"), "");

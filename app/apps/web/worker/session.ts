@@ -1,6 +1,7 @@
-// The website signs in as an Edit client with Accounts' existing device flow. Only an opaque,
-// host-only cookie reaches the browser. One object serializes code polls and rotating refresh
-// tokens per browser. The object authorizes a destination but never handles a media body.
+// The website signs in as an Edit client: with Google through Accounts (authorization code + PKCE,
+// back at /auth/callback), or with a code approved on another device. Only an opaque, host-only
+// cookie reaches the browser. One object serializes code polls and rotating refresh tokens per
+// browser. The object authorizes a destination but never handles a media body.
 
 import { decodeJwt } from "jose";
 
@@ -8,6 +9,8 @@ import { labelOf, type Listed } from "../../relay/src/devices";
 
 const ISSUER = "https://accounts.spheceo.com";
 const RELAY = "https://edit-relay.sphe-g-personal.workers.dev";
+const CALLBACK = "https://edit.spheceo.com/auth/callback";
+const AWAY_MS = 10 * 60_000;
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 export const SESSION_SECONDS = 30 * 24 * 60 * 60;
 export const MACHINE = /^[a-zA-Z0-9_-]{8,64}$/;
@@ -41,6 +44,20 @@ interface Code {
   until: number;
 }
 
+// Off at Google: what must come back with it, and the page they were on.
+interface Away {
+  state: string;
+  verifier: string;
+  back: string;
+  until: number;
+}
+
+// A Google sign-in that didn't work, said on the sign-in screen.
+interface Refused {
+  problem: string;
+  until: number;
+}
+
 interface Signed {
   access: string;
   refresh: string;
@@ -51,7 +68,7 @@ interface Signed {
   admin: boolean;
 }
 
-type Session = Code | Signed;
+type Session = Code | Away | Refused | Signed;
 
 // The scene's sandbox has no cookie on its asset requests. Its random ticket is only
 // good for one effect folder, through this login's current directory and credentials.
@@ -64,13 +81,28 @@ export function json(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff" } });
 }
 
+const base64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
+const random = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
+
+/** Only ever a page of this site, however it's written. */
+function pageHere(back: unknown): string {
+  try {
+    const url = new URL(typeof back === "string" ? back : "/", CALLBACK);
+    if (url.origin === new URL(CALLBACK).origin && !/^\/(?:api|auth)(?:\/|$)/u.test(url.pathname)) return url.pathname + url.search;
+  } catch {
+    // Not an address.
+  }
+  return "/";
+}
+
 export function account(session?: Session, problem: string | null = null) {
   const signed = session && "access" in session ? session : null;
   const code = session && "user" in session ? session : null;
   return json({
     hosted: true, accounts: ISSUER, required: true, available: true,
     signed_in: signed !== null, signing_in: code !== null,
-    person: signed?.person ?? null, perms: signed?.perms ?? [], admin: signed?.admin ?? false, problem,
+    person: signed?.person ?? null, perms: signed?.perms ?? [], admin: signed?.admin ?? false,
+    problem: session && "problem" in session ? session.problem : problem,
     device: code && {
       user_code: code.user,
       verification_uri: ISSUER + "/device",
@@ -159,7 +191,39 @@ export class BrowserSession {
     return account(code);
   }
 
+  // Where the browser goes to sign in with Google.
+  private async leave(back: unknown) {
+    const away: Away = { state: random(), verifier: random(), back: pageHere(back), until: Date.now() + AWAY_MS };
+    await this.keep(away);
+    const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(away.verifier))));
+    return json({ url: ISSUER + "/app/authorize?" + new URLSearchParams({
+      client_id: "edit", redirect_uri: CALLBACK, response_type: "code", state: away.state,
+      code_challenge: challenge, code_challenge_method: "S256",
+    }) });
+  }
+
+  // Back from Google. Anything but the answer to this browser's own question changes nothing.
+  private async arrive(session: Session | undefined, answer: URLSearchParams) {
+    if (!session || !("verifier" in session) || session.until <= Date.now() || answer.get("state") !== session.state) return json({ back: "/" });
+    const refuse = async (problem: string) => {
+      await this.keep({ problem, until: Date.now() + AWAY_MS });
+      return json({ back: session.back });
+    };
+    const code = answer.get("code");
+    if (!code) return refuse(answer.get("error_description")?.slice(0, 300) || "Sign-in was declined.");
+    // The code works once, so this sign-in is over whatever the answer.
+    try {
+      const response = await this.post("/app/token", { grant_type: "authorization_code", code, code_verifier: session.verifier, redirect_uri: CALLBACK });
+      if (!response.ok) return await refuse("That sign-in didn’t work. Try again.");
+      await this.keep(issued(await response.json()));
+    } catch {
+      return refuse("Couldn’t finish signing in. Try again.");
+    }
+    return json({ back: session.back });
+  }
+
   private async check(session: Session): Promise<Session | Response> {
+    if ("verifier" in session || "problem" in session) return session;
     const renewing = "access" in session;
     if (renewing ? session.expires > Date.now() + 60_000 : session.next > Date.now()) return session;
     const answer = await this.post("/app/token", renewing
@@ -183,7 +247,7 @@ export class BrowserSession {
     return account(undefined, body.error === "access_denied" ? "Sign-in was declined." : "Sign in again to continue.");
   }
 
-  private async handle(url: URL): Promise<Response> {
+  private async handle(url: URL, request: Request): Promise<Response> {
     const path = url.pathname;
     const effect = path === "/effect" ? await this.state.storage.get<Effect>("effect:" + url.searchParams.get("ticket")) : undefined;
     if (path === "/effect" && !effect) return json({ error: "No such effect." }, 404);
@@ -193,6 +257,8 @@ export class BrowserSession {
       return account();
     }
     if (path === "/start" && !session) return this.start();
+    if (path === "/leave" && !session) return this.leave((await request.json()).back);
+    if (path === "/arrive") return this.arrive(session, url.searchParams);
     if (session && session.until <= Date.now()) await this.clear(session);
     const current = session && session.until > Date.now() ? await this.check(session) : undefined;
     if (path === "/account") return current instanceof Response ? current : account(current);
@@ -247,7 +313,7 @@ export class BrowserSession {
   fetch(request: Request): Promise<Response> {
     return this.state.blockConcurrencyWhile(async () => {
       try {
-        return await this.handle(new URL(request.url));
+        return await this.handle(new URL(request.url), request);
       } catch {
         return json({ error: "Couldn’t reach Edit’s account or device service. Try again." }, 502);
       }

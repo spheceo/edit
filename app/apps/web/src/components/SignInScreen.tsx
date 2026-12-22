@@ -1,6 +1,6 @@
 // Signing in to Edit (accounts.spheceo.com): needed before anything else, since the relay
-// answers signed-in people only. On the Mac running Edit, the browser’s sign-in; from another
-// device (Edit over Tailscale), or when asked, a code typed at the accounts site. A newer Edit offers itself here
+// answers signed-in people only. Continue with Google everywhere it can come back to (Sphe, Dec 22), a code typed at
+// the accounts site for whoever asks, or for an address Google can't come back to. A newer Edit offers itself here
 // too: updating needs no sign-in, and a build whose sign-in is broken is mended only by the next one (Dec 16, JJ on
 // nightly-139: "I can't update cuz I can't sign in").
 // The accounts site out of reach is said only once the server has looked and it didn't answer; the server looks again
@@ -11,7 +11,7 @@
 import { ExternalLink } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
-import { accountAskAgainMs, accountGate, checkAccountsSite, loadAccount, onThisMac, signIn, signInWithCode, useAccount } from "../lib/account";
+import { accountAskAgainMs, accountGate, checkAccountsSite, googleComesBack, loadAccount, onThisMac, signIn, signInWithCode, useAccount } from "../lib/account";
 import { hosted, selected } from "../lib/devices";
 import { Loader, Mark } from "./Logo";
 import { UpdateButton } from "./UpdateButton";
@@ -73,12 +73,27 @@ function GoogleG() {
   );
 }
 
+/** The other way in, small under the main one. */
+function Other({ disabled, onClick, children }: { disabled: boolean; onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      className="mx-auto mt-[19px] block text-[13px] leading-normal text-[#999] transition-colors duration-[160ms] enabled:hover:text-white disabled:opacity-45"
+      disabled={disabled}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  );
+}
+
 // Show instructions only when a code, a pending sign-in or a connection problem needs attention.
 function SignInScreen() {
   const account = useAccount((state) => state.account)!;
   const waiting = useAccount((state) => state.waiting);
-  const local = onThisMac();
-  const device = account.device;
+  const google = googleComesBack();
+  // An Edit run from a terminal always has a code waiting there, which nobody at this page asked for.
+  const [asked, setAsked] = useState(hosted);
+  const device = asked || !google ? account.device : null;
   const unreachable = account.available === false;
   return (
     <div className="grid h-full place-items-center overflow-y-auto px-6 py-12 text-[14px] leading-normal">
@@ -101,27 +116,30 @@ function SignInScreen() {
             </a>
             <div className="mt-3 font-mono text-[30px] font-semibold tracking-[0.12em]">{device.user_code}</div>
             <div className="shimmer mt-3 text-[13px]">Waiting for you to approve it…</div>
+            {google && <Other disabled={waiting || unreachable} onClick={() => void signIn()}>Continue with Google</Other>}
           </>
         ) : (
           <>
             <button
               className="inline-flex min-h-12 w-full max-w-[272px] items-center justify-center gap-2.5 rounded-full border border-[#353535] bg-[#181818] px-3 py-2 font-medium tracking-[-0.015em] text-[#f4f4f4] transition-colors duration-[160ms] ease-out enabled:hover:bg-[#222] disabled:opacity-45"
               disabled={waiting || unreachable}
-              onClick={() => void (local ? signIn() : signInWithCode())}
+              onClick={() => void (google ? signIn() : signInWithCode())}
             >
-              {local && <GoogleG />}
-              {local
-                ? waiting ? "Finish signing in in your browser…" : "Continue with Google"
+              {google && <GoogleG />}
+              {google
+                ? waiting && onThisMac() ? "Finish signing in in your browser…" : "Continue with Google"
                 : waiting ? "Starting…" : "Sign in with a code"}
             </button>
-            {local && (
-              <button
-                className="mx-auto mt-[19px] block text-[13px] leading-normal text-[#999] transition-colors duration-[160ms] enabled:hover:text-white disabled:opacity-45"
+            {google && (
+              <Other
                 disabled={waiting || unreachable}
-                onClick={() => void signInWithCode()}
+                onClick={() => {
+                  setAsked(true);
+                  void signInWithCode();
+                }}
               >
                 Sign in with a code
-              </button>
+              </Other>
             )}
           </>
         )}

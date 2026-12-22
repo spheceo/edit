@@ -1,5 +1,7 @@
 // Exercise the public handler and its session together. Accounts and the personal
 // directory are service bindings. No production account or machine is touched.
+import { createHash } from "node:crypto";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { labelOf } from "../../relay/src/devices";
@@ -11,6 +13,7 @@ const ISSUER = "https://accounts.spheceo.com";
 const DEVICE = "mini-12345";
 const PATH = "/api/devices/" + DEVICE;
 const CODE = "/api/account/device";
+const GOOGLE = "/api/account/sign-in";
 
 function memory(): State {
   const values = new Map<string, unknown>();
@@ -31,6 +34,7 @@ async function setup() {
   let refresh = "first-refresh";
   let status = 200;
   let pending = false;
+  let challenge = "";
   const hostname = (await labelOf("edit", "person", DEVICE)) + ".spheceo.com";
   const mini = { machine: DEVICE, name: "Mini", hostname, kind: "desktop", model: "Macmini", online: true, persistent: true, build: "test" };
   const sleeping = { ...mini, machine: "asleep-123", hostname: (await labelOf("edit", "person", "asleep-123")) + ".spheceo.com", online: false };
@@ -43,7 +47,11 @@ async function setup() {
       return new Response(null, { status: 204 });
     }
     expect(req.url).toBe(ISSUER + "/app/token");
-    if (fields.grant_type === "refresh_token") {
+    if (fields.grant_type === "authorization_code") {
+      if (fields.code !== "google-code") return Response.json({ error: "invalid_grant" }, { status: 400 });
+      expect(fields.redirect_uri).toBe(SITE + "/auth/callback");
+      expect(createHash("sha256").update(fields.code_verifier).digest("base64url")).toBe(challenge);
+    } else if (fields.grant_type === "refresh_token") {
       expect(fields.refresh_token).toBe(refresh);
       refresh = "rotated-refresh";
     } else {
@@ -87,7 +95,7 @@ async function setup() {
     if (!headers.has("origin")) headers.set("origin", SITE);
     if (cookie && !headers.has("cookie")) headers.set("cookie", cookie);
     const response = await handle(new Request(SITE + path, { ...init, headers }), env, send);
-    if (path === CODE && response.ok) cookie = response.headers.get("set-cookie")!.split(";")[0];
+    if ((path === CODE || path === GOOGLE) && response.ok) cookie = response.headers.get("set-cookie")!.split(";")[0];
     return response;
   };
   const signIn = async () => {
@@ -95,7 +103,16 @@ async function setup() {
     vi.advanceTimersByTime(3000);
     expect((await (await ask("/api/account")).json()).signed_in).toBe(true);
   };
-  return { ask, env, send, relay, accounts, signIn, hostname, sleeping, access: () => access, cookie: () => cookie,
+  // Continue with Google, up to where the browser leaves for Accounts; `comeBack` is Accounts sending it back.
+  const leave = async (back?: string) => {
+    const answer = await ask(GOOGLE, { method: "POST", body: JSON.stringify({ back }) });
+    const url = new URL((await answer.json()).url);
+    challenge = url.searchParams.get("code_challenge")!;
+    return url;
+  };
+  const comeBack = (fields: Record<string, string>, headers: Record<string, string> = { cookie }) =>
+    handle(new Request(SITE + "/auth/callback?" + new URLSearchParams(fields), { headers: { "sec-fetch-site": "cross-site", ...headers } }), env, send);
+  return { ask, leave, comeBack, env, send, relay, accounts, signIn, hostname, sleeping, access: () => access, cookie: () => cookie,
     pending: (value: boolean) => { pending = value; }, directoryStatus: (value: number) => { status = value; } };
 }
 
@@ -131,6 +148,54 @@ describe("Edit's web client", () => {
     expect(out.headers.get("set-cookie")).toContain("Max-Age=0");
     expect(accounts).toHaveBeenCalledTimes(5);
     expect((await ask(PATH + "/api/projects")).status).toBe(401);
+  });
+
+  // Sphe, Dec 22: a code was the only way in here.
+  it("signs in with Google and comes back to the page it left, keeping the grant to itself", async () => {
+    const { ask, leave, comeBack, cookie } = await setup();
+    const url = await leave("/p/abc?machine=" + DEVICE);
+    expect(url.origin + url.pathname).toBe(ISSUER + "/app/authorize");
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({ client_id: "edit", redirect_uri: SITE + "/auth/callback", response_type: "code", code_challenge_method: "S256" });
+    const waiting = await (await ask("/api/account")).json();
+    expect(waiting).toMatchObject({ signed_in: false, signing_in: false, device: null, problem: null });
+    expect(JSON.stringify(waiting)).not.toContain(url.searchParams.get("state"));
+    expect((await ask("/api/devices")).status).toBe(401);
+    const state = url.searchParams.get("state")!;
+    // Another browser, or another sign-in's answer, changes nothing here.
+    for (const [fields, headers] of [
+      [{ code: "google-code", state }, { cookie: "" }],
+      [{ code: "google-code", state }, { cookie: "__Host-edit_web=" + crypto.randomUUID() }],
+      [{ code: "google-code", state: "not-it" }, { cookie: cookie() }],
+    ] as [Record<string, string>, Record<string, string>][]) {
+      expect((await comeBack(fields, headers)).headers.get("location")).toBe("/");
+      expect((await (await ask("/api/account")).json()).signed_in).toBe(false);
+    }
+    const back = await comeBack({ code: "google-code", state });
+    expect([back.status, back.headers.get("location")]).toEqual([303, "/p/abc?machine=" + DEVICE]);
+    expect((await (await ask("/api/account")).json())).toMatchObject({ signed_in: true, person: { sub: "person" } });
+    expect((await ask("/api/devices")).ok).toBe(true);
+    // The address opened again is no second sign-in, and no sign-out.
+    expect((await comeBack({ code: "google-code", state })).headers.get("location")).toBe("/");
+    expect((await (await ask("/api/account")).json()).signed_in).toBe(true);
+  });
+
+  it("says why Google's sign-in didn't work, and never leaves the site afterwards", async () => {
+    const { ask, leave, comeBack } = await setup();
+    const problem = async () => (await (await ask("/api/account")).json()).problem;
+    const denied = (await leave()).searchParams.get("state")!;
+    await comeBack({ error: "access_denied", error_description: "Ask an admin for access to Edit.", state: denied });
+    expect(await problem()).toBe("Ask an admin for access to Edit.");
+    const bad = (await leave()).searchParams.get("state")!;
+    await comeBack({ code: "stale", state: bad });
+    expect(await problem()).toBe("That sign-in didn’t work. Try again.");
+    const late = (await leave()).searchParams.get("state")!;
+    vi.advanceTimersByTime(11 * 60_000);
+    await comeBack({ code: "google-code", state: late });
+    expect((await (await ask("/api/account")).json()).signed_in).toBe(false);
+    for (const elsewhere of ["https://elsewhere.example/", "//elsewhere.example", "/\\elsewhere.example", "javascript:alert(1)", "/api/account"]) {
+      const state = (await leave(elsewhere)).searchParams.get("state")!;
+      expect((await comeBack({ code: "google-code", state })).headers.get("location"), elsewhere).toBe("/");
+    }
   });
 
   it("allows only the owner's production devices, even for an admin", async () => {
@@ -259,6 +324,7 @@ describe("Edit's web client", () => {
     expect((await handle(new Request(SITE + CODE, { method: "POST" }), env)).status).toBe(403);
     env.SIGN_IN.limit = async () => ({ success: false });
     expect((await ask(CODE, { method: "POST" })).status).toBe(429);
+    expect((await ask(GOOGLE, { method: "POST" })).status).toBe(429);
     expect(send).not.toHaveBeenCalled();
   });
 

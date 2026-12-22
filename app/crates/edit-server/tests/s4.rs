@@ -17,11 +17,11 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use common::{Client, Home};
+use common::{bare, Client, Home};
 use edit_server::accounts::base64url;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -411,6 +411,56 @@ fn query_of(url: &str, name: &str) -> String {
 }
 
 // ── Signing in ──
+
+// Dec 22: Edit opened from another device over the tailnet only had a code to sign in with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_on_the_tailnet_goes_to_google_and_comes_back_to_edit() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let host = "mandalorian.tail863066.ts.net:5173";
+    client
+        .app
+        .allowed_hosts
+        .write()
+        .push("mandalorian.tail863066.ts.net".to_owned());
+    let page = format!("https://{host}");
+    let ask = |method: Method, path: String| {
+        let mut request = bare(
+            method.clone(),
+            &path,
+            &[
+                ("host", host),
+                ("x-edit-token", client.token.as_str()),
+                ("sec-fetch-site", "cross-site"),
+            ],
+        );
+        if method == Method::POST {
+            let headers = request.headers_mut();
+            headers.insert("origin", page.parse().unwrap());
+            headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        }
+        client.send(request)
+    };
+
+    let started = ask(Method::POST, "/api/account/sign-in".to_owned())
+        .await
+        .json();
+    let url = started["url"].as_str().unwrap();
+    assert_eq!(query_of(url, "redirect_uri"), format!("{page}/callback"));
+    world.lock().unwrap().challenge = Some(query_of(url, "code_challenge"));
+    let state = query_of(url, "state");
+
+    let back = ask(
+        Method::GET,
+        format!("/callback?code=good-code&state={state}"),
+    )
+    .await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.text());
+    assert_eq!(back.header("location"), Some("/"));
+    assert_eq!(client.get("/api/account").await.json()["signed_in"], true);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pkce_sign_in_keeps_the_refresh_token_and_sign_out_revokes_it() {

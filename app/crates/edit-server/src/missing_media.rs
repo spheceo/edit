@@ -12,8 +12,8 @@
 //!
 //! An export (and a share's) asks the cloud's records first whether the originals it reads are there (`before_export`).
 //! Gone ones are fetched back at once, as if a person had pressed Retry, whether or not the project is open, and the
-//! export waits for them and then starts by itself. Dec 22: one edit's exports failed 17 times over, each rendering
-//! until it reached footage the cloud no longer had.
+//! export waits for them and then starts by itself. Dec 22: one edit's exports kept failing, each rendering until
+//! it reached footage the cloud no longer had.
 //!
 //! A silent drive appears under `unavailable` and is checked again when the page polls. Its files aren't candidates for
 //! a relink. Files gone on without before that answer was taken away (`<home>/footage-gone-without.json`) stay so.

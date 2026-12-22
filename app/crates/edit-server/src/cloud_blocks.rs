@@ -189,7 +189,7 @@ struct ReadError {
 /// The block cache (one a server).
 pub struct Blocks {
     root: PathBuf,
-    http: reqwest::Client,
+    pub(crate) line: crate::network::Line,
     timing: Mutex<BlockTiming>,
     reading: Mutex<HashMap<String, Read>>,
     signing: Mutex<HashMap<String, Priority>>,
@@ -360,13 +360,9 @@ fn content_range_total(value: Option<&HeaderValue>) -> Option<u64> {
 
 impl Blocks {
     pub fn new(cache: &Path) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_default();
         Self {
             root: cache.join("cloud").join("blocks"),
-            http,
+            line: crate::network::Line::new(),
             timing: Mutex::new(BlockTiming::default()),
             reading: Mutex::new(HashMap::new()),
             signing: Mutex::new(HashMap::new()),
@@ -999,7 +995,8 @@ impl Blocks {
         etag: Option<&str>,
     ) -> Result<Got, ReadError> {
         let mut request = self
-            .http
+            .line
+            .client()
             .get(url)
             .header(header::RANGE, format!("bytes={from}-{to}"))
             .timeout(self.timing().read);

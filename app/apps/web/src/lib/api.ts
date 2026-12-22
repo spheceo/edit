@@ -20,8 +20,11 @@ export class ApiError extends Error {
   }
 }
 
-/** Whether Edit's server is reachable (false while it restarts). */
-export const useConnection = create<{ down: boolean }>(() => ({ down: false }));
+/**
+ * `down`: Edit's server can't be reached (while it restarts). `vpnDead`: this computer's VPN is connected but nothing
+ * gets through it (the server's network.rs), said on every screen (Toasts.tsx).
+ */
+export const useConnection = create<{ down: boolean; vpnDead: boolean }>(() => ({ down: false, vpnDead: false }));
 
 const restarting = async (response: Response) =>
   response.status === 502 ||

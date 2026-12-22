@@ -2382,6 +2382,38 @@ pub(crate) fn for_export_checked(app: &Arc<App>, project: &Project) -> Result<Pr
     Ok(out)
 }
 
+/// Whether an export of frames `start` to `end` reads footage that is only in the cloud: not here as a file, nor
+/// whole in the block cache. Blocking.
+pub(crate) fn export_reads_cloud(app: &App, project: &Project, start: i64, end: i64) -> bool {
+    let cache = app.store.cache_dir();
+    let shown: HashSet<&str> = project
+        .clips
+        .iter()
+        .filter(|clip| clip.start < end && clip.start + clip.duration > start)
+        .filter_map(|clip| clip.media_id())
+        .collect();
+    project.media.iter().any(|media| {
+        let Some(cloud) = &media.cloud else {
+            return false;
+        };
+        let key = &cloud.original;
+        let from_cloud = if media.kind == MediaKind::Image {
+            !has_bytes(Path::new(&media.path))
+        } else {
+            playback_key(&media.path).is_some()
+        };
+        shown.contains(media.id.as_str())
+            && from_cloud
+            && valid_key(key)
+            && !matches!(local_original_checked(&cache, key, false), Ok(Some(_)))
+            && !complete_copy(&local_path(&cache, key), cloud.size)
+            && app
+                .blocks
+                .size_of(key)
+                .is_none_or(|size| app.blocks.bytes_here(key) < size)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Whole copies ahead of the viewer.
 

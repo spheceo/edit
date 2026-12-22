@@ -577,7 +577,7 @@ pub(crate) async fn drive_get(app: &App, url: &str, timeout: Duration) -> Result
     )
     .await?;
     let answer = crate::service::request(
-        app.google.http(),
+        &app.google.http(),
         "Google Drive",
         reqwest::Method::GET,
         &crate::google::through(app, url),

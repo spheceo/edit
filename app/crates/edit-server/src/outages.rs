@@ -164,13 +164,15 @@ impl Outages {
         };
         let Some(app) = weak.upgrade() else { return };
         publish(&app, to, &text, Severity::Info);
-        let resumed = app.clone();
-        handle.spawn(async move {
-            crate::cloud_media::previews_reconnected(&resumed);
-        });
         let jobs = app.jobs.shared();
-        handle.spawn_blocking(move || {
-            jobs.wake_passing(&format!("{} answers again", to.name()));
+        handle.spawn(async move {
+            // What resumes asks over new connections, not ones that died in the outage.
+            crate::network::renew(&app).await;
+            crate::cloud_media::previews_reconnected(&app);
+            let _ = tokio::task::spawn_blocking(move || {
+                jobs.wake_passing(&format!("{} answers again", to.name()));
+            })
+            .await;
         });
     }
 

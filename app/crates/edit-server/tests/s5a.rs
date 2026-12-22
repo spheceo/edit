@@ -2141,6 +2141,92 @@ async fn a_cloud_transport_stream_waits_for_room_before_starting_its_download() 
     assert!(world.lock().unwrap().gets.iter().all(|(k, _)| k != key));
 }
 
+/// Dec 21: nine exports in a row ran for three minutes each into footage a dead VPN kept them from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_of_cloud_footage_waits_for_the_connection_and_starts_by_itself() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("No connection").await;
+    let bytes = std::fs::read(video(home.path(), "original.ts", 1, 18)).unwrap();
+    let size = bytes.len();
+    let key = "edit/excerpts/drive/tape/0-1000.ts";
+    world.lock().unwrap().objects.insert(key.into(), bytes);
+    let path = cloud_media::playback_path(key, client.app.port());
+    change(&client, &id, move |p| {
+        p.settings.width = 320;
+        p.settings.height = 240;
+        p.settings.fps = 30;
+        p.tracks = serde_json::from_value(json!([{"id":"v","kind":"video"}])).unwrap();
+        p.media = vec![media(json!({
+            "id":"m","name":"tape.ts","kind":"video","width":320,"height":240,
+            "duration":1.0,"fps":30,"path":path,
+            "cloud":{"source":"drive:tape","original":key,"size":size}
+        }))];
+        p.clips = serde_json::from_value(json!([
+            {"id":"c","track":"v","type":"video","media":"m","start":0,"duration":15}
+        ]))
+        .unwrap();
+    })
+    .await;
+    // Nothing listens there: the first request that fails is enough for an export to ask before it starts.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    client.app.relay.set_url(&format!("http://{silent}"));
+    client.app.relay.note_unreachable("offline");
+
+    // One already in the line when the connection went: put to wait at once, nothing read or rendered.
+    let project = (*client.app.store.get(&id).unwrap().project).clone();
+    let output = home.path().join("out.mp4");
+    let (app, into) = (Arc::clone(&client.app), output.clone());
+    tokio::task::spawn_blocking(move || {
+        let options = edit_server::exports::options_of(None).unwrap();
+        edit_server::exports::start(&app, project, options, &into, Default::default(), None)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let job = || client.app.jobs.get(&format!("export:{id}"));
+    until("the started export waiting", || {
+        job().is_some_and(|row| row.state == edit_server::jobs::State::Waiting)
+    })
+    .await;
+    assert_eq!(job().unwrap().why.unwrap(), "Waiting for the connection");
+    let route = format!("/api/projects/{id}/export");
+    until_async("it says so", || async {
+        let waiting = client.get(&route).await.json()["export"]["waiting"].clone();
+        waiting == "in line · Waiting for the connection"
+    })
+    .await;
+    let cancel = client.post(&format!("{route}/cancel"), json!({})).await;
+    assert_eq!(cancel.json(), json!({"cancelled":true}));
+    assert!(job().is_none());
+    let shown = client.get(&route).await.json()["export"].clone();
+    assert_eq!(shown["state"], "cancelled", "{shown}");
+
+    // One asked for now is taken, waits, and starts by itself.
+    let asked = client.post(&route, json!({"path":output})).await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.text());
+    until_async("the asked export waiting", || async {
+        client.get(&route).await.json()["export"]["waiting"] == "Waiting for the connection"
+    })
+    .await;
+    assert!(world.lock().unwrap().gets.iter().all(|(k, _)| k != key));
+    assert!(!output.exists());
+    client.app.relay.set_url(&base);
+    assert!(client.app.relay.health(PATIENCE).await.is_some());
+    until_async("the export done", || async {
+        let row = client.get(&route).await.json()["export"].clone();
+        assert_ne!(row["state"], "failed", "{row}");
+        row["state"] == "done"
+    })
+    .await;
+    assert!(output.exists());
+}
+
 /// Transport streams made from Drive excerpts must be local before the
 /// first picture or its linked sound. The proxy and unused source are absent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

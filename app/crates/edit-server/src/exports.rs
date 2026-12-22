@@ -1020,6 +1020,39 @@ fn signed_out_for(app: &App, project: &Project, start: i64, end: i64) -> Option<
         .then_some(SIGN_IN_TO_EXPORT)
 }
 
+/// While nothing gets through, an export of footage that is only in the cloud isn't tried: each try took three
+/// minutes to fail (network.rs). Why it waits, or `None` when it can go. Off the async workers.
+fn cut_off_for(app: &App, project: &Project, start: i64, end: i64) -> Option<&'static str> {
+    if !app.cloud.enabled() || !crate::cloud_media::export_reads_cloud(app, project, start, end) {
+        return None;
+    }
+    let runtime = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| app.effects.runtime())?;
+    runtime
+        .block_on(crate::network::gone(app))
+        .then(|| app.network.why())
+}
+
+/// Looks for footage of `id`'s export that the cloud lost, before it starts: what it waits for, being fetched back.
+async fn lost_for(app: &Arc<App>, id: &str) -> Result<Option<String>, String> {
+    let Some(live) = app.store.get(id) else {
+        return Ok(None);
+    };
+    crate::missing_media::before_export(app, &mut (*live.project).clone()).await;
+    let (worker, own) = (Arc::clone(app), id.to_owned());
+    let held = tokio::task::spawn_blocking(move || {
+        let live = worker.store.get(&own)?;
+        crate::missing_media::held_now(&worker, &live.project)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if held.is_some() {
+        crate::missing_media::keep_trying(app, id);
+    }
+    Ok(held)
+}
+
 /// Whether an export that failed with `kind` waits and goes again by itself (room, the cloud's allowance, Drive's
 /// limit, a sign-in, the encoder); what nothing recognises fails with Retry.
 pub fn waits_on(kind: Option<Kind>) -> bool {
@@ -1535,21 +1568,22 @@ async fn prepare(
         .filter(|code| !crate::languages::ready_in(&live.project, code));
     let only = graphics_in(&live.project, options.range);
     let mut waits: Vec<String> = Vec::new();
+    let cut_off = {
+        let (worker, project) = (Arc::clone(app), Arc::clone(&live.project));
+        let [start, end] = options.range.unwrap_or([0, i64::MAX]);
+        tokio::task::spawn_blocking(move || cut_off_for(&worker, &project, start, end))
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    if let Some(why) = cut_off {
+        waits.push(why.to_owned());
+    }
     if let Some(code) = &language {
         let name = crate::in_language::english_name(code);
         waits.push(format!("making the {name} version"));
     }
-    if crate::cloud_media::cloud_project(app, id) {
-        crate::missing_media::before_export(app, &mut (*live.project).clone()).await;
-        let (worker, own) = (Arc::clone(app), id.to_owned());
-        let held = tokio::task::spawn_blocking(move || {
-            let live = worker.store.get(&own)?;
-            crate::missing_media::held_now(&worker, &live.project)
-        });
-        if let Some(line) = held.await.map_err(|error| error.to_string())? {
-            crate::missing_media::keep_trying(app, id);
-            waits.push(line);
-        }
+    if cut_off.is_none() && crate::cloud_media::cloud_project(app, id) {
+        waits.extend(lost_for(app, id).await?);
     }
     let undrawn = ready::unready(app, id, only.as_ref()).await?;
     if preparing.stop.load(Ordering::Acquire) {
@@ -1602,6 +1636,26 @@ async fn prepare(
     tokio::spawn(async move {
         let (app, id) = (Arc::clone(&preparing.app), preparing.id.clone());
         let made = async {
+            if cut_off.is_some() {
+                // Ends when the relay answers, or the export is cancelled.
+                let mut said = None;
+                while crate::network::gone(&app).await {
+                    if preparing.stop.load(Ordering::Acquire)
+                        || app.cloud_media.stopping.load(Ordering::Acquire)
+                    {
+                        return Err(WAIT_CANCELLED.to_owned());
+                    }
+                    let why = app.network.why();
+                    if said.replace(why) != Some(why) {
+                        say_unstarted(&app, &id, &shown, "queued", Some(why.to_owned()));
+                        app.jobs.queued(&key, why, Map::new());
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                if crate::cloud_media::cloud_project(&app, &id) {
+                    lost_for(&app, &id).await?;
+                }
+            }
             if let Some(code) = &language {
                 crate::languages::translate(&app, &id, code).await?;
             }
@@ -2138,6 +2192,28 @@ fn cancel_queued(app: &Arc<App>, id: &str) {
         let _ = std::fs::remove_file(snapshot);
     }
     drain(app);
+}
+
+/// Cancels project `id`'s export while only its row is left: one that waits to go again by itself (it had to be
+/// waited out, its cancel answered no), or one a restart caught waiting for its graphics. A share's and a batch's are
+/// theirs to end. Blocking.
+pub fn cancel_waiting(app: &App, id: &str) -> bool {
+    let key = key_of("export", id, "");
+    let waits = |job: &Job| {
+        let alone =
+            job.args.get("share") != Some(&Value::Bool(true)) && !crate::ranges::is_batch(job);
+        job.live() && (graphics_wait(job) || (alone && job.state == State::Waiting))
+    };
+    let Some(job) = app.jobs.get(&key).filter(waits) else {
+        return false;
+    };
+    // While its row is still there: the next export's timeline is written to the same file.
+    let _ = std::fs::remove_file(snapshot_file(app.store.home(), id));
+    app.jobs.end(&key);
+    let output = job.args.get("output").and_then(Value::as_str);
+    let output = Path::new(output.unwrap_or_default());
+    say_unstarted(app, id, output, "cancelled", None);
+    true
 }
 
 /// Primes what the line reads off the async workers (the chip's name: a program on a Mac).
@@ -2783,6 +2859,8 @@ fn run(app: &Arc<App>, job: Render) {
             if !share && waits {
                 let line = if kind == Some(Kind::Room) {
                     failure::wait_line(Kind::Room, &said, None)
+                } else if crate::network::says(&said) {
+                    said.clone()
                 } else {
                     let why = listed
                         .as_ref()
@@ -2906,6 +2984,16 @@ fn render_all(
         }
         Ok(export_bar::room_wanted(sizes, &cache, folder, &device))
     };
+    let connected = || match cut_off_for(app, project, plan.start, plan.end) {
+        None => Ok(()),
+        Some(why) => {
+            let mut attrs = Map::new();
+            attrs.insert("waits_for".to_owned(), json!("the connection"));
+            span.set(attrs);
+            Err(Failure::of(Kind::Passing, why))
+        }
+    };
+    connected()?;
     let mut resumed = None;
     let mut render_space = room_now(resumed)?;
     let previous = previous::restore(app, id, chunk_dir, stop, || {
@@ -2925,6 +3013,7 @@ fn render_all(
         if stop.load(Ordering::Acquire) {
             return Err(Failure::new("cancelled"));
         }
+        connected()?;
         // Its renders read from where the edit has them now; footage once gone on without plays nothing.
         let live = app.store.get(id).map(|live| (*live.project).clone());
         let reading = crate::missing_media::playable(&home, &located(project, live.as_ref()));

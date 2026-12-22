@@ -761,7 +761,7 @@ pub struct Cloud {
     pace: Arc<pace::Pace>,
     pub relay: Arc<Relay>,
     /// R2's presigned requests (straight to R2, never through the relay).
-    http: reqwest::Client,
+    pub(crate) line: crate::network::Line,
     journals: RwLock<Option<PathBuf>>,
     timing: RwLock<Timing>,
     landed: Mutex<(HashMap<String, u64>, VecDeque<String>)>,
@@ -774,14 +774,10 @@ pub struct Cloud {
 
 impl Cloud {
     pub fn new(relay: Arc<Relay>, home: &Path) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_default();
         Self {
             relay,
             pace: Arc::default(),
-            http,
+            line: crate::network::Line::new(),
             journals: RwLock::new(Some(home.join("uploads"))),
             timing: RwLock::new(Timing::default()),
             landed: Mutex::new((HashMap::new(), VecDeque::new())),
@@ -1194,7 +1190,8 @@ impl Cloud {
             headers.insert("content-type", kind);
         }
         let asked = self
-            .http
+            .line
+            .client()
             .put(url)
             .headers(headers)
             .body(reqwest::Body::wrap_stream(body))
@@ -1864,7 +1861,7 @@ impl Cloud {
         };
         // A server can accept a connection without sending even the headers.
         // Bound that wait too, without a wall-clock limit on a moving download.
-        let request = self.http.get(&url).headers(headers).send();
+        let request = self.line.client().get(&url).headers(headers).send();
         let response = match tokio::time::timeout(window, request).await.map_err(|_| {
             unreached(
                 format!("downloading {key}: timed out waiting for headers"),

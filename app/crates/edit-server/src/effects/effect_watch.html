@@ -120,7 +120,8 @@
 // WebGL that didn't draw. A page that finds none often carries on without it (its footage shown ungraded), and the
 // render came out without what the preview had, with nothing said (#205). So a frame drawn while the browser refused
 // WebGL or lost it is no frame: seek answers with why, and the render goes to Chrome or fails saying so, as a look
-// does. A picture or video WebGL couldn't read is the same in WebKit, which Chrome then draws; in Chrome, where the
+// does. The person's viewer is told too (EffectLayer.tsx), and shows the last of it that drew, as the export does.
+// A picture or video WebGL couldn't read is the same in WebKit, which Chrome then draws; in Chrome, where the
 // preview shows the same, it's told to the agent.
 (() => {
   const edit = window.__edit;
@@ -137,7 +138,10 @@
       const context = own.call(this, type, ...given);
       if (/^(webgl2?|experimental-webgl)$/.test(type)) {
         // One refused and another given (webgl2, then webgl) is WebGL all the same.
-        refused = context === null;
+        if (refused !== (context === null)) {
+          refused = context === null;
+          if (window.parent !== window) window.parent.postMessage({ edit: { refused } }, "*");
+        }
         if (context && ![...contexts].some((one) => one.deref() === context)) contexts.add(new WeakRef(context));
       }
       return context;

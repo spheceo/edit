@@ -17,7 +17,8 @@ import { rate } from "../lib/types";
  * plays at once, and a scrub is as quick as the page draws. A page saved again
  * is loaded beside the one showing, which stays up until the new one is ready.
  * Once the server has rendered the code as it is (a few seconds after it stops
- * changing), the player plays the render instead and the page goes.
+ * changing), the player plays the render instead and the page goes. A page refused WebGL is never shown: it would
+ * play without its grade, over an export that has it or fails (#205).
  *
  * And the effect being made shows before it's placed (Sphe, Nov 11: "the model
  * having something to show even before it's ready"): the newest effect not yet
@@ -50,6 +51,8 @@ export function EffectLayer({ wrap }: { wrap: HTMLDivElement | null }) {
   /** The frames by `name:changed`, and the pages that have said they're ready. */
   const frames = useRef(new Map<string, HTMLIFrameElement>());
   const ready = useRef(new WeakSet<Window>());
+  /** The pages this computer's browser refused WebGL (effect_watch.html): what they draw without it isn't the effect. */
+  const refused = useRef(new WeakSet<Window>());
   /** Each effect's page last seen ready, kept up while a newer one loads. */
   const [last, setLast] = useState<Record<string, number>>({});
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -83,7 +86,7 @@ export function EffectLayer({ wrap }: { wrap: HTMLDivElement | null }) {
       for (const [id, frame] of frames.current) {
         const [name, changed] = [id.slice(0, id.lastIndexOf(":")), Number(id.slice(id.lastIndexOf(":") + 1))];
         const page = frame.contentWindow;
-        if (playing?.name !== name || page === null || !ready.current.has(page)) continue;
+        if (playing?.name !== name || page === null || !ready.current.has(page) || refused.current.has(page)) continue;
         if (best === null || changed > best.changed) best = { frame, changed };
       }
       for (const frame of frames.current.values()) frame.style.visibility = frame === best?.frame ? "visible" : "hidden";
@@ -101,13 +104,20 @@ export function EffectLayer({ wrap }: { wrap: HTMLDivElement | null }) {
       if (queued === 0) queued = requestAnimationFrame(tell);
     };
     const heard = (event: MessageEvent) => {
-      const said = (event.data as { edit?: { ready?: boolean; duration?: number } } | null)?.edit;
-      if (said?.ready !== true || event.source === null) return;
+      const said = (event.data as { edit?: { ready?: boolean; duration?: number; refused?: boolean } } | null)?.edit;
+      if (event.source === null) return;
+      if (typeof said?.refused === "boolean") {
+        if (said.refused) refused.current.add(event.source as Window); else refused.current.delete(event.source as Window);
+        soon();
+        return;
+      }
+      if (said?.ready !== true) return;
       for (const [id, frame] of frames.current) {
         const page = frame.contentWindow;
         if (page === null || page !== event.source) continue;
         ready.current.add(page);
         if (typeof said.duration === "number") lengths.current.set(page, said.duration);
+        if (refused.current.has(page)) continue;
         const [name, changed] = [id.slice(0, id.lastIndexOf(":")), Number(id.slice(id.lastIndexOf(":") + 1))];
         setLast((before) => ((before[name] ?? 0) >= changed ? before : { ...before, [name]: changed }));
         soon();

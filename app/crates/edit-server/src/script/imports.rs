@@ -325,24 +325,34 @@ pub struct Lines {
     pub dropped: Vec<super::sources::Dropped>,
 }
 
+/// The links in `text` Edit can't bring in: not one YouTube video, Drive footage, a Doc or a Trello card.
+fn unsupported(text: &str) -> Vec<String> {
+    super::trello::urls(text)
+        .iter()
+        .map(|url| super::trello::unwrap_redirect(url))
+        .filter(|url| {
+            !super::trello::is_doc(url)
+                && super::trello::drive_link(url).is_none()
+                && super::sources::video_id(url).is_none()
+                && super::trello::card_id(url).is_none()
+        })
+        .collect()
+}
+
 /// The lines' videos and reused cases, however many, each source once (#201): what New project checks, one video or
 /// twenty. A malformed source among them is refused, never dropped.
 pub fn lines_in(given: &[String]) -> Result<Lines, String> {
     let text = secure(&given.join("\n"));
-    for url in super::trello::urls(&text)
-        .iter()
-        .map(|url| super::trello::unwrap_redirect(url))
-    {
-        if !super::trello::is_doc(&url)
-            && super::trello::drive_link(&url).is_none()
-            && super::sources::video_id(&url).is_none()
-            && super::trello::card_id(&url).is_none()
-        {
-            return Err(format!("Unsupported compilation source: {url}"));
-        }
+    if let Some(url) = unsupported(&text).first() {
+        return Err(format!("Unsupported compilation source: {url}"));
     }
+    Ok(parse(&text))
+}
+
+/// `text`'s videos and reused cases, a link Edit can't bring in passed over.
+fn parse(text: &str) -> Lines {
     let (links, dropped) =
-        super::sources::dedupe(super::trello::links_in(&text), |link| link.url.as_str());
+        super::sources::dedupe(super::trello::links_in(text), |link| link.url.as_str());
     let mut urls: Vec<String> = Vec::new();
     let mut reuses: Vec<Value> = Vec::new();
     for link in links {
@@ -356,11 +366,11 @@ pub fn lines_in(given: &[String]) -> Result<Lines, String> {
             urls.push(link.url);
         }
     }
-    Ok(Lines {
+    Lines {
         urls,
         reuses,
         dropped,
-    })
+    }
 }
 
 /// The same lines for a compilation, or (`one_case`) one Courtroom case across several videos.
@@ -1641,9 +1651,23 @@ async fn check_one(app: &App, url: &str, reuse: bool, earlier: Option<&str>) -> 
 }
 
 /// Each line checked before anything downloads, four at a time: one video as well as a compilation's twenty. Each
-/// source is checked once however its link is written.
-pub async fn check_videos(app: &App, given: &[String]) -> Result<Vec<Value>, String> {
-    let lines = lines_in(given)?;
+/// source is checked once however its link is written. A link Edit can't bring in is its own row's problem, after the
+/// rest: refusing them all for it told JJ only "Couldn't start the script. Something unexpected got in the way"
+/// (Dec 22), not which link.
+pub async fn check_videos(app: &App, given: &[String]) -> Vec<Value> {
+    let text = secure(&given.join("\n"));
+    let refused = unsupported(&text).into_iter().map(|url| {
+        json!({
+            "url": url,
+            "reuse": false,
+            "title": "",
+            "channel": "",
+            "durationMs": null,
+            "problem": "Edit can't use this link. It takes a YouTube video, a Google Drive link or a script's Google Doc.",
+            "warning": null,
+        })
+    });
+    let lines = parse(&text);
     let mut wanted: Vec<(String, bool, Option<String>)> = Vec::new();
     let mut next_reuse = 0;
     let after = |reuse: &Value| reuse.get("after").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -1675,13 +1699,15 @@ pub async fn check_videos(app: &App, given: &[String]) -> Result<Vec<Value>, Str
                 .map(str::to_owned),
         ));
     }
-    Ok(futures_util::stream::iter(wanted)
+    let mut checks: Vec<Value> = futures_util::stream::iter(wanted)
         .map(|(url, reuse, earlier)| async move {
             check_one(app, &url, reuse, earlier.as_deref()).await
         })
         .buffered(4)
         .collect()
-        .await)
+        .await;
+    checks.extend(refused);
+    checks
 }
 
 // ---------------------------------------------------------------- the import's steps

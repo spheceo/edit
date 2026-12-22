@@ -1688,14 +1688,25 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
     let bad = client
         .post(
             "/api/script/videos/check",
-            json!({ "lines": ["https://example.com/v"] }),
+            json!({ "lines": ["https://example.com/v", "https://www.youtube.com/watch?v=", "https://youtu.be/dQw4w9WgXcQ"] }),
         )
         .await;
-    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        error_of(&bad),
-        "Unsupported compilation source: https://example.com/v"
-    );
+    // A link Edit can't bring in is its own row's problem, never the whole check refused (JJ, Dec 22).
+    assert_eq!(bad.status, StatusCode::OK, "{}", bad.text());
+    let bad = bad.json();
+    assert_eq!(bad.as_array().unwrap().len(), 3, "{bad}");
+    assert_eq!(bad[0]["url"], "https://youtu.be/dQw4w9WgXcQ");
+    assert_eq!(bad[1]["url"], "https://example.com/v");
+    assert_eq!(bad[2]["url"], "https://www.youtube.com/watch?v=");
+    for row in [&bad[1], &bad[2]] {
+        assert!(
+            row["problem"]
+                .as_str()
+                .unwrap()
+                .starts_with("Edit can't use this link."),
+            "{bad}"
+        );
+    }
     // A compilation needs two cases.
     let one = client.post("/api/script/scripts/compilation", json!({ "title": "One", "urls": ["https://youtu.be/dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ"] })).await;
     assert_eq!(one.status, StatusCode::BAD_REQUEST);

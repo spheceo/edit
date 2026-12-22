@@ -1469,9 +1469,7 @@ async fn videos_check(State(app): State<Arc<App>>, headers: HeaderMap, bytes: By
                 .collect()
         })
         .unwrap_or_default();
-    script::imports::check_videos(&app, &lines)
-        .await
-        .map_or_else(said, |checks| ok(json!(checks)))
+    ok(json!(script::imports::check_videos(&app, &lines).await))
 }
 
 /// `{srcs}`: what Edit.app's window player reads the page's recordings from (only scripts this person may see).

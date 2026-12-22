@@ -2905,14 +2905,12 @@ echo footage > "$2"
     )
     .unwrap();
     let log = binary.with_extension("log");
-    let check = check_videos(&client.app, &["https://youtu.be/avTBdmwLYbs".into()])
-        .await
-        .unwrap();
+    let check = check_videos(&client.app, &["https://youtu.be/avTBdmwLYbs".into()]).await;
     assert_eq!(check[0]["title"], "Relay case");
     assert_eq!(check[0]["durationMs"], 90000.);
     assert!(!log.exists());
     let url = "https://youtu.be/aaaaaaaaaaa";
-    let check = check_videos(&client.app, &[url.into()]).await.unwrap();
+    let check = check_videos(&client.app, &[url.into()]).await;
     assert_eq!(check[0]["title"], "Checked");
     assert!(std::fs::read_to_string(&log).unwrap().contains("--proxy"));
     let dest = scratch.path().join("video.mp4");
@@ -2975,9 +2973,7 @@ echo footage > "$2"
         .iter()
         .all(|line| line.contains("--proxy") && line.contains("--newline")));
     assert!(!audio[3].contains("--proxy"));
-    let refused = check_videos(&client.app, &["https://youtu.be/bbbbbbbbbbb".into()])
-        .await
-        .unwrap();
+    let refused = check_videos(&client.app, &["https://youtu.be/bbbbbbbbbbb".into()]).await;
     assert!(refused[0]["problem"].is_null());
     assert!(refused[0]["warning"].is_string());
     let calls = std::fs::read_to_string(&log).unwrap();
@@ -2989,9 +2985,7 @@ echo footage > "$2"
     ).unwrap();
     edit_server::youtube_auth::use_chrome_root(Some(scratch.path().to_owned()));
     let restricted = "https://youtu.be/ccccccccccc";
-    let gated = check_videos(&client.app, &[restricted.into()])
-        .await
-        .unwrap();
+    let gated = check_videos(&client.app, &[restricted.into()]).await;
     let got = fetch_video(
         &client.app,
         restricted,

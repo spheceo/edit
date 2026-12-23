@@ -318,11 +318,18 @@ fn under(
                 "code": if effect == name { None } else { code_of(effect, lane(effect) < own).or_else(|| one.effect_key.clone()) },
             }),
             None if one.cleans.is_some() => json!({ "id": one.id, "strip": true, "effect_key": one.effect_key }),
-            None => json!({
-                "id": one.id,
-                "source": one.cloud.as_ref().map_or(one.path.as_str(), |cloud| cloud.source.as_str()),
-                "effect_key": one.effect_key,
-            }),
+            None => {
+                let mut footage = json!({
+                    "id": one.id,
+                    "source": one.cloud.as_ref().map_or(one.path.as_str(), |cloud| cloud.source.as_str()),
+                    "effect_key": one.effect_key,
+                });
+                // A logo or stamp hidden on it is hidden beneath the effect too. Footage with none keys as it did.
+                if let (false, Some(fields)) = (one.masks.is_empty(), footage.as_object_mut()) {
+                    fields.insert("masks".to_owned(), json!(one.masks));
+                }
+                footage
+            }
         })
         .collect();
     what.sort_by_cached_key(stable_stringify);
@@ -774,6 +781,35 @@ fn beneath_now(app: &App, project: &str, name: &str, for_render: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dec 23: a logo blurred on the footage still showed under the key lines drawn over it.
+    #[test]
+    fn a_blur_put_on_the_footage_makes_what_is_beneath_again() {
+        let project = |masks: Value| -> Project {
+            serde_json::from_value(json!({
+                "version": 1, "id": "p", "name": "p", "settings": { "width": 1920, "height": 1080, "fps": 30 },
+                "tracks": [{ "id": "v1", "kind": "video" }, { "id": "v2", "kind": "video" }],
+                "media": [
+                    { "id": "m1", "name": "a.mp4", "path": "/a.mp4", "kind": "video", "duration": 60, "masks": masks },
+                    { "id": "m2", "name": "line", "path": "/line.png", "kind": "image", "duration": 2, "effect": "line" },
+                ],
+                "clips": [
+                    { "id": "c1", "track": "v1", "start": 0, "duration": 300, "type": "video", "media": "m1", "source_in": 0.0 },
+                    { "id": "c2", "track": "v2", "start": 30, "duration": 60, "type": "video", "media": "m2", "source_in": 0.0 },
+                ],
+            }))
+            .unwrap()
+        };
+        let key = |masks: Value| {
+            under(&project(masks), "line", &|_, _| None, None)
+                .unwrap()
+                .key
+        };
+        let logo = |x: f64| json!([{ "x": x, "y": 0, "width": 200, "height": 90, "radius": 20 }]);
+        assert_ne!(key(json!([])), key(logo(0.0)));
+        assert_ne!(key(logo(0.0)), key(logo(40.0)));
+        assert_eq!(key(logo(0.0)), key(logo(0.0)));
+    }
 
     #[test]
     fn regions_are_effect_inputs_ts() {

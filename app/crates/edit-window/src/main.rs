@@ -39,6 +39,8 @@
 //! quits this program, so Edit leaves the Dock while the server keeps serving;
 //! Quit (Cmd-Q, the Dock's Quit) asks the server to stop too, which exits
 //! cleanly and so isn't started again until the next login or `edit start`.
+//! Start at login switched on while the window serves: the service waits for
+//! this server to go, so Quit asks again whether it's on and stops both.
 //! Either way the server can say `quit` (`edit stop`): the window closes and
 //! leaves the server, which is stopping itself. `open` (`edit open`) shows a
 //! page in front, as a notice's click does.
@@ -313,6 +315,10 @@ fn run(
                 notices::notices_test,
             ]);
     let place = showing.as_ref().map(|showing| showing.place);
+    // The home this is the window of (`--url`'s is only a window).
+    let home = showing
+        .as_ref()
+        .map(|_| edit_server::config::default_home());
     #[cfg(target_os = "macos")]
     let background = showing
         .as_ref()
@@ -427,10 +433,20 @@ fn run(
                 RunEvent::Exit => {
                     closing.store(true, Ordering::SeqCst);
                     let running = server.lock().ok().and_then(|mut server| server.take());
+                    let quit = !leaving.load(Ordering::SeqCst);
+                    // Start at login may have been switched since this window opened.
+                    let host_now = quit && home.as_deref().is_some_and(host_mode);
+                    let ends = at_exit(quit, running.is_some(), host, host_now);
+                    // Before the server it waits for lets go of the home.
+                    if ends.service {
+                        if let Some(home) = &home {
+                            stop_service(home);
+                        }
+                    }
                     if let Some(running) = running {
                         stop(running);
-                    } else if host && !leaving.load(Ordering::SeqCst) {
-                        // Quit in host mode: the service's server stops too (cleanly, so launchd leaves it stopped).
+                    }
+                    if ends.ask {
                         if let Some(port) = service_port {
                             ask_stop(port);
                         }
@@ -443,6 +459,26 @@ fn run(
         },
     );
     std::process::exit(0);
+}
+
+/// What this program's end stops besides a server of its own, which always goes with it.
+#[derive(Debug, Default, PartialEq)]
+struct Ends {
+    /// The login service's server this window was opened onto is asked to stop (cleanly, so launchd leaves it).
+    ask: bool,
+    /// The login service itself, switched on since: it waits to take over from the server that's going, and a crash
+    /// restart would bring it back. Loaded again as Edit is next opened, or at the next login.
+    service: bool,
+}
+
+/// `quit`: Quit, not the window closed, a relaunch or a server stopping itself, which leave the service to serve on.
+/// `own`: the window has a server of its own. `opened_on`: host mode was on as it opened; `host_now`: it is now.
+fn at_exit(quit: bool, own: bool, opened_on: bool, host_now: bool) -> Ends {
+    let attached = opened_on && !own;
+    Ends {
+        ask: quit && attached,
+        service: quit && !attached && host_now,
+    }
 }
 
 /// Edit's window, on `local`. On the main thread, or before the app runs.
@@ -975,6 +1011,17 @@ fn host_mode(_home: &Path) -> bool {
     false
 }
 
+/// Stops the home's login service until it's started again (Edit opened, or the next login).
+#[cfg(target_os = "macos")]
+fn stop_service(home: &Path) {
+    if !edit_cli::host::stop_service(&home.to_string_lossy()) {
+        eprintln!("edit: launchd couldn't stop Edit's login service");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stop_service(_home: &Path) {}
+
 /// The port the home's login service serves on: already, or started now (once it answers). None when launchd
 /// couldn't start it, it didn't answer in 30 s, or something else has `port`.
 #[cfg(target_os = "macos")]
@@ -1215,8 +1262,8 @@ fn leads_group(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        again_args, alive, ask_focus, same_origin, serve_here, serving, serving_command, stop,
-        Answer, Build, Notice, Server,
+        again_args, alive, ask_focus, at_exit, same_origin, serve_here, serving, serving_command,
+        stop, Answer, Build, Ends, Notice, Server,
     };
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -1433,6 +1480,34 @@ mod tests {
             ..Build::default()
         };
         assert_eq!(odd.to_send(true), None);
+    }
+
+    #[test]
+    fn quit_leaves_nothing_serving_however_start_at_login_was_switched() {
+        let nothing = Ends::default();
+        let service = Ends {
+            service: true,
+            ..Ends::default()
+        };
+        let ask = Ends {
+            ask: true,
+            ..Ends::default()
+        };
+        // Its own server, Start at login off, then switched on; and on from the start, but launchd couldn't start it.
+        assert_eq!(at_exit(true, true, false, false), nothing);
+        assert_eq!(at_exit(true, true, false, true), service);
+        assert_eq!(at_exit(true, true, true, true), service);
+        // On from the start: its server asked, as ever, switched off since or not.
+        assert_eq!(at_exit(true, false, true, true), ask);
+        assert_eq!(at_exit(true, false, true, false), ask);
+        // On, then off again: only its own server, which always stops.
+        assert_eq!(at_exit(true, true, true, false), nothing);
+        // Closed or opened again, not quit: the service serves on.
+        for own in [true, false] {
+            for opened_on in [true, false] {
+                assert_eq!(at_exit(false, own, opened_on, true), nothing);
+            }
+        }
     }
 
     /// A window opened again after an update replaces this one: its page, no older page or build, and

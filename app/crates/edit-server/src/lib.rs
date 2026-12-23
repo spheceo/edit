@@ -186,6 +186,7 @@ pub mod tunnel;
 pub mod turn_end;
 pub mod turns;
 pub mod update;
+pub mod update_paused;
 pub mod upload_words;
 pub mod uploads;
 pub mod voice;
@@ -663,6 +664,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     remote_actions::keep_latest(&app);
     update::start(&app);
     remote_actions::watch_idle(&app);
+    update_paused::start(&app);
     launcher::start(app.store.home());
     let router = http::router(Arc::clone(&app));
     platform::Platform::start(&app);

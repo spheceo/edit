@@ -108,6 +108,8 @@ pub struct Updater {
     // Drop releases the guard even if a request disappears mid-check.
     checking: tokio::sync::Mutex<()>,
     pub(crate) watching_idle: AtomicBool,
+    /// Agents are held paused for an update (update_paused.rs).
+    pub(crate) pausing: AtomicBool,
     state: Mutex<State>,
     sources: RwLock<Sources>,
     answered: Mutex<HashMap<String, Answered>>,
@@ -118,6 +120,7 @@ impl Default for Updater {
         Self {
             checking: tokio::sync::Mutex::new(()),
             watching_idle: AtomicBool::new(false),
+            pausing: AtomicBool::new(false),
             state: Mutex::new(State {
                 latest: None,
                 stable: None,
@@ -656,7 +659,8 @@ fn channel_of(app: &App) -> String {
         .clone()
 }
 
-fn snapshot(app: &App) -> Value {
+/// The current state, nothing asked for.
+pub(crate) fn snapshot(app: &App) -> Value {
     let channel = channel_of(app);
     let state = app.updater.state.lock();
     json!({

@@ -16,6 +16,8 @@
 //!
 //!   GET  /api/bots/computer                  what this computer is, how busy it is and how free (`score`, 0..100)
 //!   PUT  /api/bots/computer                  {start_at_login?, show_in?} → {start_at_login, show_in}: how Edit runs here
+//!   POST /api/bots/update                    {pause?} → {updating, now}: this computer's Edit updated once idle, or now
+//!                                            with its agents paused for it (update_paused.rs)
 //!   GET  /api/bots/projects/{id}/frame       ?at=seconds&max=px: the edit's frame then, as a JPEG (`x-edit-length`)
 //!   POST /api/bots/projects/{id}/clip        {start, end, kind: video|audio}: that stretch as a file, `{file, …}`
 //!   POST /api/bots/diagnostics               {why}: this computer's report sent to the team's cloud, `{report}`
@@ -77,6 +79,7 @@ pub fn resource(relay: &str) -> String {
 const ALLOWED: &[(&str, &str)] = &[
     ("GET", "/api/bots/computer"),
     ("PUT", "/api/bots/computer"),
+    ("POST", "/api/bots/update"),
     ("GET", "/api/bots/projects/*/frame"),
     ("POST", "/api/bots/projects/*/clip"),
     ("POST", "/api/bots/diagnostics"),
@@ -172,6 +175,7 @@ const FIELDS: &[&str] = &[
     "card",
     "start_at_login",
     "show_in",
+    "pause",
 ];
 
 /// The most a bot's call may send.
@@ -295,6 +299,7 @@ pub async fn file(app: &App, method: &Method, headers: &HeaderMap, path: &str) -
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/api/bots/computer", get(computer).put(change_computer))
+        .route("/api/bots/update", post(update))
         .route("/api/bots/projects/{id}/frame", get(frame))
         .route("/api/bots/projects/{id}/clip", post(clip))
         .route("/api/bots/diagnostics", post(diagnostics))
@@ -439,9 +444,41 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "score": score(&room, agents, exports),
         "agents": agents,
         "exports": exports,
+        "needs_you": needs_you(&app, &working),
+        "update": crate::update_paused::standing(&app),
         "working": working,
     }))
     .into_response())
+}
+
+/// The edits here that wait on the person: what an agent asked at the end of its turn in the last days, and the
+/// questions of those with something going on.
+fn needs_you(app: &App, working: &[Value]) -> Vec<Value> {
+    let said = |id: &str, name: &str, asks: &str| json!({ "work": format!("edit:{id}"), "name": name, "asks": asks });
+    let mut out: Vec<Value> = app
+        .agent
+        .all_asks(now_ms().saturating_sub(crate::project_state::RECENT_MS))
+        .into_iter()
+        .filter_map(|(id, asks)| Some(said(&id, &app.store.get(&id)?.project.name, &asks)))
+        .collect();
+    for one in working {
+        let field = |name: &str| one.get(name).and_then(Value::as_str).unwrap_or_default();
+        let questions = one.get("questions").and_then(Value::as_array);
+        for question in questions.into_iter().flatten() {
+            let asks = question.get("asks").and_then(Value::as_str);
+            out.push(said(field("id"), field("name"), asks.unwrap_or_default()));
+        }
+    }
+    out
+}
+
+async fn update(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+    let body = Body::optional(request).await?;
+    let pause = body.boolean("pause")?.unwrap_or(false);
+    let said = crate::update_paused::ask(&app, pause)
+        .await
+        .map_err(failed)?;
+    Ok(Json(said).into_response())
 }
 
 /// How Edit runs on this computer, as its person asked their bot. Never what would leave the computer out of reach: an
@@ -906,6 +943,7 @@ mod tests {
             (Method::POST, "/api/projects/p1/agent/queue/q1/steer"),
             (Method::GET, "/api/bots/projects/p1/frame"),
             (Method::POST, "/api/script/scripts/youtube"),
+            (Method::POST, "/api/bots/update"),
         ] {
             assert!(permitted(&method, path), "{path}");
         }
@@ -1056,6 +1094,10 @@ mod tests {
         let done = event_of_notice(&notice("Changes are done", "/p/p1")).unwrap();
         assert_eq!(done["what"], "finished");
         assert_eq!(done["work"], "edit:p1");
+        for title in ["The agent has a question", "Claude has a question"] {
+            let asked = event_of_notice(&notice(title, "/p/p1")).unwrap();
+            assert_eq!(asked["what"], "needs_answer");
+        }
         let stopped = event_of_notice(&notice("Claude stopped on the idea", "/ideas/i1")).unwrap();
         assert_eq!(stopped["what"], "failed");
         assert_eq!(stopped["work"], "idea:i1");
@@ -1094,10 +1136,6 @@ mod tests {
                     .await
                     .unwrap()
                     .status()
-        for title in ["The agent has a question", "Claude has a question"] {
-            let asked = event_of_notice(&notice(title, "/p/p1")).unwrap();
-            assert_eq!(asked["what"], "needs_answer");
-        }
             }
         };
         assert_eq!(

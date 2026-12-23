@@ -180,6 +180,8 @@ def turn(message):
               "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "is_error": failed,
                                                        "content": [{"type": "text", "text": said}]}]}})
     answer = "Done."
+    if "[ask" in text:
+        answer = "Cut it. " + after(text, "[ask") + "?"
     if "[picture" in text:
         answer = "Here it is: ![the frame](" + after(text, "[picture") + ")"
     stream("msg_3", {"type": "text", "text": ""}, {"type": "text_delta", "text": answer}, True)
@@ -759,6 +761,75 @@ async fn steering_stops_the_turn_and_sends_the_queued_message_in_its_place() {
         )
         .await;
     assert_eq!(status, 500);
+    live.stop().await;
+}
+
+/// A person's bot asks for an update now: the agents working are paused for it and carry on after, but not one a
+/// person had paused or resumed themselves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_paused_for_an_update_carry_on_after_it() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home, |_| {}).await;
+    let working = live.project("Working").await;
+    let theirs = live.project("Paused by a person").await;
+    live.post(&format!("/api/projects/{theirs}/agent/pause"), json!({}))
+        .await;
+    live.say(&working, "[slow 30] cut the b-roll").await;
+    live.until_log("the turn to start", |log| {
+        log.iter().any(|line| line["prompt"].is_string())
+    })
+    .await;
+
+    let mut asked = std::collections::BTreeSet::new();
+    edit_server::update_paused::pause_agents(&live.app, &mut asked).await;
+    live.idle(&working).await;
+    assert!(live.app.agent.paused(&working));
+    assert!(edit_server::update::turns_running(&live.app).is_empty());
+    let kept = home.path().join("update-paused.json");
+    let noted: Value = serde_json::from_str(&std::fs::read_to_string(&kept).unwrap()).unwrap();
+    assert_eq!(noted, json!([working]));
+
+    edit_server::update_paused::carry_on(&live.app).await;
+    live.until_log("the paused turn to carry on", |log| {
+        log.iter().filter(|line| line["prompt"].is_string()).count() == 2
+    })
+    .await;
+    assert!(live.prompts()[1].contains("You were paused while working on this request"));
+    assert!(!live.app.agent.paused(&working));
+    assert!(live.app.agent.paused(&theirs), "a person's own pause stays");
+    assert!(!kept.exists());
+    // Asked once: a chat going again isn't paused for the same update twice.
+    edit_server::update_paused::pause_agents(&live.app, &mut asked).await;
+    assert!(!live.app.agent.paused(&working));
+    live.stop().await;
+}
+
+/// A turn that ends with a question says what it asks until the next one starts, across a restart too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_agent_asks_is_kept_until_its_next_turn() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home, |_| {}).await;
+    let id = live.project("Asks").await;
+    let state = format!("/api/host/projects/{id}/state");
+    live.say(&id, "[ask Which county is it]").await;
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while live.get(&state).await["agent"]["asks"] != "Which county is it?" {
+        assert!(std::time::Instant::now() < until, "it was never said");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    live.flush().await;
+    let kept: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.path().join("asks.json")).unwrap())
+            .unwrap();
+    assert_eq!(kept[&id][0], "Which county is it?");
+    live.say(&id, "[slow 30] Kent").await;
+    assert_eq!(live.get(&state).await["agent"]["asks"], Value::Null);
     live.stop().await;
 }
 

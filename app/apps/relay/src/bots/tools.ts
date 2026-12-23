@@ -16,7 +16,9 @@ const ACCOUNTS = "https://accounts.spheceo.com/account";
 export const INSTRUCTIONS = `Edit makes YouTube videos: edits, scripts, ideas and thumbnails. An agent inside Edit does the work on one of the person's computers; you start it, talk to it and pass on what it made.
 
 - Work is named kind:id (edit:p17…, script:…, idea:…, thumbnail:…). Links into edit.spheceo.com work too.
-- Work takes minutes to hours. Don't wait in a loop: start it, tell the person, and check with get_status when they ask, or subscribe (events/subscribe "work.updated", or notify_me with a webhook URL and key) to be told when it's done, needs an answer, or failed. If you can't be woken, recent_events says what happened since you last looked.
+- Work takes minutes to hours. Don't wait in a loop: start it, tell the person, and check with get_status when they ask, or subscribe (events/subscribe "work.updated", or notify_me with a webhook URL and key) to be told when it's done, needs an answer, or failed. If you can't be woken, recent_events with wait_seconds holds the call until something happens: poll that with which: "all" and its cursor, not list_computers.
+- needs_answer means the agent finished its turn with a question, or can't go on without an answer. get_status has it under asks (reply with send_message) or questions (answer_question). Ask the person unless you know what they want.
+- To update Edit on a computer, use update_computer. It waits for the computer to be idle; pause_first pauses its agents, updates now, and they carry on by themselves.
 - "What's taking so long?" is get_status: it says what's being done, any problem, and when Edit tries again by itself. Problems with a retry time need nothing from anybody.
 - Leave out computer unless the person names one: Edit picks the one the work is on, or the freest. If they say it's on the wrong computer, use move_work.
 - Relay the person's wishes to the agent in their words with send_message. Look at frames before saying how something looks.
@@ -40,7 +42,7 @@ function tool(name: string, title: string, description: string, properties: Sche
 }
 
 export const TOOLS = [
-  tool("list_computers", "List computers", "The person's computers: which are online, how busy each is right now, what each is working on, and which is best for new work (suggested). With details, their specs: system, chip, cores, memory, storage, graphics.", { details: { type: "boolean", description: "Include the specs." } }, [], "read"),
+  tool("list_computers", "List computers", "The person's computers: which are online, how busy each is right now, what each is working on, the edits waiting on the person (needs_you), whether there's an update for its Edit, and which is best for new work (suggested). To hear when something changes, use recent_events rather than asking this again and again. With details, their specs: system, chip, cores, memory, storage, graphics.", { details: { type: "boolean", description: "Include the specs." } }, [], "read"),
   tool(
     "change_computer",
     "Change how Edit runs on a computer",
@@ -50,6 +52,14 @@ export const TOOLS = [
       start_at_login: { type: "boolean", description: "Start Edit at login and keep it running with its window closed." },
       show_in: { type: "string", enum: ["dock", "both", "menu-bar"], description: "menu-bar hides Edit's Dock icon and shows it in the menu bar; both shows it in each. On Linux, both and menu-bar are the system tray." },
     },
+    ["computer"],
+    "write",
+  ),
+  tool(
+    "update_computer",
+    "Update Edit on a computer",
+    "Updates Edit on a computer to its latest build. By default it goes in by itself once nobody is using that Edit and nothing runs there. With pause_first it goes in now: the agents there are paused, exports and script builds finish, Edit starts again (it closes for a moment for anyone using it), and the agents carry on. list_computers says whether there's an update and how it's going.",
+    { computer: string("The computer's name or id from list_computers."), pause_first: { type: "boolean", default: false, description: "Pause its agents and update now instead of waiting until it's idle. Only when the person wants it now." } },
     ["computer"],
     "write",
   ),
@@ -156,9 +166,12 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
           agents_running: live.agents,
           exports_running: live.exports,
           working_on: live.working,
+          needs_you: live.needs_you,
+          edit_build: live.build,
+          update: live.update,
           start_at_login: live.start_at_login,
           show_in: live.show_in,
-          ...(given.details === true ? { model: live.model, system: live.os, chip: live.chip, cores: live.cores, graphics: live.gpu, memory_pressure: memory?.level, storage_free_gb: gb(storage?.free), storage_total_gb: gb(storage?.total), power: live.power, edit_build: live.build } : {}),
+          ...(given.details === true ? { model: live.model, system: live.os, chip: live.chip, cores: live.cores, graphics: live.gpu, memory_pressure: memory?.level, storage_free_gb: gb(storage?.free), storage_total_gb: gb(storage?.total), power: live.power } : {}),
         };
       }),
       note: "free_score is 0 (full) to 100 (idle).",
@@ -173,6 +186,14 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     if (typeof now === "string") throw new Refused(now);
     if (now.start_at_login === undefined) throw new Refused(`Edit on ${computer.name} needs updating before this can be changed from here.`);
     return { computer: computer.name, ...(await ask(ctx, computer, "PUT", "/api/bots/computer", asked)) };
+  },
+
+  async update_computer(ctx, given) {
+    const computer = await forNew(ctx, must(given, "computer"));
+    const now = await look(ctx, computer);
+    if (typeof now === "string") throw new Refused(now);
+    if (now.update === undefined) throw new Refused(`Edit on ${computer.name} is too old to be updated from here. Update it there once; after that it can be.`);
+    return { computer: computer.name, ...(await ask(ctx, computer, "POST", "/api/bots/update", { pause: given.pause_first === true })) };
   },
 
   async list_channels(ctx) {

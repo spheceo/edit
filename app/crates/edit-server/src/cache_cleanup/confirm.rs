@@ -11,6 +11,9 @@ use crate::ledger::Entry;
 
 pub(super) const MOST: usize = 32;
 pub(super) const WAIT: Duration = Duration::from_secs(2);
+/// Someone asked, and waits: a whole library's originals, within reason.
+pub(super) const BY_HAND_MOST: usize = 1024;
+pub(super) const BY_HAND_WAIT: Duration = Duration::from_secs(20);
 const IN_FLIGHT: usize = 16;
 const HEAD_WAIT: Duration = Duration::from_secs(1);
 const HELD_FOR: Duration = Duration::from_secs(6 * 3600);

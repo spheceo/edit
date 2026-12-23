@@ -4226,25 +4226,17 @@ pub(crate) async fn shared_words(
 // ---------------------------------------------------------------------------
 // Archived projects, and footage fetched again.
 
-fn kept_on_archive(name: &str) -> bool {
+pub(crate) fn kept_on_archive(name: &str) -> bool {
     ANALYSIS.contains(&name) || name == WATCH_KEYS || KEPT_ON_ARCHIVE.contains(&name)
 }
 
-/// Frees an archived project's footage and previews here (blocking): what no project still in use has, under Edit's
-/// own folders; its paid analysis kept. Bytes freed.
+/// Frees an archived project's footage and previews here (blocking), only what the cleaner's own rules let go
+/// (cache_cleanup/archived.rs); its paid analysis kept. Bytes freed.
 pub fn archive_here(app: &App, id: &str, archived: &HashSet<String>) -> u64 {
     let Some(live) = app.store.get(id) else {
         return 0;
     };
     let home = app.store.home().to_path_buf();
-    let ours: Vec<String> = [
-        app.store.cache_dir(),
-        home.join("media"),
-        home.join("uploads"),
-    ]
-    .iter()
-    .map(|dir| format!("{}/", dir.display()))
-    .collect();
     let mut elsewhere = HashSet::new();
     for summary in app.store.list() {
         if summary.id == id || archived.contains(&summary.id) {
@@ -4254,42 +4246,8 @@ pub fn archive_here(app: &App, id: &str, archived: &HashSet<String>) -> u64 {
             elsewhere.extend(other.project.media.iter().map(|media| media.path.clone()));
         }
     }
-    let mut freed = 0;
-    let mut remove = |path: &Path| {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return;
-        };
-        let removed = if meta.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
-        };
-        if removed.is_ok() && !meta.is_dir() {
-            freed += meta.len();
-        }
-    };
-    for media in &live.project.media {
-        if media.kind == MediaKind::Image
-            || elsewhere.contains(&media.path)
-            || !ours.iter().any(|dir| media.path.starts_with(dir.as_str()))
-        {
-            continue;
-        }
-        let dir = app.media.media_dir(&media.path);
-        remove(Path::new(&media.path));
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        for name in names {
-            if !kept_on_archive(&name) {
-                remove(&dir.join(name));
-            }
-        }
-    }
+    let freed =
+        crate::cache_cleanup::archived::free(app, id, &live.project.media, &elsewhere, archived);
     set_no_footage(&home, id, true);
     diag::info(
         "cloud",

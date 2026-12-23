@@ -1,9 +1,13 @@
-// Settings → Storage (Sphe, Nov 4: "an edit content manager … we scour exports
-// we think are related to edit and place them there so you can choose to
-// delete them to clear more storage"). Every export file Edit knows of on this
-// Mac (local_files.ts: its exports list, and any other video in its export
-// folders), largest first, to pick and delete. One in use can't be; one kept
-// in the cloud too is said, so deleting it frees the Mac and loses nothing.
+// Settings → Storage: what Edit keeps on this computer and can have again
+// (caches, previews, renders, footage the cloud has whole, replaced exports
+// archived there), freed with one button, by the cleaner's own rules (server
+// cache_cleanup/by_hand.rs). Then the exports, cleared by hand (Sphe, Nov 4:
+// "an edit content manager … we scour exports we think are related to edit and
+// place them there so you can choose to delete them to clear more storage"):
+// every export file Edit knows of on this Mac (its exports list, and any other
+// video in its export folders), largest first, to pick and delete. One in use
+// can't be; one kept in the cloud too is said, so deleting it frees the Mac
+// and loses nothing.
 
 import { Check, FolderSearch } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -16,34 +20,75 @@ import { Badge, Button, ConfirmDialog, cx, DialogTitle, IconButton, Modal } from
 import { Loader } from "./Logo";
 import { FILE_MANAGER, thisMachine } from "../lib/platform";
 
-/** The Settings row: how much the exports take, and the way into the list. */
+/** Less than this isn't worth a button. */
+const WORTH_FREEING = 1_000_000;
+
+/** The Settings rows: what can be freed and the button that does, then how much the exports take and the way into them. */
 export function StorageSettings() {
+  // From another device the files are on the Mac running Edit, not this one.
+  return onThisMac() ? <StorageRows /> : null;
+}
+
+function StorageRows() {
   const [open, setOpen] = useState(false);
-  const [summary, setSummary] = useState<{ bytes: number; files: number; free: number | null } | null>(null);
+  const [space, setSpace] = useState<{ bytes: number; free: number | null } | null>(null);
+  const [unknown, setUnknown] = useState(false);
+  const [freed, setFreed] = useState<number | null>(null);
+  const [freeing, setFreeing] = useState(false);
+  const [summary, setSummary] = useState<{ bytes: number; files: number } | null>(null);
+  const look = () => api.storageSpace().then(setSpace, () => setUnknown(true));
   const load = () =>
     api.storedExports().then(
-      ({ exports, free }) => setSummary({ bytes: exports.reduce((sum, one) => sum + one.bytes, 0), files: exports.length, free }),
+      ({ exports }) => setSummary({ bytes: exports.reduce((sum, one) => sum + one.bytes, 0), files: exports.length }),
       () => setSummary(null),
     );
   useEffect(() => {
+    void look();
     void load();
   }, []);
-  // From another device the files are on the Mac running Edit, not this one.
-  if (!onThisMac()) return null;
+  const freeUp = async () => {
+    setFreeing(true);
+    try {
+      const done = await api.freeSpace();
+      setFreed(done.bytes);
+      setSpace({ bytes: 0, free: done.free });
+      await load();
+    } catch (error) {
+      useEditor.getState().toastError(error, "free up space");
+    } finally {
+      setFreeing(false);
+    }
+  };
+  const some = space !== null && space.bytes >= WORTH_FREEING;
+  const said =
+    freed !== null ? `Freed ${formatBytes(freed)}` : space === null ? (unknown ? "Couldn't check" : "Looking…") : some ? `About ${formatBytes(space.bytes)} can be freed` : "Nothing to free up";
   return (
     <section className="flex flex-col">
       <h3 className="mb-2 text-[12px] font-medium text-muted">Storage</h3>
-      <div className="flex min-h-[52px] items-center gap-3.5 rounded-[10px] border border-line bg-panel px-3 py-2.5">
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5 text-[13px]">
-          <span className="font-medium">Exports on {thisMachine()}</span>
-          <span className="text-[12px] leading-[1.45] text-muted">
-            {summary === null ? "Looking…" : summary.files === 0 ? "None." : `${summary.files} ${summary.files === 1 ? "file" : "files"}, ${formatBytes(summary.bytes)}`}
-            {summary?.free != null && ` · ${formatBytes(summary.free)} free on the disk`}
-          </span>
+      <div className="flex flex-col divide-y divide-line rounded-[10px] border border-line bg-panel">
+        <div className="flex min-h-[52px] items-center gap-3.5 px-3 py-2.5">
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5 text-[13px]">
+            <span className="font-medium">Cache</span>
+            <span className="text-[12px] leading-[1.45] text-muted tabular" role="status">
+              {said}
+              {space?.free != null && ` · ${formatBytes(space.free)} free on the disk`}
+            </span>
+          </div>
+          <Button size="sm" variant="subtle" busy={freeing} disabled={!some} onClick={() => void freeUp()}>
+            Free up space
+          </Button>
         </div>
-        <Button size="sm" variant="subtle" disabled={summary === null || summary.files === 0} onClick={() => setOpen(true)}>
-          Manage
-        </Button>
+        <div className="flex min-h-[52px] items-center gap-3.5 px-3 py-2.5">
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5 text-[13px]">
+            <span className="font-medium">Exports on {thisMachine()}</span>
+            <span className="text-[12px] leading-[1.45] text-muted">
+              {summary === null ? "Looking…" : summary.files === 0 ? "None." : `${summary.files} ${summary.files === 1 ? "file" : "files"}, ${formatBytes(summary.bytes)}`}
+            </span>
+          </div>
+          <Button size="sm" variant="subtle" disabled={summary === null || summary.files === 0} onClick={() => setOpen(true)}>
+            Manage
+          </Button>
+        </div>
       </div>
       <Modal open={open} onClose={() => setOpen(false)} width={680}>
         <ExportFiles

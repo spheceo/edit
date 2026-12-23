@@ -11,7 +11,7 @@ use std::{
 };
 
 const WEEK: u64 = 7 * 24 * 3600 * 1000;
-const STAMP: &str = "localExportIdentity";
+pub(super) const STAMP: &str = "localExportIdentity";
 type Records = BTreeMap<String, Vec<ExportRecord>>;
 
 impl super::Exports {
@@ -35,7 +35,7 @@ pub(super) fn identity(path: &Path, protected: bool) -> Map<String, Value> {
 }
 
 #[cfg(unix)]
-fn fingerprint(path: &Path) -> Option<Value> {
+pub(super) fn fingerprint(path: &Path) -> Option<Value> {
     use std::os::unix::fs::MetadataExt;
     if crate::drives::drive_of(path).is_some() || !crate::drives::answering(path) {
         return None;
@@ -48,7 +48,7 @@ fn fingerprint(path: &Path) -> Option<Value> {
 }
 
 #[cfg(not(unix))]
-fn fingerprint(_: &Path) -> Option<Value> {
+pub(super) fn fingerprint(_: &Path) -> Option<Value> {
     None
 }
 
@@ -60,7 +60,7 @@ fn read(home: &Path) -> Option<Records> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-fn roots(home: &Path) -> Vec<PathBuf> {
+pub(super) fn roots(home: &Path) -> Vec<PathBuf> {
     let mut paths = vec![home.join("exports"), suggestion(home)];
     if let Some(saved) = crate::export_folder::saved_export_folder(home) {
         paths.push(saved.into());
@@ -297,15 +297,29 @@ fn referenced(app: &App, c: &Candidate) -> bool {
 }
 
 pub(crate) async fn run(app: Arc<App>, dry: bool) {
+    sweep(app, dry, false).await;
+}
+
+/// Every replaced export archived in Edit, however recent and whatever the disk's room (Settings > Storage): the
+/// bytes freed, only counted when `dry`.
+pub(crate) async fn release(app: Arc<App>, dry: bool) -> u64 {
+    sweep(app, dry, true).await
+}
+
+async fn sweep(app: Arc<App>, dry: bool, all: bool) -> u64 {
     if !app.cloud.enabled() {
-        return;
+        return 0;
     }
     let home = app.store.home().to_owned();
     if crate::drives::drive_of(&home).is_some() || !crate::drives::answering(&home) {
-        return;
+        return 0;
     }
     let Ok((list, short)) = tokio::task::spawn_blocking(move || {
-        let short = crate::cache_cleanup::export_shortage(&home);
+        let short = if all {
+            u64::MAX
+        } else {
+            crate::cache_cleanup::export_shortage(&home)
+        };
         let list = read(&home)
             .map(|records| plan(&home, &roots(&home), &records, now_ms(), short))
             .unwrap_or_default();
@@ -313,7 +327,7 @@ pub(crate) async fn run(app: Arc<App>, dry: bool) {
     })
     .await
     else {
-        return;
+        return 0;
     };
     let mut freed = 0u64;
     for candidate in list {
@@ -329,7 +343,7 @@ pub(crate) async fn run(app: Arc<App>, dry: bool) {
         let app = app.clone();
         if let Ok(true) = tokio::task::spawn_blocking(move || {
             let home = app.store.home();
-            if !candidate.weekly && crate::cache_cleanup::export_shortage(home) == 0 {
+            if !all && !candidate.weekly && crate::cache_cleanup::export_shortage(home) == 0 {
                 return false;
             }
             let occupied = busy(&app, &candidate);
@@ -354,6 +368,7 @@ pub(crate) async fn run(app: Arc<App>, dry: bool) {
             freed = freed.saturating_add(head.size);
         }
     }
+    freed
 }
 
 #[cfg(all(test, unix))]

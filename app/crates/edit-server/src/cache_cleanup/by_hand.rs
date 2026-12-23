@@ -1,0 +1,121 @@
+//! Settings > Storage's Free up space: what Edit can have again, let go now however much room the disk has.
+//!
+//! The cleaner's own pass, then the scripts' footage and the replaced exports, each by the rules they already go by
+//! when the disk is short: only copies the cloud holds or this computer makes again, a file the cloud must have asked
+//! about first, never one someone saved. What's in work stays (opened or saved in the last 5 days, open now, or with
+//! something not uploaded yet): the hourly pass takes from it only when room is really short.
+//!
+//! How much that is, is the same pass with nothing deleted (`Limits::dry`), so the two agree but for what changes
+//! between them. Signed out or offline, nothing that must come back from the cloud goes.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use serde::Serialize;
+
+use super::{free_bytes, retention_target, Cleaner, Limits, Originals};
+use crate::files::now_ms;
+use crate::script::storage;
+use crate::App;
+
+/// How long a pass under way is waited for: its own checks and deletions end it.
+const TURN: Duration = Duration::from_secs(120);
+/// A script file's cloud copy answers within this, or the file stays.
+const HEAD_WAIT: Duration = Duration::from_secs(5);
+const AT_ONCE: usize = 16;
+
+/// What was freed, or could be, and the disk's free bytes now.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Space {
+    pub bytes: u64,
+    pub free: u64,
+}
+
+/// Frees what can be; only counted when `dry`.
+pub async fn free_up(app: &Arc<App>, dry: bool) -> Result<Space, String> {
+    let cloud = app.cloud.enabled() && !crate::network::gone(app).await;
+    let done = Cleaner::done_on_home(app).await;
+    let worker = Arc::clone(app);
+    let mut bytes = tokio::task::spawn_blocking(move || {
+        let mut ctx = crate::platform::cache_context(&worker);
+        ctx.done = done;
+        let cleaner = &worker.platform.cleaner;
+        let limits = Limits {
+            free_bytes: if cloud {
+                u64::MAX
+            } else {
+                retention_target(&ctx.cache)
+            },
+            unused: cloud,
+            by_hand: true,
+            dry,
+            ..Limits::default()
+        };
+        // Counting writes nothing, not even the ledger, so it holds nobody up.
+        let _lane = if dry {
+            None
+        } else {
+            Some(
+                cleaner
+                    .lane
+                    .try_lock_for(TURN)
+                    .ok_or("Edit is already cleaning up. Try again in a minute.")?,
+            )
+        };
+        Ok::<u64, String>(cleaner.pass_unlocked(&ctx, &limits, now_ms()).0.bytes)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if cloud {
+        bytes += scripts(app, dry).await?;
+        bytes += crate::exports::retention::release(Arc::clone(app), dry).await;
+    }
+    if !dry {
+        crate::diag::info(
+            "cache",
+            &format!("freed by hand: {:.2} GB", bytes as f64 / 1e9),
+        );
+    }
+    let free = free_bytes(&app.store.cache_dir());
+    Ok(Space { bytes, free })
+}
+
+/// The scripts' footage the cloud has whole: only a file it's just been asked about, or was within hours.
+async fn scripts(app: &Arc<App>, dry: bool) -> Result<u64, String> {
+    let worker = Arc::clone(app);
+    let leaving = tokio::task::spawn_blocking(move || {
+        storage::leaving(&worker, &crate::script::data_of(&worker), now_ms())
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let whole: HashSet<PathBuf> = futures_util::stream::iter(leaving.clone())
+        .map(|one| async move {
+            let checks: &Originals = &app.cloud.original_checks;
+            if checks.knows(&one.key, one.bytes) {
+                return Some(one.path);
+            }
+            let head = tokio::time::timeout(HEAD_WAIT, app.cloud.head(&one.key)).await;
+            let size = head.ok()?.ok()?.map(|head| head.size);
+            super::whole_copy(one.bytes, size).then_some(one.path)
+        })
+        .buffer_unordered(AT_ONCE)
+        .filter_map(|path| async move { path })
+        .collect()
+        .await;
+    if dry {
+        return Ok(leaving
+            .iter()
+            .filter(|one| whole.contains(&one.path))
+            .map(|one| one.bytes)
+            .sum());
+    }
+    let worker = Arc::clone(app);
+    tokio::task::spawn_blocking(move || {
+        storage::leave(&worker, &crate::script::data_of(&worker), &whole)
+    })
+    .await
+    .map_err(|error| error.to_string())
+}

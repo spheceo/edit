@@ -30,6 +30,10 @@
 //! A local-first edit keeps its masters until it is done.
 //! Unused media folders go after 30 days once their paid analysis is backed up.
 //!
+//! Settings > Storage frees by hand what the pass would for room, but for
+//! what's in work (by_hand.rs), and says how much first by a pass that
+//! deletes nothing.
+//!
 //! Counted 30 s after the start, cleaned 10 minutes after, then hourly; one
 //! pass at a time, on the blocking pool.
 
@@ -45,6 +49,8 @@ use crate::files::now_ms;
 use crate::ledger::{self, Entry, Ledger};
 
 pub(crate) use confirm::Originals;
+pub(crate) mod archived;
+pub(crate) mod by_hand;
 mod confirm;
 mod storage;
 pub(crate) use storage::{
@@ -930,6 +936,10 @@ pub struct Limits {
     pub let_go_ms: Option<u64>,
     /// Nobody's copies go now, not nine days after they were last written.
     pub unused: bool,
+    /// Asked for in Settings (by_hand.rs): nothing in work goes, nor anything just written, and someone waits on it.
+    pub by_hand: bool,
+    /// Nothing is deleted or noted: the report says what would be.
+    pub dry: bool,
 }
 
 /// What a pass did.
@@ -1198,6 +1208,8 @@ struct Pass<'a> {
     report: Report,
     gone: HashSet<String>,
     gone_dirs: HashSet<String>,
+    /// The names of each file with several counted so far, when nothing is deleted.
+    links: HashMap<(u64, u64), u64>,
     why: HashMap<String, String>,
 }
 
@@ -1206,7 +1218,12 @@ impl Pass<'_> {
         let (Some(app), Ok(runtime)) = (self.app, tokio::runtime::Handle::try_current()) else {
             return;
         };
-        let wait = confirm::WAIT.saturating_sub(self.confirm_elapsed);
+        let most = if self.limits.by_hand {
+            confirm::BY_HAND_WAIT
+        } else {
+            confirm::WAIT
+        };
+        let wait = most.saturating_sub(self.confirm_elapsed);
         if !app.cloud.enabled() || self.checks_left == 0 || wait.is_zero() || candidates.is_empty()
         {
             return;
@@ -1485,9 +1502,23 @@ impl Pass<'_> {
             self.why.insert(shown, "changed during cleanup".to_owned());
             return;
         }
-        let bytes = released_bytes(path, &meta, &mut HashMap::new());
+        // Already counted with the folder it's in.
+        if self.limits.dry
+            && path
+                .ancestors()
+                .any(|dir| self.gone_dirs.contains(&text(dir)))
+        {
+            return;
+        }
+        let bytes = if self.limits.dry {
+            released_bytes(path, &meta, &mut self.links)
+        } else {
+            released_bytes(path, &meta, &mut HashMap::new())
+        };
         let kind = entry.map_or("other", |entry| entry.kind.name()).to_owned();
-        let removed = if meta.is_dir() {
+        let removed = if self.limits.dry {
+            Ok(())
+        } else if meta.is_dir() {
             std::fs::remove_dir_all(path)
         } else {
             std::fs::remove_file(path)
@@ -1515,6 +1546,7 @@ impl Pass<'_> {
     fn free(&self) -> u64 {
         match self.ctx.free {
             Some(free) => free + self.report.bytes,
+            None if self.limits.dry => free_bytes(&self.ctx.cache) + self.report.bytes,
             None => free_bytes(&self.ctx.cache),
         }
     }
@@ -1523,7 +1555,14 @@ impl Pass<'_> {
         self.ctx
             .free
             .map(|free| free + self.report.bytes)
-            .or_else(|| measured_free(&self.ctx.cache))
+            .or_else(|| {
+                let counted = if self.limits.dry {
+                    self.report.bytes
+                } else {
+                    0
+                };
+                measured_free(&self.ctx.cache).map(|free| free + counted)
+            })
             .is_some_and(|free| free < self.limits.free_bytes)
     }
 
@@ -1742,7 +1781,9 @@ impl Pass<'_> {
             .iter()
             .map(|entry| (entry.path.clone(), entry.owners.clone()))
             .collect();
-        self.ledger.set_owners(&owners);
+        if !self.limits.dry {
+            self.ledger.set_owners(&owners);
+        }
         let standing = standings(self.ctx, used, &done, now, self.limits.let_go_ms);
         let pending = pending_uploads(&self.ctx.home);
         let exporting = !self.ctx.busy.is_empty();
@@ -1793,7 +1834,7 @@ impl Pass<'_> {
             };
             if now.saturating_sub(entry.at) < fresh_for
                 && !let_go
-                && !(self.limits.unused && entry.owners.is_empty())
+                && !(self.limits.unused && !self.limits.by_hand && entry.owners.is_empty())
             {
                 stays(&mut self.why, "written in the last hours (it may be uploading or playing): goes at a later pass");
                 continue;
@@ -1934,7 +1975,7 @@ impl Pass<'_> {
         // pending-upload, running-clean and busy-project guards above apply.
         let mut spare: Vec<_> = groups
             .iter()
-            .filter(|group| group.state == Some(State::Work))
+            .filter(|group| group.state == Some(State::Work) && !self.limits.by_hand)
             .flat_map(|group| &group.files)
             .filter(|entry| {
                 entry.owners.iter().all(|id| {
@@ -2000,7 +2041,9 @@ impl Pass<'_> {
             self.script_copies(entries, Some(used), now);
         }
         self.originals(&original_candidates, true, Some(State::Idle));
-        self.originals(&original_candidates, true, Some(State::Work));
+        if !self.limits.by_hand {
+            self.originals(&original_candidates, true, Some(State::Work));
+        }
     }
 
     /// The copies `owns` that stayed (still in the ledger), by why, the most bytes first.
@@ -2152,7 +2195,11 @@ impl Cleaner {
         }
         let app = self.owner.get().and_then(std::sync::Weak::upgrade);
         let started = std::time::Instant::now();
-        let mut entries = self.entries(ctx);
+        let mut entries = if limits.dry {
+            ledger::walk(&ledger::roots_of(&ctx.home, &ctx.cache))
+        } else {
+            self.entries(ctx)
+        };
         let indexed = started.elapsed();
         if let Some(app) = &app {
             app.cloud.original_checks.prune(now);
@@ -2160,7 +2207,11 @@ impl Cleaner {
         let mut pass = Pass {
             ctx,
             app: app.as_deref(),
-            checks_left: confirm::MOST,
+            checks_left: if limits.by_hand {
+                confirm::BY_HAND_MOST
+            } else {
+                confirm::MOST
+            },
             confirm_elapsed: Duration::ZERO,
             scripts_using: std::cell::OnceCell::new(),
             ledger: &self.ledger,
@@ -2168,6 +2219,7 @@ impl Cleaner {
             report: Report::default(),
             gone: HashSet::new(),
             gone_dirs: HashSet::new(),
+            links: HashMap::new(),
             why: HashMap::new(),
         };
         let names = names_in(&ctx.cache);
@@ -2176,7 +2228,7 @@ impl Cleaner {
         let surveyed = started.elapsed();
         pass.leftovers(&entries, &names, used.as_ref(), now);
         #[cfg(unix)]
-        {
+        if !limits.dry {
             let freed = crate::research::prune_pool(&ctx.home, now);
             if freed > 0 {
                 pass.report.files += 1;
@@ -2192,7 +2244,10 @@ impl Cleaner {
         let swept = started.elapsed();
         if let Some(used) = used.as_ref() {
             pass.by_state(&mut entries, used, now);
-            if let Some(app) = app.as_ref().filter(|_| !ctx.render_activity_unknown) {
+            if let Some(app) = app
+                .as_ref()
+                .filter(|_| !ctx.render_activity_unknown && !limits.dry)
+            {
                 for (id, _) in used.projects.iter().filter(|(id, project)| {
                     project.earlier_video
                         && !ctx.busy.contains(*id)
@@ -2215,6 +2270,9 @@ impl Cleaner {
             confirm_elapsed,
             ..
         } = pass;
+        if limits.dry {
+            return (report, entries, why);
+        }
         self.ledger.forget_many(
             gone.iter().map(String::as_str),
             gone_dirs.iter().map(String::as_str),
@@ -2432,6 +2490,7 @@ impl Cleaner {
                     report: Report::default(),
                     gone: HashSet::new(),
                     gone_dirs: HashSet::new(),
+                    links: HashMap::new(),
                     why,
                 };
                 held = pass.held(&entries, |entry| {
@@ -2466,6 +2525,7 @@ impl Cleaner {
                     report: Report::default(),
                     gone: HashSet::new(),
                     gone_dirs: HashSet::new(),
+                    links: HashMap::new(),
                     why,
                 };
                 held = pass.held(&entries, |entry| {

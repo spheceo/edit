@@ -2046,13 +2046,89 @@ async fn an_archived_project_is_freed_here_and_restored() {
     std::fs::write(dir.join("transcript.json"), "{}").unwrap();
     std::fs::write(dir.join("watch/abc.json"), "{}").unwrap();
     std::fs::write(dir.join("thumbs.jpg"), "picture").unwrap();
+    // Beside it: one the cloud has whole, one it has some of, one an upload still reads, one a queued export reads,
+    // one another project uses, one through a link out of Edit's folders, and one of the person's own.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), file.parent().unwrap().join("linked")).unwrap();
+    let names = [
+        "whole",
+        "part",
+        "going",
+        "pinned",
+        "shared",
+        "linked/out",
+        "mine",
+    ];
+    let key = |name: &str| {
+        let at = names.iter().position(|one| *one == name).unwrap();
+        format!("edit/originals/sha256/{at:064x}/a.wav")
+    };
+    let kept = names.map(|name| {
+        let path = if name == "mine" {
+            elsewhere.path().join("mine.wav")
+        } else {
+            file.with_file_name(format!("{name}.wav"))
+        };
+        std::fs::write(&path, noise(30_000, 2)).unwrap();
+        let held = 30_000 - u64::from(name == "part");
+        world.lock().unwrap().head_sizes.insert(key(name), held);
+        path
+    });
     let added = path.clone();
+    let row = |name: &str, path: &std::path::Path| {
+        media(
+            json!({ "id": name, "name": name, "path": path, "kind": "audio", "duration": 1.0,
+            "cloud": { "source": "sha256:x", "original": key(name), "size": 30_000 } }),
+        )
+    };
+    let rows: Vec<_> = names
+        .iter()
+        .zip(&kept)
+        .map(|(name, path)| row(name, path))
+        .collect();
     change(&client, &id, move |project| {
         project.media.push(media(json!({ "id": "m1", "name": "clip.wav", "path": added, "kind": "audio", "duration": 1.0 })));
+        project.media.extend(rows);
     })
     .await;
+    let other = client.new_project("Still going").await;
+    let used = row("shared", &kept[4]);
+    change(&client, &other, move |project| project.media.push(used)).await;
+    app.jobs.begin(
+        "upload",
+        &id,
+        json!({ "file": kept[2] }).as_object().unwrap().clone(),
+        "",
+        None,
+    );
+    let _pin = edit_server::file_pins::pin([&kept[3]]);
 
-    // Archived on Repack: heard at the next look, the footage and previews freed, the paid analysis kept.
+    // Exports: Edit's own render, and one someone saved.
+    let exports = home.path().join("exports");
+    std::fs::create_dir_all(&exports).unwrap();
+    for (name, rest) in [
+        ("own.mp4", json!({})),
+        ("saved.mp4", json!({ "saved": true })),
+        ("old.mp4", json!({})),
+    ] {
+        let path = exports.join(name);
+        std::fs::write(&path, noise(1000, 3)).unwrap();
+        let mut record = json!({ "path": path, "name": name, "finished_ms": 1, "seconds": 1, "bytes": 1000,
+            "frames": 30, "format": "h264" });
+        let fields = record.as_object_mut().unwrap();
+        fields.extend(rest.as_object().unwrap().clone());
+        if name == "own.mp4" {
+            use std::os::unix::fs::MetadataExt;
+            let meta = path.metadata().unwrap();
+            fields.insert("managed".into(), json!({ "device": meta.dev(), "inode": meta.ino(), "change": meta.ctime(),
+                "changeNs": meta.ctime_nsec(), "mtime": meta.mtime(), "mtimeNs": meta.mtime_nsec(), "bytes": 1000 }));
+        }
+        app.exports
+            .remember(home.path(), &id, serde_json::from_value(record).unwrap());
+    }
+
+    // Archived on Repack: heard at the next look. Only what the cloud has whole goes, with what's made again and
+    // Edit's own export; the paid analysis stays.
     world.lock().unwrap().projects.insert(
         id.clone(),
         Row {
@@ -2063,13 +2139,19 @@ async fn an_archived_project_is_freed_here_and_restored() {
         },
     );
     archive::poll(&app).await.unwrap();
-    assert!(!file.exists());
+    assert!(file.exists(), "the cloud never had it");
+    for (name, path) in names.iter().zip(&kept) {
+        assert_eq!(path.exists(), *name != "whole", "{name}");
+    }
+    for (name, stays) in [("own.mp4", false), ("saved.mp4", true), ("old.mp4", true)] {
+        assert_eq!(exports.join(name).exists(), stays, "{name}");
+    }
     assert!(dir.join("transcript.json").is_file());
     assert!(dir.join("watch/abc.json").is_file());
     assert!(!dir.join("thumbs.jpg").exists());
     let here = archive::archived(home.path());
-    // The sound and its preview.
-    assert_eq!(here[&id].freed, 50_007);
+    // The recording, the preview and the export.
+    assert_eq!(here[&id].freed, 30_000 + 7 + 1000);
     assert!(cloud_media::no_footage(home.path()).contains(&id));
     let status = client.get("/api/projects/status").await.json();
     assert_eq!(

@@ -240,12 +240,79 @@ fn weigh(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<Weighe
 
 /// Leaves an idle script's footage to the cloud: the bytes freed.
 pub fn free(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<u64, String> {
-    Ok(let_go(app, data, id, now, idle)?.leaving_bytes)
+    Ok(let_go(app, data, id, now, idle, None)?.leaving_bytes)
 }
 
-/// `free`, with what went and why the rest stayed.
-fn let_go(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<Weighed, String> {
+/// A footage file here the cloud should hold whole, as it's named there.
+#[derive(Clone)]
+pub(crate) struct Leaving {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub key: String,
+}
+
+/// Every script's footage that may be left to the cloud now, for the cloud to be asked about (blocking).
+pub(crate) fn leaving(app: &App, data: &Path, now: u64) -> Vec<Leaving> {
+    let mut out = Vec::new();
+    for id in store::ids(data) {
+        let (Ok(mut one), Ok(dir)) = (
+            weigh(app, data, &id, now, IDLE_MS),
+            store::script_dir(data, &id),
+        ) else {
+            continue;
+        };
+        for name in one.leaving {
+            let key = one.in_edit.remove(&name).or_else(|| {
+                let kept = app.script.sync.file_key(data, &id, &name)?;
+                Some(kept.key)
+            });
+            let path = dir.join(&name);
+            if let (Some(key), Ok(meta)) = (key, std::fs::metadata(&path)) {
+                out.push(Leaving {
+                    path,
+                    bytes: meta.len(),
+                    key,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Leaves the footage in `whole`, which the cloud has just said it has, to it: the bytes freed (blocking).
+pub(crate) fn leave(app: &App, data: &Path, whole: &HashSet<PathBuf>) -> u64 {
+    if whole.is_empty() {
+        return 0;
+    }
+    store::ids(data)
+        .iter()
+        .filter_map(|id| let_go(app, data, id, now_ms(), IDLE_MS, Some(whole)).ok())
+        .map(|one| one.leaving_bytes)
+        .sum()
+}
+
+/// `free`, with what went and why the rest stayed; only what's in `whole` when it's given.
+fn let_go(
+    app: &App,
+    data: &Path,
+    id: &str,
+    now: u64,
+    idle: u64,
+    whole: Option<&HashSet<PathBuf>>,
+) -> Result<Weighed, String> {
     let mut weighed = weigh(app, data, id, now, idle)?;
+    if let Some(whole) = whole {
+        let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+        weighed
+            .leaving
+            .retain(|name| whole.contains(&dir.join(name)));
+        weighed.leaving_bytes = weighed
+            .leaving
+            .iter()
+            .filter_map(|name| std::fs::metadata(dir.join(name)).ok())
+            .map(|meta| meta.len())
+            .sum();
+    }
     if weighed.leaving.is_empty() {
         return Ok(weighed);
     }
@@ -320,7 +387,7 @@ pub struct Cleaned {
 /// One script's footage let go now, however lately it was changed: never while it's open or worked on, nor what the
 /// cloud doesn't hold (blocking).
 pub fn clean_one(app: &App, data: &Path, id: &str) -> Result<Cleaned, String> {
-    let one = let_go(app, data, id, now_ms(), 0)?;
+    let one = let_go(app, data, id, now_ms(), 0, None)?;
     Ok(Cleaned {
         files: one.leaving.len() as u64,
         bytes: one.leaving_bytes,
@@ -354,7 +421,7 @@ pub fn clean(
         if needed && i64::try_from(out.bytes).unwrap_or(i64::MAX) >= over {
             break;
         }
-        if let Ok(one) = let_go(app, data, &id, now, IDLE_MS) {
+        if let Ok(one) = let_go(app, data, &id, now, IDLE_MS, None) {
             out.files += one.leaving.len() as u64;
             out.bytes += one.leaving_bytes;
         }

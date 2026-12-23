@@ -5,6 +5,8 @@
 //!   POST /api/host/open         {path} → {shown}: a page of Edit's brought up in the window
 //!   GET  /api/host/cache        what the cache holds by area and by project, and the scripts' footage, and why
 //!   POST /api/host/cache/clean  {project?, script?, older_than_ms?, need_bytes?} → {files, bytes, kept, held, view}
+//!   GET  /api/storage/space     {bytes, free}: about what Settings > Storage's Free up space would free
+//!   POST /api/storage/space     {bytes, free}: frees it (cache_cleanup/by_hand.rs)
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -18,7 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::cache_cleanup::CleanAsk;
+use crate::cache_cleanup::{by_hand, CleanAsk};
 use crate::files::now_ms;
 use crate::http::body::Body;
 use crate::http::error::{bad, failed, ApiResult};
@@ -39,6 +41,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/host/open", post(open))
         .route("/api/host/cache", get(cache))
         .route("/api/host/cache/clean", post(cache_clean))
+        .route("/api/storage/space", get(space).post(free_space))
 }
 
 /// A field as JSON, whatever its type (`None`: not there or unreadable).
@@ -267,6 +270,16 @@ async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> ApiResult
     })
     .await??;
     Ok(Json(answer).into_response())
+}
+
+async fn space(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let could = by_hand::free_up(&app, true).await.map_err(failed)?;
+    Ok(Json(json!(could)).into_response())
+}
+
+async fn free_space(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let freed = by_hand::free_up(&app, false).await.map_err(failed)?;
+    Ok(Json(json!(freed)).into_response())
 }
 
 #[cfg(test)]

@@ -1,7 +1,8 @@
 //! Archived projects (apps/server/src/archive.ts): a member archives an Edit
 //! project on Repack's Projects page to free its big files; this machine,
-//! hearing it (the cloud's list, read every 5 minutes), deletes the project's
-//! exports and its footage here, keeping the project and what was paid to hear
+//! hearing it (the cloud's list, read every 5 minutes), deletes the exports
+//! Edit made for itself and the footage the cloud has whole
+//! (cache_cleanup/archived.rs), keeping the project and what was paid to hear
 //! and watch (`<home>/cloud/archived.json`). A restore (on Repack, or the
 //! card's button) brings the footage back and tells the cloud it's back.
 //!
@@ -105,16 +106,15 @@ fn change(app: &App, edit: impl FnOnce(&mut BTreeMap<String, Here>)) {
     }
 }
 
-/// Frees an archived project here (blocking): its exports, then its footage and previews. Bytes freed.
+/// Frees an archived project here (blocking): the exports Edit made for itself, never one someone saved
+/// (exports/managed.rs), then its footage and previews. Bytes freed.
 pub fn archive_here(app: &App, id: &str) -> u64 {
     let home = app.store.home();
     let mut freed = 0;
-    for (record, missing) in app.exports.list(home, id) {
-        if !missing {
-            freed += record.bytes.unwrap_or(0);
-        }
-        if let Err(why) = app.exports.delete(home, id, &record.path) {
-            diag::warn("cloud", &format!("archiving {id}: {}: {why}", record.path));
+    for (record, _) in app.exports.list(home, id) {
+        match app.exports.delete_managed(home, id, &record.path) {
+            Ok(bytes) => freed += bytes.unwrap_or(0),
+            Err(why) => diag::warn("cloud", &format!("archiving {id}: {}: {why}", record.path)),
         }
     }
     let here: HashSet<String> = archived(home).into_keys().collect();

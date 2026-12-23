@@ -3645,7 +3645,8 @@ fn forget(app: &App, project: &str) {
     }
 }
 
-/// Deletes the exports shared as versions other than `kept` (never the one it is), and the review copies here.
+/// Deletes the exports shared as versions other than `kept` (never the one it is, nor one someone saved), and the
+/// review copies here.
 pub fn clear_others(app: &App, project: &str, kept: i64) -> Vec<String> {
     let versions = versions_of(shared_of(&read(app), project));
     let keep = versions
@@ -3659,8 +3660,9 @@ pub fn clear_others(app: &App, project: &str, kept: i64) -> Vec<String> {
         if n_of(one) == kept || Some(path) == keep.as_deref() || path.is_empty() {
             continue;
         }
-        match app.exports.delete(app.store.home(), project, path) {
-            Ok(_) => deleted.push(path.to_owned()),
+        match app.exports.delete_managed(app.store.home(), project, path) {
+            Ok(Some(_)) => deleted.push(path.to_owned()),
+            Ok(None) => {}
             Err(error) => crate::diag::info(
                 "review",
                 &format!("v{}'s export {path}: {error}", n_of(one)),

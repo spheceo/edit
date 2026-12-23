@@ -156,7 +156,9 @@ async fn start_export(
         let id = id.clone();
         blocking(move || live_or_404(&app, &id)).await??
     };
-    let own = match path.filter(|path| !path.trim().is_empty()) {
+    let path = path.filter(|path| !path.trim().is_empty());
+    let saved = path.is_some();
+    let own = match path {
         Some(path) => expand_home(&path),
         None => exports::default_export_path(app.store.home(), &live.project),
     };
@@ -170,6 +172,7 @@ async fn start_export(
         rev: Some(live.rev),
         drive,
         keep_local,
+        saved,
         watermark,
         language,
         ..Extra::default()

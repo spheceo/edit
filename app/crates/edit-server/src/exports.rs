@@ -25,8 +25,9 @@
 //!
 //! A finished file is listed in `<home>/exports.json` (the Bun server's file too: 30 whole exports a project and 200
 //! parts), with its timeline's fingerprint, revision and language, its clip map in `<home>/export-maps/`, and this
-//! computer's pace noted. A channel's watermark goes over it (channel_marks.rs) over the story's stretches, an edit
-//! in another language is that edit (in_language.rs).
+//! computer's pace noted. Whether archiving or an approval may delete it is on its record (managed.rs). A channel's
+//! watermark goes over it (channel_marks.rs) over the story's stretches, an edit in another language is that edit
+//! (in_language.rs).
 //!
 //! Archive uploads are durable jobs. Previous archived exports and cloud footage excerpts
 //! are optional accelerators. Transport streams and failed cloud reads use
@@ -65,6 +66,7 @@ use crate::trace::Span;
 use crate::App;
 
 mod excerpts;
+pub(crate) mod managed;
 mod originals;
 pub(crate) mod previous;
 pub(crate) mod retention;
@@ -193,6 +195,8 @@ pub struct Extra {
     pub drive: Option<bool>,
     /// The file stays on this computer and no copy goes to the cloud.
     pub keep_local: bool,
+    /// Someone said where the file goes, so it's theirs (managed.rs).
+    pub saved: bool,
     /// A share's export: a failure is the share's to try again.
     pub share: bool,
     /// Said beside it in the Exports panel.
@@ -627,12 +631,14 @@ impl Exports {
     pub fn remember(&self, home: &Path, id: &str, record: ExportRecord) {
         let _held = self.records.lock();
         let mut records = read_records(home);
-        let mut own: Vec<ExportRecord> = records
+        let (before, mut own): (Vec<ExportRecord>, Vec<ExportRecord>) = records
             .remove(id)
             .unwrap_or_default()
             .into_iter()
-            .filter(|one| one.path != record.path)
-            .collect();
+            .partition(|one| one.path == record.path);
+        let record = before
+            .iter()
+            .fold(record, |record, before| managed::after(before, record));
         own.push(record);
         let whole = own.iter().filter(|one| one.whole).count();
         let parts = own.len() - whole;
@@ -1552,7 +1558,7 @@ async fn prepare(
     preparing: Preparing,
     options: ExportOptions,
     output: PathBuf,
-    extra: Extra,
+    mut extra: Extra,
     mark: Option<Mark>,
 ) -> Result<Asked, String> {
     let owner = Arc::clone(&preparing.app);
@@ -1568,13 +1574,23 @@ async fn prepare(
         .filter(|code| !crate::languages::ready_in(&live.project, code));
     let only = graphics_in(&live.project, options.range);
     let mut waits: Vec<String> = Vec::new();
-    let cut_off = {
+    let (cut_off, named) = {
         let (worker, project) = (Arc::clone(app), Arc::clone(&live.project));
         let [start, end] = options.range.unwrap_or([0, i64::MAX]);
-        tokio::task::spawn_blocking(move || cut_off_for(&worker, &project, start, end))
-            .await
-            .map_err(|error| error.to_string())?
+        let (asked, code) = (output.with_extension(""), extra.language.clone());
+        tokio::task::spawn_blocking(move || {
+            let own = default_export_path(worker.store.home(), &project);
+            let own = crate::in_language::path_in(&own.to_string_lossy(), code.as_deref());
+            (
+                cut_off_for(&worker, &project, start, end),
+                Path::new(&own).with_extension("") != asked,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?
     };
+    // Any name but the edit's own was given by whoever asked.
+    extra.saved |= named;
     if let Some(why) = cut_off {
         waits.push(why.to_owned());
     }
@@ -2429,6 +2445,7 @@ fn begin(
     }
     for (name, on) in [
         ("keepLocal", extra.keep_local),
+        ("saved", extra.saved),
         ("share", extra.share),
         ("replace", extra.replace),
     ] {
@@ -2511,6 +2528,7 @@ fn begin(
         whole,
         drive,
         keep_local: extra.keep_local,
+        saved: extra.saved || extra.keep_local || extra.stretch,
     };
     {
         let mut reg = app.exports.reg.lock();
@@ -2586,6 +2604,7 @@ struct Render {
     whole: bool,
     drive: bool,
     keep_local: bool,
+    saved: bool,
 }
 
 /// How an engine job ended (`watch_engine`).
@@ -2610,6 +2629,7 @@ fn run(app: &Arc<App>, job: Render) {
         whole,
         drive,
         keep_local,
+        saved,
     } = job;
     let home = app.store.home().to_path_buf();
     let cache = app.store.cache_dir();
@@ -2770,7 +2790,7 @@ fn run(app: &Arc<App>, job: Render) {
                 cloud_key: None,
                 rev,
                 language,
-                rest: retention::identity(&output, keep_local || share || drive || stretch),
+                rest: managed::marks(&output, saved, !share && !drive),
             };
             app.exports.remember(&home, &id, record.clone());
             // Shares have their own durable full-quality upload. Stretches
@@ -3512,6 +3532,7 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
     let extra = Extra {
         drive: job.args.get("drive").and_then(Value::as_bool),
         keep_local: flag("keepLocal"),
+        saved: flag("saved"),
         replace: flag("replace"),
         note: text("note"),
         watermark: text("watermark"),

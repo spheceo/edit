@@ -142,6 +142,78 @@ async fn only_a_short_disk_can_release_an_idle_recording_after_exact_cloud_confi
     assert_eq!(relay.heads.load(Ordering::Relaxed), 2);
 }
 
+/// Settings > Storage's Free up space: what it says it would free is what it frees, and nothing in work, unconfirmed,
+/// waiting to upload or saved by someone goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn space_freed_by_hand_is_what_was_said_and_never_unsynced_or_in_work() {
+    let home = Home::new();
+    let (client, relay) = open(&home).await;
+    let cache = client.app.store.cache_dir();
+    let projects = home.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let video = |id: &str, days: u32| {
+        let key = format!("edit/originals/youtube/{id}/clip.mp4");
+        let path = edit_server::cloud_media::local_path(&cache, &key);
+        original_file(&path);
+        let project = projects.join(format!("{id}.json"));
+        let proxy = format!("edit/proxies/youtube/{id}/clip.mp4");
+        std::fs::write(
+            &project,
+            json!({"media":[{"id":"video","kind":"video",
+                "cloud":{"source":format!("youtube:{id}"),"original":key,"proxy":proxy}}]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::File::open(project)
+            .unwrap()
+            .set_modified(SystemTime::now() - DAY * days)
+            .unwrap();
+        path
+    };
+    let idle = video("idle", 6);
+    let other = video("other", 6);
+    let working = video("working", 0);
+    let waiting = video("waiting", 6);
+    std::fs::write(
+        home.path().join("jobs.json"),
+        json!([{"id":"up","kind":"upload","state":"waiting","args":{"local":waiting}}]).to_string(),
+    )
+    .unwrap();
+    let saved = home.path().join("exports/Mine.mp4");
+    original_file(&saved);
+
+    let ask = |free: bool| {
+        let client = &client;
+        async move {
+            let response = if free {
+                client.post("/api/storage/space", json!({})).await
+            } else {
+                client.get("/api/storage/space").await
+            };
+            assert_eq!(
+                response.status,
+                axum::http::StatusCode::OK,
+                "{}",
+                response.text()
+            );
+            response.json()["bytes"].as_u64().unwrap()
+        }
+    };
+    relay.wrong_size.store(true, Ordering::Relaxed);
+    assert_eq!(ask(false).await, 0);
+    assert_eq!(ask(true).await, 0);
+    assert!(idle.exists() && other.exists());
+
+    relay.wrong_size.store(false, Ordering::Relaxed);
+    let both = 2 * ORIGINAL.len() as u64;
+    assert_eq!(ask(false).await, both);
+    assert!(idle.exists() && other.exists(), "asking deletes nothing");
+    assert_eq!(ask(true).await, both);
+    assert!(!idle.exists() && !other.exists());
+    assert!(working.exists() && waiting.exists() && saved.exists());
+    assert_eq!(ask(false).await, 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn earlier_video_cleanup_removes_superseded_media_and_checks_current_originals() {
     let home = Home::new();

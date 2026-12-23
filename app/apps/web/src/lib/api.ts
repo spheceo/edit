@@ -331,6 +331,10 @@ export const api = {
   /** Every export file Edit knows of on this Mac (Settings → Storage), largest first, and the disk's free bytes. */
   storedExports: () => request<{ exports: StoredExport[]; free: number | null }>("GET", "/api/storage/exports"),
   deleteStored: (paths: string[]) => request<{ files: number; bytes: number; refused: string[] }>("POST", "/api/storage/exports/delete", { paths }),
+  /** What Edit can delete here and have again (host_ops.rs `space`): the bytes, and the disk's free. */
+  storageSpace: () => request<{ bytes: number; free: number | null }>("GET", "/api/storage/space"),
+  /** Deletes it: the bytes freed, and the disk's free now. */
+  freeSpace: () => request<{ bytes: number; free: number | null }>("POST", "/api/storage/space"),
   /** The project's exports on the machine running Edit, newest first. */
   exports: (id: string) => request<ExportRecord[]>("GET", `/api/projects/${id}/exports`),
   exportActivity: () => request<ExportActivity[]>("GET", "/api/exports/activity"),

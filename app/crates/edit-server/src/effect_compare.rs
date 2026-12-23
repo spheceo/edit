@@ -85,7 +85,14 @@ fn sheet(
         "error".into(),
         "-y".into(),
         "-i".into(),
-        dir.join("ours%03d.png").display().to_string(),
+        // A page's stills are JPEGs, and FFmpeg reads a file by its name's ending.
+        dir.join(if dir.join("ours000.jpg").is_file() {
+            "ours%03d.jpg"
+        } else {
+            "ours%03d.png"
+        })
+        .display()
+        .to_string(),
     ];
     let font = super::label_font(dir)?;
     let labeled = |left: bool| {
@@ -239,7 +246,12 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
             let dir = scratch.path();
             let mut labels = Vec::new();
             for (i, still) in part.iter().enumerate() {
-                std::fs::write(dir.join(format!("ours{i:03}.png")), &still.picture)
+                let kind = if still.mime == "image/jpeg" {
+                    "jpg"
+                } else {
+                    "png"
+                };
+                std::fs::write(dir.join(format!("ours{i:03}.{kind}")), &still.picture)
                     .map_err(|e| e.to_string())?;
                 let mut label = format!("{:.2}s f{:.0}", still.time, still.time * fps);
                 if let Some(source) = &reference {
@@ -387,5 +399,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(crate::research::image_dimensions(&jpg), Some((640, 180)));
+        // The effect's own stills come as JPEGs.
+        std::fs::remove_file(dir.path().join("ours000.png")).unwrap();
+        std::fs::write(dir.path().join("ours000.jpg"), &jpg).unwrap();
+        let again = sheet(dir.path(), &graph, false, &["0.00s f0".into()], 1, 1).unwrap();
+        assert_eq!(crate::research::image_dimensions(&again), Some((320, 180)));
     }
 }

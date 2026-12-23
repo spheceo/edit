@@ -112,5 +112,5 @@ export async function bots(request: Request, url: URL, env: BotsEnv, send: Send 
   if (!found.admin && !found.perms.includes("use")) return open(json(403, { error: "You do not have permission to use Edit. An admin can give it to you at accounts.spheceo.com." }));
   if (env.CLOUD_BURST !== undefined && !(await env.CLOUD_BURST.limit({ key: `bot:${found.sub}` })).success) return open(json(429, { error: "Too many requests at once; try again in a minute." }));
   const token = (request.headers.get("authorization") ?? "").replace(/^Bearer /u, "");
-  return open(await handle(request, { env, sub: found.sub, bot: found.bot, token, site: new URL(resource).origin, send, now: Date.now }));
+  return open(await handle(request, { env, sub: found.sub, may: { admin: found.admin, perms: found.perms }, bot: found.bot, token, site: new URL(resource).origin, send, now: Date.now }));
 }

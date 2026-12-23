@@ -28,10 +28,11 @@
 //! Clips are rendered to a temporary folder and sent through the tunnel; nothing goes to R2.
 //!
 //! What a bot is told of (`attach`): each thing Edit tells the person of (`Window::notify`: a turn, idea, thumbnail,
-//! script, share ended), and the feed's exports, notes and trouble that won't pass by itself. Each goes to the relay
-//! (`POST /v1/bots/events`), which wakes the bots that asked. Work Edit tries again by itself is never sent.
+//! script, share ended, with its review link), the feed's exports, notes and trouble that won't pass by itself, and an
+//! import's questions (footage that couldn't be fetched), each once. Each goes to the relay (`POST /v1/bots/events`),
+//! which wakes the bots that asked. Work Edit tries again by itself is never sent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -222,6 +223,9 @@ struct Ticket {
     name: String,
     until: u64,
 }
+
+/// How often projects are looked at for a new question of their import's.
+const QUESTIONS_EVERY: Duration = Duration::from_secs(15);
 
 /// Something a bot may be told of.
 enum Heard {
@@ -811,11 +815,20 @@ fn event_of_feed(event: &EditEvent) -> Option<Value> {
         ("agent", _) if state.is_none() => return None,
         ("notes", _) => "feedback",
         ("export", Severity::Info) if field("path").is_some() => "finished",
+        // The version's own file, not each other language's.
+        ("full", Severity::Info)
+            if field("done") == Some(&json!(true))
+                && field("language").is_none_or(Value::is_null) =>
+        {
+            "finished"
+        }
         _ if state == Some("waiting") && field("retry_at").is_none() => "needs_answer",
         (_, Severity::Error) if field("retry_at").is_none() => "failed",
         _ => return None,
     };
-    let text = if what == "finished" {
+    let text = if event.kind == "full" && what == "finished" {
+        "its review link has the full-quality video to download now".to_owned()
+    } else if what == "finished" {
         "the export is done".to_owned()
     } else {
         event.text.clone()
@@ -828,9 +841,104 @@ fn event_of_feed(event: &EditEvent) -> Option<Value> {
     }))
 }
 
+/// The questions imports ask that bots have been told of, by project and question.
+#[derive(Default)]
+struct Asked(HashMap<(String, String), bool>);
+
+impl Asked {
+    /// The events for what `project` asks now (`questions_of`'s rows) and hadn't when last looked at. One's id is the
+    /// same from any computer and after a restart, so the relay tells it once; asked again after it was answered, it's
+    /// a new one. An import that stopped is the feed's to say.
+    fn new_ones(&mut self, project: &str, name: &str, questions: &[Value], now: u64) -> Vec<Value> {
+        let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_owned();
+        let mut open = HashSet::new();
+        let mut out = Vec::new();
+        for question in questions.iter().filter(|one| one["kind"] == "footage") {
+            let asks = field(question, "asks");
+            // While it waits, and once laid out without it: the same file, asked anew.
+            let stage = if asks.starts_with("Laid out") {
+                "laid"
+            } else {
+                "waits"
+            };
+            let which = format!("{}:{stage}", field(question, "id"));
+            open.insert(which.clone());
+            let before = self.0.insert((project.to_owned(), which.clone()), true);
+            if before == Some(true) {
+                continue;
+            }
+            let again = before.map_or_else(String::new, |_| format!(":{now}"));
+            out.push(json!({
+                "id": format!("question:{project}:{which}{again}"),
+                "what": "needs_answer",
+                "work": format!("edit:{project}"),
+                "text": format!("{name}: {asks}"),
+            }));
+        }
+        for ((of, which), asking) in &mut self.0 {
+            if of == project && !open.contains(which) {
+                *asking = false;
+            }
+        }
+        out
+    }
+}
+
+/// Looks for new questions on the projects saved since the last look and those with an import here. Ends with the app.
+fn watch_questions(app: &Arc<App>) {
+    let mut heard = app.store.events.subscribe();
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        let mut asked = Asked::default();
+        let mut saved: HashSet<String> = HashSet::new();
+        let mut look = tokio::time::interval(QUESTIONS_EVERY);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                event = heard.recv() => match event {
+                    Ok(event) => {
+                        saved.extend(event.change.as_ref().map(|change| change.id.clone()));
+                        continue;
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return,
+                },
+                _ = look.tick() => {}
+            }
+            let Some(app) = weak.upgrade() else { return };
+            if !app.accounts.has_session() {
+                continue;
+            }
+            saved.extend(app.project_scripts.ids());
+            let (worker, ids) = (Arc::clone(&app), std::mem::take(&mut saved));
+            let found = blocking(move || {
+                ids.into_iter()
+                    .filter_map(|id| {
+                        let live = worker.store.get(&id)?;
+                        let asks = crate::project_state::questions_of(&worker, &live.project);
+                        Some((id, live.project.name.clone(), asks))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            for (id, name, questions) in found {
+                for mut event in asked.new_ones(&id, &name, &questions, now_ms()) {
+                    if let Some(event) = event.as_object_mut() {
+                        event.insert("at".to_owned(), json!(now_ms()));
+                    }
+                    send_on(&app, event);
+                }
+            }
+        }
+    });
+}
+
 /// Starts telling the relay what the person's bots may want to know. Ends with the app.
 pub fn attach(app: &Arc<App>) {
     app.bots.telling.store(true, Ordering::Relaxed);
+    watch_questions(app);
     let (send, mut heard) = mpsc::unbounded_channel();
     app.platform.window.on_notice({
         let send = send.clone();
@@ -867,10 +975,37 @@ pub fn attach(app: &Arc<App>) {
             }
             if let Some(fields) = event.as_object_mut() {
                 fields.insert("at".to_owned(), json!(now_ms()));
+                if let Some((link, full)) = shared_link(&app, &one) {
+                    fields.insert("review_link".to_owned(), json!(link));
+                    fields.insert("full_quality".to_owned(), json!(full));
+                }
             }
             send_on(&app, event);
         }
     });
+}
+
+/// The review link an edit's share just put up or brought up to date, and whether the full-quality video is on it: a
+/// share's link comes first with the copy people watch, and its file lands behind it.
+fn shared_link(app: &App, heard: &Heard) -> Option<(String, bool)> {
+    let (project, full) = match heard {
+        Heard::Notice(notice) => {
+            if !notice.key.starts_with("share:") || notice.title != crate::reviews::SHARED {
+                return None;
+            }
+            (notice.path.strip_prefix("/p/")?, false)
+        }
+        Heard::Feed(event) => {
+            if event.kind != "full" {
+                return None;
+            }
+            (
+                event.project.as_ref()?.id.as_str(),
+                event.severity == Severity::Info,
+            )
+        }
+    };
+    Some((crate::reviews::link_of(app, project)?, full))
 }
 
 /// A script that became an edit by itself: a bot that started the script is told of the edit from here on.
@@ -896,10 +1031,11 @@ fn send_on(app: &Arc<App>, mut event: Value) {
     tokio::spawn(async move { tell(&app, &event).await });
 }
 
-/// Tells the relay, a few times over a minute or so; a relay that's away longer reads the work's state when it's back.
+/// Tells the relay, again for an hour and a half while it can't be reached (a laptop's connection gone for a while):
+/// the bot waits for this and nothing else says it.
 async fn tell(app: &Arc<App>, event: &Value) {
     let mut said = String::new();
-    for wait in [0, 5, 20, 60] {
+    for wait in [0, 5, 20, 60, 300, 1_200, 3_600] {
         tokio::time::sleep(Duration::from_secs(wait)).await;
         match app
             .relay
@@ -1068,6 +1204,16 @@ mod tests {
             Some("finished")
         );
         assert_eq!(what(&feed("export", Severity::Info, None)), None);
+        // A review's full-quality file landing: the version's own, not each other language's.
+        let full = |language: Value| {
+            feed(
+                "full",
+                Severity::Info,
+                Some(json!({ "version": 2, "language": language, "done": true })),
+            )
+        };
+        assert_eq!(what(&full(Value::Null)).as_deref(), Some("finished"));
+        assert_eq!(what(&full(json!("es"))), None);
         assert_eq!(
             what(&feed("import", Severity::Error, None)).as_deref(),
             Some("failed")
@@ -1102,6 +1248,37 @@ mod tests {
         assert_eq!(stopped["what"], "failed");
         assert_eq!(stopped["work"], "idea:i1");
         assert!(event_of_notice(&notice("Hello", "/")).is_none());
+    }
+
+    /// Dec 23: an edit laid out without a video it couldn't fetch asked for another link for hours, and no bot was told.
+    #[test]
+    fn an_imports_question_is_told_once_and_again_when_its_asked_again() {
+        let mut asked = Asked::default();
+        let row = |asks: &str| json!({ "id": "q1", "kind": "footage", "asks": asks });
+        let waits = row("“a” couldn't be fetched: is there another link for it?");
+        let laid = row("Laid out without “a” (sign in): is there another link for it?");
+        let stopped = json!({ "id": "import", "kind": "import", "asks": "The import stopped." });
+        let mut ids = |questions: &[Value]| -> Vec<String> {
+            asked
+                .new_ones("p1", "Case", questions, 7)
+                .iter()
+                .map(|event| event["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(ids(&[waits.clone(), stopped]), ["question:p1:q1:waits"]);
+        assert!(ids(&[row("“a” couldn't be fetched (another reason)")]).is_empty());
+        assert_eq!(ids(std::slice::from_ref(&laid)), ["question:p1:q1:laid"]);
+        assert!(ids(std::slice::from_ref(&laid)).is_empty());
+        assert!(ids(&[]).is_empty(), "answered");
+        assert_eq!(ids(std::slice::from_ref(&laid)), ["question:p1:q1:laid:7"]);
+
+        let event = &Asked::default().new_ones("p1", "Case", &[laid], 7)[0];
+        assert_eq!(event["what"], "needs_answer");
+        assert_eq!(event["work"], "edit:p1");
+        assert!(event["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Case: Laid out"));
     }
 
     #[test]

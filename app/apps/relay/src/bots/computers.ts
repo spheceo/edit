@@ -14,6 +14,8 @@ export type Send = (input: string, init: RequestInit) => Promise<Response>;
 export interface Ctx {
   env: BotsEnv;
   sub: string;
+  /** What the person may do (accounts), for what's read from the relay's own database as them. */
+  may: { admin: boolean; perms: string[] };
   bot: { name: string; site: string; connection: string };
   token: string;
   /** Where links into Edit and to its clips start. */

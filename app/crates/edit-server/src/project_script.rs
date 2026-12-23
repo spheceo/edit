@@ -68,6 +68,11 @@ impl ProjectScripts {
         self.jobs.lock().get(id).cloned()
     }
 
+    /// The projects with an import here.
+    pub fn ids(&self) -> Vec<String> {
+        self.jobs.lock().keys().cloned().collect()
+    }
+
     /// Changes project `id`'s job.
     pub fn set(&self, id: &str, job: Value) {
         self.jobs.lock().insert(id.to_owned(), job);

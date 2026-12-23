@@ -2,6 +2,8 @@
 // same way whatever Edit keeps underneath. Named `kind:id`; a link into Edit is taken too.
 
 import { ask, forNew, Missing, onlineOf, pick, reach, Refused, type Ctx, type Row } from "./computers";
+import { livePortCtx } from "../db/port-kit";
+import { answerOf } from "../db/ports";
 import type { Listed } from "../devices";
 import { isObject } from "../http";
 
@@ -159,6 +161,45 @@ export async function reviewLink(ctx: Ctx, computer: Listed, work: Work): Promis
   }
 }
 
+/** A version just published names its file's upload a moment later. */
+const HANDOFF_MS = 10 * 60_000;
+
+/**
+ * Whether an edit's review link has the full-quality video to download, or only the small copy people watch: the
+ * newest version's own word, from the relay's database as the person, so it's the same whichever computer shared it.
+ * Null when there's no review, or it can't be read just now.
+ */
+export async function fullQuality(ctx: Ctx, work: Work): Promise<Row | null> {
+  if (ctx.env.DB === undefined) return null;
+  const caller = { sub: ctx.sub, admin: ctx.may.admin, perms: ctx.may.perms };
+  let answer: Record<string, unknown>;
+  try {
+    answer = await answerOf("reviews:get", "query", livePortCtx(ctx.env.DB, ""), { app: "edit", sourceId: work.id, caller });
+  } catch (error) {
+    console.warn(`a review's full quality for a bot: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+  if (answer.status !== "success" || !isObject(answer.value)) return null;
+  const [newest] = rows(answer.value.versions).filter((one) => one.deleted !== true).sort((a, b) => Number(b.n) - Number(a.n));
+  if (newest === undefined) return null;
+  const meta = isObject(newest.meta) ? newest.meta : {};
+  const upload = isObject(meta.fullUpload) ? meta.fullUpload : null;
+  const why = text(upload, "failed");
+  const put = Math.max(Number(newest.createdAt) || 0, Number(meta.replacedAt) || 0);
+  const state = text(meta, "fullKey") !== null ? "ready" : why !== null ? "failed" : upload !== null || ctx.now() - put < HANDOFF_MS ? "uploading" : "none";
+  // Its other languages' files go up on their own.
+  const languages = rows(meta.languages).filter((one) => one.original !== true && text(one, "code") !== null);
+  return {
+    ready: state === "ready",
+    state,
+    version: newest.n,
+    ...(state === "uploading" && typeof upload?.total === "number" && upload.total > 0 ? { megabytes: Math.round(upload.total / 1e6), since: when(upload.since) } : {}),
+    ...(state === "failed" ? { why } : {}),
+    ...(state === "none" ? { why: "Only the small copy is there. share_for_review again puts the full-quality one up." } : {}),
+    ...(languages.length === 0 ? {} : { languages: Object.fromEntries(languages.map((one) => [one.code, text(one, "fullKey") !== null])) }),
+  };
+}
+
 /** A route that answers a list on its own, or in a field. */
 async function askList(ctx: Ctx, computer: Listed, path: string): Promise<unknown> {
   const answer = await reach(ctx, computer, "GET", path);
@@ -176,7 +217,7 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
   const { computer, row } = seen;
   const base = { work: nameOf(work), computer: computer.name, link: linkOf(work, computer) };
   if (work.kind === "edit") {
-    const [jobs, said, review] = await Promise.all([ask(ctx, computer, "GET", "/api/host/jobs"), conversation(ctx, work, seen), reviewLink(ctx, computer, work)]);
+    const [jobs, said, review, full] = await Promise.all([ask(ctx, computer, "GET", "/api/host/jobs"), conversation(ctx, work, seen), reviewLink(ctx, computer, work), fullQuality(ctx, work)]);
     const mine = rows(jobs.jobs).filter((job) => job.project === work.id && ["running", "waiting", "queued", "failed"].includes(text(job, "state") ?? ""));
     const agent = inner(row, "agent");
     const doing = [
@@ -195,7 +236,7 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
     const failed = problems.some((one) => one.state === "failed" && one.retries_at === null);
     const state = agent?.paused === true ? "paused" : questions.length > 0 || asks !== null ? "needs_answer" : seen.running && agent?.running === true ? "working" : problems.some((one) => one.retries_at !== null) ? "retrying" : failed ? "failed" : seen.running || doing.length > 0 ? "working" : "idle";
     const last = said.filter((one) => one.who === "agent").at(-1);
-    return { ...base, name: row.name, state, doing, queued_messages: agent?.queued ?? 0, problems, waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
+    return { ...base, name: row.name, state, doing, queued_messages: agent?.queued ?? 0, problems, waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, ...(review === null || full === null ? {} : { full_quality: full }), last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
   }
   if (work.kind === "script") {
     const said = await conversation(ctx, work, seen);

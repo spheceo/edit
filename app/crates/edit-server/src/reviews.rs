@@ -295,6 +295,16 @@ fn shared_of<'a>(state: &'a Value, project: &str) -> Option<&'a Value> {
         .filter(|one| one.is_object())
 }
 
+/// The title of the notice that an edit is shared.
+pub const SHARED: &str = "Shared for review";
+
+/// `project`'s review link, once it's been shared.
+pub fn link_of(app: &App, project: &str) -> Option<String> {
+    let state = read(app);
+    let link = text_of(shared_of(&state, project)?, "url")?;
+    (!link.is_empty()).then(|| link.to_owned())
+}
+
 fn versions_of(shared: Option<&Value>) -> Vec<Value> {
     shared
         .and_then(|one| one.get("versions"))
@@ -1119,7 +1129,7 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                 Some(failed) => format!(" v{}. {failed}", published.version),
                 None => format!(" v{}", published.version),
             };
-            tell("Shared for review", detail);
+            tell(SHARED, detail);
             span.end("ok", None)
         }
         Err(message) => {
@@ -3280,7 +3290,7 @@ pub async fn full_behind(
                     },
                     Some(project),
                     Severity::Info,
-                    Some(json!({ "version": version, "done": true })),
+                    Some(json!({ "version": version, "language": language, "done": true })),
                 );
                 app.jobs.end(&job);
                 return;

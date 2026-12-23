@@ -6,17 +6,18 @@
 // comes back as the link where the person does it.
 
 import type { Listed } from "../devices";
+import { isObject } from "../http";
 import { ask, computersOf, fileLink, forNew, freest, look, Missing, onlineOf, reach, Refused, type Ctx, type Live, type Row } from "./computers";
 import { askEvents, EventError, WHATS } from "./events";
 import { fileProblem } from "./reports";
-import { bring, conversation, cut, doc, editOf, find, inner, linkOf, nameOf, reviewLink, rows, status, text, when, workOf, type Kind, type Work } from "./work";
+import { bring, conversation, cut, doc, editOf, find, fullQuality, inner, linkOf, nameOf, reviewLink, rows, status, text, when, workOf, type Kind, type Work } from "./work";
 
 const ACCOUNTS = "https://accounts.spheceo.com/account";
 
 export const INSTRUCTIONS = `Edit makes YouTube videos: edits, scripts, ideas and thumbnails. An agent inside Edit does the work on one of the person's computers; you start it, talk to it and pass on what it made.
 
 - Work is named kind:id (edit:p17…, script:…, idea:…, thumbnail:…). Links into edit.spheceo.com work too.
-- Work takes minutes to hours. Don't wait in a loop: start it, tell the person, and check with get_status when they ask, or subscribe (events/subscribe "work.updated", or notify_me with a webhook URL and key) to be told when it's done, needs an answer, or failed. If you can't be woken, recent_events with wait_seconds holds the call until something happens: poll that with which: "all" and its cursor, not list_computers.
+- Work takes minutes to hours. Don't wait in a loop: start it, tell the person, and check with get_status when they ask, or be told. If you have a webhook (a routine's Webhook trigger), call notify_me once with its URL and key: Edit then POSTs there the moment an agent finishes or asks something, an import needs an answer, an export or review link is ready, or something fails. MCP Events clients subscribe to "work.updated" instead. Without either, poll recent_events with its cursor (wait_seconds holds the call until something happens). Don't compare list_computers' counts: one agent ending as another starts looks like nothing happened. Only its last_event changes every time.
 - needs_answer means the agent finished its turn with a question, or can't go on without an answer. get_status has it under asks (reply with send_message) or questions (answer_question). Ask the person unless you know what they want.
 - To update Edit on a computer, use update_computer. It waits for the computer to be idle; pause_first pauses its agents, updates now, and they carry on by themselves.
 - "What's taking so long?" is get_status: it says what's being done, any problem, and when Edit tries again by itself. Problems with a retry time need nothing from anybody.
@@ -42,7 +43,7 @@ function tool(name: string, title: string, description: string, properties: Sche
 }
 
 export const TOOLS = [
-  tool("list_computers", "List computers", "The person's computers: which are online, how busy each is right now, what each is working on, the edits waiting on the person (needs_you), whether there's an update for its Edit, and which is best for new work (suggested). To hear when something changes, use recent_events rather than asking this again and again. With details, their specs: system, chip, cores, memory, storage, graphics.", { details: { type: "boolean", description: "Include the specs." } }, [], "read"),
+  tool("list_computers", "List computers", "The person's computers: which are online, how busy each is right now, what each is working on, the edits waiting on the person (needs_you), whether there's an update for its Edit, and which is best for new work (suggested). last_event is the last thing that happened on any of them, and changes with everything that does; agents_running and exports_running can stay the same through it. To hear of things as they happen, use notify_me (webhook) or recent_events. With details, their specs: system, chip, cores, memory, storage, graphics.", { details: { type: "boolean", description: "Include the specs." } }, [], "read"),
   tool(
     "change_computer",
     "Change how Edit runs on a computer",
@@ -89,27 +90,27 @@ export const TOOLS = [
     ["work", "text"],
     "write",
   ),
-  tool("get_status", "Get status", "How a piece of work is going: what's being done now and how far, what's wrong and when Edit tries again, what the agent asked at the end of its turn (asks), questions waiting for an answer, the agent's last reply, and its review link.", { work: WORK }, ["work"], "read"),
+  tool("get_status", "Get status", "How a piece of work is going: what's being done now and how far, what's wrong and when Edit tries again, what the agent asked at the end of its turn (asks), questions waiting for an answer, the agent's last reply, its review link, and whether that link has the full-quality video yet (full_quality: ready, or still uploading, failed or none; without it people can watch and leave notes, but only the small copy).", { work: WORK }, ["work"], "read"),
   tool("read_conversation", "Read the conversation", "The latest messages between the person, you and the agent about a piece of work.", { work: WORK, last: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, ["work"], "read"),
   tool("answer_question", "Answer a question", "Answers one of the questions get_status shows for an edit (footage that couldn't be fetched, for one). Ask the person when you don't know the answer.", { work: WORK, question: string("The question's id."), answer: string("One of the answers it takes, or a link if it asks for one.") }, ["work", "question", "answer"], "write"),
   tool("control_work", "Pause, resume or stop", "Pauses, resumes or stops the agent on a piece of work. Nothing made is lost. Only edits can be paused.", { work: WORK, action: { type: "string", enum: ["pause", "resume", "stop"] } }, ["work", "action"], "stop"),
   tool("get_frames", "See frames", "Pictures of an edit at given times, or a thumbnail as it is now. Use it to see how something looks before describing or judging it.", { work: WORK, at: { type: "array", items: { type: "number", minimum: 0 }, minItems: 1, maxItems: 6, description: "Times in seconds, for an edit." } }, ["work"], "read"),
   tool("get_clip", "Get a clip", "A stretch of an edit to download, as video (60 seconds at most, small) or its sound alone (10 minutes at most). The link works for an hour.", { work: WORK, start: { type: "number", minimum: 0, description: "Seconds." }, end: { type: "number", minimum: 0, description: "Seconds." }, kind: { type: "string", enum: ["video", "audio"], default: "video" } }, ["work", "start", "end"], "read"),
   tool("export_video", "Export", "Exports an edit's finished video on its computer. To get it to other people, use share_for_review instead, which exports it too.", { work: WORK }, ["work"], "write"),
-  tool("share_for_review", "Share for review", "Makes or updates the review link people watch and leave notes on: of an edit (exported first), a script or a thumbnail. get_status has the link when it's ready.", { work: WORK }, ["work"], "write"),
-  tool("get_feedback", "Get feedback", "The notes people left on an edit's or script's review link, with where in it each is and whether it's been dealt with.", { work: WORK }, ["work"], "read"),
+  tool("share_for_review", "Share for review", "Makes or updates the review link people watch and leave notes on: of an edit (exported first), a script or a thumbnail. get_status has the link when it's ready. The link works first with a small copy to watch; the full-quality video follows, and get_status's full_quality says when it can be downloaded there. Don't tell anyone the full-quality video is there until it's ready.", { work: WORK }, ["work"], "write"),
+  tool("get_feedback", "Get feedback", "The notes people left on an edit's or script's review link, with where in it each is and whether it's been dealt with, and whether an edit's link has the full-quality video (full_quality).", { work: WORK }, ["work"], "read"),
   tool("move_work", "Move to another computer", "For work on the wrong computer: stops it there, brings it to another and carries on there. The computer it's on must be online.", { work: WORK, to: string("The computer to move it to. Leave out for the freest other one.") }, ["work"], "write"),
   tool("report_problem", "Report a problem with Edit", "Files a problem with Edit itself on its public GitHub for the team to fix, and sends private diagnostics. Say what Edit did and what it should have done. Give the work's id; never write a video's or person's name or what a case is about.", { title: string("What's wrong, in a few words."), what: string("What happened, what should have, and how to make it happen again."), work: WORK, computer: COMPUTER }, ["title", "what"], "write"),
   tool(
     "notify_me",
     "Be told by webhook",
-    "For bots woken by a webhook that takes a bearer key (a Grok Bot routine's Webhook trigger): Edit POSTs JSON {what, work, text, link} there when work finishes, needs an answer, fails for good, gets feedback, or its computer goes offline. Problems Edit is retrying don't count. Without a url, says what's set up. Clients with MCP Events subscribe to work.updated instead.",
-    { url: string("The webhook's https address."), key: string("Its bearer key."), which: { type: "string", enum: ["mine", "all"], default: "mine", description: "mine: work you started or messaged. all: everything of the person's." }, what: { type: "array", items: { type: "string", enum: [...WHATS] }, description: "Only these. Leave out for all." } },
+    "For bots woken by a webhook that takes a bearer key (a routine's Webhook trigger): Edit POSTs JSON {what, work, text, link} there as it happens: an agent finished its turn or asked a question, an import needs an answer, an export is done, an edit was shared (with review_link, and full_quality false), its full-quality video can be downloaded there (full_quality true), feedback came, something failed for good, or a computer went offline in the middle of your work. Problems Edit is retrying don't count. A test message (what: test) is sent at once, and nothing is set up unless it's taken. Without a url, says what's set up and whether it's getting through. Clients with MCP Events subscribe to work.updated instead.",
+    { url: string("The webhook's https address."), key: string("Its bearer key."), which: { type: "string", enum: ["mine", "all"], default: "all", description: "all: everything of the person's in Edit. mine: only work you started or messaged." }, what: { type: "array", items: { type: "string", enum: [...WHATS] }, description: "Only these. Leave out for all." } },
     [],
     "write",
   ),
   tool("stop_notifying", "Stop webhooks", "Ends what notify_me set up: one address, or all of them.", { url: string("The address. Leave out for all.") }, [], "write"),
-  tool("recent_events", "What happened lately", "What finished, needs an answer, failed or got feedback, oldest first, and which computers are online. Pass the cursor from the last answer to get only what's new; without one, the last day. This is what to poll: with wait_seconds it answers as soon as something happens, or with no events when nothing did.", { cursor: string("From the last answer."), which: { type: "string", enum: ["mine", "all"], default: "mine", description: "mine: work you started or messaged. all: everything of the person's." }, wait_seconds: { type: "integer", minimum: 0, maximum: 45, default: 0, description: "How long to wait for something new." } }, [], "read"),
+  tool("recent_events", "What happened lately", "What finished, needs an answer, failed or got feedback, oldest first, and which computers are online. Pass the cursor from the last answer to get only what's new; without one, the last day. This is what to poll: with wait_seconds it answers as soon as something happens, or with no events when nothing did.", { cursor: string("From the last answer."), which: { type: "string", enum: ["mine", "all"], default: "all", description: "all: everything of the person's in Edit. mine: only work you started or messaged." }, wait_seconds: { type: "integer", minimum: 0, maximum: 45, default: 0, description: "How long to wait for something new." } }, [], "read"),
 ];
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -146,6 +147,11 @@ const gb = (bytes: unknown) => (typeof bytes === "number" ? Math.round(bytes / 1
 const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
   async list_computers(ctx, given) {
     const all = await computersOf(ctx);
+    // The computers are the answer, whether or not what happened can be read.
+    const newest = await askEvents(ctx.env, ctx.sub, "latest", {}).catch((error: unknown): Record<string, unknown> => {
+      if (error instanceof EventError) return {};
+      throw error;
+    });
     const seen = await Promise.all(all.map(async (computer) => ({ computer, live: computer.online === false ? null : await look(ctx, computer) })));
     const ready = seen.filter((one): one is { computer: Listed; live: Live } => one.live !== null && typeof one.live !== "string");
     const best = ready.length === 0 ? undefined : freest(ready)?.computer.machine;
@@ -174,6 +180,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
           ...(given.details === true ? { model: live.model, system: live.os, chip: live.chip, cores: live.cores, graphics: live.gpu, memory_pressure: memory?.level, storage_free_gb: gb(storage?.free), storage_total_gb: gb(storage?.total), power: live.power } : {}),
         };
       }),
+      last_event: isObject(newest.event) && isObject(newest.event.data) ? { cursor: newest.cursor, at: newest.event.timestamp, ...newest.event.data } : null,
       note: "free_score is 0 (full) to 100 (idle).",
     };
   },
@@ -418,10 +425,11 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     if (work.kind === "idea") throw new Refused("An idea has no review link.");
     if (work.kind === "thumbnail") throw new Refused("Notes on a thumbnail are on its review page; Edit doesn't give them here. Its link is in get_status.");
     const { computer } = await bring(ctx, work, null);
-    const [answer, review] = await Promise.all([ask(ctx, computer, "GET", `/api/host/${work.kind === "edit" ? "projects" : "scripts"}/${work.id}/feedback`), work.kind === "edit" ? reviewLink(ctx, computer, work) : null]);
+    const [answer, review, full] = await Promise.all([ask(ctx, computer, "GET", `/api/host/${work.kind === "edit" ? "projects" : "scripts"}/${work.id}/feedback`), work.kind === "edit" ? reviewLink(ctx, computer, work) : null, work.kind === "edit" ? fullQuality(ctx, work) : null]);
     return {
       work: nameOf(work),
       review_link: review ?? text(inner(answer, "script"), "reviewUrl"),
+      ...(full === null ? {} : { full_quality: full }),
       notes: rows(answer.notes).map(({ id, at, quote, author, text: words, status: state, replies, fix }) => ({ id, ...(typeof at === "number" ? { at_seconds: at } : {}), ...(quote == null ? {} : { about: quote }), author, text: words, state, replies, ...(fix == null ? {} : { fix }) })),
     };
   },
@@ -455,15 +463,15 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
   async notify_me(ctx, given) {
     const connection = ctx.bot.connection;
     if (said(given, "url") === null) return askEvents(ctx.env, ctx.sub, "hooks", { connection });
-    await askEvents(ctx.env, ctx.sub, "hook", { connection, url: given.url, key: given.key, arguments: { which: given.which ?? "mine", what: given.what ?? [] } });
-    return { set_up: true, now: "Edit will POST there when something happens." };
+    await askEvents(ctx.env, ctx.sub, "hook", { connection, url: given.url, key: given.key, arguments: { which: given.which ?? "all", what: given.what ?? [] } });
+    return { set_up: true, test: "delivered", now: "Edit POSTs there the moment something happens. A test message just arrived there. Polling isn't needed any more." };
   },
 
   stop_notifying: (ctx, given) => askEvents(ctx.env, ctx.sub, "unhook", { connection: ctx.bot.connection, url: said(given, "url") }),
 
   async recent_events(ctx, given) {
     const cursor = said(given, "cursor");
-    const answer = await askEvents(ctx.env, ctx.sub, "poll", { connection: ctx.bot.connection, cursor: cursor ?? "0", waitMs: typeof given.wait_seconds === "number" ? given.wait_seconds * 1_000 : 0, ...(cursor === null ? { maxAgeMs: 24 * 60 * 60_000 } : {}), arguments: { which: given.which ?? "mine" } });
+    const answer = await askEvents(ctx.env, ctx.sub, "poll", { connection: ctx.bot.connection, cursor: cursor ?? "0", waitMs: typeof given.wait_seconds === "number" ? given.wait_seconds * 1_000 : 0, ...(cursor === null ? { maxAgeMs: 24 * 60 * 60_000 } : {}), arguments: { which: given.which ?? "all" } });
     // What happened is the answer, whether or not the computers can be listed.
     const computers = await computersOf(ctx).catch((error: unknown) => {
       if (error instanceof Refused) return [];

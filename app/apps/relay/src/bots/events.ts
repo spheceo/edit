@@ -8,12 +8,14 @@
 //
 //  - by MCP Events' webhooks (`events/subscribe`; ChatGPT, Claude Code): signed as Standard Webhooks, the address made
 //    to prove itself first, retried, and let go when the subscription runs out;
-//  - by a plain POST with a bearer key (the notify_me tool): what a Grok Bot routine's webhook trigger takes.
+//  - by a plain POST with a bearer key (the notify_me tool): what a Grok Bot routine's webhook trigger takes. One is
+//    sent as it's set up, so an address or key that's wrong is said then, not found out by hearing nothing.
 //
 // A bot hears of its own work (what it started or messaged) unless it asks for everything. Before anything is sent the
 // accounts site is asked whether the bot is still connected; one that isn't loses everything kept for it here.
 
 import { issuer } from "../auth";
+import type { D1 } from "../db/d1";
 import type { DevicesEnv, Listed } from "../devices";
 import { isObject, json } from "../http";
 import type { Ctx } from "./computers";
@@ -24,6 +26,8 @@ interface Namespace {
 }
 
 export interface BotsEnv extends DevicesEnv {
+  /** The reviews' database (work.ts `fullQuality`). */
+  DB?: D1;
   /** One `BotEvents` object per person (by their account id). */
   BOTS?: Namespace;
   /** Files problems on Edit's GitHub (reports.ts): a fine-grained token for that repository's issues alone. */
@@ -75,6 +79,8 @@ export const EVENTS = [
         text: { type: "string" },
         computer: { type: "string" },
         link: { type: "string" },
+        review_link: { type: "string", description: "When an edit was shared for review, or its full-quality file landed there: the link to send people." },
+        full_quality: { type: "boolean", description: "With review_link: whether the full-quality video can be downloaded there yet. A share comes first with false; another event says true once the file is up." },
       },
       required: ["what", "work", "text"],
     },
@@ -161,6 +167,10 @@ interface Kept {
   at: number;
   machine: string;
   computer: string;
+  /** The review link it put up. */
+  review?: string;
+  /** Whether that link has its full-quality file. */
+  full?: boolean;
 }
 
 interface Hook {
@@ -211,7 +221,7 @@ const HOUR = 60 * MINUTE;
 const KEEP = 500;
 const KEEP_MS = 7 * 24 * HOUR;
 /** Waits between tries of one delivery; after the last it's let go (the bot catches up by asking). */
-const TRIES = [10_000, MINUTE, 5 * MINUTE, 15 * MINUTE];
+const TRIES = [10_000, MINUTE, 5 * MINUTE, 15 * MINUTE, HOUR, 4 * HOUR];
 const SEND_MS = 10_000;
 /** Addresses a bot may have, and pieces of work remembered as its own. */
 const HOOKS = 10;
@@ -229,6 +239,16 @@ const CONNECTED_MS = MINUTE;
 const WAIT_MS = 45_000;
 /** The problems one person's bots and computers may report in a day. */
 const REPORTS = 20;
+
+/** What came of a test message that wasn't taken, in words. */
+const REFUSALS: Record<string, string> = {
+  http_4xx: "was refused (a 4xx answer: often the wrong key)",
+  http_5xx: "got a server error (5xx)",
+  gone_410: "got the answer that it's gone (410)",
+  gone_413: "was refused as too big (413)",
+  timeout: "got no answer in 10 seconds",
+  connection_refused: "couldn't be delivered",
+};
 
 const eventKey = (seq: number) => `event:${String(seq).padStart(12, "0")}`;
 const plainFetch = ((input: string | URL | Request, init?: RequestInit) => fetch(input, init)) as typeof fetch;
@@ -265,7 +285,8 @@ export class BotEvents {
     if (op === "subscribe") return this.subscribe(connection, given);
     if (op === "unsubscribe") return this.unsubscribe(connection, given);
     if (op === "hook") return this.hook(connection, given);
-    if (op === "hooks") return { hooks: (await this.hooks(connection)).filter((one) => one.kind === "bearer").map((one) => ({ url: one.url, which: one.filter.which, last_sent: one.lastAt === null ? null : new Date(one.lastAt).toISOString(), last_error: one.lastError })) };
+    if (op === "latest") return this.newest();
+    if (op === "hooks") return { hooks: (await this.hooks(connection)).filter((one) => one.kind === "bearer").map((one) => ({ url: one.url, which: one.filter.which, what: one.filter.what.length === 0 ? [...WHATS] : one.filter.what, last_sent: one.lastAt === null ? null : new Date(one.lastAt).toISOString(), last_error: one.lastError })) };
     if (op === "reporting") return this.reporting();
     if (op === "unhook") return this.unhook(connection, typeof given.url === "string" ? given.url : null);
     throw new EventError(INVALID, "not a thing to ask");
@@ -299,7 +320,7 @@ export class BotEvents {
     const events = await this.events();
     if (events.some((one) => one.id === given.id)) return {};
     const seq = (await this.latest()) + 1;
-    const kept: Kept = { seq, id: given.id, what: given.what, work: given.work, text: given.text, at: given.at, machine: given.machine, computer: given.computer };
+    const kept: Kept = { seq, id: given.id, what: given.what, work: given.work, text: given.text, at: given.at, machine: given.machine, computer: given.computer, ...(given.review === undefined ? {} : { review: given.review }), ...(given.full === undefined ? {} : { full: given.full }) };
     await storage.put("seq", seq);
     await storage.put(eventKey(seq), kept);
     const old = events.filter((one, at) => at < events.length + 1 - KEEP || one.at < this.now() - KEEP_MS);
@@ -347,8 +368,15 @@ export class BotEvents {
       eventId: event.id,
       name: NAME,
       timestamp: new Date(event.at).toISOString(),
-      data: { what: event.what, work: event.work, text: event.text, computer: event.computer, link: `https://edit.spheceo.com/${page}/${id}?machine=${event.machine}` },
+      data: { what: event.what, work: event.work, text: event.text, computer: event.computer, link: `https://edit.spheceo.com/${page}/${id}?machine=${event.machine}`, ...(event.review === undefined ? {} : { review_link: event.review }), ...(event.full === undefined ? {} : { full_quality: event.full }) },
     };
+  }
+
+  /** The last thing that happened, whoever's work it was, and the cursor after it: both change with every event. */
+  private async newest(): Promise<unknown> {
+    const seq = await this.latest();
+    const event = await this.state.storage.get<Kept>(eventKey(seq));
+    return { cursor: String(seq), event: event === undefined || event.at < this.now() - KEEP_MS ? null : this.shown(event) };
   }
 
   /** What's new, or the first of it to happen within `waitMs`: a bot that can't be woken asks once and is held. */
@@ -498,8 +526,13 @@ export class BotEvents {
     const secret = typeof given.key === "string" ? given.key.trim() : "";
     if (secret.length > 1_000 || /[^!-~]/u.test(secret)) throw new EventError(INVALID, "key is the webhook's bearer key.");
     const id = `hook_${await hashed(connection, url)}`;
+    const filter = filterOf(given.arguments);
     if (!(await this.hooks(connection)).some((one) => one.id === id)) await this.room(connection);
-    await this.state.storage.put(`hook:${id}`, { id, kind: "bearer", connection, url, secret, filter: filterOf(given.arguments), until: null, failedSince: null, lastAt: null, lastError: null } satisfies Hook);
+    // Tried now, with the key: set up wrong, it would only ever be silent.
+    const hello = { source: "Edit", event: NAME, id: `test_${random()}`, at: new Date(this.now()).toISOString(), what: "test", work: null, text: "This is a test: Edit is connected and will POST here when something happens. Nothing to do.", computer: null, link: "https://edit.spheceo.com" };
+    const answer = await this.post(url, hello, hello.id, id, [], secret);
+    if (typeof answer === "string") throw new EventError(CALLBACK, `Nothing was set up: Edit's test message to that address ${REFUSALS[answer] ?? "wasn't taken"}. Check the webhook's address and key, then call notify_me again.`, { reason: answer });
+    await this.state.storage.put(`hook:${id}`, { id, kind: "bearer", connection, url, secret, filter, until: null, failedSince: null, lastAt: this.now(), lastError: null } satisfies Hook);
     return {};
   }
 
@@ -690,7 +723,8 @@ export async function tellBots(request: Request, env: BotsEnv, sub: string): Pro
   }
   if (id === "" || !/^[\w-]{8,64}$/u.test(machine) || !(WHATS as readonly unknown[]).includes(given.what)) return json(400, { error: "id, machine and what are required" });
   const at = typeof given.at === "number" && given.at > 0 && given.at <= Date.now() + HOUR ? given.at : Date.now();
-  await askEvents(env, sub, "tell", { id, what: given.what, work, text: line(given.text, 2_000), at, machine, computer });
+  const review = line(given.review_link, 500);
+  await askEvents(env, sub, "tell", { id, what: given.what, work, text: line(given.text, 2_000), at, machine, computer, ...(review.startsWith("https://") ? { review } : {}), ...(typeof given.full_quality === "boolean" ? { full: given.full_quality } : {}) });
   return json(200, {});
 }
 

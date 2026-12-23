@@ -8,6 +8,10 @@ import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { bots, BotEvents, type BotsEnv } from "../../../relay/src/bots";
 import { goodAddress } from "../../../relay/src/bots/events";
 import { alike, publicly } from "../../../relay/src/bots/reports";
+import { livePortCtx } from "../../../relay/src/db/port-kit";
+import { local } from "../../../relay/src/db/local";
+import { answerOf } from "../../../relay/src/db/ports";
+import { SCHEMA } from "../../../relay/src/db/rows";
 import relay, { type Env } from "../../../relay/src/index";
 
 const ISSUER = "https://accounts.example.test";
@@ -225,6 +229,46 @@ describe("its tools", () => {
     expect(asked.filter((one) => one.method === "POST").map((one) => [one.host, one.body])).toEqual([[MINI, { pause: false }], [MINI, { pause: true }]]);
   });
 
+  it("say whether a review link has its full-quality video yet", async () => {
+    const d1 = await local();
+    try {
+      const numbers = Object.keys(SCHEMA.tables).map((name, i) => [name, name === "_storage" ? 540 : 10_001 + i] as const);
+      await d1.db.batch(numbers.map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
+      env.DB = d1.db;
+      const work = `edit:${PROJECT}`;
+      const admin = await token({ admin: true });
+      answers["GET /api/host/projects/" + PROJECT + "/state"] = () => state();
+      answers[`GET /api/projects/${PROJECT}/review`] = () => ({ url: "https://feedback.example/r/abc" });
+      answers[`GET /api/host/projects/${PROJECT}/feedback`] = () => ({ notes: [] });
+      const said = async (name: string, bearer = admin): Promise<Json> => {
+        const { result } = await rpc("tools/call", { name, arguments: { work } }, bearer);
+        return JSON.parse(result.content[0].text).full_quality;
+      };
+      const quality = () => said("get_status");
+      expect(await quality()).toBeUndefined();
+      const folder = `edit/reviews/${PROJECT}/v1`;
+      const languages = [{ code: "en", original: true }, { code: "es", key: `${folder}/es/video.mp4` }];
+      const write = (path: string, args: Json) => answerOf(path, "mutation", livePortCtx(d1.db, ""), { app: "edit", sourceId: PROJECT, ...args });
+      await write("reviews:publish", { title: "Cut", kind: "video", key: `${folder}/video.mp4`, meta: { languages } });
+      const set = (meta: Json) => write("reviews:setMeta", { version: 1, meta });
+      await set({ fullUpload: { folder, sent: 0, total: 2_400_000_000, at: clock, since: clock } });
+      expect(await quality()).toEqual({ ready: false, state: "uploading", version: 1, megabytes: 2_400, since: new Date(clock).toISOString(), languages: { es: false } });
+      await set({ fullUpload: { folder, sent: 0, total: 9, at: clock, failed: "the drive went away" } });
+      expect(await quality()).toMatchObject({ ready: false, state: "failed", why: "the drive went away" });
+      await set({ fullKey: `${folder}/full.mp4`, fullUpload: null });
+      expect(await quality()).toMatchObject({ ready: true, state: "ready", version: 1 });
+      expect(await said("get_feedback")).toMatchObject({ ready: true });
+      // Cleared to save room long after: only the small copy is left.
+      await set({ fullKey: null });
+      clock = Date.now() + 60 * 60_000;
+      vi.spyOn(Date, "now").mockImplementation(() => clock);
+      const later = await token({ admin: true });
+      expect(await said("get_status", later)).toMatchObject({ ready: false, state: "none" });
+    } finally {
+      await d1.dispose();
+    }
+  }, 60_000);
+
   it("say what an agent asked when it ended its turn, and the review link", async () => {
     answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: false, queued: 0, asks: "Which county is it?" } });
     answers[`GET /api/projects/${PROJECT}/review`] = () => ({ url: "https://feedback.example/r/abc" });
@@ -377,7 +421,8 @@ describe("telling bots", () => {
   const HOOK = "https://hooks.example.com/edit";
   const mark = () => object.fetch(new Request("https://bots/mine", { method: "POST", body: JSON.stringify({ sub: "person-1", connection: "bot-1", work: "edit:p123", machine: "machine-mini", computer: "Mac mini" }) }));
   const subscribe = (more: Json = {}) => rpc("events/subscribe", { name: "work.updated", arguments: {}, cursor: null, delivery: { mode: "webhook", url: HOOK, secret: SECRET }, ...more });
-  const delivered = () => asked.filter((one) => one.host === "hooks.example.com" && one.body.type !== "verification");
+  const delivered = () => asked.filter((one) => one.host === "hooks.example.com" && one.body.type !== "verification" && one.body.what !== "test");
+  const tests = () => asked.filter((one) => one.host === "hooks.example.com" && one.body.what === "test");
   beforeEach(() => {
     answers["hooks.example.com"] = (one) => (one.body.type === "verification" ? { challenge: one.body.challenge } : new Response(null, { status: 204 }));
   });
@@ -436,6 +481,33 @@ describe("telling bots", () => {
     expect(await use("stop_notifying")).toEqual({ stopped: 1 });
   });
 
+  it("tries a routine's webhook as it's set up, and sets up nothing that doesn't take it", async () => {
+    answers["hooks.example.com"] = () => new Response(null, { status: 401 });
+    expect((await use("notify_me", { url: HOOK, key: "wrong" })).refused).toMatch(/Nothing was set up.*refused/u);
+    expect((await use("notify_me")).hooks).toEqual([]);
+    answers["hooks.example.com"] = () => new Response(null, { status: 202 });
+    expect(await use("notify_me", { url: HOOK, key: "k-1" })).toMatchObject({ set_up: true, test: "delivered" });
+    expect(tests().map((one) => one.headers.get("authorization"))).toEqual(["Bearer wrong", "Bearer k-1"]);
+    // Everything of the person's, unless it asked for its own alone; and where a shared edit is watched.
+    await tell({ id: "e1", what: "finished", work: "edit:p999", text: "Shared for review", review: "https://feedback.example.com/r/1", full: false });
+    await ring();
+    expect(delivered().map((one) => one.body)).toMatchObject([{ work: "edit:p999", review_link: "https://feedback.example.com/r/1", full_quality: false }]);
+    expect((await use("notify_me")).hooks).toMatchObject([{ which: "all", what: ["finished", "needs_answer", "failed", "feedback", "offline"] }]);
+    await use("notify_me", { url: HOOK, key: "k-1", which: "mine" });
+    await tell({ id: "e2", what: "finished", work: "edit:p999", text: "Done" });
+    await ring();
+    expect(delivered()).toHaveLength(1);
+  });
+
+  it("changes list_computers' last_event with everything that happens, however alike the counts are", async () => {
+    expect((await use("list_computers")).last_event).toBeNull();
+    await tell({ id: "e1", what: "needs_answer", work: "edit:p123", text: "Which one?" });
+    const first = (await use("list_computers")).last_event;
+    expect(first).toMatchObject({ cursor: "1", what: "needs_answer", work: "edit:p123", text: "Which one?", computer: "Mac mini" });
+    await tell({ id: "e2", what: "finished", work: "edit:p999", text: "Done" });
+    expect((await use("list_computers")).last_event).toMatchObject({ cursor: "2", what: "finished" });
+  });
+
   it("stops at once for a bot that was disconnected", async () => {
     await mark();
     await use("notify_me", { url: HOOK, key: "k-1" });
@@ -481,7 +553,7 @@ describe("telling bots", () => {
     await tell({ id: "e1", what: "needs_answer", work: "edit:p123", text: "Which one?" });
     expect((await waiting).events).toMatchObject([{ what: "needs_answer", text: "Which one?" }]);
     // Somebody else's work doesn't wake a bot that asked for its own.
-    const own = use("recent_events", { cursor, wait_seconds: 0.1 });
+    const own = use("recent_events", { which: "mine", cursor, wait_seconds: 0.1 });
     await tell({ id: "e2", what: "finished", work: "edit:p999", text: "Done" });
     expect((await own).events).toEqual([]);
   });
@@ -493,8 +565,8 @@ describe("telling bots", () => {
     expect(first.events).toHaveLength(1);
     await tell({ id: "e2", what: "feedback", work: "edit:p123", text: "A note" });
     await tell({ id: "e3", what: "finished", work: "edit:p999", text: "Not its own" });
-    expect((await use("recent_events", { cursor: first.cursor })).events).toMatchObject([{ what: "feedback" }]);
-    expect((await use("recent_events", { cursor: first.cursor, which: "all" })).events).toHaveLength(2);
+    expect((await use("recent_events", { cursor: first.cursor, which: "mine" })).events).toMatchObject([{ what: "feedback" }]);
+    expect((await use("recent_events", { cursor: first.cursor })).events).toHaveLength(2);
     const polled = (await rpc("events/poll", { name: "work.updated", arguments: { which: "all" }, cursor: "0", maxEvents: 2 })).result;
     expect(polled).toMatchObject({ hasMore: true, cursor: "2" });
     expect((await rpc("events/poll", { name: "work.updated", cursor: null })).result.events).toEqual([]);

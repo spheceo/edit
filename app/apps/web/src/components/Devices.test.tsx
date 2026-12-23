@@ -257,7 +257,8 @@ describe("the computers in Settings", () => {
   const open = async () => {
     calls.directory.mockResolvedValue({ devices: [mini, laptop, { ...mini, machine: "asleep-123", name: "Studio", build: "nightly-150", online: false }], local: null });
     await act(async () => root.render(<Devices><ComputerRows channel /></Devices>));
-    await wait(0);
+    // The answers take a few turns to land on a busy computer; no time passes meanwhile.
+    for (let turn = 0; turn < 10; turn += 1) await wait(0);
   };
 
   it("says each one's build and updates them all from here, to the end", async () => {

@@ -1949,7 +1949,11 @@ async fn the_log_is_shipped_once_a_line_and_the_self_check_says_what_it_sees() {
     let logs = home.path().join("logs");
     std::fs::create_dir_all(&logs).unwrap();
     let log = logs.join("edit.log");
-    std::fs::write(&log, "first line shipped\nsecond line shipped\npartial").unwrap();
+    std::fs::write(
+        &log,
+        "first line shipped\nreading /Users/jo/Private Case/tape.mp4 token=abcdef0123456789abcdef\nsecond line shipped\npartial",
+    )
+    .unwrap();
     let crashes = tempfile::tempdir().unwrap();
     log_ship::start(&app, Some(crashes.path().to_path_buf()));
     let shipped = |mock: &Mock| -> Vec<String> {
@@ -1972,6 +1976,9 @@ async fn the_log_is_shipped_once_a_line_and_the_self_check_says_what_it_sees() {
     .await;
     let first = shipped(&mock).join("");
     assert!(first.contains("first line shipped"));
+    for gone in ["jo/", "Private Case", "tape", "abcdef0123456789"] {
+        assert!(!first.contains(gone), "{gone}: {first}");
+    }
     assert!(
         !first.contains("partial"),
         "a line still being written waits"
@@ -1987,6 +1994,41 @@ async fn the_log_is_shipped_once_a_line_and_the_self_check_says_what_it_sees() {
         .unwrap();
     assert!(last.contains("partial now whole"));
     assert!(!last.contains("first line shipped"), "each line once");
+
+    // Edit's own crash is sent (after the lines above: saying so is a line of the log itself); the video editor
+    // someone also has open isn't, whatever its name begins with.
+    let report = |program: &str| {
+        format!(
+            "{}\n{}",
+            json!({ "app_name": program, "bug_type": "309", "os_version": "macOS 26.1", "incident_id": "INCIDENT-1" }),
+            json!({ "procName": program, "parentProc": "PrivateShell", "crashReporterKey": "DEVICE-1",
+                "procPath": "/Users/jo/Apps/thing", "exception": { "type": "EXC_BAD_ACCESS", "signal": "SIGSEGV" },
+                "threads": [], "usedImages": [] })
+        )
+    };
+    let stamp = "2026-12-23-101500";
+    for program in ["edit-window", "Editor", "Chat"] {
+        std::fs::write(
+            crashes.path().join(format!("{program}-{stamp}.ips")),
+            report(program),
+        )
+        .unwrap();
+    }
+    let sent = || -> Vec<(String, String)> {
+        let world = mock.world.lock().unwrap();
+        let sent = world.objects.iter();
+        sent.filter(|(key, _)| key.starts_with(log_ship::CRASHES) && key.contains(".ips"))
+            .map(|(key, bytes)| (key.clone(), gunzip(bytes)))
+            .collect()
+    };
+    log_ship::ship(&app).await;
+    let crashed = sent();
+    assert_eq!(crashed.len(), 1, "{crashed:?}");
+    assert!(crashed[0].0.contains("edit-window"));
+    assert!(crashed[0].1.contains("EXC_BAD_ACCESS"));
+    for gone in ["PrivateShell", "DEVICE-1", "INCIDENT-1", "/Users/jo"] {
+        assert!(!crashed[0].1.contains(gone), "{gone}");
+    }
 
     // The self-check: Edit's own rules against this computer.
     let free = edit_server::cache_cleanup::free_bytes(home.path());

@@ -894,15 +894,10 @@ pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f
             let still = clear_still(app, project, name)?;
             let imported = {
                 let app = Arc::clone(app);
-                let project = project.to_owned();
+                let (project, name) = (project.to_owned(), name.to_owned());
                 tokio::task::spawn_blocking(move || {
-                    crate::import::import_paths(
-                        &app,
-                        &project,
-                        &[still.to_string_lossy().into_owned()],
-                        false,
-                        "agent",
-                    )
+                    let still = still.to_string_lossy().into_owned();
+                    crate::import::import_effect(&app, &project, &name, still)
                 })
                 .await
                 .map_err(|error| error.to_string())??

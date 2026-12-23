@@ -5351,6 +5351,67 @@ async fn a_drive_recording_in_the_cloud_under_another_name_isnt_sent_again() {
     }
 }
 
+/// Dec 21-23, a dozen reports: every effect stands on the same clear picture until it's rendered, so in a cloud project
+/// each one added took over the media of the one before, and its clips showed the last effect added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn every_effect_of_a_cloud_project_is_its_own_media() {
+    use edit_server::effects::look::add;
+    let _turn = SERIAL.lock().await;
+    let (base, _world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("Graphics").await;
+    client.app.cloud_projects.adopt(&id);
+    let names = ["title", "map", "charges", "flash", "dip"];
+    for (at, name) in names.iter().enumerate() {
+        let dir = edit_server::effects::folder(&client.app.store, &id, name).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene =
+            json!({ "width": 320, "height": 180, "fps": 30, "duration": at + 1, "layers": [] });
+        std::fs::write(dir.join("scene.json"), scene.to_string()).unwrap();
+    }
+    // One, then the rest at once, as the agent's batches add them.
+    let title = add(&client.app, &id, "title").await.unwrap().0;
+    let rest = names[1..].iter().map(|name| add(&client.app, &id, name));
+    let mut ids = vec![title];
+    for added in futures_util::future::join_all(rest).await {
+        ids.push(added.unwrap().0);
+    }
+    let live = project_of(&client, &id).unwrap();
+    assert_eq!(live.media.len(), names.len(), "{ids:?}");
+    for (at, name) in names.iter().enumerate() {
+        let media = live.media(&ids[at]).unwrap();
+        assert_eq!(media.effect.as_deref(), Some(*name));
+        assert_eq!(media.name, *name);
+        assert_eq!(media.duration, (at + 1) as f64);
+        assert!(media.cloud.is_some());
+    }
+
+    // Again is the same one, also the same twice at once.
+    let twice =
+        futures_util::future::join(add(&client.app, &id, "map"), add(&client.app, &id, "map"))
+            .await;
+    assert_eq!(twice.0.unwrap().0, ids[1]);
+    assert_eq!(twice.1.unwrap().0, ids[1]);
+
+    // A project from before the fix: `title`'s media was taken over by `dip`. Adding `title` leaves that one alone.
+    let (taken, gone) = (ids[0].clone(), ids[4].clone());
+    change(&client, &id, move |project| {
+        project.media.retain(|one| one.id != gone);
+        let media = project
+            .media
+            .iter_mut()
+            .find(|one| one.id == taken)
+            .unwrap();
+        media.effect = Some("dip".into());
+    })
+    .await;
+    let again = add(&client.app, &id, "title").await.unwrap().0;
+    assert_ne!(again, ids[0]);
+    let live = project_of(&client, &id).unwrap();
+    assert_eq!(live.media(&ids[0]).unwrap().effect.as_deref(), Some("dip"));
+}
+
 #[tokio::test]
 async fn sign_out_releases_the_cloud_lock() {
     let _turn = SERIAL.lock().await;

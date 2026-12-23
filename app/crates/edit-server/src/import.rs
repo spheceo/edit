@@ -86,6 +86,8 @@ enum Placement<'a> {
     Script(&'a dyn Fn(usize, usize, Preparation)),
     Timeline,
     Earlier(Option<&'a str>),
+    /// The clear picture standing in for the effect of this name until its render lands.
+    Effect(&'a str),
 }
 
 /// Script imports keep their downloads separate from the local copies about to be made.
@@ -113,6 +115,18 @@ pub(crate) fn import_earlier(
         Placement::Earlier(replace),
         "agent",
     )
+}
+
+/// Effect `name`'s media: the one it has, else a new one on its clear picture. Every effect's clear picture has the same
+/// bytes, so it's never told from another's by its contents (one media then took every effect of a cloud project in
+/// turn, and its clips showed the last one added), and it's the effect's from the write that makes it.
+pub(crate) fn import_effect(
+    app: &App,
+    id: &str,
+    name: &str,
+    still: String,
+) -> Result<Imported, String> {
+    import_files(app, id, &[(still, None)], Placement::Effect(name), "agent")
 }
 
 /// `import_paths`, each file with where it was fetched from (a Drive file, a YouTube video: `Media::origin`), kept on
@@ -384,6 +398,10 @@ fn add_prepared(
         Placement::Earlier(replace) => replace,
         _ => None,
     };
+    let effect = match placement {
+        Placement::Effect(name) => Some(name),
+        _ => None,
+    };
     let (live, added) = app.store.update(id, origin, |project| {
         if prepared.values().any(|p| p.local_video) {
             if !local_first::eligible(project) {
@@ -455,6 +473,10 @@ fn add_prepared(
                 continue;
             }
             let media_id = match project.media.iter_mut().find(|other| {
+                // An effect's media is its page's, not the picture's it stands on.
+                if effect.is_some() || other.effect.is_some() {
+                    return effect.is_some() && other.effect.as_deref() == effect;
+                }
                 (!earlier || other.name == item.name)
                     && (other.path == item.path
                         || cloud
@@ -472,6 +494,7 @@ fn add_prepared(
                     let mut media = media_from(&media_id, item)?;
                     media.origin = from.cloned();
                     media.cloud = cloud.cloned();
+                    media.effect = effect.map(str::to_owned);
                     project.media.push(media);
                     media_id
                 }

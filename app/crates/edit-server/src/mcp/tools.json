@@ -4973,5 +4973,48 @@
       ],
       "type": "object"
     }
+  },
+  {
+    "name": "case_files",
+    "description": "What else is in the case's Google Drive folder, which the script was made from: its evidence photos, documents and spreadsheets (script mode takes in only the videos, sound and PDFs). While researching, look here for real pictures of the case before searching the web for any. No arguments: how many files each folder in it has, then the files with their ids. look [ids] shows up to 8 photos; read gives a document's or PDF's words. Nothing is added to the edit by looking: bring a photo in with import_broll and its link. These are evidence: some are graphic or show private details, so pick what the story needs and what can be shown.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "photo",
+            "document",
+            "recording"
+          ],
+          "description": "Only these. Recordings (the footage the script took in) are listed only when asked for."
+        },
+        "query": {
+          "type": "string",
+          "description": "Only files whose name or folder has these words."
+        },
+        "offset": {
+          "type": "integer",
+          "description": "Skip this many (200 are listed at a time)."
+        },
+        "look": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "description": "Photos' ids to see."
+        },
+        "read": {
+          "type": "string",
+          "description": "A document's id to read."
+        }
+      },
+      "required": []
+    }
   }
 ]

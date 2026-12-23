@@ -241,6 +241,7 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add("import_music", handler!(crate::short_music::import_music));
     // uploads.ts: a dropped file's words
     add("read_upload", handler!(crate::upload_words::read_upload));
+    add("case_files", handler!(crate::case_files::case_files));
     // commentary_sources.ts: B-roll research and evidence captures (broll.rs)
     add("search_broll", handler!(crate::broll::search_broll));
     add(

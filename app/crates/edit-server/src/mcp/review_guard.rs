@@ -161,6 +161,7 @@ impl Guard {
             | "export"
             | "reset_edit"
             | "read_upload"
+            | "case_files"
             | "set_addon"
             | "archive_in_library"
             | "other_channels"

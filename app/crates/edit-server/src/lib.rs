@@ -26,6 +26,7 @@ pub mod camera_clock;
 pub mod cameras;
 pub mod captions;
 pub mod captions_core;
+pub mod case_files;
 pub mod changes;
 pub mod channel_marks;
 pub mod channel_tools;

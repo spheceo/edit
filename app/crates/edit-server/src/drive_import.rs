@@ -108,24 +108,79 @@ pub struct Listed {
     pub size: Option<u64>,
 }
 
+/// What's looked for in a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Want {
+    /// Its own videos, not those of the folders in it (a link pasted into an edit).
+    Videos,
+    /// A case's PDFs, in it and every folder under it.
+    Pdfs,
+    /// A case's videos and sound, likewise.
+    Recordings,
+    /// Everything of a case, likewise: its photos, spreadsheets and documents too (case_files.rs).
+    Everything,
+}
+
+impl Want {
+    fn whole_case(self) -> bool {
+        self != Want::Videos
+    }
+
+    /// Photos are left out by Drive itself: a case's evidence can be a thousand of them beside twenty videos.
+    fn narrowed(self) -> &'static str {
+        match self {
+            Want::Pdfs | Want::Recordings => " and not mimeType contains 'image/'",
+            Want::Videos | Want::Everything => "",
+        }
+    }
+}
+
+/// The most files of the wanted kind one case brings.
+const MOST_FILES: usize = 1000;
+/// The most of a case looked through for them, so a link to somebody's whole Drive ends.
+const MOST_LOOKED_AT: usize = 20_000;
+const MOST_FOLDERS: usize = 500;
+
 /// A folder's videos, by name.
 pub async fn videos_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
-    collect_folder(app, folder, None).await
+    Ok(listed(collect_folder(app, folder, Want::Videos).await?))
 }
 
 pub(crate) async fn pdfs_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
-    collect_folder(app, folder, Some(true)).await
+    Ok(listed(collect_folder(app, folder, Want::Pdfs).await?))
 }
 
 pub(crate) async fn recordings_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
-    collect_folder(app, folder, Some(false)).await
+    Ok(listed(collect_folder(app, folder, Want::Recordings).await?))
 }
 
-async fn folder_entries(app: &App, folder: &str) -> Result<Vec<Value>, String> {
+/// Every file of a case, by the folder it's in.
+pub(crate) async fn everything_in(app: &App, folder: &str) -> Result<Vec<Found>, String> {
+    let mut found = collect_folder(app, folder, Want::Everything).await?;
+    found.sort_by_cached_key(|one| (one.within.to_lowercase(), one.file.name.to_lowercase()));
+    Ok(found)
+}
+
+/// A file found in a case: the folder it's in (`Photos/Arrest`, "" for the case's own), and what it is.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Found {
+    pub file: Listed,
+    pub within: String,
+    pub kind: String,
+}
+
+fn listed(found: Vec<Found>) -> Vec<Listed> {
+    found.into_iter().map(|one| one.file).collect()
+}
+
+async fn folder_entries(app: &App, folder: &str, want: Want) -> Result<Vec<Value>, String> {
     let mut files: Vec<Value> = Vec::new();
     let mut page = String::new();
     loop {
-        let query = format!("'{folder}' in parents and trashed = false");
+        let query = format!(
+            "'{folder}' in parents and trashed = false{}",
+            want.narrowed()
+        );
         let mut url = format!(
             "{API}/files?q={}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name,mimeType,size,md5Checksum,shortcutDetails(targetId,targetMimeType))",
             crate::library::encode(&query)
@@ -169,51 +224,58 @@ async fn folder_entries(app: &App, folder: &str) -> Result<Vec<Value>, String> {
 }
 
 // Dec 18. The Rust port dropped nested case recordings, audio and Drive shortcuts.
-async fn collect_folder(
-    app: &App,
-    folder: &str,
-    pdfs: Option<bool>,
-) -> Result<Vec<Listed>, String> {
+// Dec 23. Only what's wanted counts towards a case being too big: one with 18 videos and 91 radio calls was refused
+// for its 987 evidence photos.
+async fn collect_folder(app: &App, folder: &str, want: Want) -> Result<Vec<Found>, String> {
     use std::collections::HashSet;
-    let mut pending = vec![folder.to_owned()];
+    let whole = want.whole_case();
+    let mut pending = vec![(folder.to_owned(), String::new())];
     let mut folders = HashSet::new();
     let mut ids = HashSet::new();
     let mut copies = HashSet::new();
-    let mut found = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     let mut count = 0;
-    while let Some(folder) = pending.pop() {
+    while let Some((folder, within)) = pending.pop() {
         if !folders.insert(folder.clone()) {
             continue;
         }
-        let files = folder_entries(app, &folder).await?;
+        if folders.len() > MOST_FOLDERS {
+            return Err("That folder has more than 500 folders in it. Link the case's own.".into());
+        }
+        let files = folder_entries(app, &folder, want).await?;
         count += files.len();
-        if pdfs.is_some() && count > 1000 {
-            return Err("That folder holds more than 1,000 items.".into());
+        if whole && count > MOST_LOOKED_AT {
+            return Err("That folder holds more than 20,000 files. Link the case's own.".into());
         }
         for file in files {
             let shortcut = at(&file, "shortcutDetails");
-            let (id, kind) = if pdfs.is_some() && at(shortcut, "targetId").is_string() {
+            let (id, kind) = if whole && at(shortcut, "targetId").is_string() {
                 (at(shortcut, "targetId"), at(shortcut, "targetMimeType"))
             } else {
                 (at(&file, "id"), at(&file, "mimeType"))
             };
             let Some(id) = id.as_str() else { continue };
             let kind = kind.as_str().unwrap_or_default();
-            if pdfs.is_some() && kind == "application/vnd.google-apps.folder" {
-                pending.push(id.to_owned());
+            let name = at(&file, "name").as_str();
+            if whole && kind == "application/vnd.google-apps.folder" {
+                let name = name.unwrap_or("folder").trim();
+                let path = if within.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{within}/{name}")
+                };
+                pending.push((id.to_owned(), path));
                 continue;
             }
-            let Some(name) = at(&file, "name").as_str() else {
-                continue;
-            };
-            if !case_file(pdfs, name, kind) {
+            let Some(name) = name else { continue };
+            if !case_file(want, name, kind) {
                 continue;
             }
             let size = at(&file, "size")
                 .as_u64()
                 .or_else(|| at(&file, "size").as_str()?.parse().ok())
                 .filter(|size| *size > 0);
-            if pdfs.is_some()
+            if whole
                 && (!ids.insert(id.to_owned())
                     || at(&file, "md5Checksum")
                         .as_str()
@@ -221,53 +283,71 @@ async fn collect_folder(
             {
                 continue;
             }
-            found.push(Listed {
-                id: id.to_owned(),
-                name: name.to_owned(),
-                size,
+            found.push(Found {
+                file: Listed {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    size,
+                },
+                within: within.clone(),
+                kind: kind.to_owned(),
             });
         }
+        if matches!(want, Want::Pdfs | Want::Recordings) && found.len() > MOST_FILES {
+            return Err(format!(
+                "That folder holds more than 1,000 {}.",
+                if want == Want::Pdfs {
+                    "PDFs"
+                } else {
+                    "recordings"
+                }
+            ));
+        }
     }
-    if pdfs.is_some() {
-        found.sort_by_cached_key(|file| (file.name.to_lowercase(), file.id.clone()));
+    if whole {
+        found.sort_by_cached_key(|one| (one.file.name.to_lowercase(), one.file.id.clone()));
     } else {
-        found.sort_by(|a, b| a.name.cmp(&b.name));
+        found.sort_by(|a, b| a.file.name.cmp(&b.file.name));
     }
     Ok(found)
 }
 
-fn case_file(pdfs: Option<bool>, name: &str, kind: &str) -> bool {
+fn case_file(want: Want, name: &str, kind: &str) -> bool {
     let extension = name
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
         .unwrap_or_default();
-    match pdfs {
-        None => kind.starts_with("video/"),
-        Some(true) => kind == "application/pdf" || extension == "pdf",
-        Some(false) => {
-            kind.starts_with("video/")
-                || kind.starts_with("audio/")
-                || edit_engine::media::VIDEO_EXTENSIONS.contains(&extension.as_str())
-                || edit_engine::media::AUDIO_EXTENSIONS.contains(&extension.as_str())
-                || matches!(extension.as_str(), "wmv" | "oga" | "wma" | "amr")
-        }
+    match want {
+        Want::Videos => kind.starts_with("video/"),
+        Want::Pdfs => kind == "application/pdf" || extension == "pdf",
+        Want::Recordings => recording(&extension, kind),
+        Want::Everything => true,
     }
+}
+
+/// Whether a case's file is one Edit imports as a recording.
+pub(crate) fn recording(extension: &str, kind: &str) -> bool {
+    kind.starts_with("video/")
+        || kind.starts_with("audio/")
+        || edit_engine::media::VIDEO_EXTENSIONS.contains(&extension)
+        || edit_engine::media::AUDIO_EXTENSIONS.contains(&extension)
+        || matches!(extension, "wmv" | "oga" | "wma" | "amr")
 }
 
 #[test]
 fn case_files_include_audio_and_generic_drive_types() {
     assert!(case_file(
-        Some(false),
+        Want::Recordings,
         "Call.WAV",
         "application/octet-stream"
     ));
-    assert!(case_file(Some(false), "Call", "audio/mpeg"));
+    assert!(case_file(Want::Recordings, "Call", "audio/mpeg"));
     assert!(case_file(
-        Some(true),
+        Want::Pdfs,
         "Report.PDF",
         "application/octet-stream"
     ));
-    assert!(!case_file(None, "Call.WAV", "audio/wav"));
+    assert!(!case_file(Want::Videos, "Call.WAV", "audio/wav"));
 }
 
 #[tokio::test]
@@ -313,6 +393,51 @@ async fn case_folders_follow_shortcuts_without_listing_copies_or_cycles() {
     );
     assert_eq!(ids(pdfs_in(&app, "root").await.unwrap()), ["pdf"]);
     assert_eq!(ids(videos_in(&app, "root").await.unwrap()), ["first"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_cases_photos_never_make_it_too_big() {
+    use axum::{extract::Query, routing::get, Json, Router};
+
+    let home = tempfile::tempdir().unwrap();
+    let app = App::open(&crate::Config::new(home.path())).unwrap();
+    app.accounts.hold_token_for_tests("test-access");
+    let route = Router::new().route(
+        "/v1/google/www.googleapis.com/drive/v3/files",
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let query = &params["q"];
+            let mut files = Vec::new();
+            if query.starts_with("'case'") {
+                files.push(json!({"id":"video", "name":"Bodycam.mp4", "mimeType":"video/mp4"}));
+                files.push(json!({"id":"photos", "name":"Photos", "mimeType":"application/vnd.google-apps.folder"}));
+                // Files Drive can't tell the kind of still come, and still don't count.
+                files.extend((0..1500).map(|n| json!({"id":format!("raw{n}"), "name":format!("{n}.dat"), "mimeType":"application/octet-stream"})));
+            } else if query.starts_with("'calls'") {
+                files.extend((0..1001).map(|n| json!({"id":format!("call{n}"), "name":format!("{n}.wav"), "mimeType":"audio/wav"})));
+            } else if !query.contains("not mimeType contains 'image/'") {
+                files.extend((0..1200).map(|n| json!({"id":format!("photo{n}"), "name":format!("{n}.jpg"), "mimeType":"image/jpeg"})));
+            }
+            Json(json!({ "files": files }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    app.relay
+        .set_url(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    let found = recordings_in(&app, "case").await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "video");
+    let all = everything_in(&app, "case").await.unwrap();
+    assert_eq!(all.len(), 2701);
+    assert_eq!(
+        all.iter().filter(|one| one.within == "Photos").count(),
+        1200
+    );
+    assert_eq!(
+        recordings_in(&app, "calls").await.unwrap_err(),
+        "That folder holds more than 1,000 recordings."
+    );
     server.abort();
 }
 

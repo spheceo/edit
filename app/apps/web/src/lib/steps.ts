@@ -33,6 +33,7 @@ const KINDS: Record<string, StepKind> = {
   WebSearch: "web",
   WebFetch: "web",
   case_articles: "web",
+  case_files: "picture",
   add_effect: "edit",
   add_clip: "edit",
   update_clip: "edit",

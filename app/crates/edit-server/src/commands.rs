@@ -501,15 +501,12 @@ pub fn support_url(value: &str) -> Result<String, String> {
 
 /// Diagnostics and agent replies can hold old logs: every credential-like field and value redacted here too.
 pub fn redact_support(value: Value) -> Value {
-    let secret_key = regex::Regex::new(
-        r"(?i)authorization|token|password|cookie|secret|credential|api.?key|auth.?url|device.?code",
-    );
     match value {
         Value::Array(items) => Value::Array(items.into_iter().map(redact_support).collect()),
         Value::Object(map) => Value::Object(
             map.into_iter()
                 .map(|(key, item)| {
-                    let hidden = secret_key.as_ref().is_ok_and(|re| re.is_match(&key));
+                    let hidden = crate::diag::secret_name(&key);
                     let item = if hidden {
                         Value::String("[redacted]".to_owned())
                     } else {
@@ -525,32 +522,7 @@ pub fn redact_support(value: Value) -> Value {
 }
 
 fn redact_text(text: &str) -> String {
-    let mut out = crate::diag::scrub(text);
-    let rules: [(&str, &str); 5] = [
-        (
-            r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*[^\r\n]+",
-            "$1: [redacted]",
-        ),
-        (r#"(?i)\bBearer\s+[^\s,;"']+"#, "Bearer [redacted]"),
-        (
-            r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
-            "[redacted]",
-        ),
-        (
-            r"\b(?:sk-ant-|sk-proj-|sk-)[A-Za-z0-9_-]{10,}",
-            "[redacted]",
-        ),
-        (
-            r#"(?i)\b((?:access[_ -]?token|refresh[_ -]?token|api[_ -]?key|password|secret|cookie)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)"#,
-            "${1}[redacted]",
-        ),
-    ];
-    for (pattern, with) in rules {
-        if let Ok(re) = regex::Regex::new(pattern) {
-            out = re.replace_all(&out, with).into_owned();
-        }
-    }
-    out
+    crate::diag::secrets(&crate::diag::scrub(text))
 }
 
 /// `edit support …` (support_cli.ts): one bounded HTTPS call per action, its answer as redacted JSON.

@@ -185,9 +185,8 @@ pub async fn report_problem(call: ToolCall) -> Answer {
         head.push(format!("Note: {}", given.note));
     }
     head.push(String::new());
-    let body =
-        crate::remote_actions::report(&call.app, "Diagnostics with the agent's report.").await;
-    let report = crate::diag::scrub(&format!("{}\n{body}", head.join("\n")));
+    head.push("Diagnostics with the agent's report.".to_owned());
+    let report = crate::remote_actions::report_for_team(&call.app, &head.join("\n")).await;
     let why = match crate::problem_reports::send_agent(&call.app, &report).await {
         Ok(where_sent) => {
             filed().lock().insert(key, where_sent.clone());

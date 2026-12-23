@@ -11,6 +11,9 @@
 //!     restart would cut off runs (an agent turn, a script's build, an export: #195) (`<home>/update-when-idle.json`,
 //!     kept across restarts).
 //!
+//! A report says what Edit is doing, never when its person was last at the computer or what else runs there; it leaves
+//! only as `report_for_team` writes it.
+//!
 //! The latest report is kept in the cloud while Edit runs (`keep_latest`: looked at every five minutes, sent when
 //! what needs attention changed or nine minutes passed), and the log goes up on the same beat (log_ship.rs).
 
@@ -226,19 +229,6 @@ pub fn attention(app: &App, setup: &[Value], relay_ok: bool) -> Vec<String> {
     }
     out.extend(waiting_by_itself(app));
     out
-}
-
-/// "last used: 3 min ago (…)": when someone last used the window.
-pub fn last_used(at: Option<u64>, now: u64) -> String {
-    match at {
-        None => {
-            "last used: not since Edit started (no key, click or scroll in its window)".to_owned()
-        }
-        Some(at) => format!(
-            "last used: {} ago (a key, click or scroll in its window)",
-            diag::human(now.saturating_sub(at) as f64)
-        ),
-    }
 }
 
 /// The local time a log line's stamp says, as ms (its own clock; only compared with others of the same log).
@@ -527,7 +517,6 @@ pub async fn report(app: &App, why: &str) -> String {
             diag::arch_name(),
             diag::human(diag::uptime())
         ),
-        last_used(app.platform.used_at(), now_ms()),
         String::new(),
         "Needs attention:".to_owned(),
     ];
@@ -607,15 +596,21 @@ pub async fn report(app: &App, why: &str) -> String {
     out.join("\n")
 }
 
+/// `report` as it may leave this computer (diag/for_team.rs), `why` with it. What every report sent or answered is.
+pub async fn report_for_team(app: &App, why: &str) -> String {
+    let text = report(app, why).await;
+    tokio::task::spawn_blocking(move || diag::for_team(&text))
+        .await
+        .unwrap_or_default()
+}
+
 /// Sends this computer's report to the team's reports; where it went.
 pub async fn diagnostics(app: &App) -> Result<String, String> {
-    let text = diag::scrub(
-        &report(
-            app,
-            "Diagnostics asked for by an admin (edit remote diagnostics).",
-        )
-        .await,
-    );
+    let text = report_for_team(
+        app,
+        "Diagnostics asked for by an admin (edit remote diagnostics).",
+    )
+    .await;
     crate::problem_reports::send(app, &text).await
 }
 
@@ -648,13 +643,11 @@ pub fn keep_latest(app: &Arc<App>) {
                 .then(|| app.relay.outages.transfer_poll())
                 .flatten()
             {
-                let text = diag::scrub(
-                    &report(
-                        &app,
-                        "Kept up to date by Edit itself (the latest from this computer).",
-                    )
-                    .await,
-                );
+                let text = report_for_team(
+                    &app,
+                    "Kept up to date by Edit itself (the latest from this computer).",
+                )
+                .await;
                 let needs = needs_of(&text);
                 if needs != sent || now_ms().saturating_sub(sent_at) >= LATEST_AT_LEAST_MS {
                     match crate::problem_reports::publish_latest(&app, &text).await {
@@ -835,10 +828,8 @@ pub fn idle_now(app: &App) -> (bool, String) {
         .unwrap_or_else(|| now.saturating_sub(up));
     let since = now.saturating_sub(used);
     if since < IDLE_MS {
-        return (
-            false,
-            format!("the window was used {} min ago", since / 60_000),
-        );
+        // Not when: nobody is told how long ago someone was at their computer.
+        return (false, "Edit is in use".to_owned());
     }
     (true, "idle".to_owned())
 }
@@ -967,11 +958,5 @@ mod tests {
         assert!(grouped
             .first()
             .is_some_and(|first| first.contains("    2×")));
-    }
-
-    #[test]
-    fn last_used_says_when() {
-        assert!(last_used(None, 0).contains("not since Edit started"));
-        assert!(last_used(Some(0), 180_000).contains("ago"));
     }
 }

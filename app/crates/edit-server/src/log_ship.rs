@@ -1,11 +1,17 @@
 //! Each computer's log, its timings, its crashes and a note when Edit stopped without quitting, kept in the team's
 //! cloud as they happen (log_ship.ts), so an admin reads them with that computer off or Edit closed. Every five
-//! minutes (remote_actions.rs `keep_latest`) the log written since the last send goes up, scrubbed and gzipped, as one
-//! chunk; once more at start (what the last run left) and on the way out (within three seconds). Under
-//! `edit/reports/`, so anyone signed in writes and only an admin reads or lists; R2 keeps them 30 days.
+//! minutes (remote_actions.rs `keep_latest`) the log written since the last send goes up, gzipped, as one chunk; once
+//! more at start (what the last run left) and on the way out (within three seconds). Under `edit/reports/`, so anyone
+//! signed in writes and only an admin reads or lists; the relay deletes them after 30 days (reports_sweep.ts).
+//!
+//! What's sent says what Edit was doing, and nothing about the rest of the computer (diag/for_team.rs: no path but
+//! Edit's own, no secret, no address); of macOS's crash reports, only Edit's programs' and only what tells the crash
+//! apart (log_ship/crash.rs).
 //!
 //! Where it was sent up to is kept in `<home>/logs/shipped.json` (`{log: {ino, offset}, timings, crashes,
 //! crashesAt}`, the file's inode staying with it when it's set aside as `edit.log.1`…).
+
+mod crash;
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -28,7 +34,8 @@ pub const LOGS: &str = "edit/reports/logs/";
 pub const CRASHES: &str = "edit/reports/crashes/";
 /// A chunk is at most this much of the log; past it, the oldest part goes and the chunk says how much was left out.
 pub const MAX_CHUNK: u64 = 5 << 20;
-const MAX_CRASH: u64 = 2 << 20;
+/// A crash report is read whole or not at all; what's sent of it is far smaller.
+const MAX_CRASH: u64 = 16 << 20;
 /// On the first look, crash reports this recent are sent.
 const CRASH_DAYS: u64 = 7;
 const DAY: u64 = 86_400_000;
@@ -339,14 +346,6 @@ pub fn collect(
     })
 }
 
-/// `diag::scrub` a line at a time.
-pub fn scrub_lines(text: &str) -> String {
-    text.split('\n')
-        .map(diag::scrub)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn headed(kind: &str, machine: &str, at: u64, collected: &Collected) -> String {
     let mut said = vec![format!(
         "# Edit's {kind} from {machine} · {} · sent {} · times UTC{}",
@@ -358,7 +357,7 @@ fn headed(kind: &str, machine: &str, at: u64, collected: &Collected) -> String {
     format!(
         "{}\n{}",
         said.join("\n"),
-        scrub_lines(&String::from_utf8_lossy(&collected.bytes))
+        diag::for_team(&String::from_utf8_lossy(&collected.bytes))
     )
 }
 
@@ -450,7 +449,7 @@ pub fn stopped_text(machine: &str, run: &Stopped, now: u64) -> String {
         format!("Its log's last {} lines:", run.tail.len()),
     ];
     lines.extend(run.tail.iter().cloned());
-    scrub_lines(&lines.join("\n"))
+    diag::for_team(&lines.join("\n"))
 }
 
 // ── Sending ──
@@ -544,12 +543,9 @@ async fn once(app: &App, here: &Place) -> Result<(), String> {
     let stopped = app.log_ship.stopped.lock().clone();
     if let Some(run) = stopped {
         let now = now_ms();
-        put(
-            app,
-            &crash_key(&here.machine, now, "stopped.txt"),
-            &stopped_text(&here.machine, &run, now),
-        )
-        .await?;
+        let machine = here.machine.clone();
+        let text = blocking(move || stopped_text(&machine, &run, now)).await?;
+        put(app, &crash_key(&here.machine, now, "stopped.txt"), &text).await?;
         *app.log_ship.stopped.lock() = None;
         diag::info(
             "reports",
@@ -619,12 +615,9 @@ async fn send_log(app: &App, here: &Place) -> Result<(), String> {
     if let Some(got) = got {
         if !got.bytes.is_empty() {
             let now = now_ms();
-            put(
-                app,
-                &chunk_key(&here.machine, now),
-                &chunk_text(&here.machine, now, &got),
-            )
-            .await?;
+            let (machine, sent) = (here.machine.clone(), got.clone());
+            let text = blocking(move || chunk_text(&machine, now, &sent)).await?;
+            put(app, &chunk_key(&here.machine, now), &text).await?;
         }
         let home = home.clone();
         blocking(move || {
@@ -653,12 +646,9 @@ async fn send_log(app: &App, here: &Place) -> Result<(), String> {
     };
     if !timings.bytes.is_empty() {
         let now = now_ms();
-        put(
-            app,
-            &timings_key(&here.machine, now),
-            &timings_text(&here.machine, now, &timings),
-        )
-        .await?;
+        let (machine, sent) = (here.machine.clone(), timings.clone());
+        let text = blocking(move || timings_text(&machine, now, &sent)).await?;
+        put(app, &timings_key(&here.machine, now), &text).await?;
     }
     blocking(move || {
         let mut state = read_state(&home);
@@ -686,7 +676,7 @@ async fn send_crashes(app: &App, here: &Place, dir: &Path) -> Result<(), String>
                 .flatten()
                 .flatten()
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.to_lowercase().starts_with("edit"))
+                .filter(|name| crash::is_edits(name))
                 .collect();
             names.sort();
             let mut found = Vec::new();
@@ -706,8 +696,10 @@ async fn send_crashes(app: &App, here: &Place, dir: &Path) -> Result<(), String>
                 if !meta.is_file() || written < since {
                     continue;
                 }
-                let bytes = read_range(&path, 0, meta.len().min(MAX_CRASH));
-                found.push((name, written, String::from_utf8_lossy(&bytes).into_owned()));
+                let text = (meta.len() <= MAX_CRASH)
+                    .then(|| read_range(&path, 0, meta.len()))
+                    .and_then(|bytes| crash::for_team(&String::from_utf8_lossy(&bytes)));
+                found.push((name, written, text));
             }
             (state, found)
         })
@@ -715,6 +707,11 @@ async fn send_crashes(app: &App, here: &Place, dir: &Path) -> Result<(), String>
     };
     let mut sent = state.crashes;
     for (name, written, text) in found {
+        // Another app's of the same name, or one that can't be read: not looked at again.
+        let Some(text) = text else {
+            sent.push(name);
+            continue;
+        };
         put(
             app,
             &crash_key(&here.machine, written, &name),
@@ -723,7 +720,7 @@ async fn send_crashes(app: &App, here: &Place, dir: &Path) -> Result<(), String>
                 here.machine,
                 current_build(),
                 iso(written),
-                scrub_lines(&text)
+                text
             ),
         )
         .await?;

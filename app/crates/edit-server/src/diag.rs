@@ -4,7 +4,10 @@
 //! it survives a crash. Problems still show in the terminal running Edit. Email addresses are masked and URLs
 //! (presigned ones are credentials) replaced before anything is kept. Timed work is kept per operation for the
 //! report's table (`record`, `timings`); the engine's own lines and timings come here too (`EngineSink`), its
-//! timings of a project's stages under that project's job in the timings (trace.rs).
+//! timings of a project's stages under that project's job in the timings (trace.rs). What of it leaves this computer
+//! goes through `for_team` (diag/for_team.rs).
+
+mod for_team;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -16,6 +19,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use regex::Regex;
 use serde::Serialize;
+
+pub use for_team::{for_team, for_team_at, secret_name, secrets, value_for_team, Places};
 
 /// Lines kept in memory.
 const KEPT: usize = 2000;

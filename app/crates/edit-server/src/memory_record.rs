@@ -1,6 +1,8 @@
 //! What Edit held, minute by minute, so the next time a machine runs out of
-//! memory it names the culprit (memory_record.ts; Nov 30: systemd-oomd killed
-//! a Linux Edit and nothing said what had grown). In `<home>/memory/`:
+//! memory it says what of Edit's had grown (memory_record.ts; Nov 30:
+//! systemd-oomd killed a Linux Edit and nothing said what had). Other
+//! programs are one total: which ones run here is nobody's to record. In
+//! `<home>/memory/`:
 //!
 //! - `record.jsonl`: every minute the server's own memory and its children's
 //!   by kind (`memory::process_kind`), with the machine's level and what was
@@ -8,7 +10,7 @@
 //!   kept here too for `edit status`.
 //! - `tight-<time>.json`: a snapshot when memory gets tight (at most every 10
 //!   minutes, the last five kept): every process of Edit's with its command
-//!   line, and the ten biggest on the machine.
+//!   line, and how many others there were and what they held together.
 //! - `estimates.json`: what each kind of work takes, learned from its runs
 //!   (`track` around a run, `estimate` before one): the biggest it took,
 //!   eased down 30% a run when it takes less.
@@ -199,6 +201,22 @@ pub fn server_rss() -> u64 {
     0
 }
 
+/// Snapshots from before Dec 23 named the machine's biggest programs, with their command lines: gone, not kept.
+fn forget_other_programs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("tight-")
+            && name.ends_with(".json")
+            && std::fs::read_to_string(entry.path()).is_ok_and(|text| text.contains("\"biggest\""))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Every process: pid, parent, resident KB, command line (blocking).
 fn processes() -> String {
     let argv: &[&str] = if cfg!(target_os = "macos") {
@@ -213,6 +231,7 @@ impl Record {
     /// The record of `home`, its learned estimates read back.
     pub fn open(home: &Path) -> Self {
         let dir = home.join("memory");
+        forget_other_programs(&dir);
         let estimates = std::fs::read_to_string(dir.join("estimates.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<BTreeMap<String, Learned>>(&text).ok())
@@ -321,13 +340,12 @@ impl Record {
         let mine: std::collections::HashSet<u32> = tree.iter().map(|row| row.pid).collect();
         let at = crate::http::files::iso_time(now);
         let clip = |text: &str, most: usize| text.chars().take(most).collect::<String>();
-        let mut others: Vec<&Row> = rows.iter().filter(|row| !mine.contains(&row.pid)).collect();
-        others.sort_by_key(|one| std::cmp::Reverse(one.bytes));
-        let biggest: Vec<Value> = others
+        let (others, other_bytes) = rows
             .iter()
-            .take(10)
-            .map(|row| json!({ "pid": row.pid, "bytes": row.bytes, "command": clip(&row.command, 120) }))
-            .collect();
+            .filter(|row| !mine.contains(&row.pid))
+            .fold((0_u64, 0_u64), |(count, bytes), row| {
+                (count + 1, bytes + row.bytes)
+            });
         let open_files = if cfg!(target_os = "linux") {
             std::fs::read_dir("/proc/self/fd").ok().map(Iterator::count)
         } else {
@@ -344,7 +362,7 @@ impl Record {
                 "bytes": row.bytes,
                 "command": clip(&row.command, 300),
             })).collect::<Vec<_>>(),
-            "biggest": biggest,
+            "others": { "count": others, "bytes": other_bytes },
         });
         let name = format!("tight-{}.json", at.replace([':', '.'], "-"));
         let file = self.dir.join(&name);
@@ -359,30 +377,17 @@ impl Record {
         for old in kept.iter().take(kept.len().saturating_sub(SNAPSHOTS_KEPT)) {
             let _ = std::fs::remove_file(self.dir.join(old));
         }
-        let first_three: Vec<String> = others
-            .iter()
-            .take(3)
-            .map(|row| {
-                let program = row.command.split_whitespace().next().unwrap_or("");
-                format!(
-                    "{} {:.1} GB",
-                    program.rsplit('/').next().unwrap_or(program),
-                    row.bytes as f64 / GB
-                )
-            })
-            .collect();
-        let file = file.to_string_lossy().into_owned();
         crate::diag::warn(
             "memory",
             &format!(
-                "memory is nearly out ({:.1} GB available): Edit holds {:.1} GB in its server{}; the biggest on the machine: {} ({file})",
+                "memory is nearly out ({:.1} GB available): Edit holds {:.1} GB in its server{}; other apps hold {:.1} GB",
                 room.memory.available_bytes as f64 / GB,
                 rss as f64 / GB,
                 parts_line(&parts_of(tree.get(1..).unwrap_or(&[]))),
-                first_three.join(", ")
+                other_bytes as f64 / GB
             ),
         );
-        Ok(file)
+        Ok(file.to_string_lossy().into_owned())
     }
 
     /// What `kind` of work is expected to take here.
@@ -528,6 +533,49 @@ mod tests {
         );
         assert_eq!(parts_line(&parts), ", FFmpeg ×2 0.4 GB, and 1 more 0.0 GB");
         assert_eq!(parts_line(&[]), "");
+    }
+
+    #[test]
+    fn a_snapshot_names_no_program_but_edits() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("memory");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tight-2026-12-01.json"),
+            r#"{"biggest":[{"command":"Chat"}]}"#,
+        )
+        .unwrap();
+        let record = Record::open(home.path());
+        assert!(!dir.join("tight-2026-12-01.json").exists());
+
+        let rows = memory::parse_processes(
+            " 10 1 1048576 edit-server serve\n 11 10 204800 ffmpeg -i a\n 20 1 1048576 /opt/PrivateChat/chat --user jo\n 21 1 1048576 bank-app\n",
+        );
+        let tree = tree_of(&rows, 10);
+        let room = Headroom {
+            idle_seconds: 4321,
+            ..Headroom::default()
+        };
+        let file = record
+            .write_snapshot(&room, &rows, &tree, 1 << 30, 1_766_000_000_000)
+            .unwrap();
+        let kept = std::fs::read_to_string(&file).unwrap();
+        let read: Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(read["others"], json!({ "count": 2, "bytes": 2_u64 << 30 }));
+        assert_eq!(read["edit"].as_array().unwrap().len(), 2);
+        let said = crate::diag::lines(50)
+            .into_iter()
+            .rev()
+            .find(|line| line.message.starts_with("memory is nearly out"))
+            .unwrap()
+            .message;
+        assert!(said.ends_with("other apps hold 2.0 GB"), "{said}");
+        for text in [&kept, &said] {
+            for gone in ["Chat", "chat", "bank", "4321", "idleSeconds", "userActive"] {
+                assert!(!text.contains(gone), "{gone}: {text}");
+            }
+        }
+        assert!(!said.contains(&file), "{said}");
     }
 
     #[test]

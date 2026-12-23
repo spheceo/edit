@@ -9,15 +9,19 @@ Run `app/scripts/remote.ts` from `app/` (it runs the server program's `remote` c
 
 ## Read-only (preferred)
 ```sh
-bun scripts/remote.ts devices                                 # all Macs: online state, build, tunnel hostname
+bun scripts/remote.ts devices                                 # all Macs: online state, build, and its address or why it can't be reached
 bun scripts/remote.ts latest [mac]                            # "needs attention" summary, or one Mac's full latest report
 bun scripts/remote.ts logs <mac> since=6h level=warn          # cloud logs (works with Mac off, 30-day retention; supports grep=, lines=)
-bun scripts/remote.ts crashes <mac> days=7                    # macOS crash reports & unexpected stops
+bun scripts/remote.ts crashes <mac> days=7                    # crash reports of Edit's own programs & unexpected stops
 bun scripts/remote.ts reports [days]                          # agent-filed error reports (~3,000 log lines each)
 bun scripts/remote.ts diagnostics <mac>                       # instant live diagnostics over Cloudflare Tunnel
 bun scripts/remote.ts live-logs <mac> since=2h grep=export    # instant live log slice over tunnel
 bun scripts/remote.ts call <mac> GET /api/projects/<id>/...   # direct read-only GET against their local server
 ```
+
+Somebody else's computer answers live commands only while its owner has "Let admins access my computers" on (accounts.spheceo.com; off for a teammate until they turn it on). Each use shows them a notice and goes in their history, by kind, never the command. When it's off, don't look for a way around it: use `latest`, `logs`, `crashes` and `reports`, which need no access, or have Sphe ask them to turn it on.
+
+What a computer sends says what Edit was doing and nothing else of it (`diag::for_team`): a file outside Edit's folders reads `[path].mp4`, an address `<url>`, a secret `[redacted]`; other apps are one total of memory, and when someone last used the computer is never said ("Edit is in use" when that's why something waits). Go by project, script and job ids. Everything sent is deleted after 30 days, the latest report of a computer that's been off that long too.
 
 ## Actions & remote control (ask Sphe first unless requested)
 ```sh

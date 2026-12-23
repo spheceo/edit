@@ -434,7 +434,6 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "storage": disk.map(|(free, total)| json!({ "free": free, "total": total })),
         "load": { "cpu": room.load.now / room.load.cores.max(1) as f64, "trend": room.load.trend, "gpu": room.gpu_busy },
         "power": room.power,
-        "in_use": room.user_active,
         "start_at_login": login,
         "show_in": crate::show_in::read(app.store.home()),
         "score": score(&room, agents, exports),
@@ -657,8 +656,8 @@ async fn clip(
 /// This computer's report in the team's cloud (admins read it). What's returned names it in the public issue: the
 /// number its file's name ends in, without the computer's name before it.
 async fn send_diagnostics(app: &App, why: &str) -> Result<String, String> {
-    let report = crate::remote_actions::report(app, why).await;
-    let key = crate::problem_reports::send_agent(app, &diag::scrub(&report)).await?;
+    let report = crate::remote_actions::report_for_team(app, why).await;
+    let key = crate::problem_reports::send_agent(app, &report).await?;
     Ok(report_id(&key))
 }
 
@@ -711,8 +710,8 @@ async fn report(
             reqwest::Method::POST,
             "/v1/bots/report",
             Some(&json!({
-                "title": title,
-                "what": what,
+                "title": diag::for_team(&title),
+                "what": diag::for_team(&what),
                 "work": work,
                 "hide": hide,
                 "report": sent.ok(),
@@ -852,6 +851,9 @@ fn send_on(app: &Arc<App>, mut event: Value) {
     if let Some(fields) = event.as_object_mut() {
         fields.insert("machine".to_owned(), json!(crate::accounts::machine_id()));
         fields.insert("computer".to_owned(), json!(app.machine));
+        if let Some(Value::String(text)) = fields.get_mut("text") {
+            *text = diag::for_team(text);
+        }
     }
     let app = Arc::clone(app);
     tokio::spawn(async move { tell(&app, &event).await });

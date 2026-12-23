@@ -85,7 +85,10 @@ pub struct MemoryNow {
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Headroom {
+    /// How long nobody has used this computer, for Edit's own waits alone: never written, sent or said.
+    #[serde(skip_serializing)]
     pub idle_seconds: u64,
+    #[serde(skip_serializing)]
     pub user_active: bool,
     pub load: Load,
     pub memory: MemoryNow,
@@ -301,11 +304,7 @@ pub fn decide(room: &Headroom, size: Size, memory_bytes: Option<u64>) -> Result<
     }
     if size == Size::Heavy {
         if room.idle_seconds < HEAVY_IDLE_SECONDS {
-            return Err(format!(
-                "in use (idle {} of {} minutes)",
-                room.idle_seconds / 60,
-                HEAVY_IDLE_SECONDS / 60
-            ));
+            return Err("Edit is in use".to_owned());
         }
         return Ok(());
     }
@@ -803,7 +802,7 @@ mod tests {
         assert_eq!(decide(&room, Size::Small, None), Ok(()));
         assert_eq!(
             decide(&room, Size::Heavy, None),
-            Err("in use (idle 0 of 15 minutes)".into())
+            Err("Edit is in use".into())
         );
         assert_eq!(
             decide(&room, Size::Small, Some(8 << 30)),

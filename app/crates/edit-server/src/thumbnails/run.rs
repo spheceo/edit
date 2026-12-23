@@ -2972,8 +2972,13 @@ async fn work(
             .clone()
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "Thumbnail".to_owned());
+        let asks = (ending.state == "done")
+            .then(|| crate::window::notices::question(&ending.text))
+            .flatten();
         let title = if ending.state != "done" {
             "Claude stopped on the thumbnail"
+        } else if asks.is_some() {
+            "Claude has a question"
         } else if ending.changed {
             "Thumbnail is ready"
         } else {
@@ -2982,7 +2987,10 @@ async fn work(
         app.platform.window.notify(crate::window::Notice {
             key: format!("thumbnail:{id}:{}", now()),
             title: title.to_owned(),
-            body: format!("{name}: {}", crate::ideas::run::notice_line(&ending.text)),
+            body: format!(
+                "{name}: {}",
+                asks.unwrap_or_else(|| crate::ideas::run::notice_line(&ending.text))
+            ),
             path: format!("/thumbnails/{id}"),
         });
     }

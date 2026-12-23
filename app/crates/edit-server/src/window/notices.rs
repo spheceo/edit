@@ -154,6 +154,101 @@ impl Window {
     }
 }
 
+/// What `text` (an agent's last words in a turn) asks the person: its questions in its own words, up to 600
+/// characters. Not one in code, a quote or a quoted line (a title, something said in the video), nor a list's when
+/// nothing around it says it's asking (ideas for titles are often questions).
+pub(crate) fn question(text: &str) -> Option<String> {
+    let mut fenced = false;
+    let mut asks: Vec<String> = Vec::new();
+    let mut listed: Vec<String> = Vec::new();
+    let mut asking = false;
+    for given in text.lines() {
+        let line = given.trim();
+        if line.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.starts_with(['>', '#', '|']) {
+            continue;
+        }
+        let item = line
+            .strip_prefix(['-', '*', '•'])
+            .filter(|rest| rest.starts_with(' '))
+            .or_else(|| {
+                let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+                (rest.len() < line.len())
+                    .then(|| rest.strip_prefix(['.', ')']))
+                    .flatten()
+                    .filter(|rest| rest.starts_with(' '))
+            });
+        let found = asked_in(item.unwrap_or(line));
+        if item.is_some() {
+            listed.extend(found);
+        } else {
+            let lower = line.to_lowercase();
+            asking |= [
+                "question",
+                "need to know",
+                "let me know",
+                "your call",
+                "need you to",
+                "to decide",
+            ]
+            .iter()
+            .any(|word| lower.contains(word));
+            asks.extend(found);
+        }
+    }
+    if asking {
+        asks.extend(listed);
+    }
+    let all = asks.join(" ");
+    if all.is_empty() {
+        return None;
+    }
+    Some(if all.chars().count() > 600 {
+        format!("{}…", all.chars().take(599).collect::<String>().trim_end())
+    } else {
+        all
+    })
+}
+
+/// The sentences of a line that end in a question mark outside quotes and code, as plain text.
+fn asked_in(line: &str) -> Vec<String> {
+    let plain = line.replace('*', "");
+    let mut out = Vec::new();
+    let mut sentence = String::new();
+    let (mut quoted, mut code) = (false, false);
+    let mut chars = plain.chars().peekable();
+    while let Some(one) = chars.next() {
+        sentence.push(one);
+        match one {
+            '`' => code = !code,
+            '"' if !code => quoted = !quoted,
+            '“' => quoted = true,
+            '”' => quoted = false,
+            '.' | '!' | '?' if !code && !quoted => {
+                let ends = chars
+                    .peek()
+                    .is_none_or(|next| next.is_whitespace() || *next == ')');
+                if ends {
+                    if one == '?' {
+                        out.push(
+                            sentence
+                                .trim()
+                                .trim_start_matches(['(', ')', ' '])
+                                .to_owned(),
+                        );
+                    }
+                    sentence.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// First nonempty line with Markdown links and emphasis reduced to plain text.
 pub(crate) fn line(text: &str) -> String {
     static LINKS: std::sync::LazyLock<Option<regex::Regex>> =
@@ -204,6 +299,31 @@ mod tests {
         assert_eq!(window.state.lock().badge, 0);
         assert!(!window.notify(notice("three")));
         assert!(shows("/p/case/notes", "/p/case"));
+    }
+
+    #[test]
+    fn an_agents_question_is_told_from_what_it_quotes() {
+        let asks = |text: &str| super::question(text);
+        assert_eq!(
+            asks("**Done.** The intro is 20 s shorter. Should I also cut the *second* interview?\n\nI kept the 911 call.").as_deref(),
+            Some("Should I also cut the second interview?")
+        );
+        assert_eq!(asks("Done. The title card says \"Who did it?\" now."), None);
+        assert_eq!(
+            asks("Ran `rg foo?` and\n```\nwhat?\n```\n> Why?\nAll good."),
+            None
+        );
+        assert_eq!(
+            asks("Three titles:\n- Why Did He Run?\n1. What Was In The Car?"),
+            None
+        );
+        assert_eq!(
+            asks("Two questions before I go on:\n1. Which county is it?\n2) Keep the blur?")
+                .as_deref(),
+            Some("Which county is it? Keep the blur?")
+        );
+        assert_eq!(asks("See https://x.test/a?b=1 for it."), None);
+        assert_eq!(asks(""), None);
     }
 
     #[test]

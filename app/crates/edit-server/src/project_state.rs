@@ -52,7 +52,7 @@ pub const UNANSWERED_NOTE: &str = "Laid out without it, the person not answered 
 /// Read routes answer from a snapshot this fresh (#175: `edit project` asked again and again).
 const SNAPSHOT: Duration = Duration::from_secs(2);
 /// How far back a project's last change still makes it worth a look for `edit status`.
-const RECENT_MS: u64 = 3 * 86_400_000;
+pub(crate) const RECENT_MS: u64 = 3 * 86_400_000;
 /// The edit notes' ids, as the team's own notes are told apart from a review's.
 const APP_PREFIX: &str = "app:";
 
@@ -524,6 +524,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
             "line": line,
             "queued": queued,
             "first": first,
+            "asks": app.agent.asks(id).map(|(asks, _)| asks),
         },
         "lock": lock_of(id, holders),
         "renders": renders_of(app, id),

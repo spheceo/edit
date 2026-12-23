@@ -745,7 +745,7 @@ fn work_of(path: &str) -> Option<String> {
 fn event_of_notice(notice: &Notice) -> Option<Value> {
     let work = work_of(&notice.path)?;
     let title = notice.title.to_lowercase();
-    let what = if title.contains("needs you") {
+    let what = if title.contains("needs you") || title.contains("has a question") {
         "needs_answer"
     } else if ["stopped", "failed", "couldn't", "didn't"]
         .iter()
@@ -1094,6 +1094,10 @@ mod tests {
                     .await
                     .unwrap()
                     .status()
+        for title in ["The agent has a question", "Claude has a question"] {
+            let asked = event_of_notice(&notice(title, "/p/p1")).unwrap();
+            assert_eq!(asked["what"], "needs_answer");
+        }
             }
         };
         assert_eq!(

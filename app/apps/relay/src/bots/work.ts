@@ -148,6 +148,17 @@ export async function conversation(ctx: Ctx, work: Work, seen: Seen): Promise<Sa
   return turns(doc(work, seen.row).chat);
 }
 
+/** An edit's review link, once it has one. */
+export async function reviewLink(ctx: Ctx, computer: Listed, work: Work): Promise<string | null> {
+  try {
+    const review = await ask(ctx, computer, "GET", `/api/projects/${work.id}/review`);
+    return text(review, "url") ?? text(inner(review, "review"), "url");
+  } catch (error) {
+    if (error instanceof Missing) return null;
+    throw error;
+  }
+}
+
 /** A route that answers a list on its own, or in a field. */
 async function askList(ctx: Ctx, computer: Listed, path: string): Promise<unknown> {
   const answer = await reach(ctx, computer, "GET", path);
@@ -165,7 +176,7 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
   const { computer, row } = seen;
   const base = { work: nameOf(work), computer: computer.name, link: linkOf(work, computer) };
   if (work.kind === "edit") {
-    const [jobs, said] = await Promise.all([ask(ctx, computer, "GET", "/api/host/jobs"), conversation(ctx, work, seen)]);
+    const [jobs, said, review] = await Promise.all([ask(ctx, computer, "GET", "/api/host/jobs"), conversation(ctx, work, seen), reviewLink(ctx, computer, work)]);
     const mine = rows(jobs.jobs).filter((job) => job.project === work.id && ["running", "waiting", "queued", "failed"].includes(text(job, "state") ?? ""));
     const agent = inner(row, "agent");
     const doing = [
@@ -179,10 +190,12 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
       .map((job) => ({ what: text(job, "kind"), state: text(job, "state"), why: text(job, "why") ?? text(job, "error") ?? text(job, "step"), retries_at: when(job.retry_at) }));
     const waiting = Array.isArray(row.waiting) ? row.waiting : [];
     const questions = rows(row.questions).map((one) => ({ id: one.id, asks: one.asks, answers: one.answers }));
+    // What the agent ended its turn with; gone once it's answered (its next turn starts).
+    const asks = agent?.running === true ? null : text(agent, "asks");
     const failed = problems.some((one) => one.state === "failed" && one.retries_at === null);
-    const state = agent?.paused === true ? "paused" : questions.length > 0 ? "needs_answer" : seen.running && agent?.running === true ? "working" : problems.some((one) => one.retries_at !== null) ? "retrying" : failed ? "failed" : seen.running || doing.length > 0 ? "working" : "idle";
+    const state = agent?.paused === true ? "paused" : questions.length > 0 || asks !== null ? "needs_answer" : seen.running && agent?.running === true ? "working" : problems.some((one) => one.retries_at !== null) ? "retrying" : failed ? "failed" : seen.running || doing.length > 0 ? "working" : "idle";
     const last = said.filter((one) => one.who === "agent").at(-1);
-    return { ...base, name: row.name, state, doing, queued_messages: agent?.queued ?? 0, problems, waiting_on: waiting, questions, last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
+    return { ...base, name: row.name, state, doing, queued_messages: agent?.queued ?? 0, problems, waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
   }
   if (work.kind === "script") {
     const said = await conversation(ctx, work, seen);

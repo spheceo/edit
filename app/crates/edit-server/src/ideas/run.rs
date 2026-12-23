@@ -2566,10 +2566,15 @@ fn tell(app: &App, id: &str, what: &str, ending: &Ending, named: Option<(String,
     let titled = named.as_ref().is_some_and(|(_, titled)| *titled);
     let name = named.map_or_else(|| "Idea".to_owned(), |(title, _)| title);
     let titles = what == "repackage" && ending.state == "done" && titled;
+    let asks = (ending.state == "done" && !titles)
+        .then(|| crate::window::notices::question(&ending.text))
+        .flatten();
     let title = if ending.state != "done" {
         "Claude stopped on the idea"
     } else if titles {
         "Titles are ready"
+    } else if asks.is_some() {
+        "Claude has a question"
     } else {
         "Claude answered"
     };
@@ -2579,7 +2584,10 @@ fn tell(app: &App, id: &str, what: &str, ending: &Ending, named: Option<(String,
         body: if titles {
             name
         } else {
-            format!("{name}: {}", notice_line(&ending.text))
+            format!(
+                "{name}: {}",
+                asks.unwrap_or_else(|| notice_line(&ending.text))
+            )
         },
         path: format!("/ideas/{id}"),
     });

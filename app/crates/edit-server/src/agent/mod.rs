@@ -36,7 +36,7 @@ pub mod slots;
 pub mod support;
 pub(crate) mod typed;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -254,6 +254,8 @@ struct State {
     ending: HashMap<String, Vec<oneshot::Sender<()>>>,
     /// Each project's message the person was last told about, and how it went.
     noticed: HashMap<String, String>,
+    /// What each project's agent asked at the end of its last turn, and when (`asks.json`).
+    asks: BTreeMap<String, (String, u64)>,
     /// Chats that go when their turn ends (`new_chat`).
     reset_after: HashSet<String>,
     next_generation: u64,
@@ -363,6 +365,9 @@ impl Agents {
                 .map(str::to_owned)
                 .collect();
         }
+        state.asks = read_json(&home.join("asks.json"))
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
         state.choice = read_json(&home.join("models.json"))
             .map(|value| ModelChoice::read(&value))
             .unwrap_or_default();
@@ -556,6 +561,36 @@ impl Agents {
         set.into_iter().collect()
     }
 
+    /// The chats whose turn runs now.
+    pub fn running_chats(&self) -> Vec<String> {
+        let state = self.state.lock();
+        state
+            .chats
+            .iter()
+            .filter(|(_, chat)| chat.running)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// What `project`'s agent asked the person at the end of its last turn, and when, until its next one starts.
+    pub fn asks(&self, project: &str) -> Option<(String, u64)> {
+        self.state.lock().asks.get(project).cloned()
+    }
+
+    /// Every project whose agent asked something since `since`, latest first.
+    pub fn all_asks(&self, since: u64) -> Vec<(String, String)> {
+        let state = self.state.lock();
+        let mut all: Vec<(&String, &(String, u64))> = state
+            .asks
+            .iter()
+            .filter(|(_, (_, at))| *at >= since)
+            .collect();
+        all.sort_by_key(|(_, (_, at))| std::cmp::Reverse(*at));
+        all.into_iter()
+            .map(|(project, (asks, _))| (project.clone(), asks.clone()))
+            .collect()
+    }
+
     /// Whether any agent turn runs, or one is about to (a queued message, a retry, a turn a restart cut short and
     /// listed still): updates and restarts wait for them.
     pub fn has_running_turns(&self, jobs: &jobs::Jobs) -> bool {
@@ -655,6 +690,23 @@ impl Agents {
             self.home.join("paused.json"),
             serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_owned()),
         );
+    }
+
+    /// What `project`'s agent asks now (`None`: nothing), kept across a restart.
+    fn set_asks(&self, state: &mut State, project: &str, asks: Option<String>) {
+        let changed = match asks {
+            Some(asks) => state
+                .asks
+                .insert(project.to_owned(), (asks.clone(), now_ms()))
+                .is_none_or(|(before, _)| before != asks),
+            None => state.asks.remove(project).is_some(),
+        };
+        if changed {
+            self.disk.write(
+                self.home.join("asks.json"),
+                serde_json::to_string(&state.asks).unwrap_or_else(|_| "{}".to_owned()),
+            );
+        }
     }
 
     fn save_used(&self, state: &State) {
@@ -1698,7 +1750,11 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
         chat.started = Some(Instant::now());
         chat.heard = Instant::now();
         chat.dropped = false;
-        chat.generation
+        let current = chat.generation;
+        if key == project_of(key) {
+            app.agent.set_asks(&mut state, key, None);
+        }
+        current
     };
     if turn.generation.is_none() && !turn.replay && !turn.text.starts_with("(Edit, ") {
         // Only the person's own message ends what their cancel said (#134).
@@ -3443,11 +3499,17 @@ fn settled(app: &Arc<App>, root: &str) {
                 .map(|one| one.text.clone())
                 .unwrap_or_default()
         };
+        let asks = if failed {
+            None
+        } else {
+            crate::window::notices::question(&said)
+        };
+        app.agent.set_asks(&mut state, root, asks.clone());
         if state.noticed.get(root) == Some(&outcome) {
             return;
         }
         state.noticed.insert(root.to_owned(), outcome.clone());
-        (outcome, failed, said)
+        (outcome, failed, said, asks)
     };
     let Some(live) = app.store.get(root) else {
         return;
@@ -3457,8 +3519,10 @@ fn settled(app: &Arc<App>, root: &str) {
     } else {
         live.project.name.clone()
     };
-    let (outcome, failed, said) = notice;
-    let body = if said.is_empty() {
+    let (outcome, failed, said, asks) = notice;
+    let body = if let Some(asks) = &asks {
+        format!("{name}: {asks}")
+    } else if said.is_empty() {
         name.clone()
     } else {
         format!("{name}: {}", notice_line(&said))
@@ -3467,6 +3531,8 @@ fn settled(app: &Arc<App>, root: &str) {
         key: format!("agent:{root}:{outcome}"),
         title: if failed {
             "The agent stopped"
+        } else if asks.is_some() {
+            "The agent has a question"
         } else {
             "Changes are done"
         }
@@ -3735,14 +3801,40 @@ pub async fn pause(app: &Arc<App>, key: &str) -> Result<(), String> {
 
 /// Resume a paused project: a new turn on the same conversation, told what it was doing.
 pub async fn resume(app: &Arc<App>, key: &str) -> Result<(), String> {
-    let root = project_of(key).to_owned();
-    {
-        let mut state = app.agent.state.lock();
-        if !state.paused.remove(&root) {
-            return Err("the agent isn't paused".to_owned());
+    if !unpause(app, project_of(key)) {
+        return Err("the agent isn't paused".to_owned());
+    }
+    carry_on_chat(app, key).await
+}
+
+/// The chats an update paused (update_paused.rs) carry on, but for a project a person resumed meanwhile: those that
+/// couldn't, and why.
+pub async fn carry_on(app: &Arc<App>, keys: &[String]) -> Vec<(String, String)> {
+    let projects: BTreeSet<&str> = keys.iter().map(|key| project_of(key)).collect();
+    let paused: BTreeSet<&str> = projects
+        .into_iter()
+        .filter(|project| unpause(app, project))
+        .collect();
+    let mut failed = Vec::new();
+    for key in keys.iter().filter(|key| paused.contains(project_of(key))) {
+        if let Err(error) = carry_on_chat(app, key).await {
+            failed.push((key.clone(), error));
         }
+    }
+    failed
+}
+
+/// False when `project` wasn't paused.
+fn unpause(app: &App, project: &str) -> bool {
+    let mut state = app.agent.state.lock();
+    let was = state.paused.remove(project);
+    if was {
         app.agent.save_paused(&state);
     }
+    was
+}
+
+async fn carry_on_chat(app: &Arc<App>, key: &str) -> Result<(), String> {
     ensure_loaded(app, key).await;
     let last = {
         let mut state = app.agent.state.lock();

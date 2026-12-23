@@ -588,12 +588,22 @@ fn completion(
         Ok((report, _)) if matches!(kind, "revise" | "link" | "review") => (done, report.as_str()),
         Ok(_) => (done, ""),
     };
+    let asks = matches!((outcome, kind), (Ok(_), "revise" | "link" | "review"))
+        .then(|| crate::window::notices::question(detail))
+        .flatten();
+    let heading = if asks.is_some() {
+        "Claude has a question"
+    } else {
+        heading
+    };
     let name = if title.is_empty() {
         "Untitled script"
     } else {
         title
     };
-    let body = if detail.trim().is_empty() {
+    let body = if let Some(asks) = asks {
+        format!("{name}: {asks}")
+    } else if detail.trim().is_empty() {
         name.to_owned()
     } else {
         format!("{name}: {}", crate::window::notices::line(detail))

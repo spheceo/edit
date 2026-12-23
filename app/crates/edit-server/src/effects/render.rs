@@ -906,7 +906,11 @@ async fn draw_turn(
 /// drawn: WebKit's came out without its grade on a Mac (#205), and with other colours. Maps with native Canvas2D
 /// shadows need it too; Edit's shared roof glow draws the same in both engines.
 /// Mac maps wait for a comparison through the Rust server.
+/// A canvas filtered through an SVG one (`ctx.filter = "url(#glow)"`) needs it too: WebKit draws nothing at all there.
 pub fn webkit_draws(dir: &Path, map: bool) -> bool {
+    if canvas_svg_filter(dir) {
+        return false;
+    }
     if map && !cfg!(target_os = "linux") {
         return false;
     }
@@ -933,6 +937,32 @@ pub fn webkit_draws(dir: &Path, map: bool) -> bool {
                             code.contains("shadowBlur")
                         }
                     })))
+    })
+}
+
+/// Whether a page's own code draws a canvas through an SVG filter. An element's (`el.style.filter`) is fine in WebKit.
+fn canvas_svg_filter(dir: &Path) -> bool {
+    super::files_in(dir).is_ok_and(|files| {
+        files.iter().any(|(name, size, _)| {
+            let lower = name.to_ascii_lowercase();
+            [".html", ".htm", ".js", ".mjs"]
+                .iter()
+                .any(|kind| lower.ends_with(kind))
+                && *size <= 2 << 20
+                && std::fs::read_to_string(dir.join(name)).is_ok_and(|code| {
+                    let mut parts = code.split(".filter");
+                    let mut before = parts.next().unwrap_or_default();
+                    parts.any(|after| {
+                        let of_element = std::mem::replace(&mut before, after).ends_with("style");
+                        !of_element
+                            && after
+                                .trim_start()
+                                .strip_prefix('=')
+                                .and_then(|value| value.trim_start().strip_prefix(['"', '\'', '`']))
+                                .is_some_and(|value| value.trim_start().starts_with("url("))
+                    })
+                })
+        })
     })
 }
 
@@ -1746,6 +1776,18 @@ mod tests {
         std::fs::write(dir.path().join("roof.js"), "ctx.shadowBlur = 90;").unwrap();
         assert!(!webkit_draws(dir.path(), true));
         std::fs::write(dir.path().join(ENTRY), r#"<script src="roof.js"></script>"#).unwrap();
+        assert!(webkit_draws(dir.path(), false));
+    }
+
+    #[test]
+    fn a_canvas_filtered_through_an_svg_draws_in_chrome() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = |code: &str| std::fs::write(dir.path().join(ENTRY), code).unwrap();
+        page("<script>wx.filter = \"url(#shadowf)\"; wx.drawImage(text, 0, 0);</script>");
+        assert!(!webkit_draws(dir.path(), false));
+        page("<script>wx.filter = `blur(${GLOW}px)`; rows.filter((row) => row);</script>");
+        assert!(webkit_draws(dir.path(), false));
+        page("<script>title.style.filter = 'url(#shadowf)';</script>");
         assert!(webkit_draws(dir.path(), false));
     }
 

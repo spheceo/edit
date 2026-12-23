@@ -398,6 +398,16 @@ fn angle(os: &str, wsl: bool, vulkan: Option<bool>) -> Vec<String> {
     vec![format!("--use-angle={backend}")]
 }
 
+/// The switch that has Chrome draw WebGL on the CPU when it isn't on the card (its slots all taken by an export, or no
+/// Vulkan): Chrome stopped falling back to that by itself, and every map then failed with "WebGL didn't start".
+/// Only Edit's own effect pages are opened in it.
+fn software(os: &str) -> Vec<String> {
+    if os == "macos" {
+        return Vec::new();
+    }
+    vec!["--enable-unsafe-swiftshader".to_owned()]
+}
+
 /// Linux outside WSL: whether headless Chrome draws WebGL on Vulkan here, asked once before a Chrome on the card
 /// starts; where it can't, Chrome draws on the CPU (SwiftShader), slower but drawn.
 fn gpu_checked(browsers: &Browsers, binary: &Path) {
@@ -604,9 +614,16 @@ pub fn open(
     if !is_shell(&binary) {
         argv.push("--headless=new".into());
     }
-    if gpu {
-        argv.extend(gpu_switches(browsers));
-    }
+    let backend = if gpu {
+        gpu_switches(browsers)
+    } else {
+        Vec::new()
+    };
+    argv.extend(if backend.is_empty() {
+        software(std::env::consts::OS)
+    } else {
+        backend
+    });
     argv.extend(
         [
             "--no-first-run",
@@ -937,6 +954,9 @@ fn webgl_probe_uses_the_title_and_selects_the_machines_backend() {
     assert!(angle("linux", false, Some(false)).is_empty());
     assert_eq!(angle("linux", true, Some(false)), ["--use-angle=gl-egl"]);
     assert_eq!(angle("macos", false, None), ["--use-angle=metal"]);
+    // Off the card, WebGL is drawn on the CPU only when it's asked for.
+    assert_eq!(software("linux"), ["--enable-unsafe-swiftshader"]);
+    assert!(software("macos").is_empty());
 }
 
 #[test]

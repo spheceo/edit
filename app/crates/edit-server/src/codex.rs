@@ -3,13 +3,14 @@
 //! one app server process, initializes, starts or resumes the chat's Codex thread, and starts a turn on
 //! `gpt-6.3-astra` at low reasoning. Edit's remote MCP server is configured as the `edit` MCP server in the thread's
 //! config (its bearer token passed through `EDIT_CODEX_TOKEN`), with the project's effects folder as the working
-//! directory and Codex's sandbox held to it.
+//! directory. The turn's commands read only the project's files and write only its effects (codex/confine.rs).
 //!
 //! The app server's notifications are translated into the Claude Code stream-json messages the chat already knows
 //! (`follow::on_message`): agent message deltas → text blocks, reasoning items → thinking, MCP/shell/file tool items →
 //! tool use + result, token usage → summed tokens, and `turn/completed` → a result. A stored chat's thread is Codex's
 //! thread id, resumed with `thread/resume`. Stopping interrupts the turn (`turn/interrupt`) and kills the process group.
 
+pub(crate) mod confine;
 pub(crate) mod media;
 
 use std::collections::HashMap;
@@ -184,6 +185,8 @@ pub struct Options {
     pub images: Vec<PathBuf>,
     /// The reasoning effort (`low`).
     pub effort: String,
+    /// What the turn's commands may read. `None`: it has no shell.
+    pub files: Option<confine::Files>,
 }
 
 impl Options {
@@ -205,6 +208,7 @@ impl Options {
             token: token.map(str::to_owned),
             images: Vec::new(),
             effort: EFFORT.to_owned(),
+            files: None,
         }
     }
 }
@@ -422,35 +426,8 @@ impl Session {
             let thread = self.request("thread/start", params).await?;
             media::validate(&thread)?;
             thread
-        } else if let Some(resume) = &self.options.resume {
-            self.request(
-                "thread/resume",
-                json!({
-                    "threadId": resume,
-                    "model": self.options.model,
-                    "cwd": self.options.cwd,
-                    "approvalPolicy": "on-request",
-                    "sandbox": "workspace-write",
-                    "config": config,
-                    "baseInstructions": self.options.instructions,
-                    "excludeTurns": true,
-                }),
-            )
-            .await?
         } else {
-            self.request(
-                "thread/start",
-                json!({
-                    "model": self.options.model,
-                    "cwd": self.options.cwd,
-                    "approvalPolicy": "on-request",
-                    "sandbox": "workspace-write",
-                    "config": config,
-                    "baseInstructions": self.options.instructions,
-                    "ephemeral": false,
-                }),
-            )
-            .await?
+            self.open_confined(&config).await?
         };
         let thread_id = thread
             .get("thread")
@@ -489,6 +466,84 @@ impl Session {
             *self.turn_id.lock() = Some(turn.to_owned());
         }
         Ok(())
+    }
+
+    /// The chat's thread, started or resumed so its commands reach only the turn's files (confine.rs): else with no
+    /// shell, and not at all when Codex can have neither.
+    async fn open_confined(&self, config: &Value) -> Result<Value, String> {
+        let resuming = self.options.resume.is_some();
+        let profiles = self
+            .request("permissionProfile/list", json!({"cwd": self.options.cwd}))
+            .await;
+        if let (Some(files), Ok(_)) = (&self.options.files, &profiles) {
+            let (pid, binary) = (self.pid, self.options.binary.clone());
+            let programs = tokio::task::spawn_blocking(move || confine::programs(pid, &binary))
+                .await
+                .unwrap_or_default();
+            let profile = confine::Profile::new(config, files, &programs);
+            match self
+                .open(profile.config(), None, &self.options.instructions)
+                .await
+            {
+                Ok(thread) if profile.holds(&thread) => return Ok(thread),
+                // A thread that's open keeps what it was opened with.
+                Ok(_) if resuming => return Err(confine::UPDATE.to_owned()),
+                Ok(_) => diag::warn("agent", "Codex didn't take the turn's permissions"),
+                Err(why) => diag::warn(
+                    "agent",
+                    &format!(
+                        "Codex refused the turn's permissions: {}",
+                        diag::gist(&why, 300)
+                    ),
+                ),
+            }
+        }
+        let features = self
+            .request("experimentalFeature/list", json!({"limit": 1000}))
+            .await
+            .unwrap_or_default();
+        if !confine::can_go_without(&features) {
+            return Err(confine::UPDATE.to_owned());
+        }
+        let instructions = format!("{}{}", self.options.instructions, confine::NO_SHELL);
+        self.open(
+            &confine::without_shell(config),
+            Some("workspace-write"),
+            &instructions,
+        )
+        .await
+    }
+
+    /// Starts the turn's thread, or resumes the chat's.
+    async fn open(
+        &self,
+        config: &Value,
+        sandbox: Option<&str>,
+        instructions: &str,
+    ) -> Result<Value, String> {
+        let mut params = json!({
+            "model": self.options.model,
+            "cwd": self.options.cwd,
+            "approvalPolicy": "on-request",
+            "config": config,
+            "baseInstructions": instructions,
+        });
+        let method = if let Some(fields) = params.as_object_mut() {
+            if let Some(sandbox) = sandbox {
+                fields.insert("sandbox".into(), json!(sandbox));
+            }
+            if let Some(resume) = &self.options.resume {
+                fields.insert("threadId".into(), json!(resume));
+                fields.insert("excludeTurns".into(), json!(true));
+                "thread/resume"
+            } else {
+                fields.insert("ephemeral".into(), json!(false));
+                "thread/start"
+            }
+        } else {
+            "thread/start"
+        };
+        self.request(method, params).await
     }
 
     /// The next Claude-like stream message, or `None` once the run ended and its result was delivered.

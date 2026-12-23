@@ -8,11 +8,12 @@
 //! works on, add-on gating, media swapped for what replaced it, pictures kept as files, long tools run once). The
 //! tools themselves are `tools`; the per-token servers of script mode, Ideas and Thumbnails are `scoped`.
 //!
-//! Guest-driven turns are limited by review_guard. Footage looks bring a cloud-only project here
-//! through the same read-only fetch as the editor before they start drawing.
+//! Guest-driven turns are limited by review_guard, and the files Edit's agents name by path by path_guard. Footage
+//! looks bring a cloud-only project here through the same read-only fetch as the editor before they start drawing.
 
 pub mod instructions;
 mod look_wait;
+pub(crate) mod path_guard;
 pub mod registry;
 mod review_guard;
 pub mod scoped;

@@ -312,9 +312,8 @@ async fn house_line(call: &Call, name: &str) -> Result<String, String> {
             return Ok(String::new());
         };
         let folder = effects::folder(&app.store, &project, &name)?;
-        let code = [effects::ENTRY, effects::FAST_ENTRY]
-            .into_iter()
-            .find_map(|path| std::fs::read_to_string(folder.join(path)).ok())
+        let code = std::fs::read_to_string(folder.join(effects::ENTRY))
+            .or_else(|_| effects::fast_scene(&folder))
             .unwrap_or_default();
         Ok(crate::house_pass::effect_line(&live.project, &code))
     })

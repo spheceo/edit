@@ -743,7 +743,7 @@ fn run_batch(
                     cloud_key: None,
                     rev: None,
                     language: None,
-                    rest: Map::new(),
+                    rest: exports::managed::marked_saved(),
                 },
             );
             held.batch.lock().outputs.push(shown);

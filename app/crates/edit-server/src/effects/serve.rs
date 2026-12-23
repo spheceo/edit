@@ -374,7 +374,7 @@ pub async fn file(
     // A fast effect's page, made from its scene (no page of its own).
     if let [only] = parts {
         if only == super::ENTRY && !own {
-            if let Ok(scene) = std::fs::read_to_string(dir.join(super::FAST_ENTRY)) {
+            if let Ok(scene) = super::fast_scene(&dir) {
                 let response = (
                     [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
                     with_runtime(&fast_page(&scene), ""),

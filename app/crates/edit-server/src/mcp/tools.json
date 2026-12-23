@@ -847,7 +847,7 @@
     "name": "set_keyframes"
   },
   {
-    "description": "Import media files by absolute path. place=true also appends them to the end of the timeline.",
+    "description": "Import media files by path: this project's own files, and any file or folder whose path the person gave you in this chat (~ works). For anything else, ask them to drop the file into the chat or to send its full path. place=true also appends them to the end of the timeline.",
     "inputSchema": {
       "properties": {
         "paths": {
@@ -1000,7 +1000,7 @@
     "name": "media_masks"
   },
   {
-    "description": "Look through a media file (the whole source, not just what's on the timeline) or an exported video on disk via path (no import needed): evenly spaced frames between start and end (seconds of the file) in one grid image. Each frame is labelled with its number and its time in the file, a ruler over each row. For finding B-roll moments that show what a cut-in says, or inspecting an export without importing it into the project. Single moments in several files: one batch of them, not a call each. To study a reference frame by frame (a graphic or move the person wants you to learn from): every_frame shows each of the file's frames between start and end, count to a sheet, sheet after sheet (at most 120 frames a look: carry on from where it says); times shows the moments you name; detail \"full\" shows each frame as a picture of its own, as the file has it, to read every small element (at most 8 a look). Take the time it takes: all of the moments the person points to, every frame, and full size where small text or detail matters. zoom crops the frames to one region at the file's own pixels (the moments in times, or every_frame from start to end, at most 24).",
+    "description": "Look through a media file (the whole source, not just what's on the timeline) or a file on disk via path (no import needed: an export of this project, or a file the person gave the path of): evenly spaced frames between start and end (seconds of the file) in one grid image. Each frame is labelled with its number and its time in the file, a ruler over each row. For finding B-roll moments that show what a cut-in says, or inspecting an export without importing it into the project. Single moments in several files: one batch of them, not a call each. To study a reference frame by frame (a graphic or move the person wants you to learn from): every_frame shows each of the file's frames between start and end, count to a sheet, sheet after sheet (at most 120 frames a look: carry on from where it says); times shows the moments you name; detail \"full\" shows each frame as a picture of its own, as the file has it, to read every small element (at most 8 a look). Take the time it takes: all of the moments the person points to, every frame, and full size where small text or detail matters. zoom crops the frames to one region at the file's own pixels (the moments in times, or every_frame from start to end, at most 24).",
     "inputSchema": {
       "properties": {
         "columns": {
@@ -1019,7 +1019,7 @@
           "type": "string"
         },
         "path": {
-          "description": "Optional: a local video or image path on disk (such as an exported video) to inspect directly without importing it into the project.",
+          "description": "Optional: a local video or image to inspect directly without importing it into the project: an export of this project, or a file whose path (or whose folder's) the person gave you in this chat. For anything else, ask them to drop it into the chat or to send its full path.",
           "type": "string"
         },
         "project_id": {

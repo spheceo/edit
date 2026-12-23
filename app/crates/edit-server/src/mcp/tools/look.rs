@@ -20,6 +20,7 @@ use serde_json::Value;
 use super::common::{blocking, fixed, floor, live};
 use crate::effects::look::MediaFrames;
 use crate::mcp::look_wait::{until, Footage, LOOK_WAIT};
+use crate::mcp::path_guard::{self, Want};
 use crate::mcp::registry::{image, int_of, text, Answer, Content, ToolCall};
 use crate::store::Live;
 use crate::App;
@@ -657,7 +658,18 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
         .filter(|path| !path.is_empty())
     {
         Some(path) => {
-            let file = crate::files::expand_home(path);
+            // Edit's own agents only look at what path_guard lets them read, at its real place.
+            let file = if call.caller.in_app {
+                until(
+                    &call.app,
+                    deadline,
+                    &[Footage::for_path(&crate::files::expand_home(path))],
+                    path_guard::allowed(&call.app, &call.project, path, Want::Read),
+                )
+                .await?
+            } else {
+                crate::files::expand_home(path)
+            };
             let footage = [Footage::for_path(&file)];
             let probed = until(&call.app, deadline, &footage, async {
                 if !crate::drives::present(&file)

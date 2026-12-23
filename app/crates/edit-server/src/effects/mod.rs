@@ -230,14 +230,51 @@ pub fn root(store: &Store, project: &str) -> PathBuf {
     store.uploads_dir(project).join("effects")
 }
 
-/// One effect's folder; a name that isn't lower-case letters, digits and hyphens is refused.
+/// One effect's folder; a name that isn't lower-case letters, digits and hyphens is refused, and so is a link in its
+/// place: an agent can make one, and what it led to would be read as the effect's own files.
 pub fn folder(store: &Store, project: &str, name: &str) -> Result<PathBuf, String> {
     if !valid_name(name) {
         return Err(format!(
             "an effect's name is lower-case letters, digits and hyphens (its folder's name): \"{name}\" isn't"
         ));
     }
-    Ok(root(store, project).join(name))
+    let dir = root(store, project).join(name);
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(format!(
+            "{name} is a link to another folder, not an effect: write its files in a folder of its own"
+        ));
+    }
+    Ok(dir)
+}
+
+/// Takes out every link under `dir` (a real path) that leads out of it. Nothing a link out of an effect leads to is
+/// ever served or drawn; left there, another agent's file tools could follow one that Codex's shell made.
+pub(crate) fn drop_links_out(dir: &Path) {
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(folder) = left.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => {
+                    if !std::fs::canonicalize(&path).is_ok_and(|real| real.starts_with(dir)) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+                Ok(kind) if kind.is_dir() => left.push(path),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A fast effect's scene, the text of `dir`'s `FAST_ENTRY`, when the file itself is in the folder: a link out of it
+/// isn't followed.
+pub(crate) fn fast_scene(dir: &Path) -> std::io::Result<String> {
+    let real = std::fs::canonicalize(dir.join(FAST_ENTRY))?;
+    if !real.starts_with(std::fs::canonicalize(dir)?) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    std::fs::read_to_string(real)
 }
 
 /// The size an effect is drawn at, and its frames a second: the project's.
@@ -784,6 +821,7 @@ impl Effects {
         };
         let mut names: Vec<String> = entries
             .flatten()
+            .filter(|entry| !entry.file_type().is_ok_and(|kind| kind.is_symlink()))
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| valid_name(name))
             .collect();
@@ -1147,6 +1185,45 @@ mod tests {
     fn the_renderer_key_is_the_bun_servers() {
         assert_eq!(RENDERER.as_str(), "c5cddc666fd4");
         assert!(ANIMATION.starts_with("A CSS animation"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_an_effect_is_never_read_as_its_own() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let app = crate::App::open(&crate::Config::new(home.path())).unwrap();
+        let store = &app.store;
+        let outside = home.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(FAST_ENTRY), "secret").unwrap();
+        let own = folder(store, "p1", "title").unwrap();
+        std::fs::create_dir_all(own.join("parts")).unwrap();
+        std::fs::write(own.join(FAST_ENTRY), "scene").unwrap();
+        assert_eq!(fast_scene(&own).unwrap(), "scene");
+
+        // The scene a link, and a whole effect a link.
+        let linked = folder(store, "p1", "linked").unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        symlink(outside.join(FAST_ENTRY), linked.join(FAST_ENTRY)).unwrap();
+        assert!(fast_scene(&linked).is_err());
+        symlink(&outside, root(store, "p1").join("whole")).unwrap();
+        assert!(folder(store, "p1", "whole")
+            .unwrap_err()
+            .contains("is a link"));
+
+        // Links out go before an agent's turn; the rest, and what they led to, stay.
+        symlink(outside.join("gone"), own.join("parts/dangling")).unwrap();
+        symlink(own.join(FAST_ENTRY), own.join("parts/inside")).unwrap();
+        drop_links_out(&root(store, "p1").canonicalize().unwrap());
+        assert!(!linked.join(FAST_ENTRY).exists());
+        assert!(std::fs::symlink_metadata(own.join("parts/dangling")).is_err());
+        assert!(std::fs::symlink_metadata(root(store, "p1").join("whole")).is_err());
+        assert!(own.join("parts/inside").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join(FAST_ENTRY)).unwrap(),
+            "secret"
+        );
     }
 
     #[test]

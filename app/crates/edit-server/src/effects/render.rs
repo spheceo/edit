@@ -1118,10 +1118,7 @@ fn draw(
         return Ok(Some(out));
     }
     let started = Instant::now();
-    if let (Ok(scene), false) = (
-        std::fs::read_to_string(dir.join(FAST_ENTRY)),
-        dir.join(ENTRY).exists(),
-    ) {
+    if let (Ok(scene), false) = (super::fast_scene(&dir), dir.join(ENTRY).exists()) {
         *render.engine.lock() = "Edit's compositor";
         let effect = fast_effect(&scene, frame)?;
         render.frames.store(effect.frames(), Ordering::Release);

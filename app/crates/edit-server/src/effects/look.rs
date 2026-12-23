@@ -643,7 +643,7 @@ pub fn draw_frames(
     sweep_drawn(app, project, name, &key);
     std::fs::create_dir_all(&out).map_err(|error| error.to_string())?;
     // A fast effect: Edit's compositor draws its frames, no browser at all.
-    if let Ok(scene) = std::fs::read_to_string(dir.join(FAST_ENTRY)) {
+    if let Ok(scene) = super::fast_scene(&dir) {
         if !dir.join(ENTRY).exists() {
             for (index, path) in super::render::fast_frames(&scene, frame, &wanted, &out)? {
                 files.push((index, path));
@@ -845,7 +845,7 @@ pub fn clear_still(app: &App, project: &str, name: &str) -> Result<PathBuf, Stri
 /// Adding one that's there already takes its length again from the page.
 pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f64), String> {
     let dir = folder(&app.store, project, name)?;
-    let (duration, typing) = match std::fs::read_to_string(dir.join(FAST_ENTRY)) {
+    let (duration, typing) = match super::fast_scene(&dir) {
         Ok(scene) if !dir.join(ENTRY).exists() => {
             let effect = edit_engine::fast_effect::FastEffect::parse(&scene).map_err(|error| {
                 format!("{name} isn't ready for the timeline: its {FAST_ENTRY}: {error}")

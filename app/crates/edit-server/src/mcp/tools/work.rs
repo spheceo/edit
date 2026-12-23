@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::common::{fixed, live};
 use crate::jobs::{chunk_progress, key_of};
+use crate::mcp::path_guard::{self, normalize, Want};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::App;
 
@@ -44,6 +45,13 @@ pub async fn export(call: ToolCall) -> Answer {
         Some(given) => folder.join(given),
     };
     let resolved = normalize(&path);
+    if call.caller.in_app {
+        // Edit's own agents write in the exports folders themselves, never through a link, and over nothing but this
+        // project's own exports: asked of the file it becomes (a name without its format's extension gets it).
+        let file = edit_engine::export::with_extension(&resolved, options.format);
+        let file = file.to_string_lossy();
+        path_guard::allowed(&call.app, &call.project, &file, Want::Write).await?;
+    }
     let inside =
         |dir: &std::path::Path| resolved.starts_with(normalize(dir)) && resolved != normalize(dir);
     if !inside(&folder) && !inside(&home.join("exports")) {
@@ -87,21 +95,6 @@ pub async fn export(call: ToolCall) -> Answer {
         None => {}
     }
     Ok(text(said))
-}
-
-/// A path with `.` and `..` taken out (path.resolve without touching the disk).
-fn normalize(path: &std::path::Path) -> std::path::PathBuf {
-    let mut out = std::path::PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// The project's export under way, in words.

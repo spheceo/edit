@@ -7,6 +7,7 @@
 //! sound that plays only a silent stretch of its file named (checks/sounds.rs).
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use edit_core::{
     Clip, ClipContent, Keyframe, Marker, MediaKind, Project, ScriptBlock, TimelineMarker, TrackKind,
@@ -20,8 +21,10 @@ use super::project::{
     close_gaps, free_track, gap_on_track, gaps_of, linked_with, merge_clip, play_key, runs_out,
     tidy_tracks, touches_people, track_above,
 };
+use crate::mcp::path_guard::{self, Want};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
+use crate::media::{is_image_path, is_media_path};
 use crate::people;
 
 /// How much of a project get_project sends at once (characters).
@@ -836,17 +839,38 @@ pub async fn set_keyframes(call: ToolCall) -> Answer {
     )))
 }
 
-/// Files brought into the project (placed at the end when asked).
+/// Files brought into the project (placed at the end when asked). Edit's own agents only bring in what path_guard
+/// lets them read.
 pub async fn import_media(call: ToolCall) -> Answer {
-    let paths = strings(call.args.get("paths"), "")?;
+    let mut paths = strings(call.args.get("paths"), "")?;
     let place = call.flag("place").unwrap_or(false);
+    let mut refused = Vec::new();
+    if call.caller.in_app {
+        let checked = path_guard::allowed_each(&call.app, &call.project, paths, Want::Read).await;
+        paths = Vec::new();
+        for one in checked {
+            match one {
+                Ok(path) => paths.push(path.to_string_lossy().into_owned()),
+                Err(why) => refused.push(why),
+            }
+        }
+        if paths.is_empty() && !refused.is_empty() {
+            return Err(refused.join("; ").into());
+        }
+    }
     let tool = call.clone();
-    let imported = blocking(move || {
+    let mut imported = blocking(move || {
+        let paths = if tool.caller.in_app {
+            out_of_effects(&tool, paths)?
+        } else {
+            paths
+        };
         crate::changes::as_call(&tool.tool, &tool.caller.key, || {
             crate::import::import_paths(&tool.app, &tool.project, &paths, place, crate::mcp::ORIGIN)
         })
     })
     .await?;
+    imported.errors.splice(0..0, refused);
     Ok(text(format!(
         "imported media {:?}{}",
         imported.added,
@@ -856,6 +880,32 @@ pub async fn import_media(call: ToolCall) -> Answer {
             format!("; errors: {:?}", imported.errors)
         }
     )))
+}
+
+/// Pictures, footage and sound in the effects folder copied beside the project's media first: an agent can put a link
+/// where a file was there, and media is read by its path long after it's imported.
+fn out_of_effects(call: &ToolCall, paths: Vec<String>) -> Result<Vec<String>, String> {
+    let store = &call.app.store;
+    let Ok(effects) = path_guard::real(&crate::effects::root(store, &call.project)) else {
+        return Ok(paths);
+    };
+    let dir = store.uploads_dir(&call.project).join("from-effects");
+    paths
+        .into_iter()
+        .map(|given| {
+            let path = Path::new(&given);
+            if !path.starts_with(&effects) || !(is_media_path(path) || is_image_path(path)) {
+                return Ok(given);
+            }
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            crate::uploads::keep_file(&dir, path, &name, false)
+                .map(|kept| kept.to_string_lossy().into_owned())
+                .map_err(|error| format!("{name} couldn't be kept: {error}"))
+        })
+        .collect()
 }
 
 /// Media no clip plays taken out of the project.

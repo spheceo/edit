@@ -183,6 +183,7 @@ async fn send(
     Path(id): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
+    let here = sent_here(&request);
     let body = Body::read(request).await?;
     let text = body.required_string("text")?;
     let attachments = body.string("attachments")?;
@@ -205,6 +206,7 @@ async fn send(
         effort,
         model,
         playhead,
+        here,
     };
     let Some(send_id) = send_id else {
         return take_message(&app, &id, given, None)
@@ -244,12 +246,39 @@ async fn send(
         .map(|taken| Json(taken).into_response())
 }
 
+/// Whether a request was made on this computer, by Edit's own page or command: not one the tunnel let in (a person
+/// elsewhere, an admin, a bot), nor one passed on to the loopback port or addressed to this computer by a network name.
+fn sent_here(request: &Request) -> bool {
+    const PASSED_ON: [&str; 6] = [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "tailscale-user-login",
+    ];
+    let extensions = request.extensions();
+    let headers = request.headers();
+    extensions.get::<crate::tunnel::ThroughDoor>().is_none()
+        && extensions.get::<crate::tunnel::Caller>().is_none()
+        && !PASSED_ON.iter().any(|name| headers.contains_key(*name))
+        && headers
+            .get(axum::http::header::HOST)
+            .and_then(|host| host.to_str().ok())
+            .and_then(crate::http::host::authority)
+            .is_some_and(|(host, _)| {
+                matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+                    || host.ends_with(".localhost")
+            })
+}
+
 struct Given {
     said: String,
     attachments: Option<String>,
     effort: Option<String>,
     model: Option<String>,
     playhead: Option<String>,
+    here: bool,
 }
 
 fn taken_json(queued: Option<Value>) -> Value {
@@ -290,6 +319,7 @@ async fn take_message(
         attached,
         playhead,
         send_id,
+        given.here,
     )
     .await
     .map_err(failed)?;

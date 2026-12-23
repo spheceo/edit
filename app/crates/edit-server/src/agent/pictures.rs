@@ -406,6 +406,25 @@ pub async fn fetch_picture(
     Some(dest)
 }
 
+/// Where a picture an answer names may be: the project's own media, what its tools showed the agent, and its finished
+/// exports. It goes to the cloud with the chat, so nothing else on this computer counts.
+fn shown_from(app: &App, project: &str) -> Vec<PathBuf> {
+    let mut roots = vec![
+        app.store.uploads_dir(project),
+        app.store
+            .cache_dir()
+            .join(crate::mcp::TOOL_PICTURES)
+            .join(project),
+    ];
+    roots.extend(
+        app.exports
+            .list(app.store.home(), project)
+            .into_iter()
+            .map(|(record, _)| PathBuf::from(record.path)),
+    );
+    roots
+}
+
 /// The pictures in a finished answer made addresses the page loads.
 pub async fn show(app: &Arc<App>, key: &str, id: &str) {
     let text = {
@@ -422,14 +441,10 @@ pub async fn show(app: &Arc<App>, key: &str, id: &str) {
     // A sub-agent's chat shows its project's pictures, at its project's address.
     let owner = super::project_of(key).to_owned();
     let folder = app.store.uploads_dir(&owner).join(CHAT_PICTURES);
-    let roots = vec![
-        app.store.uploads_dir(&owner),
-        app.store.cache_dir(),
-        crate::export_folder::exports_dir(app.store.home()),
-        std::env::temp_dir(),
-    ];
     let (project, picture_folder) = (owner.clone(), folder.clone());
+    let from = Arc::clone(app);
     let placed = tokio::task::spawn_blocking(move || {
+        let roots = shown_from(&from, &project);
         let mut kept = Vec::new();
         let text = inline_pictures(&text, |source| {
             let (address, file) = chat_picture_address(&project, &picture_folder, source, &roots)?;
@@ -616,6 +631,52 @@ mod tests {
         assert!(out.contains("`![no](/x.png)`"));
         assert!(out.contains("![no](/y.png)"));
         assert!(out.contains("![gone](unavailable:z.png)"));
+    }
+
+    #[test]
+    fn a_picture_shown_is_the_projects_own() {
+        let home = tempfile::tempdir().unwrap();
+        let app = crate::App::open(&crate::Config::new(home.path())).unwrap();
+        let cache = app.store.cache_dir();
+        let tools = cache.join(crate::mcp::TOOL_PICTURES);
+        let export = home.path().join("exports/still.png");
+        let own = [
+            tools.join("p1/a.png"),
+            app.store.uploads_dir("p1").join("a.png"),
+            export.clone(),
+        ];
+        let temp = tempfile::NamedTempFile::with_suffix(".png").unwrap();
+        let others = [
+            tools.join("p2/a.png"),
+            cache.join("thumbnails/a.png"),
+            app.store.uploads_dir("p2").join("a.png"),
+            home.path().join("exports/theirs.png"),
+        ];
+        for file in own.iter().chain(&others) {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"made up").unwrap();
+        }
+        let record = serde_json::json!({ "path": export, "name": "still.png", "finished_ms": 1, "seconds": 0.0, "bytes": 7, "frames": 1, "format": "png" });
+        std::fs::write(
+            home.path().join("exports.json"),
+            serde_json::json!({ "p1": [record] }).to_string(),
+        )
+        .unwrap();
+        let roots = shown_from(&app, "p1");
+        for file in &own {
+            assert!(
+                picture_file(file.to_str().unwrap(), &roots).is_some(),
+                "{}",
+                file.display()
+            );
+        }
+        for file in others.iter().map(PathBuf::as_path).chain([temp.path()]) {
+            assert!(
+                picture_file(file.to_str().unwrap(), &roots).is_none(),
+                "{}",
+                file.display()
+            );
+        }
     }
 
     #[test]

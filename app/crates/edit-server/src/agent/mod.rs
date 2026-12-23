@@ -16,6 +16,9 @@
 //! the team's cloud (chat_sync.rs); every change is an `agent` event on `/api/ws` (`entry`, `delta`, `status`,
 //! `model`, `queue`, `thinking`, `reset`, `claude`).
 //!
+//! The files a person names in a message sent on this computer are kept apart from the chat (typed.rs), as that's what
+//! lets the agent open them (mcp/path_guard.rs).
+//!
 //! Review fixes and their automatic follow-ups use tighter tool, call and spending limits (review_guard).
 
 pub mod chat;
@@ -31,6 +34,7 @@ pub mod plan_use;
 pub mod sessions;
 pub mod slots;
 pub mod support;
+pub(crate) mod typed;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -301,6 +305,8 @@ pub struct Agents {
     pub limit: plan::Limit,
     pub support: support::Support,
     disk: disk::Writer,
+    /// The files and projects the person named here (typed.rs).
+    typed: typed::Typed,
 }
 
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
@@ -365,6 +371,7 @@ impl Agents {
             .unwrap_or_default();
         Self {
             support: support::Support::open(home),
+            typed: typed::Typed::open(&dir),
             home: home.to_path_buf(),
             dir,
             state: Mutex::new(state),
@@ -922,6 +929,7 @@ pub fn reset(app: &Arc<App>, key: &str) {
         .chats
         .insert(key.to_owned(), Chat::default());
     app.agent.disk.remove(app.store.chat_path(key));
+    app.agent.typed.forget(&app.agent.disk, key);
     emit(app, vec![agent_event(key, "reset", json!({}))]);
 }
 
@@ -1545,7 +1553,8 @@ pub async fn send(
     .map(|_| ())
 }
 
-/// The person's message from the chat: sent now, or queued (and returned) while a turn runs.
+/// The person's message from the chat: sent now, or queued (and returned) while a turn runs. `here`: they sent it on
+/// this computer, so the files it names are theirs to open (typed.rs).
 #[allow(clippy::too_many_arguments)]
 pub async fn message(
     app: &Arc<App>,
@@ -1557,6 +1566,7 @@ pub async fn message(
     attached: Vec<Attached>,
     playhead: Option<f64>,
     send_id: Option<String>,
+    here: bool,
 ) -> Result<Option<Queued>, String> {
     let item = Queued {
         id: new_id("queued"),
@@ -1568,6 +1578,9 @@ pub async fn message(
         effort: effort.clone(),
         send_id,
     };
+    if here && key == project_of(key) {
+        typed::note(app, key, &item).await;
+    }
     send_turn(
         app,
         key,
@@ -1750,13 +1763,19 @@ fn still_on(app: &App, key: &str, generation: u64) -> bool {
     chat.generation == generation && chat.running && !chat.halted && !chat.dropped
 }
 
-/// The project's effects folder, made and watched, by the name the disk gives it.
+/// The project's effects folder, made and watched, by the name the disk gives it, with no link left leading out of it.
 async fn workshop(app: &Arc<App>, project: &str) -> PathBuf {
     let dir = crate::effects::root(&app.store, project);
     let made = dir.clone();
     let real = tokio::task::spawn_blocking(move || {
         let _ = std::fs::create_dir_all(&made);
-        std::fs::canonicalize(&made).unwrap_or(made)
+        match std::fs::canonicalize(&made) {
+            Ok(real) => {
+                crate::effects::drop_links_out(&real);
+                real
+            }
+            Err(_) => made,
+        }
     })
     .await
     .unwrap_or(dir);
@@ -1791,6 +1810,11 @@ async fn claude_turn(
         entry.send_id = send_id;
         if turn.text.starts_with(EDIT_EVENT) {
             entry.by = Some("edit".to_owned());
+        }
+        if let Some((_, item)) = &turn.queue {
+            app.agent
+                .typed
+                .landed(&app.agent.disk, key, &item.id, &entry.id);
         }
         upsert(app, key, entry);
     }
@@ -2751,8 +2775,8 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
 }
 
 /// A turn on Codex (the model whose id is Codex's): Edit's MCP server as the thread's only configured MCP server,
-/// Codex's app server in the project's effects folder, the chat's Codex thread resumed, and its translated
-/// notifications followed like Claude's.
+/// Codex's app server in the project's effects folder and held to the project's files, the chat's Codex thread
+/// resumed, and its translated notifications followed like Claude's.
 #[allow(clippy::too_many_arguments)]
 async fn codex_turn(
     app: &Arc<App>,
@@ -2810,15 +2834,15 @@ async fn codex_turn(
         app.api_token.as_deref(),
     );
     options.resume = thread.clone();
-    let scratch = if given.is_empty() {
-        None
-    } else {
+    let scratch = {
         let cache = app.store.cache_dir();
-        let (scratch, files) = tokio::task::spawn_blocking(move || {
+        let shown = cache.join(crate::mcp::TOOL_PICTURES).join(&project);
+        let media = app.store.uploads_dir(&project);
+        let (scratch, images, files) = tokio::task::spawn_blocking(move || {
             use base64::Engine as _;
             let scratch = crate::effects::Scratch::new(&cache, "codex-")
-                .map_err(|error| format!("a folder for Codex's pictures: {error}"))?;
-            let mut files = Vec::new();
+                .map_err(|error| format!("a folder for Codex's temporary files: {error}"))?;
+            let mut images = Vec::new();
             for (at, picture) in given.iter().enumerate() {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(picture.data.as_bytes())
@@ -2833,13 +2857,26 @@ async fn codex_turn(
                     .join(format!("picture-{}.{extension}", at + 1));
                 std::fs::write(&path, bytes)
                     .map_err(|error| format!("an attached picture for Codex: {error}"))?;
-                files.push(path);
+                images.push(path);
             }
-            Ok::<_, String>((scratch, files))
+            // There before the turn, so what its tools show is readable as soon as it's kept.
+            let _ = std::fs::create_dir_all(&shown);
+            let files = codex::confine::Files {
+                read: [media, shown]
+                    .iter()
+                    .filter_map(|folder| folder.canonicalize().ok())
+                    .collect(),
+                scratch: scratch
+                    .path()
+                    .canonicalize()
+                    .map_err(|error| format!("a folder for Codex's temporary files: {error}"))?,
+            };
+            Ok::<_, String>((scratch, images, files))
         })
         .await
         .map_err(|error| error.to_string())??;
-        options.images = files;
+        options.images = images;
+        options.files = Some(files);
         Some(scratch)
     };
     {

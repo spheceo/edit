@@ -3059,7 +3059,8 @@ async fn turn(
     let text = answer
         .text
         .unwrap_or_else(|| running.live.lock().text.clone());
-    let roots = [folder.to_path_buf(), app.store.cache_dir()];
+    // Every picture its tools name is in this run's folder: nothing else goes up with the answer.
+    let roots = [folder.to_path_buf()];
     let said = place_pictures(app, id, text.trim(), &roots).await;
     let changed = working.changed.load(Ordering::Acquire);
     let text = if !said.is_empty() {

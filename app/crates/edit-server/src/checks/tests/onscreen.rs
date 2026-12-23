@@ -151,6 +151,30 @@ fn the_uploaders_large_captions_are_flagged_in_broll_only() {
     assert!(edit.seen(&file, "broll_creator_text").is_empty());
 }
 
+/// Dec 21, 22: whole body camera files were refused as B-roll for the stamp on their every frame.
+#[test]
+fn a_body_cameras_stamp_is_never_the_uploaders_text() {
+    let found = |lines: &[([f64; 4], &str)]| {
+        let lines = lines.iter().map(|(at, said)| seen(*at, said)).collect();
+        crate::checks::onscreen::creator_text(&[(30, lines)].into(), (30.0, 31.0))
+    };
+    let clock = ([0.63, 0.02, 0.93, 0.06], "2024-01-11 09:55:58-0500");
+    let make = ([0.63, 0.06, 0.89, 0.09], "AX0N B0DY 3 X60AC1210");
+    assert_eq!(found(&[clock, make]), None);
+    let misread = "2020-02-28 T15.. 1.9.. 45Z";
+    assert_eq!(found(&[([0.6, 0.01, 0.95, 0.06], misread)]), None);
+    assert_eq!(
+        found(&[([0.51, 0.95, 0.81, 0.99], "BC22083138_2025/7/30-17:00310")]),
+        None
+    );
+    // What somebody typed is told with it, or on its row, or on a card in the middle.
+    let typed = found(&[clock, make, ([0.23, 0.84, 0.77, 0.9], "he never came back")]);
+    assert_eq!(typed.unwrap().text, "he never came back");
+    let row = "LL0025 2025/12/10 he's still out there?";
+    assert!(found(&[([0.01, 0.93, 0.63, 0.98], row)]).is_some());
+    assert!(found(&[([0.2, 0.4, 0.8, 0.6], "2024-01-11")]).is_some());
+}
+
 #[test]
 fn another_channels_subtitles_under_ours_are_flagged_until_theyre_off_the_frame() {
     let lines = [

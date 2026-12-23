@@ -45,6 +45,17 @@ const RECUT: f64 = 5.0;
 /// An edit's cut has no other within this; a bodycam walking changes as much every half second.
 const LONE: f64 = 1.5;
 
+// A camera's or recorder's own stamp: its clock, its make and serial ("2024-01-11 09:55:58 -0500", "AXON BODY 3
+// X60AC1210"), also as misread ("AX0N B0DY").
+pattern!(
+    STAMP,
+    r"(?i)(?:19|20)\d\d ?[-/.] ?\d\d|\b\d\d?[-/]\d\d?[-/](?:19|20)?\d\d\b|\d\d ?[:.] ?\d\d ?[:.] ?\d\d|\bA[XK][O0]N\b|\bB[O0]DY ?\d|\b[XD]\d[0-9A-Z]{6}\b|WATCHGUARD"
+);
+/// It's in this much of the picture's top or bottom…
+const STAMP_EDGE: f64 = 0.14;
+/// …with no more plain words than this ("Interview Room 2 …"): with more, somebody typed on that row.
+const STAMP_WORDS: usize = 2;
+
 /// The first seconds of a file where a large centred title is the uploader's own card.
 const CREATOR_INTRO: i64 = 12;
 const CREATOR_LINE: (f64, f64, f64) = (0.24, 0.03, 0.012);
@@ -450,12 +461,27 @@ pub fn creator_text(text: &Texts, (from, to): (f64, f64)) -> Option<CreatorText>
         .find(|range| range.from < to && from < range.to)
 }
 
+/// Whether `line` is the recording's own stamp, which every frame of it carries: never the uploader's text, however
+/// wide it is (cover_cut_in refused whole body camera files for it).
+fn camera_stamp(line: &Seen) -> bool {
+    let words = line
+        .t
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 3 && word.chars().all(char::is_alphabetic))
+        .filter(|word| !["AXON", "BODY", "CAM"].contains(&word.to_uppercase().as_str()))
+        .count();
+    (line.b[3] <= STAMP_EDGE || line.b[1] >= 1.0 - STAMP_EDGE)
+        && words <= STAMP_WORDS
+        && STAMP.is(&line.t)
+}
+
 /// Aggregate the samples once when searching multiple phrases in one source.
 pub(crate) fn creator_text_ranges(text: &Texts) -> Vec<CreatorText> {
     let mut out: Vec<CreatorText> = Vec::new();
     for (second, lines) in text {
+        let lines: Vec<&Seen> = lines.iter().filter(|line| !camera_stamp(line)).collect();
         let (mut total, mut heavy) = (0.0, false);
-        for line in lines {
+        for line in &lines {
             let (w, h) = (
                 (line.b[2] - line.b[0]).max(0.0),
                 (line.b[3] - line.b[1]).max(0.0),

@@ -175,6 +175,7 @@ jobs:
         if: env.NIGHTLY == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEAM_NAMES: ${{ secrets.TEAM_NAMES }} # left out of the notes, which are public
         run: |
           set -euo pipefail
           gh release view "$TAG" >/dev/null 2>&1 && exit 0

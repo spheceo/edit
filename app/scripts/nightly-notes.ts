@@ -4,11 +4,15 @@
 // or by the issue it ends by naming ("(#127)"), each by its first clause. `just nightly`
 // prints them before it tags; release.yml's prepare writes them as the body.
 //
+// The repo is public, so the notes name nobody on the team and no computer's private address (`withoutNames`): a
+// teammate's Mac, not whose. The names themselves are the GitHub Actions secret TEAM_NAMES, one a line, since a
+// list here would publish them; add a new teammate to it with `gh secret set TEAM_NAMES`. Without it (`just nightly`
+// printing them here) only "<Name>'s Mac" and private addresses are caught. Commit messages and tags stay as written.
+//
 //   bun scripts/nightly-notes.ts <previous tag or ""> <ref> [why it was forced]
 
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
-
-const ROOT = join(import.meta.dir, "../..");
 
 /** A commit message's first clause: up to its first colon, semicolon, bracket or full stop, at most 140 characters. */
 export function firstClause(subject: string): string {
@@ -55,6 +59,19 @@ export function groupOf(subject: string): { key: string; strip: RegExp } | null 
   return found === null ? null : { key: found.keys[0]!, strip: found.strip };
 }
 
+/** Whose Mac isn't a person's: CI's, or nobody's at all. */
+const NOT_PEOPLE = new Set(["CI", "Check", "GitHub", "Edit", "Apple", "Anyone", "Someone", "Everyone", "Nobody", "Today"]);
+
+/** `text` with each of `names`, and anyone else named as a computer's owner, as "a teammate", and no private address. */
+export function withoutNames(text: string, names: string[]): string {
+  const people = names.map((name) => name.trim()).filter((name) => name !== "").sort((a, b) => b.length - a.length);
+  let out = text.replace(/\b[\w-]+\.tail[0-9a-f]+\.ts\.net(?::\d+)?/g, "a private address");
+  for (const name of people) out = out.replace(new RegExp(`(?<![\\w-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "gi"), "a teammate");
+  out = out.replace(/\b([A-Z][A-Za-z]+)(?='s (?:\w+ )?(?:i?Mac|MacBook|laptop|computer|machine|PC|i?[Pp]hone)\b)/g, (name) => (NOT_PEOPLE.has(name) ? name : "a teammate"));
+  out = out.replace(/a teammate(?: and a teammate)+/g, "teammates");
+  return out.replace(/^(?:a teammate|teammates)/, (start) => start[0]!.toUpperCase() + start.slice(1));
+}
+
 export interface Change {
   subject: string;
 }
@@ -77,9 +94,10 @@ export function withoutReverted(changes: Change[]): Change[] {
   return kept;
 }
 
-/** The notes: the two-line note, then the changes by group. */
-export function notes(previous: string, given: Change[], forced: string): string {
-  const changes = withoutReverted(given);
+/** The notes: the two-line note, then the changes by group, naming none of `names`. */
+export function notes(previous: string, given: Change[], why: string, names: string[] = []): string {
+  const changes = withoutReverted(given).map(({ subject }) => ({ subject: withoutNames(subject, names) }));
+  const forced = withoutNames(why, names);
   const groups = new Map<string, { title: string; clauses: string[] }>();
   const others: string[] = [];
   for (const { subject } of changes) {
@@ -120,9 +138,10 @@ export function notes(previous: string, given: Change[], forced: string): string
 
 if (import.meta.main) {
   const [previous = "", ref = "HEAD", forced = ""] = process.argv.slice(2);
+  const root = join(import.meta.dirname, "../..");
+  const names = (process.env.TEAM_NAMES ?? "").split("\n");
   const range = previous === "" ? ref : `${previous}..${ref}`;
-  const log = Bun.spawnSync(["git", "log", "--no-merges", "--format=%s", range], { cwd: ROOT });
-  if (log.exitCode !== 0) throw new Error(`git log ${range}: ${log.stderr.toString()}`);
-  const subjects = log.stdout.toString().split("\n").filter((line) => line.trim() !== "");
-  console.log(notes(previous, subjects.map((subject) => ({ subject })), forced));
+  const log = execFileSync("git", ["log", "--no-merges", "--format=%s", range], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const subjects = log.split("\n").filter((line) => line.trim() !== "");
+  console.log(notes(previous, subjects.map((subject) => ({ subject })), forced, names));
 }

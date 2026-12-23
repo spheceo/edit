@@ -1339,6 +1339,24 @@ fn installed_program(exe: PathBuf) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// Starts this Edit again as nobody's, its sign-in having ended (accounts/who.rs): stopped as when it's closed, so
+/// nothing carries on, in a moment, once the page has its answer.
+pub fn start_over(app: &Arc<App>) {
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let Some(app) = weak.upgrade() else { return };
+        match restart_program() {
+            Ok(exe) => {
+                diag::info("accounts", "the sign-in ended: starting over");
+                *RESTART_INTO.lock() = Some(exe);
+                app.platform.ask_stop();
+            }
+            Err(error) => diag::error("accounts", &format!("could not start over: {error}")),
+        }
+    });
+}
+
 /// Starts this Edit again where it runs, after `after` (remote support's restart).
 pub fn restart_soon(app: &Arc<App>, after: Duration) {
     let weak = Arc::downgrade(app);

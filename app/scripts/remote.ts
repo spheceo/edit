@@ -3,7 +3,7 @@
 // the server program's `remote` command (crates/edit-server/src/remote_cli.rs, also `edit remote`): the built
 // edit-server named by EDIT_SERVER, else this checkout's through cargo. Nothing of apps/server.
 //
-//   bun scripts/remote.ts devices                                 every computer: build, online, hostname
+//   bun scripts/remote.ts devices                                 every computer: build, online, its address or why it cannot be reached
 //   bun scripts/remote.ts latest [mac]                            offline latest report (works with the computer off)
 //   bun scripts/remote.ts logs <mac> [since=2h] [grep=re] [level=warn|error] [area=x] [lines=500]
 //   bun scripts/remote.ts crashes <mac> [days=7]                  macOS crash reports and unexpected stops

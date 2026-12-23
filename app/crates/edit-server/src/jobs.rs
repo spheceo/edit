@@ -32,6 +32,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::accounts::who::Who;
 use crate::diag;
 use crate::failure::{self, Failure, Kind as FailureKind};
 use crate::files::{now_ms, read_state, write_atomic};
@@ -81,6 +82,9 @@ impl State {
         }
     }
 }
+
+/// Who signed out with a job still to do.
+const LEFT_BY: &str = "leftBy";
 
 /// What a waiting job waits on instead of a time.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -375,6 +379,9 @@ pub struct Inner {
     ended: RwLock<Vec<Listener<Ended>>>,
     notices: RwLock<Vec<Listener<Notice>>>,
     room_check: RwLock<Option<RoomCheck>>,
+    /// Whose work may go on now (accounts/who.rs), and what a start left alone for being someone else's.
+    who: RwLock<Option<Arc<dyn Fn() -> Who + Send + Sync>>>,
+    waiting_for_them: Mutex<HashSet<String>>,
     encoder_busy: RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     runner: Mutex<Runner>,
     pub timing: Timing,
@@ -417,6 +424,8 @@ impl Jobs {
                 ended: RwLock::new(Vec::new()),
                 notices: RwLock::new(Vec::new()),
                 room_check: RwLock::new(None),
+                who: RwLock::new(None),
+                waiting_for_them: Mutex::new(HashSet::new()),
                 encoder_busy: RwLock::new(None),
                 runner: Mutex::new(Runner::default()),
                 timing: Timing::default(),
@@ -1428,6 +1437,57 @@ impl Inner {
     /// The jobs the last run left unfinished, to start again: each stays listed, its count raised and saved before
     /// it's handed back. One cut short twice in a row waits (an agent's turn is given up). Only `kinds`, when given.
     pub fn take_over(&self, kinds: Option<&[String]>) -> Vec<Job> {
+        self.take_over_of(kinds, None)
+    }
+
+    /// Whose work may go on from now on.
+    pub fn use_who(&self, who: impl Fn() -> Who + Send + Sync + 'static) {
+        *self.who.write() = Some(Arc::new(who));
+    }
+
+    fn may_run(&self) -> impl Fn(&Job) -> bool {
+        let who = self.who.read().as_ref().map(|who| who());
+        move |job| {
+            who.as_ref()
+                .is_none_or(|who| who.may_run(job.rest.get(LEFT_BY).and_then(Value::as_str)))
+        }
+    }
+
+    /// Marks the work still to do as `person`'s, who has signed out.
+    pub fn left_by(&self, person: &str) {
+        self.change(|jobs| {
+            let mut changed = false;
+            for job in jobs.iter_mut().filter(|job| job.live()) {
+                if !job.rest.contains_key(LEFT_BY) {
+                    job.rest.insert(LEFT_BY.to_owned(), json!(person));
+                    changed = true;
+                }
+            }
+            (changed, ())
+        });
+    }
+
+    /// Someone signed in: what a start left alone and is theirs goes on.
+    pub async fn signed_in(&self) {
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        let Some(resumers) = self.runner.lock().resumers.clone() else {
+            return;
+        };
+        let left = std::mem::take(&mut *self.waiting_for_them.lock());
+        if left.is_empty() {
+            return;
+        }
+        let looked = Arc::clone(&me);
+        let taken = tokio::task::spawn_blocking(move || looked.take_over_of(None, Some(&left)))
+            .await
+            .unwrap_or_default();
+        start_all(&me, taken, &resumers, "restart").await;
+    }
+
+    fn take_over_of(&self, kinds: Option<&[String]>, only: Option<&HashSet<String>>) -> Vec<Job> {
+        let may_run = self.may_run();
         let planned = self.was_planned();
         let kept = if kinds.is_none() {
             self.held()
@@ -1458,9 +1518,18 @@ impl Inner {
                     changed = true;
                     continue;
                 }
-                if !job.live() || !wanted(&job.kind) || kept.contains(&job.kind) {
+                if !job.live()
+                    || !wanted(&job.kind)
+                    || kept.contains(&job.kind)
+                    || only.is_some_and(|only| !only.contains(&job.key))
+                {
                     continue;
                 }
+                if !may_run(job) {
+                    self.waiting_for_them.lock().insert(job.key.clone());
+                    continue;
+                }
+                changed |= job.rest.remove(LEFT_BY).is_some();
                 // Waiting on a time, the encoder or the person: not cut short by the restart.
                 if job.asleep() {
                     continue;
@@ -1565,6 +1634,7 @@ impl Inner {
     pub fn due_now(&self, kinds: Option<&[String]>) -> Vec<Job> {
         let now = now_ms();
         let kept = self.held();
+        let may_run = self.may_run();
         let encoder_busy = self.encoder_is_busy();
         self.change(|jobs| {
             // Work put off for restarts in a row goes one at a time: none while another is under way, one a round.
@@ -1578,9 +1648,11 @@ impl Inner {
                 if !self.due(job, now, encoder_busy)
                     || kinds.is_some_and(|kinds| !kinds.contains(&job.kind))
                     || kept.contains(&job.kind)
+                    || !may_run(job)
                 {
                     continue;
                 }
+                job.rest.remove(LEFT_BY);
                 if job.crashy == Some(true) {
                     if put_off_going {
                         continue;
@@ -1710,6 +1782,7 @@ impl Inner {
     pub fn cut_short_unowned(&self, now: u64) -> Vec<String> {
         let kept = self.held();
         let owners: HashSet<String> = self.owners.lock().clone();
+        let may_run = self.may_run();
         let unowned_ms = failure::scaled(get(&self.timing.unowned_ms));
         let encoder_busy = self.encoder_is_busy();
         let keys = self.change(|jobs| {
@@ -1720,6 +1793,7 @@ impl Inner {
                     || job.kind == "turn"
                     || kept.contains(&job.kind)
                     || owners.contains(&job.key)
+                    || !may_run(job)
                 {
                     continue;
                 }

@@ -280,6 +280,8 @@ pub struct Saved {
     pub token: Option<String>,
     pub attempt: Option<Attempt>,
     pub worked: bool,
+    /// Who signed out with these changes unsent: nobody else's Edit sends them (accounts/who.rs).
+    pub left_by: Option<String>,
 }
 
 /// A Saved as serde reads it (defaults for what's missing), or `None` when it isn't one.
@@ -327,6 +329,10 @@ fn read_saved(value: &Value) -> Option<Saved> {
         token,
         attempt,
         worked,
+        left_by: fields
+            .get("leftBy")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     })
 }
 
@@ -340,6 +346,8 @@ struct SavedOut<'a> {
     attempt: Option<&'a Attempt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worked: Option<bool>,
+    #[serde(rename = "leftBy", skip_serializing_if = "Option::is_none")]
+    left_by: Option<&'a str>,
 }
 
 fn write_saved(saved: &Saved) -> SavedOut<'_> {
@@ -349,6 +357,7 @@ fn write_saved(saved: &Saved) -> SavedOut<'_> {
         token: saved.token.as_deref(),
         attempt: saved.attempt.as_ref(),
         worked: (saved.worked || saved.token.is_some()).then_some(saved.worked),
+        left_by: saved.left_by.as_deref().filter(|_| saved.dirty),
     }
 }
 
@@ -1107,6 +1116,29 @@ impl CloudProjects {
         self.app().is_some_and(|app| app.cloud.enabled())
     }
 
+    /// Marks the projects with unsent changes as `person`'s, who has signed out (accounts/who.rs).
+    pub fn left_by(&self, person: &str) {
+        let mut left = 0;
+        for entry in self.entries.lock().values_mut() {
+            if entry.saved.dirty && entry.saved.left_by.is_none() {
+                entry.saved.left_by = Some(person.to_owned());
+                left += 1;
+            }
+        }
+        if left > 0 {
+            self.persist();
+        }
+    }
+
+    /// Whether `id` has changes someone else left unsent here.
+    pub fn someone_elses(&self, id: &str, who: &crate::accounts::who::Who) -> bool {
+        self.entries.lock().get(id).is_some_and(|entry| {
+            entry.saved.dirty
+                && entry.saved.left_by.is_some()
+                && !who.may_run(entry.saved.left_by.as_deref())
+        })
+    }
+
     pub fn is_cloud(&self, id: &str) -> bool {
         self.entries.lock().contains_key(id)
     }
@@ -1803,6 +1835,13 @@ pub fn start(app: &Arc<App>) {
         let app = weak.upgrade();
         Box::pin(async move {
             if let Some(app) = app {
+                // Their agents first, so nothing they change now is missed below. Edit starts over after.
+                if app.accounts.starts_over() {
+                    crate::agent::shutdown(
+                        &app,
+                        Some("You signed out during this turn. Send a message to carry on."),
+                    );
+                }
                 release_all(&app).await;
             }
             Ok(())
@@ -1848,7 +1887,13 @@ async fn run_loop(app: Arc<App>) {
                 if projects.stopped.load(Ordering::Acquire) {
                     break;
                 }
+                let who = app.accounts.who();
                 for (id, entry) in entries.iter_mut() {
+                    if !entry.saved.dirty {
+                        entry.saved.left_by = None;
+                    } else if !who.may_run(entry.saved.left_by.as_deref()) {
+                        continue;
+                    }
                     if entry.keep_alive_due(at, &t) {
                         entry.renewing = true;
                         alive.push(id.clone());
@@ -3263,9 +3308,18 @@ mod tests {
             token: None,
             attempt: None,
             worked: false,
+            left_by: None,
         }))
         .unwrap_or_default();
         assert_eq!(text, r#"{"rev":2,"dirty":true}"#);
+        // Someone's own unsent changes stay marked as theirs through a restart.
+        let theirs = json!({ "rev": 2, "dirty": true, "leftBy": "person-a" });
+        let read = read_saved(&theirs).unwrap_or_default();
+        assert_eq!(read.left_by.as_deref(), Some("person-a"));
+        assert_eq!(
+            serde_json::to_value(write_saved(&read)).unwrap_or_default()["leftBy"],
+            "person-a"
+        );
     }
 
     #[test]

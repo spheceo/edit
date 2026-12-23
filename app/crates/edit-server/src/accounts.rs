@@ -42,6 +42,8 @@
 //!
 //! Nothing here ever logs or prints a token.
 
+pub mod who;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -274,7 +276,12 @@ enum Renewed {
 /// Why a renewal didn't work.
 enum RenewError {
     /// The site ended the sign-in (`invalid_grant`): the only answer that signs out here.
-    Ended { message: String, token: String },
+    Ended {
+        message: String,
+        token: String,
+        /// Its person was removed from the team: this Edit clears the team's files it keeps (offboard.rs).
+        removed: Option<crate::offboard::Order>,
+    },
     /// The site answered, but not with tokens (its per-minute limit, a 5xx).
     SaidLater {
         retry_after: Option<u64>,
@@ -364,6 +371,9 @@ pub struct Accounts {
     renewer: AtomicBool,
     /// False while the kept sign-in is being restored at start.
     restored: watch::Sender<bool>,
+    /// Runs once a sign-in here has ended, however it did.
+    when_ended: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    kept_who: Mutex<Option<who::Kept>>,
     before_sign_out: Mutex<Option<BeforeSignOut>>,
     /// Headless `edit serve`: a device code is printed on the terminal until someone signs in.
     headless: AtomicBool,
@@ -667,6 +677,8 @@ impl Accounts {
             wake: Arc::new(Notify::new()),
             renewer: AtomicBool::new(false),
             restored: watch::channel(true).0,
+            when_ended: Mutex::new(None),
+            kept_who: Mutex::new(who::read(home)),
             before_sign_out: Mutex::new(None),
             headless: AtomicBool::new(false),
             devices: AtomicU64::new(0),
@@ -742,6 +754,49 @@ impl Accounts {
     /// Why the last sign-in or renewal failed, if it did.
     pub fn problem(&self) -> Option<String> {
         self.state.lock().problem.clone()
+    }
+
+    /// Whose this Edit is (accounts/who.rs), known from the start of a run.
+    pub fn who(&self) -> who::Who {
+        if self.settings.read().relay_token.is_some() {
+            return who::Who::Unknown;
+        }
+        if let Some(sub) = self
+            .person()
+            .map(|person| person.sub)
+            .filter(|sub| !sub.is_empty())
+        {
+            return who::Who::Person(sub);
+        }
+        match &*self.kept_who.lock() {
+            Some(who::Kept { sub: Some(sub), .. }) => who::Who::Person(sub.clone()),
+            Some(who::Kept { last: Some(_), .. }) => who::Who::Nobody,
+            _ => who::Who::Unknown,
+        }
+    }
+
+    fn keep_who(&self, sub: Option<&str>) {
+        match who::write(&self.home, sub) {
+            Ok(kept) => *self.kept_who.lock() = Some(kept),
+            Err(error) => diag::warn("accounts", &format!("keeping who's signed in: {error}")),
+        }
+    }
+
+    /// Sets what runs once a sign-in here has ended: signed out, or ended by the accounts site.
+    pub fn when_ended(&self, work: Arc<dyn Fn() + Send + Sync>) {
+        *self.when_ended.lock() = Some(work);
+    }
+
+    /// Whether Edit starts over once this sign-in ends.
+    pub fn starts_over(&self) -> bool {
+        self.when_ended.lock().is_some()
+    }
+
+    fn ended(&self) {
+        let work = self.when_ended.lock().clone();
+        if let Some(work) = work {
+            work();
+        }
     }
 
     pub fn person(&self) -> Option<Person> {
@@ -1034,6 +1089,10 @@ impl Accounts {
             }
             had_good
         };
+        if !had_good {
+            crate::offboard::signed_in(&self.home);
+        }
+        self.keep_who(text("sub").as_deref().filter(|sub| !sub.is_empty()));
         self.publish_signed();
         self.ensure_renewer();
         self.wake.notify_one();
@@ -1073,6 +1132,7 @@ impl Accounts {
             state.refused_token = None;
             state.due = None;
         }
+        self.keep_who(None);
         self.publish_signed();
         self.changed(SessionChange::SignedOut);
     }
@@ -1167,11 +1227,34 @@ impl Accounts {
                     self.forget(None);
                     if was {
                         self.announce();
+                        self.ended();
                     }
                 }
             }
-            Err(RenewError::Ended { message, token }) => {
+            Err(RenewError::Ended {
+                message,
+                token,
+                removed,
+            }) => {
                 let home = self.home.clone();
+                // Kept before the sign-in goes: whatever happens next, the start after this one finds it.
+                if let Some(order) = removed {
+                    let at = home.clone();
+                    if let Err(error) = blocking(move || crate::offboard::keep(&at, &order))
+                        .await
+                        .and_then(|kept| kept)
+                    {
+                        diag::warn("accounts", &format!("the team's files here: {error}"));
+                        let mut state = self.state.lock();
+                        state.due = Some(now + 60_000);
+                        state.renewing = false;
+                        drop(state);
+                        self.attempts.fetch_add(1, Ordering::AcqRel);
+                        self.attempted.notify_waiters();
+                        self.wake.notify_one();
+                        return;
+                    }
+                }
                 // Compare-and-delete: never a newer token written by another server.
                 let removed = blocking(move || keychain::remove_if(&home, &token))
                     .await
@@ -1187,11 +1270,14 @@ impl Accounts {
                     );
                     diag::info("accounts", "sign-in ended (invalid_grant); signed out");
                     self.announce();
+                    self.ended();
                 } else {
                     diag::info(
                         "accounts",
                         "refresh token changed while signing out; keeping newer sign-in",
                     );
+                    // What the older one was told isn't about this one.
+                    crate::offboard::signed_in(&self.home);
                     self.state.lock().due = Some(now + 1_000);
                 }
             }
@@ -1258,7 +1344,8 @@ impl Accounts {
     /// the site still takes a token it may have just rotated, for a minute).
     async fn exchange(&self, refresh: &str) -> Result<Posted, RenewError> {
         let body =
-            json!({ "grant_type": "refresh_token", "refresh_token": refresh, "client_id": CLIENT });
+            // `clears`: this Edit knows what to do when it's told its person was removed (offboard.rs).
+            json!({ "grant_type": "refresh_token", "refresh_token": refresh, "client_id": CLIENT, "clears": "1" });
         match self.post("/app/token", &body, "").await {
             Err(ServiceError::Unreachable { message, .. }) => {
                 diag::info(
@@ -1317,14 +1404,35 @@ impl Accounts {
         }
     }
 
+    /// What the person of a sign-in from an older build had answered for already stays so (youtube_auth/choice.rs).
+    fn carry_over(&self) {
+        let Some(person) = self.person().filter(|person| !person.sub.is_empty()) else {
+            return;
+        };
+        let home = self.home.clone();
+        // It reads the logs.
+        std::thread::spawn(move || {
+            let name = person.email.split('@').next().unwrap_or_default();
+            crate::youtube_auth::carry_over(&home, &person.sub, name);
+        });
+    }
+
     async fn attempt_locked(self: &Arc<Self>) -> Result<Renewed, RenewError> {
         let Some(refresh) = self.read_token().await? else {
             return Ok(Renewed::SignedOut);
         };
-        self.state.lock().kept = true;
+        // The sign-in of a build before this one, which never kept whose it was, carried on as Edit starts.
+        let updated = {
+            let mut state = self.state.lock();
+            state.kept = true;
+            state.access.is_none() && who::read(&self.home).is_none()
+        };
         let answer = self.exchange(&refresh).await?;
         if answer.status == 200 {
             self.take(&answer.value).await.map_err(RenewError::Failed)?;
+            if updated {
+                self.carry_over();
+            }
             return Ok(Renewed::Renewed);
         }
         if answer.text("error") != Some("invalid_grant") {
@@ -1360,6 +1468,9 @@ impl Accounts {
         let again = self.exchange(&next).await?;
         if again.status == 200 {
             self.take(&again.value).await.map_err(RenewError::Failed)?;
+            if updated {
+                self.carry_over();
+            }
             return Ok(Renewed::Renewed);
         }
         if again.text("error") == Some("invalid_grant") {
@@ -1369,6 +1480,10 @@ impl Accounts {
                     .unwrap_or("Your sign-in ended: sign in again.")
                     .to_owned(),
                 token: next,
+                removed: again
+                    .value
+                    .get("removed")
+                    .and_then(|order| serde_json::from_value(order.clone()).ok()),
             });
         }
         Err(RenewError::SaidLater {
@@ -1935,11 +2050,17 @@ impl Accounts {
     pub async fn sign_out(self: &Arc<Self>) {
         let before = self.before_sign_out.lock().clone();
         if let Some(before) = before {
-            if let Err(error) = before().await {
-                diag::warn(
+            // Bounded: what doesn't get sent stays here, marked as theirs (accounts/who.rs).
+            match tokio::time::timeout(Duration::from_secs(20), before()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => diag::warn(
                     "accounts",
                     &format!("letting go of the cloud's locks before signing out: {error}"),
-                );
+                ),
+                Err(_) => diag::warn(
+                    "accounts",
+                    "letting go of the cloud's locks before signing out took too long",
+                ),
             }
         }
         let refresh = self.read_token().await.ok().flatten();
@@ -1975,6 +2096,7 @@ impl Accounts {
         self.forget(None);
         diag::info("accounts", "signed out");
         self.announce();
+        self.ended();
     }
 }
 
@@ -2047,6 +2169,7 @@ pub fn attach(app: &Arc<crate::App>) {
                 let jobs = Arc::clone(&app);
                 let _ =
                     tokio::task::spawn_blocking(move || jobs.jobs.wake_passing("signed in")).await;
+                app.jobs.signed_in().await;
             }
         }
     });

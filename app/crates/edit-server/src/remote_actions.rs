@@ -813,6 +813,15 @@ fn idle_intent(app: &App) -> PathBuf {
     app.store.home().join("update-when-idle.json")
 }
 
+/// Whether an update asked for "when idle" is still waited for.
+pub fn update_waits_for_idle(app: &App) -> bool {
+    idle_intent(app).exists()
+}
+
+pub fn forget_update_when_idle(app: &App) {
+    let _ = std::fs::remove_file(idle_intent(app));
+}
+
 /// Whether this computer is idle now: nobody used the window for `IDLE_MS` (or since Edit started, that long ago),
 /// and nothing runs that a restart would cut off (an agent turn, a script's build, an export, a share: #195).
 pub fn idle_now(app: &App) -> (bool, String) {
@@ -882,7 +891,8 @@ pub fn watch_idle(app: &Arc<App>) {
                     Err(error) => diag::warn("remote", &format!("restart when idle: {error}")),
                 }
             }
-            if !idle_intent(&app).exists() {
+            // What an admin asked for goes with their access (support.rs).
+            if !crate::support::later_allowed(&app).await || !update_waits_for_idle(&app) {
                 continue;
             }
             let Ok(status) = crate::update::refreshed(&app).await else {

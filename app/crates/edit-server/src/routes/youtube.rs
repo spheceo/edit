@@ -8,12 +8,12 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::http::error::{failed, ApiResult};
+use crate::http::error::{bad, failed, ApiResult};
 use crate::routes::blocking;
 use crate::{youtube_auth, App};
 
@@ -30,9 +30,21 @@ async fn sign_in(State(app): State<Arc<App>>) -> ApiResult<Json<youtube_auth::Si
     Ok(Json(blocking(move || youtube_auth::status(&home)).await?))
 }
 
-async fn check(State(app): State<Arc<App>>) -> ApiResult<Json<youtube_auth::SignIn>> {
+/// Turned on only at the computer itself: it's that person's Chrome, and their Keychain that asks.
+async fn check(
+    State(app): State<Arc<App>>,
+    away: Option<Extension<crate::tunnel::ThroughDoor>>,
+) -> ApiResult<Json<youtube_auth::SignIn>> {
     let home = app.store.home().to_path_buf();
-    Ok(Json(blocking(move || youtube_auth::turn_on(&home)).await?))
+    let checked = blocking(move || {
+        (away.is_none() || youtube_auth::is_on(&home)).then(|| youtube_auth::turn_on(&home))
+    });
+    checked.await?.map(Json).ok_or_else(|| {
+        bad(format!(
+            "Turn on Sign-in from Chrome on {} itself.",
+            app.machine
+        ))
+    })
 }
 
 async fn off(State(app): State<Arc<App>>) -> ApiResult<Json<youtube_auth::SignIn>> {

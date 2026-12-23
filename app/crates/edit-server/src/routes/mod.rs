@@ -137,7 +137,15 @@ pub async fn project_guard(
     let pattern = matched
         .as_ref()
         .map_or("", axum::extract::MatchedPath::as_str);
-    if !pattern.starts_with("/api/projects/{id}") || !app.store.restricted() {
+    let who = app.accounts.who();
+    if who == crate::accounts::who::Who::Nobody && work_of_the_team(pattern) {
+        return crate::http::error::ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "Sign in to Edit first.",
+        )
+        .into_response();
+    }
+    if !pattern.starts_with("/api/projects/{id}") {
         return next.run(request).await;
     }
     let id = request
@@ -147,6 +155,16 @@ pub async fn project_guard(
         .and_then(|rest| rest.split('/').next())
         .unwrap_or("")
         .to_owned();
+    if app.cloud_projects.someone_elses(&id, &who) {
+        return crate::http::error::ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Someone else signed out here with changes to this that aren't in the cloud yet. They need to sign in here once.",
+        )
+        .into_response();
+    }
+    if !app.store.restricted() {
+        return next.run(request).await;
+    }
     let live = match app.store.cached(&id) {
         Some(live) => Some(live),
         None => {
@@ -161,6 +179,28 @@ pub async fn project_guard(
         return crate::http::error::ApiError::new(StatusCode::FORBIDDEN, why).into_response();
     }
     next.run(request).await
+}
+
+/// The routes that read or change the team's work: nobody's once this Edit is signed out.
+fn work_of_the_team(pattern: &str) -> bool {
+    [
+        "/api/projects",
+        "/api/script",
+        "/api/ideas",
+        "/api/thumbnails",
+        "/api/exports",
+        "/api/library",
+        "/api/writer",
+        "/api/effects",
+        "/api/agent",
+        "/api/cloud",
+        "/api/footage",
+        "/api/channels",
+        "/api/groups",
+        "/mcp",
+    ]
+    .iter()
+    .any(|start| pattern.starts_with(start))
 }
 
 /// Whether an export of `project` (from exports.json) may be shown, fetched,

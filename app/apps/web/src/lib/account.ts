@@ -5,6 +5,7 @@ import { create } from "zustand";
 
 import { discardFiles } from "./chatFiles";
 import { keepFor } from "./kept";
+import { readSetting, writeSetting } from "./storage";
 import { hosted, selected } from "./devices";
 
 export interface Account {
@@ -40,9 +41,21 @@ export const writesScripts = (account: Account | null): boolean => everything(ac
 
 export const useAccount = create<{ account: Account | null; waiting: boolean }>(() => ({ account: null, waiting: false }));
 
-/** A remote file path or unfinished draft belongs to this person on this computer. Preserve existing local keys. */
+/** Whose the plain keys on this computer are: the first person seen here, so nobody's own drafts moved or went. */
+const FIRST = "edit.work.first";
+/** Who was here last, for a page whose server hasn't said yet. */
+const LAST = "edit.work.last";
+
+/** A remote file path or unfinished draft belongs to this person on this computer, never to who signs in next. */
 export function workKey(key: string): string {
-  if (selected === null) return key;
+  if (selected === null) {
+    const { account } = useAccount.getState();
+    const id = account === null || account.restoring === true ? readSetting(LAST) : idOf(account);
+    if (id === null) return key;
+    const first = readSetting(FIRST);
+    if (first === null) writeSetting(FIRST, id);
+    return first === null || first === id ? key : JSON.stringify(["here", id, key]);
+  }
   const person = useAccount.getState().account?.person;
   return JSON.stringify([selected, person?.sub ?? person?.email, key]);
 }
@@ -60,6 +73,8 @@ const idOf = ({ person }: Account) => person?.sub || person?.email || null;
 useAccount.subscribe((state, previous) => {
   // The server started again and doesn't know yet who's signed in: nobody's changed until it does.
   if (state.account === null || state.account === previous.account || state.account.restoring === true) return;
+  const id = idOf(state.account);
+  if (id !== null) writeSetting(LAST, id);
   const changed = keepFor(JSON.stringify([whoOf(state.account), selected]));
   // Another person: what the last one attached and hasn't sent goes, never sent as this one. The same person's
   // new permissions leave it to the leave warning.

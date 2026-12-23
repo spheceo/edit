@@ -85,6 +85,9 @@ struct World {
     bad_releases: Value,
     archive: Vec<u8>,
     jwks: Value,
+    // Whether admins may reach this computer, as the accounts site answers (null: it's down), and what it was asked.
+    support: Value,
+    support_asked: Vec<Value>,
 }
 
 type Shared = Arc<StdMutex<World>>;
@@ -580,6 +583,25 @@ async fn jwks(State(mock): State<Mock>) -> Json<Value> {
     Json(mock.world.lock().unwrap().jwks.clone())
 }
 
+async fn app_support(
+    State(mock): State<Mock>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response<Body> {
+    let mut world = mock.world.lock().unwrap();
+    let mut asked: Value = serde_json::from_str(&body).unwrap();
+    asked["auth"] = json!(headers[header::AUTHORIZATION].to_str().unwrap());
+    world.support_asked.push(asked);
+    let (status, said) = match &world.support {
+        Value::Null => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
+        said => (StatusCode::OK, said.to_string()),
+    };
+    Response::builder()
+        .status(status)
+        .body(Body::from(said))
+        .unwrap()
+}
+
 /// The mock, listening on loopback: its base URL and its world.
 async fn mock() -> (String, Mock) {
     let (push, _) = broadcast::channel(64);
@@ -603,6 +625,7 @@ async fn mock() -> (String, Mock) {
         .route("/gh-bad/releases", get(bad_releases))
         .route("/gh/download/edit.tar.gz", get(archive))
         .route("/.well-known/jwks.json", get(jwks))
+        .route("/app/support", post(app_support))
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1667,6 +1690,59 @@ async fn an_export_is_shared_heard_approved_pulled_and_its_link_deleted() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_deletes_edits_own_older_exports_and_never_a_saved_one() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Versions").await;
+    let dir = home.path().join("exports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let names = ["own.mp4", "saved.mp4", "old.mp4", "approved.mp4"];
+    let versions: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(n, name)| {
+            let path = dir.join(name);
+            std::fs::write(&path, noise(1000, n as u8)).unwrap();
+            remember(&client, &id, &path, 60);
+            json!({ "n": n + 1, "path": path })
+        })
+        .collect();
+    // As a share's render lists its file, and as one asked for here does.
+    let file = home.path().join("exports.json");
+    let mut listed: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for (name, row) in names.iter().zip(listed[&id].as_array_mut().unwrap()) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = dir.join(name).metadata().unwrap();
+        row.as_object_mut().unwrap().remove("saved");
+        match *name {
+            "saved.mp4" => row["saved"] = json!(true),
+            "old.mp4" => {}
+            _ => {
+                row["managed"] = json!({ "device": meta.dev(), "inode": meta.ino(), "change": meta.ctime(),
+                "changeNs": meta.ctime_nsec(), "mtime": meta.mtime(), "mtimeNs": meta.mtime_nsec(), "bytes": 1000 });
+            }
+        }
+    }
+    std::fs::write(&file, listed.to_string()).unwrap();
+    std::fs::write(
+        home.path().join("reviews.json"),
+        json!({ "shared": { &id: { "versions": versions } } }).to_string(),
+    )
+    .unwrap();
+    drop(client);
+    let client = Client::open(&home);
+    assert_eq!(
+        reviews::clear_others(&client.app, &id, 4),
+        [dir.join("own.mp4").to_string_lossy()]
+    );
+    assert!(!dir.join("own.mp4").exists());
+    for name in ["saved.mp4", "old.mp4", "approved.mp4"] {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+}
+
 // ── Google Drive ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2498,6 +2574,7 @@ async fn the_door_takes_good_tokens_keeps_a_session_and_answers_remote() {
         .app
         .accounts
         .signed_in_for_tests(&["use", "edit.bodycam"], false);
+    client.app.accounts.hold_token_for_tests("owner-token");
     let unsigned = knock(&door, Method::GET, hello, &[], None).await;
     assert_eq!(unsigned.status, StatusCode::UNAUTHORIZED);
     assert_eq!(unsigned.header("cache-control"), Some("no-store"));
@@ -2659,6 +2736,7 @@ async fn the_door_takes_good_tokens_keeps_a_session_and_answers_remote() {
         assert_eq!(refused.json()["error"], "Admins only.");
     }
     let admin = bearer(&jwt(&key, "k1", &claims("admin-person", true)));
+    mock.world.lock().unwrap().support = json!({ "allowed": true, "name": "Ada" });
     let diagnostics = knock(
         &door,
         Method::GET,
@@ -2683,6 +2761,34 @@ async fn the_door_takes_good_tokens_keeps_a_session_and_answers_remote() {
     .await;
     assert_eq!(logs.status, StatusCode::OK, "{}", logs.text());
     assert!(logs.json()["lines"].is_array());
+    // The window's own routes, reached from elsewhere: what Edit was doing, and nothing else of this computer.
+    edit_server::diag::warn("import", "reading /Users/jo/Private Case/tape.mp4");
+    let local = client.get("/api/logs?since=0").await.text();
+    assert!(
+        local.contains("Private Case"),
+        "whole at the computer itself"
+    );
+    let away = knock(
+        &door,
+        Method::GET,
+        "/api/logs?since=0",
+        &[("authorization", &owner)],
+        None,
+    )
+    .await;
+    assert_eq!(away.status, StatusCode::OK);
+    assert!(away.json()["lines"].is_array());
+    assert!(away.text().contains("[path].mp4"));
+    assert!(!away.text().contains("Private Case"));
+    let turned_on = knock(
+        &door,
+        Method::POST,
+        "/api/youtube/sign-in/check",
+        &[("authorization", &owner)],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(turned_on.status, StatusCode::BAD_REQUEST);
     let mut events = client.app.store.events.subscribe();
     let say = knock(
         &door,
@@ -2736,6 +2842,244 @@ async fn the_door_takes_good_tokens_keeps_a_session_and_answers_remote() {
     )
     .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+/// "Let admins access my computers" (support.rs): an admin is let in only on the accounts site's yes, asked as the
+/// owner, and what they have going ends when it says no. The owner is never asked about.
+#[tokio::test]
+async fn an_admin_is_let_in_only_while_the_owner_allows_it() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let key = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let (n, e) = rsa_parts(key.public_key().as_ref());
+    mock.world.lock().unwrap().jwks = json!({ "keys": [{ "kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig", "n": b64(&n), "e": b64(&e) }] });
+    let now = now_ms() / 1000;
+    let bearer = |sub: &str, admin: bool| {
+        let claims = json!({ "iss": base, "aud": "edit", "sub": sub, "exp": now + 3600, "iat": now, "admin": admin, "name": "Ada" });
+        format!("Bearer {}", jwt(&key, "k1", &claims))
+    };
+    let (owner, admin) = (bearer("person-test", false), bearer("admin-person", true));
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    app.accounts
+        .signed_in_for_tests(&["use", "edit.bodycam"], false);
+    app.accounts.hold_token_for_tests("owner-token");
+    // Every ask is a new one, and what's going is asked about ten times a second.
+    app.support.ask_every_for_tests(100);
+    let door = tunnel::door_router(Arc::clone(app));
+    let say = |yes: Value| {
+        mock.world.lock().unwrap().support = yes;
+        app.support.forget();
+    };
+    let yes = || json!({ "allowed": true, "name": "Ada" });
+    let everything = [
+        (Method::GET, "/remote/hello", None),
+        (Method::POST, "/remote/session", None),
+        (Method::GET, "/remote/logs", None),
+        (Method::GET, "/remote/diagnostics", None),
+        (
+            Method::POST,
+            "/remote/admin",
+            Some(json!({ "do": "sh", "command": "echo in" })),
+        ),
+        (
+            Method::POST,
+            "/remote/admin",
+            Some(json!({ "do": "update-when-idle" })),
+        ),
+        (Method::GET, "/", None),
+        (Method::GET, "/api/projects", None),
+        (Method::GET, "/api/logs?since=0", None),
+        (Method::GET, "/api/events", None),
+        (Method::GET, "/api/ws", None),
+        (Method::POST, "/api/exports/folder", Some(json!({}))),
+        (Method::GET, "/api/host/status", None),
+    ];
+
+    // Off, no longer an admin, signed out, answers that aren't a yes, and a site that's down: nobody but the owner.
+    for no in [
+        json!({ "allowed": false, "why": "off" }),
+        json!({ "allowed": false, "why": "not_admin" }),
+        json!({ "allowed": false, "why": "signed_out" }),
+        json!({ "allowed": "true" }),
+        json!({}),
+        json!([]),
+        Value::Null,
+    ] {
+        say(no.clone());
+        for (method, path, body) in &everything {
+            let refused = knock(
+                &door,
+                method.clone(),
+                path,
+                &[("authorization", &admin)],
+                body.clone(),
+            )
+            .await;
+            assert_eq!(refused.status, StatusCode::FORBIDDEN, "{no} {path}");
+            assert!(refused.header("set-cookie").is_none());
+        }
+    }
+    assert!(!edit_server::remote_actions::update_waits_for_idle(app));
+    let asked = std::mem::take(&mut mock.world.lock().unwrap().support_asked);
+    assert!(
+        asked.len() >= everything.len(),
+        "the site was asked: {}",
+        asked.len()
+    );
+    for one in &asked {
+        assert_eq!(one["auth"], "Bearer owner-token", "asked as the owner");
+        assert_eq!(one["caller"], "admin-person");
+        assert_eq!(one["issued"], now.to_string());
+        assert!(
+            !one.to_string().contains("echo"),
+            "never what was asked for"
+        );
+    }
+    let hello = knock(
+        &door,
+        Method::GET,
+        "/remote/hello",
+        &[("authorization", &owner)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        hello.status,
+        StatusCode::OK,
+        "the owner's own way in, with the site down"
+    );
+    let listed = knock(
+        &door,
+        Method::GET,
+        "/api/projects",
+        &[("authorization", &owner)],
+        None,
+    )
+    .await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert!(
+        mock.world.lock().unwrap().support_asked.is_empty(),
+        "the owner is never asked about"
+    );
+
+    // On: let in, each use named to the site and nothing more; a session ends with the permission.
+    say(yes());
+    let ran = knock(
+        &door,
+        Method::POST,
+        "/remote/admin",
+        &[("authorization", &admin)],
+        Some(json!({ "do": "sh", "command": "echo in" })),
+    )
+    .await;
+    assert_eq!(ran.status, StatusCode::OK, "{}", ran.text());
+    assert!(ran.text().contains("in"));
+    let session = knock(
+        &door,
+        Method::POST,
+        "/remote/session",
+        &[("authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        session.json()["expires_in"],
+        json!(edit_server::support::SESSION_MS / 1000)
+    );
+    let cookie = session
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let paged = knock(
+        &door,
+        Method::GET,
+        "/api/projects",
+        &[("cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(paged.status, StatusCode::OK);
+    let uses: Vec<Value> = mock
+        .world
+        .lock()
+        .unwrap()
+        .support_asked
+        .iter()
+        .map(|one| one["what"].clone())
+        .collect();
+    assert!(
+        uses.contains(&json!("command")) && uses.contains(&json!("edit")),
+        "{uses:?}"
+    );
+    say(json!({ "allowed": false, "why": "off" }));
+    let shut = knock(
+        &door,
+        Method::GET,
+        "/api/projects",
+        &[("cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(shut.status, StatusCode::FORBIDDEN);
+
+    // A command still running ends within moments of the owner turning it off, and so does what it started.
+    say(yes());
+    let beats = home.path().join("beats");
+    let command = format!(
+        "while true; do echo x >> '{}'; sleep 0.05; done",
+        beats.display()
+    );
+    let long = {
+        let (door, admin) = (door.clone(), admin.clone());
+        tokio::spawn(async move {
+            knock(
+                &door,
+                Method::POST,
+                "/remote/admin",
+                &[("authorization", &admin)],
+                Some(json!({ "do": "sh", "command": command, "seconds": 600 })),
+            )
+            .await
+        })
+    };
+    let size = || std::fs::metadata(&beats).map_or(0, |one| one.len());
+    until("the command runs", || size() > 4).await;
+    say(json!({ "allowed": false, "why": "off" }));
+    let cut = tokio::time::timeout(PATIENCE, long).await.unwrap().unwrap();
+    assert_eq!(cut.status, StatusCode::FORBIDDEN);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let then = size();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(size(), then, "the command went on");
+
+    // An update left waiting for idle: not on an answer that never came, and forgotten on a no.
+    say(yes());
+    let left = knock(
+        &door,
+        Method::POST,
+        "/remote/admin",
+        &[("authorization", &admin)],
+        Some(json!({ "do": "update-when-idle" })),
+    )
+    .await;
+    assert_eq!(left.status, StatusCode::OK, "{}", left.text());
+    assert!(edit_server::support::later_allowed(app).await);
+    say(Value::Null);
+    assert!(!edit_server::support::later_allowed(app).await);
+    assert!(
+        edit_server::remote_actions::update_waits_for_idle(app),
+        "a site that's down takes nothing back"
+    );
+    say(json!({ "allowed": false, "why": "not_admin" }));
+    assert!(!edit_server::support::later_allowed(app).await);
+    assert!(!edit_server::remote_actions::update_waits_for_idle(app));
+    // With nothing of an admin's left, what's waiting is the owner's own.
+    assert!(edit_server::support::later_allowed(app).await);
 }
 
 #[test]

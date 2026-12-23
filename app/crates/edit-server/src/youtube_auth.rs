@@ -32,8 +32,8 @@ use crate::diag;
 use crate::export_capacity::THIS_MACHINE;
 
 mod choice;
-pub use choice::turn_off;
 use choice::Choice;
+pub use choice::{carry_over, turn_off};
 
 /// What a download that needs an account says while the sign-in is off (edit-types problems.ts knows the words).
 pub const TURN_ON: &str = "Turn on Sign-in from Chrome in Settings → YouTube.";
@@ -701,6 +701,7 @@ fn run(binary: &Path, args: &[String], bun: bool) -> std::io::Result<String> {
 /// (bringing up the Mac's Keychain dialog the first time). It's on once that worked; a failed first try leaves it off,
 /// saying why.
 pub fn turn_on(home: &Path) -> SignIn {
+    let by = choice::person(home);
     let was_on = is_on(home);
     let refused = |chrome: bool, profile: Option<Profile>, problem: String| {
         if was_on {
@@ -733,6 +734,7 @@ pub fn turn_on(home: &Path) -> SignIn {
     }
     let now = Choice {
         on: true,
+        by,
         profile: Some(found.clone()),
         allowed: Some(true),
         problem: None,

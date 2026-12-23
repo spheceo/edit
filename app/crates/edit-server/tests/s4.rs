@@ -59,6 +59,12 @@ struct World {
     convex: Vec<(String, String, Value)>,
     answers: HashMap<String, Value>,
     relay_gets: Vec<String>,
+    /// Whose sign-ins are made ("": person-1).
+    sub: String,
+    /// What a renewal is refused with beside `invalid_grant`: its person was removed from the team.
+    removed: Value,
+    /// What the accounts site was told of clearing (`/app/removed`).
+    cleared: Vec<Value>,
 }
 
 type Shared = Arc<StdMutex<World>>;
@@ -69,7 +75,7 @@ fn refused(status: StatusCode, error: &str) -> Response {
 
 fn jwt(world: &World, n: u32) -> String {
     let claims = json!({
-        "sub": "person-1",
+        "sub": if world.sub.is_empty() { "person-1" } else { &world.sub },
         "email": "sam@example.com",
         "name": "Sam",
         "perms": world.perms,
@@ -114,6 +120,11 @@ async fn token(State(world): State<Shared>, Json(body): Json<Value>) -> Response
             Json(issue(&mut world)).into_response()
         }
         "refresh_token" => {
+            if !world.removed.is_null() {
+                assert_eq!(body["clears"], "1", "this Edit says it knows what to do");
+                let said = json!({ "error": "invalid_grant", "removed": world.removed });
+                return (StatusCode::BAD_REQUEST, Json(said)).into_response();
+            }
             let given = body["refresh_token"]
                 .as_str()
                 .unwrap_or_default()
@@ -331,6 +342,15 @@ async fn mock() -> (String, Shared) {
         .route("/app/device", post(device))
         .route("/app/revoke", post(revoke))
         .route(
+            "/app/removed",
+            post(
+                |State(world): State<Shared>, Json(body): Json<Value>| async move {
+                    world.lock().unwrap().cleared.push(body);
+                    Json(json!({ "ok": true }))
+                },
+            ),
+        )
+        .route(
             "/.well-known/jwks.json",
             get(|| async { Json(json!({ "keys": [] })) }),
         )
@@ -531,6 +551,13 @@ async fn a_device_code_signs_in_and_a_refused_token_is_renewed_once() {
     let _turn = SERIAL.lock().await;
     let (base, world) = mock().await;
     let home = Home::new();
+    // An older Edit here used Chrome's sign-in for someone of the same name (a Mac's alone carries that over).
+    std::fs::create_dir_all(home.path().join("logs")).unwrap();
+    std::fs::write(
+        home.path().join("logs/edit.log.1"),
+        "10:00 INFO [edit] started nightly-155 (macos aarch64)\n10:00 INFO [accounts] signed in as sam\n10:00 INFO [youtube] abc: it came in with Chrome's sign-in\n",
+    )
+    .unwrap();
     let client = open(&home, &base);
     sign_in_with_code(&client, &world, &["edit.bodycam"], false).await;
     let grants = world.lock().unwrap().grants.clone();
@@ -562,6 +589,143 @@ async fn a_device_code_signs_in_and_a_refused_token_is_renewed_once() {
     }
     let kept = std::fs::read_to_string(home.path().join("sign-in.json")).unwrap();
     assert!(kept.contains("refresh-2-abcdefgh"), "{kept}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !edit_server::youtube_auth::is_on(home.path()),
+        "a new sign-in, and its renewals, never take up what the log says"
+    );
+}
+
+/// Signing out leaves nothing going, and what was left to do waits for the person who left it (accounts/who.rs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_someone_signed_out_of_waits_for_them_and_nobody_else() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    sign_in_with_code(&client, &world, &["use"], false).await;
+    // Their choice to use Chrome's YouTube sign-in is theirs too (youtube_auth/choice.rs).
+    std::fs::write(
+        home.path().join("youtube-sign-in.json"),
+        json!({ "on": true, "by": "person-1", "profile": { "dir": "Default", "name": "Sam's", "signedIn": true } })
+            .to_string(),
+    )
+    .unwrap();
+    assert!(edit_server::youtube_auth::is_on(home.path()));
+    let ended = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let count = Arc::clone(&ended);
+    client.app.accounts.when_ended(Arc::new(move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }));
+    let left = client
+        .app
+        .jobs
+        .begin("archive", "movie", serde_json::Map::new(), "", None);
+    client.post("/api/account/sign-out", json!({})).await;
+    assert_eq!(
+        ended.load(std::sync::atomic::Ordering::Acquire),
+        1,
+        "Edit starts over"
+    );
+
+    // Signed out, the team's work can't be read here, by anyone at the computer.
+    for path in ["/api/projects", "/api/script/scripts", "/api/ideas"] {
+        let refused = client.get(path).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert_eq!(client.get("/api/account").await.status, StatusCode::OK);
+    drop(client);
+
+    // The start after it: theirs, for nobody.
+    let client = open(&home, &base);
+    edit_server::offboard::mark_left(&client.app);
+    assert!(client.app.jobs.take_over(None).is_empty(), "nobody's here");
+    assert_eq!(
+        client.app.jobs.get(&left).unwrap().rest["leftBy"],
+        "person-1"
+    );
+    // Someone else signs in: still not theirs.
+    world.lock().unwrap().sub = "person-2".to_owned();
+    sign_in_with_code(&client, &world, &["use"], false).await;
+    assert!(client.app.jobs.take_over(None).is_empty(), "not person-2's");
+    assert_eq!(
+        client.get("/api/youtube/sign-in").await.json(),
+        json!({ "on": false, "chrome": true, "profile": null, "allowed": null, "problem": null })
+    );
+    assert!(edit_server::youtube_auth::cookies(home.path()).is_none());
+    client.post("/api/account/sign-out", json!({})).await;
+    drop(client);
+
+    // The one who left it: it goes on.
+    world.lock().unwrap().sub = String::new();
+    let client = open(&home, &base);
+    edit_server::offboard::mark_left(&client.app);
+    sign_in_with_code(&client, &world, &["use"], false).await;
+    let taken = client.app.jobs.take_over(None);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].key, left);
+    assert!(!taken[0].rest.contains_key("leftBy"));
+    assert!(
+        edit_server::youtube_auth::is_on(home.path()),
+        "theirs again"
+    );
+}
+
+/// Someone removed from the team: the order comes only with their own sign-in's refusal, is kept, carried out before
+/// the next start opens anything, and told to the accounts site. An ordinary end of a sign-in clears nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_persons_edit_is_told_once_clears_before_it_opens_and_says_so() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let cached = home.path().join("cache/cloud/pieces/one.bin");
+    let own = home.path().join("notes-of-mine.txt");
+    let fill = || {
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, "a copy").unwrap();
+        std::fs::write(&own, "not Edit's").unwrap();
+    };
+
+    // Ended for any other reason (signed out everywhere, say): nothing is ordered.
+    let client = open(&home, &base);
+    sign_in_with_code(&client, &world, &["use"], false).await;
+    fill();
+    world.lock().unwrap().refresh.clear();
+    let used = client.app.accounts.access_token().unwrap();
+    client.app.accounts.renew_refused(&used).await;
+    let status = client.get("/api/account").await.json();
+    assert_eq!(status["signed_in"], false, "{status}");
+    drop(client);
+    assert!(!home.path().join("leaving.json").exists());
+    edit_server::offboard::clear_if_told(home.path());
+    assert!(cached.exists(), "a sign-in that ended isn't a removal");
+
+    // Removed.
+    let client = open(&home, &base);
+    sign_in_with_code(&client, &world, &["use"], false).await;
+    world.lock().unwrap().removed = json!({ "id": "r1", "ticket": "t1", "person": "person-1" });
+    let used = client.app.accounts.access_token().unwrap();
+    client.app.accounts.renew_refused(&used).await;
+    assert_eq!(client.get("/api/account").await.json()["signed_in"], false);
+    assert!(cached.exists(), "nothing goes while Edit has it open");
+    drop(client);
+    edit_server::offboard::clear_if_told(home.path());
+    assert!(!cached.exists(), "Edit's copy went");
+    assert!(own.exists(), "what isn't Edit's stays");
+
+    let client = open(&home, &base);
+    edit_server::offboard::attach(&client.app);
+    tokio::time::timeout(PATIENCE, async {
+        while home.path().join("leaving.json").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        world.lock().unwrap().cleared,
+        [json!({ "id": "r1", "ticket": "t1", "state": "cleared", "kept": "0" })]
+    );
 }
 
 // ── R2 and Convex ──

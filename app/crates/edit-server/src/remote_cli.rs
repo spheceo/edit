@@ -2,7 +2,9 @@
 //! reached through their Cloudflare Tunnels (tunnel.rs, the relay's `/v1/devices/all`), and what they sent to the cloud
 //! read back offline (logs, crashes, problem reports). It replaces apps/server/scripts/remote.ts, with none of the Bun
 //! server: the admin signed in to a home (`--home`, default `~/.edit-dev`) is renewed and used; the prod relay unless
-//! `--dev`. What's read is kept under `<temp>/edit-remote/`.
+//! `--dev`. What's read is kept under `<temp>/edit-remote/`. Somebody else's computer can be reached only while its
+//! owner lets admins in ("Let admins access my computers", support.rs): the relay gives no address for the others, so
+//! a request to one says why, and each request made is in its owner's history.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +20,7 @@ const DEV_RELAY: &str = "https://edit-relay-dev.sphe-g-personal.workers.dev";
 
 pub const HELP: &str = "edit remote — the team's computers: live through their Cloudflare Tunnels, offline from the cloud
 
-  devices                                   every computer: online, build, tunnel hostname, latest report
+  devices                                   every computer: online, build, latest report, and its address or why it can't be reached
   latest [mac]                              offline latest report (\"needs attention\"), or one computer's whole
   logs <mac> [since=2h] [grep=re] [level=warn|error] [area=x] [job=id] [lines=500]
                                             shipped log, also offline (job=id looks back 30d unless since is given)
@@ -192,7 +194,7 @@ fn out_dir() -> PathBuf {
     dir
 }
 
-/// Every computer with a tunnel: `{machine, name, hostname, build, online, seenAt, email}`.
+/// Every computer with a tunnel: `{name, build, online, email, support}`, and `hostname` for one that can be reached.
 async fn devices(signed: &Signed) -> Result<Vec<Value>, String> {
     let answer = signed
         .http
@@ -277,6 +279,18 @@ async fn find(signed: &Signed, name: Option<&String>) -> Result<Value, String> {
     find_device(&all, name).cloned()
 }
 
+/// Why a computer can't be reached (the relay's devices.ts `Reach`), or None when it can.
+fn shut(device: &Value) -> Option<&'static str> {
+    if !field(device, "hostname").is_empty() {
+        return None;
+    }
+    Some(match field(device, "support") {
+        "old" => "its Edit is from before it could check who may reach it, and has to update first",
+        "unknown" => "the accounts site couldn't say whether its owner allows it; try again",
+        _ => "its owner doesn't let admins access their computers",
+    })
+}
+
 /// A request to an Edit route through its computer's tunnel: its body, or a refusal with what it said.
 async fn tunnel(
     signed: &Signed,
@@ -285,6 +299,9 @@ async fn tunnel(
     route: &str,
     body: Option<String>,
 ) -> Result<String, String> {
+    if let Some(why) = shut(device) {
+        return Err(format!("{} can't be reached: {why}", field(device, "name")));
+    }
     let route = if route.starts_with('/') {
         route.to_owned()
     } else {
@@ -493,11 +510,10 @@ async fn run(asked: Asked) -> Result<(), String> {
                 };
                 let email = field(&one, "email");
                 println!(
-                    "{:<28} {state}  {:<10} seen {:<11} {}{}{}",
+                    "{:<28} {state}  {:<10} {}{}{}",
                     field(&one, "name"),
                     one.get("build").and_then(Value::as_str).unwrap_or("-"),
-                    ago(one.get("seenAt").and_then(Value::as_f64).unwrap_or(0.0)),
-                    field(&one, "hostname"),
+                    shut(&one).unwrap_or(field(&one, "hostname")),
                     if email.is_empty() {
                         String::new()
                     } else {

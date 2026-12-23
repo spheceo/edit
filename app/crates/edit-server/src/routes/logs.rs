@@ -13,6 +13,7 @@
 //!
 //! Only signed-in admins can read another Mac's shipped logs and timings or the team's reports.
 //! Resolve names against latest reports before reading any cached chunks in this Edit home.
+//! What leaves through the tunnel goes through `diag::for_team`, as what's sent does (`through_the_door`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -48,6 +49,38 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/trace/timings", get(timings))
         .route("/api/reports", get(reports))
         .route("/api/reports/latest", get(latest_reports))
+        .route_layer(axum::middleware::from_fn(through_the_door))
+}
+
+/// An answer to someone at another computer says what Edit was doing and nothing else of this one.
+async fn through_the_door(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let away = request
+        .extensions()
+        .get::<crate::tunnel::ThroughDoor>()
+        .is_some();
+    let response = next.run(request).await;
+    if !away {
+        return response;
+    }
+    let status = response.status();
+    let told = match axum::body::to_bytes(response.into_body(), usize::MAX).await {
+        Ok(bytes) => blocking(move || {
+            serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .map(diag::value_for_team)
+        })
+        .await
+        .ok()
+        .flatten(),
+        Err(_) => None,
+    };
+    match told {
+        Some(value) => (status, Json(value)).into_response(),
+        None => failed("Edit couldn't read its own log.").into_response(),
+    }
 }
 
 type Asked = Query<HashMap<String, String>>;

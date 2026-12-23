@@ -115,6 +115,7 @@ pub mod music_removal;
 pub mod names;
 pub mod native_sources;
 pub(crate) mod network;
+pub mod offboard;
 pub mod old_copies;
 pub mod open_files;
 pub mod opencode;
@@ -167,6 +168,7 @@ pub mod storyboard;
 pub mod subtitle_fixes;
 pub mod subtitles;
 pub mod subtitles_tools;
+pub mod support;
 pub mod take_voice;
 pub mod teaching;
 pub mod teaching_read;
@@ -273,6 +275,8 @@ pub struct App {
     /// the log's shipping to the team's cloud.
     pub machines: machines_line::Lines,
     pub tunnel: tunnel::Tunnel,
+    /// Admins on this computer when it isn't theirs (support.rs).
+    pub support: support::Support,
     /// The bots the person connected: their clips' links (bots.rs).
     pub(crate) bots: bots::Bots,
     pub(crate) devices: routes::devices::Directory,
@@ -319,6 +323,7 @@ impl App {
         let allowed = config::allowed_hosts(config.host.as_deref(), Some(&machine));
         let (accounts, relay, cloud) = accounts::open(&home, &store);
         let cloud_projects = Arc::new(cloud_projects::CloudProjects::open(&home, &machine));
+        let whose = Arc::downgrade(&accounts);
         let app = Arc::new_cyclic(|weak| Self {
             accounts,
             relay,
@@ -345,6 +350,7 @@ impl App {
             mcp: mcp::Mcp::default(),
             machines: machines_line::Lines::default(),
             tunnel: tunnel::Tunnel::default(),
+            support: support::Support::default(),
             bots: bots::Bots::default(),
             devices: routes::devices::Directory::default(),
             transfers: routes::transfers::Transfers::default(),
@@ -362,6 +368,11 @@ impl App {
             jobs: {
                 let jobs = jobs::Jobs::new(&home);
                 jobs.use_encoder_busy(encoder::busy);
+                jobs.use_who(move || {
+                    whose
+                        .upgrade()
+                        .map_or(accounts::who::Who::Unknown, |accounts| accounts.who())
+                });
                 jobs
             },
             feed: events::Feed::default(),
@@ -530,7 +541,11 @@ fn trial_servers_skip_real_work() {
 pub async fn serve(config: Config) -> std::io::Result<Server> {
     // Before anything opens a file or starts a child, which inherits it (open_files.rs).
     let files = open_files::raise();
+    // Someone removed from the team: the copies Edit keeps here go before anything opens them (offboard.rs).
+    let home = config.home.clone();
+    let _ = tokio::task::spawn_blocking(move || offboard::clear_if_told(&home)).await;
     let app = App::open(&config)?;
+    offboard::mark_left(&app);
     if let Some((before, after)) = files.filter(|(before, after)| after > before) {
         diag::info("server", &format!("open files allowed: {before} → {after}"));
     }
@@ -575,7 +590,17 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     if config.sign_in_on_terminal {
         app.accounts.sign_in_on_terminal(true);
     }
+    // A server that owns its process (never a test's) starts over once a sign-in ends (accounts/who.rs).
+    if config.port != 0 {
+        let weak = Arc::downgrade(&app);
+        app.accounts.when_ended(Arc::new(move || {
+            if let Some(app) = weak.upgrade() {
+                update::start_over(&app);
+            }
+        }));
+    }
     accounts::attach(&app);
+    offboard::attach(&app);
     exports::attach(&app);
     playback::attach(&app);
     refetch::attach(&app);

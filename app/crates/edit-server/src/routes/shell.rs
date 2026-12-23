@@ -8,13 +8,13 @@
 //!   GET  /api/window/next            the window's long poll (25 s): {focus, notices, badge?, icon?, show?, open?, quit?, relaunch?, build}
 //!   POST /api/notifications/reopen   {reopening}: Turn on in Edit's Linux Chrome profile
 //!   POST /api/presence               {ok: true}: the window was used now
-//!   GET  /api/memory                 {low: false} or {low: true, critical, app}
+//!   GET  /api/memory                 {low: false} or {low: true, critical, app}; app is null through the tunnel
 //!   GET  /api/memory/record          the memory record: now, peak, snapshot, isolation, estimates
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{Extension, Path, RawQuery, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,6 +25,7 @@ use crate::config::current_build;
 use crate::http::error::{not_found, ApiResult};
 use crate::http::host::query_param;
 use crate::routes::blocking;
+use crate::tunnel::ThroughDoor;
 use crate::window::Asking;
 use crate::App;
 
@@ -209,18 +210,51 @@ async fn presence(State(app): State<Arc<App>>) -> Response {
     Json(json!({ "ok": true })).into_response()
 }
 
-async fn memory(State(app): State<Arc<App>>) -> Response {
-    Json(app.platform.memory.answer().await).into_response()
+/// Which other app holds the most is for the person at this computer only, never through the tunnel.
+fn memory_answer(mut answer: Value, away: bool) -> Value {
+    if let Some(app) = answer.get_mut("app").filter(|_| away) {
+        *app = Value::Null;
+    }
+    answer
 }
 
-async fn memory_record(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn memory(State(app): State<Arc<App>>, away: Option<Extension<ThroughDoor>>) -> Response {
+    let answer = app.platform.memory.answer().await;
+    Json(memory_answer(answer, away.is_some())).into_response()
+}
+
+async fn memory_record(
+    State(app): State<Arc<App>>,
+    away: Option<Extension<ThroughDoor>>,
+) -> ApiResult<Response> {
     let record = Arc::clone(&app.platform.record);
-    let view = blocking(move || record.view()).await?;
+    let view = blocking(move || {
+        let view = record.view();
+        if away.is_some() {
+            crate::diag::value_for_team(view)
+        } else {
+            view
+        }
+    })
+    .await?;
     Ok((StatusCode::OK, Json(view)).into_response())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_biggest_app_is_named_only_at_the_computer() {
+        let low = json!({ "low": true, "critical": false, "app": { "name": "Chat", "bytes": 5 } });
+        assert_eq!(memory_answer(low.clone(), false), low);
+        assert_eq!(
+            memory_answer(low, true),
+            json!({ "low": true, "critical": false, "app": null })
+        );
+        assert_eq!(
+            memory_answer(json!({ "low": false }), true),
+            json!({ "low": false })
+        );
+    }
 
     #[test]
     fn only_a_missing_ffmpeg_reads_as_missing() {

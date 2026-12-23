@@ -7,8 +7,9 @@
 //! The tunnel lands on a door of its own: a second listener on loopback, never the port the window and the CLI use.
 //! Every request through it carries the person's accounts access token (RS256, checked here against the accounts
 //! site's JWKS: issuer, audience "edit", expiry and not-before with a minute's slack), and must be the person signed in
-//! to this Edit (an admin may come in too); anyone else's, however valid, is refused, as is one with none. Let in, it's
-//! answered as any request of the window's would be, the host and API-token checks being for the loopback port.
+//! to this Edit; anyone else's, however valid, is refused, as is one with none. An admin may come in too, for every
+//! request only while the person here lets admins in (support.rs). Let in, it's answered as any request of the window's
+//! would be, the host and API-token checks being for the loopback port.
 //!
 //!   GET  /remote/hello        who and what answers here: {machine, name, build, persistent, person, kind, model}
 //!   POST /remote/session      a 12 h session cookie (`edit_remote`, HttpOnly, Secure) for a phone's web view
@@ -104,12 +105,33 @@ pub struct Caller {
     pub admin: bool,
     pub name: Option<String>,
     pub email: Option<String>,
+    /// When their token was made (seconds).
+    issued: u64,
     until: u64,
     /// The credential's own expiry bounds a personal live stream even after the HTTP upgrade.
     pub(crate) expires: u64,
     /// A bot of theirs, not themselves (bots.rs).
     pub(crate) bot: Option<crate::bots::Bot>,
 }
+
+impl Caller {
+    /// Them on a computer that isn't theirs.
+    fn guest(&self) -> crate::support::Guest {
+        crate::support::Guest {
+            sub: self.sub.clone(),
+            issued: self.issued,
+            name: self
+                .name
+                .clone()
+                .or_else(|| self.email.clone())
+                .unwrap_or_else(|| "An admin".to_owned()),
+        }
+    }
+}
+
+/// On every request that came through the tunnel.
+#[derive(Clone, Copy, Debug)]
+pub struct ThroughDoor;
 
 struct Running {
     child: Arc<Mutex<Child>>,
@@ -224,6 +246,7 @@ impl Tunnel {
                 admin,
                 name: None,
                 email: None,
+                issued: now_ms() / 1000,
                 until: now_ms() + CHECKED_MS,
                 expires: now_ms() + SESSION_MS,
                 bot: None,
@@ -317,6 +340,7 @@ pub fn start(app: &Arc<App>) {
                 continue;
             }
             app.tunnel.forget_callers();
+            app.support.forget();
             // Another person, or nobody: this tunnel was the last one's.
             app.tunnel.stop_running(Some("the sign-in changed"));
             app.tunnel.look.lock().next_try_at = 0;
@@ -451,6 +475,8 @@ async fn ask(app: &Arc<App>) -> Result<(String, String), String> {
         "port": port,
         "persistent": persistent,
         "build": current_build(),
+        // The door asks whether this computer's owner lets an admin in (support.rs).
+        "guards": true,
     });
     if let Some(object) = body.as_object_mut() {
         if let Some(kind) = kind {
@@ -1007,6 +1033,8 @@ pub struct Claims {
     pub email: Option<String>,
     /// Seconds since the epoch.
     pub exp: Option<u64>,
+    /// When it was made; 0 when it doesn't say.
+    pub iat: u64,
     /// The bot it was made for (bots.rs); never in a person's own.
     pub bot: Option<crate::bots::Bot>,
 }
@@ -1161,6 +1189,7 @@ pub fn verify(
         name: text("name"),
         email: text("email"),
         exp,
+        iat: seconds(payload.get("iat")).unwrap_or(0),
         bot,
     })
 }
@@ -1259,6 +1288,7 @@ async fn person_of(app: &App, token: &str) -> Option<Caller> {
         admin: claims.admin,
         name: claims.name,
         email: claims.email,
+        issued: claims.iat,
         until: (now + CHECKED_MS).min(expires),
         expires,
         bot: claims.bot,
@@ -1381,12 +1411,79 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
         }
         request.extensions_mut().insert(who.clone());
     }
+    request.extensions_mut().insert(ThroughDoor);
+    if who.sub != owner {
+        return guest(&app, who, by_token, request, next).await;
+    }
     if who.bot.is_some() {
         request = match bots_request(request).await {
             Some(request) => request,
             None => return refuse(StatusCode::BAD_REQUEST, "Send a JSON object."),
         };
     }
+    answer(&app, who, by_token, None, request, next).await
+}
+
+/// An admin's request where someone else is signed in: answered only while its owner lets admins in, and cut off when
+/// they no longer do (support.rs).
+async fn guest(
+    app: &Arc<App>,
+    who: Caller,
+    by_token: bool,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    use crate::support;
+    let guest = who.guest();
+    let path = request.uri().path();
+    let what = match path {
+        // Named by what it asks to do, once it's read (`answer`).
+        "/remote/hello" | "/remote/admin" => None,
+        path => Some(support::use_of(request.method(), path)),
+    };
+    let refused = |why: &support::Refused| refuse(StatusCode::FORBIDDEN, why.words());
+    if let Err(why) = support::let_in(app, &guest, what).await {
+        return refused(&why);
+    }
+    // What they set going goes with their access too.
+    let agent = what
+        .filter(|what| *what == "agent")
+        .and_then(|_| support::agent_asked(path));
+    // A socket outlives its request: it ends by this (routes/streams.rs).
+    request.extensions_mut().insert(guest.clone());
+    let answered = tokio::select! {
+        response = answer(app, who, by_token, Some(&guest), request, next) => response,
+        () = support::ended(Arc::clone(app), guest.clone()) => {
+            return refuse(StatusCode::FORBIDDEN, "Access to this computer ended.");
+        }
+    };
+    if let Some(agent) = agent.filter(|_| answered.status().is_success()) {
+        support::left_for_later(app, &guest, Some(&agent));
+    }
+    if axum::body::HttpBody::size_hint(answered.body())
+        .exact()
+        .is_some_and(|bytes| bytes <= 256 * 1024)
+    {
+        return answered;
+    }
+    let app = Arc::clone(app);
+    answered.map(|body| {
+        axum::body::Body::from_stream(futures_util::StreamExt::take_until(
+            body.into_data_stream(),
+            Box::pin(support::ended(app, guest)),
+        ))
+    })
+}
+
+/// What a request let in gets.
+async fn answer(
+    app: &Arc<App>,
+    who: Caller,
+    by_token: bool,
+    guest: Option<&crate::support::Guest>,
+    request: Request,
+    next: Next,
+) -> Response {
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
     match (path.as_str(), method) {
@@ -1418,19 +1515,20 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
             }
             let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
             let now = now_ms();
+            let lasts = guest.map_or(SESSION_MS, |_| crate::support::SESSION_MS);
             {
                 let mut sessions = app.tunnel.sessions.lock();
                 sessions.retain(|_, one| one.until > now);
                 sessions.insert(
                     id.clone(),
                     Caller {
-                        until: now + SESSION_MS,
-                        expires: now + SESSION_MS,
+                        until: now + lasts,
+                        expires: now + lasts,
                         ..who
                     },
                 );
             }
-            let seconds = SESSION_MS / 1000;
+            let seconds = lasts / 1000;
             let mut response = answered(json!({ "ok": true, "expires_in": seconds }));
             if let Ok(cookie) = HeaderValue::from_str(&format!(
                 "{SESSION_COOKIE}={id}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={seconds}"
@@ -1443,13 +1541,11 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
             if !who.admin {
                 return refuse(StatusCode::FORBIDDEN, "Admins only.");
             }
-            let text = diag::scrub(
-                &crate::remote_actions::report(
-                    &app,
-                    "Diagnostics asked for by an admin (edit remote diagnostics).",
-                )
-                .await,
-            );
+            let text = crate::remote_actions::report_for_team(
+                app,
+                "Diagnostics asked for by an admin (edit remote diagnostics).",
+            )
+            .await;
             no_store(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
         }
         ("/remote/logs", Method::GET) => {
@@ -1457,7 +1553,7 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
                 return refuse(StatusCode::FORBIDDEN, "Admins only.");
             }
             let query = request.uri().query().unwrap_or("").to_owned();
-            logs(&app, &query).await
+            logs(app, &query).await
         }
         ("/remote/admin", Method::POST) => {
             if !who.admin {
@@ -1476,7 +1572,17 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
                 .clone()
                 .or_else(|| who.email.clone())
                 .unwrap_or_else(|| "Admin".to_owned());
-            admin(&app, &by, &body).await
+            let action = body.get("do").and_then(Value::as_str).unwrap_or("");
+            if let Some(guest) = guest {
+                let what = crate::support::use_of_action(action);
+                if let Err(why) = crate::support::let_in(app, guest, Some(what)).await {
+                    return refuse(StatusCode::FORBIDDEN, why.words());
+                }
+                if action == "hold" || action == "update-when-idle" || body.contains_key("hold") {
+                    crate::support::left_for_later(app, guest, None);
+                }
+            }
+            admin(app, &by, &body).await
         }
         _ if path.starts_with("/remote/") => refuse(StatusCode::NOT_FOUND, "not found"),
         _ => {
@@ -1522,12 +1628,14 @@ async fn logs(app: &Arc<App>, query: &str) -> Response {
         limit,
     };
     let home = app.store.home().to_path_buf();
-    let picked = tokio::task::spawn_blocking(move || crate::log_read::logs(&home, &asked)).await;
+    // Its lines, a job's story and what was left out, all as the team may read them.
+    let picked = tokio::task::spawn_blocking(move || {
+        crate::log_read::logs(&home, &asked)
+            .map(|picked| diag::value_for_team(serde_json::to_value(picked).unwrap_or(Value::Null)))
+    })
+    .await;
     match picked {
-        Ok(Ok(mut picked)) => {
-            picked.lines = picked.lines.iter().map(|line| diag::scrub(line)).collect();
-            answered(serde_json::to_value(picked).unwrap_or(Value::Null))
-        }
+        Ok(Ok(picked)) => answered(picked),
         Ok(Err(why)) => refuse(StatusCode::BAD_REQUEST, &why),
         Err(error) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
@@ -1713,8 +1821,7 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
                     return Ok(refuse(StatusCode::BAD_REQUEST, "sh needs command"));
                 }
                 let seconds = body.get("seconds").and_then(Value::as_f64).unwrap_or(60.0);
-                let shown: String = command.chars().take(120).collect();
-                diag::info("tunnel", &format!("admin {by}: sh {shown}"));
+                diag::info("tunnel", &format!("admin {by}: ran a command"));
                 let (code, output) = run_shell(command, seconds).await;
                 Ok(answered(
                     json!({ "ok": code == Some(0), "code": code, "output": output }),
@@ -1730,11 +1837,23 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
     done.unwrap_or_else(|why| refuse(StatusCode::BAD_REQUEST, &why))
 }
 
-/// `sh -c command`, its output (stdout and stderr, 1 MB at most) scrubbed, killed after `seconds` (1–600).
+/// `sh -c command`, its output (stdout and stderr, 1 MB at most) scrubbed, killed after `seconds` (1–600), or once
+/// nobody waits for it (the caller gone, or no longer let in).
 async fn run_shell(command: String, seconds: f64) -> (Option<i32>, String) {
+    struct Gone(Arc<AtomicBool>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
     let limit = Duration::from_secs_f64(seconds.clamp(1.0, 600.0));
+    let gone = Arc::new(AtomicBool::new(false));
+    let _gone = Gone(Arc::clone(&gone));
     tokio::task::spawn_blocking(move || {
-        let spawned = Command::new("/bin/sh")
+        let mut shell = Command::new("/bin/sh");
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut shell, 0);
+        let spawned = shell
             .args(["-c", &command])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1763,10 +1882,10 @@ async fn run_shell(command: String, seconds: f64) -> (Option<i32>, String) {
         let code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code(),
-                Ok(None) if began.elapsed() >= limit => {
+                Ok(None) if began.elapsed() >= limit || gone.load(Ordering::Acquire) => {
                     timed_out = true;
-                    let _ = child.kill();
-                    break child.wait().ok().and_then(|status| status.code());
+                    end_group(&mut child);
+                    break None;
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                 Err(_) => break None,

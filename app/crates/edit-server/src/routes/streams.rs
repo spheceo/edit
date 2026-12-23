@@ -99,11 +99,20 @@ async fn websocket(
     Query(query): Query<HashMap<String, String>>,
     headers: axum::http::HeaderMap,
     caller: Option<Extension<crate::tunnel::Caller>>,
+    guest: Option<Extension<crate::support::Guest>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let patches = query.get("patches").map(String::as_str) == Some("1");
     let desktop = desktop(&query, &headers);
-    let end = session_ended(Arc::clone(&app), caller);
+    let end = {
+        let app = Arc::clone(&app);
+        async move {
+            match guest {
+                Some(Extension(guest)) => crate::support::ended(app, guest).await,
+                None => session_ended(app, caller).await,
+            }
+        }
+    };
     upgrade.on_upgrade(move |socket| async move {
         tokio::select! {
             biased;

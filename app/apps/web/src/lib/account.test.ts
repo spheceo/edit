@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { accountAskAgainMs, accountGate, loadAccount, makesVideos, signInWithCode, useAccount, writesScripts, type Account } from "./account";
+import { accountAskAgainMs, accountGate, loadAccount, makesVideos, signInWithCode, useAccount, workKey, writesScripts, type Account } from "./account";
 
 const signedIn = (perms: string[], admin = false) => ({ person: { email: "a@b.c", name: "A", image: null }, perms, admin }) as unknown as Account;
 
@@ -78,5 +78,29 @@ describe("the sign-in gate", () => {
     expect(accountAskAgainMs("waiting", null)).toBeNull();
     expect(accountGate(null, true)).toBe("app");
     expect(accountGate(answer({ required: false }), true)).toBe("app");
+  });
+});
+
+describe("what one person left unsent on this computer", () => {
+  const person = (sub: string) => ({ ...signedIn(["use"]), signed_in: true, person: { sub, email: `${sub}@b.c`, name: sub, image: null } }) as unknown as Account;
+  it("keeps its old keys for whoever was here first, and never shows them to the next person", () => {
+    const kept = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value) });
+    vi.stubGlobal("window", { location: { reload: vi.fn() } });
+    try {
+      useAccount.setState({ account: person("a") });
+      expect(workKey("ideas.chat-draft.1")).toBe("ideas.chat-draft.1");
+      useAccount.setState({ account: person("b") });
+      const theirs = workKey("ideas.chat-draft.1");
+      expect(theirs).not.toBe("ideas.chat-draft.1");
+      // A page that opens before its server has said who's here is still the last person's.
+      useAccount.setState({ account: null });
+      expect(workKey("ideas.chat-draft.1")).toBe(theirs);
+      useAccount.setState({ account: person("a") });
+      expect(workKey("ideas.chat-draft.1")).toBe("ideas.chat-draft.1");
+    } finally {
+      useAccount.setState({ account: null });
+      vi.unstubAllGlobals();
+    }
   });
 });

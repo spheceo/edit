@@ -225,6 +225,8 @@ const DEAD_MS = 3 * 24 * HOUR;
 const WATCH_MS = 2 * MINUTE;
 const OPEN_MS = 24 * HOUR;
 const CONNECTED_MS = MINUTE;
+/** The longest a bot asking what's new is held for something to happen: under the minute most clients give a call. */
+const WAIT_MS = 45_000;
 /** The problems one person's bots and computers may report in a day. */
 const REPORTS = 20;
 
@@ -233,6 +235,8 @@ const plainFetch = ((input: string | URL | Request, init?: RequestInit) => fetch
 
 export class BotEvents {
   private readonly connected = new Map<string, { at: number; yes: boolean }>();
+  /** Bots asking what's new, held until something is told (`pollOrWait`). */
+  private readonly waiting = new Set<() => void>();
 
   constructor(
     private readonly state: { storage: Storage },
@@ -257,7 +261,7 @@ export class BotEvents {
     const connection = String(given.connection ?? "");
     if (op === "tell") return this.tell(given as unknown as Omit<Kept, "seq"> & { of?: string });
     if (op === "mine") return this.mark(connection, given as unknown as Omit<Open, "since" | "missed">);
-    if (op === "poll") return this.poll(connection, given);
+    if (op === "poll") return this.pollOrWait(connection, given);
     if (op === "subscribe") return this.subscribe(connection, given);
     if (op === "unsubscribe") return this.unsubscribe(connection, given);
     if (op === "hook") return this.hook(connection, given);
@@ -302,6 +306,7 @@ export class BotEvents {
     for (const one of old) await storage.delete(eventKey(one.seq));
     if (kept.what !== "feedback" && kept.what !== "offline") await storage.delete(`open:${kept.work}`);
     for (const hook of await this.hooks()) if (await this.wants(hook.connection, hook.filter, kept)) await this.queue(hook, seq);
+    for (const heard of this.waiting) heard();
     await this.wake();
     return {};
   }
@@ -346,7 +351,32 @@ export class BotEvents {
     };
   }
 
-  private async poll(connection: string, given: Record<string, unknown>): Promise<unknown> {
+  /** What's new, or the first of it to happen within `waitMs`: a bot that can't be woken asks once and is held. */
+  private async pollOrWait(connection: string, given: Record<string, unknown>): Promise<unknown> {
+    const wait = typeof given.waitMs === "number" && given.waitMs > 0 ? Math.min(WAIT_MS, given.waitMs) : 0;
+    let over = wait === 0;
+    let heard = () => {};
+    const listen = () => heard();
+    this.waiting.add(listen);
+    const timer = setTimeout(() => {
+      over = true;
+      heard();
+    }, wait);
+    try {
+      for (;;) {
+        // Listening before it looks: what's told while it reads isn't missed.
+        const next = new Promise<void>((resolve) => (heard = resolve));
+        const answer = await this.poll(connection, given);
+        if (over || answer.events.length > 0) return answer;
+        await next;
+      }
+    } finally {
+      clearTimeout(timer);
+      this.waiting.delete(listen);
+    }
+  }
+
+  private async poll(connection: string, given: Record<string, unknown>) {
     const filter = filterOf(given.arguments);
     const latest = await this.latest();
     const nextPollMs = MINUTE;

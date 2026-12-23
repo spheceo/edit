@@ -214,6 +214,25 @@ describe("its tools", () => {
     expect((await use("change_computer", { start_at_login: true })).refused).toContain("computer is needed");
   });
 
+  it("update a computer's Edit when it's idle, or now with its agents paused, and only one that can be", async () => {
+    answers["POST /api/bots/update"] = (one) => ({ updating: true, to: "nightly-2", now: one.body.pause ? "Updating" : "Once idle" });
+    expect((await use("update_computer", { computer: "Mac mini" })).refused).toContain("too old");
+    expect(asked.some((one) => one.method === "POST")).toBe(false);
+    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), update: { enabled: true, available: "nightly-2", phase: "idle", waits_for_idle: false }, needs_you: [{ work: `edit:${PROJECT}`, name: "Secret Case", asks: "Which county?" }] });
+    expect((await use("list_computers")).computers[0]).toMatchObject({ edit_build: "nightly-1", update: { available: "nightly-2" }, needs_you: [{ asks: "Which county?" }] });
+    expect(await use("update_computer", { computer: "Mac mini" })).toMatchObject({ computer: "Mac mini", now: "Once idle" });
+    expect(await use("update_computer", { computer: "Mac mini", pause_first: true })).toMatchObject({ now: "Updating" });
+    expect(asked.filter((one) => one.method === "POST").map((one) => [one.host, one.body])).toEqual([[MINI, { pause: false }], [MINI, { pause: true }]]);
+  });
+
+  it("say what an agent asked when it ended its turn, and the review link", async () => {
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: false, queued: 0, asks: "Which county is it?" } });
+    answers[`GET /api/projects/${PROJECT}/review`] = () => ({ url: "https://feedback.example/r/abc" });
+    expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "needs_answer", asks: "Which county is it?", answer_with: "send_message", review_link: "https://feedback.example/r/abc" });
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: true, queued: 0 } });
+    expect((await use("get_status", { work: `edit:${PROJECT}` })).state).toBe("working");
+  });
+
   it("start an edit from a script's document on the freest computer, for the channel last used", async () => {
     answers["POST /api/scripts/preview"] = () => ({ title: "A Doc" });
     answers["POST /api/projects"] = () => ({ rev: 1, project: { id: PROJECT } });
@@ -452,6 +471,19 @@ describe("telling bots", () => {
     devices[0].online = false;
     await ring(clock + 600_000);
     expect(delivered().map((one) => one.body.what)).toEqual(["offline"]);
+  });
+
+  it("holds a bot that asks what's new until something is, or its time is up", async () => {
+    const { cursor, computers } = await use("recent_events", { which: "all" });
+    expect(computers).toEqual([{ name: "Mac mini", online: true }, { name: "MacBook Pro", online: true }]);
+    const waiting = use("recent_events", { which: "all", cursor, wait_seconds: 45 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await tell({ id: "e1", what: "needs_answer", work: "edit:p123", text: "Which one?" });
+    expect((await waiting).events).toMatchObject([{ what: "needs_answer", text: "Which one?" }]);
+    // Somebody else's work doesn't wake a bot that asked for its own.
+    const own = use("recent_events", { cursor, wait_seconds: 0.1 });
+    await tell({ id: "e2", what: "finished", work: "edit:p999", text: "Done" });
+    expect((await own).events).toEqual([]);
   });
 
   it("answers a bot that can't be woken with what's new since it last looked", async () => {

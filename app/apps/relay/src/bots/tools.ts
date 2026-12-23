@@ -9,7 +9,7 @@ import type { Listed } from "../devices";
 import { ask, computersOf, fileLink, forNew, freest, look, Missing, onlineOf, reach, Refused, type Ctx, type Live, type Row } from "./computers";
 import { askEvents, EventError, WHATS } from "./events";
 import { fileProblem } from "./reports";
-import { bring, conversation, cut, doc, editOf, find, inner, linkOf, nameOf, rows, status, text, when, workOf, type Kind, type Work } from "./work";
+import { bring, conversation, cut, doc, editOf, find, inner, linkOf, nameOf, reviewLink, rows, status, text, when, workOf, type Kind, type Work } from "./work";
 
 const ACCOUNTS = "https://accounts.spheceo.com/account";
 
@@ -89,7 +89,7 @@ export const TOOLS = [
     ["work", "text"],
     "write",
   ),
-  tool("get_status", "Get status", "How a piece of work is going: what's being done now and how far, what's wrong and when Edit tries again, questions waiting for an answer, the agent's last reply, and its review link.", { work: WORK }, ["work"], "read"),
+  tool("get_status", "Get status", "How a piece of work is going: what's being done now and how far, what's wrong and when Edit tries again, what the agent asked at the end of its turn (asks), questions waiting for an answer, the agent's last reply, and its review link.", { work: WORK }, ["work"], "read"),
   tool("read_conversation", "Read the conversation", "The latest messages between the person, you and the agent about a piece of work.", { work: WORK, last: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, ["work"], "read"),
   tool("answer_question", "Answer a question", "Answers one of the questions get_status shows for an edit (footage that couldn't be fetched, for one). Ask the person when you don't know the answer.", { work: WORK, question: string("The question's id."), answer: string("One of the answers it takes, or a link if it asks for one.") }, ["work", "question", "answer"], "write"),
   tool("control_work", "Pause, resume or stop", "Pauses, resumes or stops the agent on a piece of work. Nothing made is lost. Only edits can be paused.", { work: WORK, action: { type: "string", enum: ["pause", "resume", "stop"] } }, ["work", "action"], "stop"),
@@ -109,7 +109,7 @@ export const TOOLS = [
     "write",
   ),
   tool("stop_notifying", "Stop webhooks", "Ends what notify_me set up: one address, or all of them.", { url: string("The address. Leave out for all.") }, [], "write"),
-  tool("recent_events", "What happened lately", "What finished, needs an answer, failed or got feedback, oldest first. Pass the cursor from the last answer to get only what's new; without one, the last day.", { cursor: string("From the last answer."), which: { type: "string", enum: ["mine", "all"], default: "mine" } }, [], "read"),
+  tool("recent_events", "What happened lately", "What finished, needs an answer, failed or got feedback, oldest first, and which computers are online. Pass the cursor from the last answer to get only what's new; without one, the last day. This is what to poll: with wait_seconds it answers as soon as something happens, or with no events when nothing did.", { cursor: string("From the last answer."), which: { type: "string", enum: ["mine", "all"], default: "mine", description: "mine: work you started or messaged. all: everything of the person's." }, wait_seconds: { type: "integer", minimum: 0, maximum: 45, default: 0, description: "How long to wait for something new." } }, [], "read"),
 ];
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -418,18 +418,10 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     if (work.kind === "idea") throw new Refused("An idea has no review link.");
     if (work.kind === "thumbnail") throw new Refused("Notes on a thumbnail are on its review page; Edit doesn't give them here. Its link is in get_status.");
     const { computer } = await bring(ctx, work, null);
-    const [answer, review] = await Promise.all([
-      ask(ctx, computer, "GET", `/api/host/${work.kind === "edit" ? "projects" : "scripts"}/${work.id}/feedback`),
-      work.kind === "edit"
-        ? ask(ctx, computer, "GET", `/api/projects/${work.id}/review`).catch((error: unknown) => {
-            if (error instanceof Missing) return {} as Row;
-            throw error;
-          })
-        : Promise.resolve({} as Row),
-    ]);
+    const [answer, review] = await Promise.all([ask(ctx, computer, "GET", `/api/host/${work.kind === "edit" ? "projects" : "scripts"}/${work.id}/feedback`), work.kind === "edit" ? reviewLink(ctx, computer, work) : null]);
     return {
       work: nameOf(work),
-      review_link: text(review, "url") ?? text(inner(review, "review"), "url") ?? text(inner(answer, "script"), "reviewUrl"),
+      review_link: review ?? text(inner(answer, "script"), "reviewUrl"),
       notes: rows(answer.notes).map(({ id, at, quote, author, text: words, status: state, replies, fix }) => ({ id, ...(typeof at === "number" ? { at_seconds: at } : {}), ...(quote == null ? {} : { about: quote }), author, text: words, state, replies, ...(fix == null ? {} : { fix }) })),
     };
   },
@@ -471,8 +463,13 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
 
   async recent_events(ctx, given) {
     const cursor = said(given, "cursor");
-    const answer = await askEvents(ctx.env, ctx.sub, "poll", { connection: ctx.bot.connection, cursor: cursor ?? "0", ...(cursor === null ? { maxAgeMs: 24 * 60 * 60_000 } : {}), arguments: { which: given.which ?? "mine" } });
-    return { events: rows(answer.events).map((one) => ({ at: one.timestamp, ...inner(one, "data") })), cursor: answer.cursor, more: answer.hasMore };
+    const answer = await askEvents(ctx.env, ctx.sub, "poll", { connection: ctx.bot.connection, cursor: cursor ?? "0", waitMs: typeof given.wait_seconds === "number" ? given.wait_seconds * 1_000 : 0, ...(cursor === null ? { maxAgeMs: 24 * 60 * 60_000 } : {}), arguments: { which: given.which ?? "mine" } });
+    // What happened is the answer, whether or not the computers can be listed.
+    const computers = await computersOf(ctx).catch((error: unknown) => {
+      if (error instanceof Refused) return [];
+      throw error;
+    });
+    return { events: rows(answer.events).map((one) => ({ at: one.timestamp, ...inner(one, "data") })), cursor: answer.cursor, more: answer.hasMore, computers: computers.map((one) => ({ name: one.name, online: one.online !== false })) };
   },
 };
 

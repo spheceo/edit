@@ -869,15 +869,28 @@ const addPerson = mutationPort({ ...ACTOR, email: "string", perms: "string[]?" }
   return { id };
 });
 
+/**
+ * The computers a person is signed in to Edit on: each sign-in's key (accounts knows by it, once the person is removed,
+ * whose computer asks to renew), what it called itself and the machine. Their bots are none of them.
+ */
+const devicesOf = async (tx: Reader, personId: string) =>
+  (await sessionsOf(tx, personId, CHANNEL_APP)).filter((session) => !isBot(session)).map((session) => ({ key: session.key, label: session.label, machine: session.machine ?? null, lastUsedAt: session.lastUsedAt }));
+
+const editDevices = queryPort({ ...ACTOR, personId: "string" }, async (tx, args) => {
+  await adminOf(tx, args.actor, args.proof);
+  return devicesOf(tx, args.personId);
+});
+
 const removePerson = mutationPort({ ...ACTOR, personId: "string" }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const found = await personOf(tx, args.personId);
   if (!found) throw fail("missing", "That person isn't on the list.");
   if (found._id === actor._id) throw fail("conflict", "Another admin has to remove you.");
+  const devices = await devicesOf(tx, found._id);
   const ended = await endSessions(tx, found._id);
   await tx.delete("accountPeople", found._id);
   await audit(tx, actor, "person.remove", found, { perms: found.perms, ended });
-  return { ended };
+  return { ended, devices };
 });
 
 const setPermissions = mutationPort({ ...ACTOR, personId: "string", app: "string", features: "string[]" }, async (tx, args) => {
@@ -1024,6 +1037,7 @@ export const accountsPorts: [string, Port][] = [
   ["accounts:person", person],
   ["accounts:auditLog", auditLog],
   ["accounts:addPerson", addPerson],
+  ["accounts:editDevices", editDevices],
   ["accounts:removePerson", removePerson],
   ["accounts:setPermissions", setPermissions],
   ["accounts:setAdmin", setAdmin],

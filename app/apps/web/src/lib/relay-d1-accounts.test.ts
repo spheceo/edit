@@ -24,7 +24,8 @@ let d1: Local;
 let ctx: PortCtx;
 let clock = T0;
 let n = 0;
-const PERSON = encode(10_001, new Uint8Array(16).fill(1));
+const PEOPLE = 10_001 + Object.keys(SCHEMA.tables).indexOf("accountPeople");
+const PERSON = encode(PEOPLE, new Uint8Array(16).fill(1));
 
 async function insert(table: string, fields: Record<string, unknown>): Promise<string> {
   const number = Object.keys(SCHEMA.tables).indexOf(table) + 10_001;
@@ -56,8 +57,26 @@ afterEach(async () => {
 
 describe("accounts through the relay", () => {
   it("can't be called: every accounts function is the accounts Worker's alone", () => {
-    expect(ACCOUNTS_FUNCTIONS).toHaveLength(34);
+    expect(ACCOUNTS_FUNCTIONS).toHaveLength(35);
     for (const name of ACCOUNTS_FUNCTIONS) for (const kind of ["query", "mutation", "action"]) expect(callable(name, kind)).toBe(false);
+  });
+});
+
+describe("removing someone", () => {
+  it("says which computers they were signed in to Edit on, never their bots or another app's", async () => {
+    const ADMIN = encode(PEOPLE, new Uint8Array(16).fill(9));
+    const { row } = rowOf("accountPeople", stringify({ _id: ADMIN, _creationTime: T0, email: "admin@example.com", emailKey: "admin@example.com", name: null, image: null, googleSub: null, perms: ["accounts:admin"], epoch: 0, addedAt: T0, addedBy: null, lastSignInAt: null, apps: {} }));
+    const { sql, values } = insertOf("accountPeople", row);
+    await d1.db.prepare(sql).bind(...values).run();
+    await insert("accountSessions", { ...session("laptop", "a"), machine: "m-laptop" });
+    await insert("accountSessions", { ...session("bot-abc-1", "a"), label: "A bot" });
+    await insert("accountSessions", { ...session("writer", "a"), app: "writer" });
+    const devices = [{ key: "laptop", label: "Edit on macOS", machine: "m-laptop", lastUsedAt: T0 - DAY }];
+    const run = (name: string, args: Record<string, unknown>) => PORTS.get(`accounts:${name}`)!.run(ctx, args) as Promise<unknown>;
+    expect(await run("editDevices", { actor: ADMIN, personId: PERSON })).toEqual(devices);
+    await expect(run("editDevices", { actor: PERSON, personId: ADMIN })).rejects.toThrow();
+    expect(await run("removePerson", { actor: ADMIN, personId: PERSON })).toEqual({ ended: 3, devices });
+    expect(await run("editDevices", { actor: ADMIN, personId: PERSON })).toEqual([]);
   });
 });
 
@@ -72,7 +91,7 @@ describe("bots connected to Edit", () => {
     expect(await run("botConnected", { sessionKey: "bot-abc-1" })).toBe(true);
     expect(await run("botConnected", { sessionKey: "k5" })).toBe(false);
     expect(await run("botConnected", { sessionKey: "bot-old-1" })).toBe(false);
-    const stranger = encode(10_001, new Uint8Array(16).fill(2));
+    const stranger = encode(PEOPLE, new Uint8Array(16).fill(2));
     expect(await run("endBot", { personId: stranger, sessionId: bot })).toEqual({ ended: 0 });
     expect(await run("endBot", { personId: PERSON, sessionId: edit })).toEqual({ ended: 0 });
     expect(await run("endBot", { personId: PERSON, sessionId: bot })).toEqual({ ended: 1 });

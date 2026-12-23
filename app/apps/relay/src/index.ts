@@ -4,6 +4,8 @@ import { trelloCard, trelloCards, trelloMove } from "./trello";
 import { manifest } from "./manifest";
 import { archiveScripts, cloud, emptyCleanups, portCtx, sweepFootage, sweepStorage, sweepUploads, type CloudEnv } from "./cloud";
 import { r2Config } from "./r2";
+import { sweepReports } from "./reports_sweep";
+import { pruneMachineHistory } from "./db/machine-history";
 import { media, type EdgeCache } from "./media";
 import { makeIdleReport, noteRead, r2Lister, useRoute, type UseStorage } from "./footage_use";
 import { ideasRoute, mayIdeas, NO_IDEAS, youtubeCheck, youtubeSearch } from "./ideas";
@@ -132,7 +134,8 @@ export default {
    * (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts), then (SCRIPT_ARCHIVE) idle scripts'
    * archive (`archiveScripts`: db/ports/script-archive.ts); and once a day after it, the R2 sweep (R2_SWEEP, `sweepStorage`: r2_sweep.ts, a dry run until a class is switched on); once a day after that (DAILY), uploads
    * no commit kept (`sweepUploads`, on D1 only) and the report of footage nobody has read in 14 days (footage_use.ts:
-   * a report only).
+   * a report only), what Edit sent of its own running over 30 days ago deleted (reports_sweep.ts), and the change log's
+   * day-old sightings of computers (db/machine-history.ts).
    */
   async scheduled(event: { cron?: string }, env: Env): Promise<void> {
     // Each job is awaited here, never handed to `waitUntil`: work a handler leaves behind is cut 30 s after it returns,
@@ -168,6 +171,8 @@ export default {
         r2 === null
           ? Promise.resolve()
           : report("footage unread report", makeIdleReport(env, r2Lister(r2)), (report: Awaited<ReturnType<typeof makeIdleReport>>) => `${report.idleDays} days: ${report.count} of ${report.objects} objects, ${(report.bytes / 1e9).toFixed(1)} GB (a report: nothing deleted)`),
+        r2 === null ? Promise.resolve() : report("reports sweep", sweepReports(r2), (done) => JSON.stringify(done)),
+        env.DB === undefined ? Promise.resolve() : report("machine history", pruneMachineHistory(env.DB), (gone: number) => (gone > 0 ? `${gone} removed` : null)),
       ]);
       return;
     }

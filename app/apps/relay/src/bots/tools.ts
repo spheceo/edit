@@ -153,7 +153,6 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
           memory_used_gb: gb(memory?.used),
           memory_total_gb: gb(memory?.total),
           load,
-          someone_using_it: live.in_use,
           agents_running: live.agents,
           exports_running: live.exports,
           working_on: live.working,

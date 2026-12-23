@@ -212,6 +212,35 @@ describe("a kick's sign-ins", () => {
   }, 60_000);
 });
 
+describe("a computer's headroom", () => {
+  it("is taken from every build, and never kept or told with when its person last used it", async () => {
+    const d1 = await local();
+    try {
+      const { store, sql } = await world(d1);
+      const { idleSeconds: _idle, userActive: _active, ...now } = HEADROOM;
+      const beats = [
+        { ...HEADROOM, heavy: false, why: "in use (idle 3 of 15 minutes)" },
+        { ...now, heavy: false, why: "Edit is in use" },
+      ];
+      for (const headroom of beats) {
+        expect(await store.call("farm", "mutation", "heartbeat", { ...beat("mac-1"), headroom }, JJ)).toMatchObject({ status: "success" });
+        const [kept] = sql.all('SELECT "headroom" FROM "editMachines"') as { headroom: string }[];
+        expect(JSON.parse(kept!.headroom)).toEqual({ ...now, heavy: false, why: "Edit is in use" });
+      }
+      // One kept by an earlier relay is told without it too, and loses it at its next change.
+      sql.run('UPDATE "editMachines" SET "headroom" = ?', JSON.stringify(HEADROOM));
+      const told = (await store.call("farm", "query", "machines", {}, JJ)) as { value: { headroom: object }[] };
+      expect(told.value[0]!.headroom).toEqual(now);
+      await store.call("farm", "mutation", "release", { machineId: "mac-1", taskId: "task-1", why: "in use (idle 0 of 15 minutes)", small: true, heavy: true }, JJ);
+      const text = JSON.stringify([sql.all('SELECT * FROM "editMachines"'), sql.all('SELECT * FROM "editTasks"')]);
+      expect(text).not.toMatch(/idle|userActive/);
+      sql.close();
+    } finally {
+      await d1.dispose();
+    }
+  }, 60_000);
+});
+
 describe("the Machines store's live reads", () => {
   it("answer at once, again after each write that changes the answer, and end on a query's error", async () => {
     const sql = await localSql();

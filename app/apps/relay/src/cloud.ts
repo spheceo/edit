@@ -784,7 +784,8 @@ async function removeOldCopy(r2: R2, key: string, kind: string, queued: number):
   return removeGeneration(r2, key, head.headers.get("etag"));
 }
 
-async function removeGeneration(r2: R2, key: string, etag: string | null): Promise<boolean> {
+/** Deletes `key` only while it's still the file `etag` names. */
+export async function removeGeneration(r2: R2, key: string, etag: string | null): Promise<boolean> {
   if (!etag) throw new Error("R2 returned no ETag for the queued file.");
   const answer = await r2Fetch(r2, "DELETE", key, {}, {
     allow404: true, allow412: true, signed: { "if-match": etag },

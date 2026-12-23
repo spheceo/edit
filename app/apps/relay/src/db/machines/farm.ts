@@ -240,8 +240,9 @@ function expire(ctx: Ctx, t: Task, now: number): void {
 // ---------------------------------------------------------------- validators (editFarmSchema.ts)
 
 const headroomFields = v.object({
-  idleSeconds: v.number(),
-  userActive: v.boolean(),
+  // How long since the person touched their computer: Edits from before Dec 23 send it. Dropped (`headroomOf`).
+  idleSeconds: v.optional(v.number()),
+  userActive: v.optional(v.boolean()),
   load: v.number(),
   trend: v.string(),
   availableBytes: v.number(),
@@ -252,6 +253,13 @@ const headroomFields = v.object({
   heavy: v.boolean(),
   why: v.optional(v.string()),
 });
+/** What's kept and told of a machine's headroom: never when its person last used it, which older Edits send. */
+function headroomOf(given: Record<string, unknown>): Record<string, unknown> {
+  const { idleSeconds: _idle, userActive: _active, ...kept } = given;
+  return typeof kept.why === "string" ? { ...kept, why: plainWhy(kept.why) } : kept;
+}
+/** Older Edits said for how long: "in use (idle 3 of 15 minutes)". */
+const plainWhy = (why: string): string => why.replace(/\bin use \(idle[^)]*\)/, "Edit is in use");
 const speedFields = v.object({ exportSpv: v.optional(v.number()), chunkSpv: v.optional(v.number()), downloadBps: v.optional(v.number()) });
 const footageFields = v.object({ totalBytes: v.number(), projects: v.array(v.object({ id: v.string(), bytes: v.number(), complete: v.boolean() })) });
 const estimateFields = v.object({ seconds: v.number(), memoryBytes: v.number(), footageBytes: v.number() });
@@ -290,6 +298,7 @@ const heartbeat: MachinePort = {
     const ownerName = nameOf(who);
     const data = {
       ...args,
+      headroom: headroomOf(args.headroom as Record<string, unknown>),
       owner: who.subject,
       ...(ownerName === undefined ? {} : { ownerName }),
       encoders: a.encoders.slice(0, 8).map((one) => one.slice(0, 40)),
@@ -332,7 +341,7 @@ const claim: MachinePort = {
     const m = ownMachine(ctx, who, a.machineId);
     const now = ctx.now();
     const headroom = m.headroom as Record<string, unknown> | undefined;
-    ctx.db.patch(MACHINES, m._id, { lastSeen: now, ...(headroom ? { headroom: { ...headroom, small: a.small, heavy: a.heavy } } : {}) });
+    ctx.db.patch(MACHINES, m._id, { lastSeen: now, ...(headroom ? { headroom: { ...headroomOf(headroom), small: a.small, heavy: a.heavy } } : {}) });
     if (m.status !== "up" || m.env !== "prod") return null;
     const running = machineTasks(ctx, a.machineId, "running");
     // Renders at once: one, or a boat cluster's slots.
@@ -412,8 +421,8 @@ const release: MachinePort = {
     if (!t || t.machine !== a.machineId || t.state !== "running") return { ok: false };
     const now = ctx.now();
     const headroom = m.headroom as Record<string, unknown> | undefined;
-    if (headroom) ctx.db.patch(MACHINES, m._id, { headroom: { ...headroom, small: a.small, heavy: a.heavy } });
-    requeue(ctx, t, a.why.slice(0, 300), now);
+    if (headroom) ctx.db.patch(MACHINES, m._id, { headroom: { ...headroomOf(headroom), small: a.small, heavy: a.heavy } });
+    requeue(ctx, t, plainWhy(a.why).slice(0, 300), now);
     placeOwner(ctx, t.owner as string, now);
     return { ok: true };
   },
@@ -798,7 +807,7 @@ const machines: MachinePort = {
         encoders: m.encoders,
         claude: m.claude,
         lastSeen: m.lastSeen,
-        headroom: m.headroom ?? null,
+        headroom: m.headroom ? headroomOf(m.headroom as Record<string, unknown>) : null,
         footage: m.footage,
         supportDevice: m.supportDevice ?? null,
         running,

@@ -6,6 +6,10 @@ import { v } from "./values";
  * convex/editSupport.ts, line for line, on the object's SQLite (docs.ts). Updates, diagnostics, resume and run: what
  * an admin asks of a Mac, which the Mac claims and finishes. A claim and a finish are each one transaction, so a
  * command is claimed once, and one failed while still pending can't then be claimed.
+ *
+ * Only builds before nightly-141 still ask here, and they know nothing of "Let admins access my computers" (the
+ * server's support.ts), so since Dec 23 nobody asks anything of a computer that isn't their own through this queue, and
+ * a command another person left in it is never handed out or claimed. An admin reaches a computer at its own door.
  */
 
 const DEVICES = "editSupportDevices";
@@ -17,6 +21,14 @@ const pendingOf = (ctx: MachinesCtx, deviceId: string, now: number, take: number
   ctx.db.index(COMMANDS, "by_device_state_expiry", { eq: [deviceId, "pending"], range: { gt: now }, take, ...(where === undefined ? {} : { where }) });
 const claimedOf = (ctx: MachinesCtx, deviceId: string, take: number, where?: Record<string, string>) =>
   ctx.db.index(COMMANDS, "by_device_state_expiry", { eq: [deviceId, "claimed"], take, ...(where === undefined ? {} : { where }) });
+
+/** The computer, for its owner alone. */
+const own = (ctx: MachinesCtx, deviceId: string, subject: string) => {
+  const target = device(ctx, deviceId);
+  if (target !== null && target.owner !== subject) throw new Refusal("Only its owner can ask this of a computer here. Update Edit: an admin reaches one directly, when its owner allows it.");
+  if (!target?.enabled) throw new Refusal("Device has not enabled support.");
+  return target;
+};
 
 const register: MachinePort = {
   kind: "mutation",
@@ -48,8 +60,8 @@ const devices: MachinePort = {
   kind: "query",
   args: {},
   run(ctx, caller) {
-    admin(caller);
-    return ctx.db.all(DEVICES, 500);
+    const who = admin(caller);
+    return ctx.db.all(DEVICES, 500).filter((one) => one.owner === who.subject);
   },
 };
 
@@ -95,7 +107,7 @@ const pending: MachinePort = {
     if (!target || !target.enabled || target.owner !== who.subject) return [];
     const kinds = a.kinds ?? ["update"];
     const items = pendingOf(ctx, a.deviceId, ctx.now(), 50);
-    return items.filter((item) => kinds.includes(item.kind as string));
+    return items.filter((item) => item.operator === who.subject && kinds.includes(item.kind as string));
   },
 };
 
@@ -106,8 +118,7 @@ const requestUpdate: MachinePort = {
     const who = admin(caller);
     const a = args as { deviceId: string; commandId: string };
     validId(a.commandId);
-    const target = device(ctx, a.deviceId);
-    if (!target?.enabled) throw new Refusal("Device has not enabled support.");
+    const target = own(ctx, a.deviceId, who.subject);
     if (command(ctx, a.commandId)) throw new Refusal("Command already exists.");
     if (pendingOf(ctx, a.deviceId, ctx.now(), 1, { kind: "update" })[0]) throw new Refusal("This device already has a pending update.");
     if (claimedOf(ctx, a.deviceId, 1, { kind: "update" })[0]) throw new Refusal("This device already has an update in progress.");
@@ -129,8 +140,7 @@ const requestAction: MachinePort = {
       if (!a.projectId) throw new Refusal("Name the project to resume.");
       validId(a.projectId);
     }
-    const target = device(ctx, a.deviceId);
-    if (!target?.enabled) throw new Refusal("Device has not enabled support.");
+    const target = own(ctx, a.deviceId, who.subject);
     if (command(ctx, a.commandId)) throw new Refusal("Command already exists.");
     const now = ctx.now();
     ctx.db.insert(COMMANDS, {
@@ -157,8 +167,7 @@ const requestRun: MachinePort = {
     const a = args as { deviceId: string; commandId: string; payload: string; minutes?: number };
     validId(a.commandId);
     if (a.payload.length === 0 || a.payload.length > PAYLOAD_MAX) throw new Refusal(`A request is 1 to ${PAYLOAD_MAX} characters.`);
-    const target = device(ctx, a.deviceId);
-    if (!target?.enabled) throw new Refusal("Device has not enabled support.");
+    const target = own(ctx, a.deviceId, who.subject);
     if (command(ctx, a.commandId)) throw new Refusal("Command already exists.");
     const minutes = Math.min(60, Math.max(1, Math.round(a.minutes ?? 10)));
     const now = ctx.now();
@@ -187,7 +196,7 @@ const claim: MachinePort = {
     const a = args as { deviceId: string; commandId: string };
     const target = device(ctx, a.deviceId);
     const item = command(ctx, a.commandId);
-    if (!target?.enabled || target.owner !== who.subject || !item || item.deviceId !== a.deviceId || item.owner !== who.subject || item.state !== "pending" || (item.expiresAt as number) <= ctx.now()) return false;
+    if (!target?.enabled || target.owner !== who.subject || !item || item.deviceId !== a.deviceId || item.owner !== who.subject || item.operator !== who.subject || item.state !== "pending" || (item.expiresAt as number) <= ctx.now()) return false;
     ctx.db.patch(COMMANDS, item._id, { state: "claimed" });
     return true;
   },
@@ -218,7 +227,7 @@ const history: MachinePort = {
   run(ctx, caller, args) {
     const who = person(caller);
     const target = device(ctx, args.deviceId as string);
-    if (!target || (who.admin !== true && target.owner !== who.subject)) throw new Refusal("Device unavailable.");
+    if (!target || target.owner !== who.subject) throw new Refusal("Device unavailable.");
     return ctx.db.index(COMMANDS, "by_device", { eq: [args.deviceId], order: "desc", take: 50 });
   },
 };

@@ -387,6 +387,33 @@ describe("/v1/machines/call by backend state", () => {
   });
 });
 
+describe("the old remote-support queue", () => {
+  let d1: Local;
+  beforeAll(async () => {
+    d1 = await local();
+  }, 60_000);
+
+  it("takes nothing for another person's computer, and never hands out what an admin left there", async () => {
+    const { store, sql } = await world(d1);
+    const said = async (kind: "query" | "mutation", name: string, args: Record<string, unknown>, who = SPHE) => (await store.call("support", kind, name, args, who)) as { status: string; value?: unknown; errorMessage?: string };
+    const device = (deviceId: string) => ({ deviceId, label: deviceId, build: "nightly-120", enabled: true });
+    await store.call("support", "mutation", "register", device("mac-jj-1"), JJ);
+    await said("mutation", "register", device("mac-sphe-1"));
+    for (const [name, more] of [["requestUpdate", {}], ["requestAction", { kind: "diagnostics" }], ["requestRun", { payload: "{}" }]] as const) {
+      expect(await said("mutation", name, { deviceId: "mac-jj-1", commandId: `command-${name}`, ...more })).toMatchObject({ status: "error", errorMessage: expect.stringMatching(/^only its owner/iu) as string });
+    }
+    await said("mutation", "requestRun", { deviceId: "mac-sphe-1", commandId: "command-own", payload: "{}" });
+    expect(await said("query", "pending", { deviceId: "mac-sphe-1", kinds: ["run"] })).toMatchObject({ value: [{ commandId: "command-own" }] });
+    expect(await said("mutation", "claim", { deviceId: "mac-sphe-1", commandId: "command-own" })).toMatchObject({ value: true });
+    // One an admin asked for before the queue was closed.
+    await said("mutation", "requestRun", { deviceId: "mac-sphe-1", commandId: "command-before", payload: "{}" });
+    sql.run(`UPDATE "editSupportCommands" SET "operator" = 'someone-else' WHERE "commandId" = 'command-before'`);
+    expect(await said("query", "pending", { deviceId: "mac-sphe-1", kinds: ["run"] })).toMatchObject({ value: [] });
+    expect(await said("mutation", "claim", { deviceId: "mac-sphe-1", commandId: "command-before" })).toMatchObject({ value: false });
+    expect(await said("query", "history", { deviceId: "mac-jj-1" })).toMatchObject({ status: "error" });
+  });
+});
+
 describe("the ported functions", () => {
   it("are every function Edit calls, and none is missing a port", () => {
     const called = Object.entries(CALLS).flatMap(([area, names]) => Object.keys(names).map((name) => `${area === "farm" ? "editFarm" : "editSupport"}:${name}`));

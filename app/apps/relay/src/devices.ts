@@ -1,15 +1,17 @@
 // Each person's computers, reachable from anywhere (Sphe, Dec 9: sign in on the phone "and instantly be able to access
 // your devices"). Every Edit signed in on a computer holds a Cloudflare named tunnel of its own, one per person and
 // computer, made here on its first ask and kept: a hostname on spheceo.com whose requests come down the tunnel to that
-// Edit's remote door (the server's tunnel.ts), which lets in only the same person's accounts token. Nobody sees
+// Edit's remote door (the server's tunnel.ts), which lets in the same person's accounts token. Nobody sees
 // another's computers: a person's tunnels are kept under their own `Devices` object, and each tunnel's name and
 // hostname hash their account id with the computer's.
 //
-//   POST   /v1/devices/tunnel    from Edit: {machine, name, port, persistent, build, kind?, model?}
+//   POST   /v1/devices/tunnel    from Edit: {machine, name, port, persistent, build, guards?, kind?, model?}
 //                                → {hostname, token}  (made the first time; the ingress pointed at `port` each time)
 //   GET    /v1/devices           from the phone: {devices: [{machine, name, hostname, persistent, online, build,
 //                                kind, model, seenAt, offlineSince}]}, `online` as Cloudflare sees the tunnel (null:
 //                                unknown now)
+//   GET    /v1/devices/all       for an admin: everyone's. One that isn't their own comes without its hostname, machine
+//                                id and account id, unless its owner lets admins reach it (see `forAdmin`)
 //   DELETE /v1/devices/<machine> forget a computer: its tunnel and hostname deleted (it asks again as Edit starts there)
 //
 // `kind` ("laptop" | "desktop" | "server") and `model` ("MacBookAir10,1") are what the computer says it is (the
@@ -20,11 +22,17 @@
 // isn't persistent went when its window closed, one that is is asleep, off or without a network. The token runs
 // `cloudflared` there; it never leaves that Edit, which keeps it in memory only.
 //
+// "Let admins access my computers" (accounts' src/support.ts, Dec 23) is checked by the computer itself, at its door
+// (the server's support.ts). A build from before that check still lets any admin in, so its address is what's kept from
+// them here: an ask says `guards: true` when its door checks, and the list of everyone's gives an admin somebody else's
+// address only when that computer guards and the accounts site says its owner allows it. The hostname itself can't
+// be changed to an unguessable one yet: builds before then list their own person's computers only by the hash above.
+//
 // Dev and prod never share a tunnel: each relay names its own (TUNNEL_PREFIX, "edit" or "edit-dev"). Needs
 // TUNNELS_API_TOKEN (Account · Cloudflare Tunnel · Edit, Zone · DNS · Edit on spheceo.com) and R2_ACCOUNT_ID (the
 // account the tunnels are in); without them every route answers 503.
 
-import { allow, burstKey, type AuthEnv } from "./auth";
+import { allow, burstKey, issuer, type AuthEnv } from "./auth";
 import { json } from "./http";
 
 const ZONE = { id: "8421eedfb2157133b28d59871fc8428b", name: "spheceo.com" };
@@ -71,6 +79,8 @@ export interface Device {
   /** When its Edit last asked for the tunnel (it does as it starts, and when host mode changes). */
   seenAt: number;
   createdAt: number;
+  /** Its door checks whether its owner lets an admin in. */
+  guards?: boolean;
   sub?: string;
   email?: string | null;
 }
@@ -87,9 +97,38 @@ export interface Listed {
   online: boolean | null;
   seenAt: number;
   offlineSince: number | null;
+  guards?: boolean;
   /** Present in GET /v1/devices/all for admins. */
   sub?: string;
   email?: string | null;
+}
+
+/** Whether the admin asking may reach a computer: "off" (its owner doesn't allow it), "old" (its Edit is from before it could check), "unknown" (the accounts site couldn't be asked). */
+export type Reach = "own" | "on" | "off" | "old" | "unknown";
+
+/** A computer in the list of everyone's: one the admin can't reach has no address, and nothing its address is made from. */
+export type ForAdmin = Pick<Listed, "name" | "build" | "kind" | "model" | "online" | "persistent" | "email"> & Partial<Listed> & { support: Reach };
+
+/** Everyone's computers as one admin is told of them. `allowed`: who lets admins in, by account id (null: couldn't be read, so nobody does). */
+export function forAdmin(rows: Listed[], admin: string, allowed: Record<string, unknown> | null): ForAdmin[] {
+  return rows.map((row): ForAdmin => {
+    if (row.sub === admin) return { ...row, support: "own" };
+    const { name, build, kind, model, online, persistent, email } = row;
+    const support: Reach = allowed === null ? "unknown" : row.sub === undefined || !Object.hasOwn(allowed, row.sub) || allowed[row.sub] !== true ? "off" : row.guards === true ? "on" : "old";
+    if (support !== "on") return { name, build, kind, model, online, persistent, email, support };
+    return { name, build, kind, model, online, persistent, email, machine: row.machine, hostname: row.hostname, support };
+  });
+}
+
+/** Who lets admins reach their computers, from the accounts site as the admin asking; null when it couldn't be read. */
+async function whoAllows(request: Request, env: DevicesEnv): Promise<Record<string, unknown> | null> {
+  try {
+    const answer = await fetch(`${issuer(env)}/app/support`, { headers: { authorization: request.headers.get("authorization") ?? "" }, signal: AbortSignal.timeout(8_000), redirect: "manual" });
+    const people = answer.ok ? ((await answer.json()) as { people?: unknown }).people : null;
+    return typeof people === "object" && people !== null && !Array.isArray(people) ? (people as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function devicesRoute(request: Request, url: URL, env: DevicesEnv): Promise<Response> {
@@ -108,7 +147,9 @@ export async function devicesRoute(request: Request, url: URL, env: DevicesEnv):
     if (request.method !== "GET") return json(405, { error: "GET /v1/devices/all" });
     if (!found.admin) return json(403, { error: "Admins only." });
     const team = env.DEVICES.get(env.DEVICES.idFromName("__team__"));
-    return team.fetch(new Request("https://devices/list", { headers }));
+    const [answer, allowed] = await Promise.all([team.fetch(new Request("https://devices/list", { headers })), whoAllows(request, env)]);
+    if (!answer.ok) return answer;
+    return json(200, { devices: forAdmin(((await answer.json()) as { devices: Listed[] }).devices, found.sub, allowed) });
   }
   const person = env.DEVICES.get(env.DEVICES.idFromName(found.sub));
   if (url.pathname === "/v1/devices/tunnel") {
@@ -335,6 +376,7 @@ export class Devices {
         model: text(body.model, 80) ?? kept?.model ?? null,
         seenAt: now,
         createdAt: kept?.createdAt ?? now,
+        guards: body.guards === true,
         sub,
         email: email ?? kept?.email ?? null,
       };
@@ -368,6 +410,7 @@ export class Devices {
           online,
           seenAt: device.seenAt,
           offlineSince: online === false && Number.isFinite(inactive) ? inactive : null,
+          guards: device.guards === true,
           ...(device.sub ? { sub: device.sub } : {}),
           ...(device.email !== undefined ? { email: device.email } : {}),
         };

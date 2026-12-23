@@ -13,7 +13,7 @@ import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 
 import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
 import { ChatDock } from "../components/ChatDock";
-import { attachFiles, picturesOnly, type Uploader } from "../lib/chatFiles";
+import { attachFiles, THUMBNAIL_FILES, type Uploader } from "../lib/chatFiles";
 import { AppMenu } from "../components/AppMenu";
 import { ChannelLogo } from "../components/Channels";
 import { UpdateButton } from "../components/UpdateButton";
@@ -322,12 +322,12 @@ export function ThumbnailScreen({ id }: { id: string }) {
       .finally(() => switching.current--);
   };
 
-  // The chat's uploader (lib/chatFiles.ts): a picture into the thumbnail's images, given to Claude with the message.
+  // The chat's uploader (lib/chatFiles.ts): a picture into the thumbnail's images as its message is sent.
   const chatKey = `thumb:${id}`;
   const chatUpload = useMemo<Uploader>(() => (file, progress, signal) => addPicture(id, file, progress, signal), [id]);
-  const attachToChat = (files: File[]) => {
-    const refused = attachFiles(chatKey, files, chatUpload, picturesOnly);
-    if (refused.length > 0) toastError(new Error(refused.join(" · ")), "attach the files");
+  const attachToChat = (given: DataTransfer) => {
+    const refused = attachFiles(chatKey, given, THUMBNAIL_FILES);
+    if (refused.length > 0) useEditor.getState().toast(refused.join(" · "));
   };
   // Pictures pasted anywhere on the page go to Claude with the next message.
   useEffect(() => {
@@ -336,10 +336,9 @@ export function ThumbnailScreen({ id }: { id: string }) {
       (target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) || document.querySelector('[role="dialog"]') !== null;
     const onPaste = (event: ClipboardEvent) => {
       if (elsewhere(event.target)) return;
-      const files = [...(event.clipboardData?.files ?? [])].filter((file) => file.type.startsWith("image/"));
-      if (files.length === 0) return;
+      if (event.clipboardData === null || event.clipboardData.files.length === 0) return;
       event.preventDefault();
-      attachToChat(files);
+      attachToChat(event.clipboardData);
     };
     window.addEventListener("paste", onPaste);
     return () => {
@@ -369,10 +368,9 @@ export function ThumbnailScreen({ id }: { id: string }) {
         if ([...event.dataTransfer.items].some((item) => item.kind === "file")) event.preventDefault();
       }}
       onDrop={(event) => {
-        const files = [...event.dataTransfer.files].filter((file) => file.type.startsWith("image/"));
-        if (files.length === 0) return;
+        if (event.dataTransfer.files.length === 0) return;
         event.preventDefault();
-        attachToChat(files);
+        attachToChat(event.dataTransfer);
       }}
     >
       <Header
@@ -438,7 +436,7 @@ export function ThumbnailScreen({ id }: { id: string }) {
           )}
         </main>
         <ChatDock working={running}>
-          <div className="flex min-h-0 flex-1 flex-col pt-2">{thumb === null ? <ChatShell loading /> : <Chat id={id} thumb={thumb} upload={chatUpload} viewing={viewing} onSending={() => viewing !== undefined && setView(viewing)} onAsked={() => void load()} />}</div>
+          <div className="flex min-h-0 flex-1 flex-col pt-2">{thumb === null ? <ChatShell loading /> : <Chat id={id} thumb={thumb} upload={chatUpload} viewing={viewing} onSending={() => viewing !== undefined && setView((now) => now ?? viewing)} onAsked={() => void load()} />}</div>
         </ChatDock>
       </div>
     </div>
@@ -875,7 +873,10 @@ function Chat({ id, thumb, upload, viewing, onSending, onAsked }: { id: string; 
   const running = working(thumb);
   const entries = conversationEntries(thumb.chat, thumb.createdAt, running ? thumb.run : null, (turn) => (turn.images ?? []).map((image) => ({ name: thumb.images.find((one) => one.id === image)?.name ?? "picture", kind: "image" as const, url: sourceUrl(thumb.id, image) })));
   const quiet = running && thumb.run !== null && thumb.run.trace === undefined && thumb.run.tools === undefined && thumb.run.said === undefined;
-  const files = useMemo(() => ({ upload, accept: picturesOnly }), [upload]);
+  // The thumbnail open now: one sent from another, its pictures up only after leaving it, reads nothing into this page.
+  const open = useRef(id);
+  open.current = id;
+  const files = useMemo(() => ({ ...THUMBNAIL_FILES, upload }), [upload]);
   return (
     <AgentChat
       adapter={{
@@ -884,7 +885,7 @@ function Chat({ id, thumb, upload, viewing, onSending, onAsked }: { id: string; 
         source: { entries, running, loaded: true },
         deliver: (message, attached) => {
           onSending();
-          return thumbnailsApi.chat(id, message, attached.map((one) => one.landed as string), viewing).then(() => onAsked());
+          return thumbnailsApi.chat(id, message, attached.map((one) => one.landed as string), viewing).then(() => open.current === id && onAsked());
         },
         stop: () => void thumbnailsApi.stop(id).then(onAsked, (error: unknown) => toastError(error, "stop it")),
         // A picture has no timeline: times the agent gives are marked, and clicking them does nothing (Sphe, Nov 18).

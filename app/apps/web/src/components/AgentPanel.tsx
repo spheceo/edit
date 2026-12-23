@@ -37,8 +37,8 @@ import { useWatching } from "../lib/watching";
 import { addQuote, parseQuoted } from "../lib/chatQuotes";
 import { QuoteSelection } from "./QuoteSelection";
 import { openMenu, type MenuItem } from "./ContextMenu";
-import { ChatComposer, QueueIsland, SentFiles, type SendResult } from "./ChatComposer";
-import type { Accept, ChatFile, Uploader } from "../lib/chatFiles";
+import { ChatComposer, landingWords, QueueIsland, SentFiles, useLasting, type SendResult } from "./ChatComposer";
+import { PROJECT_FILES, type ChatFile, type ChatUploads } from "../lib/chatFiles";
 import type { ChatQuote } from "../lib/chatQuotes";
 import { PinChat, usePinChat, useStickToBottom } from "../lib/chatScroll";
 import { UserWords } from "./Quotes";
@@ -216,7 +216,7 @@ export type ChatAdapter = {
   times?: ChatTimes;
   /** Where Quote and "Add to chat" put the words: the composer's, unless null (none). */
   quoteChat?: string | null;
-  files?: { upload: Uploader; accept?: Accept } | null;
+  files?: ChatUploads | null;
   /** The model pill or menu (ChatComposer): `revising` gives the menu, `editChat` the edit agent’s, else the pill with `name`. */
   model: { name?: string; revising?: boolean; editChat?: boolean; project?: string };
   /** The agent asking something of the person (a reset), first on the composer's top edge. */
@@ -241,12 +241,12 @@ export type ChatAdapter = {
   label?: string;
 } & (
   | {
-      /** Posts a message under this page's id for it: it shows at once (sentNow.ts) and stays until the chat has it. */
+      /** Posts a message, its files up (`files.upload`), under this page's id for it: it shows at once (sentNow.ts) and stays until the chat has it. */
       deliver: (text: string, files: ChatFile[], quotes: ChatQuote[], sendId: string) => Promise<unknown>;
       send?: never;
     }
   | {
-      /** Sends a message that the chat shows itself (the editor's sendToAgent, a script's job), answering whether it went. */
+      /** Puts up a message's files and sends it, where the chat shows it itself (the editor's sendToAgent, a script's job), answering whether it went. */
       send: (text: string, files: ChatFile[], quotes: ChatQuote[]) => SendResult;
       deliver?: never;
     }
@@ -262,7 +262,7 @@ export type ChatAdapter = {
 export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; above?: ReactNode; children?: ReactNode }) {
   const { key, source, composer } = adapter;
   const toastError = useEditor((state) => state.toastError);
-  const sent = useSentNow(key, source.entries, source.queue);
+  const sent = useSentNow(key, source.entries, source.queue, source.running);
   // Built and pinned again for a new chat; what was there as it loaded doesn't animate in.
   const resetKey = source.loaded ? key : "loading";
   const { turns, known } = useChatTurns(resetKey, sent.entries, source.running || sent.sending);
@@ -282,6 +282,7 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
               quotes: parseQuoted(one.text).quotes.length,
               ...(one.state === "sent" ? {} : { pending: one.state }),
               ...(one.failure === undefined ? {} : { failure: one.failure }),
+              ...(one.landing === undefined ? {} : { landing: one.landing }),
             })),
           ],
     [queued, source.queue, sent.queued],
@@ -324,6 +325,7 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
       composer,
       attachments: files.map((one) => ({ name: one.name, kind: one.kind, url: one.preview })),
       files,
+      upload: adapter.files?.upload,
       quotes,
       deliver: async (sendId) => void (await deliver(text, files, quotes, sendId)),
     });
@@ -346,6 +348,7 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
               files={adapter.files ?? undefined}
               tray={tray.length > 0 ? tray : undefined}
               running={source.running}
+              holding={sent.holding}
               disabled={adapter.disabled === true}
               allowEmpty={adapter.allowEmpty}
               hint={adapter.hint}
@@ -393,7 +396,7 @@ function MainAgentPanel() {
   const channel = useEditor((state) => typeof state.project?.channel === "string" && state.project.channel !== "");
   const untaught = useUntaughtChannel();
   const times = useEditTimes();
-  const upload = useMemo(() => (projectId === undefined ? undefined : { upload: projectUploader(projectId) }), [projectId]);
+  const upload = useMemo(() => (projectId === undefined ? undefined : { ...PROJECT_FILES, upload: projectUploader(projectId) }), [projectId]);
   const reload = () => projectId !== undefined && void openAgent(projectId);
   // What's on screen, the message just sent with it (sendToAgent holds it until the chat has it by its id).
   const { entries } = useSentNow(projectId ?? "", chat, waiting);
@@ -418,7 +421,7 @@ function MainAgentPanel() {
         composer: `project:${projectId ?? ""}`,
         source: { entries: chat, running, loaded, queue: waiting },
         // Where the playhead is goes with it: the agent starts there (the server reads it what's under it).
-        send: (message, files, quotes) => sendToAgent(message, playhead.frame, files, true, quotes),
+        send: (message, files, quotes) => sendToAgent(message, playhead.frame, files, true, quotes, projectUploader),
         stop: () => void stopAgent().catch((error: unknown) => useEditor.getState().toastError(error, "stop the agent")),
         queued: { cancel: cancelQueued, steer: steerQueued, edit: editQueued },
         times,
@@ -531,26 +534,28 @@ export function ChatTurns({ turns, known, thinking }: { turns: Turn[]; known: Se
   );
 }
 
-/** How long a message is on its way before it says so (most land well within it). */
-const SLOW_SEND_MS = 1000;
-
 /**
- * Under a message the chat doesn't have yet: nothing at first, "Sending…" once
- * it's taken a moment, and, when it didn't go, why, with Retry and Edit (its
+ * Under a message the chat doesn't have yet: nothing at first, then, once it's
+ * taken a moment (most land well within it), "Sending…", or how far its files
+ * have got with Cancel (its words and files back in the box); and, when it didn't go, why, with Retry and Edit (its
  * words back in the box).
  */
 function SendState({ entry }: { entry: AgentEntry }) {
-  const [slow, setSlow] = useState(false);
+  const slow = useLasting(entry.pending === "sending");
   const pinChat = usePinChat();
   const id = entry.send_id!;
-  useEffect(() => {
-    if (entry.pending !== "sending") return;
-    setSlow(false);
-    const timer = setTimeout(() => setSlow(true), SLOW_SEND_MS);
-    return () => clearTimeout(timer);
-  }, [entry.pending]);
-  if (entry.pending === "sending") return slow ? <div className="-mt-1 mr-1 self-end text-[11px] text-faint">Sending…</div> : null;
   const link = "font-medium text-muted transition-colors hover:text-fg";
+  if (entry.pending === "sending")
+    return slow ? (
+      <div className="-mt-1 mr-1 flex items-center gap-2 self-end text-[11px] text-faint tabular">
+        {landingWords(entry.landing)}
+        {entry.landing !== undefined && (
+          <button type="button" className={link} onClick={() => editSent(id)}>
+            Cancel
+          </button>
+        )}
+      </div>
+    ) : null;
   // The server's refusal, said plainly ("Marc is editing this project"), when it says something a person can use.
   const why = entry.failure === undefined ? "" : explain(entry.failure).title.replace(/\.$/u, "");
   const said = entry.offline ? "Not sent yet. It goes when Edit's back." : why === "" || why === "Something went wrong" ? "Didn't send." : `Didn't send: ${why}.`;

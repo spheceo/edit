@@ -3,6 +3,7 @@
 
 import { create } from "zustand";
 
+import { discardFiles } from "./chatFiles";
 import { keepFor } from "./kept";
 import { hosted, selected } from "./devices";
 
@@ -52,11 +53,17 @@ export function whoOf(account: Account): string {
   return [account.person.sub || account.person.email, account.admin ? "admin" : "", ...[...account.perms].sort()].join("|");
 }
 
+const idOf = ({ person }: Account) => person?.sub || person?.email || null;
+
 // Another account signed in on this Mac (or new kinds given): the page starts
 // over, so it shows only what this account may see, nothing kept from the last.
 useAccount.subscribe((state, previous) => {
-  if (state.account === null || state.account === previous.account) return;
+  // The server started again and doesn't know yet who's signed in: nobody's changed until it does.
+  if (state.account === null || state.account === previous.account || state.account.restoring === true) return;
   const changed = keepFor(JSON.stringify([whoOf(state.account), selected]));
+  // Another person: what the last one attached and hasn't sent goes, never sent as this one. The same person's
+  // new permissions leave it to the leave warning.
+  if (changed && previous.account && idOf(state.account) !== idOf(previous.account)) discardFiles();
   // No workspace is mounted on the website's sign-in screen. Reloading on approval
   // would discard the first directory request and race the sign-in poll in WebKit.
   if (changed && previous.account && (!state.account.hosted || previous.account.signed_in)) window.location.reload();
@@ -173,12 +180,16 @@ export function googleComesBack(): boolean {
 // A browser can have a different machine open in every tab, but they share the one sign-in.
 // Reloading closes each live connection and drops its in-memory project on sign-out.
 const session = hosted && typeof BroadcastChannel === "function" ? new BroadcastChannel("edit-web-session") : null;
-if (session) session.onmessage = () => window.location.replace("/");
+if (session) session.onmessage = () => {
+  discardFiles();
+  window.location.replace("/");
+};
 
 export async function signOut(): Promise<void> {
   const response = await fetch("/api/account/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
   if (response.ok) {
     session?.postMessage("signed-out");
+    discardFiles();
     if (selected !== null) window.location.replace("/");
     else useAccount.setState({ account: (await response.json()) as Account });
   }

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 // Script mode's composer takes footage as Edit V2's does (Sphe, Nov 18: "you can't upload files. If there's a clip
-// that I'm like, 'Okay, I just want to quickly add that'"): + (or a paste, or a drop) uploads it to the script, and
-// the message carries it, so the server adds it to the footage before revising or building.
+// that I'm like, 'Okay, I just want to quickly add that'"): + (or a paste, or a drop) holds it here, and sending puts
+// it up to the script and names it in the message, so the server adds it to the footage before revising or building.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -110,13 +110,14 @@ describe("Script mode's composer", () => {
     vi.unstubAllGlobals();
   });
 
-  it("offers + for files, uploads a clip to the script, and the revision carries it", async () => {
+  it("offers + for files, puts a clip up to the script as it's sent, and the revision carries it", async () => {
     const container = mount(built);
     expect(container.querySelector('[aria-label="Attach files"]')).not.toBeNull();
     await attach(container, new File(["clip"], "bodycam.mp4", { type: "video/mp4" }));
-    expect(uploaded).toEqual([`${built.id}/bodycam.mp4`]);
+    expect(uploaded).toEqual([]);
     type(box(container), "Add this after the intro");
     await send(box(container));
+    expect(uploaded).toEqual([`${built.id}/bodycam.mp4`]);
     expect(startRevision).toHaveBeenCalledOnce();
     expect(startRevision.mock.calls[0]![1]).toBe("Add this after the intro");
     expect(startRevision.mock.calls[0]![3]).toEqual(["up-bodycam.mp4"]);
@@ -135,7 +136,20 @@ describe("Script mode's composer", () => {
   it("refuses a picture: it isn't footage", async () => {
     const container = mount(built);
     await attach(container, new File(["png"], "still.png", { type: "image/png" }));
-    expect(uploaded).toEqual([]);
+    expect(container.querySelector('[aria-label="Attached files"]')).toBeNull();
+  });
+
+  it("puts the message and its clip back in the box when the revision couldn't start, and never uploads it again", async () => {
+    startRevision.mockRejectedValueOnce(new Error("fetch failed"));
+    const container = mount(built);
+    await attach(container, new File(["clip"], "bodycam.mp4", { type: "video/mp4" }));
+    type(box(container), "Add this after the intro");
+    await send(box(container));
+    expect(box(container).textContent).toBe("Add this after the intro");
+    expect(container.querySelector('[aria-label="Remove bodycam.mp4"]')).not.toBeNull();
+    await send(box(container));
+    expect(startRevision.mock.calls.map((call) => call[3])).toEqual([["up-bodycam.mp4"], ["up-bodycam.mp4"]]);
+    expect(uploaded).toHaveLength(1);
   });
 
   it("sends a message with no file as before", async () => {

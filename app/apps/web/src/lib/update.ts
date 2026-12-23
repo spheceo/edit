@@ -5,6 +5,7 @@
 import { create } from "zustand";
 
 import { hosted } from "./devices";
+import { holdingFiles } from "./chatFiles";
 import { useEditor } from "./store";
 
 export type UpdateChannel = "nightly" | "stable";
@@ -58,13 +59,15 @@ async function poll() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const status = (await response.json()) as UpdateStatus;
     loadedBuild ??= from ?? status.current;
-    if (status.current !== loadedBuild) {
+    const updated = status.current !== loadedBuild;
+    if (updated && !holdingFiles()) {
       // The new version is up (even after the wait below gave up on it); load its UI.
       location.reload();
       return;
     }
-    useUpdate.setState({ status });
-    if (from && status.phase === "idle") {
+    // Files attached in a chat are only on this page: its reload waits, looking again each minute, until they've gone.
+    useUpdate.setState(updated ? { status, from: null } : { status });
+    if (!updated && from && status.phase === "idle") {
       useUpdate.setState({ from: null });
       if (status.error) useEditor.getState().toastError(status.error, "update Edit");
     }

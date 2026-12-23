@@ -6,6 +6,7 @@ import { useAccount, type Account } from "./account";
 import { machinePath, selected } from "./devices";
 import { applyAgentEvent, openAgent } from "./agent";
 import { api, ApiError, request, useConnection } from "./api";
+import { holdingFiles } from "./chatFiles";
 import { readOnly, type CloudStatus } from "./cloud";
 import { note } from "./diagnostics";
 import { validateProject } from "./edit";
@@ -901,6 +902,7 @@ window.addEventListener("pagehide", () => {
   void flush();
 });
 window.addEventListener("beforeunload", (event) => {
-  if (useEditor.getState().dirty || useEditor.getState().saving) event.preventDefault();
+  // Files attached in a chat and not sent yet are only on this page (chatFiles.ts).
+  if (useEditor.getState().dirty || useEditor.getState().saving || holdingFiles()) event.preventDefault();
 });
 

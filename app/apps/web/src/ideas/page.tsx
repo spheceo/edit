@@ -13,7 +13,7 @@ import { type DragEvent, type KeyboardEvent, type ReactNode, useCallback, useEff
 
 import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
 import { ChatDock } from "../components/ChatDock";
-import { picturesOnly, postFile } from "../lib/chatFiles";
+import { IDEA_FILES, postFile } from "../lib/chatFiles";
 import { keepTile, shrink } from "../lib/tiles";
 import { AppMenu } from "../components/AppMenu";
 import { ChannelLogo } from "../components/Channels";
@@ -908,10 +908,13 @@ function Chat({ id, idea, untaught = false, onAsked }: { id: string; idea: Idea;
   // Its own steps say what it's at ("Reading the video's words"); a plain "Claude is working" is left to the chat's thinking words.
   const step = idea.run?.step !== undefined && !/^(Claude is working|Waiting for a turn)$/.test(idea.run.step) ? idea.run.step : undefined;
   const other = running && idea.run !== null && idea.run.tools === undefined && idea.run.said === undefined ? `On ${idea.run.holder}` : undefined;
+  // The idea open now: one sent from another, its pictures up only after leaving it, reads nothing into this page.
+  const open = useRef(id);
+  open.current = id;
   // Pictures attached to a message are kept beside the idea's own, not among its eight.
   const files = useMemo(
     () => ({
-      accept: picturesOnly,
+      ...IDEA_FILES,
       upload: async (file: File, progress: (loaded: number) => void, signal: AbortSignal) => {
         const tile = shrink(file);
         const { image } = (await postFile(`/api/ideas/${encodeURIComponent(id)}/chat-images?name=${encodeURIComponent(file.name)}`, file, progress, signal, { "content-type": file.type })) as { image: IdeaImage };
@@ -927,7 +930,7 @@ function Chat({ id, idea, untaught = false, onAsked }: { id: string; idea: Idea;
         key: `idea:${id}`,
         composer: `idea:${id}`,
         source: { entries, running, loaded: true },
-        deliver: (message, attached) => ideasApi.chat(id, message, attached.map((one) => one.landed as IdeaImage)).then(() => onAsked()),
+        deliver: (message, attached) => ideasApi.chat(id, message, attached.map((one) => one.landed as IdeaImage)).then(() => open.current === id && onAsked()),
         stop: () => void ideasApi.stop(id).then(onAsked, (error: unknown) => toastError(error, "stop it")),
         // The idea page has no video or transcript to go to: its times are marked, and stay put.
         times: "inert",

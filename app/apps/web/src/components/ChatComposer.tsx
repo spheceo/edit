@@ -2,7 +2,8 @@
 // thumbnail's (Sphe, Nov 3: "the changes we've made to ui and files
 // functionality on the composer must apply to ALL chat's"). One card, its
 // corners always round, a shade darker at the edge; files attached sit inside
-// it above the words (+ opens Finder, a drop or a paste attaches); what's
+// it above the words (+ opens Finder, a drop or a paste attaches, and they
+// stay on this device until the message is sent: chatFiles.ts); what's
 // attached to the chat rather than the message (queued messages, the team's
 // notes, the agent asking to reset) sits in an island on its top edge, inset
 // from its sides and the same black (after Phi's composer and queue).
@@ -18,10 +19,10 @@ import { create } from "zustand";
 
 import { inlineQuote, parseQuoted, quoteLabel, quotedMessage, removeQuote, restoreQuote, takeQuotes, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
 import { CHIP, MARK } from "./Quotes";
-import { attachFiles, detachFile, restoreFiles, takeFiles, uploading, useFilesOf, type Accept, type ChatFile, type FileKind, type Uploader } from "../lib/chatFiles";
+import { attachFiles, detachFile, letGo, restoreFiles, takeFiles, useFilesOf, type ChatFile, type FileKind, type Rules } from "../lib/chatFiles";
 import { useSettled } from "../lib/settled";
 import { usePinChat } from "../lib/chatScroll";
-import { takeReturned, useReturnedOf } from "../lib/sentNow";
+import { takeReturned, useReturnedOf, type Landing } from "../lib/sentNow";
 import { tileOf } from "../lib/tiles";
 import { formatBytes } from "../lib/time";
 import { useEditor } from "../lib/store";
@@ -29,7 +30,7 @@ import { useAgent } from "../lib/agent";
 import { ModelMark } from "./ModelMarks";
 import { BUILD_MODEL, CODEX, CODEX_EFFORT, DEFAULT_EFFORT, EFFORTS, effortName, EDIT_EFFORT, EDIT_MODELS, modelFor, projectModel, REVISION_MODELS } from "@edit/types/models";
 import { loadModelChoice, pickModel, pickProjectModel, useModelChoice } from "../lib/models";
-import { cx, ProgressRing } from "./ui";
+import { cx } from "./ui";
 
 /** The card's edge, and the island's: a shade under the app's line (Sphe, Nov 3: "a slightly darker border"). */
 const EDGE = "border-[#1c1c1c]";
@@ -129,6 +130,7 @@ function chipOf(quote: ChatQuote, onRemove: () => void): HTMLElement {
 /** The chat's composer: a message and its files, the model it runs on, Send, Queue or Stop. */
 export function ChatComposer({
   running,
+  holding = false,
   disabled,
   modelName,
   revising,
@@ -147,6 +149,8 @@ export function ChatComposer({
   project,
 }: {
   running: boolean;
+  /** A message is still on its way (its files going up): what's sent next queues behind it, as behind a turn. */
+  holding?: boolean;
   disabled: boolean;
   /** Who answers next, where the chat knows better than the menu's rule (the editor's: the server says). */
   modelName?: string;
@@ -154,7 +158,7 @@ export function ChatComposer({
   revising?: boolean;
   placeholder: string;
   /**
-   * The words (the quotes in front of them), the files that made it in, and
+   * The words (the quotes in front of them), the files (still here: the send puts them up), and
    * the quotes. Answering false (or failing) puts them back in the composer,
    * so nothing typed is lost to a send that didn't go (the server down).
    */
@@ -164,8 +168,8 @@ export function ChatComposer({
   draft?: string;
   /** Which chat this is: its files and queue are its own. */
   chat: string;
-  /** How this chat uploads what's attached; without it, no +. */
-  files?: { upload: Uploader; accept?: Accept };
+  /** What this chat takes; without it, no +. */
+  files?: Rules;
   /** On the composer's top edge with the queue: the team's notes, the agent asking to reset. */
   tray?: ReactNode;
   /** Controlled words (a chat that sets the draft from elsewhere); without it the composer keeps its own. */
@@ -313,7 +317,7 @@ export function ChatComposer({
   const wasRunning = useRef(running);
   const nextAt = useRef(0);
   useEffect(() => {
-    if (running) {
+    if (running || holding) {
       wasRunning.current = true;
       return;
     }
@@ -330,20 +334,20 @@ export function ChatComposer({
       settleNow.current(sendNow.current(first.text, first.files, first.quotes), first.words, first.files, first.quotes);
     }, Math.max(0, nextAt.current - Date.now()));
     return () => clearTimeout(timer);
-  }, [running, queue, disabled, chat]);
+  }, [running, holding, queue, disabled, chat]);
 
-  const attach = (list: File[]) => {
-    if (files === undefined || list.length === 0) return;
-    const refused = attachFiles(chat, list, files.upload, files.accept);
-    if (refused.length > 0) toast(refused.join(" · "), "error");
+  const attach = (given: File[] | DataTransfer) => {
+    if (files === undefined) return;
+    const refused = attachFiles(chat, given, files);
+    if (refused.length > 0) toast(refused.join(" · "));
   };
-  const waiting = uploading(attached);
-  const ready = attached.some((one) => one.state === "done");
-  const canSend = (allowEmpty || text.trim() !== "" || quotes.length > 0 || ready) && !waiting && !disabled;
+  const canSend = (allowEmpty || text.trim() !== "" || quotes.length > 0 || attached.length > 0) && !disabled;
   // The chat this composer sits under goes to its bottom as you send, to show what follows your message.
   const pinChat = usePinChat();
   const send = () => {
     if (!canSend) return;
+    // More than a message carries only once one taken back joined others attached since.
+    if (files?.most !== undefined && attached.length > files.most.count) return toast(files.most.words);
     pinChat?.();
     // The words with each quote where it was put (a quote whose chip is gone from the box goes in front, as before).
     const box = input.current;
@@ -352,14 +356,14 @@ export function ChatComposer({
     const loose = quotes.filter((one) => box === null || box.querySelector(`[data-quote-id="${one.id}"]`) === null);
     const given = takeFiles(chat);
     const said = takeQuotes(chat);
-    const words = placed || (ready && said.length === 0 ? "Here are the files I've attached." : "");
+    const words = placed || (given.length > 0 && said.length === 0 ? "Here are the files I've attached." : "");
     const sent = quotedMessage(loose, words);
     shown.current = "";
     dropped.current.clear();
     if (box !== null) box.replaceChildren();
     setEmpty(true);
     setText("");
-    if (!editChat && (running || queue.length > 0)) {
+    if (!editChat && (running || holding || queue.length > 0)) {
       useQueue.setState(({ chats }) => ({ chats: { ...chats, [chat]: [...(chats[chat] ?? []), { id: ++queuedId, text: sent, words: typed, files: given, quotes: said }] } }));
       return;
     }
@@ -376,6 +380,10 @@ export function ChatComposer({
   const hasFiles = (event: DragEvent) => files !== undefined && event.dataTransfer.types.includes("Files");
   const showStop = running && !canSend;
   const unqueue = (id: string | number) => useQueue.setState(({ chats }) => ({ chats: { ...chats, [chat]: (chats[chat] ?? []).filter((one) => one.id !== id) } }));
+  const discard = (id: string | number) => {
+    letGo(queue.find((one) => one.id === id)?.files ?? []);
+    unqueue(id);
+  };
   const editQueued = (id: string | number) => {
     const one = queue.find((each) => each.id === id);
     if (one === undefined) return;
@@ -384,7 +392,7 @@ export function ChatComposer({
     input.current?.focus();
   };
   const islands = [
-    queue.length > 0 && <QueueIsland key="queue" rows={queue.map((one) => ({ id: one.id, text: one.text, files: one.files.length, quotes: one.quotes.length }))} onRemove={unqueue} onEdit={editQueued} />,
+    queue.length > 0 && <QueueIsland key="queue" rows={queue.map((one) => ({ id: one.id, text: one.text, files: one.files.length, quotes: one.quotes.length }))} onRemove={discard} onEdit={editQueued} />,
     tray,
   ].filter((one) => one !== false && one !== null && one !== undefined);
 
@@ -419,7 +427,7 @@ export function ChatComposer({
           if (!hasFiles(event)) return;
           event.preventDefault();
           event.stopPropagation();
-          attach([...event.dataTransfer.files]);
+          attach(event.dataTransfer);
         }}
       >
         {attached.length > 0 && <FileRow chat={chat} files={attached} />}
@@ -465,11 +473,10 @@ export function ChatComposer({
             // A pasted screenshot is attached. Stopped here, so a page's own
             // paste listener (a thumbnail's, an idea's) doesn't attach it again.
             onPaste={(event) => {
-              const pasted = [...event.clipboardData.files];
-              if (files === undefined || pasted.length === 0) return;
+              if (files === undefined || event.clipboardData.files.length === 0) return;
               event.preventDefault();
               event.stopPropagation();
-              attach(pasted);
+              attach(event.clipboardData);
             }}
             // A chip copies as its quote's words in quotation marks, not as its look (“…×).
             onCopy={(event) => copyOut(event, false)}
@@ -530,7 +537,7 @@ export function ChatComposer({
             <button
               type="submit"
               aria-label={running ? "Queue" : "Send"}
-              title={waiting ? "Uploading the attached files…" : running ? "Queue it: sent when Claude is done" : "Send (Enter)"}
+              title={running ? "Queue it: sent when Claude is done" : "Send (Enter)"}
               disabled={!canSend}
               className="ml-auto flex size-7 items-center justify-center rounded-full bg-white text-black transition-[transform,opacity] active:scale-90 disabled:opacity-25"
             >
@@ -587,6 +594,30 @@ export interface QueueRow {
   /** Still on its way to the server's queue, or it didn't get there (`failure` why). */
   pending?: "sending" | "failed";
   failure?: string;
+  /** Its files are still going up. */
+  landing?: Landing;
+}
+
+/** True once `on` has been so for `ms`: what's over in a moment isn't said. */
+export function useLasting(on: boolean, ms = 1000): boolean {
+  const [lasting, setLasting] = useState(false);
+  useEffect(() => {
+    if (!on) return;
+    const timer = setTimeout(() => setLasting(true), ms);
+    return () => {
+      clearTimeout(timer);
+      setLasting(false);
+    };
+  }, [on, ms]);
+  return on && lasting;
+}
+
+/** How far a message's files have got: "Uploading 42%", then "Adding…" while Edit takes them in; before them, "Sending…". */
+export const landingWords = (landing: Landing | undefined): string =>
+  landing === undefined || landing.total === 0 ? "Sending…" : landing.loaded >= landing.total ? "Adding…" : `Uploading ${Math.floor((landing.loaded / landing.total) * 100)}%`;
+
+function QueuedLanding({ landing }: { landing: Landing }) {
+  return useLasting(true) ? <span className="shrink-0 text-[11px] text-faint tabular">{landingWords(landing)}</span> : null;
 }
 
 /**
@@ -629,6 +660,7 @@ export function QueueIsland({
           )}
           {one.quotes > 0 && <span className="shrink-0 text-[11px] text-faint">{one.quotes === 1 ? "1 quote" : `${one.quotes} quotes`}</span>}
           {one.files > 0 && <span className="shrink-0 text-[11px] text-faint">{one.files === 1 ? "1 file" : `${one.files} files`}</span>}
+          {one.landing !== undefined && <QueuedLanding landing={one.landing} />}
           {one.pending === "failed" ? (
             <>
               <span className="shrink-0 text-[11px] text-danger" title={one.failure}>
@@ -674,19 +706,7 @@ export function QueueIsland({
 
 const ICONS: Record<FileKind, typeof FileText> = { video: Film, audio: Music, file: FileText, image: ImageIcon };
 
-/** Its share sent, 0–1. */
-function progress(item: ChatFile): number {
-  if (item.state === "done" || item.state === "processing") return 1;
-  return item.size > 0 ? Math.min(1, item.loaded / item.size) : 0;
-}
-
-function status(item: ChatFile): string {
-  if (item.state === "failed") return item.error ?? "Couldn't upload";
-  if (item.state === "queued") return "Waiting…";
-  if (item.state === "uploading") return `${Math.round(progress(item) * 100)}%`;
-  if (item.state === "processing") return "Adding…";
-  return item.size > 0 ? formatBytes(item.size) : "";
-}
+const status = (item: ChatFile): string => (item.state === "failed" ? (item.error ?? "Couldn't upload") : item.size > 0 ? formatBytes(item.size) : "");
 
 /** The files attached to the message, inside the card above the words. */
 function FileRow({ chat, files }: { chat: string; files: ChatFile[] }) {
@@ -706,15 +726,9 @@ function Remove({ chat, item, className }: { chat: string; item: ChatFile; class
 }
 
 function Picture({ chat, item }: { chat: string; item: ChatFile }) {
-  const busy = item.state !== "done" && item.state !== "failed";
   return (
     <div role="listitem" title={`${item.name}${status(item) ? ` · ${status(item)}` : ""}`} className="group relative size-12 shrink-0 overflow-hidden rounded-lg border border-line-strong bg-raised">
-      <img src={item.preview ?? undefined} alt={item.name} data-view-image={item.preview ?? ""} className={cx("size-full cursor-zoom-in object-cover transition-opacity", busy && "opacity-50")} />
-      {busy && (
-        <span className="absolute inset-0 flex items-center justify-center">
-          <ProgressRing value={progress(item)} size={20} />
-        </span>
-      )}
+      <img src={item.preview ?? undefined} alt={item.name} data-view-image={item.preview ?? ""} className="size-full cursor-zoom-in object-cover" />
       {item.state === "failed" && (
         <div className="absolute inset-0 flex items-center justify-center bg-black/60 text-danger">
           <AlertCircle size={16} />
@@ -729,7 +743,7 @@ function FileChip({ chat, item }: { chat: string; item: ChatFile }) {
   const Icon = ICONS[item.kind];
   const failed = item.state === "failed";
   return (
-    <div role="listitem" title={item.name} className={cx("relative flex h-12 w-[176px] shrink-0 items-center gap-2 overflow-hidden rounded-lg border bg-raised pr-1 pl-2", failed ? "border-danger/40" : "border-line-strong")}>
+    <div role="listitem" title={failed ? `${item.name} · ${status(item)}` : item.name} className={cx("relative flex h-12 w-[176px] shrink-0 items-center gap-2 overflow-hidden rounded-lg border bg-raised pr-1 pl-2", failed ? "border-danger/40" : "border-line-strong")}>
       <span className={cx("flex size-7 shrink-0 items-center justify-center rounded-md", failed ? "bg-danger-soft text-danger" : "bg-hover text-secondary")}>
         {failed ? <AlertCircle size={14} /> : <Icon size={14} />}
       </span>
@@ -738,7 +752,6 @@ function FileChip({ chat, item }: { chat: string; item: ChatFile }) {
         <span className={cx("truncate text-[11px] tabular", failed ? "text-danger" : "text-faint")}>{status(item)}</span>
       </span>
       <Remove chat={chat} item={item} className="mt-1 self-start text-faint hover:bg-hover hover:text-fg" />
-      {item.state === "uploading" && <span className="absolute bottom-0 left-0 h-0.5 bg-white/70 transition-[width]" style={{ width: `${progress(item) * 100}%` }} />}
     </div>
   );
 }

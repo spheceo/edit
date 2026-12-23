@@ -42,6 +42,7 @@ vi.mock("./FileBrowser", () => ({ FileBrowser: () => null }));
 vi.mock("./ShareDialog", () => ({ ShareDialog: () => null }));
 vi.mock("./FootageReady", () => ({ useFootage: () => ({ phase: "ready", card: null, answer: null, openNow: () => {} }), FootageDialog: () => null }));
 
+import { discardFiles, useChatFiles } from "../lib/chatFiles";
 import { useEditor } from "../lib/store";
 import { hooks as loaderHooks, timelineMedia } from "../lib/timelineMedia";
 import { audio, media, projectOf, text, track, video } from "../lib/timelineFixture";
@@ -172,5 +173,26 @@ describe("the export's state when the editor opens", () => {
     await open(project);
     expect(exportNow.asked).toContain(`GET /api/projects/${project.id}/export`);
     expect(useEditor.getState().exportState).toMatchObject({ state: "queued", waiting: "rendering the cutfx-21 effect" });
+  });
+});
+
+describe("files dropped anywhere in the editor", () => {
+  it("are held with the project's next message, nothing asked of the server", async () => {
+    const project = edit();
+    await open(project);
+    const asked = vi.fn(() => new Promise<Response>(() => {}));
+    const uploads = vi.fn();
+    vi.stubGlobal("fetch", asked);
+    vi.stubGlobal("XMLHttpRequest", uploads);
+    const files = [new File(["clip"], "bodycam.mp4", { type: "video/mp4" }), new File(["x"], "case")];
+    const items = files.map((file) => ({ kind: "file", webkitGetAsEntry: () => ({ name: file.name, isDirectory: file.name === "case" }) }));
+    const drop = Object.assign(new Event("drop", { bubbles: true, cancelable: true }), { dataTransfer: { files, items, types: ["Files"] } });
+    await act(async () => void document.body.dispatchEvent(drop));
+    expect(drop.defaultPrevented).toBe(true);
+    expect(useChatFiles.getState().chats[`project:${project.id}`]).toMatchObject([{ name: "bodycam.mp4", state: "held" }]);
+    expect(useEditor.getState().toasts.at(-1)?.text).toBe("case: folders can't be attached");
+    expect([asked.mock.calls, uploads.mock.calls]).toEqual([[], []]);
+    discardFiles();
+    vi.unstubAllGlobals();
   });
 });

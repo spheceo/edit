@@ -3,7 +3,7 @@
 import { create } from "zustand";
 
 import { fetchRetrying } from "./api";
-import type { ChatFile, FileKind } from "./chatFiles";
+import type { ChatFile, FileKind, Uploader } from "./chatFiles";
 import { perFrame } from "./frame";
 import { addQuote, parseQuoted, type ChatQuote } from "./chatQuotes";
 import { forgetSent, pendingOf, returnToComposer, sendNow, sending, settleSent, Unanswered } from "./sentNow";
@@ -36,6 +36,8 @@ export interface AgentEntry {
   pending?: "sending" | "failed";
   failure?: string;
   offline?: boolean;
+  /** Its files are still going up from this device: how far they've got. */
+  landing?: { loaded: number; total: number };
 }
 
 /** A message sent while an Edit V2 turn runs, waiting on the server for it to end (the server's agent.ts `Queued`): Steer or Cancel. */
@@ -355,42 +357,50 @@ async function postMessage(project: string, sendId: string, body: Record<string,
 
 /**
  * `playhead`: the editor's frame when the message was written, so the agent
- * starts there. `files`: what's attached, already in the project (the chat's
- * uploader); pictures reach the model as pictures. `queues`: an Edit V2 chat,
+ * starts there. `files`: what's attached, put into the project by `uploader`
+ * (the project's that's open now, whatever is by the time they're up) before
+ * the message goes; pictures reach the model as pictures. `queues`: an Edit V2 chat,
  * where a message sent while the turn runs waits in the server's queue (shown
  * above the composer, not in the conversation) until it ends. The message
  * shows at once, in the conversation or the queue (sentNow.ts), and stays: the
  * server's copy takes its place by its id, and a send that fails says so on
  * it, with Retry and Edit. Answers whether it was shown (false: no chat open).
  */
-export async function sendToAgent(text: string, playhead?: number, files: ChatFile[] = [], queues = false, quotes: ChatQuote[] = []): Promise<boolean> {
+export async function sendToAgent(text: string, playhead?: number, files: ChatFile[] = [], queues = false, quotes: ChatQuote[] = [], uploader?: (project: string) => Uploader): Promise<boolean> {
   const state = useAgent.getState();
   if (!state.project) return false;
   const project = state.project;
-  const attachments = files.map((one) => {
-    const landed = (one.landed ?? {}) as ProjectFile;
-    return { name: one.name, kind: one.kind, ...(landed.media === undefined ? {} : { media: landed.media }), ...(landed.file === undefined ? {} : { file: landed.file }) };
-  });
+  // What each file became, once it's up.
+  const attachments = () =>
+    files.map((one) => {
+      const landed = (one.landed ?? {}) as ProjectFile;
+      return { name: one.name, kind: one.kind, ...(landed.media === undefined ? {} : { media: landed.media }), ...(landed.file === undefined ? {} : { file: landed.file }) };
+    });
   events.flush();
-  const shown = files.map((one, index) => ({ ...attachments[index]!, url: one.kind === "image" ? one.preview : null }));
-  const queueing = queues && useAgent.getState().running;
-  const body: Record<string, string> = {
-    text,
-    ...(playhead === undefined ? {} : { playhead: String(Math.round(playhead)) }),
-    ...(attachments.length === 0 ? {} : { attachments: JSON.stringify(attachments) }),
-  };
+  let queueing = queues && state.running;
   sendNow(project, useAgent.getState().entries, {
     text,
     composer: `project:${project}`,
-    attachments: shown,
+    attachments: attachments().map((one, index) => ({ ...one, url: one.kind === "image" ? files[index]!.preview : null })),
     files,
+    upload: uploader?.(project),
     quotes,
-    queued: queueing,
+    // As the turn stands while this project's chat is open; left as it was with another's.
+    queues: () => {
+      const now = useAgent.getState();
+      return (queueing = now.project === project ? queues && now.running : queueing);
+    },
     resends: true,
     deliver: async (sendId) => {
       // Shown as a turn about to start (one queued waits for the turn already running).
       const inQueue = pendingOf(project).find((one) => one.id === sendId)?.queued === true;
       if (!inQueue && useAgent.getState().project === project) useAgent.setState({ running: true, activityAt: Date.now() });
+      const carried = attachments();
+      const body: Record<string, string> = {
+        text,
+        ...(playhead === undefined ? {} : { playhead: String(Math.round(playhead)) }),
+        ...(carried.length === 0 ? {} : { attachments: JSON.stringify(carried) }),
+      };
       try {
         const answer = await postMessage(project, sendId, body);
         // Queued (the turn was still running): into the queue as the server has it, before its event, never twice.
@@ -451,7 +461,6 @@ export async function editQueued(id: string): Promise<void> {
     kind: one.kind,
     preview: null,
     state: "done",
-    loaded: 0,
     landed: { ...(one.media === undefined ? {} : { media: one.media }), ...(one.file === undefined ? {} : { file: one.file }) },
   }));
   returnToComposer(composer, { words: quoted.words, files, quotes: [] });

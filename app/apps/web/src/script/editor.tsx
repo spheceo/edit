@@ -6,10 +6,11 @@ import { AgentChat, Empty, ResetAsk, type ChatTimes } from "../components/AgentP
 import { ChannelLogo } from "../components/Channels";
 import { ChatDock } from "../components/ChatDock";
 import { useUntaughtLane } from "../components/Untaught";
-import { addQuote, inlineQuote, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
+import { addQuote, inlineQuote, parseQuoted, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
 import { scriptEntries } from "./chat/editor-entries";
 import { bringScriptFootage, buildStatus, completeTranscription, correctWord, editProject, footageOnly, footageUploader, getChat, getResearch, getScript, importReuses, message, previewSrc, resetScript, resolveProposals, restoreVersion, resumeImport, retrySpeakers, saveClips, setHeading, startBuild, startEdit, startRevision, stopJob, uploadsOf } from "./api";
-import type { ChatFile } from "../lib/chatFiles";
+import { toLand, type ChatFile } from "../lib/chatFiles";
+import { handOver, returnToComposer, sendNow } from "../lib/sentNow";
 import { navigate } from "../lib/route";
 import { breathe, clock, insertAt, isCutIn, keptMs, markedQuote, missingFootage, purposes, splitClip } from "./clips";
 import { StatusChips } from "../components/MemoryChip";
@@ -558,6 +559,28 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
     }
   };
 
+  // Footage attached goes up to the script first, shown on the message (sentNow.ts); Claude is at work only once it's
+  // up and the job starts. A job that doesn't start puts the message back in the composer, as one without footage.
+  const send = (text: string, quotes: ChatQuote[], files: ChatFile[]) => {
+    const start = () => (cueCount ? revise(text, quotes, files) : build(text, files));
+    if (toLand(files).length === 0) return start();
+    sendNow(chatKey, chatEntries, {
+      text,
+      attachments: files.map((one) => ({ name: one.name, kind: one.kind, url: null })),
+      files,
+      upload: chatFiles.upload,
+      quotes,
+      deliver: async (id) => {
+        // This page shows it from here; one left meanwhile keeps it on the chat until the script's conversation has it.
+        if (alive.current) handOver(id);
+        if (await start()) return;
+        handOver(id);
+        returnToComposer(chatKey, { words: parseQuoted(text).words, files, quotes });
+      },
+    });
+    return true;
+  };
+
   /** Brings reused cases' videos into the footage, followed as a build is. */
   const bringReuses = async (urls?: string[]) => {
     setError(null);
@@ -928,9 +951,9 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
                   composer: chatKey,
                   source: { entries: chatEntries, running: working, loaded: chatLoaded },
                   // Each answers whether it started: a message that didn't (the server restarting or out of reach) goes back in the composer.
-                  // One sent while Claude works waits in the composer's queue and goes when the job ends (the server runs one job at a time).
-                  send: (text, files, quotes) => (cueCount ? revise(text, quotes, files) : build(text, files)),
-                  // A clip to add, the composer's + / paste / drop as Edit V2's: uploaded to the script, added with the message.
+                  // One sent while Claude works, or while footage before it is still going up, waits in the composer's queue and goes when the job ends (the server runs one job at a time).
+                  send: (text, files, quotes) => send(text, quotes, files),
+                  // A clip to add, the composer's + / paste / drop as Edit V2's: up to the script as it's sent, added with the message.
                   files: chatFiles,
                   stop: () => void stopJob(script.id).catch((cause) => setError(message(cause))),
                   times: chatTimes,

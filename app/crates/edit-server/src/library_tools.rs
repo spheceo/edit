@@ -1438,11 +1438,27 @@ pub async fn use_from_library(call: Call) -> Answer {
         } else {
             " Look at it, then add_effect."
         }
-    );
+    ) + if kind == "template"
+        && types_unsaid(&std::fs::read_to_string(into.join(effects::ENTRY)).unwrap_or_default())
+    {
+        " It types text and doesn't say when: define window.typing in its page as you fill in its lines, so the typing sounds over it are cut to them."
+    } else {
+        ""
+    };
     if kind == "template" {
         return settings::with_preview(&call, &as_name, format!("{summary}\n{view}")).await;
     }
     Ok(text(summary))
+}
+
+/// Whether an effect's code types text on without saying when (`window.typing`): an older library effect, whose
+/// typing sounds then ran off their text (#218).
+fn types_unsaid(code: &str) -> bool {
+    let code = code.to_ascii_lowercase();
+    !code.contains("window.typing")
+        && ["typewriter", "typeat", "type_rate", "typerate", "typing"]
+            .iter()
+            .any(|word| code.contains(word))
 }
 
 // ── save_to_library ──
@@ -2687,6 +2703,15 @@ mod tests {
         let read = |name: &str| std::fs::read_to_string(kept.path().join(name)).unwrap();
         assert_eq!(read("a.png"), "new");
         assert!(read(effects::ENTRY).contains("alt=\"new\""));
+    }
+
+    #[test]
+    fn a_library_effect_that_types_without_saying_when_is_told_apart() {
+        assert!(types_unsaid("const TYPE_RATE = 20; seek = (t) => {}"));
+        assert!(!types_unsaid(
+            "const TYPE_RATE = 20; window.typing = [[0, 1]];"
+        ));
+        assert!(!types_unsaid("map.fly(place)"));
     }
 
     #[test]

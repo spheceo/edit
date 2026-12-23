@@ -1569,6 +1569,14 @@ fn place_checked(
     let name = render.name.clone();
     let key = render.key.clone();
     let restoring = matches!(render.upload, RenderUpload::Restore(_));
+    let waves = if restoring {
+        crate::checks::sounds::Waves::new()
+    } else {
+        app.store
+            .get(&render.project)
+            .map(|live| crate::checks::sounds::typing_waves(app, &live.project))
+            .unwrap_or_default()
+    };
     // A restore already checked the lease and can write while its holder only has the edit open.
     let origin = if restoring { "cloud" } else { "effects" };
     let placed = app
@@ -1608,7 +1616,7 @@ fn place_checked(
                 placed = true;
             }
             if placed && !restoring {
-                crate::checks::sounds::fit_typing(edited);
+                crate::checks::sounds::fit_typing(edited, &waves);
             }
             if placed && render.replacing() {
                 swap = Some(replace::Swap::begin(out, &target)?);

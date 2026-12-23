@@ -522,19 +522,28 @@ fn a_typing_sound_starts_on_its_lines_first_letter_and_stops_on_its_last() {
     assert_eq!(edit.kinds("typing_sound_off").len(), 1);
     // Eleven letters two frames apart: the last at frame 20.
     let mut project = edit.project();
-    assert_eq!(super::sounds::fit_typing(&mut project), 1);
+    assert_eq!(
+        super::sounds::fit_typing(&mut project, &super::sounds::Waves::new()),
+        1
+    );
     let sound = project.clip("snd").unwrap();
     assert_eq!((sound.start, sound.duration, sound.fade_out), (100, 21, 2));
-    assert_eq!(super::sounds::fit_typing(&mut project), 0);
+    assert_eq!(
+        super::sounds::fit_typing(&mut project, &super::sounds::Waves::new()),
+        0
+    );
     // Three seconds early, running into the line: not snapped, said.
     let mut early = typing();
     early.set("snd", json!({ "start": 10, "duration": 107 }));
-    assert_eq!(super::sounds::fit_typing(&mut early.project()), 0);
+    assert_eq!(
+        super::sounds::fit_typing(&mut early.project(), &super::sounds::Waves::new()),
+        0
+    );
     assert_eq!(
         of(&early.kinds("typing_sound_off"), "line"),
         [json!([100, 121])]
     );
-    // Over a coded effect that types its own lines it isn't checked.
+    // Over a coded effect that doesn't say when it types: said, with what its page needs.
     let mut coded = typing();
     coded.remove("line");
     assert_eq!(coded.kinds("typing_sound_off").len(), 1);
@@ -553,7 +562,12 @@ fn a_typing_sound_starts_on_its_lines_first_letter_and_stops_on_its_last() {
             (50, 300),
             json!({ "media": "papers" }),
         );
-    assert!(coded.kinds("typing_sound_off").is_empty());
+    let said = coded.kinds("typing_sound_off");
+    assert_eq!(of(&said, "effect"), ["case-papers"]);
+    assert!(
+        said[0]["fix"].as_str().unwrap().contains("window.typing"),
+        "{said:?}"
+    );
 }
 
 #[test]
@@ -577,10 +591,66 @@ fn a_typing_sound_over_a_coded_effect_is_cut_to_the_line_its_page_types() {
     );
     assert_eq!(edit.kinds("typing_sound_off").len(), 1);
     let mut project = edit.project();
-    assert_eq!(super::sounds::fit_typing(&mut project), 1);
+    assert_eq!(
+        super::sounds::fit_typing(&mut project, &super::sounds::Waves::new()),
+        1
+    );
     let sound = project.clip("snd").unwrap();
-    assert_eq!((sound.start, sound.duration), (100, 18));
-    assert_eq!(super::sounds::fit_typing(&mut project), 0);
+    // To the frame its last letter lands on, that one heard too.
+    assert_eq!((sound.start, sound.duration), (100, 19));
+    assert_eq!(
+        super::sounds::fit_typing(&mut project, &super::sounds::Waves::new()),
+        0
+    );
+}
+
+#[test]
+fn typing_is_heard_from_its_first_letter_and_stops_where_the_typing_pauses() {
+    // A title typed in three goes, one sound laid across them all from a file silent for its first 2.36 s (#218).
+    let mut edit = Edit::new("courtroom");
+    edit.media("keys", "audio", "Writing on keyboard Sound Effect [Typing].m4a", 18.97, json!({}))
+        .media("title", "video", "title-main", 8.0, json!({ "effect": "title-main", "has_audio": false, "typing": [[1.017, 1.4326], [1.777, 1.9326], [2.417, 3.1037]] }))
+        .clip("video", "card", "v1", (1064, 232), json!({ "media": "title" }))
+        .clip("audio", "snd", "a1", (1090, 200), json!({ "media": "keys", "source_in": 0.0, "name": "Writing on keyboard" }));
+    let mut wave = vec![0_u8; 236];
+    wave.extend([60; 1661]);
+    let waves = super::sounds::Waves::from([("keys".to_owned(), wave)]);
+    let mut project = edit.project();
+    assert_eq!(super::sounds::fit_typing(&mut project, &waves), 3);
+    let placed = |project: &edit_core::Project| -> Vec<(i64, i64, i64)> {
+        let mut sounds: Vec<_> = project
+            .clips
+            .iter()
+            .filter_map(|clip| match &clip.content {
+                edit_core::ClipContent::Audio { source_in, .. } => Some((
+                    clip.start,
+                    clip.duration,
+                    (source_in * 100.0).round() as i64,
+                )),
+                _ => None,
+            })
+            .collect();
+        sounds.sort_unstable();
+        sounds
+    };
+    // Each starts on the frame its first letter shows, on a keystroke, and carries on through the file.
+    let cut = placed(&project);
+    assert_eq!(
+        cut,
+        [(1095, 13, 236), (1118, 5, 279), (1137, 22, 296)],
+        "{cut:?}"
+    );
+    project.validate().unwrap();
+    assert_eq!(super::sounds::fit_typing(&mut project, &waves), 0);
+    // A keystroke someone chose is kept: the title rendered again put it back to second 0.
+    for clip in &mut project.clips {
+        if let edit_core::ClipContent::Audio { source_in, .. } = &mut clip.content {
+            *source_in += 1.0;
+        }
+    }
+    let chosen = placed(&project);
+    assert_eq!(super::sounds::fit_typing(&mut project, &waves), 0);
+    assert_eq!(placed(&project), chosen);
 }
 
 // ---------------------------------------------------------------- what's said

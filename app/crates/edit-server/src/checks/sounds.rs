@@ -445,10 +445,63 @@ pub fn risers(view: &View) -> Vec<Value> {
 
 // ------------------------------------------------------------------ typing
 
+/// Media ids and their files' waveforms.
+pub type Waves = HashMap<String, Vec<u8>>;
+
+/// A sound longer than this (s) isn't read here when its waveform isn't made yet: its import makes it.
+const READ_HERE: f64 = 60.0;
+
+/// `media`'s waveform, made now for a short sound that has none yet (blocking).
+fn wave_of(app: &App, media: &Media) -> Option<Vec<u8>> {
+    let kept = app.media.paths(&media.path).peaks;
+    if let Ok(peaks) = std::fs::read(&kept) {
+        return Some(peaks);
+    }
+    if media.kind != MediaKind::Audio || media.duration > READ_HERE {
+        return None;
+    }
+    let dir = kept.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
+    let making = tempfile::tempdir_in(dir).ok()?;
+    let made = making.path().join("peaks.bin");
+    edit_engine::media::make_peaks(std::path::Path::new(&media.path), &made).ok()?;
+    let peaks = std::fs::read(&made).ok()?;
+    let _ = std::fs::rename(&made, &kept);
+    Some(peaks)
+}
+
+/// The waveforms `fit_typing` cuts by: every typing sound's of `project` (blocking).
+pub fn typing_waves(app: &App, project: &edit_core::Project) -> Waves {
+    let view = View::new(project);
+    let mut waves = Waves::new();
+    let used = view
+        .clips()
+        .filter(|clip| is_audio(clip) && TYPING.is(&named(&view, clip)))
+        .filter_map(|clip| view.media(clip));
+    // One just imported has no clip yet.
+    for media in used.chain(project.media.iter().filter(|media| TYPING.is(&media.name))) {
+        if media.kind == MediaKind::Audio && !waves.contains_key(&media.id) {
+            if let Some(wave) = wave_of(app, media) {
+                waves.insert(media.id.clone(), wave);
+            }
+        }
+    }
+    waves
+}
+
+/// One line typed on: its first letter's frame, the one after its last letter's, and the clip that types it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Line<'a> {
+    from: i64,
+    to: i64,
+    clip: &'a str,
+}
+
 /// Each typewriter line's typing: its first frame and the one after its last letter (spaces aren't typed). A coded
-/// effect's lines are the ones its page says it types (`window.typing`), where its clip shows them.
-fn typed_lines(view: &View) -> Vec<(i64, i64)> {
-    let mut lines: Vec<(i64, i64)> = view
+/// effect's lines are the ones its page says it types (`window.typing`), where its clip shows them: a letter landing
+/// between two frames is first seen on the later one.
+fn typed_lines<'a>(view: &'a View) -> Vec<Line<'a>> {
+    let mut lines: Vec<Line> = view
         .clips()
         .filter_map(|clip| {
             let ClipContent::Text {
@@ -465,7 +518,11 @@ fn typed_lines(view: &View) -> Vec<(i64, i64)> {
             let typing = f64::from(animation.stagger.max(0.0)) * gaps;
             #[allow(clippy::cast_possible_truncation)]
             let length = (typing.ceil() as i64 + 1).max(1);
-            Some((clip.start, clip.start + length))
+            Some(Line {
+                from: clip.start,
+                to: clip.start + length,
+                clip: &clip.id,
+            })
         })
         .collect();
     for clip in view.clips().filter(|clip| is_video(clip)) {
@@ -475,13 +532,19 @@ fn typed_lines(view: &View) -> Vec<(i64, i64)> {
         if speed <= 0.0 {
             continue;
         }
-        let shown = |at: f64| clip.start + view.frames((at - source_in) / speed);
+        #[allow(clippy::cast_possible_truncation)]
+        let seen =
+            |at: f64| clip.start + ((at - source_in) / speed * view.fps - 1e-6).ceil() as i64;
         lines.extend(
             media
                 .typing
                 .iter()
-                .map(|[from, to]| (shown(*from), shown(*to).min(clip.end())))
-                .filter(|(from, to)| *from >= clip.start && from < to),
+                .map(|[from, to]| Line {
+                    from: seen(*from),
+                    to: (seen(*to) + 1).min(clip.end()),
+                    clip: &clip.id,
+                })
+                .filter(|line| line.from >= clip.start && line.from < line.to),
         );
     }
     lines.sort_unstable();
@@ -489,53 +552,150 @@ fn typed_lines(view: &View) -> Vec<(i64, i64)> {
 }
 
 /// The line a typing sound belongs to: the one starting nearest it, within half a second.
-fn line_for(view: &View, lines: &[(i64, i64)], clip: &Clip) -> Option<(i64, i64)> {
+fn line_for<'a>(view: &View, lines: &[Line<'a>], clip: &Clip) -> Option<Line<'a>> {
     lines
         .iter()
         .copied()
-        .filter(|line| (line.0 - clip.start).abs() <= view.frames(0.5))
-        .min_by_key(|line| (line.0 - clip.start).abs())
+        .filter(|line| (line.from - clip.start).abs() <= view.frames(0.5))
+        .min_by_key(|line| (line.from - clip.start).abs())
 }
 
-/// Typing sounds cut to their line, from its first letter to its last; how many changed (a plan's own pass).
-pub fn fit_typing(project: &mut edit_core::Project) -> usize {
+/// Where in its file a typing sound starts so its line is heard from its first letter: `own` when a key is struck
+/// there, else the next one struck, else the file's first; with `need` seconds left after it, where the file has them.
+/// A file often opens silent ("Writing on keyboard": 2.36 s), and cutting from its first second lost the sound. With
+/// no waveform read, `own` stays.
+fn typing_starts(wave: Option<&Vec<u8>>, own: f64, need: f64, duration: f64) -> f64 {
+    const STRUCK: f64 = 0.1;
+    let own = own.max(0.0);
+    let room = |at: f64| at + need <= duration + 0.001;
+    let Some(wave) = wave else {
+        return if room(own) { own } else { 0.0 };
+    };
+    let per_second = f64::from(crate::media::PEAKS_PER_SECOND);
+    let struck = |at: f64| {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let first = (at * per_second).floor() as usize;
+        #[allow(clippy::cast_precision_loss)]
+        wave.iter()
+            .enumerate()
+            .skip(first)
+            .find(|(_, byte)| **byte > SILENT_BYTE)
+            .map(|(index, _)| index as f64 / per_second)
+    };
+    match struck(own).filter(|at| room(*at)) {
+        Some(at) if at - own <= STRUCK && room(own) => own,
+        Some(at) => at,
+        None => struck(0.0).unwrap_or(0.0),
+    }
+}
+
+/// Typing sounds cut to their line, from its first letter to its last, each heard from its first frame (`waves`); one
+/// laid across several lines a graphic types, or a line that pauses, is cut into one for each. How many changed (a
+/// plan's own pass).
+pub fn fit_typing(project: &mut edit_core::Project, waves: &Waves) -> usize {
+    struct Fit {
+        clip: String,
+        more: bool,
+        start: i64,
+        length: i64,
+        source_in: f64,
+    }
     let view = View::new(project);
     let lines = typed_lines(&view);
-    let mut fitted: Vec<(String, i64, i64)> = Vec::new();
-    for clip in view.clips().filter(|clip| is_audio(clip)) {
-        let Some(media) = view.media(clip).filter(|_| TYPING.is(&named(&view, clip))) else {
-            continue;
+    let sounds: Vec<(&Clip, &Media, Line)> = view
+        .clips()
+        .filter(|clip| is_audio(clip) && TYPING.is(&named(&view, clip)))
+        .filter_map(|clip| Some((clip, view.media(clip)?, line_for(&view, &lines, clip)?)))
+        .collect();
+    let mut fits: Vec<Fit> = Vec::new();
+    for (clip, media, line) in &sounds {
+        let (own, speed) = source_of(clip).unwrap_or((0.0, 1.0));
+        let speed = if speed > 0.0 { speed } else { 1.0 };
+        let cut = |from: i64, to: i64, own: f64| {
+            let need = view.seconds(to - from) * speed;
+            let source_in = typing_starts(waves.get(&media.id), own, need, media.duration);
+            #[allow(clippy::cast_possible_truncation)]
+            let most = ((media.duration - source_in) / speed * view.fps + 1e-6).floor() as i64;
+            let length = (to - from).min(most.max(1));
+            (length, source_in, source_in + view.seconds(length) * speed)
         };
-        let Some((from, to)) = line_for(&view, &lines, clip) else {
-            continue;
-        };
-        #[allow(clippy::cast_possible_truncation)]
-        let most = ((media.duration * view.fps).floor() as i64).max(1);
-        let length = (to - from).min(most);
-        let fade = (to - from).min(2);
-        if clip.start == from
-            && clip.duration == length
-            && source_of(clip).is_some_and(|(at, _)| at == 0.0)
-            && clip.fade_out == fade
+        let (length, source_in, mut reached) = cut(line.from, line.to, own);
+        if clip.start != line.from
+            || clip.duration != length
+            || (source_in - own).abs() > 1e-9
+            || clip.fade_out != length.min(2)
         {
-            continue;
+            fits.push(Fit {
+                clip: clip.id.clone(),
+                more: false,
+                start: line.from,
+                length,
+                source_in,
+            });
         }
-        fitted.push((clip.id.clone(), from, length));
+        // The same graphic's next lines it was laid across, none with a sound of its own.
+        let mut after = line.to;
+        for next in lines.iter().filter(|next| next.clip == line.clip) {
+            let ends = view
+                .clips()
+                .filter(|other| {
+                    other.track == clip.track && other.id != clip.id && other.start >= next.from
+                })
+                .map(|other| other.start)
+                .fold(next.to, i64::min);
+            if next.from < after
+                || next.from >= clip.end()
+                || ends <= next.from
+                || sounds
+                    .iter()
+                    .any(|(_, _, taken)| taken.from < next.to && next.from < taken.to)
+            {
+                continue;
+            }
+            let (length, source_in, now) = cut(next.from, ends, reached);
+            fits.push(Fit {
+                clip: clip.id.clone(),
+                more: true,
+                start: next.from,
+                length,
+                source_in,
+            });
+            (after, reached) = (next.to, now);
+        }
     }
-    for (id, from, length) in &fitted {
-        let Some(clip) = project.clips.iter_mut().find(|clip| clip.id == *id) else {
+    for fit in &fits {
+        let Some(at) = project.clips.iter().position(|clip| clip.id == fit.clip) else {
             continue;
         };
-        clip.start = *from;
-        clip.duration = *length;
+        if fit.more {
+            let id = project.fresh_id("c");
+            let Some(mut piece) = project.clips.get(at).cloned() else {
+                continue;
+            };
+            piece.id = id;
+            piece.link = None;
+            project.clips.push(piece);
+        }
+        let Some(clip) = (if fit.more {
+            project.clips.last_mut()
+        } else {
+            project.clips.get_mut(at)
+        }) else {
+            continue;
+        };
+        clip.start = fit.start;
+        clip.duration = fit.length;
         clip.fade_in = 0;
-        clip.fade_out = 2.min(*length);
+        clip.fade_out = fit.length.min(2);
         if let ClipContent::Audio { source_in, .. } = &mut clip.content {
-            *source_in = 0.0;
+            *source_in = fit.source_in;
         }
     }
-    fitted.len()
+    fits.len()
 }
+
+const HEARD_FIX: &str =
+    "some files open silent, so never 0 unchecked (the next plan's pass moves it onto a keystroke)";
 
 /// Typing sounds that start off their line or play on once it's typed.
 pub fn typing_off(view: &View) -> Vec<Value> {
@@ -548,34 +708,37 @@ pub fn typing_off(view: &View) -> Vec<Value> {
         let Some(line) = line_for(view, &lines, clip) else {
             let under = lines
                 .iter()
-                .find(|(from, to)| *from < clip.end() && clip.start < *to);
-            // Over a coded effect that doesn't say when its lines type (`window.typing`), it isn't known here.
-            let coded = view.clips().any(|other| {
-                is_video(other)
-                    && super::view::shared(other, clip) > 0
-                    && view
-                        .media(other)
-                        .is_some_and(|media| media.effect.is_some() && media.typing.is_empty())
-            });
+                .find(|line| line.from < clip.end() && clip.start < line.to);
+            // A coded effect that doesn't say when its lines type (`window.typing`): the sound can't be cut to them,
+            // and 31 of one edit's ran off their text with nothing said (#218).
+            let coded = view
+                .clips()
+                .filter(|other| is_video(other) && super::view::shared(other, clip) > 0)
+                .filter_map(|other| view.media(other).filter(|media| media.typing.is_empty()))
+                .find_map(|media| media.effect.as_deref());
             let mut issue = Map::new();
             issue.insert("kind".to_owned(), json!("typing_sound_off"));
             issue.insert("clip".to_owned(), json!(clip.id));
             issue.insert("start".to_owned(), json!(clip.start));
             match under {
-                Some((from, to)) => {
+                Some(Line { from, to, .. }) => {
                     issue.insert("line".to_owned(), json!([from, to]));
-                    issue.insert("fix".to_owned(), json!(format!("start {from}, duration {}, source_in 0 (its line's first letter to its last)", to - from)));
+                    issue.insert("fix".to_owned(), json!(format!("start {from}, duration {} (its line's first letter to its last), source_in where its file is heard: {HEARD_FIX}", to - from)));
                 }
-                None if coded => continue,
                 None => {
-                    issue.insert("fix".to_owned(), json!("no line types here: delete it, or place it on a line's \"desktop line\" marker"));
+                    if let Some(effect) = coded {
+                        issue.insert("effect".to_owned(), json!(effect));
+                        issue.insert("fix".to_owned(), json!(format!("{effect} doesn't say when it types: give its page window.typing = [[from, to], …] (each line's first letter and its last, a new pair wherever the typing pauses, from the numbers seek types them by) and add_effect it again, and Edit cuts this sound to it. If nothing types there, delete the sound")));
+                    } else {
+                        issue.insert("fix".to_owned(), json!("no line types here: delete it, or place it on a line's \"desktop line\" marker"));
+                    }
                 }
             }
             issues.push(Value::Object(issue));
             continue;
         };
-        if (clip.start - line.0).abs() > 1 || clip.end() > line.1 + 2 {
-            issues.push(json!({ "kind": "typing_sound_off", "clip": clip.id, "start": clip.start, "line": [line.0, line.1], "fix": format!("start {}, duration {}, source_in 0 (from the line's first letter to its last; add_from_library on the line's \"desktop line\" marker does this itself)", line.0, line.1 - line.0) }));
+        if (clip.start - line.from).abs() > 1 || clip.end() > line.to + 2 {
+            issues.push(json!({ "kind": "typing_sound_off", "clip": clip.id, "start": clip.start, "line": [line.from, line.to], "fix": format!("start {}, duration {} (from the line's first letter to its last; add_from_library on the line's \"desktop line\" marker does this itself), source_in where its file is heard: {HEARD_FIX}", line.from, line.to - line.from) }));
         }
     }
     issues
@@ -594,7 +757,7 @@ pub fn silent(app: &App, view: &View, only: Option<&[String]>) -> Vec<Value> {
         }
         let Some(peaks) = read
             .entry(media.path.as_str())
-            .or_insert_with(|| std::fs::read(app.media.paths(&media.path).peaks).ok())
+            .or_insert_with(|| wave_of(app, media))
         else {
             continue;
         };

@@ -172,7 +172,6 @@ fn riser(name: &str) -> bool {
             .any(|word| word == "rise")
 }
 
-/// Dec 18: The port skipped fitting typing sounds when placing them directly.
 /// Places sound media `media_id` at `times` (edit_tools.ts `placeSound`).
 pub fn place_sound(
     project: &mut Project,
@@ -192,8 +191,8 @@ pub fn place_sound(
     let media = media.clone();
     let builds = riser(name);
     let names = format!("{name} {}", media.name);
-    let typing = crate::checks::sounds::is_typing(&names);
-    let types = typing || names.to_lowercase().contains("keyboard");
+    let types =
+        crate::checks::sounds::is_typing(&names) || names.to_lowercase().contains("keyboard");
     let hit_marker = media
         .markers
         .iter()
@@ -336,9 +335,6 @@ pub fn place_sound(
         }
         placed.push(format!("{}s", fixed(*time, 2)));
     }
-    if typing {
-        crate::checks::sounds::fit_typing(project);
-    }
     Ok(format!(
         "placed {name} at {} (replacing {replaced} already near those times)",
         placed.join(", ")
@@ -392,8 +388,18 @@ pub async fn add_from_library(call: ToolCall) -> Answer {
         },
     };
     let name = sound.name.clone();
+    // Typing is cut to the lines it's placed on, from where its file is heard.
+    let waves = {
+        let (app, project) = (
+            Arc::clone(&call.app),
+            live(&call.app, &call.project)?.project,
+        );
+        blocking(move || Ok(crate::checks::sounds::typing_waves(&app, &project))).await?
+    };
     let (_, said) = save(&call, |project| {
-        place_sound(project, &media_id, &name, &[], &times, &placing)
+        let said = place_sound(project, &media_id, &name, &[], &times, &placing)?;
+        crate::checks::sounds::fit_typing(project, &waves);
+        Ok(said)
     })?;
     Ok(text(format!("{said}{level}")))
 }
@@ -894,11 +900,16 @@ mod tests {
             },
         )
         .unwrap();
+        // Its file opens with 1.2 s of silence.
+        let mut wave = vec![0_u8; 120];
+        wave.extend([90; 380]);
+        let waves = std::collections::HashMap::from([("typing".to_owned(), wave)]);
+        crate::checks::sounds::fit_typing(&mut project, &waves);
         let clip = &project.clips[1];
         assert_eq!((clip.start, clip.duration, clip.fade_out), (60, 10, 2));
         assert!(matches!(
             clip.content,
-            ClipContent::Audio { source_in: 0.0, .. }
+            ClipContent::Audio { source_in: 1.2, .. }
         ));
     }
 }

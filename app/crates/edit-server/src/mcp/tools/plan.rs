@@ -646,13 +646,20 @@ fn says_who(operation: &Value) -> bool {
 /// Applies `operations` to `project` (edit_plan.ts `applyWith`): every one or none.
 #[cfg(test)]
 pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied, String> {
-    apply_measured(project, operations, &Sides::new(), None)
+    apply_measured(
+        project,
+        operations,
+        &Sides::new(),
+        None,
+        &sounds::Waves::new(),
+    )
 }
 fn apply_measured(
     project: &mut Project,
     operations: &[Value],
     sides: &Sides,
     shutter: Option<&(String, f64)>,
+    waves: &sounds::Waves,
 ) -> Result<Applied, String> {
     if operations.is_empty() || operations.len() > 2000 {
         return Err("give 1 to 2000 operations".to_owned());
@@ -716,7 +723,7 @@ fn apply_measured(
     let bound = crate::checks::blurs::bind(project, &blurs);
     vignettes::ease_changed(project, |clip| looks.get(&clip.id) != Some(clip));
     crate::house_rules::lift_text_over_blurs(project);
-    sounds::fit_typing(project);
+    sounds::fit_typing(project, waves);
     // No zoom the plan set resolves a source pixel over more frame pixels than it holds (#161).
     zoom_capped.extend(crate::sharpness::cap_zooms(project));
     let moved = |clip: &Clip| placed.get(&clip.id) != Some(&placed_key(clip));
@@ -883,7 +890,11 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
     } else {
         None
     };
-    let applied = apply_measured(&mut project, &operations, &sides, shutter.as_ref())?;
+    let waves = {
+        let (app, project) = (call.app.clone(), project.clone());
+        super::common::blocking(move || Ok(sounds::typing_waves(&app, &project))).await?
+    };
+    let applied = apply_measured(&mut project, &operations, &sides, shutter.as_ref(), &waves)?;
     // The files whose real resolution isn't measured yet are, in the background, for the next plan and the audit.
     {
         let (app, measured) = (std::sync::Arc::clone(&call.app), (*current.project).clone());

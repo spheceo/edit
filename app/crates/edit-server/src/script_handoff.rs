@@ -777,6 +777,13 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     let title = text(&given, "title").to_owned();
     let compilation = asked.get("compilation").and_then(Value::as_bool);
     let hold = asked.get("hold") == Some(&Value::Bool(true));
+    // Kept with the project before its import starts, so an edit is never made without the message that starts it.
+    let prompt = asked
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .map(str::to_owned);
     let (maker, name, script) = (Arc::clone(app), title.clone(), id.to_owned());
     let project = crate::routes::blocking(move || -> Result<String, String> {
         let live = maker.store.create_as(&name, style, frame, false)?;
@@ -812,6 +819,12 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
                     Ok(())
                 })
                 .map(|_| ())
+        });
+        let made = made.and_then(|()| {
+            prompt.as_deref().map_or(Ok(()), |prompt| {
+                crate::local::give_first_prompt(maker.store.home(), &project, prompt)
+                    .map_err(|error| format!("Couldn't keep the edit's first message: {error}"))
+            })
         });
         if let Err(why) = made {
             // Refused (its channel's kinds rule): no untitled project left behind.

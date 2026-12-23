@@ -456,9 +456,12 @@ export const api = {
   bringFootageBack: (id: string, replacements: Record<string, string> = {}) => request<{ started: boolean }>("POST", `/api/projects/${id}/footage/back`, { replacements }),
   /** script mode's scripts in the cloud, newest first, each with the project made from it here. */
   scriptRows: (machine?: Machine) => request<{ scripts: ScriptRow[] }>("GET", "/api/script/handoff", undefined, machine),
-  /** Makes an Edit project from a script and starts its import: the channel's (V2) when one is given, else the script's own channel's while V2 is on. */
-  importScript: (id: string, made: { channel?: string; compilation?: boolean; form?: "long" | "short" } = {}, machine?: Machine) => request<{ project: string }>("POST", `/api/script/handoff/${id}/import`, made, machine),
+  /** Makes an Edit project from a script and starts its import: the channel's (V2) when one is given, else the script's own channel's while V2 is on. `prompt`: its agent's first message, sent once the import is in. */
+  importScript: (id: string, made: { channel?: string; compilation?: boolean; form?: "long" | "short"; prompt?: string } = {}, machine?: Machine) => request<{ project: string }>("POST", `/api/script/handoff/${id}/import`, made, machine),
 };
+
+/** The first message of an edit that starts by itself once its import is in (the server's agent/first_prompt.rs). */
+export const START_EDITING = "Start the editing workflow.";
 
 /** Whether a written script is ready to edit (script/ready.rs): its check still running, or what's left and why. */
 export interface Readiness {

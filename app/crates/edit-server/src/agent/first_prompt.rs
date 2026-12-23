@@ -7,23 +7,15 @@
 //! A script still being imported or laid out holds it too, as does a channel known to have no teaching yet.
 //! Manual requests and tools remain available so the team can teach the channel.
 
-use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
+use crate::local::read_first_prompts as read;
 use crate::{diag, App};
 
-fn file_of(home: &Path) -> std::path::PathBuf {
-    home.join("first-prompts.json")
-}
-
-fn read(home: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(file_of(home))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
+/// What starts an edit off, as New's Auto-start says it (`NewProject.tsx`, `edit new --start`).
+pub const START: &str = "Start the editing workflow.";
 
 /// Every first message still waiting, oldest first: its project, since when, and why it hasn't gone (`None`: its
 /// import).
@@ -44,17 +36,11 @@ pub fn waiting_all(app: &App) -> Vec<(String, u64, Option<String>)> {
 fn forget(app: &App, project: &str) {
     app.scheduler.memory_wait(project, false);
     app.agent.state.lock().first_held.remove(project);
-    let home = app.store.home();
-    let mut now = read(home);
-    if now.remove(project).is_some() {
-        if let Err(error) =
-            crate::files::write_atomic(&file_of(home), Value::Object(now).to_string().as_bytes())
-        {
-            diag::warn(
-                "agent",
-                &format!("forgetting {project}'s first message: {error}"),
-            );
-        }
+    if let Err(error) = crate::local::forget_first_prompt(app.store.home(), project) {
+        diag::warn(
+            "agent",
+            &format!("forgetting {project}'s first message: {error}"),
+        );
     }
 }
 
@@ -93,6 +79,14 @@ async fn waiting_for_teaching(app: &Arc<App>, project: &edit_core::Project) -> b
     untaught(app, &crate::skills::places_of_project(project))
 }
 
+/// One look at a time; let go however it ends.
+struct Sending(Arc<App>);
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.0.agent.state.lock().first_sending = false;
+    }
+}
+
 /// Sends each waiting message whose project is ready: imported, taught, and its agent not on a turn.
 pub async fn send_ready(app: &Arc<App>) {
     {
@@ -102,6 +96,7 @@ pub async fn send_ready(app: &Arc<App>) {
         }
         state.first_sending = true;
     }
+    let _sending = Sending(Arc::clone(app));
     let home = app.store.home().to_path_buf();
     let waiting = tokio::task::spawn_blocking(move || read(&home))
         .await
@@ -187,7 +182,6 @@ pub async fn send_ready(app: &Arc<App>) {
             ),
         }
     }
-    app.agent.state.lock().first_sending = false;
 }
 
 /// Looks at the waiting messages every few seconds while the app lives.
@@ -204,7 +198,10 @@ pub fn start(app: &Arc<App>) {
             if app.agent.state.lock().quitting {
                 return;
             }
-            send_ready(&app).await;
+            // On its own task: a look that breaks is said, and the next still comes.
+            if let Err(error) = tokio::spawn(async move { send_ready(&app).await }).await {
+                diag::error("agent", &format!("sending the first messages: {error}"));
+            }
         }
     });
 }

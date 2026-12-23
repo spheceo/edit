@@ -574,10 +574,18 @@ async fn a_handoff_makes_an_edit_project_and_its_import_lays_the_script_out() {
     // Written: a project of its own, its blocks the script's, laid out once its footage is cut and imported.
     put_script(&app, &written_script(SCRIPT, "Jane Doe Interview"), false);
     let made = client
-        .post(&format!("/api/script/handoff/{SCRIPT}/import"), json!({}))
+        .post(
+            &format!("/api/script/handoff/{SCRIPT}/import"),
+            json!({ "prompt": "Start the editing workflow." }),
+        )
         .await;
     assert_eq!(made.status, StatusCode::OK, "{}", made.text());
     let id = made.json()["project"].as_str().unwrap().to_owned();
+    // The message that starts the edit is kept from the moment it's made.
+    assert_eq!(
+        edit_server::local::first_prompt(app.store.home(), &id).as_deref(),
+        Some("Start the editing workflow.")
+    );
     let live = app.store.get(&id).unwrap();
     assert_eq!(live.project.name, "Jane Doe Interview");
     assert_eq!(live.project.style, edit_core::Style::Interrogation);

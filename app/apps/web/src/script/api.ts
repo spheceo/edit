@@ -1,7 +1,7 @@
 import type { BuildStatus, ChatTurn, DocComment, DocFile, Choice, Focus, Kind, Research, ReviewApproval, ReviewBlock, ReviewNote, ImportProgress, Script, Snapshot, Summary, Version, VideoCheck, TrelloCard } from "./types";
 import type { CutSource } from "@edit/types/script_cut";
 import { machineFetch, machinePath, type Machine } from "../lib/devices";
-import { byPerson } from "../lib/api";
+import { byPerson, START_EDITING } from "../lib/api";
 import { transferFile } from "../lib/transfer";
 import { kindOf, type Accept, type ChatFile, type Uploader } from "../lib/chatFiles";
 
@@ -33,9 +33,9 @@ const json = (body: unknown): RequestInit => ({
   body: JSON.stringify(body),
 });
 
-/** The Edit project this script became, if it has one; making one starts the edit from the script (footage, voice-over, layout). */
+/** The Edit project this script became, if it has one; making one starts the edit from the script (footage, voice-over, layout), its agent on it once that's in. */
 export const editProject = (id: string) => http<{ project: string | null }>(`/api/script/scripts/${id}/edit`);
-export const startEdit = (id: string) => http<{ project: string }>(`/api/script/handoff/${id}/import`, { method: "POST" });
+export const startEdit = (id: string) => http<{ project: string }>(`/api/script/handoff/${id}/import`, json({ prompt: START_EDITING }));
 
 /** The script page has `id` open (said again every 30 s): its cloud lock is kept while it does; who else holds it, if anyone. */
 export const openScriptLock = (id: string, client: string) => http<{ holder: string | null; writable: boolean; message?: string; unrenewed_s?: number }>(`/api/script/scripts/${id}/open`, json({ client }));

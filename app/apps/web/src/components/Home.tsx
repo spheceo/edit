@@ -5,7 +5,7 @@ import { motion } from "motion/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { makesVideos, useAccount, workKey, writesScripts } from "../lib/account";
-import { api, type ProjectStatus, type Readiness, type ScriptRow } from "../lib/api";
+import { api, START_EDITING, type ProjectStatus, type Readiness, type ScriptRow } from "../lib/api";
 import { shareChip } from "../lib/export-face";
 import { importBadge } from "../lib/import_progress";
 import { cloudApi, type CloudList, type CloudProject, type CloudStatus } from "../lib/cloud";
@@ -1681,7 +1681,7 @@ export function ScriptTableRow({ script, where = null, importing, writing, shari
     event.stopPropagation();
     setStarting(true);
     try {
-      const { project } = await api.importScript(script.id);
+      const { project } = await api.importScript(script.id, { prompt: START_EDITING });
       onChanged();
       navigate(`/p/${project}`);
     } catch (error) {

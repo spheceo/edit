@@ -160,3 +160,19 @@ describe("Whether a script is ready to edit", () => {
     expect(status("a")).toBe("Start editNone of “Park” is in the script. 7 rewrites to accept or decline.");
   });
 });
+
+// An edit made from Home was imported and then sat there: nobody had told its agent to start.
+it("starts an edit from its script's row with the message that sets its agent going", async () => {
+  const fetched = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({ project: "p1" }));
+  vi.stubGlobal("fetch", fetched);
+  try {
+    show([{ script: row("s1", "A case") }]);
+    const start = [...container.querySelectorAll("button")].find((one) => one.textContent?.includes("Start edit"))!;
+    act(() => start.click());
+    await settle();
+    const made = fetched.mock.calls.find(([url]) => String(url).includes("/handoff/s1/import"));
+    expect(JSON.parse(String(made?.[1]?.body))).toEqual({ prompt: "Start the editing workflow." });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

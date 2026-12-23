@@ -150,7 +150,11 @@ fn first_prompts_file(home: &Path) -> PathBuf {
     home.join("first-prompts.json")
 }
 
-fn read_first_prompts(home: &Path) -> Map<String, Value> {
+/// Held over each change to the file: one given while another's is being forgotten was written over, and its edit
+/// never started.
+static FIRST_PROMPTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub(crate) fn read_first_prompts(home: &Path) -> Map<String, Value> {
     std::fs::read_to_string(first_prompts_file(home))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -159,11 +163,25 @@ fn read_first_prompts(home: &Path) -> Map<String, Value> {
 
 /// Notes `text` as `project`'s first message, sent when its import is done (blocking).
 pub fn give_first_prompt(home: &Path, project: &str, text: &str) -> std::io::Result<()> {
+    let _one = FIRST_PROMPTS.lock();
     let mut waiting = read_first_prompts(home);
     waiting.insert(
         project.to_owned(),
         serde_json::json!({ "text": text, "at": now_ms() }),
     );
+    write_atomic(
+        &first_prompts_file(home),
+        Value::Object(waiting).to_string().as_bytes(),
+    )
+}
+
+/// `project`'s first message went, or its project did (blocking).
+pub fn forget_first_prompt(home: &Path, project: &str) -> std::io::Result<()> {
+    let _one = FIRST_PROMPTS.lock();
+    let mut waiting = read_first_prompts(home);
+    if waiting.remove(project).is_none() {
+        return Ok(());
+    }
     write_atomic(
         &first_prompts_file(home),
         Value::Object(waiting).to_string().as_bytes(),
@@ -294,6 +312,25 @@ pub fn kept_version(home: &Path, id: &str, name: &str) -> Result<Project, String
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_messages_given_and_forgotten_at_once_are_all_kept() {
+        let home = tempfile::tempdir().unwrap();
+        for one in 0..20 {
+            give_first_prompt(home.path(), &format!("old{one}"), "Start").unwrap();
+        }
+        std::thread::scope(|scope| {
+            for one in 0..20 {
+                let home = home.path();
+                scope
+                    .spawn(move || give_first_prompt(home, &format!("new{one}"), "Start").unwrap());
+                scope.spawn(move || forget_first_prompt(home, &format!("old{one}")).unwrap());
+            }
+        });
+        let left = read_first_prompts(home.path());
+        assert_eq!(left.len(), 20);
+        assert!(left.keys().all(|key| key.starts_with("new")));
+    }
 
     #[test]
     fn a_reset_is_answered_once() {

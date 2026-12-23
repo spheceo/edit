@@ -8,7 +8,7 @@
 import { Mic, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { api, ApiError, type ScriptRow } from "../lib/api";
+import { api, ApiError, START_EDITING, type ScriptRow } from "../lib/api";
 import { loadChannels, useChannels, type Channel, type Form } from "../lib/channels";
 import { selected, switchMachine } from "../lib/devices";
 import { hasImportLinks, importPaste } from "../lib/import-input";
@@ -358,7 +358,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         const { project } = await api.importScript(pickedScript.id, { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}), ...asked }, machine);
         if (autoStart) {
           // The edit workflow starts once its footage is in, as a pasted Doc's does.
-          await begin(project, `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`, "open");
+          await begin(project, `${START_EDITING}${extra ? `\n\n${extra}` : ""}`, "open");
         } else {
           onClose();
           openEdit(project);
@@ -413,7 +413,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         }
         return;
       }
-      const message = `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`;
+      const message = `${START_EDITING}${extra ? `\n\n${extra}` : ""}`;
       await attach(project.id, input, recordingError, message, false);
       if (autoStart) {
         // The edit workflow starts once the import is in, with what was added to it.

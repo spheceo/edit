@@ -121,7 +121,14 @@ async fn settle_one(app: &Arc<App>, id: &str) {
     }
     let title = store::text(&script, "title").to_owned();
     let hold = queued.get("hold") == Some(&Value::Bool(true));
-    match crate::script_handoff::import_script(app, id, &json!({ "hold": hold })).await {
+    let prompt = (queued.get("start") == Some(&Value::Bool(true))).then(|| {
+        queued
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or(crate::agent::first_prompt::START)
+    });
+    let asked = json!({ "hold": hold, "prompt": prompt });
+    match crate::script_handoff::import_script(app, id, &asked).await {
         Ok(project) => {
             forget(&home, id);
             crate::bots::became(app, id, &project);
@@ -129,16 +136,6 @@ async fn settle_one(app: &Arc<App>, id: &str) {
                 "script",
                 &format!("{title}: its script is written, so its edit was made ({project})"),
             );
-            if queued.get("start") == Some(&Value::Bool(true)) {
-                if let Some(prompt) = queued.get("prompt").and_then(Value::as_str) {
-                    if let Err(error) = crate::local::give_first_prompt(&home, &project, prompt) {
-                        diag::warn(
-                            "script",
-                            &format!("{title}: keeping its first message: {error}"),
-                        );
-                    }
-                }
-            }
         }
         // Kept queued and tried again at the next start or job end.
         Err(error) => diag::warn(

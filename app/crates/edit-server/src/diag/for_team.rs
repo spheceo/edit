@@ -598,8 +598,7 @@ fn path_end(rest: &str, quote: Option<char>) -> usize {
 fn hard_end(rest: &str) -> &str {
     let mut end = rest.len();
     let mut space = false;
-    let mut chars = rest.char_indices().peekable();
-    while let Some((at, char)) = chars.next() {
+    for (at, char) in rest.char_indices() {
         let after = rest.get(at + char.len_utf8()..).unwrap_or("");
         if matches!(
             char,

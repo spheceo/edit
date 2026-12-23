@@ -6,8 +6,9 @@
 //
 // The repo is public, so the notes name nobody on the team and no computer's private address (`withoutNames`): a
 // teammate's Mac, not whose. The names themselves are the GitHub Actions secret TEAM_NAMES, one a line, since a
-// list here would publish them; add a new teammate to it with `gh secret set TEAM_NAMES`. Without it (`just nightly`
-// printing them here) only "<Name>'s Mac" and private addresses are caught. Commit messages and tags stay as written.
+// list here would publish them. For a new teammate, set the whole list again (`gh secret set TEAM_NAMES < file`):
+// it can't be read back, and setting it replaces it. Without it (`just nightly` printing them here) only "<Name>'s
+// Mac" and private addresses are caught. Commit messages and tags stay as written.
 //
 //   bun scripts/nightly-notes.ts <previous tag or ""> <ref> [why it was forced]
 

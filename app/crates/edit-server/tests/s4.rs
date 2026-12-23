@@ -1131,10 +1131,12 @@ async fn avatars_only_come_from_google() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_youtube_sign_in_is_read_from_chrome_by_cookie_name() {
+async fn the_youtube_sign_in_is_off_until_turned_on_and_gives_only_youtubes_cookies() {
+    use std::os::unix::fs::PermissionsExt;
     let _turn = SERIAL.lock().await;
     let home = Home::new();
     let client = Client::open(&home);
+    let home = client.app.store.home().to_path_buf();
     let chrome = tempfile::tempdir().unwrap();
     std::fs::write(
         chrome.path().join("Local State"),
@@ -1142,47 +1144,122 @@ async fn the_youtube_sign_in_is_read_from_chrome_by_cookie_name() {
             .to_string(),
     )
     .unwrap();
-    let cookies = |dir: &str, names: &[&str]| {
+    let cookies = |dir: &str, rows: &[(&str, &str)]| {
         let folder = chrome.path().join(dir).join("Network");
         std::fs::create_dir_all(&folder).unwrap();
         let db = rusqlite::Connection::open(folder.join("Cookies")).unwrap();
         db.execute(
-            "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT)",
+            "CREATE TABLE IF NOT EXISTS cookies (host_key TEXT, name TEXT, value TEXT)",
             [],
         )
         .unwrap();
-        for name in names {
+        for (host, name) in rows {
             db.execute(
-                "INSERT INTO cookies (host_key, name, value) VALUES ('.youtube.com', ?1, 'secret')",
-                [name],
+                "INSERT INTO cookies (host_key, name, value) VALUES (?1, ?2, 'secret')",
+                [host, name],
             )
             .unwrap();
         }
     };
-    cookies("Default", &["LOGIN_INFO"]);
-    cookies("Profile 2", &["PREF"]);
-    std::fs::create_dir_all(chrome.path().join("Profile 10")).unwrap();
+    // yt-dlp's stand-in: keeps the cookies it was given and says the sign-in was read, unless told not to.
+    let given = home.join("given.sqlite");
+    let binary = home.join("bin/yt-dlp");
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(
+        &binary,
+        format!(
+            r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cookies-from-browser) folder="${{2#*:}}"; shift ;;
+    --cookies) jar="$2"; shift ;;
+  esac
+  shift
+done
+cp "$folder/Cookies" "{given}"
+[ -e "{home}/refuse" ] && {{ echo "ERROR: cannot decrypt v10 cookies" >&2; exit 1; }}
+printf '.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tabc\n' > "$jar"
+"#,
+            given = given.display(),
+            home = home.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
     edit_server::youtube_auth::use_chrome_root(Some(chrome.path().to_path_buf()));
 
-    let shown = client.get("/api/youtube/sign-in").await.json();
-    edit_server::youtube_auth::use_chrome_root(None);
-    assert_eq!(shown["chrome"], true);
+    // Off: nothing of Chrome's is told, and nothing is given to yt-dlp.
+    cookies("Default", &[(".youtube.com", "LOGIN_INFO")]);
+    cookies("Profile 2", &[(".youtube.com", "PREF")]);
+    let off = client.get("/api/youtube/sign-in").await.json();
     assert_eq!(
-        shown["profile"],
+        off,
+        json!({ "on": false, "chrome": true, "profile": null, "allowed": null, "problem": null })
+    );
+    assert!(edit_server::youtube_auth::cookies(&home).is_none());
+
+    // A first try that can't read it leaves it off, saying why.
+    std::fs::write(home.join("refuse"), "").unwrap();
+    let turn_on = || client.post("/api/youtube/sign-in/check", json!({}));
+    let refused = turn_on().await.json();
+    assert_eq!(refused["on"], false);
+    assert_eq!(refused["profile"], Value::Null);
+    assert!(refused["problem"].as_str().unwrap().contains("didn't let"));
+    assert!(edit_server::youtube_auth::cookies(&home).is_none());
+    std::fs::remove_file(home.join("refuse")).unwrap();
+
+    // Turned on: the signed-in profile, and only YouTube's cookies of it.
+    cookies(
+        "Default",
+        &[
+            ("www.youtube.com", "SAPISID"),
+            (".google.com", "SAPISID"),
+            ("bank.example", "session"),
+            (".notyoutube.com", "id"),
+        ],
+    );
+    let on = turn_on().await.json();
+    assert_eq!(on["on"], true);
+    assert_eq!(on["allowed"], true);
+    assert_eq!(
+        on["profile"],
         json!({ "dir": "Default", "name": "Me", "signedIn": true })
     );
-    let dirs: Vec<&str> = shown["profiles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|one| one["dir"].as_str().unwrap())
-        .collect();
-    assert_eq!(dirs, ["Default", "Profile 2", "Profile 10"]);
-    assert_eq!(shown["allowed"], Value::Null);
     assert!(
-        !shown.to_string().contains("secret"),
+        !on.to_string().contains("secret"),
         "cookie values are never read"
     );
+    let hosts: Vec<String> = rusqlite::Connection::open(&given)
+        .unwrap()
+        .prepare("SELECT host_key FROM cookies ORDER BY host_key")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(hosts, [".youtube.com", "www.youtube.com"]);
+    let bytes = std::fs::read(&given).unwrap();
+    assert!(!bytes.windows(12).any(|part| part == b"bank.example"));
+
+    // The chosen profile stays the one read, and its copy goes when yt-dlp is done with it.
+    cookies("Profile 2", &[(".youtube.com", "LOGIN_INFO")]);
+    let shown = client.get("/api/youtube/sign-in").await.json();
+    assert_eq!(shown["profile"]["dir"], "Default");
+    let used = edit_server::youtube_auth::cookies(&home).unwrap();
+    let folder = std::path::PathBuf::from(used.args[1].split_once(':').unwrap().1);
+    assert!(folder.join("Cookies").is_file());
+    drop(used);
+    assert!(!folder.exists());
+
+    let off = client.post("/api/youtube/sign-in/off", json!({})).await;
+    assert_eq!(off.json()["on"], false);
+    assert!(edit_server::youtube_auth::cookies(&home).is_none());
+    edit_server::youtube_auth::use_chrome_root(None);
+    for line in edit_server::diag::lines(500) {
+        for private in [chrome.path().to_str().unwrap(), "Profile 2", "“Me”"] {
+            assert!(!line.message.contains(private), "{}", line.message);
+        }
+    }
     assert_eq!(
         client.get("/api/youtube/waiting").await.json(),
         json!({ "waiting": null })

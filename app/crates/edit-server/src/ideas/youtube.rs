@@ -652,7 +652,17 @@ async fn ask_with(
         }
     }
     if sign_in && bot_checked {
-        return signed_in(&binary, args, &url, target, answered, stop, last).await;
+        return signed_in(
+            app.store.home(),
+            &binary,
+            args,
+            &url,
+            target,
+            answered,
+            stop,
+            last,
+        )
+        .await;
     }
     Err(Unanswered {
         message: last,
@@ -660,9 +670,25 @@ async fn ask_with(
     })
 }
 
+/// What a video that met YouTube's bot check says at the end, for one an editor named: with the way to turn on
+/// Chrome's sign-in while it's off.
+pub(crate) async fn with_way_in(home: &Path, last: String) -> String {
+    if !last.to_ascii_lowercase().contains("not a bot") {
+        return last;
+    }
+    let home = home.to_path_buf();
+    let on = tokio::task::spawn_blocking(move || crate::youtube_auth::is_on(&home)).await;
+    if on.unwrap_or(true) {
+        return last;
+    }
+    format!("{} {}", last.trim_end(), crate::youtube_auth::TURN_ON)
+}
+
 /// The last try of `ask_signed_in_last`: straight, with Chrome's YouTube sign-in, one at a time across Edit. `last`
 /// is what's said when there's no sign-in or it isn't answered either.
+#[allow(clippy::too_many_arguments)]
 async fn signed_in(
+    home: &Path,
     binary: &Path,
     args: &[String],
     url: &str,
@@ -671,15 +697,17 @@ async fn signed_in(
     stop: Option<&Stop>,
     last: String,
 ) -> Result<Asked, Unanswered> {
-    let cookies = tokio::task::spawn_blocking(crate::youtube_auth::cookie_args)
+    let folder = home.to_path_buf();
+    let cookies = tokio::task::spawn_blocking(move || crate::youtube_auth::cookies(&folder))
         .await
-        .unwrap_or_default();
-    if cookies.is_empty() {
+        .ok()
+        .flatten();
+    let Some(cookies) = cookies else {
         return Err(Unanswered {
-            message: last,
+            message: with_way_in(home, last).await,
             gone: false,
         });
-    }
+    };
     let _line = match stop {
         Some(stop) => tokio::select! {
             biased;
@@ -688,7 +716,7 @@ async fn signed_in(
         },
         None => STRAIGHT_LINE.lock().await,
     };
-    let asked = asked_once(binary, &cookies, args, url, stop, Way::Straight, "").await?;
+    let asked = asked_once(binary, &cookies.args, args, url, stop, Way::Straight, "").await?;
     if answered(&asked) {
         diag::info(
             "youtube",

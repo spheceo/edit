@@ -106,8 +106,10 @@ export async function request<T>(method: string, url: string, body?: unknown, ma
   return data as T;
 }
 
-/** How the YouTube sign-in from Chrome stands (server youtube_signin.ts). */
+/** How the YouTube sign-in from Chrome stands (server youtube_auth.rs). */
 export interface YoutubeSignIn {
+  /** The person turned it on; an older Edit, which always used it, doesn't say. */
+  on?: boolean;
   chrome: boolean;
   profile: { dir: string; name: string; signedIn: boolean } | null;
   allowed: boolean | null;
@@ -337,7 +339,9 @@ export const api = {
   /** The Exports view opened (or left): what finished before isn't new any more. */
   exportsViewed: () => request<{ viewed_ms: number }>("POST", "/api/exports/viewed"),
   youtubeSignIn: () => request<YoutubeSignIn>("GET", "/api/youtube/sign-in"),
+  /** Turns it on, or checks it again. */
   checkYoutubeSignIn: () => request<YoutubeSignIn>("POST", "/api/youtube/sign-in/check"),
+  turnOffYoutubeSignIn: () => request<YoutubeSignIn>("POST", "/api/youtube/sign-in/off"),
   /** Deletes one of them (its file too); the list after. */
   deleteExport: (id: string, path: string) => request<ExportRecord[]>("POST", `/api/projects/${id}/exports/delete`, { path }),
   cancelExport: (id: string) => request<{ cancelled: boolean }>("POST", `/api/projects/${id}/export/cancel`),

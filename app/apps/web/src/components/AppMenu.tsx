@@ -209,38 +209,43 @@ function LogsView() {
 }
 
 /**
- * The YouTube sign-in from Chrome: how it stands and what to do next, in a
- * line (what it's for on hover). On a Mac, Check brings up its Keychain dialog
- * now, while the line says to choose Always Allow, not in the middle of an
- * import.
+ * The YouTube sign-in from Chrome: off until it's turned on here (nothing of
+ * Chrome's is read before), how it stands and what to do next, in a line (what
+ * it's for on hover). On a Mac, Turn on brings up its Keychain dialog now,
+ * while the line says to choose Always Allow, not in the middle of an import.
  */
-function YoutubeGroup() {
+export function YoutubeGroup() {
   const [state, setState] = useState<YoutubeSignIn | null>(null);
   const [checking, setChecking] = useState(false);
-  const [failed, setFailed] = useState<unknown>(null);
+  const [failed, setFailed] = useState<{ error: unknown; retry: () => void } | null>(null);
+  const ask = (what: () => Promise<YoutubeSignIn>): Promise<void> => {
+    setFailed(null);
+    return what()
+      .then(setState)
+      .catch((error: unknown) => setFailed({ error, retry: () => (what === api.checkYoutubeSignIn ? check() : void ask(what)) }));
+  };
   useEffect(() => {
-    void api.youtubeSignIn().then(setState).catch(setFailed);
+    void ask(api.youtubeSignIn);
   }, []);
   const check = () => {
     setChecking(true);
-    setFailed(null);
-    void api
-      .checkYoutubeSignIn()
-      .then(setState)
-      .catch(setFailed)
-      .finally(() => setChecking(false));
+    void ask(api.checkYoutubeSignIn).finally(() => setChecking(false));
   };
+  // An older Edit always used it, and doesn't say.
+  const on = state !== null && state.on !== false;
   // One line for where it stands (the user, Oct 30: the steps were "too verbose").
-  const detail: ReactNode = !state ? null : !state.chrome ? (
+  const detail: ReactNode = !state ? null : checking && / Mac$/u.test(thisMachine()) ? (
+    <>
+      Choose <b>Always Allow</b> on {thisMachine()}.
+    </>
+  ) : !on ? (
+    "For videos YouTube only gives a signed-in account."
+  ) : !state.chrome ? (
     "Needs Google Chrome, signed in to YouTube."
   ) : !state.profile ? (
     "Sign in to YouTube in Chrome, then Check."
   ) : state.allowed === true ? (
     <>Using Chrome’s “{state.profile.name}” profile.</>
-  ) : / Mac$/u.test(thisMachine()) ? (
-    <>
-      Press Check, then choose <b>Always Allow</b> on {thisMachine()}.
-    </>
   ) : (
     `Press Check to use Chrome’s sign-in on ${thisMachine()}.`
   );
@@ -248,16 +253,28 @@ function YoutubeGroup() {
     <Group title="YouTube">
       <Row
         name="Sign-in from Chrome"
-        detail={<span title="For videos YouTube only gives a signed-in account: age-restricted, members-only, or when it asks for a sign-in.">{detail}</span>}
-        bad={state?.allowed === true ? undefined : (state?.problem ?? undefined)}
+        detail={<span title="Age-restricted and members-only videos, or when YouTube asks for a sign-in. Edit reads only YouTube’s cookies.">{detail}</span>}
+        bad={checking || state?.allowed === true ? undefined : (state?.problem ?? undefined)}
       >
-        <Button onClick={check} disabled={checking || !state?.chrome}>
-          {checking ? "Waiting…" : "Check"}
-        </Button>
+        {on && !(state.on && state.allowed === true && state.profile) && (
+          <Button onClick={check} disabled={checking || !state.chrome}>
+            {checking ? "Waiting…" : "Check"}
+          </Button>
+        )}
+        {state?.on === true && (
+          <Button onClick={() => void ask(api.turnOffYoutubeSignIn)} disabled={checking}>
+            Turn off
+          </Button>
+        )}
+        {state?.on === false && (
+          <Button onClick={check} disabled={checking}>
+            {checking ? "Waiting…" : "Turn on"}
+          </Button>
+        )}
       </Row>
       {failed !== null && (
         <div className="border-t border-line px-3 py-2.5">
-          <ProblemView error={failed} doing="check the YouTube sign-in" onRetry={check} />
+          <ProblemView error={failed.error} doing="change the YouTube sign-in" onRetry={failed.retry} />
         </div>
       )}
     </Group>

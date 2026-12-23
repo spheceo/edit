@@ -188,24 +188,21 @@ fn bot_check(error: &str) -> bool {
     error.to_ascii_lowercase().contains("not a bot")
 }
 
-/// Whether this computer's Chrome has a YouTube sign-in to use.
-async fn signed_in() -> bool {
-    tokio::task::spawn_blocking(crate::youtube_auth::cookie_args)
-        .await
-        .is_ok_and(|args| !args.is_empty())
-}
-
-async fn sign_in() -> Result<Vec<String>, String> {
-    let args = tokio::task::spawn_blocking(crate::youtube_auth::cookie_args)
-        .await
-        .map_err(|e| e.to_string())?;
-    if args.is_empty() {
-        return Err(
-            "This video requires YouTube access. Sign in through Chrome in Settings → YouTube."
-                .into(),
-        );
-    }
-    Ok(args)
+/// The person's YouTube sign-in from Chrome, for one run of yt-dlp; Err says how to give Edit one.
+async fn sign_in(app: &App) -> Result<crate::youtube_auth::Cookies, String> {
+    use crate::youtube_auth::{cookies, is_on, TURN_ON};
+    let home = app.store.home().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        cookies(&home).ok_or_else(|| {
+            if is_on(&home) {
+                "YouTube only gives this video to a signed-in account. Sign in to YouTube in Chrome, then press Check in Settings → YouTube.".to_owned()
+            } else {
+                format!("YouTube only gives this video to a signed-in account. {TURN_ON}")
+            }
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub(super) struct Details {
@@ -334,7 +331,9 @@ pub(super) async fn probe(app: &App, url: &str) -> Result<Details, String> {
     let mut argv = vec![binary(app).await?.to_string_lossy().into_owned()];
     argv.extend(crate::youtube_auth::runtime_args());
     argv.extend(args);
-    argv.extend(sign_in().await?);
+    // Held until yt-dlp has ended: its folder goes with it.
+    let cookies = sign_in(app).await?;
+    argv.extend(cookies.args.iter().cloned());
     argv.push(format!("https://www.youtube.com/watch?v={id}"));
     let result = crate::process::run_async(argv, Duration::from_secs(90))
         .await
@@ -503,7 +502,11 @@ async fn fetch(
                 .as_ref()
                 .is_some_and(|retry| tokio::time::Instant::now() >= retry.deadline())
             {
-                return Err(last);
+                return Err(if sign_in {
+                    youtube::with_way_in(app.store.home(), last).await
+                } else {
+                    last
+                });
             }
             let proxy =
                 (!download.direct_attempt(attempt, attempts)).then(|| youtube::session(&base));
@@ -562,7 +565,12 @@ async fn fetch(
                 }
             }
         }
-        if sign_in && all_refused && !signed_in_tried && bot_check(&last) && signed_in().await {
+        if sign_in
+            && all_refused
+            && !signed_in_tried
+            && bot_check(&last)
+            && self::sign_in(app).await.is_ok()
+        {
             signed_in_tried = true;
             let route = Route::SignedIn;
             match fetch_through(
@@ -613,7 +621,11 @@ async fn fetch(
         );
         pause(wait, stop.as_deref()).await?;
     }
-    Err(last)
+    Err(if sign_in {
+        youtube::with_way_in(app.store.home(), last).await
+    } else {
+        last
+    })
 }
 
 /// `fetch_video` for any link yt-dlp reads (a post's video: the caller checks it's one), unchecked.
@@ -686,9 +698,15 @@ async fn fetch_through(
     let mut argv = vec![binary(app).await?.to_string_lossy().into_owned()];
     argv.extend(base_args());
     argv.extend(crate::youtube_auth::runtime_args());
+    // Held until yt-dlp has ended: its folder goes with it.
+    let mut _cookies = None;
     match route {
         Route::Proxy(proxy) => argv.extend(["--proxy".to_owned(), proxy.to_owned()]),
-        Route::SignedIn => argv.extend(sign_in().await?),
+        Route::SignedIn => {
+            let cookies = sign_in(app).await?;
+            argv.extend(cookies.args.iter().cloned());
+            _cookies = Some(cookies);
+        }
         Route::Direct => {}
     }
     let ffmpeg = PathBuf::from(crate::config::tool("ffmpeg"));

@@ -3,8 +3,13 @@
 //! Chrome's cookies itself (`--cookies-from-browser chrome:<profile>`); Edit only works out which profile is signed
 //! in and says how it stands.
 //!
+//! Off until the person turns it on in Settings → YouTube (`turn_on`, youtube_auth/choice.rs): until then nothing of
+//! Chrome's is opened, not even the list of profiles. Turning it on picks the profile signed in to YouTube and reads
+//! it once; from then on only that profile is read, and yt-dlp is given a copy of its cookies with every site's but
+//! YouTube's deleted (`cookies`), never the profile itself. Neither its path nor its name is ever logged.
+//!
 //! macOS guards Chrome's cookies with a Keychain item ("Chrome Safe Storage"). The first time, a Mac dialog asks for
-//! the Mac's password; Always Allow is the whole set-up. `check` brings that dialog up while the editor is looking at
+//! the Mac's password; Always Allow is the whole set-up. `turn_on` brings that dialog up while the editor is looking at
 //! Settings, not mid-import. On Linux Chrome keeps its profiles in ~/.config/google-chrome and its cookie key in the
 //! desktop's keyring, which yt-dlp opens without asking.
 //!
@@ -21,10 +26,17 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::diag;
 use crate::export_capacity::THIS_MACHINE;
+
+mod choice;
+pub use choice::turn_off;
+use choice::Choice;
+
+/// What a download that needs an account says while the sign-in is off (edit-types problems.ts knows the words).
+pub const TURN_ON: &str = "Turn on Sign-in from Chrome in Settings → YouTube.";
 
 /// The cookies that say a YouTube account is signed in.
 const SIGNED_IN: [&str; 3] = ["LOGIN_INFO", "SAPISID", "__Secure-3PAPISID"];
@@ -36,7 +48,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// Where reading Chrome's YouTube sign-in works: macOS and Linux.
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
     /// Its folder ("Default", "Profile 2").
@@ -46,26 +58,20 @@ pub struct Profile {
     pub signed_in: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct SignIn {
-    /// Chrome is on this computer.
+    /// The person turned it on. While it's off, nothing below was looked at.
+    pub on: bool,
+    /// Chrome is on this computer (true while it's off: not looked at).
     pub chrome: bool,
-    /// The profile Edit uses: the one used last that's signed in to YouTube, else the first signed in.
+    /// The profile Edit uses, while it's signed in to YouTube.
     pub profile: Option<Profile>,
-    pub profiles: Vec<Profile>,
     /// The last check: whether yt-dlp could read the sign-in (None: never checked).
     pub allowed: Option<bool>,
     /// What the last check found wrong, in words for a person.
     pub problem: Option<String>,
 }
 
-#[derive(Clone)]
-struct Checked {
-    allowed: bool,
-    problem: Option<String>,
-}
-
-static LAST_CHECK: LazyLock<Mutex<Option<Checked>>> = LazyLock::new(Mutex::default);
 static CHROME: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(Mutex::default);
 
 /// Where Chrome keeps its profiles.
@@ -86,10 +92,9 @@ pub fn chrome_root() -> PathBuf {
     }
 }
 
-/// Points the lookup at another Chrome folder (tests), and forgets the last check.
+/// Points the lookup at another Chrome folder (tests).
 pub fn use_chrome_root(root: Option<PathBuf>) {
     *CHROME.lock() = root;
-    *LAST_CHECK.lock() = None;
 }
 
 fn stamp() -> u128 {
@@ -99,39 +104,62 @@ fn stamp() -> u128 {
         .unwrap_or_default()
 }
 
-/// Whether a profile's cookies hold a YouTube sign-in (names only, from a copy).
-fn signed_in(folder: &Path) -> bool {
-    for file in [
+/// A profile's cookie file.
+fn cookie_file(folder: &Path) -> Option<PathBuf> {
+    [
         folder.join("Network").join("Cookies"),
         folder.join("Cookies"),
-    ] {
-        if !file.exists() {
-            continue;
-        }
-        let copy = std::env::temp_dir().join(format!(
-            "edit-chrome-cookies-{}-{}",
-            std::process::id(),
-            stamp()
-        ));
-        let counted = std::fs::copy(&file, &copy)
-            .map_err(|error| error.to_string())
-            .and_then(|_| count_signed_in(&copy).map_err(|error| error.to_string()));
-        let _ = std::fs::remove_file(&copy);
-        return match counted {
-            Ok(count) => count > 0,
-            Err(error) => {
-                diag::warn(
-                    "youtube",
-                    &format!(
-                        "reading Chrome's cookie names in {}: {error}",
-                        folder.display()
-                    ),
-                );
-                false
-            }
-        };
-    }
-    false
+    ]
+    .into_iter()
+    .find(|file| file.exists())
+}
+
+/// Whether a profile's cookies hold a YouTube sign-in (names only, from a copy).
+fn signed_in(folder: &Path) -> bool {
+    let Some(file) = cookie_file(folder) else {
+        return false;
+    };
+    let copy = std::env::temp_dir().join(format!(
+        "edit-chrome-cookies-{}-{}",
+        std::process::id(),
+        stamp()
+    ));
+    let counted = std::fs::copy(&file, &copy)
+        .map_err(|error| error.to_string())
+        .and_then(|_| count_signed_in(&copy).map_err(|error| error.to_string()));
+    let _ = std::fs::remove_file(&copy);
+    counted.map_or_else(
+        |error| {
+            diag::warn(
+                "youtube",
+                &format!("reading Chrome's cookie names: {}", diag::for_team(&error)),
+            );
+            false
+        },
+        |count| count > 0,
+    )
+}
+
+/// The YouTube cookies of a profile alone, in a folder yt-dlp reads as one: a copy with every other site's rows
+/// deleted (the values stay encrypted as Chrome keeps them). The folder goes with this.
+fn youtube_only(profile: &Path) -> Result<tempfile::TempDir, String> {
+    let file = cookie_file(profile).ok_or("Chrome has no cookies there")?;
+    let folder = tempfile::Builder::new()
+        .prefix("edit-youtube-")
+        .tempdir()
+        .map_err(|error| error.to_string())?;
+    let copy = folder.path().join("Cookies");
+    std::fs::copy(&file, &copy).map_err(|error| error.to_string())?;
+    rusqlite::Connection::open(&copy)
+        .and_then(|db| {
+            db.execute_batch(
+                "PRAGMA journal_mode = MEMORY; \
+                 DELETE FROM cookies WHERE NOT (host_key = 'youtube.com' OR host_key LIKE '%.youtube.com'); \
+                 VACUUM;",
+            )
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(folder)
 }
 
 fn count_signed_in(copy: &Path) -> rusqlite::Result<i64> {
@@ -167,20 +195,11 @@ fn is_profile(dir: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// How the YouTube sign-in from Chrome stands on this computer.
-pub fn status() -> SignIn {
+/// Chrome's profile signed in to YouTube: the one used last, else the first. Only for a person turning the sign-in on
+/// (or checking it again): it reads the list of profiles. Err: there's no Chrome here.
+fn find_profile() -> Result<Option<Profile>, ()> {
     let root = chrome_root();
-    let last = LAST_CHECK.lock().clone();
-    let mut shown = SignIn {
-        chrome: false,
-        profile: None,
-        profiles: Vec::new(),
-        allowed: last.as_ref().map(|last| last.allowed),
-        problem: last.and_then(|last| last.problem),
-    };
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return shown;
-    };
+    let entries = std::fs::read_dir(&root).map_err(|_| ())?;
     let state: serde_json::Value = std::fs::read(root.join("Local State"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -194,27 +213,61 @@ pub fn status() -> SignIn {
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|dir| is_profile(dir))
         .collect();
-    dirs.sort_by(|a, b| profile_order(a, b));
-    shown.profiles = dirs
+    dirs.sort_by(|a, b| {
+        (Some(b.as_str()) == last_used)
+            .cmp(&(Some(a.as_str()) == last_used))
+            .then_with(|| profile_order(a, b))
+    });
+    Ok(dirs
         .into_iter()
+        .find(|dir| signed_in(&root.join(dir)))
         .map(|dir| Profile {
             name: names
                 .and_then(|names| names.get(&dir))
                 .and_then(|one| one.get("name"))
                 .and_then(serde_json::Value::as_str)
                 .map_or_else(|| dir.clone(), str::to_owned),
-            signed_in: signed_in(&root.join(&dir)),
+            signed_in: true,
             dir,
-        })
-        .collect();
-    shown.profile = shown
-        .profiles
-        .iter()
-        .find(|one| one.signed_in && Some(one.dir.as_str()) == last_used)
-        .or_else(|| shown.profiles.iter().find(|one| one.signed_in))
-        .cloned();
-    shown.chrome = true;
-    shown
+        }))
+}
+
+/// The profile the person's sign-in is read from, while it's on and still signed in to YouTube.
+fn chosen(home: &Path) -> Option<Profile> {
+    let choice = Choice::read(home);
+    if !SUPPORTED || !choice.on {
+        return None;
+    }
+    let Some(profile) = choice.profile else {
+        // On since before the profile was kept: chosen once, now.
+        let found = find_profile().ok().flatten()?;
+        Choice::update(home, |choice| choice.profile = Some(found.clone()));
+        return Some(found);
+    };
+    (is_profile(&profile.dir) && signed_in(&chrome_root().join(&profile.dir))).then_some(profile)
+}
+
+/// Whether the person turned the sign-in on.
+pub fn is_on(home: &Path) -> bool {
+    Choice::read(home).on
+}
+
+/// How the YouTube sign-in from Chrome stands on this computer.
+pub fn status(home: &Path) -> SignIn {
+    let choice = Choice::read(home);
+    if !choice.on {
+        return SignIn {
+            chrome: true,
+            ..SignIn::default()
+        };
+    }
+    SignIn {
+        on: true,
+        chrome: chrome_root().is_dir(),
+        profile: chosen(home),
+        allowed: choice.allowed,
+        problem: choice.problem,
+    }
 }
 
 /// The keyring Chrome's cookie key is in, named for yt-dlp on Linux. yt-dlp guesses it from the desktop session's
@@ -241,22 +294,41 @@ pub fn keyring(var: impl Fn(&str) -> Option<String>, linux: bool) -> String {
     }
 }
 
-/// yt-dlp's arguments for the sign-in, or none when Chrome has no YouTube sign-in.
-pub fn cookie_args() -> Vec<String> {
-    if !SUPPORTED || std::env::var("EDIT_YOUTUBE_SIGNIN").as_deref() == Ok("0") {
-        return Vec::new();
+/// yt-dlp's arguments for the sign-in, and the copy of YouTube's cookies they name: kept until yt-dlp has ended.
+pub struct Cookies {
+    pub args: Vec<String>,
+    _folder: tempfile::TempDir,
+}
+
+fn cookies_of(profile: &Profile) -> Option<Cookies> {
+    match youtube_only(&chrome_root().join(&profile.dir)) {
+        Ok(folder) => Some(Cookies {
+            args: vec![
+                "--cookies-from-browser".to_owned(),
+                format!(
+                    "chrome{}:{}",
+                    keyring(|name| std::env::var(name).ok(), cfg!(target_os = "linux")),
+                    folder.path().display()
+                ),
+            ],
+            _folder: folder,
+        }),
+        Err(error) => {
+            diag::warn(
+                "youtube",
+                &format!("reading Chrome's sign-in: {}", diag::for_team(&error)),
+            );
+            None
+        }
     }
-    match status().profile {
-        None => Vec::new(),
-        Some(profile) => vec![
-            "--cookies-from-browser".to_owned(),
-            format!(
-                "chrome{}:{}",
-                keyring(|name| std::env::var(name).ok(), cfg!(target_os = "linux")),
-                chrome_root().join(profile.dir).display()
-            ),
-        ],
+}
+
+/// The sign-in for one run of yt-dlp; None while it's off, or when Chrome isn't signed in to YouTube.
+pub fn cookies(home: &Path) -> Option<Cookies> {
+    if std::env::var("EDIT_YOUTUBE_SIGNIN").as_deref() == Ok("0") {
+        return None;
     }
+    cookies_of(&chosen(home)?)
 }
 
 /// A program on PATH.
@@ -590,18 +662,6 @@ pub fn jar_signed_in(jar: &str) -> bool {
     })
 }
 
-fn checked(allowed: bool, problem: Option<String>) -> Checked {
-    let kept = Checked { allowed, problem };
-    *LAST_CHECK.lock() = Some(kept.clone());
-    kept
-}
-
-fn with(mut shown: SignIn, last: Checked) -> SignIn {
-    shown.allowed = Some(last.allowed);
-    shown.problem = last.problem;
-    shown
-}
-
 /// Runs yt-dlp to the end (or the timeout) and answers what it said on stderr.
 fn run(binary: &Path, args: &[String], bun: bool) -> std::io::Result<String> {
     let mut command = Command::new(binary);
@@ -637,28 +697,69 @@ fn run(binary: &Path, args: &[String], bun: bool) -> std::io::Result<String> {
     Ok(reader.join().unwrap_or_default())
 }
 
-/// Asks yt-dlp to read the sign-in now (bringing up the Mac's Keychain dialog the first time) and says whether it
-/// could. A public video is looked up, not downloaded; the cookie file it writes is deleted at once.
-pub fn check(home: &Path) -> SignIn {
-    let now = status();
-    if !now.chrome {
-        let last = checked(false, Some(format!("Chrome isn't on {THIS_MACHINE}.")));
-        return with(now, last);
-    }
-    if now.profile.is_none() {
-        let last = checked(
-            false,
-            Some("None of Chrome's profiles is signed in to YouTube.".to_owned()),
-        );
-        return with(now, last);
-    }
-    let Some(binary) = ytdlp(home) else {
-        let last = checked(
-            false,
-            Some(format!("Edit couldn't read the YouTube sign-in from Chrome: yt-dlp isn't on {THIS_MACHINE} yet.")),
-        );
-        return with(now, last);
+/// Turns the sign-in on, or checks it again: finds the profile signed in to YouTube and has yt-dlp read it now
+/// (bringing up the Mac's Keychain dialog the first time). It's on once that worked; a failed first try leaves it off,
+/// saying why.
+pub fn turn_on(home: &Path) -> SignIn {
+    let was_on = is_on(home);
+    let refused = |chrome: bool, profile: Option<Profile>, problem: String| {
+        if was_on {
+            Choice::update(home, |choice| {
+                choice.allowed = Some(false);
+                choice.problem = Some(problem.clone());
+            });
+        }
+        SignIn {
+            on: was_on,
+            chrome,
+            profile: profile.filter(|_| was_on),
+            allowed: Some(false),
+            problem: Some(problem),
+        }
     };
+    let found = match chosen(home).map_or_else(find_profile, |profile| Ok(Some(profile))) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return refused(
+                true,
+                None,
+                "None of Chrome's profiles is signed in to YouTube.".to_owned(),
+            )
+        }
+        Err(()) => return refused(false, None, format!("Chrome isn't on {THIS_MACHINE}.")),
+    };
+    if let Err(problem) = read_with_ytdlp(home, &found) {
+        return refused(true, Some(found), problem);
+    }
+    let now = Choice {
+        on: true,
+        profile: Some(found.clone()),
+        allowed: Some(true),
+        problem: None,
+    };
+    if was_on {
+        // Turned off while it was checked: that stands.
+        Choice::update(home, |choice| *choice = now);
+    } else if let Err(error) = now.save(home) {
+        return refused(
+            true,
+            Some(found),
+            format!("Edit couldn't keep that setting: {error}"),
+        );
+    }
+    status(home)
+}
+
+/// Whether yt-dlp can read a profile's YouTube sign-in. A public video is looked up, not downloaded; the cookie file
+/// it writes is deleted at once.
+fn read_with_ytdlp(home: &Path, profile: &Profile) -> Result<(), String> {
+    const COULDNT: &str = "Edit couldn't read the YouTube sign-in from Chrome.";
+    let Some(binary) = ytdlp(home) else {
+        return Err(format!(
+            "Edit couldn't read the YouTube sign-in from Chrome: yt-dlp isn't on {THIS_MACHINE} yet."
+        ));
+    };
+    let cookies = cookies_of(profile).ok_or(COULDNT)?;
     let jar = std::env::temp_dir().join(format!(
         "edit-youtube-check-{}-{}.txt",
         std::process::id(),
@@ -677,47 +778,40 @@ pub fn check(home: &Path) -> SignIn {
     .map(str::to_owned)
     .collect();
     args.extend(runtime);
-    args.extend(cookie_args());
+    args.extend(cookies.args.iter().cloned());
     args.push("--cookies".to_owned());
     args.push(jar.display().to_string());
     args.push(CHECK_VIDEO.to_owned());
     let stderr = run(&binary, &args, bun).unwrap_or_else(|error| error.to_string());
     let read = std::fs::read_to_string(&jar).is_ok_and(|text| jar_signed_in(&text));
     let _ = std::fs::remove_file(&jar);
-    let lowered = stderr.to_lowercase();
-    let last = if read {
-        checked(true, None)
-    } else if lowered.contains("keychain")
-        || lowered.contains("safe storage")
-        || lowered.contains("decrypt")
-    {
-        checked(
-            false,
-            Some(if cfg!(target_os = "macos") {
-                "The Mac didn't let Edit read Chrome's sign-in (the Keychain dialog was denied or closed)."
-            } else {
-                "The PC didn't let Edit read Chrome's sign-in (its keyring is locked, or said no)."
-            }
-            .to_owned()),
-        )
-    } else {
-        checked(
-            false,
-            Some("Edit couldn't read the YouTube sign-in from Chrome.".to_owned()),
-        )
-    };
-    if !read {
-        let lines: Vec<&str> = stderr.trim().lines().collect();
-        let tail = lines
-            .get(lines.len().saturating_sub(2)..)
-            .unwrap_or_default()
-            .join(" ");
-        diag::warn(
-            "youtube",
-            &format!("checking the YouTube sign-in: {}", diag::scrub(&tail)),
-        );
+    if read {
+        return Ok(());
     }
-    with(status(), last)
+    let lines: Vec<&str> = stderr.trim().lines().collect();
+    let tail = lines
+        .get(lines.len().saturating_sub(2)..)
+        .unwrap_or_default()
+        .join("\n");
+    diag::warn(
+        "youtube",
+        &format!(
+            "checking the YouTube sign-in: {}",
+            diag::for_team(&tail).replace('\n', " ")
+        ),
+    );
+    let lowered = stderr.to_lowercase();
+    Err(if !["keychain", "safe storage", "decrypt"]
+        .iter()
+        .any(|words| lowered.contains(words))
+    {
+        COULDNT
+    } else if cfg!(target_os = "macos") {
+        "The Mac didn't let Edit read Chrome's sign-in (the Keychain dialog was denied or closed)."
+    } else {
+        "The PC didn't let Edit read Chrome's sign-in (its keyring is locked, or said no)."
+    }
+    .to_owned())
 }
 
 #[cfg(test)]

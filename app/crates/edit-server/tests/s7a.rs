@@ -2985,6 +2985,22 @@ echo footage > "$2"
     ).unwrap();
     edit_server::youtube_auth::use_chrome_root(Some(scratch.path().to_owned()));
     let restricted = "https://youtu.be/ccccccccccc";
+    // Off until the person turns it on: Chrome isn't asked, and it says where to.
+    let off = check_videos(&client.app, &[restricted.into()]).await;
+    assert!(
+        off[0]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("Settings → YouTube"),
+        "{off:?}"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("--cookies-from-browser"));
+    std::fs::write(
+        client.app.store.home().join("youtube-sign-in.json"),
+        r#"{"on":true,"profile":{"dir":"Default","name":"Me","signedIn":true}}"#,
+    )
+    .unwrap();
     let gated = check_videos(&client.app, &[restricted.into()]).await;
     let got = fetch_video(
         &client.app,

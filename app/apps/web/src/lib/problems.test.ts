@@ -75,6 +75,9 @@ describe("explain", () => {
       "That YouTube video is age-restricted",
     );
     expect(explain("YouTube video abc couldn't be downloaded: Sign in to confirm you're not a bot").title).toBe("YouTube is blocking downloads for now");
+    const wanted = explain("YouTube only gives this video to a signed-in account. Turn on Sign-in from Chrome in Settings → YouTube.");
+    expect(wanted.title).toBe("YouTube only gives that video to a signed-in account");
+    expect(wanted.fix).toContain("Settings → YouTube");
     // Edit retried that itself: no Try again for the person.
     expect(explain("Download stopped ((56) The socket connection was closed). It resumes where it left off when you retry.").action).toBeUndefined();
     // Only after something they do: share it, then try again.

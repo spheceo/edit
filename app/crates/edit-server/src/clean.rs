@@ -60,6 +60,7 @@ use serde_json::{json, Map, Value};
 use crate::clean_view::{
     covers_of, pieces_of, share_of, unseen, views_of, Rect, Seen, Unseen, View, WHOLE,
 };
+use crate::cloud_media::local_first::wait_for_masters;
 use crate::events::Severity;
 use crate::files::now_ms;
 use crate::jobs::{key_of, Cancelled, Job, Resume, Resumers, Settled, State};
@@ -1637,6 +1638,12 @@ pub fn local_original_path(app: &App, media: &Media) -> Result<String, String> {
         if local.exists() {
             return Ok(local.to_string_lossy().into_owned());
         }
+        if crate::cloud_media::local_first::master_coming(app, original) {
+            return Err(format!(
+                "{} only just came in and its original is still being made, ask again in a few minutes",
+                media.name
+            ));
+        }
         return Err(format!(
             "{}'s original isn't on this computer yet, and fetching it needs Edit's cloud connection",
             media.name
@@ -1687,6 +1694,11 @@ pub fn detect_project_media(
     app.cleans.register(&key, &run, &flag);
     let result = (|| -> Result<Vec<DetectSummary>, String> {
         let mut out = Vec::new();
+        let mut targets = targets.clone();
+        let stopped = || flag.load(Ordering::Acquire);
+        wait_for_masters(app, id, &mut targets, &stopped, &|why| {
+            app.jobs.step(&key, why, Map::new())
+        });
         for (at, media) in targets.iter().enumerate() {
             app.jobs.step(
                 &key,
@@ -3167,6 +3179,10 @@ pub fn clean_project_media(
         let mut results: Vec<Item> = carried.items.clone();
         // A second run under this key replaces the one before it.
         app.cleans.abort_except(&key, Some(&run_id));
+        let mut targets = targets.clone();
+        wait_for_masters(app, project_id, &mut targets, &aborted, &|why| {
+            run.step(why, Map::new())
+        });
         if let Some(ahead) = app.cleans.ahead() {
             run.step(
                 &format!("waiting for the clean of {ahead} to end"),

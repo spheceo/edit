@@ -1,5 +1,13 @@
 //! Prepare footage locally. A bounded lookup can reuse a landed master on
 //! an online import. An unavailable relay leaves local preparation available.
+//!
+//! A recording that can be read in its master's place (masters.rs `stands_in`)
+//! is in the project as soon as it's hashed. `cloud.original` names the master
+//! from the start, with no size yet (0). Here that key reads the recording
+//! (`remember_local_original`) until `make_master` has the master at its own
+//! path, says its size and sends it up; elsewhere it's an original still going
+//! up. Nothing is ever sent to a master's key while `master_coming`. A master
+//! that can't be made leaves the recording as the original, under its own key.
 use super::{local_path, masters, remember_local_original, Upload};
 use crate::{
     import::{Made, Preparation, Progress},
@@ -41,8 +49,13 @@ pub(crate) struct Prepared {
     pub local_video: bool,
     pub cloud: CloudMedia,
     uploads: Vec<Upload>,
-    deferred: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The working copy still to make, and the master.
+    deferred: Option<Args>,
+    master: Option<Args>,
 }
+
+type Args = serde_json::Map<String, serde_json::Value>;
+
 impl Prepared {
     pub(crate) fn pin_uploads(&self) -> crate::file_pins::Pins {
         crate::file_pins::pin(
@@ -60,20 +73,28 @@ impl Prepared {
             .ok()
             .or_else(|| app.effects.runtime());
         let _entered = runtime.as_ref().map(|handle| handle.enter());
-        if let Some(args) = self.deferred {
+        let later = |args: Args, part: &str, step: &str, start: Start| {
             let _guard = app.cloud_media.registering.lock();
-            let part = format!("{}#working", self.cloud.source);
-            let key = crate::jobs::key_of("upload", "-", &part);
-            if !app.jobs.owned(&key) {
-                app.jobs
-                    .begin("upload", "-", args, &part, Some("making it quick to scrub"));
-                if let Some(job) = app.jobs.get(&key).filter(|_| runtime.is_some()) {
-                    if resume(&app, &job).is_err() {
-                        app.jobs
-                            .put_off(&key, "the working copy's source is unavailable");
-                    }
+            let key = crate::jobs::key_of("upload", "-", part);
+            if app.jobs.owned(&key) {
+                return;
+            }
+            app.jobs.begin("upload", "-", args, part, Some(step));
+            if let Some(job) = app.jobs.get(&key).filter(|_| runtime.is_some()) {
+                if start(&app, &job).is_err() {
+                    app.jobs.put_off(&key, "its source is unavailable");
                 }
             }
+        };
+        // First, so it's what the player reads while the master is made.
+        if let Some(args) = self.deferred {
+            let part = format!("{}#working", self.cloud.source);
+            later(args, &part, "making it quick to scrub", resume);
+        }
+        if let Some(args) = self.master {
+            app.cloud.going_up(&self.cloud.original);
+            let part = master_part(&self.cloud.original);
+            later(args, &part, "making it smaller to keep", make_master);
         }
         for upload in self.uploads {
             if runtime.is_some() {
@@ -322,11 +343,16 @@ fn video(
         Ok(())
     };
     let need_master = outside && !made && (!local || !masters::already_master(&input));
-    if need_master || (!local && !has_working) {
+    let stands_in = if need_master && local {
+        masters::stands_in(&input)
+    } else {
+        None
+    };
+    if stands_in.is_none() && (need_master || (!local && !has_working)) {
         let video = folder.path().join("master.mp4");
         let proxy = folder.path().join("working.mp4");
         let goal = need_master.then_some(video.as_path());
-        match masters::converted(app, &input, goal, &proxy, progress) {
+        match masters::converted(app, &input, goal, Some(&proxy), progress) {
             Ok(keep) => {
                 if keep {
                     publish(&video, &master)?;
@@ -347,7 +373,7 @@ fn video(
                     if goal.is_none() {
                         return Err(format!("the working copy could not be made: {error}"));
                     }
-                    masters::converted(app, &input, None, &proxy, progress)
+                    masters::converted(app, &input, None, Some(&proxy), progress)
                         .map_err(|why| format!("the working copy could not be made: {why}"))?;
                     publish(&proxy, &at)?;
                     has_working = true;
@@ -357,7 +383,27 @@ fn video(
     }
     room(app, 0)?;
     let mut uploads = Vec::new();
-    let (key, path) = if made {
+    let mut coming = None;
+    let (key, path) = if let Some(probe) = stands_in {
+        let kept = masters::source_key(&original_key);
+        let here = local_path(&cache, &kept);
+        keep(&here)?;
+        uploads.push(original_upload(
+            &here,
+            &kept,
+            &format!("{source}#source"),
+            item,
+        )?);
+        item.probe = probe;
+        coming = serde_json::json!({
+            "master": master_key, "originalKey": master_key, "uploadOriginal": true, "file": here,
+            "raw": original_key, "source": source, "name": item.name,
+            "duration": item.probe.duration,
+        })
+        .as_object()
+        .cloned();
+        (master_key, here)
+    } else if made {
         let key = masters::source_key(&original_key);
         let here = local_path(&cache, &key);
         keep(&here)?;
@@ -375,9 +421,9 @@ fn video(
         (original_key, here)
     };
     let mut upload = original_upload(&path, &key, &source, item)?;
-    upload.upload_original = !registered_master;
+    upload.upload_original = !registered_master && coming.is_none();
     remember_local_original(&cache, &key, &path);
-    let size = upload.size;
+    let size = if coming.is_some() { 0 } else { upload.size };
     uploads.push(upload);
     // A restart must be able to finish either upload independently.
     let mut deferred = None;
@@ -396,7 +442,7 @@ fn video(
         preview.local = Some(preview.file.clone());
         uploads.push(preview);
         working
-    } else if made || !ownable {
+    } else if made || coming.is_some() || !ownable {
         // A link plays immediately. A quit leaves both the original and the
         // durable job intact. Never encode or download through the link.
         let link = folder.path().join("stand-in.mp4");
@@ -421,12 +467,19 @@ fn video(
             item.name,
             item.probe.duration / 60.0,
             began.elapsed().as_secs_f64(),
-            if made { "as a master" } else { "as it came" }
+            if made {
+                "as a master"
+            } else if coming.is_some() {
+                "as it came, its master to come"
+            } else {
+                "as it came"
+            }
         ),
     );
     Ok(Prepared {
         local_video: local,
         deferred,
+        master: coming,
         cloud: CloudMedia {
             source,
             original: key,
@@ -602,6 +655,205 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
     Ok(())
 }
 
+type Start = fn(&Arc<App>, &crate::jobs::Job) -> Result<(), crate::jobs::Resume>;
+
+fn master_part(key: &str) -> String {
+    format!("{key}#master")
+}
+
+/// Whether the master at `key` is still to be made here, so what this computer has there isn't it.
+pub(crate) fn master_coming(app: &App, key: &str) -> bool {
+    app.jobs
+        .get(&crate::jobs::key_of("upload", "-", &master_part(key)))
+        .is_some_and(|job| job.live() && job.args.get("made") != Some(&true.into()))
+}
+
+/// Holds work that has to start from the master (a clean, whose copy is made of what it reads) until there is one, and
+/// gives `media` back as the project has it then. `said` is told when there's something to wait for. It ends with the
+/// master's job, or as Edit or the work stops. Blocking, and never while holding a place among the heavy work: the
+/// master may need that place.
+pub(crate) fn wait_for_masters(
+    app: &App,
+    project: &str,
+    media: &mut [edit_core::Media],
+    stopped: &dyn Fn() -> bool,
+    said: &dyn Fn(&str),
+) {
+    let coming = |one: &edit_core::Media| {
+        one.cloud
+            .as_ref()
+            .is_some_and(|cloud| master_coming(app, &cloud.original))
+    };
+    if !media.iter().any(coming) {
+        return;
+    }
+    said("waiting for its footage's originals");
+    let stopping = &app.cloud_media.stopping;
+    while media.iter().any(coming)
+        && !stopped()
+        && !stopping.load(std::sync::atomic::Ordering::Acquire)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if let Some(live) = app.store.get(project) {
+        for one in media {
+            if let Some(now) = live.project.media(&one.id) {
+                one.clone_from(now);
+            }
+        }
+    }
+}
+
+/// Makes the master a project was given before there was one, then sends it up: the job `video` left, begun or gone on
+/// with after a restart.
+pub(super) fn make_master(
+    app: &Arc<App>,
+    job: &crate::jobs::Job,
+) -> Result<(), crate::jobs::Resume> {
+    use crate::jobs::Resume;
+    let coming: Coming = serde_json::from_value(serde_json::Value::Object(job.args.clone()))
+        .map_err(|_| Resume::Gone("not a master".to_owned()))?;
+    if !crate::cloud::import_master_key(&coming.master) || !super::valid_key(&coming.raw) {
+        return Err(Resume::Gone("not a master's key".to_owned()));
+    }
+    if !crate::drives::present_blocking(Path::new(&coming.file))
+        .map_err(|why| Resume::from(why.to_string()))?
+    {
+        app.cloud.up_ended(&coming.master, false);
+        return Err(Resume::Gone("the recording is gone".to_owned()));
+    }
+    let (app, key) = (Arc::clone(app), job.key.clone());
+    tokio::spawn(async move {
+        let _slot = app.cloud_media.working_slot.lock().await;
+        let (worker, job) = (Arc::clone(&app), key.clone());
+        let done = tokio::task::spawn_blocking(move || coming.make(&worker, &job))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|made| made);
+        match done {
+            Ok(()) => app.jobs.end(&key),
+            Err(error) => {
+                app.jobs.put_off(&key, &error);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// A master on its way: the recording in its place, the key it goes to, and the recording's own should none come.
+#[derive(serde::Deserialize)]
+struct Coming {
+    master: String,
+    raw: String,
+    file: String,
+    source: String,
+    name: String,
+    duration: f64,
+}
+
+impl Coming {
+    fn make(&self, app: &Arc<App>, job: &str) -> Result<(), String> {
+        let cache = app.store.cache_dir();
+        let (from, dest) = (PathBuf::from(&self.file), local_path(&cache, &self.master));
+        let _pinned = crate::file_pins::pin([&from, &dest]);
+        if !(file_size(&dest).is_ok() && masters::reusable(&from, &dest, true)) {
+            room(app, file_size(&from)?)?;
+            let folder =
+                tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
+            let video = folder.path().join("master.mp4");
+            let kept = masters::converted(app, &from, Some(&video), None, None);
+            // Out of room or stopping isn't the recording's doing: made another time.
+            room(app, 0)?;
+            match kept {
+                Ok(true) => {
+                    let _publish = app.cloud_media.making.lock();
+                    publish(&video, &dest)?;
+                }
+                Ok(false) => return self.keep_recording(app, job, &from),
+                Err(error) => {
+                    crate::diag::warn(
+                        "masters",
+                        &format!("{}: keeping the original: {error}", self.name),
+                    );
+                    return self.keep_recording(app, job, &from);
+                }
+            }
+        }
+        self.settle(app, job, &self.master, &dest)
+    }
+
+    /// No master to keep: the recording is the original, at the key it has as it came.
+    fn keep_recording(&self, app: &Arc<App>, job: &str, from: &Path) -> Result<(), String> {
+        let here = local_path(&app.store.cache_dir(), &self.raw);
+        if !here.exists() {
+            parent(&here)?;
+            fs::hard_link(from, &here).map_err(|e| e.to_string())?;
+        }
+        self.settle(app, job, &self.raw, &here)?;
+        app.cloud.up_ended(&self.master, false);
+        Ok(())
+    }
+
+    /// `path` is the original now, at `key`: the projects that wait for it say so, and it goes up.
+    fn settle(&self, app: &Arc<App>, job: &str, key: &str, path: &Path) -> Result<(), String> {
+        let size = file_size(path)?;
+        remember_local_original(&app.store.cache_dir(), key, path);
+        name_original(app, &self.master, key, size)?;
+        app.media.evicted(&path.to_string_lossy());
+        app.jobs.patch(
+            job,
+            [("made".to_owned(), true.into())].into_iter().collect(),
+        );
+        super::upload_later(
+            app,
+            Upload {
+                file: path.to_string_lossy().into_owned(),
+                source: self.source.clone(),
+                size,
+                duration: self.duration,
+                original_key: key.to_owned(),
+                upload_original: true,
+                proxy: None,
+                local: None,
+                remove_after: None,
+                name: Some(self.name.clone()),
+            },
+        );
+        Ok(())
+    }
+}
+
+/// Every project here whose original is `was` has it at `key`, `size` bytes (blocking).
+pub(super) fn name_original(app: &App, was: &str, key: &str, size: u64) -> Result<(), String> {
+    let differs =
+        |cloud: &CloudMedia| cloud.original == was && (cloud.original != key || cloud.size != size);
+    for project in app.store.list() {
+        if !app.store.get(&project.id).is_some_and(|live| {
+            live.project
+                .media
+                .iter()
+                .filter_map(|m| m.cloud.as_ref())
+                .any(differs)
+        }) {
+            continue;
+        }
+        app.store.update(&project.id, "cloud", |live| {
+            for cloud in live
+                .media
+                .iter_mut()
+                .filter_map(|m| m.cloud.as_mut())
+                .filter(|c| differs(c))
+            {
+                key.clone_into(&mut cloud.original);
+                cloud.size = size;
+            }
+            Ok(())
+        })?;
+        app.cloud_projects.wrote(&project.id, false);
+    }
+    Ok(())
+}
+
 /// Existing projects keep the original registered on the other machines.
 /// A registry row can point at a master, including one made from the same
 /// bytes under a different file name. Never upload raw bytes over that key.
@@ -670,7 +922,7 @@ fn registered(
             let dir =
                 tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
             let pending = dir.path().join("preview.mp4");
-            masters::converted(app, &original, None, &pending, progress)?;
+            masters::converted(app, &original, None, Some(&pending), progress)?;
             publish(&pending, &local)?;
         }
         upload.local = Some(local.to_string_lossy().into_owned());
@@ -687,6 +939,7 @@ fn registered(
     Ok(Prepared {
         local_video: false,
         deferred: None,
+        master: None,
         cloud: CloudMedia {
             source,
             original: key.clone(),
@@ -725,6 +978,7 @@ pub(crate) fn shared(
             return Ok(Prepared {
                 local_video: false,
                 deferred: None,
+                master: None,
                 cloud: uploaded.cloud.ok_or("no media in the cloud")?,
                 uploads: vec![],
             });
@@ -771,4 +1025,103 @@ pub(crate) fn shared(
     };
     *item = made;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+    use serde_json::json;
+
+    /// A project whose recording stands in for a master nobody has made yet, and the job that makes it.
+    fn waiting(home: &Path) -> (Arc<App>, String, Coming, String) {
+        let mut config = crate::Config::new(home);
+        config.port = 0;
+        let app = App::open(&config).unwrap();
+        let raw = format!("edit/originals/sha256/{}/camera.mp4", "a".repeat(64));
+        let master = masters::master_key(&raw);
+        let from = local_path(&app.store.cache_dir(), &masters::source_key(&raw));
+        fs::create_dir_all(from.parent().unwrap()).unwrap();
+        fs::write(&from, b"the recording").unwrap();
+        remember_local_original(&app.store.cache_dir(), &master, &from);
+        let mut project = Project::new("one".to_owned(), "One".to_owned(), Default::default());
+        project.media.push(
+            serde_json::from_value(json!({
+                "id": "m1", "name": "camera.mp4", "kind": "video", "duration": 1,
+                "path": super::super::playback_path("edit/proxies/camera.mp4", 0),
+                "cloud": {"source": "sha256:a", "original": master, "size": 0}
+            }))
+            .unwrap(),
+        );
+        let id = project.id.clone();
+        app.store.put(project, "test").unwrap();
+        let args = json!({
+            "master": master, "originalKey": master, "uploadOriginal": true, "file": from,
+            "raw": raw, "source": "sha256:a", "name": "camera.mp4", "duration": 1.0,
+        });
+        let job = app.jobs.begin(
+            "upload",
+            "-",
+            args.as_object().unwrap().clone(),
+            &master_part(&master),
+            None,
+        );
+        (app, id, serde_json::from_value(args).unwrap(), job)
+    }
+
+    #[tokio::test]
+    async fn a_recording_no_master_comes_of_is_the_original_as_it_came() {
+        let home = tempfile::tempdir().unwrap();
+        let (app, id, coming, job) = waiting(home.path());
+        let original = || {
+            let cloud = app.store.get(&id).unwrap().project.media[0].cloud.clone();
+            cloud.map(|cloud| (cloud.original, cloud.size)).unwrap()
+        };
+        assert!(master_coming(&app, &coming.master));
+        assert_eq!(original(), (coming.master.clone(), 0));
+
+        coming
+            .keep_recording(&app, &job, Path::new(&coming.file))
+            .unwrap();
+
+        assert!(!master_coming(&app, &coming.master));
+        assert_eq!(original(), (coming.raw.clone(), 13));
+        let here = super::super::local_original(&app.store.cache_dir(), &coming.raw, false);
+        assert_eq!(fs::read(here.unwrap()).unwrap(), b"the recording");
+        // The recording goes up at its own key, never at the master's.
+        let sent: Vec<_> = app
+            .jobs
+            .list_kind("upload")
+            .into_iter()
+            .filter(|one| one.key != job)
+            .map(|one| one.args["originalKey"].clone())
+            .collect();
+        assert_eq!(sent, [json!(coming.raw)]);
+    }
+
+    #[test]
+    fn work_that_starts_from_the_master_waits_for_it_or_until_its_stopped() {
+        let home = tempfile::tempdir().unwrap();
+        let (app, id, coming, job) = waiting(home.path());
+        let mut media = app.store.get(&id).unwrap().project.media.clone();
+        let said = std::cell::Cell::new(0);
+        wait_for_masters(&app, &id, &mut media, &|| true, &|_| {
+            said.set(said.get() + 1);
+        });
+        assert_eq!((said.get(), media[0].cloud.as_ref().unwrap().size), (1, 0));
+
+        let (worker, key) = (Arc::clone(&app), coming.master.clone());
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            name_original(&worker, &key, &key, 9).unwrap();
+            worker.jobs.end(&job);
+        });
+        wait_for_masters(&app, &id, &mut media, &|| false, &|_| {});
+        ends.join().unwrap();
+        assert_eq!(media[0].cloud.as_ref().unwrap().size, 9);
+        wait_for_masters(&app, &id, &mut media, &|| false, &|_| {
+            said.set(said.get() + 1);
+        });
+        assert_eq!(said.get(), 1);
+    }
 }

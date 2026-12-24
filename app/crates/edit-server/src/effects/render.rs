@@ -740,7 +740,8 @@ fn queue_render(
                     .failed
                     .lock()
                     .insert(slot.clone(), (said.clone(), at));
-                if tried_again(&said) && !render.replacing() {
+                let again = tried_again(&said) && !render.replacing();
+                if again {
                     let (weak, project, slot) =
                         (Arc::downgrade(&app), render.project.clone(), slot.clone());
                     tokio::spawn(async move {
@@ -764,7 +765,7 @@ fn queue_render(
                     &format!("{} didn't render: {said}", render.name),
                     Some(&render.project),
                     Severity::Error,
-                    Some(json!({ "effect": render.name })),
+                    Some(json!({ "effect": render.name, "why": said, "again": again })),
                 );
             }
         }

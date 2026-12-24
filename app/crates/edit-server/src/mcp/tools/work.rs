@@ -77,6 +77,7 @@ pub async fn export(call: ToolCall) -> Answer {
     let extra = crate::exports::Extra {
         rev: Some(found.rev),
         drive,
+        agent: call.caller.in_app,
         ..crate::exports::Extra::default()
     };
     let asked =

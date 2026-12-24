@@ -22,6 +22,7 @@ pub mod face_model;
 pub mod faces;
 pub mod fast_effect;
 pub mod gpu;
+pub mod growing;
 pub mod gunfire;
 pub mod heard;
 pub mod log;
@@ -47,4 +48,5 @@ pub mod tempo;
 #[cfg(not(target_os = "macos"))]
 pub mod text_model;
 pub mod track;
+pub mod twin;
 pub mod util;

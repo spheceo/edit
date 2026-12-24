@@ -3368,16 +3368,16 @@ fn export_with_archive_watched(
         return Err("cancelled".to_owned());
     }
     std::fs::rename(&temporary.0, output).map_err(|error| error.to_string())?;
-    if let (Some((chunks, sound)), Some(held)) = (made, folder.as_ref()) {
+    if let (Some((chunks, sound, whole)), Some(held)) = (made, folder.as_ref()) {
         let dir = held.dir();
-        if is_part(project, options, plan) {
+        if is_part(project, plan) {
             // A part's file isn't what the next export is made from: nothing of it is kept.
             let _ = std::fs::remove_dir_all(dir);
         } else if !held.private {
             // Its chunks are in the file now, which the next export copies them out of.
             crate::chunks::tidy(dir, &[], options.format.extension());
             if let Err(error) =
-                crate::chunks::Manifest::save(dir, output, project.fps(), &chunks, sound)
+                crate::chunks::Manifest::save(dir, output, project.fps(), &chunks, sound, whole)
             {
                 crate::log::warn(
                     "export",
@@ -3392,7 +3392,7 @@ fn export_with_archive_watched(
 /// Exports `project` to `output` in chunks (`chunks.rs`): the chunks that are
 /// in the last export (or left by a run that stopped) are copied, the rest
 /// rendered, and the sound mixed again only when something heard changed.
-/// Says which chunks the file is made of and the sound's key.
+/// Says which chunks the file is made of, the sound's key and the whole file's.
 #[allow(clippy::too_many_arguments)]
 fn export_chunked(
     project: &Project,
@@ -3408,7 +3408,7 @@ fn export_chunked(
     reuse_last: bool,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
-) -> Result<(Vec<crate::chunks::Chunk>, Option<String>), String> {
+) -> Result<(Vec<crate::chunks::Chunk>, Option<String>, String), String> {
     use crate::chunks::{self, Piece};
     let _first = crate::media::foreground();
     let fps = project.fps();
@@ -3526,6 +3526,40 @@ fn export_chunked(
             ChunkWriter::encoder(settings.profile, settings.hevc)
         ),
     );
+    let titles = crate::export::chapters_file(options, plan, fps);
+    let whole = chunks::whole_key(
+        &list,
+        sound_key.as_deref(),
+        titles.as_deref(),
+        &format!("{:?}", options.format),
+    );
+    // Nothing in it changed since the last export (it was made ahead, or it's asked for again): the same file. Reading
+    // and writing 8 GB of it again to join what was already joined took 34 to 136 s.
+    if let Some(last) = last
+        .as_ref()
+        .filter(|last| last.whole.as_ref() == Some(&whole))
+    {
+        let same =
+            crate::log::time_on("export", "export: the same file again", &project.id, || {
+                crate::twin::copy(&last.output, output, cancel, progress)
+            });
+        match same {
+            Ok(()) if chunks::frames_indexed(output) == Ok(plan.end - plan.start) => {
+                progress(1.0);
+                return Ok((list, sound_key, whole));
+            }
+            Err(error) if error == "cancelled" => return Err(error),
+            wrong => {
+                crate::log::warn(
+                    "export",
+                    format!(
+                        "the last export couldn't be taken as it is ({wrong:?}); joining it again"
+                    ),
+                );
+                let _ = std::fs::remove_file(output);
+            }
+        }
+    }
     let rendering = todo.iter().map(|chunk| chunk.frames()).sum::<i64>() as f32;
     let total = (plan.end - plan.start).max(1) as f32;
     let sound_share = if sound_key.is_some() && old_sound.is_none() {
@@ -3595,107 +3629,238 @@ fn export_chunked(
             })
         })
     };
-    render_these(&first, 0.0, rendered, cancel, &mut *progress)?;
-    let mix = |cancel: &AtomicBool, progress: &mut dyn FnMut(f32)| {
-        mix_sound(
-            project,
-            options,
-            &parts,
-            seconds,
-            &sound_file.0,
-            Some(&dir.join("sound")),
-            cancel,
-            progress,
-        )
+    let old = match &last {
+        Some(last)
+            if pieces
+                .iter()
+                .any(|(piece, _)| matches!(piece, Piece::Old { .. })) =>
+        {
+            chunks::old_file(&last.output)?
+        }
+        _ => chunks::OldFile::default(),
     };
-    if mixing {
-        // The mix runs beside the picture: on mandalorian it was 2.9 s of a
-        // 13 s minute's export, all of it before the first frame, and about 1
-        // s of 10.8 on kenobi (M1, Nov 17).
-        let background = crate::media::is_background();
-        // The sound's share done, as f32 bits: the picture's thread reports both.
-        let heard = std::sync::atomic::AtomicU32::new(0);
-        // Either half failing stops the other (as the user's cancel stops
-        // both): a sound that couldn't be mixed let the whole picture render
-        // before the export said so, a picture that failed waited out the mix.
-        let stop = AtomicBool::new(false);
-        let ended = AtomicBool::new(false);
-        let (sound, picture) = std::thread::scope(|scope| {
-            // However this ends, the mix is told to stop too: a panic in the picture's half ended the watch below, so
-            // the export waited out the whole mix with its Cancel never reaching it.
-            struct Ended<'a>(&'a AtomicBool, &'a AtomicBool);
-            impl Drop for Ended<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
-                    if std::thread::panicking() {
-                        self.1.store(true, Ordering::Release);
+    let chapters = titles
+        .map(|text| -> Result<ExportFile, String> {
+            let file = beside(output, ".chapters.txt");
+            std::fs::write(&file.0, text).map_err(|error| error.to_string())?;
+            Ok(file)
+        })
+        .transpose()?;
+    if let Some(wrong) = chunks::not_end_to_end(&list, plan.start, plan.end) {
+        return Err(format!(
+            "the export's chunks don't cover it end to end: {wrong}"
+        ));
+    }
+    let sound = match (&sound_key, &old_sound) {
+        (None, _) => None,
+        (Some(_), Some(old)) => Some(old.as_path()),
+        (Some(_), None) => Some(sound_file.0.as_path()),
+    };
+    // Joined beside the render (growing.rs), so the file is whole moments after its last chunk: reading and writing
+    // it all again afterwards took 33 s at the median and 136 at most (mandalorian, December), and a review link's
+    // upload couldn't begin before it. Smooth playback renders out of order and plays the chunks: never joined early.
+    let feed = (plan.focus.is_none()
+        && !todo.is_empty()
+        && matches!(options.format, Format::H264 | Format::Hevc))
+    .then(crate::growing::Feed::open)
+    .and_then(Result::ok);
+    let fed_list = beside(output, ".growing.txt");
+    let fed_sound = match &feed {
+        Some(feed) => {
+            let fed: Vec<(Piece, i64)> = pieces
+                .iter()
+                .map(|(piece, frames)| {
+                    let piece = match piece {
+                        Piece::File(file) if !file.exists() => {
+                            Piece::File(PathBuf::from(feed.address(file)))
+                        }
+                        kept => kept.clone(),
+                    };
+                    (piece, *frames)
+                })
+                .collect();
+            std::fs::write(&fed_list.0, chunks::concat_list(&fed, fps, &old)?)
+                .map_err(|error| error.to_string())?;
+            chunks::Joining {
+                output,
+                room: index_room(plan.end - plan.start, seconds),
+                fps,
+                sound,
+                list: &list,
+                pieces: &pieces,
+            }
+            .write(dir)?;
+            sound.map(|file| {
+                if file.exists() {
+                    file.to_path_buf()
+                } else {
+                    PathBuf::from(feed.address(file))
+                }
+            })
+        }
+        None => None,
+    };
+    let mut make = || -> Result<(), String> {
+        render_these(&first, 0.0, rendered, cancel, &mut *progress)?;
+        let mix = |cancel: &AtomicBool, progress: &mut dyn FnMut(f32)| {
+            mix_sound(
+                project,
+                options,
+                &parts,
+                seconds,
+                &sound_file.0,
+                Some(&dir.join("sound")),
+                cancel,
+                progress,
+            )
+        };
+        if mixing {
+            // The mix runs beside the picture: on mandalorian it was 2.9 s of a
+            // 13 s minute's export, all of it before the first frame, and about 1
+            // s of 10.8 on kenobi (M1, Nov 17).
+            let background = crate::media::is_background();
+            // The sound's share done, as f32 bits: the picture's thread reports both.
+            let heard = std::sync::atomic::AtomicU32::new(0);
+            // Either half failing stops the other (as the user's cancel stops
+            // both): a sound that couldn't be mixed let the whole picture render
+            // before the export said so, a picture that failed waited out the mix.
+            let stop = AtomicBool::new(false);
+            let ended = AtomicBool::new(false);
+            let (sound, picture) = std::thread::scope(|scope| {
+                // However this ends, the mix is told to stop too: a panic in the picture's half ended the watch below, so
+                // the export waited out the whole mix with its Cancel never reaching it.
+                struct Ended<'a>(&'a AtomicBool, &'a AtomicBool);
+                impl Drop for Ended<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                        if std::thread::panicking() {
+                            self.1.store(true, Ordering::Release);
+                        }
                     }
                 }
-            }
-            let _ended = Ended(&ended, &stop);
-            scope.spawn(|| {
-                while !ended.load(Ordering::Acquire) {
-                    if cancel.load(Ordering::Acquire) {
+                let _ended = Ended(&ended, &stop);
+                scope.spawn(|| {
+                    while !ended.load(Ordering::Acquire) {
+                        if cancel.load(Ordering::Acquire) {
+                            stop.store(true, Ordering::Release);
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+                // The export's decoders, so its Cancel ends the ones the mix starts too.
+                let decoders = crate::util::decoders();
+                let sound = scope.spawn(|| {
+                    let run = || {
+                        crate::util::with_decoders(decoders, || {
+                            mix(&stop, &mut |done| {
+                                heard.store(done.to_bits(), Ordering::Release)
+                            })
+                        })
+                    };
+                    let mixed = if background {
+                        crate::media::as_background(run)
+                    } else {
+                        run()
+                    };
+                    if mixed.is_err() {
                         stop.store(true, Ordering::Release);
                     }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            });
-            // The export's decoders, so its Cancel ends the ones the mix starts too.
-            let decoders = crate::util::decoders();
-            let sound = scope.spawn(|| {
-                let run = || {
-                    crate::util::with_decoders(decoders, || {
-                        mix(&stop, &mut |done| {
-                            heard.store(done.to_bits(), Ordering::Release)
-                        })
-                    })
+                    mixed
+                });
+                let mut picture_done = 0.0_f32;
+                let mut tell = |picture: f32| {
+                    let sound = f32::from_bits(heard.load(Ordering::Acquire));
+                    progress(rendered + sound * sound_share + picture * (picture_share - rendered));
                 };
-                let mixed = if background {
-                    crate::media::as_background(run)
-                } else {
-                    run()
-                };
-                if mixed.is_err() {
+                let picture = render_these(&rest, 0.0, 1.0, &stop, &mut |done| {
+                    picture_done = done;
+                    tell(done);
+                });
+                if picture.is_err() {
                     stop.store(true, Ordering::Release);
                 }
-                mixed
+                // The picture done first (all of it copied, a change heard alone): the bar follows the mix.
+                while !sound.is_finished() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    tell(if picture.is_ok() { 1.0 } else { picture_done });
+                }
+                let sound = sound
+                    .join()
+                    .unwrap_or_else(|_| Err("the sound's mix stopped".to_owned()));
+                (sound, picture)
             });
-            let mut picture_done = 0.0_f32;
-            let mut tell = |picture: f32| {
-                let sound = f32::from_bits(heard.load(Ordering::Acquire));
-                progress(rendered + sound * sound_share + picture * (picture_share - rendered));
-            };
-            let picture = render_these(&rest, 0.0, 1.0, &stop, &mut |done| {
-                picture_done = done;
-                tell(done);
-            });
-            if picture.is_err() {
-                stop.store(true, Ordering::Release);
+            stopped_together(picture, sound, cancel)?;
+        } else {
+            if mixing {
+                mix(cancel, &mut |done| progress(rendered + done * sound_share))?;
             }
-            // The picture done first (all of it copied, a change heard alone): the bar follows the mix.
-            while !sound.is_finished() {
-                std::thread::sleep(Duration::from_millis(200));
-                tell(if picture.is_ok() { 1.0 } else { picture_done });
-            }
-            let sound = sound
-                .join()
-                .unwrap_or_else(|_| Err("the sound's mix stopped".to_owned()));
-            (sound, picture)
-        });
-        stopped_together(picture, sound, cancel)?;
-    } else {
-        if mixing {
-            mix(cancel, &mut |done| progress(rendered + done * sound_share))?;
+            render_these(
+                &rest,
+                rendered + sound_share,
+                picture_share - rendered,
+                cancel,
+                &mut *progress,
+            )?;
         }
-        render_these(
-            &rest,
-            rendered + sound_share,
-            picture_share - rendered,
-            cancel,
-            &mut *progress,
-        )?;
-    }
+        Ok(())
+    };
+    let concat = beside(output, ".chunks.txt");
+    let grown = match &feed {
+        None => {
+            make()?;
+            false
+        }
+        Some(feed) => std::thread::scope(|scope| {
+            // However the render ends, a join waiting on a piece ends with it.
+            struct Ends<'a>(&'a crate::growing::Feed);
+            impl Drop for Ends<'_> {
+                fn drop(&mut self) {
+                    self.0.end();
+                }
+            }
+            let ends = Ends(feed);
+            let decoders = crate::util::decoders();
+            let joining = scope.spawn(|| {
+                crate::util::with_decoders(decoders, || {
+                    join_chunks_as(
+                        options,
+                        &fed_list.0,
+                        fed_sound.as_deref(),
+                        chapters.as_ref().map(|file| file.0.as_path()),
+                        output,
+                        Some(index_room(plan.end - plan.start, seconds)),
+                    )
+                })
+            });
+            let made = make();
+            if made.is_err() {
+                drop(ends);
+                let _ = joining.join();
+                return made.map(|()| false);
+            }
+            // A slow disk is behind the render: the bar says it's joining from here (edit-server's export_bar.rs),
+            // which is what counts as moving.
+            let rendered = Instant::now();
+            while !joining.is_finished() {
+                if rendered.elapsed() > Duration::from_secs(1) && !concat.0.exists() {
+                    std::fs::write(&concat.0, b"").map_err(|error| error.to_string())?;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(match joining.join() {
+                Ok(Ok(())) => true,
+                Ok(Err(error)) if error == "cancelled" => return Err(error),
+                Ok(Err(error)) => {
+                    crate::log::warn(
+                        "export",
+                        format!("the chunks couldn't be joined as they were made ({error}); joining them now"),
+                    );
+                    false
+                }
+                Err(_) => false,
+            })
+        })?,
+    };
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled".to_owned());
     }
@@ -3717,47 +3882,23 @@ fn export_chunked(
             return Err("chunks were encoded with different settings".to_owned());
         }
     }
-    let old = match &last {
-        Some(last)
-            if pieces
-                .iter()
-                .any(|(piece, _)| matches!(piece, Piece::Old { .. })) =>
-        {
-            chunks::old_file(&last.output)?
-        }
-        _ => chunks::OldFile::default(),
-    };
-    let chapters = crate::export::chapters_file(options, plan, fps)
-        .map(|text| -> Result<ExportFile, String> {
-            let file = beside(output, ".chapters.txt");
-            std::fs::write(&file.0, text).map_err(|error| error.to_string())?;
-            Ok(file)
-        })
-        .transpose()?;
-    if let Some(wrong) = chunks::not_end_to_end(&list, plan.start, plan.end) {
-        return Err(format!(
-            "the export's chunks don't cover it end to end: {wrong}"
-        ));
+    let grown = grown && chunks::frames_indexed(output) == Ok(plan.end - plan.start);
+    if !grown {
+        // Its list there from now on: the bar says it's joining (edit-server's export_bar.rs).
+        std::fs::write(&concat.0, chunks::concat_list(&pieces, fps, &old)?)
+            .map_err(|error| error.to_string())?;
+        crate::log::time_on("export", "export: join", &project.id, || {
+            join_chunks(
+                options,
+                &concat.0,
+                sound,
+                chapters.as_ref().map(|file| file.0.as_path()),
+                output,
+                plan.end - plan.start,
+                seconds,
+            )
+        })?;
     }
-    let concat = beside(output, ".chunks.txt");
-    std::fs::write(&concat.0, chunks::concat_list(&pieces, fps, &old)?)
-        .map_err(|error| error.to_string())?;
-    let sound = match (&sound_key, &old_sound) {
-        (None, _) => None,
-        (Some(_), Some(old)) => Some(old.as_path()),
-        (Some(_), None) => Some(sound_file.0.as_path()),
-    };
-    crate::log::time_on("export", "export: join", &project.id, || {
-        join_chunks(
-            options,
-            &concat.0,
-            sound,
-            chapters.as_ref().map(|file| file.0.as_path()),
-            output,
-            plan.end - plan.start,
-            seconds,
-        )
-    })?;
     // Counted from its index, not packet by packet: an export with chapters isn't read natively, and FFmpeg reading
     // every packet of a 2.5-hour, 8.7 GB file on a USB disk (~40 MB/s) passed the 120 s a probe gets, so the join
     // failed and went again for nothing (JJ, Dec 18). FFmpeg wrote the index after the last packet, so it says them.
@@ -3803,7 +3944,7 @@ fn export_chunked(
         ));
     }
     progress(1.0);
-    Ok((list, sound_key))
+    Ok((list, sound_key, whole))
 }
 
 /// Whatever else than what's on screen changes a chunk's encoded picture, as
@@ -3978,7 +4119,7 @@ fn join_chunks(
 /// Room for an MP4's index at the front, in bytes: per frame its size, its
 /// order and a keyframe mark (16), per second its sound packets and both
 /// tracks' chunk entries (256, ~2x what AAC at 48 kHz takes), and the rest.
-fn index_room(frames: i64, seconds: f64) -> u64 {
+pub fn index_room(frames: i64, seconds: f64) -> u64 {
     frames.max(0) as u64 * 16 + (seconds.max(0.0) * 256.0) as u64 + 128 * 1024
 }
 
@@ -4003,9 +4144,13 @@ fn join_chunks_as(
             "concat",
             "-safe",
             "0",
+            // A piece still being made is an address on this computer (growing.rs), never through a proxy.
+            "-protocol_whitelist",
+            "file,crypto,data,http,tcp",
             "-i",
         ])
-        .arg(list);
+        .arg(list)
+        .env_remove("http_proxy");
     let mut inputs = 1;
     if let Some(sound) = sound {
         command.arg("-i").arg(sound);
@@ -4601,10 +4746,12 @@ fn chunk_folder(cache: &Path, project: &Project, options: &ExportOptions, plan: 
 
 /// Whether this export is of a part of the edit: a span asked for (what's
 /// beneath a graphic, a marked stretch, a motion sample) or its in and out
-/// points. Smooth playback's render keeps the folder it's read from.
-fn is_part(project: &Project, options: &ExportOptions, plan: &Plan) -> bool {
-    !project.id.ends_with(".playback")
-        && (options.range.is_some() || plan.start != 0 || plan.end < project.duration())
+/// points. A span that's all of it is the whole edit: the Share and Export
+/// buttons ask for `[0, its end]` (never its in and out points), and taken for a
+/// part it kept nothing, so every share after a change rendered all of it again.
+/// Smooth playback's render keeps the folder it's read from.
+fn is_part(project: &Project, plan: &Plan) -> bool {
+    !project.id.ends_with(".playback") && (plan.start != 0 || plan.end < project.duration())
 }
 
 /// The name of an export's chunk folder (`chunks::folder`) when it isn't the
@@ -4618,8 +4765,10 @@ pub fn chunk_name(project: &Project, options: &ExportOptions, plan: &Plan) -> Op
             project.id, framed.width, framed.height, framed.fill
         )
     });
-    if !is_part(project, options, plan) {
-        return framed;
+    if !is_part(project, plan) {
+        // A file for YouTube has a bitrate and keyframes of its own: beside the review's, so neither takes the
+        // other's chunks away (a save between two shares made the second render everything again).
+        return framed.or_else(|| options.youtube().then(|| format!("{}.youtube", project.id)));
     }
     Some(format!(
         "{}.part-{}-{}",
@@ -6502,6 +6651,52 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// An export of what was just exported is the same file again, byte for byte, and a change after it still copies
+    /// what didn't change out of it. Chapters alone make it another file.
+    #[test]
+    fn the_same_export_again_is_the_same_file() {
+        let dir = temp_dir("chunks-same-again");
+        let cache = dir.join("cache");
+        let first = first_export(&cache);
+        let options = ExportOptions::default();
+        let project = cuts(&first.red, &first.blue, &[], 0);
+        let one = export_cuts(&project, &options, &cache, dir.join("one.mp4"));
+        let began = Instant::now();
+        let two = export_cuts(&project, &options, &cache, dir.join("two.mp4"));
+        println!("the same export again: {:?}", began.elapsed());
+        assert_eq!(std::fs::read(&one).unwrap(), std::fs::read(&two).unwrap());
+        assert_eq!(manifest(&cache).output, two);
+        // Over itself, as an export into the name it had.
+        let bytes = std::fs::read(&two).unwrap();
+        export_cuts(&project, &options, &cache, two.clone());
+        assert_eq!(std::fs::read(&two).unwrap(), bytes);
+        // As the Share button asks: from its start to its end.
+        let all = ExportOptions {
+            range: Some([0, project.duration()]),
+            ..ExportOptions::default()
+        };
+        export_cuts(&project, &all, &cache, two.clone());
+        assert_eq!(std::fs::read(&two).unwrap(), bytes);
+        assert_eq!(manifest(&cache).output, two, "kept for the next one");
+        let titled = ExportOptions {
+            chapters: vec![crate::export::Chapter {
+                start: 0,
+                title: "Opening".to_owned(),
+            }],
+            ..ExportOptions::default()
+        };
+        let three = export_cuts(&project, &titled, &cache, dir.join("three.mp4"));
+        assert_ne!(std::fs::read(&three).unwrap(), bytes);
+        let changed = cuts(&first.red, &first.blue, &[96], 0);
+        let four = export_cuts(&changed, &options, &cache, dir.join("four.mp4"));
+        shows(
+            &four,
+            |frame| (frame / 30) % 2 == 1 || frame / 30 == 96,
+            3000,
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A chunk kept from a run that stopped but short of its frames (Marc's
     /// "joined 33826 frames, not 33786", never explained) is rendered again,
     /// not joined: it failed both chunked tries and sent the export whole.
@@ -6822,6 +7017,115 @@ mod tests {
             crate::chunks::frames_indexed(&output).unwrap(),
             plan.end - plan.start
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A join that ran beside the render (growing.rs) makes the very file a join afterwards does, and what it has
+    /// written past the index's room is final: a review link sends those bytes while the export still renders.
+    #[test]
+    fn a_join_beside_the_render_is_the_join_after_it() {
+        use crate::chunks::Piece;
+        let dir = temp_dir("growing");
+        let options = ExportOptions::default();
+        let made = |name: &str, args: &[&str]| {
+            let file = dir.join(name);
+            let ran = crate::util::ffmpeg_command()
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .args(args)
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(ran.success());
+            file
+        };
+        let (chunks, frames, fps) = (8_i64, 90_i64, 30.0);
+        let seconds = (chunks * frames) as f64 / fps;
+        let there: Vec<PathBuf> = (0..chunks)
+            .map(|at| {
+                let picture = format!("testsrc2=s=640x360:r=30:d=3,hue=h={}", at * 40);
+                made(
+                    &format!("there-{at}.mp4"),
+                    &[
+                        &picture, "-c:v", "libx264", "-bf", "2", "-g", "30", "-b:v", "6M",
+                    ],
+                )
+            })
+            .collect();
+        let tone = format!("sine=frequency=440:sample_rate=48000:d={seconds}");
+        let sound = made("sound.m4a", &[&tone, "-c:a", "aac", "-ac", "2"]);
+        let old = crate::chunks::OldFile::default();
+        let list = |name: &str, files: &[PathBuf]| {
+            let pieces: Vec<(Piece, i64)> = files
+                .iter()
+                .map(|file| (Piece::File(file.clone()), frames))
+                .collect();
+            let list = dir.join(name);
+            std::fs::write(
+                &list,
+                crate::chunks::concat_list(&pieces, fps, &old).unwrap(),
+            )
+            .unwrap();
+            list
+        };
+        let room = index_room(chunks * frames, seconds);
+        let after = dir.join("after.mp4");
+        let listed = list("after.txt", &there);
+        join_chunks_as(&options, &listed, Some(&sound), None, &after, Some(room)).unwrap();
+
+        let feed = crate::growing::Feed::open().unwrap();
+        let coming: Vec<PathBuf> = (0..chunks)
+            .map(|at| dir.join(format!("coming-{at}.mp4")))
+            .collect();
+        let addressed: Vec<PathBuf> = coming
+            .iter()
+            .map(|file| feed.address(file).into())
+            .collect();
+        let coming_sound = dir.join("coming.m4a");
+        let sound_at = PathBuf::from(feed.address(&coming_sound));
+        let listed = list("beside.txt", &addressed);
+        let beside = dir.join("beside.mp4");
+        let early = std::thread::scope(|scope| {
+            let joining = scope.spawn(|| {
+                join_chunks_as(
+                    &options,
+                    &listed,
+                    Some(&sound_at),
+                    None,
+                    &beside,
+                    Some(room),
+                )
+            });
+            // The sound lands third, as a mix beside a render does.
+            let mut early = Vec::new();
+            for at in 0..there.len() {
+                std::thread::sleep(Duration::from_millis(120));
+                std::fs::rename(&there[at], &coming[at]).unwrap();
+                if at == 2 {
+                    std::fs::rename(&sound, &coming_sound).unwrap();
+                }
+                if at + 1 == there.len() - 1 {
+                    std::thread::sleep(Duration::from_millis(400));
+                    early = std::fs::read(&beside).unwrap();
+                }
+            }
+            joining.join().unwrap().unwrap();
+            early
+        });
+        let whole = std::fs::read(&beside).unwrap();
+        assert!(whole == std::fs::read(&after).unwrap(), "the same file");
+        assert_eq!(
+            crate::chunks::frames_indexed(&beside).unwrap(),
+            chunks * frames
+        );
+        // Most of it was there before the last chunk was, and none of that changed.
+        let head = usize::try_from(room).unwrap() + 64 * 1024;
+        assert!(
+            early.len() > whole.len() / 2,
+            "{} of {}",
+            early.len(),
+            whole.len()
+        );
+        assert!(early[head..] == whole[head..early.len()]);
         std::fs::remove_dir_all(dir).ok();
     }
 

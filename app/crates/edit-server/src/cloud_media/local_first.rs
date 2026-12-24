@@ -129,6 +129,9 @@ pub(super) fn room(app: &App, needed: u64) -> Result<(), String> {
 }
 /// Never upload a user's path after they may have replaced it. Cache a
 /// snapshot and compare the bytes to the content-addressed key before use.
+/// Where the disk can, the snapshot shares the source's blocks (twin.rs): it's
+/// there at once, takes no room, and the source, unchanged since it was
+/// hashed, needs no second reading.
 fn snapshot(app: &App, source: &Path, at: &Path, hex: &str) -> Result<(), String> {
     if at.exists() {
         file_size(at)?;
@@ -138,6 +141,14 @@ fn snapshot(app: &App, source: &Path, at: &Path, hex: &str) -> Result<(), String
         return Ok(());
     }
     let dir = parent(at)?;
+    let shares = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    if edit_engine::twin::share(source, shares.path()) {
+        if super::sha256_file(app, source)? != hex {
+            return Err("the source changed during import".to_owned());
+        }
+        shares.persist_noclobber(at).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let staging = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     let mut input = crate::drives::file_blocking(source, |path| std::fs::File::open(path))
         .map_err(|e| e.to_string())?;

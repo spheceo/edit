@@ -7,10 +7,16 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// `to` as a twin of `from` that shares its blocks: false where the disk can't, with nothing left at `to`.
+/// `to` as a twin of `from` that shares its blocks: false where the disk can't, with nothing left at `to`. It's a file
+/// made now: a Mac gives a clone the other's date, by which caches would take it for old and let it go.
 pub fn share(from: &Path, to: &Path) -> bool {
     let _ = std::fs::remove_file(to);
-    let shared = twin(from, to);
+    let shared = twin(from, to)
+        && File::options()
+            .append(true)
+            .open(to)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+            .is_ok();
     if !shared {
         let _ = std::fs::remove_file(to);
     }

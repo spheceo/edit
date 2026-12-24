@@ -13,6 +13,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -358,9 +359,17 @@ async fn an_effects_files_are_served_by_this_starts_key_alone() {
 // ── Map tiles, through a mock relay ──
 
 async fn tiles_relay() -> String {
+    let refusals = Arc::new(AtomicUsize::new(0));
     let router = Router::new().route(
         "/v1/3dtiles/{*rest}",
-        get(|uri: axum::http::Uri| async move {
+        get(move |uri: axum::http::Uri| async move {
+            if uri.path().contains("/limited/") && refusals.fetch_add(1, Ordering::SeqCst) < 2 {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    r#"{"error":{"message":"Quota exceeded for limit 'tiles per minute'"}}"#,
+                )
+                    .into_response();
+            }
             (
                 [(header::CONTENT_TYPE, "model/gltf-binary")],
                 format!("tile {}", uri.path()),
@@ -390,6 +399,14 @@ async fn map_tiles_are_forwarded_to_the_relay() {
     });
     app.relay.set_url(&base);
     app.relay.set_unchecked_wait(Duration::from_millis(0));
+
+    // Google's per-minute limit is waited out, not passed on (#243).
+    app.relay.tiles.retry.lock().quota = Duration::from_millis(50);
+    let limited = client.get("/v1/3dtiles/limited/a.glb").await;
+    assert_eq!(limited.status, StatusCode::OK, "{}", limited.text());
+    assert_eq!(limited.text(), "tile /v1/3dtiles/limited/a.glb");
+    let held = client.get("/v1/3dtiles/held").await;
+    assert_eq!(held.text(), r#"{"held":false}"#);
 
     let tile = client
         .get("/v1/3dtiles/datasets/a/files/b.glb?session=s1&key=k")

@@ -905,6 +905,9 @@ fn retry_draw(error: &str) -> bool {
         && !error.contains("drawing limit")
         && !error.contains("needs Google Chrome")
         && !error.contains("Permission denied")
+        // Waited out for as long as it passes by itself (map_tiles.rs): others draw meanwhile, and it's tried later.
+        && !error.contains("Google's map quota")
+        && !error.contains("map's tiles were refused")
 }
 
 /// A turn ends with a completed render or a checkpoint when a rival needs the slot.

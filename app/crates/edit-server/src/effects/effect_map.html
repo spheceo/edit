@@ -84,6 +84,15 @@
       return false;
     }
   };
+  // Edit's server waits out Google's limit on tiles a minute (map_tiles.rs), which looks the same from here as tiles that
+  // stopped coming: after a few seconds of none, it's asked whether that's what they wait on.
+  let askedHeld = 0;
+  const held = () => {
+    const now = Date.now();
+    if (tiles.waiting === 0 || now - Math.max(tiles.came, askedHeld) < 5000) return;
+    askedHeld = now;
+    fetched(tile("/v1/3dtiles/held")).then((answer) => answer.json()).then((said) => said.held === true && (tiles.came = Date.now()), () => {});
+  };
   const answered = (status, text) => {
     tiles.came = Date.now();
     if (status >= 200 && status < 400) return;
@@ -348,6 +357,7 @@
       const started = Date.now();
       while (!settled) {
         if (tiles.refused !== null) throw new Error(tiles.refused);
+        held();
         if (Date.now() - Math.max(tiles.came, started) > STALL) throw new Error(stalled());
         render();
         await sleep(30);
@@ -556,6 +566,7 @@
         let idleTicks = 0;
         while (!tileset.tilesLoaded && mine === drawing) {
           if (tiles.refused !== null) throw new Error(tiles.refused);
+          held();
           const now = Date.now();
           if (now - Math.max(tiles.came, started) > STALL) throw new Error(stalled());
           if (now - started > PATIENCE) {

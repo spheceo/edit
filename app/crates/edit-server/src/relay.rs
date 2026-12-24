@@ -71,7 +71,7 @@ pub struct Relay {
     /// How long the relay's "couldn't check your sign-in" is waited out (tests make it short).
     unchecked_wait_ms: AtomicU64,
     /// The map's tiles (map_tiles.rs): the shared root session and the tiles being fetched.
-    pub(crate) tiles: crate::map_tiles::Tiles,
+    pub tiles: crate::map_tiles::Tiles,
 }
 
 /// The relay's base URL from the environment.

@@ -26,6 +26,7 @@ import { useGrants } from "../script/can";
 import type { Choice, Decision, ShareFailed, Sharing } from "../script/types";
 import { nowWords, stoppedWords } from "../script/share-steps";
 import { useKept } from "../lib/kept";
+import { warmPlayer } from "../lib/playback";
 import { ProblemView } from "./ProblemView";
 import { explain } from "@edit/types/problems";
 import { ChannelsActions, ChannelsTitle, ChannelsView, useChannelsNav, type ChannelWork } from "./ChannelsHome";
@@ -104,6 +105,11 @@ export function Home() {
     setWork(kind);
     setCreating(true);
   };
+  // The player made ready while a video is picked, so opening one waits for its picture alone (lib/playback.ts).
+  useEffect(() => {
+    const timer = setTimeout(warmPlayer, 500);
+    return () => clearTimeout(timer);
+  }, []);
   // Script mode's scripts: one list with the edits (the user, Oct 30: "merge the two applications as much as possible").
   const [scripts, setScripts] = useKept<ScriptRow[]>("home.scripts", []);
   // Scripts being written from videos, as Script mode's imports say.

@@ -20,6 +20,8 @@ export interface CloudStatus {
   rev?: number;
   dirty?: boolean;
   message?: string | null;
+  /** This page's own: the edit is shown as it is here while the team's cloud is asked whether someone else has it. */
+  asking?: true;
   /** Files the edit uses that are neither on this machine nor in the cloud, in a sentence naming them. */
   missing?: string | null;
 }
@@ -70,6 +72,12 @@ export interface CloudList {
   offline?: boolean;
   error?: string;
 }
+
+/**
+ * An edit here opens at once, read-only for the moment it takes the cloud to say who has it (2.6 s at the median, 5.7
+ * at p90, December: all of it was a loader). A newer version of a teammate's comes in as any change does.
+ */
+export const ASKING: CloudStatus = { cloud: true, on: true, lock: "unknown", writable: false, asking: true };
 
 export const cloudApi = {
   projects: () => request<CloudList>("GET", "/api/cloud/projects"),

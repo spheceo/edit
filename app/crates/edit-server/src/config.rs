@@ -224,8 +224,12 @@ const SHELL_KEYS: [&str; 5] = [
 /// environment: no Homebrew on PATH and none of the shell's keys. They're borrowed from the user's login shell, as a
 /// terminal would have them (window.ts `adoptShellEnv`): PATH always, the others only when unset. A shell profile
 /// that waits on something is given 3 s. Call it before any thread starts: it sets the process's environment.
-pub fn adopt_shell_env() {
-    use std::io::{IsTerminal, Read};
+///
+/// The window waits for this, so what the shell said is kept (`<home>/shell-env.json`) and used at the next start, while
+/// the shell is asked again behind it for the start after. A profile changed since (Homebrew installed, say) is asked
+/// first, as is a shell that gave one of the library's keys: those are never written down.
+pub fn adopt_shell_env(home: &Path) {
+    use std::io::IsTerminal;
     if std::io::stdin().is_terminal() {
         return;
     }
@@ -233,18 +237,123 @@ pub fn adopt_shell_env() {
         .ok()
         .filter(|shell| !shell.is_empty())
         .unwrap_or_else(|| "/bin/zsh".to_owned());
-    let Ok(mut child) = std::process::Command::new(&shell)
+    let stamp = profile_stamp(&shell, &user_home());
+    let file = home.join("shell-env.json");
+    let kept = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ShellSaid>(&bytes).ok())
+        .filter(|kept| kept.stamp == stamp);
+    let known = kept.is_some();
+    // The environment Edit was started with: what the shell is asked in, now or behind the window.
+    let bare = SHELL_KEYS.map(|key| (key, std::env::var(key).ok().filter(|now| !now.is_empty())));
+    let ask = move || {
+        let out = shell_says(&shell, &bare)?;
+        let taken = shell_env(&out, &bare);
+        let said = ShellSaid::of(stamp, &taken);
+        let _ = match said.and_then(|said| serde_json::to_vec(&said).ok()) {
+            Some(bytes) => crate::files::write_atomic(&file, &bytes),
+            None => std::fs::remove_file(&file),
+        };
+        Some(taken)
+    };
+    let taken = match kept {
+        Some(kept) => kept.taken(),
+        None => ask.clone()().unwrap_or_default(),
+    };
+    for (key, value) in taken {
+        std::env::set_var(key, value);
+    }
+    if known {
+        std::thread::spawn(ask);
+    }
+}
+
+/// The shell's keys as Edit was started with them.
+type Bare = [(&'static str, Option<String>); 5];
+
+/// What the shell gave last time, and what its profile was then.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShellSaid {
+    stamp: String,
+    path: Option<String>,
+    claude: Option<String>,
+}
+
+impl ShellSaid {
+    /// `None` when it gave a key that isn't to be written down.
+    fn of(stamp: String, taken: &[(String, String)]) -> Option<Self> {
+        let mut said = Self {
+            stamp,
+            path: None,
+            claude: None,
+        };
+        for (key, value) in taken {
+            match key.as_str() {
+                "PATH" => said.path = Some(value.clone()),
+                "CLAUDE_CONFIG_DIR" => said.claude = Some(value.clone()),
+                _ => return None,
+            }
+        }
+        said.path.is_some().then_some(said)
+    }
+
+    fn taken(self) -> Vec<(String, String)> {
+        [("PATH", self.path), ("CLAUDE_CONFIG_DIR", self.claude)]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+            .collect()
+    }
+}
+
+/// The shell and the files it reads as it starts, by when each last changed.
+fn profile_stamp(shell: &str, home: &Path) -> String {
+    let own = [
+        ".zshenv",
+        ".zprofile",
+        ".zshrc",
+        ".zlogin",
+        ".profile",
+        ".bash_profile",
+        ".bash_login",
+        ".bashrc",
+        ".config/fish/config.fish",
+    ];
+    let system = [
+        "/etc/zprofile",
+        "/etc/profile",
+        "/etc/paths",
+        "/etc/paths.d",
+    ];
+    own.iter()
+        .map(|name| home.join(name))
+        .chain(system.iter().map(PathBuf::from))
+        .fold(shell.to_owned(), |stamp, path| {
+            let at = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+            format!("{stamp}|{}", at.map_or(0, |at| at.as_nanos()))
+        })
+}
+
+/// The login shell's `env -0`, or `None` when it can't be run or takes more than 3 s.
+fn shell_says(shell: &str, bare: &Bare) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut asked = std::process::Command::new(shell);
+    for (key, value) in bare {
+        match value {
+            Some(value) => asked.env(key, value),
+            None => asked.env_remove(key),
+        };
+    }
+    let mut child = asked
         .args(["-ilc", "env -0"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-    else {
-        return;
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        return;
-    };
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
     let (sender, said) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -255,20 +364,19 @@ pub fn adopt_shell_env() {
     let out = said.recv_timeout(std::time::Duration::from_secs(3));
     let _ = child.kill();
     let _ = child.wait();
-    let Ok(out) = out else { return };
-    for (key, value) in shell_env(&out) {
-        std::env::set_var(key, value);
-    }
+    out.ok()
 }
 
 /// What of `env -0`'s output to take: the shell keys Edit needs, PATH always, the others only when unset here.
-fn shell_env(out: &[u8]) -> Vec<(String, String)> {
+fn shell_env(out: &[u8], bare: &Bare) -> Vec<(String, String)> {
     out.split(|byte| *byte == 0)
         .filter_map(|entry| {
             let entry = String::from_utf8_lossy(entry);
             let (key, value) = entry.split_once('=')?;
-            let missing = std::env::var(key).map_or(true, |now| now.is_empty());
-            (SHELL_KEYS.contains(&key) && (key == "PATH" || missing) && !value.is_empty())
+            let wanted = |(name, now): &(&str, Option<String>)| {
+                *name == key && (key == "PATH" || now.is_none())
+            };
+            (bare.iter().any(wanted) && !value.is_empty())
                 .then(|| (key.to_owned(), value.to_owned()))
         })
         .collect()
@@ -291,9 +399,29 @@ mod shell_tests {
     use super::*;
 
     #[test]
+    fn what_the_shell_gave_is_kept_without_the_keys_until_its_profile_changes() {
+        let pair = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        let given = [pair("PATH", "/a:/b"), pair("CLAUDE_CONFIG_DIR", "/c")];
+        let said = ShellSaid::of("now".to_owned(), &given).unwrap();
+        assert_eq!(said.taken(), given);
+        let secret = [
+            pair("PATH", "/a"),
+            pair("GOOGLE_DOCS_REFRESH_TOKEN", "secret"),
+        ];
+        assert!(ShellSaid::of("now".to_owned(), &secret).is_none());
+
+        let home = tempfile::tempdir().unwrap();
+        let before = profile_stamp("/bin/zsh", home.path());
+        assert_eq!(before, profile_stamp("/bin/zsh", home.path()));
+        std::fs::write(home.path().join(".zprofile"), "PATH=/opt/homebrew/bin").unwrap();
+        assert_ne!(before, profile_stamp("/bin/zsh", home.path()));
+    }
+
+    #[test]
     fn only_the_keys_edit_needs_come_from_the_shell() {
         let out = b"PATH=/opt/homebrew/bin:/usr/bin\0SECRET=x\0CLAUDE_CONFIG_DIR=\0junk\0";
-        let taken = shell_env(out);
+        let bare = SHELL_KEYS.map(|key| (key, None));
+        let taken = shell_env(out, &bare);
         assert_eq!(
             taken,
             vec![("PATH".to_owned(), "/opt/homebrew/bin:/usr/bin".to_owned())]

@@ -187,7 +187,7 @@ fn serve(args: Vec<String>) -> ExitCode {
         }
     }
     if std::env::var("EDIT_ADOPT_SHELL_ENV").as_deref() == Ok("1") {
-        config::adopt_shell_env();
+        config::adopt_shell_env(&config.home);
     } else {
         config.sign_in_on_terminal = true;
     }

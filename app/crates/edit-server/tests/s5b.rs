@@ -16,7 +16,7 @@ mod common;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -34,8 +34,8 @@ use base64::Engine as _;
 use common::{Answer, Client, Home};
 use edit_server::exports::ExportRecord;
 use edit_server::{
-    drive, drive_import, log_ship, machines_line, problem_reports, remote_actions, reviews,
-    team_feed, tunnel,
+    drive, drive_import, exports, log_ship, machines_line, problem_reports, remote_actions,
+    reviews, team_feed, tunnel,
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -55,6 +55,8 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct World {
     base: String,
     objects: HashMap<String, Vec<u8>>,
+    // Every object sent here, by key.
+    sent: Vec<String>,
     uploads: HashMap<String, HashMap<u64, Vec<u8>>>,
     creates: u32,
     calls: Vec<(String, Value)>,
@@ -88,6 +90,9 @@ struct World {
     // Whether admins may reach this computer, as the accounts site answers (null: it's down), and what it was asked.
     support: Value,
     support_asked: Vec<Value>,
+    // When each part of an upload came, and the line's speed in bytes a second (0: as fast as it goes).
+    part_times: Vec<(String, u64, std::time::Instant)>,
+    line: u64,
 }
 
 type Shared = Arc<StdMutex<World>>;
@@ -96,6 +101,17 @@ type Shared = Arc<StdMutex<World>>;
 struct Mock {
     world: Shared,
     push: broadcast::Sender<String>,
+    // One at a time over the line, when it has a speed.
+    sending: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Takes the time `bytes` take over the line.
+async fn slowly(mock: &Mock, bytes: usize) {
+    let line = mock.world.lock().unwrap().line;
+    if line > 0 {
+        let _turn = mock.sending.lock().await;
+        tokio::time::sleep(Duration::from_secs_f64(bytes as f64 / line as f64)).await;
+    }
 }
 
 fn now_ms() -> u64 {
@@ -182,6 +198,7 @@ async fn r2(
             numbers.sort_unstable();
             let joined: Vec<u8> = numbers.iter().flat_map(|n| parts[n].clone()).collect();
             let size = joined.len();
+            world.sent.push(key.clone());
             world.objects.insert(key, joined);
             json!({ "size": size })
         }
@@ -196,15 +213,14 @@ async fn r2(
 }
 
 async fn object_put(State(mock): State<Mock>, Path(key): Path<String>, bytes: Bytes) -> Response {
+    slowly(&mock, bytes.len()).await;
     if key.ends_with("/transcript.json") && mock.world.lock().unwrap().reject_transcript {
         return refused(StatusCode::FORBIDDEN, "transcript refused");
     }
     let etag = format!("\"e{}\"", bytes.len());
-    mock.world
-        .lock()
-        .unwrap()
-        .objects
-        .insert(key, bytes.to_vec());
+    let mut world = mock.world.lock().unwrap();
+    world.sent.push(key.clone());
+    world.objects.insert(key, bytes.to_vec());
     ([(header::ETAG, etag)], "").into_response()
 }
 
@@ -259,11 +275,15 @@ async fn part_put(
     Path((id, n)): Path<(String, u64)>,
     bytes: Bytes,
 ) -> Response {
-    let mut world = mock.world.lock().unwrap();
-    let Some(upload) = world.uploads.get_mut(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    upload.insert(n, bytes.to_vec());
+    {
+        let mut world = mock.world.lock().unwrap();
+        let Some(upload) = world.uploads.get_mut(&id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        upload.insert(n, bytes.to_vec());
+        world.part_times.push((id, n, std::time::Instant::now()));
+    }
+    slowly(&mock, bytes.len()).await;
     ([(header::ETAG, format!("\"p{n}\""))], "").into_response()
 }
 
@@ -608,6 +628,7 @@ async fn mock() -> (String, Mock) {
     let mock = Mock {
         world: Arc::default(),
         push,
+        sending: Arc::default(),
     };
     let router = Router::new()
         .route("/v1/cloud/r2/{*route}", post(r2))
@@ -1144,6 +1165,404 @@ async fn interrupted_multilingual_share_keeps_its_order_downloads_and_destinatio
 }
 
 // ── Reviews and shares ──
+
+/// A project `seconds` long cut from moving footage with sound, shared for review from the Share button.
+struct Shared720 {
+    client: Client,
+    id: String,
+    /// How long the export took, and the time from its end to the link and to the full-quality file being up.
+    exporting: Duration,
+    link: Duration,
+    full: Duration,
+    ended: std::time::Instant,
+}
+
+/// Shares a new edit of `cuts` cuts of 5 s at `size`, the line as slow as the mock's; `None` without FFmpeg.
+async fn share_an_edit(
+    home: &Home,
+    base: &str,
+    mock: &Mock,
+    cuts: i64,
+    size: (u32, u32),
+) -> Option<Shared720> {
+    let (client, id) = an_edit(home, base, cuts, size).await?;
+    Some(share_it(client, id, mock).await)
+}
+
+/// Presses Share, and waits for all of it.
+async fn share_it(client: Client, id: String, mock: &Mock) -> Shared720 {
+    let mut events = client.app.store.events.subscribe();
+    let began = std::time::Instant::now();
+    let asked = client
+        .post(&format!("/api/projects/{id}/share"), json!({}))
+        .await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.text());
+    let exported = loop {
+        let event = tokio::time::timeout(Duration::from_secs(3600), events.recv())
+            .await
+            .expect("the export ends");
+        let Ok(event) = event else { continue };
+        let value: Value = serde_json::from_str(&event.text).unwrap_or_default();
+        if value["type"] == "export" && value["id"] == json!(id) {
+            assert_ne!(value["state"], "failed", "{value}");
+            if value["state"] == "done" {
+                break std::time::Instant::now();
+            }
+        }
+    };
+    let (mut link, mut full) = (None, None);
+    while full.is_none() {
+        assert!(
+            exported.elapsed() < Duration::from_secs(1800),
+            "it never went up"
+        );
+        if link.is_none() && !called(mock, "reviews:publish").is_empty() {
+            link = Some(exported.elapsed());
+        }
+        full = mock
+            .world
+            .lock()
+            .unwrap()
+            .metadata
+            .get(&id)
+            .is_some_and(|meta| meta["fullKey"].is_string())
+            .then(|| exported.elapsed());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Shared720 {
+        client,
+        id,
+        exporting: exported - began,
+        link: link.unwrap_or_default(),
+        full: full.unwrap_or_default(),
+        ended: exported,
+    }
+}
+
+/// A project of `cuts` cuts of 5 s at `size`; `None` without FFmpeg.
+async fn an_edit(home: &Home, base: &str, cuts: i64, size: (u32, u32)) -> Option<(Client, String)> {
+    common::ffmpeg()?;
+    let client = open(home, base);
+    let id = client.new_project("Goes up as it's made").await;
+    let clip = home.path().join("clip.mp4");
+    let (width, height) = size;
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!(
+            "testsrc2=size={width}x{height}:rate=30:duration=20,noise=alls=12:allf=t"
+        ))
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=20",
+        ])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&clip)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    client
+        .app
+        .store
+        .update(&id, "test", |edit| {
+            edit.settings.width = width;
+            edit.settings.height = height;
+            edit.tracks = serde_json::from_value(
+                json!([{ "id": "v1", "kind": "video" }, { "id": "a1", "kind": "audio" }]),
+            )
+            .unwrap();
+            edit.media.push(
+                serde_json::from_value(json!({
+                    "id":"m","name":"clip","path":clip,"kind":"video","duration":20,
+                    "width":width,"height":height,"fps":30,"has_audio":true
+                }))
+                .unwrap(),
+            );
+            for at in 0..cuts {
+                let source_in = (at * 7 % 15) as f64;
+                edit.clips.push(
+                    serde_json::from_value(json!({
+                        "type":"video","media":"m","track":"v1","id":format!("v{at}"),
+                        "start":at * 150,"duration":150,"source_in":source_in
+                    }))
+                    .unwrap(),
+                );
+                edit.clips.push(
+                    serde_json::from_value(json!({
+                        "type":"audio","media":"m","track":"a1","id":format!("a{at}"),
+                        "start":at * 150,"duration":150,"source_in":source_in
+                    }))
+                    .unwrap(),
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    Some((client, id))
+}
+
+/// A share's copy is made and both files' parts go up while its export renders (reviews/ahead.rs), and what's up in the
+/// end is the finished files, byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_share_goes_up_while_its_export_renders() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let Some(shared) = share_an_edit(&home, &base, &mock, 12, (640, 360)).await else {
+        eprintln!("no FFmpeg here: nothing is shared");
+        return;
+    };
+    let state = reviews_json(&home);
+    let version = &state["shared"][&shared.id]["versions"][0];
+    let file = version["path"].as_str().unwrap();
+    let prefix = format!(
+        "edit/reviews/{}/{}",
+        shared.id,
+        version["timeline"].as_str().unwrap()
+    );
+    let world = mock.world.lock().unwrap();
+    let full = &world.objects[&format!("{prefix}/full.mp4")];
+    assert!(
+        *full == std::fs::read(file).unwrap(),
+        "the full quality is the export's file"
+    );
+    let copy = home.path().join("up.mp4");
+    std::fs::write(&copy, &world.objects[&format!("{prefix}/video.mp4")]).unwrap();
+    assert_eq!(
+        edit_engine::chunks::frames_indexed(&copy).unwrap(),
+        12 * 150
+    );
+    let info = edit_engine::probe::info(&copy).unwrap();
+    let picture = info.selected("v:0").unwrap();
+    assert_eq!((picture.width, picture.height), (Some(1280), Some(720)));
+    assert!(info.selected("a:0").is_some());
+    let early = world
+        .part_times
+        .iter()
+        .filter(|(_, _, at)| *at < shared.ended)
+        .count();
+    assert!(
+        early > 0,
+        "none of {} parts went up before the export ended",
+        world.part_times.len()
+    );
+    // Nothing sent early is left open in the cloud, nor any of its working files here.
+    assert!(world.uploads.is_empty());
+    let left: Vec<String> = std::fs::read_dir(home.path().join("cache/reviews").join(&shared.id))
+        .unwrap()
+        .flatten()
+        .map(|one| one.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("growing"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Sharing an edit that was just exported shares that file: nothing renders again (#231), until the edit changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_share_right_after_an_export_shares_that_file() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let Some(shared) = share_an_edit(&home, &base, &mock, 2, (640, 360)).await else {
+        eprintln!("no FFmpeg here: nothing is shared");
+        return;
+    };
+    let (client, id) = (&shared.client, &shared.id);
+    let exports = || client.app.exports.list(home.path(), id).len();
+    let versions = || {
+        let state = reviews_json(&home);
+        state["shared"][id]["versions"].as_array().unwrap().len()
+    };
+    let share = || async {
+        let asked = client
+            .post(&format!("/api/projects/{id}/share"), json!({}))
+            .await;
+        assert_eq!(asked.status, StatusCode::OK, "{}", asked.text());
+        let key = reviews::share_key(id);
+        until("it's shared again", || {
+            let job = client.app.jobs.get(&key).unwrap();
+            assert_ne!(job.state, edit_server::jobs::State::Failed, "{job:?}");
+            job.state == edit_server::jobs::State::Done && !client.app.reviews.sharing_now(id)
+        })
+        .await;
+    };
+    until("the first share ends", || {
+        !client.app.reviews.sharing_now(id)
+    })
+    .await;
+    assert_eq!((exports(), versions()), (1, 1));
+    share().await;
+    assert_eq!(exports(), 1, "the export it has is the one shared");
+    assert_eq!(versions(), 1, "the same edit goes over its own version");
+    client
+        .app
+        .store
+        .update(id, "test", |edit| {
+            edit.clips.retain(|clip| clip.start < 150);
+            Ok(())
+        })
+        .unwrap();
+    share().await;
+    assert_eq!(versions(), 2, "a changed edit is the next version");
+    let made = client.app.exports.list(home.path(), id);
+    assert_eq!(made.len(), 1, "exported over the last one's file");
+    assert_eq!(made[0].0.frames, 150, "and it's the edit as it is now");
+}
+
+/// The finished edit made before anyone asks (exports/ahead.rs) is the file, and the review copy, its share sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_share_of_an_edit_made_ahead_sends_what_was_made() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let Some((client, id)) = an_edit(&home, &base, 4, (640, 360)).await else {
+        eprintln!("no FFmpeg here: nothing is made");
+        return;
+    };
+    let app = &client.app;
+    let stop = Arc::new(AtomicBool::new(false));
+    assert_eq!(exports::ahead::now(app, &id, &stop).await, Ok(true));
+    assert_eq!(
+        exports::ahead::now(app, &id, &stop).await,
+        Ok(false),
+        "it's made already"
+    );
+    let ahead = home.path().join("cache/ahead");
+    let file = std::fs::read(ahead.join(format!("{id}.mp4"))).unwrap();
+    let copy = std::fs::read(ahead.join(format!("{id}.copy.mp4"))).unwrap();
+    assert!(
+        mock.world.lock().unwrap().metadata.is_empty(),
+        "nothing is shared by it"
+    );
+    let began = std::time::Instant::now();
+    let asked = client
+        .post(&format!("/api/projects/{id}/share"), json!({}))
+        .await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.text());
+    until("its full quality is up", || {
+        let world = mock.world.lock().unwrap();
+        world
+            .metadata
+            .get(&id)
+            .is_some_and(|meta| meta["fullKey"].is_string())
+    })
+    .await;
+    println!("shared in {:.2} s", began.elapsed().as_secs_f64());
+    until("the share ends", || !app.reviews.sharing_now(&id)).await;
+    let state = reviews_json(&home);
+    let version = &state["shared"][&id]["versions"][0];
+    assert!(
+        std::fs::read(version["path"].as_str().unwrap()).unwrap() == file,
+        "the export is that file"
+    );
+    let prefix = format!(
+        "edit/reviews/{id}/{}",
+        version["timeline"].as_str().unwrap()
+    );
+    {
+        let world = mock.world.lock().unwrap();
+        assert!(world.objects[&format!("{prefix}/full.mp4")] == file);
+        assert!(
+            world.objects[&format!("{prefix}/video.mp4")] == copy,
+            "and its copy the one made with it"
+        );
+        for name in ["full.mp4", "video.mp4"] {
+            let key = format!("{prefix}/{name}");
+            let times = world.sent.iter().filter(|sent| **sent == key).count();
+            assert_eq!(times, 1, "{name} went up once, before the share");
+        }
+    }
+    assert!(
+        !ahead.join(format!("{id}.mp4")).exists(),
+        "one file of it stays: the export"
+    );
+    assert_eq!(
+        exports::ahead::now(app, &id, &stop).await,
+        Ok(false),
+        "it's exported"
+    );
+
+    // Changed, made ahead, and changed again before anyone asks: only what changed is rendered each time.
+    app.store
+        .update(&id, "test", |edit| {
+            edit.clips.retain(|clip| clip.start < 450);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(exports::ahead::now(app, &id, &stop).await, Ok(true));
+    let shorter = ahead.join(format!("{id}.mp4"));
+    assert_eq!(edit_engine::chunks::frames_indexed(&shorter), Ok(450));
+}
+
+/// How long the link takes after its export, on a line as fast as the team's median upload:
+/// `cargo test -p edit-server --test s5b share_speed -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, minutes long"]
+async fn share_speed() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let line = 8_700_000;
+    mock.world.lock().unwrap().line = line;
+    let home = Home::new();
+    let Some(shared) = share_an_edit(&home, &base, &mock, 60, (1920, 1080)).await else {
+        return;
+    };
+    let state = reviews_json(&home);
+    let file = state["shared"][&shared.id]["versions"][0]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sizes: Vec<(String, usize)> = mock
+        .world
+        .lock()
+        .unwrap()
+        .objects
+        .iter()
+        .map(|(key, bytes)| {
+            (
+                key.rsplit('/').next().unwrap_or(key).to_owned(),
+                bytes.len(),
+            )
+        })
+        .collect();
+    println!(
+        "300 s of 1080p: exported in {:.1} s ({} MB); the link {:.1} s after it; the full quality {:.1} s after it; up: {sizes:?}",
+        shared.exporting.as_secs_f64(),
+        std::fs::metadata(&file).unwrap().len() / 1_000_000,
+        shared.link.as_secs_f64(),
+        shared.full.as_secs_f64(),
+    );
+    drop(shared.client);
+
+    // The same edit made ahead, once its agent's turn was over.
+    let home = Home::new();
+    let Some((client, id)) = an_edit(&home, &base, 60, (1920, 1080)).await else {
+        return;
+    };
+    mock.world.lock().unwrap().calls.clear();
+    let began = std::time::Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    assert_eq!(exports::ahead::now(&client.app, &id, &stop).await, Ok(true));
+    let making = began.elapsed().as_secs_f64();
+    let shared = share_it(client, id, &mock).await;
+    let pressed = shared.exporting.as_secs_f64();
+    println!(
+        "made ahead in {making:.1} s; Share pressed then: the link after {:.2} s, the full quality after {:.2} s",
+        pressed + shared.link.as_secs_f64(),
+        pressed + shared.full.as_secs_f64(),
+    );
+    drop(shared.client);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn earlier_videos_reuse_the_same_countdown_translation() {

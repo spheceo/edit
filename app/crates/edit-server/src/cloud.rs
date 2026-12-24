@@ -754,6 +754,7 @@ pub fn convex_value(answer: Value) -> Result<Value, ConvexFailure> {
     }
 }
 
+pub mod growing;
 mod pace;
 
 /// Edit's cloud, for one server.
@@ -1703,6 +1704,26 @@ impl Cloud {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// The upload of `key` begun here goes on from `path`: another file of the very same bytes.
+    pub(crate) async fn hand_upload(&self, key: &str, path: &Path) {
+        let (Some(file), Ok(meta)) = (self.journal_path(key), tokio::fs::metadata(path).await)
+        else {
+            return;
+        };
+        let _ = blocking(move || {
+            if let Some(held) = read_journal(&file).filter(|held| held.size == meta.len()) {
+                let _ = write_journal(
+                    &file,
+                    &Journal {
+                        mtime_ms: mtime_ms(&meta),
+                        ..held
+                    },
+                );
+            }
+        })
+        .await;
     }
 
     /// Lets go of a resumable upload of `key` begun here (the object got there another way).

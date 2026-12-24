@@ -30,6 +30,7 @@
 //!
 //! Review copies reuse matching export chunks and carry chapters and timed speaker transcripts, and the edit's timeline
 //! for the page to draw (`timeline.rs`).
+mod ahead;
 mod copy;
 pub mod timeline;
 
@@ -99,7 +100,7 @@ impl Default for Timing {
 /// A share's Cancel: checked between its stages, and its tools and upload are ended by it.
 #[derive(Default)]
 struct Stop {
-    flag: AtomicBool,
+    flag: Arc<AtomicBool>,
     notify: Notify,
 }
 
@@ -112,6 +113,10 @@ pub struct Reviews {
     stops: Mutex<HashMap<String, Arc<Stop>>>,
     dropped: Mutex<HashSet<String>>,
     removing: Mutex<HashSet<String>>,
+    /// What a share makes and sends while its exports render (ahead.rs), by project and language.
+    ahead: Mutex<HashMap<(String, String), ahead::Ahead>>,
+    /// The full-quality files partly up already, by key, for the upload behind the link to end.
+    fulls: Mutex<HashMap<String, crate::cloud::growing::Growing>>,
     started: AtomicBool,
     last_poll: AtomicU64,
     timing: parking_lot::RwLock<Timing>,
@@ -130,6 +135,34 @@ impl Reviews {
     /// Whether project `id` is being shared in this run now.
     pub fn sharing_now(&self, id: &str) -> bool {
         self.sharing.lock().contains_key(id)
+    }
+
+    /// Lets go of what `project`'s share got ready and didn't use; one that's published (`up`) keeps the parts of its
+    /// full-quality files, which go up behind the link.
+    fn let_go(&self, app: &Arc<App>, project: &str, up: bool) {
+        let left: Vec<ahead::Ahead> = {
+            let mut ahead = self.ahead.lock();
+            let named: Vec<_> = ahead
+                .keys()
+                .filter(|(one, _)| one == project)
+                .cloned()
+                .collect();
+            named.iter().filter_map(|one| ahead.remove(one)).collect()
+        };
+        for one in left {
+            one.drop_it(app);
+        }
+        if up {
+            return;
+        }
+        let folder = format!("edit/reviews/{project}/");
+        self.fulls.lock().retain(|key, sent| {
+            let ours = key.starts_with(&folder);
+            if ours {
+                app.cloud.let_go(sent);
+            }
+            !ours
+        });
     }
 
     fn say(&self, id: &str, line: &str) {
@@ -1206,6 +1239,7 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
     app.reviews.sharing.lock().remove(project);
     app.reviews.dropped.lock().remove(project);
     app.reviews.stops.lock().remove(project);
+    app.reviews.let_go(app, project, ran.is_ok());
     // A failed upload may be resumed after an update. Keep its exact edit
     // until publication, cancellation or the next request for this project.
     if !share_job(app, project).is_some_and(|job| job.live() || job.state == State::Failed) {
@@ -1350,6 +1384,102 @@ fn export_asked(
     Ok((options, text_of(&export, "watermark").map(str::to_owned)))
 }
 
+/// How the project's next share exports it, as the Share button asks (ShareDialog.tsx): the settings it was last shared
+/// with, its whole length, its script's chapters and its watermark.
+pub(crate) async fn next_export(
+    app: &App,
+    project: &Project,
+) -> Result<(edit_engine::export::ExportOptions, Option<String>), String> {
+    let state = read(app);
+    let mut asked = state
+        .get("shareOptions")
+        .and_then(|all| all.get(&project.id))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    asked.insert("range".to_owned(), json!([0, project.duration()]));
+    asked.insert("chapters".to_owned(), json!(crate::chapters::of(project)));
+    let mut export = Map::new();
+    export.insert("options".to_owned(), Value::Object(asked));
+    if let Some(mark) = next_watermark(app, project, &state).await {
+        export.insert("watermark".to_owned(), json!(mark));
+    }
+    let args = one("export", Value::Object(export));
+    export_asked(&args)
+}
+
+/// The review copy of an export made ahead (exports/ahead.rs), at `copy`: false when it isn't one made of pieces.
+pub(crate) fn copy_ahead(
+    folder: &Path,
+    exported: &Path,
+    copy: &Path,
+    stop: &Arc<AtomicBool>,
+) -> Result<bool, String> {
+    let stop = Arc::new(Stop {
+        flag: Arc::clone(stop),
+        notify: Notify::default(),
+    });
+    let runtime = tokio::runtime::Handle::try_current().map_err(|error| error.to_string())?;
+    runtime.block_on(copy::pieces(folder, exported, copy, &stop, None))
+}
+
+/// An edit made ahead (exports/ahead.rs) readied as its next share would, up to the link: its copy checked against its
+/// export, its waveform read, and both files up where that share looks for them, the copy first. `files` are the
+/// export, the copy, and where the waveform goes; `keep` hears each step done, so what's cut short is carried on.
+pub(crate) async fn send_ahead(
+    app: &Arc<App>,
+    edit: &Project,
+    files: [&Path; 3],
+    stop: &Arc<AtomicBool>,
+    sent: &mut exports::ahead::Sent,
+    keep: &mut (dyn FnMut(&exports::ahead::Sent) -> Result<(), String> + Send),
+) -> Result<(), String> {
+    let [exported, copy, waveform] = files;
+    if !sent.checked {
+        let stop = Arc::new(Stop {
+            flag: Arc::clone(stop),
+            notify: Notify::default(),
+        });
+        let lengths = lengths_of(exported).await;
+        let wrong = review_copy_problem(copy, &lengths, edit.fps(), &stop).await;
+        if stop.flag.load(Ordering::Acquire) {
+            return Err(CANCELLED.to_owned());
+        }
+        if let Some(why) = wrong {
+            let _ = std::fs::remove_file(copy);
+            return Err(format!("its review copy: {why}"));
+        }
+        if let Ok(peaks) = peaks_of(copy, &stop).await {
+            crate::files::write_atomic(waveform, &peaks).map_err(|error| error.to_string())?;
+        }
+        sent.checked = true;
+        keep(sent)?;
+    }
+    if !app.cloud.enabled() {
+        return Ok(());
+    }
+    let primary = in_language(edit, ORIGINAL);
+    let made = made_of(&exports::timeline_hash(&primary), true, primary.duration());
+    let (_, prefix, assets) = folders_of(&edit.id, &made, None, false, "");
+    let full = full_key_of(&assets, &exported.to_string_lossy());
+    for (file, key) in [(copy, format!("{prefix}/video.mp4")), (exported, full)] {
+        if sent.up.contains(&key) {
+            continue;
+        }
+        if !sent.begun.contains(&key) {
+            sent.begun.push(key.clone());
+            keep(sent)?;
+        }
+        app.cloud
+            .upload_behind(file, &key, None, Some(stop.as_ref()))
+            .await
+            .map_err(|error| error.to_string())?;
+        sent.up.push(key);
+        keep(sent)?;
+    }
+    Ok(())
+}
+
 // A whole render of this timeline must never stand in for an opening after a restart.
 fn same_span(record: &ExportRecord, plan: &edit_engine::export::Plan) -> bool {
     record.start.unwrap_or(0) == plan.start && record.frames == plan.end - plan.start
@@ -1407,12 +1537,14 @@ async fn export_step(
             let stop = app.reviews.stop_of(project);
             if !ready::unready(app, project, None).await?.is_empty() {
                 app.reviews.say(project, "waiting for its graphics");
-                let drawn = ready::renders(app, project, None, ready::MOST, Some(&stop.flag)).await;
+                let drawn =
+                    ready::renders(app, project, None, ready::MOST, Some(stop.flag.as_ref())).await;
                 app.reviews.halted(project)?;
                 drawn?;
             }
             app.reviews.say(project, "waiting for slowed shots");
-            let swapped = ready::smoothing(app, project, ready::MOST, Some(&stop.flag)).await;
+            let swapped =
+                ready::smoothing(app, project, ready::MOST, Some(stop.flag.as_ref())).await;
             app.reviews.halted(project)?;
             swapped?;
             let Some(live) = app.store.get(project) else {
@@ -1434,6 +1566,33 @@ async fn export_step(
     };
     app.reviews.say(project, "exporting");
     let (options, watermark) = export_asked(args)?;
+    let mark = match &watermark {
+        Some(mark) => Some(exports::resolve_mark(app, mark).await?),
+        None => None,
+    };
+    let language = Some(own.clone()).filter(|own| own != ORIGINAL);
+    let (looking, edit_now, options_now) = (Arc::clone(app), edit.clone(), options.clone());
+    let made = tokio::task::spawn_blocking(move || {
+        exports::already_made(
+            &looking,
+            &edit_now,
+            &options_now,
+            language.as_deref(),
+            mark.as_ref(),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Some(made) = made {
+        crate::diag::info(
+            "review",
+            &format!(
+                "{}: {} is this very edit exported the same way: sharing it",
+                edit.name, made.name
+            ),
+        );
+        return Ok(made.path);
+    }
     let extra = Extra {
         share: true,
         replace: args.get("replace") == Some(&Value::Bool(true)),
@@ -1511,6 +1670,22 @@ async fn export_once(
         };
         let output = crate::export_folder::default_export_path(app.store.home(), &edit);
         let output = path_in(&output.to_string_lossy(), extra.language.as_deref());
+        let code = extra
+            .language
+            .clone()
+            .unwrap_or_else(|| ORIGINAL.to_owned());
+        let ahead = begin_ahead(app, project, &edit, &code, &options, &output).ok();
+        let ended = |file: Option<&Path>| match ahead {
+            None => {}
+            Some(ahead) if file.is_none() => ahead.drop_it(app),
+            Some(ahead) => {
+                ahead.exported(file);
+                let named = (project.to_owned(), code);
+                if let Some(old) = app.reviews.ahead.lock().insert(named, ahead) {
+                    old.drop_it(app);
+                }
+            }
+        };
         let extra = extra.clone();
         let (starting, edit_now, options_now) = (Arc::clone(app), edit.clone(), options.clone());
         let started = tokio::task::spawn_blocking(move || {
@@ -1526,12 +1701,18 @@ async fn export_once(
         .await
         .map_err(|error| error.to_string())?;
         if let Err(error) = started {
+            ended(None);
             if app.exports.running_for(project).is_some() {
                 continue;
             }
             return Err(error);
         }
-        match export_end(app, project, &mut events).await {
+        let end = export_end(app, project, &mut events).await;
+        ended(match &end {
+            Ended::File(path) => Some(Path::new(path)),
+            _ => None,
+        });
+        match end {
             Ended::File(path) => return Ok(path),
             Ended::Failed(why) => {
                 if why == EXPORT_CANCELLED || app.reviews.dropped.lock().contains(project) {
@@ -1627,6 +1808,152 @@ async fn export_end(
                 }
             }
         }
+    }
+}
+
+/// Where a version's files go: its own folder by the edit it's made of, or the version's that it goes over (`latest`),
+/// where what isn't the link's video and poster goes in the share's own (`share`), to change over at once.
+fn folders_of(
+    project: &str,
+    made_of: &str,
+    latest: Option<&Value>,
+    replace: bool,
+    share: &str,
+) -> (String, String, String) {
+    let timeline = latest
+        .and_then(|latest| text_of(latest, "timeline"))
+        .unwrap_or(made_of)
+        .to_owned();
+    let prefix = format!("edit/reviews/{project}/{timeline}");
+    let assets = if replace && !share.is_empty() {
+        format!("{prefix}/{share}")
+    } else {
+        prefix.clone()
+    };
+    (timeline, prefix, assets)
+}
+
+/// The edit an export is of, as its review's files are named.
+fn made_of(timeline: &str, whole: bool, frames: i64) -> String {
+    if whole {
+        timeline.to_owned()
+    } else {
+        format!("{timeline}-opening-{frames}")
+    }
+}
+
+/// The review copy of `edit` in another language, by the edit in the language: one made again under an unchanged edit
+/// never goes up as its old copy.
+fn language_base(edit: &Project, code: &str) -> String {
+    format!("{}-{code}", exports::timeline_hash(edit))
+}
+
+/// Starts what a share makes and sends while its export of `edit` in `code` renders.
+fn begin_ahead(
+    app: &Arc<App>,
+    project: &str,
+    edit: &Project,
+    code: &str,
+    options: &edit_engine::export::ExportOptions,
+    output: &str,
+) -> Result<ahead::Ahead, String> {
+    let args = args_of(app, project)?;
+    let own = languages_in(&args)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ORIGINAL.to_owned());
+    let primary = in_language(edit, &own);
+    let plan = edit_engine::export::plan(options, &primary, true)?;
+    let whole = plan.start == 0 && plan.end == primary.duration();
+    let made = made_of(
+        &exports::timeline_hash(&primary),
+        whole,
+        plan.end - plan.start,
+    );
+    let replace = args.get("replace") == Some(&Value::Bool(true));
+    let latest = replace.then(|| newest_version(app, project)).flatten();
+    let share = args.get("id").and_then(Value::as_str).unwrap_or_default();
+    let (_, prefix, assets) = folders_of(project, &made, latest.as_ref(), replace, share);
+    let work = app.store.home().join("cache").join("reviews").join(project);
+    std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
+    let (copy, video, beside) = if code == own {
+        (made, format!("{prefix}/video.mp4"), assets)
+    } else {
+        let beside = format!("{assets}/{code}");
+        (
+            language_base(&in_language(edit, code), code),
+            format!("{beside}/video.mp4"),
+            beside,
+        )
+    };
+    let copy = work.join(format!("{copy}.mp4"));
+    // One made for an earlier try of this share is checked and sent as it is.
+    if copy.exists() {
+        return Err("the review copy is there already".to_owned());
+    }
+    Ok(ahead::Ahead::begin(
+        app,
+        project,
+        exports::chunk_folder(&app.store.cache_dir(), project),
+        copy,
+        ahead::Keys {
+            video,
+            full: full_key_of(&beside, output),
+        },
+        app.reviews.stop_of(project),
+    ))
+}
+
+/// What a share's export in `code` got ready beside it: waits for the copy, and keeps the full-quality file's parts for
+/// the upload behind the link. The parts of the copy that are up.
+async fn ready_ahead(
+    app: &Arc<App>,
+    project: &str,
+    code: &str,
+) -> Result<Option<crate::cloud::growing::Growing>, String> {
+    let named = (project.to_owned(), code.to_owned());
+    // Ends with the copy, whose tool has its own limit, or the share's Cancel.
+    loop {
+        match app.reviews.ahead.lock().get(&named) {
+            None => return Ok(None),
+            Some(ahead) if ahead.made() => break,
+            Some(_) => {}
+        }
+        app.reviews.halted(project)?;
+        app.jobs.beat(&share_key(project));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let ahead = app.reviews.ahead.lock().remove(&named);
+    let Some(ahead) = ahead else { return Ok(None) };
+    let sent = ahead.finish().await;
+    if let Some(full) = sent.full {
+        app.reviews.fulls.lock().insert(full.key.clone(), full);
+    }
+    Ok(sent.video)
+}
+
+/// Ends the head start of the copy's upload on the finished copy: what's left goes up as any file does.
+async fn settle_copy(
+    app: &Arc<App>,
+    sent: Option<crate::cloud::growing::Growing>,
+    copy: &Path,
+    key: &str,
+) {
+    let Some(sent) = sent else { return };
+    if sent.key != key {
+        app.cloud.let_go(&sent);
+        return;
+    }
+    let parts = sent.parts();
+    match app.cloud.settle(sent, copy).await {
+        Ok(up) => crate::diag::info(
+            "review",
+            &format!(
+                "{key}: {:.0} MB of it went up while it was made ({parts} parts)",
+                up as f64 / 1e6
+            ),
+        ),
+        Err(error) => crate::diag::warn("review", &format!("{key}: sending it whole: {error}")),
     }
 }
 
@@ -1792,15 +2119,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         primary.clips.clear();
         primary.script = None;
     }
-    let made_of = if chosen.whole {
-        exported_timeline.clone()
-    } else {
-        format!("{exported_timeline}-opening-{}", chosen.frames)
-    };
-    let timeline = latest
-        .as_ref()
-        .and_then(|latest| text_of(latest, "timeline"))
-        .map_or_else(|| made_of.clone(), str::to_owned);
+    let made_of = made_of(&exported_timeline, chosen.whole, chosen.frames);
     let mut clips: Value = std::fs::read(exports::map_file(&home, &exported_timeline))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -1818,19 +2137,16 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let copy = work.join(format!("{made_of}.mp4"));
     let poster = work.join(format!("{made_of}.jpg"));
     let stop = app.reviews.stop_of(project);
-    let prefix = format!("edit/reviews/{project}/{timeline}");
     // The review link keeps its video and poster keys. Everything referenced
     // through metadata can change atomically, including same-size downloads.
     let share_id = args.get("id").and_then(Value::as_str).unwrap_or_default();
-    let assets = if replace && !share_id.is_empty() {
-        format!("{prefix}/{share_id}")
-    } else {
-        prefix.clone()
-    };
+    let (timeline, prefix, assets) =
+        folders_of(project, &made_of, latest.as_ref(), replace, share_id);
     let full_key = full_key_of(&assets, &chosen.path);
     let seconds = chosen.frames as f64 / fps;
     let exported = PathBuf::from(&chosen.path);
     crate::drives::require(&exported).await?;
+    let sent = ready_ahead(app, project, &own).await?;
     let made = copy.exists() && poster.exists();
     if !(args.get("checked") == Some(&Value::Bool(true)) && made) {
         app.reviews.say(project, "making the review copy");
@@ -1890,7 +2206,11 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         step(app, project, "uploading", Map::new());
         app.reviews.halted(project)?;
         let video_key = format!("{prefix}/video.mp4");
-        if !(resumed && !replace && already_up(app, &video_key, &copy).await) {
+        settle_copy(app, sent, &copy, &video_key).await;
+        let ahead = exports::ahead::is_up(app, project, &exported, &copy, &video_key).await;
+        // Its full quality too, part sent when Share was pressed, goes on from there once the version is up.
+        exports::ahead::is_up(app, project, &exported, &exported, &full_key).await;
+        if !((ahead || resumed && !replace) && already_up(app, &video_key, &copy).await) {
             let sample = Arc::new(parking_lot::Mutex::new(
                 crate::export_speeds::Upload::default(),
             ));
@@ -1915,7 +2235,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             });
             let sent = app
                 .cloud
-                .upload_file(&copy, &video_key, Some(report), Some(&stop.flag))
+                .upload_file(&copy, &video_key, Some(report), Some(stop.flag.as_ref()))
                 .await;
             app.waits.clear_upload(&share_key(project));
             sent.map_err(|error| stopped_or(&stop, error.to_string()))?;
@@ -1925,7 +2245,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         let poster_key = format!("{prefix}/poster.jpg");
         if !(resumed && !replace && already_up(app, &poster_key, &poster).await) {
             app.cloud
-                .upload_file(&poster, &poster_key, None, Some(&stop.flag))
+                .upload_file(&poster, &poster_key, None, Some(stop.flag.as_ref()))
                 .await
                 .map_err(|error| stopped_or(&stop, error.to_string()))?;
         }
@@ -2265,6 +2585,15 @@ fn published(
         let (app, file) = (Arc::clone(app), file.clone());
         let (project, source) = (hand.project.clone(), hand.source.clone());
         tokio::spawn(async move {
+            let sent = app.reviews.fulls.lock().remove(&file.key);
+            if let Some(sent) = sent {
+                if let Err(error) = app.cloud.settle(sent, Path::new(&file.path)).await {
+                    crate::diag::warn(
+                        "review",
+                        &format!("{}: sending it whole: {error}", file.key),
+                    );
+                }
+            }
             full_behind(&app, &project, &file, Some(version), &source).await;
         });
     }
@@ -2390,7 +2719,22 @@ async fn good_copy(
     });
     if !copy.exists() {
         let folder = exports::chunk_folder(&app.store.cache_dir(), project);
-        let reused = if language.is_none() {
+        let (looking, id) = (Arc::clone(app), project.to_owned());
+        let (from, to) = (exported.to_path_buf(), copy.to_path_buf());
+        let ready = tokio::task::spawn_blocking(move || {
+            exports::ahead::copy_into(&looking, &id, &from, &to)
+        });
+        let ready = match language {
+            None => ready.await.ok().flatten(),
+            Some(_) => None,
+        };
+        // The very copy that was checked as it was made.
+        if ready == Some(true) {
+            return Ok(());
+        }
+        let reused = if ready.is_some() {
+            true
+        } else if language.is_none() {
             copy::pieces(&folder, exported, copy, stop, progress.as_ref())
                 .await
                 .unwrap_or_else(|error| {
@@ -2498,12 +2842,12 @@ async fn language_up(
     }
     let mut edit = in_language(edit, code);
     let fps = edit.fps();
-    // Named by the edit in the language: a language made again under an unchanged edit never goes up as its old copy.
-    let base = format!("{}-{code}", exports::timeline_hash(&edit));
+    let base = language_base(&edit, code);
     let copy = work.join(format!("{base}.mp4"));
     let poster = work.join(format!("{base}.jpg"));
     app.reviews
         .say(project, &format!("making the {name} review copy"));
+    let sent = ready_ahead(app, project, code).await?;
     good_copy(app, project, Some(code), &exported, &copy, fps, stop).await?;
     let seconds = until_cancelled(app, project, lengths_of(&exported))
         .await?
@@ -2511,6 +2855,7 @@ async fn language_up(
         .unwrap_or(0.0);
     poster_of(&edit, seconds, &exported, &poster, stop).await?;
     app.reviews.say(project, &format!("uploading {name}"));
+    settle_copy(app, sent, &copy, &video_key).await;
     let poster_key = format!("{prefix}/{code}/poster.jpg");
     for (file, key) in [(&copy, &video_key), (&poster, &poster_key)] {
         let (weak, row) = (Arc::downgrade(app), share_key(project));
@@ -2520,7 +2865,7 @@ async fn language_up(
             }
         });
         app.cloud
-            .upload_file(file, key, Some(report), Some(&stop.flag))
+            .upload_file(file, key, Some(report), Some(stop.flag.as_ref()))
             .await
             .map_err(|error| stopped_or(stop, error.to_string()))?;
         app.reviews.halted(project)?;
@@ -3019,7 +3364,28 @@ async fn describe(
         "marks".to_owned(),
         json!(marks.into_iter().map(|(_, mark)| mark).collect::<Vec<_>>()),
     );
-    // A waveform of the review copy's sound: its loudest sample every 100 ms, 0–100.
+    let ahead = exports::ahead::waveform_of(app, &project.id, exported);
+    let peaks = match ahead {
+        Some(peaks) => Ok(peaks),
+        None => peaks_of(copy, stop).await,
+    };
+    match peaks {
+        Ok(body) => {
+            let key = format!("{prefix}/waveform.json");
+            match app.cloud.upload_bytes(body, &key).await {
+                Ok(()) => {
+                    out.insert("waveformKey".to_owned(), json!(key));
+                }
+                Err(error) => crate::diag::warn("review", &format!("the waveform: {error}")),
+            }
+        }
+        Err(error) => crate::diag::warn("review", &format!("the waveform: {error}")),
+    }
+    Ok(out)
+}
+
+/// The waveform of a review copy's sound, as the page reads it: its loudest sample every 100 ms, 0–100.
+async fn peaks_of(copy: &Path, stop: &Arc<Stop>) -> Result<Vec<u8>, String> {
     let pcm = run_tool(
         vec![
             ffmpeg(),
@@ -3039,40 +3405,27 @@ async fn describe(
         stop,
         TOOL_MOST,
     )
-    .await;
-    match pcm {
-        Ok(pcm) => {
-            let samples: Vec<i16> = pcm
-                .as_chunks::<2>()
-                .0
+    .await?;
+    let samples: Vec<i16> = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
+        .collect();
+    let peaks: Vec<u32> = samples
+        .chunks(800)
+        .map(|block| {
+            let most = block
                 .iter()
-                .map(|pair| i16::from_le_bytes(*pair))
-                .collect();
-            let peaks: Vec<u32> = samples
-                .chunks(800)
-                .map(|block| {
-                    let most = block
-                        .iter()
-                        .map(|sample| i32::from(*sample).unsigned_abs())
-                        .max()
-                        .unwrap_or(0);
-                    (f64::from(most) / 32768.0 * 100.0).round() as u32
-                })
-                .collect();
-            let body = json!({ "everyMs": 100, "peaks": peaks })
-                .to_string()
-                .into_bytes();
-            let key = format!("{prefix}/waveform.json");
-            match app.cloud.upload_bytes(body, &key).await {
-                Ok(()) => {
-                    out.insert("waveformKey".to_owned(), json!(key));
-                }
-                Err(error) => crate::diag::warn("review", &format!("the waveform: {error}")),
-            }
-        }
-        Err(error) => crate::diag::warn("review", &format!("the waveform: {error}")),
-    }
-    Ok(out)
+                .map(|sample| i32::from(*sample).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            (f64::from(most) / 32768.0 * 100.0).round() as u32
+        })
+        .collect();
+    Ok(json!({ "everyMs": 100, "peaks": peaks })
+        .to_string()
+        .into_bytes())
 }
 
 // ── The full-quality file ──

@@ -1754,6 +1754,15 @@ impl Pass<'_> {
                 self.report.folders += 1;
             }
         }
+        // An edit made ahead that nobody shared or exported (exports/ahead.rs).
+        let ahead = cache.join("ahead");
+        for name in names_in(&ahead) {
+            let path = ahead.join(&name);
+            if !working(name.split('.').next().unwrap_or(&name)) && age_of(&path, now) >= DOWNLOADED
+            {
+                self.remove(&path);
+            }
+        }
         // A review copy a share that failed left.
         let reviews = cache.join("reviews");
         for project in names_in(&reviews) {

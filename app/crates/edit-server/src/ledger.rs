@@ -170,9 +170,12 @@ fn is_chunk_note(name: &str) -> bool {
     })
 }
 
-/// An export chunk folder's project (`<id>_playback`, `<id>_part-<from>-<to>`).
+/// An export chunk folder's project (`<id>_playback`, `<id>_youtube`, `<id>_part-<from>-<to>`).
 pub(crate) fn chunk_project(folder: &str) -> &str {
-    let folder = folder.strip_suffix("_playback").unwrap_or(folder);
+    let folder = ["_playback", "_youtube"]
+        .iter()
+        .find_map(|kind| folder.strip_suffix(kind))
+        .unwrap_or(folder);
     if let Some(at) = folder.rfind("_part-") {
         let rest = folder.get(at + "_part-".len()..).unwrap_or("");
         let mut numbers = rest.split('-');
@@ -235,6 +238,12 @@ pub fn classify_cache(relative: &str) -> Class {
                 Kind::Derived,
                 Some(second.strip_suffix(".mp4").unwrap_or(second)),
             );
+        }
+    }
+    if top == "ahead" {
+        if let Some(second) = second {
+            let project = second.split('.').next().unwrap_or(second);
+            return own(Kind::Derived, Some(project));
         }
     }
     if (top == "reviews" || top == "range-exports") && parts.len() >= 3 {
@@ -895,6 +904,14 @@ mod tests {
         assert_eq!(
             class("playback/p4.mp4"),
             (Kind::Derived, Some("p4".into()), true)
+        );
+        assert_eq!(
+            class("ahead/p4.copy.mp4"),
+            (Kind::Derived, Some("p4".into()), true)
+        );
+        assert_eq!(
+            class("export-chunks/p4_youtube/a.mp4"),
+            (Kind::Chunks, Some("p4".into()), true)
         );
         assert_eq!(
             class("0123456789abcdef/preview.mp4"),

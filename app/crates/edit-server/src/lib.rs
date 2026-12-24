@@ -32,6 +32,7 @@ pub mod channel_marks;
 pub mod channel_tools;
 pub mod channel_uses;
 pub mod channels;
+pub mod chapters;
 pub mod chat_sync;
 pub mod checks;
 pub mod claude;
@@ -632,6 +633,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     accounts::attach(&app);
     offboard::attach(&app);
     exports::attach(&app);
+    exports::ahead::watch(&app);
     playback::attach(&app);
     refetch::attach(&app);
     // Install handlers before any recovered job can enter a script workflow.

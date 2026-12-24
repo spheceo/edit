@@ -660,6 +660,16 @@ impl Processor {
         }
     }
 
+    /// Whether `source`'s waveform is still being made, or waits its turn; over with that work, however it ends.
+    pub fn waveform_coming(&self, source: &str) -> bool {
+        matches!(self.status(source).peaks, Stage::Pending | Stage::Working)
+            && self
+                .shared
+                .processing
+                .lock()
+                .contains(&source_key(Path::new(source)))
+    }
+
     /// Its loudness analysis made now, in the background, so the first measure is instant.
     pub fn warm_loudness(&self, source: &str) {
         if self.stopped() || !self.shared.warmed.lock().insert(source.to_owned()) {

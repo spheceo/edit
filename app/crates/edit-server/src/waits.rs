@@ -1247,6 +1247,7 @@ fn check_clean(app: &App, spec: &Spec, project: &str) -> Outcome {
         ("the removal", "removing")
     };
     match job.state {
+        State::Done if job.key == key => removal_said(&job),
         State::Done => Outcome::done(format!(
             "{what} is done{}",
             job.step
@@ -1262,6 +1263,54 @@ fn check_clean(app: &App, spec: &Spec, project: &str) -> Outcome {
         _ => stalled(app, Some(&job), what)
             .unwrap_or_else(|| Outcome::pending(job_line(&job, doing)).with(job_data(&job))),
     }
+}
+
+/// A removal whose row ended well, by what it left: the footage cleaned and what was skipped, the ones still queued
+/// behind it, or one that never began and why. A bare "done" read as cleaned when nothing was (#240).
+fn removal_said(job: &Job) -> Outcome {
+    let list = |name: &str| job.args.get(name).and_then(Value::as_array);
+    let data = json!({ "job": job.key });
+    let queued = list("queue").map_or(0, Vec::len);
+    if queued > 0 {
+        return Outcome::pending(format!(
+            "one removal is done, {queued} more asked for {} next",
+            if queued == 1 { "starts" } else { "start" }
+        ))
+        .with(data);
+    }
+    // One crossed off without running is listed after the row's own run (`clean::drain_clean_queue`).
+    let own = job.args.get("ticket");
+    let last = list("ended").and_then(|ended| ended.last());
+    if let Some(crossed) = last.filter(|one| own.is_some() && one.get("ticket") != own) {
+        let ran =
+            list("ended").is_some_and(|ended| ended.iter().any(|one| one.get("ticket") == own));
+        if let (true, Some(why)) = (ran, crossed.get("error").and_then(Value::as_str)) {
+            return Outcome::failed(format!(
+                "the last removal asked for never started, nothing was changed: {why}"
+            ))
+            .with(data);
+        }
+    }
+    let said = match list("items") {
+        None => "the removal is done".to_owned(),
+        Some(items) => {
+            let of = |one: &Value, name: &str| one.get(name).cloned().unwrap_or(Value::Null);
+            let (cleaned, as_is): (Vec<&Value>, Vec<&Value>) = items
+                .iter()
+                .partition(|one| of(one, "cleanedMediaId") != of(one, "originalMediaId"));
+            let clips: u64 = cleaned
+                .iter()
+                .filter_map(|one| of(one, "clipsUpdated").as_u64())
+                .sum();
+            match (cleaned.len(), as_is.len()) {
+                (0, 0) => "the removal ended with nothing to clean: no footage was changed".to_owned(),
+                (0, _) => "the removal is done: nothing was removed, the footage is as it was (each file's notes say why)".to_owned(),
+                (done, 0) => format!("the removal is done: {done} cleaned, {clips} clips moved onto the cleaned copies"),
+                (done, left) => format!("the removal is done: {done} cleaned, {clips} clips moved onto the cleaned copies, {left} with nothing removed (their notes say why)"),
+            }
+        }
+    };
+    Outcome::done(said).with(data)
 }
 
 fn check_job(app: &App, spec: &Spec) -> Outcome {
@@ -1833,6 +1882,38 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), value.clone()))
             .collect()
+    }
+
+    #[test]
+    fn a_removal_that_removed_nothing_or_never_began_says_so() {
+        let row = |args: Value| -> Job {
+            serde_json::from_value(json!({
+                "key": "clean:p", "kind": "clean", "project": "p", "state": "done", "step": "cleaning 1 file",
+                "args": args, "started_ms": 1, "updated_ms": 1, "attempts": 0
+            }))
+            .unwrap()
+        };
+        let item = |cleaned: &str, clips: u64| json!({"originalMediaId":"m","cleanedMediaId":cleaned,"clipsUpdated":clips});
+        let said = removal_said(&row(json!({"ticket":"a","items":[item("m2", 3)]})));
+        assert!(said.state == OutcomeState::Done && said.line.contains("1 cleaned, 3 clips"));
+        let said = removal_said(&row(json!({"ticket":"a","items":[item("m", 0)]})));
+        assert!(said.line.contains("nothing was removed"), "{}", said.line);
+        let said = removal_said(&row(
+            json!({"ticket":"a","items":[item("m2", 3)],"queue":[{}]}),
+        ));
+        assert!(said.state == OutcomeState::Pending);
+        // The queued one behind it was refused before it began.
+        let said = removal_said(&row(json!({"ticket":"a","items":[item("m2", 3)],"ended":[
+            {"ticket":"a","items":[]},{"ticket":"b","items":[],"state":"failed","error":"no such footage"}]})));
+        assert!(
+            said.state == OutcomeState::Failed
+                && said.line.contains("never started")
+                && said.line.contains("no such footage")
+        );
+        // One that failed before this row's own run began isn't this one's end.
+        let said = removal_said(&row(json!({"ticket":"b","items":[item("m2", 3)],"ended":[
+            {"ticket":"a","items":[],"state":"failed","error":"cancelled"}]})));
+        assert!(said.state == OutcomeState::Done);
     }
 
     #[test]

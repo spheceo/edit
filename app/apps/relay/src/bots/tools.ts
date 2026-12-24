@@ -8,7 +8,7 @@
 import type { Listed } from "../devices";
 import { isObject } from "../http";
 import { ask, computersOf, fileLink, forNew, freest, look, Missing, onlineOf, reach, Refused, type Ctx, type Live, type Row } from "./computers";
-import { askEvents, EventError, WHATS } from "./events";
+import { askEvents, askForKey, EventError, WHATS } from "./events";
 import { fileProblem } from "./reports";
 import { bring, conversation, cut, doc, editOf, find, fullQuality, inner, linkOf, nameOf, reviewLink, rows, status, text, when, workOf, type Kind, type Work } from "./work";
 
@@ -17,7 +17,7 @@ const ACCOUNTS = "https://accounts.spheceo.com/account";
 export const INSTRUCTIONS = `Edit makes YouTube videos: edits, scripts, ideas and thumbnails. An agent inside Edit does the work on one of the person's computers; you start it, talk to it and pass on what it made.
 
 - Work is named kind:id (edit:p17…, script:…, idea:…, thumbnail:…). Links into edit.spheceo.com work too.
-- Work takes minutes to hours. Don't wait in a loop: start it, tell the person, and check with get_status when they ask, or be told. If you have a webhook (a routine's Webhook trigger), call notify_me once with its URL and key: Edit then POSTs there the moment an agent finishes or asks something, an import needs an answer, an export or review link is ready, or something fails. MCP Events clients subscribe to "work.updated" instead. Without either, poll recent_events with its cursor (wait_seconds holds the call until something happens). Don't compare list_computers' counts: one agent ending as another starts looks like nothing happened. Only its last_event changes every time.
+- Work takes minutes to hours. Don't wait in a loop: start it, tell the person, and check with get_status when they ask, or be told. If you have a webhook (a routine's Webhook trigger), call notify_me once with its URL and key (its URL alone if you can't read the key: it says where the key goes without you seeing it): Edit then POSTs there the moment an agent finishes or asks something, an import needs an answer, an export or review link is ready, or something fails. MCP Events clients subscribe to "work.updated" instead. Without either, poll recent_events with its cursor (wait_seconds holds the call until something happens). Don't compare list_computers' counts: one agent ending as another starts looks like nothing happened. Only its last_event changes every time.
 - needs_answer means the agent finished its turn with a question, or can't go on without an answer. get_status has it under asks (reply with send_message) or questions (answer_question). Ask the person unless you know what they want.
 - To update Edit on a computer, use update_computer. It waits for the computer to be idle; pause_first pauses its agents, updates now, and they carry on by themselves.
 - If Edit on a computer hangs or stops getting anywhere (the same frame count for a long time, nothing answering), restart_computer quits and reopens it, and what was running carries on. First check get_status: work that waits its turn or is trying again by itself isn't hung.
@@ -113,8 +113,8 @@ export const TOOLS = [
   tool(
     "notify_me",
     "Be told by webhook",
-    "For bots woken by a webhook that takes a bearer key (a routine's Webhook trigger): Edit POSTs JSON {what, work, text, link} there as it happens: an agent finished its turn or asked a question, an import needs an answer, an export is done, an edit was shared (with review_link, and full_quality false), its full-quality video can be downloaded there (full_quality true), feedback came, something failed for good, or a computer went offline in the middle of your work. Problems Edit is retrying don't count. A test message (what: test) is sent at once, and nothing is set up unless it's taken. Without a url, says what's set up and whether it's getting through. Clients with MCP Events subscribe to work.updated instead.",
-    { url: string("The webhook's https address."), key: string("Its bearer key."), which: { type: "string", enum: ["mine", "all"], default: "all", description: "all: everything of the person's in Edit. mine: only work you started or messaged." }, what: { type: "array", items: { type: "string", enum: [...WHATS] }, description: "Only these. Leave out for all." } },
+    "For bots woken by a webhook that takes a bearer key (a routine's Webhook trigger): Edit POSTs JSON {what, work, text, link} there as it happens: an agent finished its turn or asked a question, an import needs an answer, an export is done, an edit was shared (with review_link, and full_quality false), its full-quality video can be downloaded there (full_quality true), feedback came, something failed for good, or a computer went offline in the middle of your work. Problems Edit is retrying don't count. A test message (what: test) is sent at once, and nothing is set up unless it's taken. If you can't read the key (it's only in a shell variable, or a value your browser fills in), give the url alone: if the webhook wants a key, the answer has a one-use address and a ready shell command that hands it to Edit without you seeing it. Without a url, says what's set up and whether it's getting through. Clients with MCP Events subscribe to work.updated instead.",
+    { url: string("The webhook's https address."), key: string("Its bearer key. Leave out if you can't read it, or it has none."), which: { type: "string", enum: ["mine", "all"], default: "all", description: "all: everything of the person's in Edit. mine: only work you started or messaged." }, what: { type: "array", items: { type: "string", enum: [...WHATS] }, description: "Only these. Leave out for all." } },
     [],
     "write",
   ),
@@ -480,7 +480,19 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
   async notify_me(ctx, given) {
     const connection = ctx.bot.connection;
     if (said(given, "url") === null) return askEvents(ctx.env, ctx.sub, "hooks", { connection });
-    await askEvents(ctx.env, ctx.sub, "hook", { connection, url: given.url, key: given.key, arguments: { which: given.which ?? "all", what: given.what ?? [] } });
+    const wanted = { connection, url: given.url, arguments: { which: given.which ?? "all", what: given.what ?? [] } };
+    const answer = await askEvents(ctx.env, ctx.sub, "hook", { ...wanted, key: given.key });
+    if (answer.needs_key === true) {
+      const address = await askForKey(ctx.env, ctx.site, ctx.sub, wanted);
+      return {
+        set_up: false,
+        why: "That webhook refused a message sent without a key.",
+        key_address: address,
+        works_for: "an hour, once",
+        next: "If you can read the key, call notify_me again with it. If you can't, run command where the key is in a variable (put the variable's name in place of WEBHOOK_KEY), or open key_address in a browser and have the key filled into its one field. Edit tries it with a test message and answers whether it's set up. Never print the key.",
+        command: `printf %s "$WEBHOOK_KEY" | curl -sS -H 'content-type: text/plain' --data-binary @- '${address}'`,
+      };
+    }
     return { set_up: true, test: "delivered", now: "Edit POSTs there the moment something happens. A test message just arrived there. Polling isn't needed any more." };
   },
 

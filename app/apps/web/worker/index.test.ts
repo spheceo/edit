@@ -441,7 +441,8 @@ it("hands Edit's MCP server to the relay, without the browser's sign-in", async 
   await ask("/mcp", { method: "POST", body: "{}", headers: { authorization: "Bearer bot", cookie: "__Host-edit_web=x", origin: "https://chatgpt.com" } });
   await ask("/.well-known/oauth-protected-resource/mcp");
   await ask("/files/00000000000000aa/ticket/clip.mp4", { headers: { range: "bytes=0-1" } });
-  expect(asked.map((one) => new URL(one.url).pathname)).toEqual(["/mcp", "/.well-known/oauth-protected-resource/mcp", "/files/00000000000000aa/ticket/clip.mp4"]);
+  await ask("/webhook/abc", { method: "POST", body: "k" });
+  expect(asked.map((one) => new URL(one.url).pathname)).toEqual(["/mcp", "/.well-known/oauth-protected-resource/mcp", "/files/00000000000000aa/ticket/clip.mp4", "/webhook/abc"]);
   expect([asked[0].method, asked[0].headers.get("authorization"), asked[0].headers.get("cookie")]).toEqual(["POST", "Bearer bot", null]);
   expect(await (await ask("/mcp-notes")).text()).toBe("Edit");
 });

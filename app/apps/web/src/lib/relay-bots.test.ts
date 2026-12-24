@@ -508,6 +508,34 @@ describe("telling bots", () => {
     expect(delivered()).toHaveLength(1);
   });
 
+  it("takes a key its bot can't read, at an address that works once", async () => {
+    const objects = new Map<string, BotEvents>();
+    env.BOTS = { idFromName: (name) => name, get: (name) => objects.get(String(name)) ?? (objects.set(String(name), String(name).startsWith("ticket:") ? new BotEvents({ storage: memory() }, env, send as typeof fetch, () => clock) : object), objects.get(String(name))!) };
+    answers["hooks.example.com"] = (one) => new Response(null, { status: one.headers.get("authorization") === "Bearer k=1+/ok" ? 202 : 401 });
+    const told = await use("notify_me", { url: HOOK, which: "mine" });
+    expect(told).toMatchObject({ set_up: false, key_address: expect.stringMatching(/^https:\/\/edit\.spheceo\.com\/webhook\/[0-9a-f]{64}$/u) });
+    expect(told.command).toContain(told.key_address);
+    expect((await use("notify_me")).hooks).toEqual([]);
+    const hand = (init: RequestInit = {}, address: string = told.key_address) => bots(new Request(address, init), new URL(address), env, send);
+    const shell = (body: string) => hand({ method: "POST", body, headers: { "content-type": "text/plain" } });
+    const form = await hand();
+    expect(form.headers.get("content-security-policy")).toContain("default-src 'none'");
+    expect(await form.text()).toContain("hooks.example.com");
+    expect((await shell("")).status).toBe(400);
+    expect(await (await shell("wrong")).json()).toMatchObject({ set_up: false, error: expect.stringContaining("refused") });
+    expect(await (await shell("k=1+/ok\n")).json()).toMatchObject({ set_up: true });
+    expect((await use("notify_me")).hooks).toMatchObject([{ url: HOOK, which: "mine" }]);
+    expect((await shell("k=1+/ok")).status).toBe(404);
+    // By a browser's form, and not for ever: neither an old address nor one nobody made.
+    const again = (await use("notify_me", { url: HOOK })).key_address;
+    clock += 61 * 60_000;
+    expect((await hand({}, again)).status).toBe(404);
+    expect((await hand({}, `https://edit.spheceo.com/webhook/${"0".repeat(64)}`)).status).toBe(404);
+    const third = (await use("notify_me", { url: HOOK })).key_address;
+    const sent = await hand({ method: "POST", body: new URLSearchParams({ key: "k=1+/ok" }), headers: { accept: "text/html" } }, third);
+    expect(await sent.text()).toContain("Connected");
+  });
+
   it("changes list_computers' last_event with everything that happens, however alike the counts are", async () => {
     expect((await use("list_computers")).last_event).toBeNull();
     await tell({ id: "e1", what: "needs_answer", work: "edit:p123", text: "Which one?" });

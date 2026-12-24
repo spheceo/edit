@@ -6,6 +6,7 @@
 //   GET  /.well-known/oauth-protected-resource     where to sign in: accounts.spheceo.com, which shows the person who's
 //   GET  /.well-known/oauth-protected-resource/mcp asking and what it may do (the accounts repo's src/bots.ts)
 //   GET  /files/<computer>/<ticket>/<name>         a clip off a computer, streamed through its tunnel (computers.ts)
+//   GET, POST /webhook/<ticket>                    where a webhook's key is handed over unseen by its bot (events.ts)
 //   POST /v1/bots/events                           from a computer: something a bot may want to know (events.ts)
 //   POST /v1/bots/report                           from `edit report`: a problem, filed on GitHub (reports.ts)
 //
@@ -17,7 +18,7 @@
 import { allow, burstKey, caller, KeysUnread, uncheckable, type Caller } from "../auth";
 import { json } from "../http";
 import { file, type Send } from "./computers";
-import { tellBots, type BotsEnv } from "./events";
+import { takeKey, tellBots, type BotsEnv } from "./events";
 import { handle } from "./protocol";
 import { reportRoute } from "./reports";
 
@@ -33,7 +34,7 @@ export function resourceOf(env: BotsEnv): string {
 }
 
 export function isBots(path: string): boolean {
-  return path === "/mcp" || path === "/mcp/" || path.startsWith("/.well-known/oauth-protected-resource") || path.startsWith("/files/") || path.startsWith("/v1/bots/");
+  return path === "/mcp" || path === "/mcp/" || path.startsWith("/.well-known/oauth-protected-resource") || path.startsWith("/files/") || path.startsWith("/webhook/") || path.startsWith("/v1/bots/");
 }
 
 const CORS = {
@@ -66,6 +67,7 @@ const workersFetch: Send = (input, init) => fetch(input, init);
 export async function bots(request: Request, url: URL, env: BotsEnv, send: Send = workersFetch): Promise<Response> {
   const path = url.pathname;
   if (path.startsWith("/files/")) return file(request, url, env, send);
+  if (path.startsWith("/webhook/")) return takeKey(request, url, env);
   if (path.startsWith("/v1/bots/")) {
     const found = await allow(request, env, "use", path.slice("/v1/".length));
     if (found instanceof Response) return found;

@@ -9,7 +9,9 @@
 //  - by MCP Events' webhooks (`events/subscribe`; ChatGPT, Claude Code): signed as Standard Webhooks, the address made
 //    to prove itself first, retried, and let go when the subscription runs out;
 //  - by a plain POST with a bearer key (the notify_me tool): what a Grok Bot routine's webhook trigger takes. One is
-//    sent as it's set up, so an address or key that's wrong is said then, not found out by hearing nothing.
+//    sent as it's set up, so an address or key that's wrong is said then, not found out by hearing nothing. A bot that
+//    may not read its own key (Grok Bot has it only as a shell variable, or as something its browser fills in, #221) is
+//    given an address to hand it to (`askForKey`): one use, an hour, a POST from its shell or a page with one field.
 //
 // A bot hears of its own work (what it started or messaged) unless it asks for everything. Before anything is sent the
 // accounts site is asked whether the bot is still connected; one that isn't loses everything kept for it here.
@@ -189,6 +191,16 @@ interface Hook {
   lastError: string | null;
 }
 
+/** An address a webhook's key is awaited at, kept in an object of its own, named by the address. */
+interface Ticket {
+  sub: string;
+  connection: string;
+  url: string;
+  arguments: unknown;
+  until: number;
+  tries: number;
+}
+
 interface Sending {
   id: string;
   hook: string;
@@ -235,6 +247,9 @@ const DEAD_MS = 3 * 24 * HOUR;
 const WATCH_MS = 2 * MINUTE;
 const OPEN_MS = 24 * HOUR;
 const CONNECTED_MS = MINUTE;
+/** An address for a key works this long, and for this many keys that weren't taken. */
+const TICKET_MS = HOUR;
+const TICKET_TRIES = 5;
 /** The longest a bot asking what's new is held for something to happen: under the minute most clients give a call. */
 const WAIT_MS = 45_000;
 /** The problems one person's bots and computers may report in a day. */
@@ -288,8 +303,27 @@ export class BotEvents {
     if (op === "latest") return this.newest();
     if (op === "hooks") return { hooks: (await this.hooks(connection)).filter((one) => one.kind === "bearer").map((one) => ({ url: one.url, which: one.filter.which, what: one.filter.what.length === 0 ? [...WHATS] : one.filter.what, last_sent: one.lastAt === null ? null : new Date(one.lastAt).toISOString(), last_error: one.lastError })) };
     if (op === "reporting") return this.reporting();
+    if (op === "ticket_open") {
+      const until = this.now() + TICKET_MS;
+      await this.state.storage.put("ticket", { ...(given.ticket as Omit<Ticket, "until" | "tries">), until, tries: 0 } satisfies Ticket);
+      await this.state.storage.setAlarm(until);
+      return {};
+    }
+    if (op === "ticket") return { ticket: await this.ticket() };
+    if (op === "ticket_try") {
+      const ticket = await this.ticket();
+      if (ticket === null) return { ticket };
+      await this.state.storage.put("ticket", { ...ticket, tries: ticket.tries + 1 });
+      return { ticket };
+    }
+    if (op === "ticket_used") return { used: await this.state.storage.delete("ticket") };
     if (op === "unhook") return this.unhook(connection, typeof given.url === "string" ? given.url : null);
     throw new EventError(INVALID, "not a thing to ask");
+  }
+
+  private async ticket(): Promise<Ticket | null> {
+    const ticket = await this.state.storage.get<Ticket>("ticket");
+    return ticket === undefined || ticket.until <= this.now() || ticket.tries >= TICKET_TRIES ? null : ticket;
   }
 
   // ---- what happened
@@ -531,7 +565,8 @@ export class BotEvents {
     // Tried now, with the key: set up wrong, it would only ever be silent.
     const hello = { source: "Edit", event: NAME, id: `test_${random()}`, at: new Date(this.now()).toISOString(), what: "test", work: null, text: "This is a test: Edit is connected and will POST here when something happens. Nothing to do.", computer: null, link: "https://edit.spheceo.com" };
     const answer = await this.post(url, hello, hello.id, id, [], secret);
-    if (typeof answer === "string") throw new EventError(CALLBACK, `Nothing was set up: Edit's test message to that address ${REFUSALS[answer] ?? "wasn't taken"}. Check the webhook's address and key, then call notify_me again.`, { reason: answer });
+    if (secret === "" && answer === "http_4xx") return { needs_key: true };
+    if (typeof answer === "string") throw new EventError(CALLBACK, `Nothing was set up: Edit's test message to that address ${REFUSALS[answer] ?? "wasn't taken"}. Check the webhook's address and key, then try again.`, { reason: answer });
     await this.state.storage.put(`hook:${id}`, { id, kind: "bearer", connection, url, secret, filter, until: null, failedSince: null, lastAt: this.now(), lastError: null } satisfies Hook);
     return {};
   }
@@ -671,6 +706,10 @@ export class BotEvents {
   async alarm(): Promise<void> {
     const { storage } = this.state;
     const now = this.now();
+    const ticket = await storage.get<Ticket>("ticket");
+    if (ticket !== undefined && ticket.until <= now) await storage.delete("ticket");
+    // A ticket's own object is nobody's: there's nothing else in it.
+    if ((await storage.get("sub")) === undefined) return;
     if (((await storage.get<number>("watched")) ?? 0) + WATCH_MS <= now) {
       await storage.put("watched", now);
       await this.watch();
@@ -702,6 +741,81 @@ export async function askEvents(env: BotsEnv, sub: string, op: string, body: Rec
   const said = (await answer.json()) as Record<string, unknown>;
   if (!answer.ok) throw new EventError(typeof said.code === "number" ? said.code : INVALID, String(said.message ?? "refused"), isObject(said.data) ? said.data : undefined);
   return said;
+}
+
+// ---- A key the bot can't read ----------
+
+/** Asks an object by its name, without saying whose it is. */
+async function askNamed(env: BotsEnv, name: string, op: string, body: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  if (env.BOTS === undefined) throw new EventError(UNSUPPORTED, "Notifications aren't set up on this server.");
+  return (await (await env.BOTS.get(env.BOTS.idFromName(name)).fetch(new Request(`https://bots/${op}`, { method: "POST", body: JSON.stringify(body) }))).json()) as Record<string, unknown>;
+}
+
+/** An address the key of the webhook in `wanted` can be handed to, by whoever has it. */
+export async function askForKey(env: BotsEnv, site: string, sub: string, wanted: Record<string, unknown>): Promise<string> {
+  const id = random() + random();
+  await askNamed(env, `ticket:${id}`, "ticket_open", { ticket: { ...wanted, sub } });
+  return `${site}/webhook/${id}`;
+}
+
+const escaped = (text: string) => text.replace(/[&<>"']/gu, (char) => `&#${char.charCodeAt(0)};`);
+
+const page = (status: number, title: string, body: string) =>
+  new Response(
+    `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escaped(title)}</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0b0b;color:#eee;font:16px system-ui,sans-serif}main{width:min(24rem,calc(100vw - 3rem))}h1{font-size:1.1rem;font-weight:600;margin:0 0 1rem}p{color:#aaa;overflow-wrap:anywhere}input,button{box-sizing:border-box;width:100%;font:inherit;padding:.7rem .8rem;border-radius:.6rem;border:1px solid #333;background:#161616;color:#eee}button{margin-top:.7rem;background:#eee;color:#111;border:0;font-weight:600;cursor:pointer}</style><main><h1>${escaped(title)}</h1>${body}</main></html>`,
+    {
+      status,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+      },
+    },
+  );
+
+/** The key in what was posted: the text itself, a form's or JSON's `key`. */
+async function keyIn(request: Request): Promise<string> {
+  const text = await request.text();
+  if (text.length > 4_000) return "";
+  const kind = request.headers.get("content-type") ?? "";
+  if (kind.includes("application/x-www-form-urlencoded")) return (new URLSearchParams(text).get("key") ?? "").trim();
+  if (!kind.includes("json")) return text.trim();
+  try {
+    const given: unknown = JSON.parse(text);
+    return isObject(given) && typeof given.key === "string" ? given.key.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+/** `/webhook/<ticket>`: takes one webhook's key from a bot's shell or a browser. No sign-in: the address is the grant,
+ * and all it can do is finish setting up the webhook its bot named. */
+export async function takeKey(request: Request, url: URL, env: BotsEnv): Promise<Response> {
+  const browser = (request.headers.get("accept") ?? "").includes("text/html");
+  const answer = (status: number, title: string, body: Record<string, unknown>) => (browser ? page(status, title, "") : json(status, body));
+  const id = /^\/webhook\/([0-9a-f]{64})$/u.exec(url.pathname)?.[1];
+  const from = request.headers.get("cf-connecting-ip") ?? "unknown";
+  if (env.CLOUD_BURST !== undefined && !(await env.CLOUD_BURST.limit({ key: `webhook:${from}` })).success) return json(429, { error: "Too many requests at once; try again in a minute." });
+  if (request.method !== "GET" && request.method !== "POST") return json(405, { error: "POST the webhook's key here." });
+  const name = `ticket:${id ?? ""}`;
+  const read = id === undefined ? null : (await askNamed(env, name, request.method === "POST" ? "ticket_try" : "ticket")).ticket;
+  const ticket = isObject(read) ? (read as unknown as Ticket) : null;
+  const over = "This address has been used or has run out. Call notify_me again for another.";
+  if (ticket === null) return answer(404, "This link has been used or has run out", { error: over });
+  const field = `<form method="post"><input type="password" name="key" aria-label="Webhook key" placeholder="Webhook key" autocomplete="off" required autofocus><button>Connect</button></form>`;
+  if (request.method === "GET") return page(200, "Connect a webhook to Edit", `<p>${escaped(new URL(ticket.url).hostname)}</p>${field}`);
+  const key = await keyIn(request);
+  if (key === "") return browser ? page(400, "That was empty", field) : json(400, { set_up: false, error: "No key arrived: is the variable set where the command ran?" });
+  try {
+    await askEvents(env, ticket.sub, "hook", { connection: ticket.connection, url: ticket.url, key, arguments: ticket.arguments });
+  } catch (error) {
+    if (!(error instanceof EventError)) throw error;
+    return browser ? page(400, "That key wasn't taken", `<p>${escaped(error.message)}</p>${field}`) : json(400, { set_up: false, error: error.message });
+  }
+  await askNamed(env, name, "ticket_used");
+  return answer(200, "Connected. You can close this.", { set_up: true, test: "delivered", now: "Edit POSTs to that webhook the moment something happens." });
 }
 
 /** `POST /v1/bots/events`: a computer of the person's saying what happened. */

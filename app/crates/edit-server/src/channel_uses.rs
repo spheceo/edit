@@ -681,7 +681,7 @@ mod tests {
     fn a_long_list_names_what_it_has_no_room_for() {
         let few = ["- a (renders: x): 2 uses\n  0:01.00".to_owned()];
         assert_eq!(listed(&few), few[0]);
-        let many: Vec<String> = (0..300)
+        let many: Vec<String> = (0..600)
             .map(|n| format!("- card-{n} (renders: r{n}): 1 use\n{}", "x".repeat(500)))
             .collect();
         let said = listed(&many);

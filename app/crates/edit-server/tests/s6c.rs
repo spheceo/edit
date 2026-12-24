@@ -1666,3 +1666,170 @@ window.seek = (t) => { document.body.style.background = t < 1 ? "#cc0000" : "#00
     server.stop().await;
     assert_eq!(app.effects.looks.count(), 0);
 }
+
+/// A scene of a title over a wall, its second line red from 4 s: `later` is what that line says.
+fn title_page(later: &str) -> String {
+    format!(
+        r##"<!doctype html><html><body style="margin:0"><canvas id=c width=640 height=360></canvas><script>
+const SETTINGS = {{ title: "THE CASE", later: "{later}" }};
+window.duration = 8;
+const ctx = c.getContext("2d");
+const wall = new OffscreenCanvas(640, 360);
+{{ const w = wall.getContext("2d"); w.fillStyle = "#203040"; w.fillRect(0, 0, 640, 360);
+  for (let i = 0; i < 300; i += 1) {{ w.fillStyle = `rgba(255,255,255,${{Math.random() * 0.2}})`; w.fillRect(Math.random() * 640, Math.random() * 360, 9, 9); }} }}
+window.ready = Promise.resolve();
+window.seek = (t) => {{
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, 640, 360); ctx.drawImage(wall, 0, 0);
+  ctx.save(); ctx.globalAlpha = Math.min(1, t); ctx.fillStyle = "#fff"; ctx.font = "700 60px Arimo"; ctx.fillText(SETTINGS.title, 60, 150); ctx.restore();
+  if (t >= 4) {{ ctx.fillStyle = "#f33"; ctx.font = "700 60px Arimo"; ctx.fillText(SETTINGS.later, 60 + Math.max(0, 5 - t) * 40, 280); }}
+}};
+</script></body></html>"##
+    )
+}
+
+/// The agent changes one line of a scene: only the seconds that show it are drawn again, and what's taken from the
+/// last render is the same video a whole new render makes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_effect_draws_only_what_changed() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let home = Home::new();
+    let server = edit_server::serve(home.config()).await.unwrap();
+    let app = Arc::clone(&server.app);
+    if !app.effects.browsers.has_chrome() {
+        eprintln!("skipped: no Chrome here");
+        return;
+    }
+    app.effects.browsers.use_webkit(None);
+    app.effects.browsers.allow_gpu(false);
+    let client = Client {
+        router: edit_server::http::router(Arc::clone(&app)),
+        token: app.api_token.clone().unwrap(),
+        app,
+    };
+    let id = project(&client, "Again", 640, 360, false).await;
+    let other = project(&client, "Whole", 640, 360, false).await;
+    let render = |id: String, name: &'static str| {
+        let client = &client;
+        async move {
+            let began = std::time::Instant::now();
+            let started = client
+                .post(
+                    &format!("/api/projects/{id}/effects/render"),
+                    json!({ "name": name }),
+                )
+                .await;
+            assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+            let made = rendered(client, &id, name).await;
+            (made, began.elapsed())
+        }
+    };
+    let dir = folder(&client, &id, "title");
+    std::fs::write(dir.join("scene.html"), title_page("ONE NIGHT")).unwrap();
+    let seconds = 240;
+    placed(&client, &id, "title", seconds).await;
+    let (first, whole) = render(id.clone(), "title").await;
+    let names = |media: &edit_core::Media| {
+        let bytes = std::fs::read(Path::new(&media.path).with_extension("prints")).unwrap();
+        let end = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        bytes[end..].as_chunks::<8>().0.to_vec()
+    };
+    let before = names(&first);
+    assert_eq!(before.len(), 240);
+    assert!(
+        before.iter().all(|name| *name != [0; 8]),
+        "every frame has a name"
+    );
+    assert_eq!(before[45], before[119], "the title holds still");
+
+    std::fs::write(dir.join("scene.html"), title_page("ANOTHER NIGHT")).unwrap();
+    let (second, again) = render(id.clone(), "title").await;
+    assert_ne!(second.path, first.path);
+    let after = names(&second);
+    assert_eq!(before[..120], after[..120]);
+    assert!(before[120..]
+        .iter()
+        .zip(&after[120..])
+        .all(|(one, two)| one != two));
+    // What it makes with the first half taken is what drawing all of it makes.
+    let fresh = folder(&client, &other, "fresh");
+    std::fs::write(fresh.join("scene.html"), title_page("ANOTHER NIGHT")).unwrap();
+    placed(&client, &other, "fresh", seconds).await;
+    let (drawn, _) = render(other.clone(), "fresh").await;
+    let pictures = |media: &edit_core::Media| {
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i", &media.path, "-f", "framemd5", "-"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(pictures(&second), pictures(&drawn));
+    eprintln!("drawn whole in {whole:?}, with half of it the same in {again:?}");
+
+    // Its colour is a state its markup and styles don't say, so its names say nothing of it: caught by looking, and all
+    // of it is drawn.
+    let lying = |states: &str| {
+        let wide: String = (0..8)
+            .map(|n| format!("x-box:state(w{n}) {{ width: {}px }}\n", n * 80))
+            .collect();
+        format!(
+            r##"<!doctype html><html><head><style>
+body {{ margin: 0; background: #000 }}
+x-box {{ display: block; width: 640px; height: 360px; background: #cc0000 }}
+x-box:state(blue) {{ background: #0000cc }}
+{wide}</style></head><body><x-box></x-box><script>
+window.duration = 8;
+let states = null;
+customElements.define("x-box", class extends HTMLElement {{ constructor() {{ super(); states = this.attachInternals().states; }} }});
+window.ready = Promise.resolve();
+window.seek = (t) => {{ states.clear(); for (const one of {states}) states.add(one); }};
+</script></body></html>"##
+        )
+    };
+    // The middle of eight cells across, a second apart.
+    let across = |media: &edit_core::Media, second: u32| {
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                &second.to_string(),
+                "-i",
+                &media.path,
+                "-frames:v",
+                "1",
+            ])
+            .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        let pixels = out.stdout.as_chunks::<4>().0;
+        (0..8)
+            .map(|cell| pixels[180 * 640 + cell * 80 + 40])
+            .collect::<Vec<_>>()
+    };
+    let painted = project(&client, "Painted", 640, 360, false).await;
+    let lie = folder(&client, &painted, "lie");
+    std::fs::write(lie.join("scene.html"), lying("[]")).unwrap();
+    placed(&client, &painted, "lie", seconds).await;
+    let (red, _) = render(painted.clone(), "lie").await;
+    assert_eq!(names(&red)[0], names(&red)[239]);
+    assert!(across(&red, 3).iter().all(|cell| near(*cell, [204, 0, 0])));
+    std::fs::write(lie.join("scene.html"), lying(r#"["blue"]"#)).unwrap();
+    let (blue, _) = render(painted.clone(), "lie").await;
+    assert!(across(&blue, 3).iter().all(|cell| near(*cell, [0, 0, 204])));
+    std::fs::write(
+        lie.join("scene.html"),
+        lying(r#"["blue", "w" + Math.floor(t)]"#),
+    )
+    .unwrap();
+    let (sweeping, _) = render(painted.clone(), "lie").await;
+    for second in 1..8 {
+        let blue = across(&sweeping, second)
+            .iter()
+            .filter(|cell| near(**cell, [0, 0, 204]))
+            .count();
+        assert_eq!(blue, second as usize, "{second} s in");
+    }
+    server.stop().await;
+}

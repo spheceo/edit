@@ -24,8 +24,11 @@
 //! renders keep that lease until placement. Watchers can use an existing lease but never claim one.
 //!
 //! What's beneath an effect is made from the timeline first (effect_beneath.rs).
+//!
+//! A frame that's the one before it, and a stretch the effect's last render has, aren't drawn again (`prints`).
 
 mod chunks;
+pub mod prints;
 mod replace;
 mod turns;
 
@@ -51,6 +54,8 @@ pub const SETTLE: Duration = Duration::from_secs(6);
 const FAILED_FOR: Duration = Duration::from_secs(5 * 60);
 /// Alpha at most this bright (of 255) on every frame: nothing drawn.
 pub const CLEAR_ALPHA_LUMA: u32 = 18;
+/// In a render page's address: its pictures are named as they're drawn (`prints`).
+pub const NAMED: &str = "named";
 /// The profile prefix of the Chromes renders are drawn in.
 const PROFILE: &str = "edit-effect-render-";
 
@@ -1387,8 +1392,17 @@ fn in_browser(
         (WAITS, String::new())
     };
     let token = format!("{}-{}", crate::files::now_ms(), render.key);
+    // WebGL's pictures have no names, and one asked for again was wrong: all of it is drawn.
+    let dir = folder(&app.store, &render.project, &render.name)?;
+    let base = (!map && !render.replacing() && chunks::needs_no_card(&dir))
+        .then(|| prints::base(&app.effects, &app.store, &render.project, &dir, frame));
+    let named = if base.is_some() {
+        format!("&{NAMED}")
+    } else {
+        String::new()
+    };
     let url = format!(
-        "http://{}{}{ENTRY}?render={token}{patience}",
+        "http://{}{}{ENTRY}?render={token}{patience}{named}",
         look::page_host(app),
         app.effects.address_of(&render.project, &render.name)
     );
@@ -1437,6 +1451,7 @@ fn in_browser(
         count,
         waits,
         rate: rate_arg(app, &render.project),
+        base,
     }
     .run()
 }
@@ -1784,6 +1799,12 @@ fn prune(app: &App, project: &str, name: &str, kept: &Path) {
         return;
     };
     let prefix = format!("{name}-");
+    let kept_key = kept
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.strip_prefix(&prefix))
+        .unwrap_or_default()
+        .to_owned();
     let mut old = Vec::new();
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
@@ -1826,6 +1847,7 @@ fn prune(app: &App, project: &str, name: &str, kept: &Path) {
             let _ = std::fs::remove_file(path);
         }
     }
+    prints::prune(&renders_dir(app, project), &prefix, &kept_key);
 }
 
 /// What the agent is told of an effect's render (effects.ts `renderLine`): None while it isn't on the timeline.

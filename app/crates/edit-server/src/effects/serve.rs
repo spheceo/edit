@@ -204,8 +204,13 @@ pub fn own_source(host: &str, address: &str) -> String {
 
 /// The page with Edit's runtime and faces ahead of its own code (just after its doctype, if it has one).
 pub fn with_runtime(page: &str, more: &str) -> String {
+    with_scripts(page, more, "")
+}
+
+/// `with_runtime`, and `scripts` between it and the page's own code.
+fn with_scripts(page: &str, more: &str, scripts: &str) -> String {
     let ahead = format!(
-        "<style>\n{}{}\n</style>\n{RUNTIME}\n{WATCH}",
+        "<style>\n{}{}\n</style>\n{RUNTIME}\n{WATCH}{scripts}",
         FACES.as_str(),
         if more.is_empty() {
             String::new()
@@ -407,9 +412,16 @@ pub async fn file(
             std::borrow::Cow::Borrowed(page.as_str())
         };
         let faces = fonts::faces_of(&effects.fonts_for(&app.store, project));
+        // A render's own page names what it draws.
+        let prints =
+            if joined == super::ENTRY && query.split('&').any(|one| one == super::render::NAMED) {
+                super::render::prints::script(effects, &dir)
+            } else {
+                String::new()
+            };
         let response = (
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            with_runtime(&page, &faces),
+            with_scripts(&page, &faces, &prints),
         )
             .into_response();
         let mut response = with_headers(response, &csp, false);

@@ -43,35 +43,54 @@ pub fn frames(
     mut landed: impl FnMut(Drawn, PathBuf),
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("its frames' folder: {error}"))?;
+    let mut last: Option<Drawn> = None;
     for &index in indexes {
         if stop() {
             return Err("cancelled".to_owned());
         }
         let time = index as f64 / fps;
         let began = Instant::now();
-        super::seek(page, time, waits)?;
+        let said = super::sought(page, time, waits)?;
         let sought = Instant::now();
+        let ms = |from: Instant, to: Instant| {
+            (to.duration_since(from).as_secs_f64() * 10_000.0).round() / 10.0
+        };
+        let path = dir.join(frame_name(index));
+        // It holds still: the picture before it is this one's too (effect_prints.html).
+        if let Some(before) =
+            last.filter(|_| said.get("same") == Some(&serde_json::Value::Bool(true)))
+        {
+            let from = dir.join(frame_name(before.index));
+            std::fs::hard_link(&from, &path)
+                .or_else(|_| std::fs::copy(&from, &path).map(|_| ()))
+                .map_err(|error| format!("writing a frame: {error}"))?;
+            let drawn = Drawn {
+                index,
+                seek_ms: ms(began, sought),
+                shot_ms: 0.0,
+                write_ms: ms(sought, Instant::now()),
+                ..before
+            };
+            last = Some(drawn);
+            landed(drawn, path);
+            continue;
+        }
         let png = page
             .shot(width, height, 1.0, std::time::Duration::from_secs(60))
             .map_err(|_| format!("{} drew nothing at {time:.2} s", page.engine()))?;
         let shot = Instant::now();
-        let path = dir.join(frame_name(index));
         crate::files::write_atomic(&path, &png)
             .map_err(|error| format!("writing a frame: {error}"))?;
-        let ms = |from: Instant, to: Instant| {
-            (to.duration_since(from).as_secs_f64() * 10_000.0).round() / 10.0
+        let drawn = Drawn {
+            index,
+            bytes: png.len() as u64,
+            alpha: png_has_alpha(&png),
+            seek_ms: ms(began, sought),
+            shot_ms: ms(sought, shot),
+            write_ms: ms(shot, Instant::now()),
         };
-        landed(
-            Drawn {
-                index,
-                bytes: png.len() as u64,
-                alpha: png_has_alpha(&png),
-                seek_ms: ms(began, sought),
-                shot_ms: ms(sought, shot),
-                write_ms: ms(shot, Instant::now()),
-            },
-            path,
-        );
+        last = Some(drawn);
+        landed(drawn, path);
     }
     Ok(())
 }

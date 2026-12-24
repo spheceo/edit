@@ -1,0 +1,549 @@
+<script>
+// What a page draws, named: every seek(t) of a render says a short name of the picture it left (`print`), the same name
+// only when what was drawn is the same, and whether it's the one before it (`same`). render/prints.rs: a frame that's
+// named like one drawn already, earlier in this render or in the effect's last one, isn't drawn again. Only a render's
+// own page gets this, never a look or the viewer; it's outside RENDERER, as it changes no picture.
+//
+// A picture is what the page's elements say (their markup and styles) and what was drawn on its canvases. A canvas is
+// named by everything painted on it since it was last wholly cleared or painted over, in order, each with all it was
+// given and drawn under: numbers and words as they are, another canvas by its own name, a picture by its file's contents
+// (`FILES`, from the server), a video by its file and moment. Anything this doesn't know how to name (WebGL, a blob, a shadow root, a
+// scrolled box, an animation) is given a name of its own, never the same twice: that frame is simply drawn.
+(() => {
+  const FILES = /*FILES*/ {};
+  /** Those that move by themselves (a GIF), named by nothing. */
+  const MOVING = /*MOVING*/ [];
+  const own = Symbol("name");
+  const cache = new Map();
+  let once = 0;
+  const salt = crypto.getRandomValues(new Uint32Array(2));
+
+  // Two 32-bit lanes, mixed as MurmurHash3 mixes: about 64 bits a name.
+  class Name {
+    constructor() {
+      this.a = 0x9e3779b9 | 0;
+      this.b = 0x85ebca6b | 0;
+    }
+    word(value) {
+      let k = Math.imul(value, 0xcc9e2d51);
+      k = Math.imul((k << 15) | (k >>> 17), 0x1b873593);
+      this.a ^= k;
+      this.a = (Math.imul((this.a << 13) | (this.a >>> 19), 5) + 0xe6546b64) | 0;
+      k = Math.imul(value ^ this.a, 0x239b961b);
+      k = Math.imul((k << 16) | (k >>> 16), 0xab0e9789);
+      this.b ^= k;
+      this.b = (Math.imul((this.b << 17) | (this.b >>> 15), 5) + 0x561ccd1b) | 0;
+      return this;
+    }
+    add(other) {
+      return this.word(other.a).word(other.b);
+    }
+    set(other) {
+      this.a = other.a;
+      this.b = other.b;
+      return this;
+    }
+    text() {
+      return (this.a >>> 0).toString(16).padStart(8, "0") + (this.b >>> 0).toString(16).padStart(8, "0");
+    }
+  }
+
+  const float = new Float64Array(1);
+  const bits = new Int32Array(float.buffer);
+  const number = (name, value) => {
+    float[0] = value;
+    name.word(bits[0]).word(bits[1]);
+  };
+  const lettered = (value) => {
+    const name = new Name();
+    name.word(value.length);
+    for (let i = 0; i < value.length; i += 2) name.word(value.charCodeAt(i) | (value.charCodeAt(i + 1) << 16));
+    return name;
+  };
+  const words = (name, value) => {
+    if (value.length > 200) return name.add(lettered(value));
+    let known = cache.get(value);
+    if (!known) {
+      if (cache.size > 20000) cache.clear();
+      cache.set(value, (known = lettered(value)));
+    }
+    return name.add(known);
+  };
+  /** A name nothing else has. */
+  const unlike = (name) => name.word(salt[0]).word(salt[1]).word((once += 1));
+
+  /** A file of the effect's folder by what's in it, so the same picture under a new page is the same. */
+  const file = (name, src) => {
+    if (!src) return name.word(1);
+    if (src.startsWith("data:")) return words(name, src);
+    let path = null;
+    try {
+      const url = new URL(src, document.baseURI);
+      const base = new URL(".", location.href);
+      if (url.origin === base.origin && url.pathname.startsWith(base.pathname)) path = decodeURIComponent(url.pathname.slice(base.pathname.length));
+    } catch {}
+    const known = path !== null && Object.hasOwn(FILES, path) ? FILES[path] : null;
+    return known ? words(name, known) : unlike(name);
+  };
+
+  const surfaces = new WeakMap();
+  const fresh = (surface, canvas) => {
+    const name = new Name().word(canvas.width).word(canvas.height);
+    return surface.options ? name.add(surface.options) : name;
+  };
+  /** A canvas as it starts, and as setting its size leaves it. */
+  const anew = (surface, canvas) => Object.assign(surface, { name: fresh(surface, canvas), saved: [], set: new Map(), groups: [], at: null, clip: null, path: new Name() });
+  const surfaceOf = (canvas) => {
+    let known = surfaces.get(canvas);
+    if (!known) surfaces.set(canvas, (known = anew({ options: null }, canvas)));
+    return known;
+  };
+
+  const { Path2D: OwnPath, CanvasGradient, CanvasPattern, ImageBitmap, ImageData, OffscreenCanvas } = window;
+  const is = (value, kind) => typeof kind === "function" && value instanceof kind;
+  const picture = (name, value) => {
+    if (is(value, HTMLCanvasElement) || is(value, OffscreenCanvas)) {
+      const surface = surfaceOf(value);
+      return name.word(2).word(value.width).word(value.height).add(surface.name);
+    }
+    if (is(value, HTMLImageElement)) return file(name.word(3).word(value.complete ? value.naturalWidth : -1).word(value.naturalHeight), value.currentSrc || value.src);
+    if (is(value, HTMLVideoElement)) {
+      if (value.seeking || !value.paused || value.readyState < 2) return unlike(name);
+      number(name.word(4).word(value.videoWidth).word(value.videoHeight), value.currentTime);
+      return file(name, value.currentSrc);
+    }
+    if (value[own]) return name.word(5).add(value[own]);
+    return null;
+  };
+  const buffer = (name, value) => {
+    const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    name.word(bytes.length);
+    const whole = bytes.byteOffset % 4 === 0 ? bytes.length >> 2 : 0;
+    const four = new Int32Array(bytes.buffer, whole ? bytes.byteOffset : 0, whole);
+    for (let i = 0; i < whole; i += 1) name.word(four[i]);
+    for (let i = whole * 4; i < bytes.length; i += 1) name.word(bytes[i]);
+    return name;
+  };
+  const given = (name, value, deep = 0) => {
+    switch (typeof value) {
+      case "number":
+        return number(name.word(10), value);
+      case "string":
+        return words(name.word(11), value);
+      case "boolean":
+        return name.word(value ? 12 : 13);
+      case "undefined":
+        return name.word(14);
+      case "object":
+        break;
+      default:
+        return unlike(name);
+    }
+    if (value === null) return name.word(15);
+    if (picture(name, value)) return name;
+    if (is(value, ImageData)) return buffer(name.word(16).word(value.width), value.data);
+    if (ArrayBuffer.isView(value)) return buffer(name.word(17), value);
+    if (is(value, DOMMatrixReadOnly)) return buffer(name.word(18), value.toFloat64Array());
+    if (is(value, DOMPointReadOnly)) return given(name, [value.x, value.y, value.z, value.w]);
+    if (deep > 3) return unlike(name);
+    if (Array.isArray(value)) {
+      name.word(19).word(value.length);
+      for (const one of value) given(name, one, deep + 1);
+      return name;
+    }
+    const kind = Object.getPrototypeOf(value);
+    if (kind !== Object.prototype && kind !== null) return unlike(name);
+    name.word(20);
+    for (const key of Object.keys(value)) given(words(name, key), value[key], deep + 1);
+    return name;
+  };
+
+  // The elements: their markup and styles, read again only once something in them has changed.
+  const seen = new MutationObserver(() => {
+    stale = true;
+  });
+  let stale = true;
+  let loose = false;
+  let elements = new Name();
+  /** Whether the elements show words, so a font still loading changes them (a canvas's words say it themselves). */
+  let wordy = true;
+  let untold = "";
+  const read = new WeakMap();
+  /** Every rule of the page's styles, and the fonts they and its code bring in. */
+  const rules = () => {
+    let text = "";
+    let faces = "";
+    for (const sheet of [...document.styleSheets, ...(document.adoptedStyleSheets || [])]) {
+      if (sheet.disabled) continue;
+      let known = loose ? null : read.get(sheet);
+      if (!known) {
+        known = { text: "", faces: "" };
+        for (const rule of sheet.cssRules) known[rule instanceof CSSFontFaceRule ? "faces" : "text"] += rule.cssText;
+        read.set(sheet, known);
+      }
+      text += known.text;
+      faces += known.faces;
+    }
+    return { text, faces };
+  };
+  const brought = new Name();
+  let faced = { from: null, name: new Name() };
+  const faces = () => {
+    const from = rules().faces;
+    if (from !== faced.from) faced = { from, name: lettered(from) };
+    return new Name().add(faced.name).add(brought);
+  };
+  const markup = (node) => (node.localName === "script" ? "" : node.outerHTML);
+  const drawnBy = () => {
+    if (seen.takeRecords().length) stale = true;
+    if (!stale && !loose) return elements;
+    const root = document.documentElement;
+    const name = faces();
+    let { text } = rules();
+    for (const one of [root, document.body]) for (const { name: key, value } of one ? one.attributes : []) text += `${key}=${value};`;
+    for (const node of document.body ? document.body.childNodes : []) text += node.nodeType === 1 ? markup(node) : node.nodeType === 3 ? node.data : "";
+    name.add(lettered(text));
+    const said = [...(document.body ? document.body.childNodes : [])].some((node) => node.localName !== "script" && node.localName !== "style" && node.nodeType !== 8 && /\S/.test(node.textContent));
+    wordy = said || /content\s*:|<(li|summary)\b/i.test(text);
+    // A picture a style or an element loads: by the contents of every file there is.
+    if (/url\(|\bsrc|\bhref|poster/i.test(text)) for (const path of Object.keys(FILES).sort()) words(words(name, path), FILES[path]);
+    if (document.querySelector("iframe, object, embed, input, textarea, select, dialog, [popover], animate, animateTransform, animateMotion, set") || MOVING.some((path) => text.includes(path))) unlike(name);
+    stale = false;
+    elements = name;
+    return elements;
+  };
+  const wrap = (kind, key, before, reading = false) => {
+    const found = kind && Object.getOwnPropertyDescriptor(kind.prototype, key);
+    if (!found) return;
+    const around = (does) =>
+      does &&
+      function (...args) {
+        before(this, args);
+        return does.apply(this, args);
+      };
+    Object.defineProperty(kind.prototype, key, typeof found.value === "function" ? { ...found, value: around(found.value) } : { ...found, set: around(found.set), get: reading ? around(found.get) : found.get });
+  };
+  const says = (why) => () => {
+    untold = untold || why;
+  };
+  // A rule's style may be set through what was got here at any time after, so styles are read every frame from then on.
+  for (const kind of [window.CSSStyleRule, window.CSSKeyframeRule, window.CSSFontFaceRule]) for (const key of ["style", "styleMap"]) wrap(kind, key, () => (loose = true), true);
+  for (const key of ["insertRule", "deleteRule", "replaceSync", "replace", "addRule", "removeRule"]) wrap(window.CSSStyleSheet, key, () => (loose = true));
+  wrap(window.CSSGroupingRule, "insertRule", () => (loose = true));
+  wrap(window.StyleSheet, "disabled", () => (loose = true));
+  wrap(Document, "adoptedStyleSheets", () => (loose = true));
+  wrap(Element, "attachShadow", says("a shadow root"));
+  wrap(HTMLCanvasElement, "transferControlToOffscreen", says("a canvas of a worker's"));
+  for (const key of ["scrollTop", "scrollLeft", "scroll", "scrollTo", "scrollBy", "scrollIntoView"]) wrap(Element, key, says("a scrolled box"));
+  for (const key of ["scroll", "scrollTo", "scrollBy"]) {
+    const does = window[key];
+    window[key] = (...args) => {
+      untold = untold || "a scrolled page";
+      return does.apply(window, args);
+    };
+  }
+  if (window.FontFace)
+    window.FontFace = new Proxy(window.FontFace, {
+      construct(kind, args) {
+        for (const arg of args) given(brought, is(arg, ArrayBuffer) ? new Uint8Array(arg) : arg);
+        return new kind(...args);
+      },
+    });
+
+  // The canvases: each thing painted, with the settings, place and clip it was painted under and nothing set but unused.
+  const FILL = ["fillStyle"];
+  const STROKE = ["strokeStyle", "lineWidth", "lineCap", "lineJoin", "miterLimit", "lineDashOffset", "lineDash"];
+  const TEXT = ["font", "textAlign", "textBaseline", "direction", "letterSpacing", "wordSpacing", "fontKerning", "fontStretch", "fontVariantCaps", "textRendering", "lang"];
+  const groupOf = (key) => (FILL.includes(key) ? 1 : STROKE.includes(key) ? 2 : TEXT.includes(key) ? 3 : 0);
+  /** Which settings each paint goes by (0 is what everything goes by). */
+  const PAINTS = { fill: [0, 1], fillRect: [0, 1], fillText: [0, 1, 3], stroke: [0, 2], strokeRect: [0, 2], strokeText: [0, 2, 3], drawImage: [0], clearRect: [], putImageData: null };
+  const PATH = new Set(["moveTo", "lineTo", "arc", "arcTo", "ellipse", "rect", "roundRect", "bezierCurveTo", "quadraticCurveTo", "closePath"]);
+  const MOVES = new Set(["setTransform", "resetTransform", "transform", "translate", "rotate", "scale"]);
+  const READS = new Set(["measureText", "getImageData", "createImageData", "isPointInPath", "isPointInStroke", "getTransform", "getLineDash", "getContextAttributes", "isContextLost", "constructor"]);
+
+  const install = (kind) => {
+    if (!kind) return;
+    const every = Object.getOwnPropertyDescriptors(kind.prototype);
+    const transform = every.getTransform.value;
+    const dash = every.getLineDash.value;
+
+    /** The settings of one group as they are now, read again only once one of them was set. */
+    const settings = (surface, group) => {
+      if (!surface.groups[group]) {
+        const name = new Name().word(group);
+        for (const [key, value] of surface.set) {
+          if (groupOf(key) !== group) continue;
+          given(words(name, key), value);
+        }
+        // A gradient or a pattern can change after it was set: read at every paint.
+        const style = group === 1 ? surface.set.get("fillStyle") : group === 2 ? surface.set.get("strokeStyle") : null;
+        if (style !== null && typeof style === "object") return name;
+        surface.groups[group] = name;
+      }
+      return surface.groups[group];
+    };
+    const place = (surface, context) => {
+      if (!surface.at) {
+        const m = transform.call(context);
+        surface.at = new Name();
+        if (m.is2D) for (const one of [m.a, m.b, m.c, m.d, m.e, m.f]) number(surface.at, one);
+        else buffer(surface.at, m.toFloat64Array());
+      }
+      return surface.at;
+    };
+    /** Whether a rectangle covers the whole canvas as it's drawn now. */
+    const covers = (context, x, y, width, height) => {
+      const m = transform.call(context);
+      if (!m.is2D || m.b !== 0 || m.c !== 0) return false;
+      const [x1, x2] = [m.a * x + m.e, m.a * (x + width) + m.e];
+      const [y1, y2] = [m.d * y + m.f, m.d * (y + height) + m.f];
+      const { width: w, height: h } = context.canvas;
+      return Math.min(x1, x2) <= 0 && Math.max(x1, x2) >= w && Math.min(y1, y2) <= 0 && Math.max(y1, y2) >= h;
+    };
+    const plain = (context) => context.globalCompositeOperation === "source-over";
+    /** Painted all over in one solid colour: nothing before it shows. */
+    const solid = (context) =>
+      context.globalAlpha === 1 && plain(context) && (context.filter ?? "none") === "none" && typeof context.fillStyle === "string" && /^#[0-9a-f]{6}$/.test(context.fillStyle);
+
+    const paint = (surface, context, key, id, args) => {
+      const groups = PAINTS[key];
+      const letters = key === "fillText" || key === "strokeText";
+      // Nothing lands: words not typed yet, a layer all the way faded.
+      if (letters && String(args[0]).trim() === "") return;
+      if (groups && groups.length && context.globalAlpha === 0 && plain(context)) return;
+      if (!surface.clip && (key === "clearRect" || (key === "fillRect" && solid(context))) && covers(context, ...args.map(Number))) {
+        surface.name = fresh(surface, context.canvas);
+        if (key === "clearRect") return;
+        words(surface.name.word(id), context.fillStyle);
+        return;
+      }
+      const name = surface.name.word(id).word(args.length);
+      for (const arg of args) given(name, arg);
+      if (!groups) return;
+      for (const group of groups) name.add(settings(surface, group));
+      name.add(place(surface, context));
+      if (surface.clip) name.add(surface.clip);
+      if ((key === "fill" || key === "stroke") && !is(args[0], OwnPath)) name.add(surface.path);
+      const filter = surface.set.get("filter");
+      if (filter && groups.length) {
+        if (/url\(/i.test(filter)) name.add(drawnBy());
+        if (/\de[mx]|ch\b/i.test(filter)) name.add(settings(surface, 3));
+      }
+      if (letters) {
+        let has = false;
+        try {
+          has = document.fonts.check(context.font, String(args[0]));
+        } catch {}
+        name.word(has ? 21 : 22).add(faces());
+      }
+    };
+
+    for (const [key, one] of Object.entries(every)) {
+      const id = lettered(key).a;
+      if (one.get && one.set) {
+        Object.defineProperty(kind.prototype, key, {
+          ...one,
+          set(value) {
+            one.set.call(this, value);
+            const surface = surfaceOf(this.canvas);
+            const now = one.get.call(this);
+            if (surface.set.get(key) === now) return;
+            surface.set.set(key, now);
+            surface.groups[groupOf(key)] = null;
+          },
+        });
+        continue;
+      }
+      if (typeof one.value !== "function" || READS.has(key)) continue;
+      const does = one.value;
+      let around;
+      if (key.startsWith("create"))
+        around = function (...args) {
+          const made = does.apply(this, args);
+          if (made) {
+            made[own] = new Name().word(id);
+            for (const arg of args) given(made[own], arg);
+          }
+          return made;
+        };
+      else if (Object.hasOwn(PAINTS, key))
+        around = function (...args) {
+          paint(surfaceOf(this.canvas), this, key, id, args);
+          return does.apply(this, args);
+        };
+      else if (PATH.has(key))
+        around = function (...args) {
+          const surface = surfaceOf(this.canvas);
+          surface.path.word(id).word(args.length);
+          for (const arg of args) given(surface.path, arg);
+          surface.path.add(place(surface, this));
+          return does.apply(this, args);
+        };
+      else if (MOVES.has(key))
+        around = function (...args) {
+          surfaceOf(this.canvas).at = null;
+          return does.apply(this, args);
+        };
+      else if (key === "beginPath")
+        around = function () {
+          surfaceOf(this.canvas).path = new Name();
+          return does.call(this);
+        };
+      else if (key === "setLineDash")
+        around = function (...args) {
+          const result = does.apply(this, args);
+          const surface = surfaceOf(this.canvas);
+          surface.set.set("lineDash", dash.call(this));
+          surface.groups[2] = null;
+          return result;
+        };
+      else if (key === "clip")
+        around = function (...args) {
+          const surface = surfaceOf(this.canvas);
+          const name = new Name().add(place(surface, this));
+          if (surface.clip) name.add(surface.clip);
+          for (const arg of args) given(name, arg);
+          if (!is(args[0], OwnPath)) name.add(surface.path);
+          surface.clip = name;
+          return does.apply(this, args);
+        };
+      else if (key === "save")
+        around = function () {
+          const surface = surfaceOf(this.canvas);
+          surface.saved.push({ set: new Map(surface.set), groups: [...surface.groups], clip: surface.clip });
+          return does.call(this);
+        };
+      else if (key === "restore")
+        around = function () {
+          const surface = surfaceOf(this.canvas);
+          Object.assign(surface, surface.saved.pop(), { at: null });
+          return does.call(this);
+        };
+      else if (key === "reset")
+        around = function () {
+          const result = does.call(this);
+          anew(surfaceOf(this.canvas), this.canvas);
+          return result;
+        };
+      // One this doesn't know: the canvas is never named again.
+      else
+        around = function (...args) {
+          untold = untold || key;
+          return does.apply(this, args);
+        };
+      Object.defineProperty(kind.prototype, key, { ...one, value: around });
+    }
+  };
+  install(window.CanvasRenderingContext2D);
+  install(window.OffscreenCanvasRenderingContext2D);
+
+  for (const kind of [HTMLCanvasElement, OffscreenCanvas]) {
+    if (!kind) continue;
+    const getContext = kind.prototype.getContext;
+    kind.prototype.getContext = function (type, ...rest) {
+      const surface = surfaceOf(this);
+      if (type !== "2d") {
+        untold = untold || String(type);
+      } else if (!surface.options) {
+        surface.options = given(new Name(), rest);
+        surface.name.add(surface.options);
+      }
+      return getContext.call(this, type, ...rest);
+    };
+    for (const side of ["width", "height"]) {
+      const one = Object.getOwnPropertyDescriptor(kind.prototype, side);
+      Object.defineProperty(kind.prototype, side, {
+        ...one,
+        set(value) {
+          one.set.call(this, value);
+          const surface = surfaceOf(this);
+          anew(surface, this);
+        },
+      });
+    }
+  }
+
+  const named = (kind) => {
+    if (!kind) return;
+    for (const [key, one] of Object.entries(Object.getOwnPropertyDescriptors(kind.prototype))) {
+      if (typeof one.value !== "function" || key === "constructor") continue;
+      const id = lettered(key).a;
+      Object.defineProperty(kind.prototype, key, {
+        ...one,
+        value(...args) {
+          const name = (this[own] = this[own] || new Name());
+          name.word(id);
+          for (const arg of args) given(name, arg);
+          return one.value.apply(this, args);
+        },
+      });
+    }
+  };
+  for (const kind of [OwnPath, CanvasGradient, CanvasPattern]) named(kind);
+  if (OwnPath)
+    window.Path2D = new Proxy(OwnPath, {
+      construct(kind, args) {
+        const made = new kind(...args);
+        made[own] = new Name().word(30);
+        for (const arg of args) given(made[own], arg);
+        return made;
+      },
+    });
+  if (window.createImageBitmap) {
+    const make = window.createImageBitmap;
+    window.createImageBitmap = async (from, ...rest) => {
+      const name = new Name().word(31);
+      if (!from || !(picture(name, from) || is(from, ImageData))) unlike(name);
+      else if (is(from, ImageData)) given(name, from);
+      for (const one of rest) given(name, one);
+      const made = await make.call(window, from, ...rest);
+      made[own] = name;
+      return made;
+    };
+  }
+
+  seen.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  document.fonts.addEventListener("loadingdone", () => (stale = true));
+
+  /** The picture's name now, or null when it can't be named. */
+  const print = () => {
+    if (untold || document.getAnimations().length) return null;
+    const name = new Name().add(drawnBy()).word(!wordy || document.fonts.status === "loaded" ? 1 : 2);
+    for (const canvas of document.getElementsByTagName("canvas")) name.word(canvas.width).word(canvas.height).add(surfaceOf(canvas).name);
+    for (const video of document.getElementsByTagName("video")) picture(name, video);
+    for (const image of document.images) name.word(image.complete ? image.naturalWidth : -1);
+    return name.text();
+  };
+
+  // Said with each seek, whichever browser's helper asked for it, and kept until the render asks for them all.
+  const seek = window.__edit.seek;
+  let last = null;
+  let kept = [];
+  const said = (t, answer) => {
+    let name = null;
+    if (answer && !answer.error && !off) name = print();
+    const same = name !== null && name === last;
+    last = name;
+    kept.push([t, name]);
+    return name === null ? answer : { ...answer, print: name, same };
+  };
+  let off = false;
+  window.__edit.seek = (t) => {
+    const drawn = seek(t);
+    return drawn && typeof drawn.then === "function" ? drawn.then((answer) => said(t, answer)) : said(t, drawn);
+  };
+  window.__editPrints = {
+    /** Every frame sought since last asked, with its name. */
+    take() {
+      const all = kept;
+      kept = [];
+      return all;
+    },
+    /** No more names: each frame is drawn. */
+    stop() {
+      off = true;
+    },
+    why: () => untold,
+  };
+})();
+</script>

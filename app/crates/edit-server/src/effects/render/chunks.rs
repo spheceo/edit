@@ -1,10 +1,12 @@
 //! Browser render checkpoints. Only complete, independently decodable MP4s
-//! survive a turn. A fresh page seeks to the next absolute project frame.
+//! survive a turn. A fresh page seeks to the next absolute project frame. One whose pictures are all ones drawn before
+//! is taken from there instead (`prints`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::prints::{self, Drawn, Known, Print, Record};
 use super::{turns::Ticket, video_rate, Frame, Page, Running};
 use crate::browser::{capture, Waits};
 use crate::App;
@@ -74,6 +76,30 @@ impl Pieces {
         self.dir.join(format!("chunk-{index:05}.mp4"))
     }
 
+    /// Its frames' names, once it's whole.
+    fn names(&self, index: u64) -> PathBuf {
+        self.dir.join(format!("chunk-{index:05}.prints"))
+    }
+
+    /// Says it was taken from a stretch drawn before, not drawn.
+    fn taken(&self, index: u64) -> PathBuf {
+        self.dir.join(format!("chunk-{index:05}.taken"))
+    }
+
+    /// Every chunk that was taken goes, to be drawn: whether there was one.
+    fn drop_taken(&self) -> bool {
+        let mut any = false;
+        for index in 0..self.count() {
+            if self.taken(index).exists() {
+                any = true;
+                let _ = std::fs::remove_file(self.path(index));
+                let _ = std::fs::remove_file(self.names(index));
+                let _ = std::fs::remove_file(self.taken(index));
+            }
+        }
+        any
+    }
+
     fn count(&self) -> u64 {
         self.frames.div_ceil(self.per)
     }
@@ -132,7 +158,7 @@ impl Pieces {
     }
 }
 
-fn complete(path: &Path, frames: u64) -> bool {
+pub(super) fn complete(path: &Path, frames: u64) -> bool {
     path.is_file()
         && edit_engine::probe::info(path).is_ok_and(|info| {
             info.selected("v:0")
@@ -152,6 +178,18 @@ pub(super) struct Capture<'a> {
     pub count: u64,
     pub waits: Waits,
     pub rate: String,
+    /// What its pictures are drawn with besides its page, when they can be named (`prints::base`).
+    pub base: Option<String>,
+}
+
+/// Why a chunk that was taken from a stretch drawn before can't stand.
+enum Taken {
+    /// It's in, whole.
+    Whole,
+    /// Nothing drawn before is it.
+    Nowhere,
+    /// Its picture isn't the page's: no name of this version is taken at its word again.
+    Wrong(String),
 }
 
 pub(super) enum Outcome {
@@ -183,16 +221,16 @@ impl Capture<'_> {
             std::fs::write(&fallback, []).map_err(|e| e.to_string())?;
             "x264"
         };
-        let variant = format!(
-            "{}-{encoder}-{}-{per}",
+        let kind = format!(
+            "{}-{encoder}",
             if self.page.webkit().is_some() {
                 "webkit"
             } else {
                 "chrome"
             },
-            self.count
         );
-        let result = self.draw(&root, &variant, per, hardware.as_deref());
+        let variant = format!("{kind}-{}-{per}", self.count);
+        let result = self.draw(&root, &variant, &kind, per, hardware.as_deref());
         match result {
             Ok(Outcome::Ready) => {
                 let _ = std::fs::remove_dir_all(&root);
@@ -218,11 +256,26 @@ impl Capture<'_> {
         &self,
         root: &Path,
         variant: &str,
+        kind: &str,
         per: u64,
         hardware: Option<&[String]>,
     ) -> Result<Outcome, String> {
         let marker = root.join("stacked");
         let mut stacked = marker.exists();
+        // Names stop being believed for the whole of this version once one was wrong, across turns too.
+        let doubted = root.join("doubted");
+        let mut base = self.base.as_deref().filter(|_| !doubted.exists());
+        if base.is_none() {
+            self.unnamed();
+        }
+        if let (false, Some(base)) = (stacked, base) {
+            let app = self.app;
+            if prints::was_stacked(app, &self.render.project, &self.render.name, base, kind) {
+                std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+                std::fs::write(&marker, []).map_err(|e| e.to_string())?;
+                stacked = true;
+            }
+        }
         'format: loop {
             let dir = root.join(format!(
                 "{variant}-{}",
@@ -234,6 +287,37 @@ impl Capture<'_> {
                 per,
                 frames: self.count,
             };
+            let mut record = Record {
+                base: base.unwrap_or_default().to_owned(),
+                kind: kind.to_owned(),
+                stacked,
+                gop: video_rate(self.frame, stacked).1,
+                prints: Vec::new(),
+            };
+            let mut known = Known::default();
+            if base.is_some() {
+                let render = self.render;
+                for one in prints::earlier(self.app, &render.project, &render.name, &record) {
+                    known.add(one);
+                }
+            }
+            let mut doubt = |why: &str| -> Result<(), String> {
+                crate::diag::warn(
+                    "effects",
+                    &format!(
+                        "{}: {}'s pictures aren't what their names say ({why}): all of it is drawn",
+                        self.render.project, self.render.name
+                    ),
+                );
+                std::fs::write(&doubted, []).map_err(|e| e.to_string())?;
+                pieces.drop_taken();
+                base = None;
+                self.unnamed();
+                Ok(())
+            };
+            // The first chunk's encoder setup, which all share or don't join.
+            let mut setup: Option<Vec<u8>> = None;
+            let mut taken = 0;
             let mut index = 0;
             while index < pieces.count() {
                 if self.render.cancelled() {
@@ -241,7 +325,24 @@ impl Capture<'_> {
                 }
                 let range = pieces.range(index);
                 self.render.drawn.store(range.start, Ordering::Release);
-                if !pieces.kept(index) {
+                let there = pieces.kept(index);
+                let took = if there || record.base.is_empty() {
+                    Taken::Nowhere
+                } else {
+                    self.render.hold("");
+                    self.take(&pieces, index, &known, stacked)?
+                };
+                if let Taken::Wrong(why) = &took {
+                    doubt(why)?;
+                    continue 'format;
+                }
+                if matches!(took, Taken::Whole) {
+                    taken += range.end - range.start;
+                    self.render.drawn.store(range.end, Ordering::Release);
+                    if index + 1 < pieces.count() && self.turn.should_yield(self.app) {
+                        return Ok(Outcome::Yield);
+                    }
+                } else if !there {
                     let mut play = super::turns::PlayFirst::default();
                     while play.waiting(self.app, self.render) {
                         if self.render.cancelled() {
@@ -265,6 +366,7 @@ impl Capture<'_> {
                     let _ = std::fs::remove_file(&partial);
                     let indexes: Vec<_> = range.clone().collect();
                     let began = std::time::Instant::now();
+                    self.render.began.get_or_init(|| (began, range.start));
                     let restack = self.piece(&indexes, &partial, stacked, hardware)?;
                     if self.render.cancelled() {
                         return Err("cancelled".into());
@@ -283,6 +385,14 @@ impl Capture<'_> {
                     if !complete(&partial, range.end - range.start) {
                         return Err("ffmpeg: a render chunk is incomplete".into());
                     }
+                    let names = self.names(&indexes);
+                    let wrong = self.held_wrong(&partial, &names, range.start, stacked)?;
+                    if let Some(why) = wrong {
+                        let _ = std::fs::remove_file(&partial);
+                        doubt(&why)?;
+                        continue 'format;
+                    }
+                    let _ = prints::keep(&pieces.names(index), &names);
                     std::fs::rename(partial, pieces.path(index)).map_err(|e| e.to_string())?;
                     {
                         let mut drawing = self.render.limit.lock();
@@ -302,7 +412,33 @@ impl Capture<'_> {
                     }
                 }
                 self.render.drawn.store(range.end, Ordering::Release);
+                if !record.base.is_empty() {
+                    let now = edit_engine::probe::picture_setup(&pieces.path(index))?;
+                    if setup.is_some() && setup != now && pieces.drop_taken() {
+                        doubt("they were encoded another way")?;
+                        continue 'format;
+                    }
+                    setup = setup.or(now);
+                }
+                let frames = usize::try_from(range.end - range.start).unwrap_or(0);
+                let mut names = prints::kept(&pieces.names(index)).unwrap_or_default();
+                names.resize(frames, 0);
+                record.prints.extend(&names);
+                known.add(Drawn {
+                    video: pieces.path(index),
+                    prints: names,
+                    gop: per,
+                });
                 index += 1;
+            }
+            if taken > 0 {
+                crate::diag::info(
+                    "effects",
+                    &format!(
+                        "{}: {}: {taken} of its {} frames were drawn before",
+                        self.render.project, self.render.name, self.count
+                    ),
+                );
             }
             let joining = std::time::Instant::now();
             if let Err(error) = pieces.join(self.out) {
@@ -313,8 +449,165 @@ impl Capture<'_> {
                 return Err(error);
             }
             self.render.limit.lock().spent += joining.elapsed();
+            if record.prints.iter().any(|print| *print != 0) {
+                if let Err(error) = record.write(&self.out.with_extension("prints")) {
+                    crate::diag::warn(
+                        "effects",
+                        &format!("its frames' names weren't kept: {error}"),
+                    );
+                }
+            }
             return Ok(Outcome::Ready);
         }
+    }
+
+    /// The page names no more of its pictures.
+    fn unnamed(&self) {
+        let _ = self
+            .page
+            .evaluate("window.__editPrints?.stop()", Duration::from_secs(10));
+    }
+
+    /// Frame `index` drawn in the page, not shot: its name.
+    fn name_at(&self, index: u64) -> Result<Print, String> {
+        let said = crate::browser::sought(self.page, index as f64 / self.frame.fps, self.waits)?;
+        Ok(said.get("print").and_then(name_of).unwrap_or(0))
+    }
+
+    /// The names of `indexes`, just drawn in this order by whatever draws here.
+    fn names(&self, indexes: &[u64]) -> Vec<Print> {
+        let mut names = vec![0; indexes.len()];
+        if self.base.is_none() {
+            return names;
+        }
+        let said = self
+            .page
+            .evaluate("window.__editPrints?.take() ?? []", Duration::from_secs(30))
+            .unwrap_or_default();
+        for one in said.as_array().into_iter().flatten() {
+            let (Some(time), Some(name)) = (
+                one.get(0).and_then(serde_json::Value::as_f64),
+                one.get(1).and_then(name_of),
+            ) else {
+                continue;
+            };
+            let index = (time * self.frame.fps).round() as u64;
+            if let Ok(at) = indexes.binary_search(&index) {
+                if let Some(slot) = names.get_mut(at) {
+                    *slot = name;
+                }
+            }
+        }
+        names
+    }
+
+    /// What frame `index` of the page looks like now, against frame `at` of `video`: why they differ, if they do.
+    fn differs(
+        &self,
+        video: &Path,
+        at: u64,
+        index: u64,
+        stacked: bool,
+    ) -> Result<Option<String>, String> {
+        crate::browser::seek(self.page, index as f64 / self.frame.fps, self.waits)?;
+        let png = self.page.shot(
+            self.frame.width,
+            self.frame.height,
+            1.0,
+            Duration::from_secs(60),
+        )?;
+        Ok(
+            match prints::looks_like(&png, video, at, &self.rate, stacked) {
+                Ok(true) => None,
+                Ok(false) => Some(format!("frame {index} looks different")),
+                Err(error) => Some(format!("frame {index}: {error}")),
+            },
+        )
+    }
+
+    /// Whether one of the frames `video` holds from the one before isn't what the page draws there.
+    fn held_wrong(
+        &self,
+        video: &Path,
+        names: &[Print],
+        start: u64,
+        stacked: bool,
+    ) -> Result<Option<String>, String> {
+        for at in prints::looked_at(names, &prints::held(names)) {
+            let wrong = self.differs(video, at, start + at, stacked)?;
+            if wrong.is_some() {
+                return Ok(wrong);
+            }
+        }
+        self.names(&[]);
+        Ok(None)
+    }
+
+    /// Takes chunk `index` from a stretch drawn before whose every frame is named as this one's. The page is asked for
+    /// its first, last and middle frames before the rest, so a chunk that changed costs one to three seeks more.
+    fn take(
+        &self,
+        pieces: &Pieces,
+        index: u64,
+        known: &Known,
+        stacked: bool,
+    ) -> Result<Taken, String> {
+        if known.is_empty() {
+            return Ok(Taken::Nowhere);
+        }
+        let range = pieces.range(index);
+        let count = range.end - range.start;
+        let mut names = vec![0; usize::try_from(count).unwrap_or(0)];
+        let ends = [0, count - 1, count / 2];
+        let rest = (1..count).filter(|at| !ends.contains(at));
+        let mut found = None;
+        for at in ends.into_iter().chain(rest) {
+            if self.render.cancelled() {
+                return Err("cancelled".into());
+            }
+            let name = self.name_at(range.start + at)?;
+            if let Some(slot) = usize::try_from(at).ok().and_then(|at| names.get_mut(at)) {
+                *slot = name;
+            }
+            let found = found.get_or_insert_with(|| known.from(name, count));
+            known.narrow(found, at, name);
+            if found.is_empty() {
+                self.names(&[]);
+                return Ok(Taken::Nowhere);
+            }
+        }
+        self.names(&[]);
+        let Some((from, start)) = found.and_then(|found| {
+            let (at, start) = found.first().copied()?;
+            Some((known.get(at)?, start))
+        }) else {
+            return Ok(Taken::Nowhere);
+        };
+        let partial = pieces.dir.join("piece.partial.mp4");
+        let _ = std::fs::remove_file(&partial);
+        // A chunk of this render that's the same all through is linked; anything else is cut out.
+        let whole = start == 0 && from.prints.len() as u64 == count;
+        if !(whole && std::fs::hard_link(&from.video, &partial).is_ok()) {
+            if let Err(error) = prints::cut(&from.video, start, count, &self.rate, &partial) {
+                crate::diag::warn(
+                    "effects",
+                    &format!("{}: taking frames drawn before: {error}", self.render.name),
+                );
+                return Ok(Taken::Nowhere);
+            }
+        }
+        let every: Vec<u64> = (0..count).collect();
+        for at in prints::looked_at(&names, &every) {
+            if let Some(why) = self.differs(&partial, at, range.start + at, stacked)? {
+                let _ = std::fs::remove_file(&partial);
+                return Ok(Taken::Wrong(why));
+            }
+        }
+        self.names(&[]);
+        prints::keep(&pieces.names(index), &names).map_err(|e| e.to_string())?;
+        std::fs::write(pieces.taken(index), []).map_err(|e| e.to_string())?;
+        std::fs::rename(partial, pieces.path(index)).map_err(|e| e.to_string())?;
+        Ok(Taken::Whole)
     }
 
     /// Returns true on first discovering transparency in a plain render.
@@ -354,9 +647,12 @@ impl Capture<'_> {
             .map_err(|e| e.to_string())?;
         let dir = scratch.path();
         let mut alpha = false;
+        // An older helper doesn't say.
+        let mut unsaid = false;
         match page.webkit() {
             Some(helper) => helper.frames(indexes, frame.fps, dir, self.waits.seek, |landed| {
                 alpha |= landed.alpha.unwrap_or(false);
+                unsaid |= landed.alpha.is_none();
                 self.webkit_landed(helper);
             })?,
             None => capture::frames(
@@ -379,10 +675,11 @@ impl Capture<'_> {
         }
         if !stacked
             && (alpha
-                || indexes.iter().any(|index| {
-                    std::fs::read(dir.join(capture::frame_name(*index)))
-                        .is_ok_and(|png| capture::png_has_alpha(&png))
-                }))
+                || unsaid
+                    && indexes.iter().any(|index| {
+                        std::fs::read(dir.join(capture::frame_name(*index)))
+                            .is_ok_and(|png| capture::png_has_alpha(&png))
+                    }))
         {
             return Ok(true);
         }
@@ -497,6 +794,11 @@ impl Capture<'_> {
         }
         drawn
     }
+}
+
+/// A name as the page writes it: 16 hex digits.
+fn name_of(said: &serde_json::Value) -> Option<Print> {
+    u64::from_str_radix(said.as_str()?, 16).ok()
 }
 
 #[cfg(test)]

@@ -650,6 +650,11 @@ pub fn seek_never_finished(time: f64, seek: Duration, said: &[String]) -> String
 
 /// Second `time` drawn in `page`; what the page threw at it is the error, in the words a render fails with.
 pub fn seek(page: &Page, time: f64, waits: Waits) -> Result<(), String> {
+    sought(page, time, waits).map(|_| ())
+}
+
+/// `seek`, with what the page said of the picture it left (a render's page names it: effect_prints.html).
+pub fn sought(page: &Page, time: f64, waits: Waits) -> Result<Value, String> {
     let answer = match page.evaluate(&seek_expression(time), waits.seek) {
         Ok(answer) => answer,
         Err(error) if !page.closed() && error.contains("timed out") => {
@@ -675,7 +680,7 @@ pub fn seek(page: &Page, time: f64, waits: Waits) -> Result<(), String> {
             crate::effects::first_lines(error)
         ));
     }
-    Ok(())
+    Ok(answer)
 }
 
 /// Nothing behind the page: what it leaves unpainted is see-through.

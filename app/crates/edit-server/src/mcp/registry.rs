@@ -38,6 +38,55 @@ pub const CORE_TOOLS: [&str; 15] = [
     "update_clip",
 ];
 
+/// Tools that leave the edit as it is: they look, listen, read or search. Claude Code runs the calls of one message
+/// side by side only when each says it's read-only (`readOnlyHint`), and one after another otherwise. Without it a
+/// 190 s `watch_footage` held up eight reads sent beside it, about 25 minutes an edit (measured over 8 of the team's
+/// edits). A tool that saves a clip, a track or a setting never belongs here: two at once would each plan on a cut the
+/// other is changing. Ones that only fill a cache or a transcript do.
+pub const LOOK_TOOLS: [&str; 41] = [
+    "list_projects",
+    "other_projects",
+    "get_project_brief",
+    "get_edit_context",
+    "get_project",
+    "review_edit",
+    "read_skill",
+    "library",
+    "list_library",
+    "other_channels",
+    "channel_uses",
+    "channel_videos",
+    "addons",
+    "effect_versions",
+    "edit_history",
+    "render_frame",
+    "contact_sheet",
+    "look_at_media",
+    "look_at_effect",
+    "look_at_found",
+    "check_shots",
+    "find_in_footage",
+    "find_camera_time",
+    "media_transcript",
+    "read_transcript",
+    "transcribe",
+    "listen",
+    "hear_edit",
+    "measure_audio",
+    "clean_detect",
+    "search_web",
+    "read_page",
+    "read_youtube",
+    "search_youtube",
+    "read_broll_source",
+    "case_articles",
+    "case_files",
+    "read_upload",
+    "read_review",
+    "read_render_log",
+    "wait",
+];
+
 /// Who a tool call came from: Edit's own agent (its turns connect with `?by=edit`) or another MCP client, by the name
 /// its `initialize` gave ("mcp" when it gave none). `key` tells them apart in what's kept (changes.rs).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,14 +236,18 @@ pub fn is_declared(name: &str) -> bool {
         .any(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
 }
 
-/// The declaration with its metadata: every tool but the core ones deferred.
+/// The declaration with its metadata: every tool but the core ones deferred, and the ones that only look marked so.
 fn with_meta(tool: &Value) -> Value {
     let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-    if CORE_TOOLS.contains(&name) {
-        return tool.clone();
-    }
+    let (core, looks) = (CORE_TOOLS.contains(&name), LOOK_TOOLS.contains(&name));
     let mut tool = tool.clone();
     if let Some(fields) = tool.as_object_mut() {
+        if looks {
+            fields.insert("annotations".to_owned(), json!({ "readOnlyHint": true }));
+        }
+        if core {
+            return tool;
+        }
         let meta = fields
             .entry("_meta")
             .or_insert_with(|| Value::Object(Map::new()));

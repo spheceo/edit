@@ -126,7 +126,32 @@ pub struct Mcp {
     /// Each project's tool calls running now, and when one last began or ended: a turn whose agent is quiet while
     /// Edit's tools work for it (an export, a render, a long wait) isn't stalled (agent/mod.rs `check_stalls`).
     working: Mutex<HashMap<String, (usize, Instant)>>,
+    /// The looks drawing now, at most `DRAWING_AT_ONCE` on this computer: Claude Code sends up to ten calls that only
+    /// look side by side (registry.rs `LOOK_TOOLS`), which a small Mac's memory can't draw together.
+    drawing: Drawing,
 }
+
+struct Drawing(Arc<tokio::sync::Semaphore>);
+
+impl Default for Drawing {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(DRAWING_AT_ONCE)))
+    }
+}
+
+/// As many as a batch looks at together (tools/batch.rs).
+const DRAWING_AT_ONCE: usize = 3;
+
+/// The looks that decode or draw pictures, or listen to a stretch of sound.
+const DRAWS: [&str; 7] = [
+    "render_frame",
+    "contact_sheet",
+    "look_at_media",
+    "look_at_effect",
+    "check_shots",
+    "hear_edit",
+    "listen",
+];
 
 /// A tool call working for a project, counted while it runs (`Mcp::working`).
 pub struct Working {
@@ -745,9 +770,17 @@ pub async fn call(
     let pictures = app.store.cache_dir().join(TOOL_PICTURES);
     let for_project = project.clone();
     let working = Working::begin(app, &project);
+    let drawing = DRAWS
+        .contains(&name)
+        .then(|| Arc::clone(&app.mcp.drawing.0));
     let work = async move {
         // Counted while it runs, a long tool's run in the background too.
         let _working = working;
+        // Its turn ends with the look, and every look has its own time limit.
+        let _turn = match drawing {
+            Some(drawing) => drawing.acquire_owned().await.ok(),
+            None => None,
+        };
         let answer = run_guarded(&tool, handler, call).await;
         let note = swap_note;
         match answer {

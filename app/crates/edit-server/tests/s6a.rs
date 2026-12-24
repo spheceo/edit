@@ -811,6 +811,106 @@ async fn a_plan_saves_whole_or_not_at_all() {
     assert!(!retired.is_empty());
 }
 
+/// A refused plan, or stage, is fixed by saying only what was wrong with it.
+#[tokio::test]
+async fn a_refused_plan_is_kept_for_its_fixes() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Fixed").await;
+    let rev = || client.app.store.get(&id).unwrap().rev;
+    let clips = || client.app.store.get(&id).unwrap().project.clips.len();
+    let none = refused(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":rev(),"fixes":{}}),
+    )
+    .await;
+    assert!(none.contains("no refused plan"), "{none}");
+    let card = |start: i64| json!({"op":"add","clip":{"type":"solid","track":"v1","start":start,"duration":30}});
+    let wrong = json!([card(0), {"op":"desktop","start":0}, card(30), {"op":"spin"}]);
+    let said = refused(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":rev(),"operations":wrong}),
+    )
+    .await;
+    assert!(
+        said.contains("operation 2: ") && said.contains("operation 4: ") && said.contains("fixes"),
+        "{said}"
+    );
+    let past = refused(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":rev(),"fixes":{"9":null}}),
+    )
+    .await;
+    assert!(past.contains("no operation 9"), "{past}");
+    // One of the two still wrong: the plan stays kept, numbered as it was.
+    let said = refused(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":rev(),"fixes":{"2":null}}),
+    )
+    .await;
+    assert!(
+        !said.contains("operation 2") && said.contains("operation 4: "),
+        "{said}"
+    );
+    assert_eq!(clips(), 0);
+    ok(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":rev(),"fixes":{"4":card(60)}}),
+    )
+    .await;
+    assert_eq!(clips(), 3);
+    let gone = refused(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":rev(),"fixes":{}}),
+    )
+    .await;
+    assert!(
+        gone.contains("no refused plan"),
+        "saved, it's done with: {gone}"
+    );
+
+    // A stage read on an older revision, then one with a wrong operation.
+    let stage =
+        json!({"base_rev":rev() - 1,"operations":[card(90), {"op":"spin"}],"review_frames":[0]});
+    let said = refused(&client, &id, "build_edit_stage", stage).await;
+    assert!(
+        said.contains("Read get_edit_context again") && said.contains("fixes"),
+        "{said}"
+    );
+    let said = refused(
+        &client,
+        &id,
+        "build_edit_stage",
+        json!({"base_rev":rev(),"fixes":{},"review_frames":[0]}),
+    )
+    .await;
+    assert!(
+        said.contains("operation 2: ") && said.contains("fixes"),
+        "{said}"
+    );
+    assert_eq!(clips(), 3);
+    let (_, said) = tool(
+        &client,
+        &id,
+        "build_edit_stage",
+        json!({"base_rev":rev(),"fixes":{"2":card(120)},"review_frames":[0]}),
+    )
+    .await;
+    assert_eq!(clips(), 5, "{said}");
+}
+
 #[tokio::test]
 async fn a_batch_runs_calls_in_order_with_references() {
     let home = Home::new();

@@ -5,17 +5,19 @@
 //! review frames. Every pass done is kept and reported even when a later one fails, the failure saying how many
 //! steps finished and where it stopped. A call with only `review_frames`/`finish` reviews the latest revision even
 //! if `base_rev` is behind (a render upload may have raced it). One stage at a time per edit.
+//! A stage whose operations were refused is kept whole: the next call gives `fixes` (plan.rs) and the rest runs as given.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use serde_json::{json, Map, Value};
 
 use crate::mcp::registry::{Answer, Content, Failure, ToolCall};
 
-const FIELDS: [&str; 9] = [
+const FIELDS: [&str; 10] = [
     "base_rev",
     "operations",
+    "fixes",
     "masks",
     "subtitles",
     "levels",
@@ -28,6 +30,10 @@ const REVIEW_ONLY: [&str; 4] = ["project_id", "base_rev", "review_frames", "fini
 
 /// The edits with a stage running.
 static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Each edit's last stage whose operations were refused: `fixes` runs it, its other passes as they were given.
+static REFUSED: LazyLock<Mutex<HashMap<String, Map<String, Value>>>> =
+    LazyLock::new(Mutex::default);
 
 /// Lets the edit run another stage when its stage ends, however it ends.
 struct Running(String);
@@ -194,7 +200,43 @@ fn review_frames(value: Option<&Value>) -> Result<Vec<u64>, String> {
         .ok_or_else(|| "Choose 1–24 review_frames in the resulting timeline".to_owned())
 }
 
-pub async fn build_edit_stage(call: ToolCall) -> Answer {
+/// The stage kept for `fixes`, with what this call gives over it.
+fn kept_with(call: &ToolCall) -> Result<Value, String> {
+    let given = call.args.as_object().cloned().unwrap_or_default();
+    if given.contains_key("operations") {
+        return Err(
+            "Give operations (a new stage) or fixes (to the one refused), not both.".into(),
+        );
+    }
+    let mut stage = REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&call.project)
+        .cloned()
+        .ok_or("No refused stage is kept for this edit. Give operations.")?;
+    stage.remove("operations");
+    stage.extend(given);
+    Ok(Value::Object(stage))
+}
+
+/// Keeps a stage whose operations never landed.
+fn keep(call: &ToolCall, operations: Option<&[Map<String, Value>]>) {
+    if let Some(operations) = operations {
+        super::plan::keep(
+            &call.project,
+            operations.iter().cloned().map(Value::Object).collect(),
+        );
+    }
+    REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            call.project.clone(),
+            call.args.as_object().cloned().unwrap_or_default(),
+        );
+}
+
+pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
     for key in call
         .args
         .as_object()
@@ -206,6 +248,10 @@ pub async fn build_edit_stage(call: ToolCall) -> Answer {
             return Err(format!("Unknown stage field {key}. Nothing saved.").into());
         }
     }
+    if call.arg("fixes").is_some() {
+        call.args = kept_with(&call)?;
+    }
+    let operations = list(call.args.get("operations"), "operations")?;
     let review_only = call
         .args
         .as_object()
@@ -216,12 +262,15 @@ pub async fn build_edit_stage(call: ToolCall) -> Answer {
         before.filter(|rev| base_rev.is_some() && (review_only || Some(*rev) == base_rev))
     else {
         let current = before.map_or_else(|| "missing".to_owned(), |rev| rev.to_string());
-        return Err(format!(
+        let mut why = format!(
             "Read get_edit_context again: base_rev must match the current revision ({current}). Nothing saved."
-        )
-        .into());
+        );
+        if !operations.is_empty() || call.arg("fixes").is_some() {
+            keep(&call, (!operations.is_empty()).then_some(&operations));
+            why = format!("{why} {}.", super::plan::KEPT);
+        }
+        return Err(why.into());
     };
-    let operations = list(call.args.get("operations"), "operations")?;
     let masks = list(call.args.get("masks"), "masks")?;
     let sounds = list(call.args.get("sounds"), "sounds")?;
     let mut ids = Vec::new();
@@ -258,7 +307,12 @@ pub async fn build_edit_stage(call: ToolCall) -> Answer {
     if !operations.is_empty() {
         steps.push((
             "apply_edit_plan",
-            json!({ "base_rev": before, "operations": operations }),
+            json!({ "base_rev": before, "operations": &operations }),
+        ));
+    } else if let Some(fixes) = call.arg("fixes") {
+        steps.push((
+            "apply_edit_plan",
+            json!({ "base_rev": before, "fixes": fixes }),
         ));
     }
     for mask in masks {
@@ -299,6 +353,9 @@ pub async fn build_edit_stage(call: ToolCall) -> Answer {
         }
         Err(failure) => {
             let stopped = steps.get(step).map_or("visual review", |(tool, _)| *tool);
+            if stopped == "apply_edit_plan" {
+                keep(&call, (!operations.is_empty()).then_some(&operations));
+            }
             let message = format!(
                 "{step} of {} steps completed. Stopped at {stopped}: {}. Check the current edit before retrying only unfinished work.",
                 steps.len(),

@@ -341,12 +341,6 @@ pub struct Status {
     required: bool,
 }
 
-impl Status {
-    pub fn signed_in(&self) -> bool {
-        self.signed_in
-    }
-}
-
 /// The sign-in of one Edit home.
 pub struct Accounts {
     home: PathBuf,
@@ -737,6 +731,11 @@ impl Accounts {
     pub fn has_session(&self) -> bool {
         let state = self.state.lock();
         state.access.is_some() || state.kept
+    }
+
+    /// Whether the person signed in now is an admin: never one only shown from the last run (`seen`).
+    pub fn is_admin(&self) -> bool {
+        self.has_session() && self.state.lock().admin
     }
 
     /// Who's signed in, as a new project records its creator; `None` signed out.

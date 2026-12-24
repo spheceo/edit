@@ -655,7 +655,12 @@ pub fn seek(page: &Page, time: f64, waits: Waits) -> Result<(), String> {
 
 /// `seek`, with what the page said of the picture it left (a render's page names it: effect_prints.html).
 pub fn sought(page: &Page, time: f64, waits: Waits) -> Result<Value, String> {
-    let answer = match page.evaluate(&seek_expression(time), waits.seek) {
+    answered(page, &seek_expression(time), time, waits)
+}
+
+/// What `expression`, which asks the page for second `time`, answers.
+pub fn answered(page: &Page, expression: &str, time: f64, waits: Waits) -> Result<Value, String> {
+    let answer = match page.evaluate(expression, waits.seek) {
         Ok(answer) => answer,
         Err(error) if !page.closed() && error.contains("timed out") => {
             let errors = page

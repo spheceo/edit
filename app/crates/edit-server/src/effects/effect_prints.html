@@ -168,6 +168,8 @@
   /** Whether the elements show words, so a font still loading changes them (a canvas's words say it themselves). */
   let wordy = true;
   let untold = "";
+  /** The same, of the elements themselves. */
+  let hidden = "";
   const read = new WeakMap();
   /** Every rule of the page's styles, and the fonts they and its code bring in. */
   const rules = () => {
@@ -224,7 +226,7 @@
     Object.defineProperty(kind.prototype, key, typeof found.value === "function" ? { ...found, value: around(found.value) } : { ...found, set: around(found.set), get: reading ? around(found.get) : found.get });
   };
   const says = (why) => () => {
-    untold = untold || why;
+    hidden = hidden || why;
   };
   // A rule's style may be set through what was got here at any time after, so styles are read every frame from then on.
   for (const kind of [window.CSSStyleRule, window.CSSKeyframeRule, window.CSSFontFaceRule]) for (const key of ["style", "styleMap"]) wrap(kind, key, () => (loose = true), true);
@@ -238,7 +240,7 @@
   for (const key of ["scroll", "scrollTo", "scrollBy"]) {
     const does = window[key];
     window[key] = (...args) => {
-      untold = untold || "a scrolled page";
+      hidden = hidden || "a scrolled page";
       return does.apply(window, args);
     };
   }
@@ -507,7 +509,7 @@
 
   /** The picture's name now, or null when it can't be named. */
   const print = () => {
-    if (untold || document.getAnimations().length) return null;
+    if (untold || hidden || document.getAnimations().length) return null;
     const name = new Name().add(drawnBy()).word(!wordy || document.fonts.status === "loaded" ? 1 : 2);
     for (const canvas of document.getElementsByTagName("canvas")) name.word(canvas.width).word(canvas.height).add(surfaceOf(canvas).name);
     for (const video of document.getElementsByTagName("video")) picture(name, video);
@@ -543,7 +545,9 @@
     stop() {
       off = true;
     },
-    why: () => untold,
+    why: () => untold || hidden,
+    /** What its elements are now, whatever is on its canvases; null when they can't be told. */
+    dom: () => (hidden || document.getAnimations().length ? null : drawnBy().text()),
   };
 })();
 </script>

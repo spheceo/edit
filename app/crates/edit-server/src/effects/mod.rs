@@ -67,6 +67,8 @@ pub use hash::fingerprint;
 pub const RUNTIME: &str = include_str!("effect_runtime.html");
 /// What Edit watches while a page gets ready: no part of a render's key, as it changes no picture.
 pub const WATCH: &str = include_str!("effect_watch.html");
+/// Where in its own folder a render's page hands its pictures back (`render::pixels`).
+pub const PIXELS: &str = "edit-pixels";
 /// The page an effect's folder must have (or `FAST_ENTRY`).
 pub const ENTRY: &str = "scene.html";
 /// An effect of text and solids Edit's compositor draws (`edit_engine::fast_effect::FastEffect`, as JSON).

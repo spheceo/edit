@@ -209,7 +209,8 @@ fn header(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> O
 }
 
 /// Refuses a request that names a host this server doesn't answer to, comes from another site's page, or says it's cross-site.
-/// `strangers`: the one path a page with no origin may read from (GET), the effects' files under their key.
+/// `strangers`: the one path a page with no origin may read from (GET), the effects' files under their key, and hand a
+/// render's pictures back to.
 pub fn check_host(
     method: &Method,
     path: &str,
@@ -260,6 +261,16 @@ pub fn check_host(
         && origin.is_none_or(|origin| origin == "null")
         && (strangers.is_some_and(|prefix| path.starts_with(prefix))
             || path.starts_with("/api/thumbnails/fonts/"))
+    {
+        return None;
+    }
+    // The pictures a render's own page hands back (`effects::render::pixels`), under the same key and one of its own.
+    if method == Method::POST
+        && origin == Some("null")
+        && strangers.is_some_and(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.split('/').nth(2) == Some(crate::effects::PIXELS))
+        })
     {
         return None;
     }

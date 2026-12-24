@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -145,7 +146,7 @@ pub(super) struct Drawn {
 /// Everything there is to take a chunk from.
 #[derive(Default)]
 pub(super) struct Known {
-    all: Vec<Drawn>,
+    all: Vec<Arc<Drawn>>,
     /// Where each picture a stretch could start at is.
     starts: HashMap<Print, Vec<(usize, u64)>>,
 }
@@ -166,7 +167,7 @@ impl Known {
                     .push((at, index as u64));
             }
         }
-        self.all.push(drawn);
+        self.all.push(Arc::new(drawn));
     }
 
     /// The stretches `count` frames long that start with `print`.
@@ -192,8 +193,8 @@ impl Known {
         });
     }
 
-    pub fn get(&self, at: usize) -> Option<&Drawn> {
-        self.all.get(at)
+    pub fn get(&self, at: usize) -> Option<Arc<Drawn>> {
+        self.all.get(at).cloned()
     }
 }
 

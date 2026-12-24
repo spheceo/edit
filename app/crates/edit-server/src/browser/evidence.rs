@@ -288,7 +288,7 @@ fn in_chrome(
         spare: false,
     };
     let lease = browsers.slots.take(&opening.what)?;
-    let page = super::chrome::open(browsers, &opening, lease)?;
+    let page = super::chrome::open(browsers, &opening, lease, None)?;
     let call = |method: &str, params: Value, wait: Option<Duration>| {
         let wait = wait.unwrap_or(if method == "Page.captureScreenshot" {
             Duration::from_secs(90)

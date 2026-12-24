@@ -54,28 +54,34 @@ pub const CLEAR_ALPHA_LUMA: u32 = 18;
 /// The profile prefix of the Chromes renders are drawn in.
 const PROFILE: &str = "edit-effect-render-";
 
-/// Count only the time spent drawing and encoding, never queue or play
-/// waits. Resume at a committed boundary at most three times with progress.
+/// How long a render draws before it gives up its page and its turn, and carries on from its kept chunks in a fresh one.
+const STRETCH: Duration = Duration::from_secs(25 * 60);
+/// Stretches in a row that got no further than the one before: then it's stuck, not long.
+const NO_FURTHER: usize = 3;
+
+/// Count only the time spent drawing and encoding, never queue or play waits. A long render goes on for as many
+/// stretches as it needs, by itself: a 112-minute effect was failed after four with a third of it drawn (#222).
 #[derive(Default)]
 struct DrawingLimit {
     active: Duration,
     spent: Duration,
     made: u64,
-    resumes: usize,
+    stuck: usize,
     last: u64,
 }
 
 impl DrawingLimit {
     fn checkpoint(&mut self, took: Duration, done: u64, total: u64) -> Result<bool, String> {
         self.active += took;
-        if self.active < Duration::from_secs(25 * 60) {
+        if self.active < STRETCH {
             return Ok(false);
         }
-        if self.resumes >= 3 || done <= self.last {
-            return Err(format!("reached Edit's 25-minute drawing limit at {done} of {total} frames. The completed chunks are kept. Render again to continue."));
+        // It starts over when a frame turns out see-through or the encoder changes, so once further back isn't stuck.
+        self.stuck = if done > self.last { 0 } else { self.stuck + 1 };
+        if self.stuck >= NO_FURTHER {
+            return Err(format!("reached Edit's drawing limit: {} stretches of {} minutes got no further than {done} of {total} frames. The completed chunks are kept. Render again to continue.", NO_FURTHER, STRETCH.as_secs() / 60));
         }
         self.last = done;
-        self.resumes += 1;
         self.active = Duration::ZERO;
         Ok(true)
     }
@@ -95,10 +101,16 @@ pub struct Running {
     pub engine: Mutex<&'static str>,
     placing: AtomicBool,
     started: AtomicBool,
+    /// What it's holding for right now, in words ("" while it draws).
+    holding: Mutex<&'static str>,
     limit: Mutex<DrawingLimit>,
 }
 
 impl Running {
+    fn hold(&self, why: &'static str) {
+        *self.holding.lock() = why;
+    }
+
     fn replacing(&self) -> bool {
         !matches!(self.upload, RenderUpload::New)
     }
@@ -155,11 +167,23 @@ fn code_failure(said: &str) -> bool {
         && ![
             "could not reach Edit's relay",
             "asked for and unanswered",
+            "map's tiles didn't finish",
             "Edit's server didn't answer",
             "tiles stopped coming",
             "tiles didn't come",
             "map's tiles failed",
             "this computer's browser has no WebGL",
+            // Cesium's words when a map can't have the graphics card.
+            "supports WebGL, but initialization failed",
+            "the map library didn't load",
+            // The map's key, quota and session: Edit's and Google's (effect_map.html `refusalOf`).
+            "map's tiles were refused",
+            "Google refused the map's key",
+            "Google's map quota",
+            "Google ended the map's session",
+            "Google answered",
+            "Too many open files",
+            "WebKit didn't start",
             "Chrome didn't start",
             "Chrome has no page",
             "Chrome's connection",
@@ -179,6 +203,11 @@ fn code_failure(said: &str) -> bool {
         ]
         .iter()
         .any(|part| said.contains(*part))
+}
+
+/// Whether a render that failed so is drawn again by itself after `FAILED_FOR`.
+fn tried_again(said: &str) -> bool {
+    !code_failure(said) && !said.contains("drawing limit")
 }
 
 /// Drain once per project, including obsolete failures. Only current timeline code still needing a render matters.
@@ -320,17 +349,32 @@ impl Renders {
                 return Some("waiting behind another effect's render".to_owned());
             }
             let frames = running.frames.load(Ordering::Acquire);
+            let holding = *running.holding.lock();
             if frames == 0 {
-                return Some("preparing (opening its pages and reading what it needs)".to_owned());
+                return Some(if holding.is_empty() {
+                    "preparing (opening its pages and reading what it needs)".to_owned()
+                } else {
+                    format!("preparing ({holding})")
+                });
             }
+            let holding = if holding.is_empty() {
+                String::new()
+            } else {
+                format!(" ({holding})")
+            };
             return Some(format!(
-                "rendering, {} of {frames} frames",
+                "rendering, {} of {frames} frames{holding}",
                 running.drawn.load(Ordering::Acquire)
             ));
         }
         let failed = self.failed.lock();
         let (said, at) = failed.get(&id(project, name, key))?;
-        (at.elapsed() < FAILED_FOR).then(|| format!("its render failed: {said}"))
+        let again = if tried_again(said) {
+            ". Nothing in its code to fix: Edit tries again by itself within 5 minutes"
+        } else {
+            ""
+        };
+        (at.elapsed() < FAILED_FOR).then(|| format!("its render failed: {said}{again}"))
     }
 }
 
@@ -652,6 +696,7 @@ fn queue_render(
             engine: Mutex::new(""),
             placing: AtomicBool::new(false),
             started: AtomicBool::new(false),
+            holding: Mutex::new(""),
             limit: Mutex::default(),
         });
         all.insert(id(project, name, key), Arc::clone(&running));
@@ -695,7 +740,7 @@ fn queue_render(
                     .failed
                     .lock()
                     .insert(slot.clone(), (said.clone(), at));
-                if !code_failure(&said) && !render.replacing() && !said.contains("drawing limit") {
+                if tried_again(&said) && !render.replacing() {
                     let (weak, project, slot) =
                         (Arc::downgrade(&app), render.project.clone(), slot.clone());
                     tokio::spawn(async move {
@@ -810,6 +855,7 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
+                render.hold("");
                 return place(app, render, out).await;
             }
             Err(Ended::Failed(why)) if !retried && retry_draw(&why) => {
@@ -851,6 +897,7 @@ async fn draw_turn(
         // when the project comes back and this isn't a failed render.
         return Err(Ended::Cancelled);
     }
+    render.hold("");
     render.started.store(true, Ordering::Release);
     let since = crate::files::now_ms();
     let drawn = {
@@ -900,6 +947,11 @@ async fn draw_turn(
         }
     };
     Ok(out)
+}
+
+/// Whether effect folder `dir`'s page draws with WebGL, or can't be told not to.
+pub fn needs_card(dir: &Path) -> bool {
+    !chunks::needs_no_card(dir)
 }
 
 /// Whether WebKit draws effect folder `dir` here. WebGL with footage needs Chrome, where the preview's stills are
@@ -1190,7 +1242,7 @@ fn draw(
     let map = look::is_map(&dir);
     let webkit = webkit_draws(&dir, map) && app.effects.browsers.webkit_helper().is_some();
     let drawn = if webkit {
-        match in_browser(app, render, frame, &out, true, ticket, software) {
+        match in_browser(app, render, frame, &out, true, ticket, software, CARD_WAIT) {
             Ok(outcome) => Ok(outcome),
             Err(_) if render.cancelled() => return Err("cancelled".to_owned()),
             Err(error) if error.contains("GB free") || error.contains("drawing limit") => {
@@ -1204,11 +1256,17 @@ fn draw(
                         render.project, render.name
                     ),
                 );
-                in_browser(app, render, frame, &out, false, ticket, software)
+                // The card was waited for already.
+                let wait = if error == NO_WEBKIT {
+                    Duration::ZERO
+                } else {
+                    CARD_WAIT
+                };
+                in_browser(app, render, frame, &out, false, ticket, software, wait)
             }
         }
     } else {
-        in_browser(app, render, frame, &out, false, ticket, software)
+        in_browser(app, render, frame, &out, false, ticket, software, CARD_WAIT)
     };
     if matches!(drawn?, chunks::Outcome::Yield) {
         return Ok(None);
@@ -1234,7 +1292,23 @@ fn draw(
     Ok(Some(out))
 }
 
+/// The longest a render that needs the graphics card waits for a place on it before it's drawn without (#223: every
+/// place was taken by other work, and three maps were given up on at once).
+const CARD_WAIT: Duration = Duration::from_secs(10 * 60);
+const NO_WEBKIT: &str = "WebKit didn't start";
+/// How long a map's frame may take while its tiles keep coming (`map.js?`'s `patience`), and its seek a little more. A
+/// slow line brings a wide view's tiles in over a minute; none coming for 30 s still ends it.
+const MAP_FRAME: Duration = Duration::from_secs(170);
+const MAP_WAITS: browser::Waits = browser::Waits {
+    seek: Duration::from_secs(180),
+    ..WAITS
+};
+
 /// Draws the render's page in WebKit (`webkit`) or Chrome and makes its video at `out`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one render's whole spec, each said once"
+)]
 fn in_browser(
     app: &Arc<App>,
     render: &Running,
@@ -1243,6 +1317,7 @@ fn in_browser(
     webkit: bool,
     turn: &turns::Ticket,
     software: bool,
+    card_wait: Duration,
 ) -> Result<chunks::Outcome, String> {
     let opening = Opening {
         profile: PROFILE,
@@ -1257,14 +1332,34 @@ fn in_browser(
         webkit,
         spare: false,
     };
-    let page = browser::open(&app.effects.browsers, &opening).map_err(|error| error.to_string())?;
+    let card = if software {
+        None
+    } else {
+        render.hold("waiting for a place on the graphics card");
+        let card = browser::card(&app.effects.browsers, &opening.what, card_wait, &|| {
+            render.cancelled()
+        });
+        render.hold("");
+        card
+    };
+    if render.cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let page = browser::open_on(&app.effects.browsers, &opening, card)
+        .map_err(|error| error.to_string())?;
     if webkit && page.webkit().is_none() {
-        return Err("WebKit didn't start".to_owned());
+        return Err(NO_WEBKIT.to_owned());
     }
     *render.engine.lock() = page.engine();
+    let map = folder(&app.store, &render.project, &render.name).is_ok_and(|dir| look::is_map(&dir));
+    let (waits, patience) = if map {
+        (MAP_WAITS, format!("&patience={}", MAP_FRAME.as_millis()))
+    } else {
+        (WAITS, String::new())
+    };
     let token = format!("{}-{}", crate::files::now_ms(), render.key);
     let url = format!(
-        "http://{}{}{ENTRY}?render={token}",
+        "http://{}{}{ENTRY}?render={token}{patience}",
         look::page_host(app),
         app.effects.address_of(&render.project, &render.name)
     );
@@ -1282,7 +1377,7 @@ fn in_browser(
             name: &render.name,
             missed: &missed,
         },
-        WAITS,
+        waits,
     )?;
     browser::see_through(&page)?;
     let said = browser::said(&page)?;
@@ -1311,6 +1406,7 @@ fn in_browser(
         page: &page,
         out,
         count,
+        waits,
         rate: rate_arg(app, &render.project),
     }
     .run()
@@ -1757,6 +1853,7 @@ pub fn under_way(app: &App) -> Vec<Value> {
                 "engine": *running.engine.lock(),
                 "drawn": running.drawn.load(Ordering::Acquire),
                 "frames": running.frames.load(Ordering::Acquire),
+                "holding": *running.holding.lock(),
             })
         })
         .collect()
@@ -1843,12 +1940,14 @@ mod tests {
         let mut limit = DrawingLimit::default();
         let long = Duration::from_secs(1500);
         assert!(!limit.checkpoint(Duration::from_secs(1), 10, 100).unwrap());
-        for done in [20, 30, 40] {
+        // As many stretches as it takes, starting over once on the way.
+        for done in [20, 30, 40, 5, 50, 60, 70, 80, 90] {
             assert!(limit.checkpoint(long, done, 100).unwrap());
         }
-        assert!(limit.checkpoint(long, 50, 100).is_err());
         let mut stuck = DrawingLimit::default();
-        assert!(stuck.checkpoint(long, 10, 100).unwrap());
+        for _ in 0..3 {
+            assert!(stuck.checkpoint(long, 10, 100).unwrap());
+        }
         assert!(stuck.checkpoint(long, 10, 100).is_err());
     }
 
@@ -1862,9 +1961,14 @@ mod tests {
             "No space left on device (os error 28)",
             "its window.ready was rejected (this computer's browser has no WebGL)",
             "could not reach Edit's relay",
+            "its window.ready was rejected: The browser supports WebGL, but initialization failed.",
+            "its page threw at 2.10 s: Error: Google's map quota is used up for now (Google: Quota exceeded)",
+            "its page threw at 0.00 s: the map's tiles didn't finish loading in 170 s; the frame wasn't drawn",
         ] {
             assert!(!code_failure(error), "{error}");
+            assert!(tried_again(error), "{error}");
         }
+        assert!(!tried_again("its page has no window.seek(t)"));
     }
 
     #[test]

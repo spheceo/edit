@@ -14,9 +14,17 @@ const SLICE: Duration = Duration::from_secs(5 * 60);
 
 /// Let foreground playback finish before drawing a chunk or changing the
 /// timeline. When an export starts waiting, ignore buffering and give play
-/// only five more seconds at this boundary.
+/// only five more seconds at this boundary. Nobody waiting, play gets
+/// `PLAY_MOST` and footage still loading `LOAD_MOST`: a render stood at the
+/// same frame for 20 minutes behind an open edit, looking hung (#219).
 #[derive(Default)]
-pub(super) struct PlayFirst(Option<Instant>);
+pub(super) struct PlayFirst {
+    since: Option<Instant>,
+    urgent: Option<Instant>,
+}
+
+const PLAY_MOST: Duration = Duration::from_secs(3 * 60);
+const LOAD_MOST: Duration = Duration::from_secs(30);
 
 impl PlayFirst {
     pub(super) fn waiting(&mut self, app: &crate::App, render: &super::Running) -> bool {
@@ -34,16 +42,23 @@ impl PlayFirst {
             .waited
             .get(&render.project)
             .is_some_and(|names| names.contains_key(&render.name));
-        self.defer(playing, busy, urgent, Instant::now())
+        let waits = self.defer(playing, busy, urgent, Instant::now());
+        render.hold(match (waits, playing) {
+            (false, _) => "",
+            (true, true) => "letting an edit play here first",
+            (true, false) => "letting footage load here first",
+        });
+        waits
     }
 
     fn defer(&mut self, playing: bool, busy: bool, urgent: bool, now: Instant) -> bool {
-        if !urgent {
-            self.0 = None;
-            return playing || busy;
+        let waited = |from: Instant| now.saturating_duration_since(from);
+        if urgent {
+            return playing && waited(*self.urgent.get_or_insert(now)) < Duration::from_secs(5);
         }
-        playing
-            && now.saturating_duration_since(*self.0.get_or_insert(now)) < Duration::from_secs(5)
+        self.urgent = None;
+        let most = if playing { PLAY_MOST } else { LOAD_MOST };
+        (playing || busy) && waited(*self.since.get_or_insert(now)) < most
     }
 }
 
@@ -423,6 +438,12 @@ mod tests {
         assert!(hold.defer(true, false, true, waited));
         assert!(hold.defer(true, false, true, waited + Duration::from_secs(4)));
         assert!(!hold.defer(true, true, true, waited + Duration::from_secs(5)));
+        // Nobody waits on it, and still it goes on in the end.
+        let mut hold = PlayFirst::default();
+        assert!(hold.defer(false, true, false, now));
+        assert!(!hold.defer(false, true, false, now + LOAD_MOST));
+        assert!(hold.defer(true, true, false, now + LOAD_MOST));
+        assert!(!hold.defer(true, true, false, now + PLAY_MOST));
     }
 
     #[tokio::test]

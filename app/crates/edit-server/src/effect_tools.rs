@@ -177,7 +177,8 @@ const NO_WEBGL_LINE: &str = "THIS COMPUTER'S BROWSER COULDN'T START WEBGL: nothi
 const STARVED_TILES_LINE: &str = "THE MAP'S 3D TILES WERE STARVED OR TIMED OUT (this computer or the connection was busy): this is NOT a black render and NOT a bug in the map's code. Do NOT remove the map from the timeline or rewrite it as a 2D graphic; leave it as it is and look again once other renders or heavy work finish.";
 
 fn no_webgl(said: &str) -> bool {
-    said.contains(NO_WEBGL)
+    // Cesium's own words for the same, from a map.
+    said.contains(NO_WEBGL) || said.contains("supports WebGL, but initialization failed")
 }
 
 fn starved_tiles(said: &str) -> bool {
@@ -185,6 +186,7 @@ fn starved_tiles(said: &str) -> bool {
     [
         "tiles stopped coming",
         "tiles didn't come",
+        "tiles didn't finish loading",
         "map's tiles failed",
     ]
     .iter()
@@ -697,9 +699,23 @@ async fn add_effect(call: Call) -> Answer {
     };
     let frames = ((duration * fps - 1e-6).ceil()).max(1.0);
     Ok(text(format!(
-        "{name} is media {media}: {} s ({frames} frames). Place it like a video (add_clip or apply_edit_plan with media {media}); the viewer plays its page live wherever its clip is, and a change to its code shows there at once. Edit's frames (render_frame, contact_sheet) show it at once too, drawn live from its code until its render lands.{words}",
-        fixed(duration, 2)
+        "{name} is media {media}: {} s ({frames} frames). Place it like a video (add_clip or apply_edit_plan with media {media}); the viewer plays its page live wherever its clip is, and a change to its code shows there at once. Edit's frames (render_frame, contact_sheet) show it at once too, drawn live from its code until its render lands.{}{words}",
+        fixed(duration, 2),
+        long_line(duration, frames)
     )))
+}
+
+/// An effect this long is most often footage redrawn whole: one of 112 minutes had under half of it on the timeline and
+/// was hours of drawing (#222).
+fn long_line(duration: f64, frames: f64) -> String {
+    if duration < 600.0 {
+        return String::new();
+    }
+    // About what a page over footage draws a second.
+    let hours = frames / 10.0 / 3600.0;
+    format!(
+        " IT'S LONG: all {frames} frames are drawn whether a clip shows them or not, about {hours:.1} hours of rendering. If the timeline shows only parts of it, make window.duration just those parts, one after another, before you place it."
+    )
 }
 
 /// A file's stem as effects.ts names a picture handed to an effect: lower-case words and hyphens, at most 40.
@@ -1161,6 +1177,11 @@ mod tests {
         assert_eq!(when(1_797_262_255_000.0), "2026-12-14 15:30");
         assert_eq!(TOOLS.len(), 20);
         assert!(starved_tiles("the map's tiles failed to load"));
+        assert!(no_webgl(
+            "The browser supports WebGL, but initialization failed."
+        ));
+        assert_eq!(long_line(599.0, 17_970.0), "");
+        assert!(long_line(6_724.0, 201_720.0).contains("about 5.6 hours"));
         assert!(told_of_webgl(format!("x {NO_WEBGL}")).starts_with("THIS COMPUTER'S"));
     }
 }

@@ -240,6 +240,9 @@ fn interval_of(page: &Page) -> f64 {
     .unwrap_or(0.0)
 }
 
+/// How long a look at a page with WebGL waits for a place on the graphics card.
+const CARD_WAIT: Duration = Duration::from_secs(20);
+
 /// One piece of work on a kept page (started again once if it went away): `owner`'s own when there is one. The work
 /// is handed the page, the screen's interval and what's loaded (`None`: load it afresh); what it gives back stays.
 pub fn in_page<T>(
@@ -248,6 +251,7 @@ pub fn in_page<T>(
     height: u32,
     owner: &str,
     webkit: bool,
+    needs_card: bool,
     mut work: impl FnMut(&Page, f64, Option<Warm>) -> Result<(T, Option<Warm>), String>,
 ) -> Result<T, String> {
     let looks = &app.effects.looks;
@@ -273,7 +277,13 @@ pub fn in_page<T>(
                 webkit,
                 spare: false,
             };
-            match browser::open(&app.effects.browsers, &opening) {
+            // Somebody is waiting for this one, so not for long; and a page with no WebGL is drawn at once without it.
+            let card = if needs_card {
+                browser::card(&app.effects.browsers, &opening.what, CARD_WAIT, &|| false)
+            } else {
+                None
+            };
+            match browser::open_on(&app.effects.browsers, &opening, card) {
                 Ok(opened) => {
                     interval = interval_of(&opened);
                     page = Some(opened);
@@ -476,6 +486,7 @@ pub fn look(
         frame.height,
         &owner,
         false,
+        super::render::needs_card(&dir),
         |page, interval, held| {
             let mut ready = None;
             let mut warm = match held.filter(|held| held.version == version) {
@@ -661,6 +672,7 @@ pub fn draw_frames(
             frame.height,
             &owner,
             webkit,
+            super::render::needs_card(&dir),
             |page, _, held| {
                 let warm = match held.filter(|held| held.version == version) {
                     Some(warm) => warm,

@@ -161,6 +161,60 @@ impl Browsers {
 /// that needs none (`off_card`, or not asked to draw on it); one that needs the card and gets no slot is drawn in
 /// Chrome.
 pub fn open(browsers: &Arc<Browsers>, opening: &Opening) -> Result<Page, OpenError> {
+    open_on(browsers, opening, None)
+}
+
+/// A place on Linux's graphics card for a page that needs it, waited for while every place is taken: `most` at most,
+/// less once `stop` says so. None when there's none by then, or when the card can't be used at all (a Mac's is always
+/// free): the page is then drawn without it.
+pub fn card(
+    browsers: &Browsers,
+    what: &str,
+    most: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Option<edit_engine::gpu::Slot> {
+    if !cfg!(target_os = "linux") || !browsers.gpu_allowed() {
+        return None;
+    }
+    let started = Instant::now();
+    loop {
+        if let Some(slot) = edit_engine::gpu::take(what) {
+            if started.elapsed() > Duration::from_secs(1) {
+                crate::diag::info(
+                    "browser",
+                    &format!(
+                        "{what}: on the graphics card after {} s",
+                        started.elapsed().as_secs()
+                    ),
+                );
+            }
+            return Some(slot);
+        }
+        if !edit_engine::gpu::nvenc() || stop() {
+            return None;
+        }
+        if started.elapsed() >= most {
+            if !most.is_zero() {
+                crate::diag::warn(
+                    "browser",
+                    &format!(
+                        "{what}: the graphics card had no place free for {} s, so it's drawn without it",
+                        most.as_secs()
+                    ),
+                );
+            }
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// `open`, on the card's place `card` already taken for it.
+pub fn open_on(
+    browsers: &Arc<Browsers>,
+    opening: &Opening,
+    mut card: Option<edit_engine::gpu::Slot>,
+) -> Result<Page, OpenError> {
     let take = || {
         if opening.spare {
             browsers
@@ -177,11 +231,11 @@ pub fn open(browsers: &Arc<Browsers>, opening: &Opening) -> Result<Page, OpenErr
     let wants_webkit = opening.webkit && cfg!(any(target_os = "macos", target_os = "linux"));
     if wants_webkit {
         if let Some(helper) = browsers.webkit_helper() {
-            let card = if cfg!(target_os = "linux") && opening.gpu {
-                edit_engine::gpu::take(&format!("WebKit: {}", opening.what))
-            } else {
-                None
-            };
+            let card = card.take().or_else(|| {
+                (cfg!(target_os = "linux") && opening.gpu)
+                    .then(|| edit_engine::gpu::take(&format!("WebKit: {}", opening.what)))
+                    .flatten()
+            });
             let cpu =
                 cfg!(target_os = "linux") && card.is_none() && (!opening.gpu || opening.off_card);
             let may =
@@ -198,14 +252,14 @@ pub fn open(browsers: &Arc<Browsers>, opening: &Opening) -> Result<Page, OpenErr
         }
     }
     let lease = take()?;
-    match chrome::open(browsers, opening, lease) {
+    match chrome::open(browsers, opening, lease, card) {
         Ok(page) => Ok(Page::Chrome(page)),
         Err(error)
             if error.contains("Chrome didn't start") || error.contains("Chrome has no page") =>
         {
             crate::diag::warn("chrome", &format!("{error} Starting another."));
             let lease = take()?;
-            chrome::open(browsers, opening, lease)
+            chrome::open(browsers, opening, lease, None)
                 .map(Page::Chrome)
                 .map_err(OpenError::Failed)
         }

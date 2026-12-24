@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{turns::Ticket, video_rate, Frame, Page, Running, WAITS};
-use crate::browser::capture;
+use super::{turns::Ticket, video_rate, Frame, Page, Running};
+use crate::browser::{capture, Waits};
 use crate::App;
 
 /// About 200 MB of PNGs, at least one whole keyframe interval.
@@ -150,6 +150,7 @@ pub(super) struct Capture<'a> {
     pub page: &'a Page,
     pub out: &'a Path,
     pub count: u64,
+    pub waits: Waits,
     pub rate: String,
 }
 
@@ -251,6 +252,7 @@ impl Capture<'_> {
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
+                    self.render.hold("");
                     crate::export_bar::work_room(
                         &pieces.dir,
                         &format!("Drawing the {} effect", self.render.name),
@@ -336,7 +338,7 @@ impl Capture<'_> {
                 stacked,
                 bitrate,
                 gop,
-                WAITS.seek,
+                self.waits.seek,
                 |_| self.webkit_landed(helper),
             );
         }
@@ -353,7 +355,7 @@ impl Capture<'_> {
         let dir = scratch.path();
         let mut alpha = false;
         match page.webkit() {
-            Some(helper) => helper.frames(indexes, frame.fps, dir, WAITS.seek, |landed| {
+            Some(helper) => helper.frames(indexes, frame.fps, dir, self.waits.seek, |landed| {
                 alpha |= landed.alpha.unwrap_or(false);
                 self.webkit_landed(helper);
             })?,
@@ -364,7 +366,7 @@ impl Capture<'_> {
                 frame.width,
                 frame.height,
                 dir,
-                WAITS,
+                self.waits,
                 &|| render.cancelled(),
                 |drawn, _| {
                     render.drawn.fetch_add(1, Ordering::AcqRel);
@@ -459,10 +461,16 @@ impl Capture<'_> {
             .stdout(Stdio::null())
             .stderr(File::create(&log).map_err(|e| e.to_string())?);
         let mut encoder = Group::spawn(command).map_err(|e| format!("ffmpeg: {e}"))?;
-        let drawn =
-            helper.stream_rgba(indexes, self.frame.fps, &fifo, WAITS.seek, !stacked, |_| {
+        let drawn = helper.stream_rgba(
+            indexes,
+            self.frame.fps,
+            &fifo,
+            self.waits.seek,
+            !stacked,
+            |_| {
                 self.webkit_landed(helper);
-            });
+            },
+        );
         drop(writer);
         if self.render.cancelled() {
             return Err("cancelled".into());

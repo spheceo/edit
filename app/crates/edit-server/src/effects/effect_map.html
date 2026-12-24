@@ -28,6 +28,10 @@
   // drawn half-loaded while one retry is still under way. A test names a shorter one (map.js?stall=ms).
   const STALL = Number(new URL(document.currentScript?.src ?? location.href).searchParams.get("stall")) || 30000;
 
+  // The longest one frame waits while tiles keep coming: under the time Edit gives its seek, so it's this that says why.
+  // A look has 45 s; a render, which nobody sits waiting for, says a longer one (render.rs `MAP_FRAME`).
+  const PATIENCE = Number(here.searchParams.get("patience")) || 45000;
+
   // The tiles' links are paths on the relay (/v1/3dtiles/…): brought under the
   // folder, where Edit passes them on with its sign-in. On a loopback name in
   // Chrome they're spread over t0…t7.localhost, the same tile always from the
@@ -524,8 +528,7 @@
     };
 
     // A frame waits while its tiles keep coming, never for being slow (V1: "a render is stopped only when it stalls";
-    // capped at 6 s a frame, the first frames of a render came out a blur, Nov 12), up to 45 s in all: Edit gives a
-    // frame's drawing a minute (effects.ts). A refusal fails the frame, saying it, where it drew an empty map. So does
+    // capped at 6 s a frame, the first frames of a render came out a blur, Nov 12), up to PATIENCE in all. A refusal fails the frame, saying it, where it drew an empty map. So does
     // a stall now: a frame is never drawn with tiles still missing and the render called done (#122).
     let drawing = 0;
     /** Draws the camera's view: live, at once and again as tiles come in; in Edit's Chrome, a Promise done once they're all in. */
@@ -555,9 +558,9 @@
           if (tiles.refused !== null) throw new Error(tiles.refused);
           const now = Date.now();
           if (now - Math.max(tiles.came, started) > STALL) throw new Error(stalled());
-          if (now - started > 45000) {
+          if (now - started > PATIENCE) {
             const waiting = tiles.waiting > 0 ? `, ${tiles.waiting} asked for and unanswered` : "";
-            throw new Error(`the map's tiles didn't finish loading in 45 s${waiting}; the frame wasn't drawn`);
+            throw new Error(`the map's tiles didn't finish loading in ${Math.round(PATIENCE / 1000)} s${waiting}; the frame wasn't drawn`);
           }
           // WebKitGTK can hold tilesLoaded=false on low-priority off-screen tiles after all visible tiles finish.
           if (!/Chrome\//.test(navigator.userAgent) && tiles.came > 0) {

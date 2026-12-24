@@ -360,6 +360,13 @@ fn lock_of(id: &str, holders: &Holders) -> Value {
 
 // ------------------------------------------------------------------------------------------------ a project's state
 
+/// Whether a graphic whose render isn't of the code as this computer has it is still rendered: the edit is another
+/// computer's now, and that one's render is in it. The fonts each computer has are part of the code's name, so the
+/// same graphic said "not rendered" on every computer but the one that drew it (#219).
+fn rendered_there(held_here: bool, effect_key: Option<&str>) -> bool {
+    !held_here && effect_key.is_some()
+}
+
 /// What its effects' renders are doing, in a line: one rendering, and those not rendered that nothing renders.
 fn renders_of(app: &App, id: &str) -> Value {
     let running: Vec<Value> = crate::effects::render::under_way(app)
@@ -377,17 +384,22 @@ fn renders_of(app: &App, id: &str) -> Value {
         } else {
             String::new()
         };
+        let holding = match text(now, "holding") {
+            Some(why) if !why.is_empty() => format!(" ({why})"),
+            _ => String::new(),
+        };
         if frames > 0 {
-            format!("rendering the {name} effect · {drawn} of {frames} frames{more}")
+            format!("rendering the {name} effect · {drawn} of {frames} frames{holding}{more}")
         } else {
-            format!("rendering the {name} effect{more}")
+            format!("rendering the {name} effect{holding}{more}")
         }
     });
+    let held = app.cloud_projects.holds_here(id);
     let unrendered: Vec<(String, Option<String>)> = app
         .effects
         .needed(&app.store, id)
         .into_iter()
-        .filter(|one| !one.fresh)
+        .filter(|one| !one.fresh && !rendered_there(held, one.media.effect_key.as_deref()))
         .map(|one| {
             let state = one
                 .current
@@ -1839,6 +1851,13 @@ mod tests {
         assert_eq!(fixed_in(&script(7)), 2, "shared since the fix");
         assert_eq!(fixed_in(&script(8)), 3, "not shared yet");
         assert_eq!(fixed_in(&json!({ "revision": 3 })), 1);
+    }
+
+    #[test]
+    fn a_graphic_another_computer_rendered_is_rendered() {
+        assert!(rendered_there(false, Some("09e8daa1e87c")));
+        assert!(!rendered_there(false, None), "never rendered anywhere");
+        assert!(!rendered_there(true, Some("09e8daa1e87c")), "changed here");
     }
 
     #[test]

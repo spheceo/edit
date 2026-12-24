@@ -588,6 +588,7 @@ pub fn open(
     browsers: &Arc<Browsers>,
     opening: &Opening,
     lease: Lease,
+    card: Option<edit_engine::gpu::Slot>,
 ) -> Result<ChromePage, String> {
     sweep_orphans(browsers, opening.profile);
     let Some(binary) = headless_binary(browsers) else {
@@ -600,7 +601,7 @@ pub fn open(
     } else if cfg!(target_os = "macos") {
         (true, None)
     } else {
-        match edit_engine::gpu::take(&format!("Chrome: {}", opening.what)) {
+        match card.or_else(|| edit_engine::gpu::take(&format!("Chrome: {}", opening.what))) {
             Some(slot) => (true, Some(slot)),
             None => (false, None),
         }

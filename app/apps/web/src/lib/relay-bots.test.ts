@@ -360,6 +360,26 @@ describe("its tools", () => {
     expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "retrying", problems: [{ why: "the network is down", retries_at: "2026-12-22T12:01:00.000Z" }], last_reply: { text: "Laid out." } });
   });
 
+  it("say how far a long graphic is, and how long it has left", async () => {
+    const progress = [{ what: "graphic", name: "titles", done: 39_997, total: 201_720, unit: "frames", percent: 19, per_second: 10.2, eta_seconds: 15_855, note: null }];
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: true, line: "working for 2 h" }, renders: "rendering the titles effect · 39997 of 201720 frames", progress });
+    expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "working", doing: ["working for 2 h", "rendering the titles effect · 39997 of 201720 frames"], progress });
+  });
+
+  it("say an edit's computer didn't answer, never what another's old copy says of it", async () => {
+    const path = `GET /api/host/projects/${PROJECT}/state`;
+    const gone = () => new Response("bad gateway", { status: 530 });
+    answers[`${MINI} ${path}`] = gone;
+    answers[`${BOOK} ${path}`] = () => state({ lock: { cloud: true, here: false, holder: "Mac mini" } });
+    expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "unreachable", computer: "Mac mini", why: expect.stringContaining("can't be reached") });
+    // Not on the one that answered at all.
+    answers[`${BOOK} ${path}`] = () => Response.json({ error: "no such project" }, { status: 404 });
+    expect((await use("get_status", { work: `edit:${PROJECT}` })).state).toBe("unreachable");
+    // Nobody has it: the one that answered knows.
+    answers[`${BOOK} ${path}`] = () => state({ lock: { cloud: true, here: false, holder: null } });
+    expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "idle", computer: "MacBook Pro" });
+  });
+
   it("show frames as pictures and clips as links through this server", async () => {
     answers[`GET /api/host/projects/${PROJECT}/state`] = () => state();
     answers[`GET /api/bots/projects/${PROJECT}/frame`] = () => new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/jpeg", "x-edit-length": "90.0" } });

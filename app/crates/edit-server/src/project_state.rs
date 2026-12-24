@@ -367,6 +367,57 @@ fn rendered_there(held_here: bool, effect_key: Option<&str>) -> bool {
     !held_here && effect_key.is_some()
 }
 
+/// How far each long piece of work on it is (#232: a five-hour graphic said only "working"): the graphics being drawn,
+/// the export and footage being cleaned, each `{what, name, done, total, unit, percent, per_second, eta_seconds, note}`.
+fn progress_of(app: &App, id: &str, export: Option<&Value>) -> Vec<Value> {
+    let number = |row: &Value, key: &str| row.get(key).and_then(Value::as_f64);
+    let mut rows: Vec<Value> = crate::effects::render::under_way(app)
+        .iter()
+        .filter(|one| text(one, "project") == Some(id))
+        .map(|one| {
+            let done = number(one, "drawn").unwrap_or(0.0);
+            let total = number(one, "frames").unwrap_or(0.0);
+            json!({
+                "what": "graphic",
+                "name": text(one, "effect"),
+                "done": done as u64,
+                "total": total as u64,
+                "unit": "frames",
+                "percent": if total > 0.0 { (done / total * 100.0).floor() } else { 0.0 },
+                "per_second": one.get("fps"),
+                "eta_seconds": one.get("eta_s"),
+                "note": text(one, "holding").filter(|why| !why.is_empty()),
+            })
+        })
+        .collect();
+    if let Some(row) = export {
+        rows.push(json!({
+            "what": "export",
+            "percent": (number(row, "progress").unwrap_or(0.0) * 100.0).floor(),
+            "eta_seconds": row.get("eta_s"),
+            "note": text(row, "waiting"),
+        }));
+    }
+    let now = now_ms();
+    for (part, what) in [
+        ("", "removing burned-in text"),
+        ("detect", "finding burned-in text"),
+    ] {
+        let job = app
+            .jobs
+            .get(&crate::jobs::key_of("clean", id, part))
+            .filter(crate::jobs::Job::live);
+        if let Some(progress) = job.and_then(|job| crate::jobs::chunk_progress(&job, now)) {
+            rows.push(json!({
+                "what": what,
+                "percent": (progress.fraction * 100.0).floor(),
+                "eta_seconds": progress.eta_s,
+            }));
+        }
+    }
+    rows
+}
+
 /// What its effects' renders are doing, in a line: one rendering, and those not rendered that nothing renders.
 fn renders_of(app: &App, id: &str) -> Value {
     let running: Vec<Value> = crate::effects::render::under_way(app)
@@ -472,11 +523,11 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
     if let Some((_, _, Some(why))) = &first {
         waiting.push(format!("its first message waits for an agent slot: {why}"));
     }
-    let exporting = crate::export_steps::export_now(app, id).and_then(|row| {
+    let export = crate::export_steps::export_now(app, id)
+        .filter(|row| matches!(text(row, "state"), Some("queued" | "running")));
+    let progress = progress_of(app, id, export.as_ref());
+    let exporting = export.and_then(|row| {
         let state = text(&row, "state")?.to_owned();
-        if state != "queued" && state != "running" {
-            return None;
-        }
         let progress = row.get("progress").and_then(Value::as_f64).unwrap_or(0.0);
         let line = if state == "queued" {
             text(&row, "waiting").unwrap_or("queued").to_owned()
@@ -540,6 +591,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
         },
         "lock": lock_of(id, holders),
         "renders": renders_of(app, id),
+        "progress": progress,
         "library": [],
         "export": exporting,
         "share": share,

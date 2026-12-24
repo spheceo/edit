@@ -26,6 +26,8 @@ export interface Ctx {
 
 /** Said to the model as it is: what couldn't be done and what to do instead. */
 export class Refused extends Error {}
+/** An online computer that didn't answer: what it would have said isn't known. */
+export class Unanswered extends Refused {}
 
 export type Row = Record<string, unknown>;
 export interface Live extends Row {
@@ -78,13 +80,13 @@ export async function reach(ctx: Ctx, computer: Listed, method: string, path: st
       signal: AbortSignal.timeout(wait),
     });
   } catch (error) {
-    if (error instanceof Error && error.name === "TimeoutError") throw new Refused(`${computer.name} didn't answer in ${Math.round(wait / 1000)} seconds. It may still be doing it: check with get_status before asking again.`);
-    throw new Refused(`${computer.name} can't be reached. Edit may have been closed there.`);
+    if (error instanceof Error && error.name === "TimeoutError") throw new Unanswered(`${computer.name} didn't answer in ${Math.round(wait / 1000)} seconds. It may still be doing it: check with get_status before asking again.`);
+    throw new Unanswered(`${computer.name} can't be reached. Edit may have been closed there.`);
   }
   // Cloudflare's own answers for a tunnel with nothing behind it.
   if (answer.status === 502 || answer.status === 504 || answer.status >= 520) {
     // An Edit that's there answers these itself, in JSON.
-    if (!(answer.headers.get("content-type") ?? "").includes("json")) throw new Refused(`${computer.name} can't be reached. Edit may have been closed there.`);
+    if (!(answer.headers.get("content-type") ?? "").includes("json")) throw new Unanswered(`${computer.name} can't be reached. Edit may have been closed there.`);
   }
   if (answer.status === 401) throw new Refused(`Edit on ${computer.name} needs updating before bots can use it. Update it there, or pick another computer.`);
   return answer;

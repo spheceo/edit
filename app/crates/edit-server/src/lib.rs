@@ -433,6 +433,12 @@ impl Server {
     pub async fn stop(mut self) {
         self.app.cloud_media.stopping.store(true, Ordering::Release);
         let replacing = self.app.platform.replacing.load(Ordering::Acquire);
+        // Asked before anything is told to stop, so it's what this stop cuts off.
+        log_ship::note_end(
+            self.app.store.home(),
+            &self.app.platform.stopping_for(),
+            remote_actions::busy_with(&self.app),
+        );
         let why = if replacing { "update" } else { "quit" };
         self.app.feed.publish_about(
             "server",
@@ -576,6 +582,13 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     // How the last run ended, read before this run marks itself running (log_ship.rs ships it).
     app.log_ship
         .note_stopped(log_ship::last_stop(app.store.home()));
+    if let Some(ended) = log_ship::take_end(app.store.home()) {
+        diag::info(
+            "edit",
+            &format!("the last run ended: {}", log_ship::end_text(&ended)),
+        );
+        *app.platform.last_end.lock() = Some(ended);
+    }
     if let Some(token) = app.api_token.as_deref() {
         // This process's own children are leftovers only when an update re-ran it in place (the last run's pid is
         // this one's); otherwise they're another server's in the same process (a test's).
@@ -728,10 +741,9 @@ pub fn run(config: Config) -> std::io::Result<()> {
         let server = serve(config).await?;
         let app = Arc::clone(&server.app);
         tokio::select! {
-            () = quit_signal() => {}
+            why = quit_signal() => app.platform.ask_stop(why),
             () = app.platform.stop_asked() => {}
         }
-        diag::info("edit", "stopping");
         // A renderer that hangs never lets go of the card, and a restart is what gets Edit out of that (#220).
         if tokio::time::timeout(STOP_MOST, server.stop())
             .await
@@ -749,7 +761,9 @@ pub fn run(config: Config) -> std::io::Result<()> {
     ran
 }
 
-async fn quit_signal() {
+/// Ends when this process is told to go, with who told it.
+async fn quit_signal() -> &'static str {
+    const CTRL_C: &str = "it was stopped with Ctrl-C";
     #[cfg(unix)]
     {
         let mut term =
@@ -757,16 +771,17 @@ async fn quit_signal() {
                 Ok(term) => term,
                 Err(_) => {
                     let _ = tokio::signal::ctrl_c().await;
-                    return;
+                    return CTRL_C;
                 }
             };
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => CTRL_C,
+            _ = term.recv() => "the system stopped it (its service was restarted, or a log out, shutdown or kill)",
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+        CTRL_C
     }
 }

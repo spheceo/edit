@@ -860,7 +860,14 @@ pub async fn install(app: &Arc<App>, can_restart: Option<CanRestart>) -> Result<
                     }
                     tokio::time::sleep(restart_look()).await;
                 }
-                restart_into(&app, exe);
+                let why = match &can_restart {
+                    Some(_) => format!(
+                        "{} was installed and someone asked for it at once",
+                        release.tag
+                    ),
+                    None => format!("{} was installed", release.tag),
+                };
+                restart_into(&app, exe, &why);
             }
             Err(said) => {
                 diag::error(
@@ -1302,11 +1309,11 @@ static RESTART_INTO: Mutex<Option<PathBuf>> = Mutex::new(None);
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 
 /// Starts this Edit again as `exe` once the server has stopped cleanly (lib.rs `run` execs it).
-pub fn restart_into(app: &App, exe: PathBuf) {
+pub fn restart_into(app: &App, exe: PathBuf, why: &str) {
     *RESTART_INTO.lock() = Some(exe);
     RESTARTING.store(true, Ordering::Release);
     app.platform.replacing.store(true, Ordering::Release);
-    app.platform.ask_stop();
+    app.platform.ask_stop(why);
 }
 
 /// On Linux /proc/self/exe follows the old inode after an atomic upgrade.
@@ -1354,7 +1361,7 @@ pub fn start_over(app: &Arc<App>) {
             Ok(exe) => {
                 diag::info("accounts", "the sign-in ended: starting over");
                 *RESTART_INTO.lock() = Some(exe);
-                app.platform.ask_stop();
+                app.platform.ask_stop("its sign-in ended");
             }
             Err(error) => diag::error("accounts", &format!("could not start over: {error}")),
         }
@@ -1362,13 +1369,13 @@ pub fn start_over(app: &Arc<App>) {
 }
 
 /// Starts this Edit again where it runs, after `after` (remote support's restart).
-pub fn restart_soon(app: &Arc<App>, after: Duration) {
+pub fn restart_soon(app: &Arc<App>, after: Duration, why: &'static str) {
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
         tokio::time::sleep(after).await;
         let Some(app) = weak.upgrade() else { return };
         match restart_program() {
-            Ok(exe) => restart_into(&app, exe),
+            Ok(exe) => restart_into(&app, exe, why),
             Err(error) => diag::error("update", &format!("could not restart: {error}")),
         }
     });

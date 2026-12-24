@@ -219,7 +219,11 @@ pub fn restart(app: &Arc<App>, now: bool) -> Result<Value, String> {
         }
         let Some(app) = weak.upgrade() else { return };
         if !update::restarting() {
-            update::restart_into(&app, exe);
+            update::restart_into(
+                &app,
+                exe,
+                "someone restarted it for the update, its agents paused first",
+            );
         }
     });
     Ok(json!({ "restarting": true, "running": running, "now": said }))

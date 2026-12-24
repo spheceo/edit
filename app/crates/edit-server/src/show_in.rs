@@ -211,7 +211,7 @@ mod tray {
             if let Some(app) = self.0.upgrade() {
                 crate::diag::info("edit", "asked to stop (Quit in the tray)");
                 app.platform.window.quit();
-                app.platform.ask_stop();
+                app.platform.ask_stop("someone quit Edit from the tray");
             }
         }
     }

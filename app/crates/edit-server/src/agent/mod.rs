@@ -82,7 +82,7 @@ pub const TURN_LOST: &str = "Edit closed during this turn: send a message to car
 const PLAN_HELD: &str = "Your Claude plan is used up until";
 /// The chat's words while Edit waits out a busy model.
 const BUSY_RETRY: &str = "Claude is busy.";
-/// The turn that carries on one a restart cut short.
+/// The turn that carries on one a restart cut short (after "Edit restarted", why: `resume_turn`).
 const RESUMED: &str = "(Edit, automatically) Edit restarted while you were working, which cut your last turn off; your last tool call may not have finished. Carry on from where you stopped: get_edit_context shows what's already done; then finish the task.";
 
 /// How many times in a row a turn cut off by a busy model is restarted.
@@ -4104,6 +4104,12 @@ async fn resume_turn(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
         "agent",
         &format!("{key}: carrying on the turn the restart cut short"),
     );
+    let why = app
+        .platform
+        .last_end
+        .lock()
+        .as_ref()
+        .map(|ended| ended.why.clone());
     let updates: Vec<Entry> = {
         let mut state = app.agent.state.lock();
         chat_mut(&mut state, app, &key)
@@ -4118,7 +4124,12 @@ async fn resume_turn(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
                 let mut done = one.clone();
                 done.status = Some("done".to_owned());
                 done.detail = Some(one.detail.clone().unwrap_or_else(|| one.text.clone()));
-                done.text = "Edit restarted; the agent carried on where it stopped.".to_owned();
+                done.text = match &why {
+                    Some(why) => {
+                        format!("Edit restarted ({why}); the agent carried on where it stopped.")
+                    }
+                    None => "Edit restarted; the agent carried on where it stopped.".to_owned(),
+                };
                 done
             })
             .collect()

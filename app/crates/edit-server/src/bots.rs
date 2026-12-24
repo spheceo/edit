@@ -20,6 +20,9 @@
 //!                                            with its agents paused for it (update_paused.rs)
 //!   POST /api/bots/restart                   {now?} → {restarting, now}: Edit quit and opened again here, what was
 //!                                            running carrying on after (update_paused.rs `restart`)
+//!   GET  /api/bots/disk                      the disk's room, what Edit holds on it by project, and how much could go
+//!   POST /api/bots/disk                      {freed, free}: that much let go now, as Settings > Storage's Free up
+//!                                            space does it (cache_cleanup/by_hand.rs: only what comes back)
 //!   GET  /api/bots/projects/{id}/frame       ?at=seconds&max=px: the edit's frame then, as a JPEG (`x-edit-length`)
 //!   POST /api/bots/projects/{id}/clip        {start, end, kind: video|audio}: that stretch as a file, `{file, …}`
 //!   POST /api/bots/diagnostics               {why}: this computer's report sent to the team's cloud, `{report}`
@@ -89,6 +92,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("PUT", "/api/bots/computer"),
     ("POST", "/api/bots/update"),
     ("POST", "/api/bots/restart"),
+    ("GET", "/api/bots/disk"),
+    ("POST", "/api/bots/disk"),
     ("GET", "/api/bots/projects/*/frame"),
     ("POST", "/api/bots/projects/*/clip"),
     ("POST", "/api/bots/diagnostics"),
@@ -314,6 +319,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/bots/computer", get(computer).put(change_computer))
         .route("/api/bots/update", post(update))
         .route("/api/bots/restart", post(restart))
+        .route("/api/bots/disk", get(disk).post(free_disk))
         .route("/api/bots/projects/{id}/frame", get(frame))
         .route("/api/bots/projects/{id}/clip", post(clip))
         .route("/api/bots/diagnostics", post(diagnostics))
@@ -461,6 +467,7 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "needs_you": needs_you(&app, &working),
         "update": crate::update_paused::standing(&app),
         "restarts": true,
+        "disk": true,
         "working": working,
     }))
     .into_response())
@@ -485,6 +492,75 @@ fn needs_you(app: &App, working: &[Value]) -> Vec<Value> {
         }
     }
     out
+}
+
+/// The projects said by name of what Edit holds: the largest.
+const DISK_PROJECTS: usize = 15;
+
+/// What fills this computer's disk (#234), read as Settings > Storage reads it. Nothing is deleted.
+async fn disk(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let done = crate::cache_cleanup::Cleaner::done_on_home(&app).await;
+    let could = crate::cache_cleanup::by_hand::free_up(&app, true)
+        .await
+        .map_err(failed)?;
+    let worker = Arc::clone(&app);
+    let (view, space) = blocking(move || {
+        let mut ctx = crate::platform::cache_context(&worker);
+        ctx.done = done;
+        (
+            worker.platform.cleaner.view(&ctx, now_ms()),
+            crate::cache_cleanup::disk_space(worker.store.home()),
+        )
+    })
+    .await?;
+    let bytes_of = |one: &Value| one.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    let projects: Vec<Value> = view
+        .get("projects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|one| one.get("name").is_some_and(Value::is_string) && bytes_of(one) > 0)
+        .take(DISK_PROJECTS)
+        .map(|one| {
+            json!({
+                "work": format!("edit:{}", one.get("id").and_then(Value::as_str).unwrap_or_default()),
+                "name": one.get("name"),
+                "bytes": bytes_of(one),
+                "state": one.get("state"),
+                "why": one.get("why"),
+            })
+        })
+        .collect();
+    let (free, total) = space.map_or((None, None), |(free, total)| (Some(free), Some(total)));
+    Ok(Json(json!({
+        "free": free,
+        "total": total,
+        "keeps_free": view.get("keepFree"),
+        "held": bytes_of(&view),
+        "could_free": could.bytes,
+        "areas": view.get("areas"),
+        "projects": projects,
+    }))
+    .into_response())
+}
+
+/// How long a bot's call waits for it: it goes on by itself after, well within what the relay waits for an answer.
+const FREE_ANSWER: Duration = Duration::from_secs(15);
+
+async fn free_disk(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let worker = Arc::clone(&app);
+    let mut freeing =
+        tokio::spawn(async move { crate::cache_cleanup::by_hand::free_up(&worker, false).await });
+    let answer = match tokio::time::timeout(FREE_ANSWER, &mut freeing).await {
+        Ok(done) => {
+            let freed = done
+                .map_err(|error| failed(error.to_string()))?
+                .map_err(failed)?;
+            json!({ "freed": freed.bytes, "free": freed.free })
+        }
+        Err(_) => json!({ "freeing": true }),
+    };
+    Ok(Json(answer).into_response())
 }
 
 async fn update(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {

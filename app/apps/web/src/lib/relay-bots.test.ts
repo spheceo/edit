@@ -238,6 +238,21 @@ describe("its tools", () => {
     expect(await use("restart_computer", { computer: "Mac mini", now: true })).toMatchObject({ now: "Closing" });
   });
 
+  it("see what fills a computer's disk and free what comes back by itself", async () => {
+    const GB = 1024 ** 3;
+    answers["GET /api/bots/disk"] = () => ({ free: 9 * GB, total: 460 * GB, keeps_free: 20 * GB, held: 152 * GB, could_free: 31 * GB, areas: [{ area: "originals", bytes: 66 * GB }, { area: "icons", bytes: 12 }], projects: [{ work: `edit:${PROJECT}`, name: "Secret Case", bytes: 12 * GB, state: "idle", why: "not opened in 9 days" }] });
+    let freed: Json = { freed: 30 * GB, free: 39 * GB };
+    answers["POST /api/bots/disk"] = () => freed;
+    expect((await use("disk_use", { computer: "Mac mini" })).refused).toContain("needs updating");
+    const before = answers[`${MINI} GET /api/bots/computer`];
+    answers[`${MINI} GET /api/bots/computer`] = (one: Asked) => ({ ...(before(one) as Json), disk: true });
+    expect(await use("disk_use", { computer: "Mac mini" })).toEqual({ computer: "Mac mini", free_gb: 9, total_gb: 460, edit_keeps_free_gb: 20, edit_holds_gb: 152, free_space_would_free_gb: 31, kinds: [{ kind: "originals", gb: 66 }], projects: [{ work: `edit:${PROJECT}`, name: "Secret Case", gb: 12, state: "idle", why: "not opened in 9 days" }] });
+    expect(asked.some((one) => one.method === "POST")).toBe(false);
+    expect(await use("free_space", { computer: "Mac mini" })).toEqual({ computer: "Mac mini", freed_gb: 30, free_gb: 39 });
+    freed = { freeing: true };
+    expect((await use("free_space", { computer: "Mac mini" })).now).toContain("still deleting");
+  });
+
   it("say whether a review link has its full-quality video yet", async () => {
     const d1 = await local();
     try {

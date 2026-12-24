@@ -211,6 +211,8 @@ pub struct Extra {
     pub beats: Option<String>,
     /// The project's own agent asked for it, often only to check its work (bots.rs: no bot is told while it works).
     pub agent: bool,
+    /// The agent's only to check its work: never sent to the cloud, and deleted as its turn ends.
+    pub check: bool,
     /// An update retry of a broken render starts without its old chunks.
     pub fresh_chunks: bool,
     /// The edit in this language (in_language.rs); its own when absent.
@@ -251,6 +253,7 @@ struct Running {
     waiting: Option<String>,
     stretch: bool,
     agent: bool,
+    check: bool,
     beats: Option<String>,
     sizes: Sizes,
     seconds: f64,
@@ -2459,6 +2462,7 @@ fn begin(
         ("share", extra.share),
         ("replace", extra.replace),
         ("agent", extra.agent),
+        ("check", extra.check),
     ] {
         if on {
             args.insert(name.to_owned(), Value::Bool(true));
@@ -2506,6 +2510,7 @@ fn begin(
         waiting: None,
         stretch: extra.stretch,
         agent: extra.agent,
+        check: extra.check,
         beats: if extra.stretch {
             extra.beats.clone()
         } else {
@@ -2707,7 +2712,7 @@ fn run(app: &Arc<App>, job: Render) {
     release_one(app);
     let frames = (plan.end - plan.start).max(0);
     let took = started.elapsed().as_secs_f64();
-    let (key, timeline, rev, language, clips, made, snapshot, stretch, share) = {
+    let (key, timeline, rev, language, clips, made, snapshot, stretch, share, check) = {
         let reg = app.exports.reg.lock();
         match reg.jobs.get(&id) {
             Some(one) => (
@@ -2720,6 +2725,7 @@ fn run(app: &Arc<App>, job: Render) {
                 one.snapshot.clone(),
                 one.stretch,
                 one.share,
+                one.check,
             ),
             None => return,
         }
@@ -2782,6 +2788,10 @@ fn run(app: &Arc<App>, job: Render) {
             span.set(attrs);
             let listing = span.child("list the file", crate::trace::Options::default());
             let subtitles = fresh && frames >= SPEED_FRAMES;
+            let mut marks = managed::marks(&output, saved, !share && !drive);
+            if check {
+                marks.insert(managed::CHECK.to_owned(), Value::Bool(true));
+            }
             let record = ExportRecord {
                 path: shown_path.clone(),
                 name: output.file_name().map_or_else(
@@ -2802,12 +2812,12 @@ fn run(app: &Arc<App>, job: Render) {
                 cloud_key: None,
                 rev,
                 language,
-                rest: managed::marks(&output, saved, !share && !drive),
+                rest: marks,
             };
             app.exports.remember(&home, &id, record.clone());
             // Shares have their own durable full-quality upload. Stretches
             // belong to the batch, which must keep its export row.
-            if !drive && !share && !stretch && !keep_local && app.cloud.enabled() {
+            if !drive && !share && !stretch && !keep_local && !check && app.cloud.enabled() {
                 archive = archive_handoff(app, &key, &id, record);
             }
             let map = serde_json::to_vec(&clips).unwrap_or_default();
@@ -3547,6 +3557,7 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
         saved: flag("saved"),
         replace: flag("replace"),
         agent: flag("agent"),
+        check: flag("check"),
         note: text("note"),
         watermark: text("watermark"),
         ..Extra::default()

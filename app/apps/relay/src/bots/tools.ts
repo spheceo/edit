@@ -73,6 +73,8 @@ export const TOOLS = [
     ["computer"],
     "write",
   ),
+  tool("disk_use", "See what fills a disk", "A computer's free disk space, what Edit holds on it (by kind and by project, largest first, each with why it's kept) and how much free_space would free there. Nothing is deleted.", { computer: string("The computer's name or id from list_computers.") }, ["computer"], "read"),
+  tool("free_space", "Free disk space", "Frees disk space on a computer: deletes only what Edit gets back by itself when it's wanted (footage and exports the cloud has whole, and caches). Edits in work, files people saved and anything not uploaded yet stay. disk_use says how much that is.", { computer: string("The computer's name or id from list_computers.") }, ["computer"], "write"),
   tool("list_channels", "List channels", "The YouTube channels the person works on, for start_work's channel.", {}, [], "read"),
   tool("list_work", "List work", "Edits, scripts, ideas and thumbnails, latest first. Use query to find one by its name.", { kind: { type: "string", enum: ["edit", "script", "idea", "thumbnail"] }, query: string("Words in its name."), limit: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, [], "read"),
   tool(
@@ -153,6 +155,14 @@ const mine = (ctx: Ctx, work: Work | string, computer: Listed) =>
 
 const gb = (bytes: unknown) => (typeof bytes === "number" ? Math.round(bytes / 1024 ** 3) : null);
 
+async function withDisk(ctx: Ctx, given: Given): Promise<Listed> {
+  const computer = await forNew(ctx, must(given, "computer"));
+  const now = await look(ctx, computer);
+  if (typeof now === "string") throw new Refused(now);
+  if (now.disk === undefined) throw new Refused(`Edit on ${computer.name} needs updating first: update_computer does it.`);
+  return computer;
+}
+
 const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
   async list_computers(ctx, given) {
     const all = await computersOf(ctx);
@@ -184,9 +194,10 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
           needs_you: live.needs_you,
           edit_build: live.build,
           update: live.update,
+          storage_free_gb: gb(storage?.free),
           start_at_login: live.start_at_login,
           show_in: live.show_in,
-          ...(given.details === true ? { model: live.model, system: live.os, chip: live.chip, cores: live.cores, graphics: live.gpu, memory_pressure: memory?.level, storage_free_gb: gb(storage?.free), storage_total_gb: gb(storage?.total), power: live.power } : {}),
+          ...(given.details === true ? { model: live.model, system: live.os, chip: live.chip, cores: live.cores, graphics: live.gpu, memory_pressure: memory?.level, storage_total_gb: gb(storage?.total), power: live.power } : {}),
         };
       }),
       last_event: isObject(newest.event) && isObject(newest.event.data) ? { cursor: newest.cursor, at: newest.event.timestamp, ...newest.event.data } : null,
@@ -210,6 +221,29 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     if (typeof now === "string") throw new Refused(now);
     if (now.update === undefined) throw new Refused(`Edit on ${computer.name} is too old to be updated from here. Update it there once; after that it can be.`);
     return { computer: computer.name, ...(await ask(ctx, computer, "POST", "/api/bots/update", { pause: given.pause_first === true })) };
+  },
+
+  async disk_use(ctx, given) {
+    const computer = await withDisk(ctx, given);
+    const at = await ask(ctx, computer, "GET", "/api/bots/disk");
+    const list = (value: unknown) => (Array.isArray(value) ? value.filter(isObject) : []);
+    return {
+      computer: computer.name,
+      free_gb: gb(at.free),
+      total_gb: gb(at.total),
+      edit_keeps_free_gb: gb(at.keeps_free),
+      edit_holds_gb: gb(at.held),
+      free_space_would_free_gb: gb(at.could_free),
+      kinds: list(at.areas).map((one) => ({ kind: one.area, gb: gb(one.bytes) })).filter((one) => (one.gb ?? 0) > 0),
+      projects: list(at.projects).map((one) => ({ work: one.work, name: one.name, gb: gb(one.bytes), state: one.state, why: one.why })),
+    };
+  },
+
+  async free_space(ctx, given) {
+    const computer = await withDisk(ctx, given);
+    const done = await ask(ctx, computer, "POST", "/api/bots/disk");
+    if (done.freeing === true) return { computer: computer.name, now: "It's still deleting. disk_use shows the room it makes." };
+    return { computer: computer.name, freed_gb: gb(done.freed), free_gb: gb(done.free) };
   },
 
   async restart_computer(ctx, given) {

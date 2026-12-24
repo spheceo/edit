@@ -1,7 +1,8 @@
 //! What Edit does to an edit itself when an agent's turn on it ends, one project at a time, in order: its one-sided
 //! speech put in both ears (ears.rs), then, when the turn changed the edit, the house words muted and starred
 //! (house_pass.rs) and the gunfire lowered (gunfire_pass.rs), each of which the person reads in one line when it did
-//! something. `finish_edit` does the same three.
+//! something. `finish_edit` does the same three. The exports the agent made only to check its
+//! work go too (exports/managed.rs `drop_checks`).
 //!
 //! The agent says when a turn starts and ends (agent/mod.rs). A turn that ends while another of the project's chats
 //! is still going leaves the house words to that one's end.
@@ -37,11 +38,37 @@ pub fn ended(app: &Arc<App>, project: &str) {
     });
 }
 
+async fn drop_checks(app: &Arc<App>, project: &str) {
+    let (worker, id) = (Arc::clone(app), project.to_owned());
+    let freed = tokio::task::spawn_blocking(move || {
+        let Some(live) = worker.store.get(&id) else {
+            return 0;
+        };
+        worker
+            .exports
+            .drop_checks(worker.store.home(), &id, |path| {
+                live.project.media.iter().any(|media| media.path == path)
+            })
+    })
+    .await
+    .unwrap_or(0);
+    if freed > 0 {
+        diag::info(
+            "export",
+            &format!(
+                "{project}: {} MB of the agent's own checks deleted",
+                freed / 1_000_000
+            ),
+        );
+    }
+}
+
 async fn run(app: &Arc<App>, project: &str) -> Result<bool, String> {
     crate::ears::fix(app, project).await?;
     if crate::agent::work_continues(app, project) {
         return Ok(false);
     }
+    drop_checks(app, project).await;
     let Some(from) = app.agent.checks.take(project) else {
         return Ok(false);
     };

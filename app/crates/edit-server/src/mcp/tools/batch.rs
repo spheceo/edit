@@ -30,11 +30,12 @@ const SLOW: [&str; 13] = [
 ];
 
 /// Tools that only look (or each touch just their own clip) and take a while.
-const SIDE_BY_SIDE: [&str; 16] = [
+const SIDE_BY_SIDE: [&str; 17] = [
     "render_frame",
     "contact_sheet",
     "look_at_media",
     "measure_audio",
+    "hear_edit",
     "media_transcript",
     "find_in_footage",
     "read_transcript",

@@ -142,6 +142,7 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add("read_transcript", handler!(hearing::read_transcript));
     add("find_in_footage", handler!(hearing::find_in_footage));
     add("listen", handler!(hearing::listen));
+    add("hear_edit", handler!(hearing::hear_edit));
     // clean_tools.ts, media_tools.ts (S6a-2)
     add("clean_detect", handler!(footage::clean_detect));
     add("preview_overlays", handler!(footage::preview_overlays));

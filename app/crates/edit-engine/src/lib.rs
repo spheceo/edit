@@ -23,6 +23,7 @@ pub mod faces;
 pub mod fast_effect;
 pub mod gpu;
 pub mod gunfire;
+pub mod heard;
 pub mod log;
 pub mod loudness;
 #[cfg(target_os = "macos")]

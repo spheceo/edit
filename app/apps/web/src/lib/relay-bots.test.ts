@@ -229,6 +229,15 @@ describe("its tools", () => {
     expect(asked.filter((one) => one.method === "POST").map((one) => [one.host, one.body])).toEqual([[MINI, { pause: false }], [MINI, { pause: true }]]);
   });
 
+  it("quit and reopen a computer's Edit, one that hangs too, and only one that can", async () => {
+    answers["POST /api/bots/restart"] = (one) => ({ restarting: true, now: one.body.now ? "Closing" : "Finishing first" });
+    expect((await use("restart_computer", { computer: "Mac mini" })).refused).toContain("too old");
+    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), restarts: true });
+    expect(await use("restart_computer", { computer: "Mac mini" })).toEqual({ computer: "Mac mini", restarting: true, now: "Finishing first" });
+    answers[`${MINI} GET /api/bots/computer`] = () => Response.json({ error: "it hangs" }, { status: 500 });
+    expect(await use("restart_computer", { computer: "Mac mini", now: true })).toMatchObject({ now: "Closing" });
+  });
+
   it("say whether a review link has its full-quality video yet", async () => {
     const d1 = await local();
     try {

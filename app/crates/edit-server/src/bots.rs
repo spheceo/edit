@@ -18,6 +18,8 @@
 //!   PUT  /api/bots/computer                  {start_at_login?, show_in?} → {start_at_login, show_in}: how Edit runs here
 //!   POST /api/bots/update                    {pause?} → {updating, now}: this computer's Edit updated once idle, or now
 //!                                            with its agents paused for it (update_paused.rs)
+//!   POST /api/bots/restart                   {now?} → {restarting, now}: Edit quit and opened again here, what was
+//!                                            running carrying on after (update_paused.rs `restart`)
 //!   GET  /api/bots/projects/{id}/frame       ?at=seconds&max=px: the edit's frame then, as a JPEG (`x-edit-length`)
 //!   POST /api/bots/projects/{id}/clip        {start, end, kind: video|audio}: that stretch as a file, `{file, …}`
 //!   POST /api/bots/diagnostics               {why}: this computer's report sent to the team's cloud, `{report}`
@@ -81,6 +83,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("GET", "/api/bots/computer"),
     ("PUT", "/api/bots/computer"),
     ("POST", "/api/bots/update"),
+    ("POST", "/api/bots/restart"),
     ("GET", "/api/bots/projects/*/frame"),
     ("POST", "/api/bots/projects/*/clip"),
     ("POST", "/api/bots/diagnostics"),
@@ -177,6 +180,7 @@ const FIELDS: &[&str] = &[
     "start_at_login",
     "show_in",
     "pause",
+    "now",
 ];
 
 /// The most a bot's call may send.
@@ -304,6 +308,7 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/api/bots/computer", get(computer).put(change_computer))
         .route("/api/bots/update", post(update))
+        .route("/api/bots/restart", post(restart))
         .route("/api/bots/projects/{id}/frame", get(frame))
         .route("/api/bots/projects/{id}/clip", post(clip))
         .route("/api/bots/diagnostics", post(diagnostics))
@@ -450,6 +455,7 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "exports": exports,
         "needs_you": needs_you(&app, &working),
         "update": crate::update_paused::standing(&app),
+        "restarts": true,
         "working": working,
     }))
     .into_response())
@@ -482,6 +488,13 @@ async fn update(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
     let said = crate::update_paused::ask(&app, pause)
         .await
         .map_err(failed)?;
+    Ok(Json(said).into_response())
+}
+
+async fn restart(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+    let body = Body::optional(request).await?;
+    let now = body.boolean("now")?.unwrap_or(false);
+    let said = crate::update_paused::restart(&app, now).map_err(failed)?;
     Ok(Json(said).into_response())
 }
 
@@ -1080,6 +1093,7 @@ mod tests {
             (Method::GET, "/api/bots/projects/p1/frame"),
             (Method::POST, "/api/script/scripts/youtube"),
             (Method::POST, "/api/bots/update"),
+            (Method::POST, "/api/bots/restart"),
         ] {
             assert!(permitted(&method, path), "{path}");
         }

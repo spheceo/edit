@@ -20,6 +20,7 @@ export const INSTRUCTIONS = `Edit makes YouTube videos: edits, scripts, ideas an
 - Work takes minutes to hours. Don't wait in a loop: start it, tell the person, and check with get_status when they ask, or be told. If you have a webhook (a routine's Webhook trigger), call notify_me once with its URL and key: Edit then POSTs there the moment an agent finishes or asks something, an import needs an answer, an export or review link is ready, or something fails. MCP Events clients subscribe to "work.updated" instead. Without either, poll recent_events with its cursor (wait_seconds holds the call until something happens). Don't compare list_computers' counts: one agent ending as another starts looks like nothing happened. Only its last_event changes every time.
 - needs_answer means the agent finished its turn with a question, or can't go on without an answer. get_status has it under asks (reply with send_message) or questions (answer_question). Ask the person unless you know what they want.
 - To update Edit on a computer, use update_computer. It waits for the computer to be idle; pause_first pauses its agents, updates now, and they carry on by themselves.
+- If Edit on a computer hangs or stops getting anywhere (the same frame count for a long time, nothing answering), restart_computer quits and reopens it, and what was running carries on. First check get_status: work that waits its turn or is trying again by itself isn't hung.
 - "What's taking so long?" is get_status: it says what's being done, any problem, and when Edit tries again by itself. Problems with a retry time need nothing from anybody.
 - Leave out computer unless the person names one: Edit picks the one the work is on, or the freest. If they say it's on the wrong computer, use move_work.
 - Relay the person's wishes to the agent in their words with send_message. Look at frames before saying how something looks.
@@ -61,6 +62,14 @@ export const TOOLS = [
     "Update Edit on a computer",
     "Updates Edit on a computer to its latest build. By default it goes in by itself once nobody is using that Edit and nothing runs there. With pause_first it goes in now: the agents there are paused, exports and script builds finish, Edit starts again (it closes for a moment for anyone using it), and the agents carry on. list_computers says whether there's an update and how it's going.",
     { computer: string("The computer's name or id from list_computers."), pause_first: { type: "boolean", default: false, description: "Pause its agents and update now instead of waiting until it's idle. Only when the person wants it now." } },
+    ["computer"],
+    "write",
+  ),
+  tool(
+    "restart_computer",
+    "Quit and reopen Edit on a computer",
+    "Quits Edit on a computer and opens it again, for when it or its renderer hangs. Nothing made is lost: its agents are paused, exports get up to 10 minutes to finish, Edit starts again (it closes for a moment for anyone using it), and the agents, exports and renders carry on from where they were. With now it doesn't wait for anything.",
+    { computer: string("The computer's name or id from list_computers."), now: { type: "boolean", default: false, description: "Don't wait for exports to finish: they carry on from what they've made. For an Edit that's hung." } },
     ["computer"],
     "write",
   ),
@@ -201,6 +210,14 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     if (typeof now === "string") throw new Refused(now);
     if (now.update === undefined) throw new Refused(`Edit on ${computer.name} is too old to be updated from here. Update it there once; after that it can be.`);
     return { computer: computer.name, ...(await ask(ctx, computer, "POST", "/api/bots/update", { pause: given.pause_first === true })) };
+  },
+
+  async restart_computer(ctx, given) {
+    const computer = await forNew(ctx, must(given, "computer"));
+    // One that hangs may not say how it is, and is asked all the same.
+    const now = await look(ctx, computer);
+    if (typeof now !== "string" && now.restarts !== true) throw new Refused(`Edit on ${computer.name} is too old to be restarted from here. Update it first (update_computer): that starts it again too.`);
+    return { computer: computer.name, ...(await ask(ctx, computer, "POST", "/api/bots/restart", { now: given.now === true })) };
   },
 
   async list_channels(ctx) {

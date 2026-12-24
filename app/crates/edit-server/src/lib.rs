@@ -459,6 +459,9 @@ impl Server {
         if replacing {
             self.app.jobs.freeze(true);
         }
+        if replacing {
+            update_paused::keep_renders(&self.app);
+        }
         self.app.effects.renders.stop();
         // Dec 18: draining connections first spent most of the window's quit budget.
         let cloud_shutdown = tokio::spawn({
@@ -689,6 +692,9 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     })
 }
 
+/// The longest a stop takes: paid requests alone get two minutes to be answered.
+const STOP_MOST: Duration = Duration::from_secs(3 * 60);
+
 /// `edit-server serve`: its own runtime, until Ctrl-C or SIGTERM.
 pub fn run(config: Config) -> std::io::Result<()> {
     let _held = config::hold_lock(&{
@@ -712,7 +718,13 @@ pub fn run(config: Config) -> std::io::Result<()> {
             () = app.platform.stop_asked() => {}
         }
         diag::info("edit", "stopping");
-        server.stop().await;
+        // A renderer that hangs never lets go of the card, and a restart is what gets Edit out of that (#220).
+        if tokio::time::timeout(STOP_MOST, server.stop())
+            .await
+            .is_err()
+        {
+            diag::warn("edit", "still stopping after 3 minutes: going anyway");
+        }
         Ok(())
     });
     // State has been flushed. A stalled blocking codec must not hold the process lock indefinitely.

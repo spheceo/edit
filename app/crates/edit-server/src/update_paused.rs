@@ -188,7 +188,14 @@ pub fn restart(app: &Arc<App>, now: bool) -> Result<Value, String> {
     }
     diag::warn("remote", &format!("a bot asked for a restart (now: {now})"));
     let said = if now || worth_waiting_for(running.clone()).is_empty() {
-        "Edit is closing and opens again by itself in under a minute. What was running carries on then.".to_owned()
+        let within = if crate::paid::count() > 0 {
+            "within 3 minutes (a paid request gets its answer first)"
+        } else {
+            "in under a minute"
+        };
+        format!(
+            "Edit is closing and opens again by itself {within}. What was running carries on then."
+        )
     } else {
         format!("The agents are paused and what's running gets up to {} minutes to finish; then Edit closes, opens again by itself, and everything carries on. Running now: {}.", TIDY.as_secs() / 60, running.join(", "))
     };

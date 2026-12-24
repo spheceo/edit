@@ -418,6 +418,17 @@ pub struct Server {
 }
 
 impl Server {
+    /// How long `stop` may take where `most` is enough for the rest: longer only to start again with paid requests
+    /// still unanswered, which are waited for first (cut off, they'd be paid for twice). Edit.app's window allowed a
+    /// restart the 6 s it gives Quit, so with one in flight nothing after that wait was done.
+    pub fn stop_within(&self, most: Duration) -> Duration {
+        if self.app.platform.replacing.load(Ordering::Acquire) && paid::count() > 0 {
+            most + PAID_MOST
+        } else {
+            most
+        }
+    }
+
     /// Stops taking requests, lets those in flight finish (a few seconds at most), and stops the work it started.
     pub async fn stop(mut self) {
         self.app.cloud_media.stopping.store(true, Ordering::Release);
@@ -435,7 +446,11 @@ impl Server {
             let _ = stop.send(());
         }
         self.app.jobs.stop();
-        if replacing && !paid::settle(Duration::from_secs(120)).await {
+        // Before anything is waited for: whoever stops this may give up on it.
+        if replacing {
+            update_paused::keep_renders(&self.app);
+        }
+        if replacing && !paid::settle(PAID_MOST).await {
             diag::warn(
                 "update",
                 &format!(
@@ -458,9 +473,6 @@ impl Server {
         }
         if replacing {
             self.app.jobs.freeze(true);
-        }
-        if replacing {
-            update_paused::keep_renders(&self.app);
         }
         self.app.effects.renders.stop();
         // Dec 18: draining connections first spent most of the window's quit budget.
@@ -692,7 +704,9 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     })
 }
 
-/// The longest a stop takes: paid requests alone get two minutes to be answered.
+/// How long paid requests in flight get to be answered before Edit starts again.
+const PAID_MOST: Duration = Duration::from_secs(120);
+/// The longest a stop takes, `PAID_MOST` included.
 const STOP_MOST: Duration = Duration::from_secs(3 * 60);
 
 /// `edit-server serve`: its own runtime, until Ctrl-C or SIGTERM.

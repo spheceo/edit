@@ -14,7 +14,8 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a server stopping on Quit has to push its cloud projects and let their locks go (what it couldn't push
-/// stays marked and goes up at the next start).
+/// stays marked and goes up at the next start). A restart gets longer while a paid request is unanswered
+/// (`Server::stop_within`).
 const STOP_WITHIN: Duration = Duration::from_secs(6);
 /// How long the home's lock is waited for: a window being replaced (an update, a relaunch) lets go as it exits.
 const LOCK_WAIT: Duration = Duration::from_secs(15);
@@ -128,13 +129,11 @@ fn serve(
             _ = stopped => false,
             () = app.platform.stop_asked() => true,
         };
-        if tokio::time::timeout(STOP_WITHIN, server.stop())
-            .await
-            .is_err()
-        {
+        let within = server.stop_within(STOP_WITHIN);
+        if tokio::time::timeout(within, server.stop()).await.is_err() {
             eprintln!(
                 "edit: the server took more than {} s to stop; quitting anyway",
-                STOP_WITHIN.as_secs()
+                within.as_secs()
             );
         }
         Some(outside)

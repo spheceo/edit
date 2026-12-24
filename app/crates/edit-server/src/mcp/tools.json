@@ -1844,7 +1844,7 @@
     }
   },
   {
-    "description": "Puts the edit up on its review link, when asked. Only when the user asks (\"put this up on the review site\"): it exports the whole edit as it is now with the last share's settings and watermark, then a 720p copy goes up on feedback.spheceo.com, where anyone with the link comments at a moment of the video. The first share makes the link; after that it replaces the latest version when no one has commented on it, or adds the next version when someone has (Edit decides, as the Export dialog does). It shows on the Exports page while it runs. Says which it did, with the link: give the user that line. Their notes wait for the user to ask you to pull them (pull_feedback).",
+    "description": "Puts the edit up on its review link, when asked. Only when the user asks (\"put this up on the review site\"): it exports the whole edit as it is now with the last share's settings and watermark, then a 720p copy goes up on feedback.spheceo.com, where anyone with the link comments at a moment of the video. The first share makes the link; after that a changed edit is the next version, and the same edit again replaces the latest one when no one has commented on it (Edit decides, as the Export dialog does). It shows on the Exports page while it runs. Says which it did, with the link: give the user that line. Their notes wait for the user to ask you to pull them (pull_feedback).",
     "inputSchema": {
       "properties": {
         "path": {

@@ -1611,6 +1611,25 @@ async fn an_export_is_shared_heard_approved_pulled_and_its_link_deleted() {
     );
     assert_eq!(view["notes"], json!([]));
     assert_eq!(view["next"]["replace"], true, "{view}");
+    assert_eq!(reviews::next_share(&client.app, &id), (1, true));
+    // A changed cut is a new version, whatever anyone said of the last (#229).
+    client
+        .app
+        .store
+        .update(&id, "test", |project| {
+            project.settings.fps = 25;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(reviews::next_share(&client.app, &id), (2, false));
+    client
+        .app
+        .store
+        .update(&id, "test", |project| {
+            project.settings.fps = 30;
+            Ok(())
+        })
+        .unwrap();
 
     // A reviewer's note is heard: it's on the review and counts as feedback.
     mock.world.lock().unwrap().review_notes.push(json!({

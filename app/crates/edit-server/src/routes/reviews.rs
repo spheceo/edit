@@ -100,7 +100,7 @@ async fn share(
         Some(Value::Object(options)) => options,
         _ => reviews::next_share_options(&app, &id),
     };
-    // Comments decide: no comment on the latest version, this replaces it; any comment, the next version.
+    // The same edit again, with no comment on it, replaces the latest version; anything else is the next one.
     let (_, replace) = reviews::next_share(&app, &id);
     let watermark = match value("watermark") {
         Some(Value::String(mark)) if !mark.is_empty() => Some(Some(mark)),

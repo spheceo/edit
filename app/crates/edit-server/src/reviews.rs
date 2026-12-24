@@ -368,15 +368,34 @@ fn notes_of(state: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(|notes| notes.values())
 }
 
-/// What the project's next share makes: the version, and whether it replaces the latest (no comment on it).
+/// What the project's next share makes: the version, and whether it replaces the latest.
 pub fn next_share(app: &App, project: &str) -> (i64, bool) {
+    let live = app.store.get(project);
+    // A version shared in another language only is named by the edit in it.
+    next_share_of(app, project, |made| {
+        live.as_ref().is_some_and(|live| {
+            let edit = &live.project;
+            exports::timeline_hash(edit) == made
+                || edit
+                    .languages
+                    .keys()
+                    .any(|code| exports::timeline_hash(&in_language(edit, code)) == made)
+        })
+    })
+}
+
+/// `next_share`, of the edit `same` knows by its `timeline_hash`. Only the same edit shared again, with no comment on it, replaces the
+/// latest version: a changed cut is always the next one, so nobody watches the new one taking it for the old (#81, #229).
+fn next_share_of(app: &App, project: &str, same: impl Fn(&str) -> bool) -> (i64, bool) {
     let state = read(app);
     let versions = versions_of(shared_of(&state, project));
     let latest = versions.iter().map(n_of).max().unwrap_or(0);
     // An approved cut stays approved. Another project's upload also lives
     // under that project's storage prefix, so never overwrite it in place.
     let replace = versions.iter().any(|one| {
-        n_of(one) == latest && text_of(one, "exportProject").is_none_or(|owner| owner == project)
+        n_of(one) == latest
+            && text_of(one, "exportProject").is_none_or(|owner| owner == project)
+            && same(&edit_of(one))
     }) && shared_of(&state, project)
         .and_then(|v| v.get("approved"))
         .is_none_or(Value::is_null)
@@ -1710,10 +1729,15 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     };
     let mut replace = args.get("replace") == Some(&Value::Bool(true));
     let uploaded = args.get("uploaded") == Some(&Value::Bool(true));
-    // A version is gone over only while no one has a note on it: asked again with the notes heard now.
+    // A version is gone over only with its own edit, while no one has a note on it: asked again with the notes heard now.
     if replace && !uploaded {
         let unheard = poll(app).await.err();
-        if unheard.is_some() || !next_share(app, project).1 {
+        if unheard.is_some()
+            || !next_share_of(app, project, |made| {
+                chosen.timeline.as_deref() == Some(made)
+            })
+            .1
+        {
             replace = false;
             let at = share_job(app, project)
                 .and_then(|job| job.step)
@@ -1727,7 +1751,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                         live.project.name
                     ),
                     None => format!(
-                        "{}: a note came in on the latest version, so this goes up as the next one instead of replacing it",
+                        "{}: the latest version has a note or is of another edit, so this goes up as the next one instead of replacing it",
                         live.project.name
                     ),
                 },

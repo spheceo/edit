@@ -4,7 +4,9 @@
 //! can be undone later. Undoing is a new revision, so an undo is undone the
 //! same way (that's redo). Kept for a project's last MOST changes in
 //! `projects/changes/<id>.jsonl`, a line each, so a restart forgets nothing;
-//! the same file the Bun server keeps.
+//! the same file the Bun server keeps. In memory a patch stays the text it is
+//! in that file, read only to undo: read whole, 303 MB of these files (61
+//! projects, Dec 25) held 2.7 GB for as long as the server ran.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -12,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
 use serde_json::Value;
 
 use crate::store::{Live, Store};
@@ -48,10 +51,18 @@ pub struct Change {
     pub tracks: Option<Vec<String>>,
     /// What changed, in a line.
     pub what: String,
-    /// Takes this change back.
-    pub undo: Value,
+    /// Takes this change back: a patch, as its JSON.
+    undo: Box<RawValue>,
     /// What it changed (the patch's ids and fields).
     pub touched: Vec<String>,
+}
+
+impl Change {
+    /// The patch that takes this change back.
+    fn undo(&self) -> Result<Value, String> {
+        serde_json::from_str(self.undo.get())
+            .map_err(|error| format!("rev {}'s undo doesn't read: {error}", self.rev))
+    }
 }
 
 thread_local! {
@@ -164,7 +175,8 @@ impl Changes {
             .collect();
         let mut out = Vec::new();
         for change in list.iter().rev().take_while(|one| one.rev > since) {
-            let Some(undo) = change.undo.pointer("/lists/clips") else {
+            let undo = change.undo().unwrap_or_default();
+            let Some(undo) = undo.pointer("/lists/clips") else {
                 continue;
             };
             let listed = |name: &str| {
@@ -217,6 +229,9 @@ impl Changes {
         if crate::patch::empty(&forward) {
             return;
         }
+        let Ok(undo) = to_raw_value(&crate::patch::diff(&new, &old)) else {
+            return;
+        };
         let (clips, spans) = clips_changed(&old, &forward);
         let tracks = tracks_added(&old, &forward);
         let call = CALL.with(|call| call.borrow().clone());
@@ -237,7 +252,7 @@ impl Changes {
             spans: None,
             tracks: (!tracks.is_empty()).then_some(tracks),
             what: summary(&forward),
-            undo: crate::patch::diff(&new, &old),
+            undo,
             touched: crate::patch::touched(&forward).into_iter().collect(),
         };
         let change = Change {
@@ -429,7 +444,7 @@ pub fn undo(store: &Store, id: &str, which: Undo, origin: &str) -> Result<String
         let now = serde_json::to_value(&*project).map_err(|error| error.to_string())?;
         let mut restored = now.clone();
         for one in &newest_first {
-            edit_core::patch::apply(&mut restored, &one.undo)?;
+            edit_core::patch::apply(&mut restored, &one.undo()?)?;
         }
         if let (Some(restored), Some(now)) = (restored.as_object_mut(), now.as_object()) {
             for key in IDENTITY {

@@ -1,0 +1,71 @@
+# No code: the features our crates' dependencies are built with, named once.
+#
+# Cargo builds a dependency with the features the crates in *this* command ask for, so `test -p edit-server`,
+# `clippy --workspace`, `build -p edit-window` and the dev server each wanted a slightly different tokio, serde and syn,
+# and with them another copy of all that's built on those: wgpu 6 times over, the engine 10, the server 9 (Dec 25). The
+# crates that depend on this one get these with the same features whatever the command, so a build made for one serves
+# the next.
+#
+# When a dependency is built twice again, `cargo tree -e features -i <crate> -p <ours>` for the two commands says which
+# feature differs; add it here. edit-core and edit-render don't depend on this, so the browser's engine is as it was.
+[package]
+name = "edit-shared-features"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+bitflags = { version = "2", features = ["serde"] }
+foldhash = "0.2"
+futures-util = "0.3"
+hashbrown = "0.17"
+icu_properties = "2"
+indexmap = "2"
+libc = "0.2"
+memchr = "2"
+mio = { version = "1", features = ["log"] }
+serde = { version = "1", features = ["alloc", "derive", "rc"] }
+serde_core = { version = "1", features = ["alloc", "rc"] }
+serde_json = { version = "1", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+slab = "0.4"
+smallvec = { version = "1", features = ["const_generics", "const_new"] }
+stable_deref_trait = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time", "tracing"] }
+toml_datetime = { version = "1", features = ["serde"] }
+tracing = "0.1"
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# As the window's: Tauri asks for the first, its crash guard for the second.
+objc2 = { version = "0.6", features = ["disable-encoding-assertions", "exception"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["net", "process"] }
+
+# What build scripts and derive macros are compiled with, which Cargo resolves apart from the rest.
+[build-dependencies]
+bitflags = { version = "2", features = ["serde"] }
+cc = { version = "1", features = ["parallel"] }
+foldhash = "0.2"
+getrandom = "0.4"
+hashbrown = "0.17"
+indexmap = "2"
+libc = "0.2"
+memchr = "2"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+serde = { version = "1", features = ["alloc", "derive", "rc"] }
+serde_core = { version = "1", features = ["alloc", "rc"] }
+serde_json = { version = "1", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+smallvec = { version = "1", features = ["const_generics", "const_new"] }
+syn = { version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+toml_datetime = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+# Nothing here is used, only named.
+[lints.cargo]
+unused_dependencies = "allow"

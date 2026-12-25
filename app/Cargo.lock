@@ -1128,6 +1128,7 @@ dependencies = [
 name = "edit-cli"
 version = "0.0.0"
 dependencies = [
+ "edit-shared-features",
  "futures-util",
  "libc",
  "regex",
@@ -1169,6 +1170,7 @@ dependencies = [
  "edit-clean",
  "edit-core",
  "edit-render",
+ "edit-shared-features",
  "fontdue",
  "jpeg-encoder",
  "libc",
@@ -1208,6 +1210,7 @@ dependencies = [
  "edit-effect-spec",
  "edit-engine",
  "edit-render",
+ "edit-shared-features",
  "flate2",
  "futures-util",
  "getrandom 0.3.4",
@@ -1231,6 +1234,40 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "tower-http",
+]
+
+[[package]]
+name = "edit-shared-features"
+version = "0.0.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "cc",
+ "foldhash 0.2.0",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hashbrown 0.17.1",
+ "icu_properties",
+ "indexmap 2.14.2",
+ "libc",
+ "memchr",
+ "mio",
+ "objc2",
+ "proc-macro2",
+ "rustix",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "slab",
+ "smallvec",
+ "stable_deref_trait",
+ "syn 2.0.119",
+ "syn 3.0.7",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml_datetime 1.1.2+spec-1.1.0",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1996,6 +2033,8 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
+ "allocator-api2",
+ "equivalent",
  "foldhash 0.2.0",
 ]
 

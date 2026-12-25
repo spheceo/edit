@@ -27,6 +27,7 @@ name = "edit-server"
 path = "src/main.rs"
 
 [dependencies]
+edit-shared-features.workspace = true
 edit-core.workspace = true
 edit-effect-spec.workspace = true
 edit-engine.workspace = true

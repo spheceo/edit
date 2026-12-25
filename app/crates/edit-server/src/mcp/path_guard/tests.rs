@@ -281,3 +281,24 @@ fn a_very_long_line_is_looked_through_in_bounds() {
     place.says(&format!("~/Clips/a.mp4 {}", "and so on ".repeat(20_000)));
     assert!(place.reads("Clips/a.mp4"));
 }
+
+#[test]
+fn readings_end_where_a_name_would_be_too_long() {
+    let long = "n".repeat(NAME_MOST);
+    for rest in [
+        "/a/b.mp4".to_owned(),
+        format!("/{long}"),
+        format!("/{long} more words"),
+        format!("/a/{long}/b c"),
+        format!("/a b/{long}x/c d/e"),
+        format!("/a/{long} ....,,,, and on"),
+        format!("/{}", "word ".repeat(200)),
+    ] {
+        let furthest = furthest_end(&rest);
+        for end in 0..=rest.len() {
+            let text = rest.get(..end).unwrap();
+            let refused = text.split('/').any(|name| name.len() > NAME_MOST);
+            assert_eq!(refused, end > furthest, "{rest} cut at {end}");
+        }
+    }
+}

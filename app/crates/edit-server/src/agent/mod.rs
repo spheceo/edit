@@ -37,6 +37,7 @@ pub mod sessions;
 pub mod slots;
 pub mod support;
 pub(crate) mod typed;
+pub(crate) mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -127,6 +128,8 @@ pub struct Timing {
     pub ready_for: Duration,
     /// How often waiting first messages are looked at.
     pub first_prompt_every: Duration,
+    /// How often the work a wake is for is looked at, and how long it has to be over (tests); `None`: wake.rs's.
+    pub wake: Option<(Duration, Duration)>,
     /// The most turns nobody is watching start at once, memory taken as fine (tests); `None`: this machine's.
     pub slots: Option<usize>,
 }
@@ -146,6 +149,7 @@ impl Default for Timing {
             models_delay: Duration::from_secs(20),
             ready_for: Duration::from_secs(300),
             first_prompt_every: Duration::from_secs(5),
+            wake: None,
             slots: None,
         }
     }
@@ -311,6 +315,8 @@ pub struct Agents {
     disk: disk::Writer,
     /// The files and projects the person named here (typed.rs).
     typed: typed::Typed,
+    /// Long work the agents aren't staying up for (wake.rs).
+    wakes: wake::Wakes,
 }
 
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
@@ -379,6 +385,7 @@ impl Agents {
         Self {
             support: support::Support::open(home),
             typed: typed::Typed::open(&dir),
+            wakes: wake::Wakes::open(&dir),
             home: home.to_path_buf(),
             dir,
             state: Mutex::new(state),
@@ -848,7 +855,7 @@ pub fn turn_view(app: &App, key: &str, send_id: Option<&str>) -> TurnView {
         .get(from + 1..)
         .unwrap_or_default()
         .iter()
-        .position(user);
+        .position(|one| user(one) && !one.text.starts_with(wake::GOES_ON));
     let end = next.map_or(chat.entries.len(), |at| from + 1 + at);
     TurnView {
         // Its turn runs while it's the chat's latest message and the chat's turn runs.
@@ -3467,7 +3474,7 @@ fn notice_line(text: &str) -> String {
 
 /// The project's agent is done with the person's last message: they hear the changes are done, or why it stopped.
 fn settled(app: &Arc<App>, root: &str) {
-    if crate::local::Kind::under_way(app.agent.checks.as_ref(), root) {
+    if crate::local::Kind::under_way(app.agent.checks.as_ref(), root) || wake::pending(app, root) {
         return;
     }
     let notice = {
@@ -4224,6 +4231,7 @@ pub fn attach(app: &Arc<App>) {
     crate::end_check::attach(app);
     freshen_models(app);
     first_prompt::start(app);
+    wake::attach(app);
     pictures::start_pruning(app);
     sessions::start(app);
 }
@@ -4437,8 +4445,11 @@ pub(crate) fn check_generation(app: &App, id: &str) -> Option<u64> {
         .then_some(chat.generation)
 }
 
-/// A queued turn continues the same changes, so keep the original snapshot.
+/// A queued turn continues the same changes, so keep the original snapshot. So does one a wake starts.
 pub(crate) fn work_continues(app: &App, id: &str) -> bool {
+    if wake::pending(app, id) {
+        return true;
+    }
     let state = app.agent.state.lock();
     busy(&state, id)
         || state

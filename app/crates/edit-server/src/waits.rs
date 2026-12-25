@@ -462,6 +462,11 @@ pub fn turn_now(app: &App, project: &str, since: Option<u64>, send: Option<&str>
         return Outcome::pending(format!("the agent is {line}"));
     }
     let entries = &view.entries;
+    if let Some((was, asked)) = crate::agent::wake::waiting(app, project) {
+        if send.is_none() || entries.iter().any(|entry| entry.id == asked) {
+            return Outcome::pending(format!("the agent goes on once this is over: {was}"));
+        }
+    }
     let asked = entries.iter().rposition(|entry| entry.kind == "user");
     if let (None, Some(since)) = (send, since) {
         let old = asked

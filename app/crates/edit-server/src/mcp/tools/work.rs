@@ -239,8 +239,12 @@ fn rendering(app: &App, project: &str) -> Option<String> {
                 .unwrap_or("an effect")
                 .to_owned();
             let drawn = one.get("drawn").and_then(Value::as_u64).unwrap_or(0);
+            let left = one.get("eta_s").and_then(Value::as_u64);
+            let left = left.map_or_else(String::new, |s| {
+                format!(", {} left", crate::waits::about(s.saturating_mul(1000)))
+            });
             match one.get("frames").and_then(Value::as_u64) {
-                Some(frames) if frames > 0 => format!("{name} ({drawn}/{frames} frames)"),
+                Some(frames) if frames > 0 => format!("{name} ({drawn}/{frames} frames{left})"),
                 _ => name,
             }
         })
@@ -270,10 +274,31 @@ fn remaining_ms(app: &App, project: &str, kinds: &[&str]) -> Option<u64> {
         let left = cleaning(app, project).and_then(|(_, eta)| eta);
         remaining = remaining.max(left.map(|s| s.saturating_mul(1000)));
     }
+    if kinds.contains(&"render") {
+        let renders = crate::effects::render::under_way(app);
+        let left = renders
+            .iter()
+            .filter(|one| one.get("project").and_then(Value::as_str) == Some(project))
+            .filter_map(|one| one.get("eta_s").and_then(Value::as_u64))
+            .max();
+        remaining = remaining.max(left.map(|s| s.saturating_mul(1000)));
+    }
     remaining
 }
 
-fn running_line(app: &App, project: &str, kinds: &[&str]) -> Option<String> {
+/// How `kinds` came out, for a turn that starts as they end.
+pub(crate) fn ended_lines(app: &App, project: &str, kinds: &[&str]) -> String {
+    let mut said = Vec::new();
+    if kinds.contains(&"clean") {
+        said.extend(cleaned(app, project).map(|ended| format!("The last clean:\n{ended}")));
+    }
+    if kinds.contains(&"render") {
+        said.extend(crate::effects::render::untold_failures(app, project));
+    }
+    said.iter().map(|line| format!("\n{line}")).collect()
+}
+
+pub(crate) fn running_line(app: &App, project: &str, kinds: &[&str]) -> Option<String> {
     let mut said = Vec::new();
     if kinds.contains(&"watch") && crate::watch::watching(app, project) {
         said.push(app.pace.windows(project).map_or_else(
@@ -366,6 +391,9 @@ pub async fn wait(call: ToolCall) -> Answer {
     let (app, project) = (&call.app, call.project.as_str());
     let running = || running_line(app, project, &kinds);
     let Some(before) = running() else {
+        if call.caller.in_app {
+            crate::agent::wake::forget(app, project, &kinds);
+        }
         // Asked for by name: it may have ended between calls.
         let ended = named
             .iter()
@@ -383,6 +411,13 @@ pub async fn wait(call: ToolCall) -> Answer {
             .get(&key_of("clean", project, ""))
             .is_some_and(|row| row.live());
     let estimate = remaining_ms(app, project, &kinds).map(|ms| ms.div_ceil(1000));
+    // Hours of it aren't sat out: each look is a round trip, and the turn would stay up all along (#233).
+    let long = estimate.is_some_and(|s| s >= crate::agent::wake::LONG.as_secs());
+    if long && call.caller.in_app && crate::agent::wake::set(app, project, &kinds, &before) {
+        return Ok(text(format!(
+            "still running: {before}. Don't wait for it. Do what can be done without it, then end your turn and tell the person in a line what's still running: Edit starts you again by itself once it's over, and you finish the task then."
+        )));
+    }
     let asked = call.int("at_most").filter(|most| *most >= 0).map_or_else(
         || estimate.map_or(MOST_S, |eta| eta + 5),
         |most| u64::try_from(most).unwrap_or(MOST_S),
@@ -415,6 +450,9 @@ pub async fn wait(call: ToolCall) -> Answer {
     let waited = format!("{} s", started.elapsed().as_secs_f64().round());
     match last {
         None => {
+            if call.caller.in_app {
+                crate::agent::wake::forget(app, project, &kinds);
+            }
             let ended = cleaning_before.then(|| cleaned(app, project)).flatten();
             let ended = ended.map_or_else(String::new, |ended| format!("\n{ended}"));
             Ok(text(format!(

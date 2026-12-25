@@ -2,7 +2,8 @@
 //! temporary home) speaks the real protocol over stdin/stdout: it answers `--version`, `auth status` and the
 //! `initialize` and `interrupt` control requests, and for each user message streams a turn (system init, partial
 //! text, the assistant's message, its result). Words in the message steer it: `[slow N]` works N seconds (an
-//! interrupt cuts it short), `[tool]` calls Edit's MCP server over HTTP with the `--mcp-config` it was given,
+//! interrupt cuts it short), `[tool]` calls Edit's MCP server over HTTP with the `--mcp-config` it was given
+//! (`[wait]` its wait tool),
 //! `[picture /a/file.png]` answers with that picture, `[error why]` fails the turn. Every start (its argv and cwd),
 //! prompt, interrupt and MCP answer is written to its log for the tests to read. No real Claude is ever asked.
 #![allow(
@@ -179,6 +180,8 @@ def turn(message):
         emit({"type": "user", "session_id": session, "parent_tool_use_id": None,
               "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "is_error": failed,
                                                        "content": [{"type": "text", "text": said}]}]}})
+    if "[wait]" in text:
+        call_edit("wait", {"for": ["clean"]})
     answer = "Done."
     if "[ask" in text:
         answer = "Cut it. " + after(text, "[ask") + "?"
@@ -1422,4 +1425,80 @@ async fn only_the_agents_idle_sessions_no_chat_goes_on_with_are_swept() {
         "the person's own sessions stay"
     );
     server.stop().await;
+}
+
+/// #233: an agent stayed in its turn for five hours, looking at a render again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_ends_on_long_work_and_edit_starts_the_next_when_its_over() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home, |timing| {
+        timing.wake = Some((Duration::from_millis(50), Duration::from_millis(150)));
+    })
+    .await;
+    let id = live.project("Long work").await;
+    let begin = || {
+        // A twentieth done in a minute: 19 more to go.
+        let args = json!({
+            "fraction": 0.05, "chunks_from": 0.0, "chunks_since_ms": edit_server::files::now_ms() - 60_000,
+            "chunks_done": 1, "chunks_total": 100
+        });
+        let args = args.as_object().unwrap().clone();
+        live.app
+            .jobs
+            .begin("clean", &id, args, "", Some("file 1 of 1"))
+    };
+    let waits = |log: &[Value]| log.iter().filter(|line| line["mcp"] == "wait").count();
+    let running = |chat: &Value| chat["running"] == json!(true);
+
+    let job = begin();
+    live.say(&id, "Clean it and finish the edit [wait]").await;
+    let log = live
+        .until_log("the wait's answer", |log| waits(log) == 1)
+        .await;
+    let said = log.iter().find(|line| line["mcp"] == "wait").unwrap();
+    let said = said["text"].as_str().unwrap();
+    assert!(said.contains("Edit starts you again by itself"), "{said}");
+    live.until_chat(&id, "the turn's end", |chat| !running(chat))
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(live.prompts().len(), 1, "nothing starts while it runs");
+    // `edit do --wait` isn't told it ended.
+    let now = edit_server::waits::turn_now(&live.app, &id, None, None);
+    assert!(
+        now.line.contains("goes on once this is over"),
+        "{}",
+        now.line
+    );
+
+    live.app
+        .jobs
+        .settle(&job, edit_server::jobs::State::Done, None, None);
+    live.until_log("the turn Edit starts", |_| live.prompts().len() == 2)
+        .await;
+    let prompt = live.prompts().remove(1);
+    assert!(
+        prompt.contains("What you were waiting for is over"),
+        "{prompt}"
+    );
+    live.until_chat(&id, "its end", |chat| !running(chat)).await;
+
+    // A message since then takes its place.
+    let job = begin();
+    live.say(&id, "And again [wait]").await;
+    live.until_log("the second wait", |log| waits(log) == 2)
+        .await;
+    live.until_chat(&id, "the turn's end", |chat| !running(chat))
+        .await;
+    live.say(&id, "Leave it").await;
+    live.until_log("that message", |_| live.prompts().len() == 4)
+        .await;
+    live.app
+        .jobs
+        .settle(&job, edit_server::jobs::State::Done, None, None);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(live.prompts().len(), 4);
+    live.stop().await;
 }

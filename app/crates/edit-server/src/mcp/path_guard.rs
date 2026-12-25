@@ -497,6 +497,7 @@ fn mentions(line: &str) -> Vec<Mention> {
             .map(|close| rest.match_indices(close).map(|(at, _)| at).collect())
             .unwrap_or_default();
         if closes.is_empty() {
+            let furthest = furthest_end(rest);
             let ends = std::iter::once(rest.len()).chain(
                 rest.char_indices()
                     .rev()
@@ -505,6 +506,12 @@ fn mentions(line: &str) -> Vec<Mention> {
             );
             for end in ends {
                 let text = rest.get(..end).unwrap_or("").trim_end();
+                let trimmed = text.trim_end_matches(|c: char| ".,;:!?)]}>\"'`”’»…".contains(c));
+                // `add` would refuse both: passed over before the rest of the line is read, or a long line is read
+                // again from each of its spaces (a 200 KB one took over 4 minutes in CI, Dec 25).
+                if trimmed.len() > furthest {
+                    continue;
+                }
                 let after = rest.get(end..).unwrap_or("");
                 // More of the same path after it (`/a/My clips/b.mp4` cut at `/a/My`), not another one.
                 let more = after
@@ -512,7 +519,6 @@ fn mentions(line: &str) -> Vec<Mention> {
                     .take_while(|word| !word.starts_with('/') && !word.starts_with("~/"))
                     .any(|word| word.contains('/') && !word.contains("://"));
                 add(text, more);
-                let trimmed = text.trim_end_matches(|c: char| ".,;:!?)]}>\"'`”’»…".contains(c));
                 if trimmed != text {
                     add(trimmed, more);
                 }
@@ -525,6 +531,19 @@ fn mentions(line: &str) -> Vec<Mention> {
         out.push(found);
     }
     out
+}
+
+/// The furthest a reading of `rest` can end with no name in it longer than `NAME_MOST`: one that ends later has such a
+/// name, and one that ends here or before hasn't.
+fn furthest_end(rest: &str) -> usize {
+    let mut start = 0;
+    for name in rest.split('/') {
+        if name.len() > NAME_MOST {
+            return start + NAME_MOST;
+        }
+        start += name.len() + 1;
+    }
+    rest.len()
 }
 
 /// A path as a terminal writes it (`My\ clip.mp4`) without the backslashes.

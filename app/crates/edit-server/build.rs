@@ -1,7 +1,6 @@
 //! The web UI inside the binary (`embed-web`, MIGRATION.md S10): every file of the built UI (`apps/web/dist`, or
 //! `EDIT_WEB_DIST`) as an `include_bytes!` in `$OUT_DIR/web.rs`, sorted by path for http/assets.rs to look up. Without
 //! the feature the table is empty. Nightlies ship the UI separately and dev reads it from disk.
-//! For `just check-server`, also generate the combined test module list inside Cargo's build directory.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,11 +11,6 @@ fn main() {
     let Some(out) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
         fail("no OUT_DIR");
     };
-    if std::env::var_os("CARGO_FEATURE_CI_SUITES").is_some() {
-        if let Err(error) = test_modules(&out) {
-            fail(&format!("listing the server integration tests: {error}"));
-        }
-    }
     let mut table = String::from("&[\n");
     if std::env::var_os("CARGO_FEATURE_EMBED_WEB").is_some() {
         let dist = match std::env::var_os("EDIT_WEB_DIST") {
@@ -47,24 +41,6 @@ fn main() {
     if let Err(error) = std::fs::write(out.join("web.rs"), table) {
         fail(&format!("writing web.rs: {error}"));
     }
-}
-
-// Cargo keeps discovering each tests/*.rs individually. The runner checks the combined program's
-// cases against those targets, so a missing suite (including a new target in a subfolder) fails CI.
-fn test_modules(out: &Path) -> std::io::Result<()> {
-    println!("cargo:rerun-if-changed=tests");
-    let mut modules = Vec::new();
-    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "rs") {
-            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                fail(&format!("invalid test name: {}", path.display()));
-            };
-            modules.push(format!("#[path = {path:?}]\nmod {name};\n"));
-        }
-    }
-    modules.sort();
-    std::fs::write(out.join("ci_suites.rs"), modules.concat())
 }
 
 /// Every file under `dir` (hidden ones left out): its path as served (`assets/app-1.js`) and on disk.

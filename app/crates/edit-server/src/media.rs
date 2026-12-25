@@ -860,7 +860,9 @@ pub fn make_thumbs(
                         return;
                     }
                     let at = format!("{:.3}", n as f64 * interval);
-                    let _ = read(&["-ss".to_owned(), at], &frame(n), 1);
+                    // One frame a read, four at once: a decoder's thread for every core only cost more.
+                    let one = ["-threads", "1", "-ss", &at].map(str::to_owned);
+                    let _ = read(&one, &frame(n), 1);
                 });
             }
         });

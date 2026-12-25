@@ -325,6 +325,11 @@ pub(crate) fn budget_full() -> bool {
     nvenc() && held().len() >= cap()
 }
 
+/// Places left in the budget now, for work that can use several.
+pub(crate) fn free() -> usize {
+    cap().saturating_sub(held().len())
+}
+
 fn claim(label: &str, over: bool) -> Option<Slot> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let limit = cap();

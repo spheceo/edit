@@ -26,6 +26,7 @@ use edit_core::{audio_segments, evaluate_seen, AudioSegment, Layer, Media, Proje
 use edit_render::{frame::Framing, text::BUNDLED_FONTS, wgpu, wgpu::WriteOnly, Renderer};
 
 use crate::export::{EncoderProfile, ExportOptions, Format, Plan};
+use crate::lanes::Ranges;
 use crate::pipe_writer::WriterOptions;
 
 /// A chunk's encoder: the Mac's AVAssetWriter for its own hardware profile,
@@ -3604,29 +3605,36 @@ fn export_chunked(
         };
         // Every export uses the timestamped reader to select source
         // pictures. NVENC still encodes the selected output frames.
-        let ranges: Vec<(i64, i64)> = these.iter().map(|chunk| (chunk.start, chunk.end)).collect();
-        let sink = Sink::Chunks(ChunkSink {
-            todo: these
-                .iter()
-                .map(|chunk| {
-                    (
-                        chunk.start,
-                        chunk.end,
-                        chunks::made(dir, &chunk.key, extension),
-                    )
-                })
-                .collect(),
-            open: None,
-            closing: None,
-            size: (plan.width, plan.height),
-            framing: framed,
-            fps,
-            settings: chunk_opts,
-        });
-        crate::log::time_on("export", "export: native video", &project.id, || {
-            render_frames(project, &ranges, sink, cache, cancel, &mut |done| {
-                progress(from + done * share)
+        let drawn: Vec<ChunkFile> = these
+            .iter()
+            .map(|chunk| {
+                let file = chunks::made(dir, &chunk.key, extension);
+                (chunk.start, chunk.end, file)
             })
+            .collect();
+        let sink = |chunks, shared| {
+            Sink::Chunks(ChunkSink {
+                chunks,
+                shared,
+                open: None,
+                closing: None,
+                size: (plan.width, plan.height),
+                framing: framed,
+                fps,
+                settings: chunk_opts,
+            })
+        };
+        let on_card = settings.profile == EncoderProfile::HwNvenc;
+        crate::log::time_on("export", "export: native video", &project.id, || {
+            draw_chunks(
+                project,
+                &drawn,
+                on_card,
+                &sink,
+                cache,
+                cancel,
+                &mut |done| progress(from + done * share),
+            )
         })
     };
     let old = match &last {
@@ -4031,27 +4039,28 @@ pub fn render_chunks(
         files.push(file);
     }
     if !todo.is_empty() {
-        let ranges: Vec<(i64, i64)> = todo.iter().map(|chunk| (chunk.start, chunk.end)).collect();
-        let sink = Sink::Chunks(ChunkSink {
-            todo: todo
-                .iter()
-                .map(|chunk| {
-                    (
-                        chunk.start,
-                        chunk.end,
-                        chunks::made(&dir, &chunk.key, extension),
-                    )
-                })
-                .collect(),
-            open: None,
-            closing: None,
-            size: (plan.width, plan.height),
-            framing: framing(project, options, plan),
-            fps: project.fps(),
-            settings,
-        });
+        let drawn: Vec<ChunkFile> = todo
+            .iter()
+            .map(|chunk| {
+                let file = chunks::made(&dir, &chunk.key, extension);
+                (chunk.start, chunk.end, file)
+            })
+            .collect();
+        let sink = |chunks, shared| {
+            Sink::Chunks(ChunkSink {
+                chunks,
+                shared,
+                open: None,
+                closing: None,
+                size: (plan.width, plan.height),
+                framing: framing(project, options, plan),
+                fps: project.fps(),
+                settings,
+            })
+        };
+        let on_card = settings.profile == EncoderProfile::HwNvenc;
         crate::log::time_on("export", "export: chunks ahead", &project.id, || {
-            render_frames(project, &ranges, sink, cache, cancel, progress)
+            draw_chunks(project, &drawn, on_card, &sink, cache, cancel, progress)
         })?;
         let made: Vec<(PathBuf, i64)> = todo
             .iter()
@@ -4843,11 +4852,18 @@ fn native_writer(
     }
 }
 
+/// A chunk to draw: timeline frames `[start, end)` and its file.
+type ChunkFile = (i64, i64, PathBuf);
+/// Makes a lane's own sink for the chunks given, told whether it's one of several.
+type LaneSink<'a> = &'a (dyn Fn(Arc<[ChunkFile]>, bool) -> Sink + Sync);
+
 /// Writes each chunk of a chunked export to its own file: `<key>.partial.mp4`
 /// while it's being written, renamed to `<key>.mp4` once whole.
 struct ChunkSink {
-    /// Frames `[start, end)` and the file, in the order they're rendered.
-    todo: VecDeque<(i64, i64, PathBuf)>,
+    /// Frames `[start, end)` and the file of every chunk the export draws, its other lanes' too.
+    chunks: Arc<[ChunkFile]>,
+    /// One of several lanes: a chunk is whole before the next opens, so each has one encoder at a time.
+    shared: bool,
     /// The chunk being written: its frames, file, the file it's written to until whole, writer and frames written.
     open: Option<(i64, i64, PathBuf, PathBuf, ChunkWriter, i64)>,
     /// Previous chunk finishing asynchronously (flush lookahead + moov write + rename) while the next chunk encodes.
@@ -4886,12 +4902,11 @@ impl ChunkSink {
         }
         if self.open.is_none() {
             let (start, end, path) = self
-                .todo
-                .pop_front()
-                .ok_or("a frame came after the last chunk")?;
-            if frame != start {
-                return Err("a chunk's frames came out of order".to_owned());
-            }
+                .chunks
+                .iter()
+                .find(|chunk| chunk.0 == frame)
+                .cloned()
+                .ok_or("a chunk's frames came out of order")?;
             let partial = Self::partial(&path);
             let writer =
                 ChunkWriter::open(&partial, self.size.0, self.size.1, self.fps, self.settings)?;
@@ -4936,17 +4951,15 @@ impl ChunkSink {
             }
             std::fs::rename(&partial, &path).map_err(|error| error.to_string())
         }));
+        if self.shared {
+            self.join_closing()?;
+        }
         Ok(())
     }
 
     fn finish(mut self) -> Result<(), String> {
         self.close()?;
-        self.join_closing()?;
-        if self.todo.is_empty() {
-            Ok(())
-        } else {
-            Err("the export stopped before every chunk was made".to_owned())
-        }
+        self.join_closing()
     }
 }
 
@@ -5067,6 +5080,8 @@ enum Decode {
 /// A frame the planner evaluated, and where its pictures come from.
 struct Planned {
     frame: i64,
+    /// Which range it's of.
+    range: usize,
     scene: Scene,
     decodes: Vec<(String, Decode)>,
 }
@@ -5197,7 +5212,8 @@ fn decoder(
 /// (the one idle longest, so it can get ahead), and passes the frame on.
 fn planner(
     project: &Project,
-    ranges: &[(i64, i64)],
+    ranges: &Ranges,
+    first: bool,
     jobs: Vec<mpsc::Sender<DecodeJob>>,
     planned: mpsc::SyncSender<Planned>,
     cancel: &AtomicBool,
@@ -5209,7 +5225,16 @@ fn planner(
     let mut decoders: Vec<(Option<String>, i64)> = vec![(None, i64::MIN); jobs.len()];
     // Where each decoder's reader was left: file and source seconds.
     let mut left: Vec<Option<(PathBuf, f64)>> = vec![None; jobs.len()];
-    for frame in ranges.iter().flat_map(|&(from, to)| from..to) {
+    let next = || {
+        // A lane past the first leaves the computer to whoever is watching a play on it.
+        while !first && ranges.left() && crate::util::playing() && !cancel.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        ranges.take()
+    };
+    let frames = std::iter::from_fn(next)
+        .flat_map(|(range, (from, to))| (from..to).map(move |at| (range, at)));
+    for (range, frame) in frames {
         if cancel.load(Ordering::Acquire) {
             break;
         }
@@ -5320,6 +5345,7 @@ fn planner(
         if planned
             .send(Planned {
                 frame,
+                range,
                 scene,
                 decodes,
             })
@@ -5364,14 +5390,190 @@ fn render_frames(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), String> {
+    render_lane(
+        project,
+        &Ranges::new(ranges),
+        true,
+        sink,
+        cache,
+        cancel,
+        progress,
+    )
+}
+
+/// `render_frames` for one of the lanes drawing `ranges` between them (`lanes`), the `first` or one more. Its
+/// progress is its own share of all their frames.
+fn render_lane(
+    project: &Project,
+    ranges: &Ranges,
+    first: bool,
+    sink: Sink,
+    cache: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
     crate::util::killed_on_cancel(cancel, || {
-        render_frames_watched(project, ranges, sink, cache, cancel, progress)
+        render_frames_watched(project, ranges, first, sink, cache, cancel, progress)
     })
+}
+
+/// Draws `chunks`, in the order wanted, as many at once as this computer takes (`lanes`).
+fn draw_chunks(
+    project: &Project,
+    chunks: &[ChunkFile],
+    on_card: bool,
+    sink: LaneSink,
+    cache: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
+    let lanes = crate::lanes::of(chunks.len(), on_card);
+    let spans = |of: &[ChunkFile]| of.iter().map(|one| (one.0, one.1)).collect::<Vec<_>>();
+    let one_by_one = |of: &[ChunkFile], progress: &mut dyn FnMut(f32)| {
+        render_frames(
+            project,
+            &spans(of),
+            sink(of.into(), false),
+            cache,
+            cancel,
+            progress,
+        )
+    };
+    if lanes == 1 {
+        one_by_one(chunks, progress)?;
+    } else if let Err(error) = side_by_side(project, chunks, lanes, sink, cache, cancel, progress) {
+        // A clip the cloud didn't give would stop it at the same frame: the host fetches it first.
+        let stalled = crate::util::decoders().is_some_and(|run| run.stalled_cloud.get().is_some());
+        if cancel.load(Ordering::Acquire) || stalled {
+            return Err(error);
+        }
+        let left: Vec<_> = chunks
+            .iter()
+            .filter(|one| !one.2.exists())
+            .cloned()
+            .collect();
+        crate::log::warn(
+            "export",
+            format!(
+                "{lanes} chunks at once failed ({error}); {} left, one at a time",
+                left.len()
+            ),
+        );
+        let frames = |of: &[ChunkFile]| of.iter().map(|one| one.1 - one.0).sum::<i64>() as f32;
+        let before = 1.0 - frames(&left) / frames(chunks).max(1.0);
+        one_by_one(&left, &mut |done| progress(before + done * (1.0 - before)))?;
+    }
+    if chunks.iter().all(|one| one.2.exists()) {
+        Ok(())
+    } else {
+        Err("the export stopped before every chunk was made".to_owned())
+    }
+}
+
+/// `draw_chunks` in `lanes` lanes: the first failure stops them all, and is what's said.
+fn side_by_side(
+    project: &Project,
+    chunks: &[ChunkFile],
+    lanes: usize,
+    sink: LaneSink,
+    cache: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
+    let spans: Vec<(i64, i64)> = chunks.iter().map(|one| (one.0, one.1)).collect();
+    let (ranges, all) = (Ranges::new(&spans), Arc::<[_]>::from(chunks));
+    let stop = AtomicBool::new(false);
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    // Each lane's share done, as f32 bits: this thread reports them together.
+    let done: Vec<std::sync::atomic::AtomicU32> = (0..lanes).map(|_| Default::default()).collect();
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let (ranges, stop, failed) = (&ranges, &stop, &failed);
+        let drawing: Vec<_> = done
+            .iter()
+            .enumerate()
+            .map(|(lane, done)| {
+                let (decoders, all) = (crate::util::decoders(), Arc::clone(&all));
+                scope.spawn(move || {
+                    // However it ends early, the others end with it.
+                    struct Ends<'a>(&'a AtomicBool, bool);
+                    impl Drop for Ends<'_> {
+                        fn drop(&mut self) {
+                            if !self.1 {
+                                self.0.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    let mut ends = Ends(stop, false);
+                    let drawn = crate::util::with_decoders(decoders, || {
+                        let mut tell = |share: f32| done.store(share.to_bits(), Ordering::Relaxed);
+                        render_lane(
+                            project,
+                            ranges,
+                            lane == 0,
+                            sink(all, true),
+                            cache,
+                            stop,
+                            &mut tell,
+                        )
+                    });
+                    match drawn {
+                        Ok(()) => ends.1 = true,
+                        // Stopped by another's failure, or the export's Stop.
+                        Err(error) if error == "cancelled" => {}
+                        Err(error) => {
+                            failed.lock().get_or_insert(error);
+                        }
+                    }
+                })
+            })
+            .collect();
+        while !drawing
+            .iter()
+            .all(std::thread::ScopedJoinHandle::is_finished)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            if cancel.load(Ordering::Acquire) {
+                stop.store(true, Ordering::Release);
+            }
+            let share = done
+                .iter()
+                .map(|one| f32::from_bits(one.load(Ordering::Relaxed)));
+            progress(share.sum::<f32>().min(1.0));
+        }
+        for lane in drawing {
+            if lane.join().is_err() {
+                failed
+                    .lock()
+                    .get_or_insert_with(|| "drawing the export's chunks crashed".to_owned());
+            }
+        }
+    });
+    if cancel.load(Ordering::Acquire) {
+        return Err("cancelled".to_owned());
+    }
+    if let Some(error) = failed.into_inner() {
+        return Err(error);
+    }
+    if stop.load(Ordering::Acquire) {
+        return Err("the export stopped part-way through a chunk".to_owned());
+    }
+    let frames = ranges.frames();
+    crate::log::info(
+        "export",
+        format!(
+            "{frames} frames in {}, {lanes} chunks at once: {:.0} a second",
+            crate::log::human(started.elapsed()),
+            frames as f64 / started.elapsed().as_secs_f64().max(1e-3)
+        ),
+    );
+    Ok(())
 }
 
 fn render_frames_watched(
     project: &Project,
-    ranges: &[(i64, i64)],
+    ranges: &Ranges,
+    first: bool,
     mut sink: Sink,
     cache: &Path,
     cancel: &AtomicBool,
@@ -5392,11 +5594,7 @@ fn render_frames_watched(
             }
         })
         .collect();
-    let total = ranges
-        .iter()
-        .map(|(from, to)| to - from)
-        .sum::<i64>()
-        .max(1);
+    let total = ranges.frames().max(1);
     // An export's chunks (a range each): each one's time goes to the host's timings as one span (`chunk_span`).
     let chunked = matches!(sink, Sink::Chunks(_));
     std::thread::scope(|scope| {
@@ -5422,7 +5620,7 @@ fn render_frames_watched(
         let planning = decoders.clone();
         scope.spawn(move || {
             crate::util::with_decoders(planning, || {
-                planner(project, ranges, job_senders, planned_tx, cancel)
+                planner(project, ranges, first, job_senders, planned_tx, cancel)
             })
         });
         let (free_tx, free) = mpsc::sync_channel::<usize>(READBACKS);
@@ -5511,7 +5709,7 @@ fn render_frames_watched(
                     ],
                 );
             };
-            let mut chunk_at = 0usize;
+            let mut chunk_at = None;
             let mut chunk_frames = 0i64;
             let mut chunk_from = (
                 Instant::now(),
@@ -5526,14 +5724,10 @@ fn render_frames_watched(
                     break;
                 };
                 on_plan += waiting.elapsed();
-                // A frame past the chunk being made: that chunk is done.
+                // Another chunk's frame: the one being made is done.
                 if chunked {
-                    while ranges
-                        .get(chunk_at)
-                        .is_some_and(|range| planned.frame >= range.1)
-                    {
+                    if chunk_at.replace(planned.range) != Some(planned.range) {
                         chunk_span(chunk_frames, chunk_from, (on_plan, on_decode, on_encode));
-                        chunk_at += 1;
                         chunk_frames = 0;
                         chunk_from = (Instant::now(), on_plan, on_decode, on_encode);
                     }
@@ -5661,8 +5855,7 @@ fn render_frames_watched(
             crate::log::info(
                 "export",
                 format!(
-                    "{} frames composited in {}; waited {} on planning, {} on decoding, {} on encoding",
-                    total,
+                    "{done} frames composited in {}; waited {} on planning, {} on decoding, {} on encoding",
                     crate::log::human(started.elapsed()),
                     crate::log::human(on_plan),
                     crate::log::human(on_decode),
@@ -7349,6 +7542,113 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Chunks drawn several at once (`crate::lanes`) are the files one at a time makes, byte for byte: nobody's export
+    /// looks different for it, and one that's part made carries on with either. When the lanes fail (a card that
+    /// refuses one more encoder) what's left is drawn one at a time, and Stop ends them all.
+    #[test]
+    fn chunks_drawn_side_by_side_are_the_same_files() {
+        let dir = temp_dir("side-by-side");
+        let red = source(&dir, "red.mp4", "red", 0.5);
+        let blue = source(&dir, "blue.mp4", "blue", 1.0);
+        let options = ExportOptions {
+            encoder: Some(EncoderProfile::SwX264),
+            ..ExportOptions::default()
+        };
+        let project = cuts(&red, &blue, &[7, 41], 0);
+        let plan = export_plan(&project, &options).unwrap();
+        let (list, _) = export_chunks(&project, &options, &plan, &HashMap::new())
+            .unwrap()
+            .unwrap();
+        assert!(list.len() >= 4, "{list:?}");
+        let keys: Vec<String> = list.iter().map(|chunk| chunk.key.clone()).collect();
+        let made = |lanes: usize| {
+            let cache = dir.join(format!("cache-{lanes}"));
+            let mut told = Vec::new();
+            let files = crate::lanes::forced(lanes, || {
+                render_chunks(
+                    &project,
+                    &options,
+                    &plan,
+                    &cache,
+                    &HashMap::new(),
+                    &keys,
+                    &AtomicBool::new(false),
+                    &mut |done| told.push(done),
+                )
+            })
+            .unwrap();
+            assert!(
+                told.iter().all(|done| (0.0..=1.0).contains(done)),
+                "{told:?}"
+            );
+            files
+                .iter()
+                .map(|file| std::fs::read(file).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let alone = made(1);
+        assert_eq!(alone.len(), list.len());
+        assert!(alone == made(3), "three at once made other files");
+
+        let chunks: Vec<ChunkFile> = list
+            .iter()
+            .map(|chunk| {
+                (
+                    chunk.start,
+                    chunk.end,
+                    dir.join(format!("{}.mp4", chunk.start)),
+                )
+            })
+            .collect();
+        let settings = native_options(&project, &options, &plan, false)
+            .unwrap()
+            .unwrap();
+        let refuses = |refused: bool| {
+            let fps = project.fps();
+            move |chunks, shared| {
+                Sink::Chunks(ChunkSink {
+                    chunks,
+                    shared,
+                    open: None,
+                    closing: None,
+                    // An encoder that won't open.
+                    size: if shared && refused {
+                        (0, 0)
+                    } else {
+                        (plan.width, plan.height)
+                    },
+                    framing: None,
+                    fps,
+                    settings,
+                })
+            }
+        };
+        let draw = |refused, cancel: &AtomicBool| {
+            crate::lanes::forced(3, || {
+                draw_chunks(
+                    &project,
+                    &chunks,
+                    false,
+                    &refuses(refused),
+                    &dir,
+                    cancel,
+                    &mut |_| {},
+                )
+            })
+        };
+        draw(true, &AtomicBool::new(false)).unwrap();
+        for (chunk, alone) in chunks.iter().zip(&alone) {
+            assert!(std::fs::read(&chunk.2).unwrap() == *alone);
+            std::fs::remove_file(&chunk.2).unwrap();
+        }
+        assert_eq!(
+            draw(false, &AtomicBool::new(true)),
+            Err("cancelled".to_owned())
+        );
+        assert!(chunks.iter().all(|chunk| !chunk.2.exists()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// The farm (Nov 30): an export's chunks rendered apart, in two goes as two
     /// machines would (`render_chunks`, the shared `sw-x264` profile), into the
     /// chunk cache, are joined by the export without its footage: every chunk
@@ -8428,7 +8728,8 @@ mod tests {
         let (planned_tx, planned) = mpsc::sync_channel(8);
         planner(
             &project,
-            &[(0, 3)],
+            &Ranges::new(&[(0, 3)]),
+            true,
             senders,
             planned_tx,
             &AtomicBool::new(false),

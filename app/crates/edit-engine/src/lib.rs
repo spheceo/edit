@@ -25,6 +25,7 @@ pub mod gpu;
 pub mod growing;
 pub mod gunfire;
 pub mod heard;
+pub mod lanes;
 pub mod log;
 pub mod loudness;
 #[cfg(target_os = "macos")]

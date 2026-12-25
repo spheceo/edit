@@ -2,7 +2,8 @@
 //! seconds (this process and the FFmpegs it ran) and peak memory. A measurement for the
 //! resource climb, not a test: `cargo run -p edit-engine --release --example export_bench --
 //! <project.json> <out dir> [case…]`. Media paths in the project are relative to its folder.
-//! Every case starts with no chunks kept, as a first export does.
+//! Every case starts with no chunks kept, as a first export does. `BENCH_LANES=2` draws two chunks at once whatever
+//! the computer (`edit_engine::lanes`).
 
 // A measurement run by hand or by the climb: a bad input should stop it loudly.
 #![allow(
@@ -109,16 +110,19 @@ fn main() {
         std::fs::remove_file(&output).ok();
         let before = usage();
         let started = Instant::now();
-        edit_engine::render::export_file(
-            &project,
-            &options,
-            &plan,
-            &output,
-            &cache,
-            &HashMap::new(),
-            &AtomicBool::new(false),
-            |_| {},
-        )
+        let lanes = std::env::var("BENCH_LANES").map_or(0, |lanes| lanes.parse().unwrap());
+        edit_engine::lanes::forced(lanes, || {
+            edit_engine::render::export_file(
+                &project,
+                &options,
+                &plan,
+                &output,
+                &cache,
+                &HashMap::new(),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+        })
         .unwrap_or_else(|error| panic!("{case}: {error}"));
         let wall = started.elapsed().as_secs_f64();
         let after = usage();

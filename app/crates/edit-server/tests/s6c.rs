@@ -1770,6 +1770,23 @@ fn pictures_of(path: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// Videos `a` and `b` show the same pictures, frame for frame: to the pixel, or on a Mac, whose video hardware doesn't
+/// encode the same pictures to the same bytes each time, within 35 dB. The nearest wrong picture is 29 dB off: a moving
+/// page's next frame, or a title page's other words.
+fn same_pictures(a: &Path, b: &Path) {
+    let pictures = [a, b].map(|video| pictures_of(video.to_str().unwrap()));
+    let [one, two] = pictures.each_ref().map(|all| all.lines().count());
+    assert_eq!(one, two);
+    if !cfg!(target_os = "macos") {
+        assert_eq!(pictures[0], pictures[1]);
+        return;
+    }
+    let near = psnrs(a, b);
+    let worst = near.iter().copied().fold(f64::INFINITY, f64::min);
+    eprintln!("{}: the worst frame is {worst} dB apart", a.display());
+    assert!(!near.is_empty() && worst > 35.0, "{near:?}");
+}
+
 /// A box typed into by its value changes what shows without changing any element, as a GIF does: no frame of it is taken
 /// for the one before, not even for a moment between the frames that are looked at again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1818,8 +1835,9 @@ window.seek = (t) => { box.value = t > 0.31 && t < 0.55 ? "MMMMMM" : "M"; };
 /// draws by how often it's asked can't be shared out: that's seen, and one page draws all of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_effect_drawn_by_several_pages_is_the_one_a_single_page_draws() {
-    let mut whole = Vec::new();
-    for pages in [1, 3] {
+    let kept = tempfile::tempdir().unwrap();
+    let whole = [1, 3].map(|pages| kept.path().join(format!("{pages}.mp4")));
+    for (pages, whole) in [1, 3].into_iter().zip(&whole) {
         let home = Home::new();
         let Some((client, server)) = drawing(&home, pages).await else {
             return;
@@ -1828,7 +1846,7 @@ async fn an_effect_drawn_by_several_pages_is_the_one_a_single_page_draws() {
         // 60 frames to a chunk.
         let page = moving_page(1920, 1080, 6, false);
         let (made, _) = render_of(&client, &id, "moving", &page, 180).await;
-        whole.push(pictures_of(&made.path));
+        std::fs::copy(&made.path, whole).unwrap();
         if pages > 1 {
             let id = project(&client, "See-through", 1920, 1080, false).await;
             let see_through = page.replace(
@@ -1862,7 +1880,7 @@ async fn an_effect_drawn_by_several_pages_is_the_one_a_single_page_draws() {
         }
         server.stop().await;
     }
-    assert_eq!(whole[0], whole[1]);
+    same_pictures(&whole[0], &whole[1]);
 }
 
 /// A page that's only canvases is read from them, and the video is the one its screenshots make. One that shows
@@ -2055,14 +2073,7 @@ async fn a_changed_effect_draws_only_what_changed() {
     std::fs::write(fresh.join("scene.html"), title_page("ANOTHER NIGHT")).unwrap();
     placed(&client, &other, "fresh", seconds).await;
     let (drawn, _) = render(other.clone(), "fresh").await;
-    let pictures = |media: &edit_core::Media| {
-        let out = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-i", &media.path, "-f", "framemd5", "-"])
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    };
-    assert_eq!(pictures(&second), pictures(&drawn));
+    same_pictures(Path::new(&second.path), Path::new(&drawn.path));
     eprintln!("drawn whole in {whole:?}, with half of it the same in {again:?}");
 
     // Its colour is a state its markup and styles don't say, so its names say nothing of it: caught by looking, and all

@@ -7235,7 +7235,7 @@ mod tests {
         let seconds = (chunks * frames) as f64 / fps;
         let there: Vec<PathBuf> = (0..chunks)
             .map(|at| {
-                let picture = format!("testsrc2=s=640x360:r=30:d=3,hue=h={}", at * 40);
+                let picture = format!("testsrc2=s=640x360:r=30:d=3,eq=gamma=1.{at}");
                 made(
                     &format!("there-{at}.mp4"),
                     &[

@@ -4033,14 +4033,24 @@ async fn a_cloud_file_comes_down_in_pieces_and_carries_on() {
         mock.world.lock().unwrap().ranges.clone()
     };
     assert_eq!(fetched().await.len(), 6);
-    // Three answers cut off: the rest of each is asked for, not the piece again.
+    // The first three answers cut off halfway, of whichever pieces they are: each goes on from what came of it (all but
+    // the last 256 KiB sent at most, which can go with the connection), not from its start.
     mock.world.lock().unwrap().broken = 3;
     let asked = fetched().await;
     assert_eq!(asked.len(), 9, "{asked:?}");
-    assert!(
-        asked.contains(&format!("bytes={}-{}", 2 * MIB, 4 * MIB - 1)),
-        "{asked:?}"
-    );
+    let mut pieces: HashMap<usize, usize> = HashMap::new();
+    for range in &asked {
+        let (start, last) = range["bytes=".len()..].split_once('-').unwrap();
+        let (start, end) = (
+            start.parse::<usize>().unwrap(),
+            last.parse::<usize>().unwrap() + 1,
+        );
+        if let Some(before) = pieces.insert(end, start) {
+            let half = before + (end - before) / 2;
+            assert!(start <= half && start + (256 << 10) > half, "{asked:?}");
+        }
+    }
+    assert_eq!(pieces.len(), 6, "{asked:?}");
     // Begun before a restart.
     let etag = format!("\"e{}\"", bytes.len());
     std::fs::write(&version, &etag).unwrap();

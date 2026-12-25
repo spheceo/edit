@@ -57,7 +57,8 @@ fn leaving() -> u64 {
 
 /// The hash of each whole block of `data`.
 fn blocks_of(data: &[u8]) -> Vec<u64> {
-    data.chunks_exact(BLOCK).map(hash_of).collect()
+    let (blocks, _) = data.as_chunks::<BLOCK>();
+    blocks.iter().map(|block| hash_of(block)).collect()
 }
 
 /// The project whose exports or review files `key` is among: what one of them holds can be copied to another
@@ -92,12 +93,8 @@ impl Known {
         let first = start.div_ceil(BLOCK);
         let skipped = first * BLOCK - start;
         let mut seen = 0;
-        for (index, block) in data
-            .get(skipped..)
-            .unwrap_or_default()
-            .chunks_exact(BLOCK)
-            .enumerate()
-        {
+        let (blocks, _) = data.get(skipped..).unwrap_or_default().as_chunks::<BLOCK>();
+        for (index, block) in blocks.iter().enumerate() {
             if self.blocks.get(first + index) != Some(&hash_of(block)) {
                 return false;
             }
@@ -223,9 +220,10 @@ fn read(file: &Path) -> Option<Known> {
     let (length, rest) = rest.split_first_chunk::<4>()?;
     let (key, blocks) =
         rest.split_at_checked(usize::try_from(u32::from_le_bytes(*length)).ok()?)?;
+    let (blocks, _) = blocks.as_chunks::<8>();
     let blocks = blocks
-        .chunks_exact(8)
-        .filter_map(|block| block.try_into().ok().map(u64::from_le_bytes))
+        .iter()
+        .map(|block| u64::from_le_bytes(*block))
         .collect();
     Some(Known::new(String::from_utf8(key.to_vec()).ok()?, blocks))
 }

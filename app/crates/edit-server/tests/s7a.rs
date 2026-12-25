@@ -2486,7 +2486,7 @@ async fn footage_import(
                 "-i",
             ])
             .arg(format!(
-                "testsrc2=size={size}:rate=30,noise=alls=12:allf=t,hue=h={n}*30"
+                "testsrc2=size={size}:rate=30,noise=alls=12:allf=t,eq=gamma=1.{n}"
             ))
             .args(["-f", "lavfi", "-i"])
             .arg(format!("sine=frequency={}", 300 + 40 * n))

@@ -569,6 +569,12 @@ pub struct Effects {
 }
 
 impl Effects {
+    /// As if the minute a look at the kept code and fonts stands had passed (tests).
+    #[doc(hidden)]
+    pub fn forget_looks(&self) {
+        self.versions.forget();
+    }
+
     pub fn new(home: &Path) -> Self {
         let mut bytes = [0_u8; 16];
         if getrandom::fill(&mut bytes).is_err() {

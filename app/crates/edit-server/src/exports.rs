@@ -1674,10 +1674,14 @@ async fn prepare(
         let name = crate::in_language::english_name(code);
         waits.push(format!("making the {name} version"));
     }
-    if cut_off.is_none() && crate::cloud_media::cloud_project(app, id) {
-        waits.extend(lost_for(app, id).await?);
-    }
-    let undrawn = ready::unready(app, id, only.as_ref()).await?;
+    let footage = async {
+        if cut_off.is_none() && crate::cloud_media::cloud_project(app, id) {
+            return lost_for(app, id).await;
+        }
+        Ok(None)
+    };
+    let (lost, undrawn) = tokio::try_join!(footage, ready::unready(app, id, only.as_ref()))?;
+    waits.extend(lost);
     if preparing.stop.load(Ordering::Acquire) {
         return Err(WAIT_CANCELLED.to_owned());
     }

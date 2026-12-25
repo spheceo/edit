@@ -81,6 +81,8 @@ struct World {
     tokens: u32,
     media: BTreeMap<String, Value>,
     calls: Vec<(String, Value)>,
+    /// How long Convex takes to answer (ms).
+    answer_ms: u64,
     /// Google Drive's files, by id: name and bytes.
     drive: HashMap<String, (String, Vec<u8>)>,
     backfill_sockets: HashMap<String, tokio::sync::mpsc::UnboundedSender<Value>>,
@@ -375,6 +377,10 @@ fn row_json(world: &World, id: &str, row: &Row) -> Value {
 }
 
 async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
+    let answer_ms = world.lock().unwrap().answer_ms;
+    if answer_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(answer_ms)).await;
+    }
     let mut world = world.lock().unwrap();
     let path = body["path"].as_str().unwrap_or_default().to_owned();
     let args = body["args"].clone();
@@ -1044,6 +1050,84 @@ async fn a_headless_export_places_the_graphic_before_encoding() {
     .await;
     let live = project_of(&client, &id).unwrap();
     assert_ne!(live.media[0].effect_key.as_deref().unwrap(), "old");
+}
+
+/// An edit open here whose graphics are all rendered: its export asked the cloud about each one's code first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_of_an_edit_held_here_asks_nothing_of_its_finished_graphics() {
+    if common::ffmpeg().is_none() || edit_engine::render::new_renderer(64, 64).is_err() {
+        return;
+    }
+    const GRAPHICS: usize = 12;
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    world.lock().unwrap().lease_ms = Some(60_000);
+    let home = Home::new();
+    let client = open(&home, &base, true);
+    let app = &client.app;
+    let id = client.new_project("Many graphics").await;
+    let _view = view(&client, &id, "holder");
+    for at in 0..GRAPHICS {
+        let folder = edit_server::effects::folder(&app.store, &id, &format!("g{at}")).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let scene = json!({"width":320,"height":180,"fps":30,"duration":0.5,
+            "background":[1.0, at as f64 / 20.0, 0.0, 1.0],"layers":[]});
+        std::fs::write(folder.join("scene.json"), scene.to_string()).unwrap();
+    }
+    change(&client, &id, |project| {
+        project.settings.width = 320;
+        project.settings.height = 180;
+        project.settings.fps = 30;
+        project
+            .tracks
+            .push(serde_json::from_value::<Track>(json!({"id":"t1","kind":"video"})).unwrap());
+        for at in 0..GRAPHICS {
+            project.media.push(media(json!({
+                "id":format!("m{at}"),"name":format!("g{at}"),"effect":format!("g{at}"),"path":"old.mp4",
+                "kind":"video","width":320,"height":180,"fps":30,"duration":0.5
+            })));
+            project.clips.push(
+                serde_json::from_value::<Clip>(json!({
+                    "id":format!("c{at}"),"track":"t1","start":at * 15,"duration":15,"type":"video",
+                    "media":format!("m{at}")
+                }))
+                .unwrap(),
+            );
+        }
+    })
+    .await;
+    let route = format!("/api/projects/{id}/export");
+    let export = || async {
+        let into = json!({"path": home.path().join("many.mp4")});
+        let started = client.post(&route, into).await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+        started
+    };
+    let finished = || {
+        until_async("export finished", || async {
+            let state = client.get(&route).await.json()["export"].clone();
+            assert_ne!(state["state"], "failed", "{state}");
+            state["state"] == "done"
+        })
+    };
+    // The first draws them all.
+    export().await;
+    finished().await;
+    assert!(app.cloud_projects.holds_here(&id));
+
+    app.effects.forget_looks();
+    world.lock().unwrap().answer_ms = 100;
+    let asked = world.lock().unwrap().calls.len();
+    let began = std::time::Instant::now();
+    export().await;
+    eprintln!("started after {} ms", began.elapsed().as_millis());
+    let library: Vec<String> = world.lock().unwrap().calls[asked..]
+        .iter()
+        .map(|(path, _)| path.clone())
+        .filter(|path| path.starts_with("edit:library"))
+        .collect();
+    assert_eq!(library, Vec::<String>::new());
+    finished().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

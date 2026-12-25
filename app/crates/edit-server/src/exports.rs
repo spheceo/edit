@@ -315,6 +315,8 @@ pub struct Exports {
     pub ranges: crate::ranges::Batches,
     /// Exports waiting for what they show to be made (`start_ready`), by project: what their Cancel sets.
     preparing: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Each project's `timeline_hash`, and the project it was made of.
+    timelines: Mutex<HashMap<String, (Weak<Project>, String)>>,
 }
 
 /// A place among the exports, held by smooth playback's render: given back when dropped.
@@ -401,6 +403,33 @@ impl Exports {
 
     fn most_at_once(&self, machine: &Machine) -> usize {
         export_capacity::most_at_once(machine, *self.most.lock())
+    }
+
+    /// `timeline_hash` of project `id` as it is now, made once for each save: Home asks for every exported project's
+    /// every 3 s, and writing them out to hash them was 55 MB of JSON each time (Dec 25).
+    pub fn timeline_now(&self, id: &str, project: &Arc<Project>) -> String {
+        if let Some((made_of, hash)) = self.timelines.lock().get(id) {
+            // The Weak keeps its address from being given to another project.
+            if std::ptr::eq(made_of.as_ptr(), Arc::as_ptr(project)) {
+                return hash.clone();
+            }
+        }
+        let hash = timeline_hash(project);
+        self.timelines
+            .lock()
+            .insert(id.to_owned(), (Arc::downgrade(project), hash.clone()));
+        hash
+    }
+
+    /// Whether project `id`, one of `listed` (`all_listed`), was exported whole as it is now, its file still there.
+    pub fn exported_now(&self, listed: &[ExportRecord], id: &str, project: &Arc<Project>) -> bool {
+        if !listed.iter().any(|record| record.whole) {
+            return false;
+        }
+        let now = self.timeline_now(id, project);
+        listed.iter().any(|record| {
+            record.whole && record.timeline.as_deref() == Some(now.as_str()) && !missing(record)
+        })
     }
 
     /// Whether project `id` has an export queued or rendering.
@@ -579,9 +608,7 @@ impl Exports {
         own.reverse();
         own.into_iter()
             .map(|record| {
-                let missing = record.cloud_key.is_none()
-                    && crate::drives::answering(&record.path)
-                    && !Path::new(&record.path).exists();
+                let missing = missing(&record);
                 (record, missing)
             })
             .collect()
@@ -724,6 +751,13 @@ fn with_place(job: &Activity) -> Activity {
         out.on_disk = Some(false);
     }
     out
+}
+
+/// Whether an export's file is gone (and not in the cloud).
+fn missing(record: &ExportRecord) -> bool {
+    record.cloud_key.is_none()
+        && crate::drives::answering(&record.path)
+        && !Path::new(&record.path).exists()
 }
 
 /// `<home>/exports.json`: each project's exports, oldest first.
@@ -3802,7 +3836,10 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
 
 /// Project `id`'s exports as `GET …/exports` lists them (routes.ts `exportsOf`).
 pub fn exports_of(app: &App, id: &str) -> Vec<Value> {
-    let now = app.store.get(id).map(|live| timeline_hash(&live.project));
+    let now = app
+        .store
+        .get(id)
+        .map(|live| app.exports.timeline_now(id, &live.project));
     app.exports
         .list(app.store.home(), id)
         .into_iter()

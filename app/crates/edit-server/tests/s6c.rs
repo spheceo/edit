@@ -1841,11 +1841,12 @@ async fn a_canvas_is_read_as_the_browser_shows_it() {
     let Some((client, server)) = drawing(&home, 1).await else {
         return;
     };
-    let said = || {
-        std::fs::read_dir(home.path().join("logs"))
-            .unwrap()
-            .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
-            .collect::<String>()
+    // The file is whichever home's was opened last, and the other tests open theirs meanwhile.
+    let said = || -> String {
+        edit_server::diag::lines(usize::MAX)
+            .iter()
+            .map(|line| format!("{}\n", line.message))
+            .collect()
     };
     let shape = |style: &str, more: &str, each: &str| {
         format!(

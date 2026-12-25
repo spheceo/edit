@@ -630,6 +630,8 @@ pub fn open(
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-extensions",
+            // Chrome's own extensions (its web store, its PDF viewer…) each keep a process open: 45 MB a Chrome.
+            "--disable-component-extensions-with-background-pages",
             "--mute-audio",
             "--hide-scrollbars",
             "--force-color-profile=srgb",

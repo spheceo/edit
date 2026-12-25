@@ -99,8 +99,9 @@ impl Options {
             {
                 return Err("Combine overlapping logo guides for the same time range".into());
             }
-            if clock::protected(g.rect(1920, 1080), (1920, 1080)) {
-                return Err("Camera information is protected. Only the separate timestamp option can request a clock repair.".into());
+            // The top is checked against the picture itself (`Camera::open`).
+            if clock::corner_strip(g.rect(1920, 1080), (1920, 1080)) {
+                return Err(format!("Guide {} is a thin strip in a bottom corner, where cameras stamp their own text. It's protected.", i + 1));
             }
         }
         Ok(())
@@ -262,11 +263,12 @@ impl Plan {
         {
             return Err("Overlay analysis needs ordered, matching NV12 samples".into());
         }
-        let camera = clock::Camera::find(shot, options.remove_timestamp);
+        let mut camera = clock::Camera::find(shot, options.remove_timestamp);
         if strict && options.remove_timestamp && camera.top.is_none() {
             return Err("Couldn't isolate a top-right camera timestamp".into());
         }
-        let logos = logos::locate(reference, shot, &options.guides, &camera, duration, strict)?;
+        let guides = camera.open(reference.map(|r| &*r.frames), shot, &options.guides, strict)?;
+        let logos = logos::locate(reference, shot, &guides, &camera, duration, strict)?;
         let mut regions = logos
             .iter()
             .map(|l| Region {
@@ -278,14 +280,8 @@ impl Plan {
             })
             .collect::<Vec<_>>();
         let exclude = logos.iter().map(|m| m.rect).collect::<Vec<_>>();
-        let captions = captions::Captions::fit(
-            shot,
-            &exclude,
-            &options.guides,
-            duration,
-            &mut regions,
-            strict,
-        )?;
+        let captions =
+            captions::Captions::fit(shot, &exclude, &guides, duration, &mut regions, strict)?;
         let motion = if let ([logo], [region]) = (logos.as_slice(), regions.as_mut_slice()) {
             if camera.clear_bottom() && options.guides.is_empty() {
                 logo.block().map(|rect| {

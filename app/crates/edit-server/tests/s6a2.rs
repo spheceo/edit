@@ -607,8 +607,8 @@ async fn the_cleans_arguments_are_read_as_the_bun_server_reads_them() {
         (json!({"model":"old"}), "retired"),
         (json!({"removeTimestamp":true}), "Name one media"),
         (
-            json!({"media":"m1","guides":[{"kind":"logo","bounds":[0.7,0.,0.94,0.08],"start":1.,"end":5.}]}),
-            "Camera information",
+            json!({"media":"m1","guides":[{"kind":"logo","bounds":[0.,0.94,0.3,1.],"start":1.,"end":5.}]}),
+            "bottom corner",
         ),
         (
             json!({"media":"m1","guides":[{"kind":"subtitle","bounds":[0.03,0.5,0.9,0.9],"start":1.,"end":5.}]}),

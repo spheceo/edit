@@ -284,7 +284,9 @@ impl Searches {
                 };
                 let place = g.bounds.map(f64::to_bits);
                 let (start, end) = (g.start.to_bits(), g.end.to_bits());
-                format!("{:?}/{owner}:{place:?}@{start}-{end}", g.kind)
+                // Until #224 a guide left a shadow, and all of the header: a chunk made then isn't
+                // this one. Without guides nothing changed, so CHUNK_VERSION stays.
+                format!("{:?}+shadow/{owner}:{place:?}@{start}-{end}", g.kind)
             })
             .collect::<Vec<_>>()
             .join(";")

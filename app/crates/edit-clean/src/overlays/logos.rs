@@ -542,6 +542,8 @@ pub(super) struct Logo {
     pub span: [f64; 2],
     pub appearances: Vec<[f64; 2]>,
     pub guide: Option<usize>,
+    /// When a guide's own mark is here instead.
+    without: Vec<[f64; 2]>,
     probes: Vec<Probe>,
     method: Method,
 }
@@ -567,7 +569,11 @@ impl Logo {
         nearby: &[std::sync::Arc<super::motion::View>],
     ) -> Result<bool, String> {
         let at = f.pts.seconds();
-        if at < self.span[0] || at >= self.span[1] || !visible(&self.probes, f) {
+        if at < self.span[0]
+            || at >= self.span[1]
+            || self.without.iter().any(|one| at >= one[0] && at < one[1])
+            || !visible(&self.probes, f)
+        {
             return Ok(false);
         }
         match &mut self.method {
@@ -703,7 +709,10 @@ pub(super) fn locate(
         }) {
             return Err("Combine overlapping logo guides for the same time range".into());
         }
-        marks.retain(|m| m.guide.is_some() || !overlaps(m.rect, rect));
+        // A guide stands in for the mark found here for its own time alone: it flashed back at both ends of every
+        // guide drawn over it (#236).
+        let whole = g.start <= 0. && g.end >= duration;
+        marks.retain(|m| m.guide.is_some() || !whole || !overlaps(m.rect, rect));
         marks.push(Mark {
             rect,
             span: [g.start, g.end],
@@ -830,9 +839,22 @@ pub(super) fn locate(
             span,
             appearances,
             guide,
+            without: vec![],
             probes,
             method,
         });
+    }
+    let guided = result
+        .iter()
+        .filter(|logo| logo.guide.is_some())
+        .map(|logo| (logo.rect, logo.span))
+        .collect::<Vec<_>>();
+    for logo in result.iter_mut().filter(|logo| logo.guide.is_none()) {
+        logo.without = guided
+            .iter()
+            .filter(|(rect, _)| overlaps(*rect, logo.rect))
+            .map(|(_, span)| *span)
+            .collect();
     }
     Ok(result)
 }

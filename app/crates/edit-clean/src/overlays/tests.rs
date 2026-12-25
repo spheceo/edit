@@ -89,7 +89,7 @@ fn a_cut_to_credits_does_not_change_the_ink_or_erase_the_titles() {
 }
 
 #[test]
-fn logo_hints_bound_the_real_render_not_just_the_detector() {
+fn a_logo_guide_has_its_own_time_and_the_mark_found_there_keeps_the_rest() {
     let mut shot = frames();
     for f in &mut shot {
         stripes(f, [225, 128, 128]);
@@ -105,10 +105,15 @@ fn logo_hints_bound_the_real_render_not_just_the_detector() {
         ..Options::default()
     };
     let mut plan = Plan::fit(None, &shot, 3., &opts).unwrap();
-    assert_eq!(plan.regions.len(), 1);
-    assert_eq!(plan.regions[0].span, [1., 2.]);
-    unchanged(&mut plan, &shot[5]);
-    unchanged(&mut plan, &shot[12]);
+    // It flashed back on either side of the guide (#236).
+    assert_eq!(plan.regions.len(), 2);
+    assert_eq!(plan.regions[0].guide, None);
+    assert_eq!(plan.regions[1].span, [1., 2.]);
+    for i in [5, 6, 11, 12] {
+        let mut f = shot[i].clone();
+        plan.apply(&mut f).unwrap();
+        assert!(f.y[281 * 640 + 46].abs_diff(f.y[0]) < 12, "frame {i}");
+    }
     let mut first = shot[6].clone();
     plan.apply(&mut first).unwrap();
     assert_eq!(first.y[281 * 640 + 46], 108);
@@ -990,14 +995,15 @@ fn a_timed_search_in_a_later_window_only_repairs_source_frames_in_the_guide() {
             )
             .unwrap();
         assert_eq!(out.pts.value, expected_pts);
-        if (6..12).contains(&i) {
+        // And a little either side of it, where the line is still up (#236).
+        if (4..15).contains(&i) {
             assert!(out.y[285 * 640 + 162].abs_diff(original.y[0]) < 6);
         } else {
             assert!(out.y == original.y && out.uv == original.uv);
         }
     }
     assert!(repair.stats.verified.contains(&1));
-    assert_eq!(repair.stats.math, 6);
+    assert_eq!(repair.stats.math, 11);
 }
 
 #[test]

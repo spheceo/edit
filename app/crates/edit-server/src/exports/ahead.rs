@@ -20,7 +20,7 @@ use super::{
     with_mark, Arc, AtomicBool, Duration, ExportOptions, Failure, Instant, Mark, Mutex, Ordering,
     Path, PathBuf, Project, Sizes, Value, VecDeque,
 };
-use crate::App;
+use crate::{cloud_media::local_first::any_coming, App};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 
@@ -260,13 +260,23 @@ fn stopped(stop: &AtomicBool) -> Result<(), String> {
     }
 }
 
-/// Waits until this computer has the room to spare.
-async fn until_free(app: &Arc<App>, stop: &AtomicBool) -> Result<(), String> {
+/// Waits until this computer has the room to spare, and every recording `project` uses is the copy that's kept: one
+/// made from what came in would be rendered again once that lands.
+async fn until_free(app: &Arc<App>, project: &str, stop: &AtomicBool) -> Result<(), String> {
     let began = Instant::now();
     loop {
         stopped(stop)?;
-        let room = &app.platform.headroom;
-        let Err(why) = room.may_run(crate::headroom::Size::Small, Some(MEMORY)) else {
+        let settled = !app
+            .store
+            .get(project)
+            .is_some_and(|live| any_coming(app, &live.project.media));
+        let room = if settled {
+            let headroom = &app.platform.headroom;
+            headroom.may_run(crate::headroom::Size::Small, Some(MEMORY))
+        } else {
+            Err("its footage is still being made smaller".to_owned())
+        };
+        let Err(why) = room else {
             app.blocks.wait_for_viewer_rest(stop, None).await;
             return stopped(stop);
         };
@@ -278,7 +288,7 @@ async fn until_free(app: &Arc<App>, stop: &AtomicBool) -> Result<(), String> {
 }
 
 async fn make(app: &Arc<App>, project: &str, stop: &Arc<AtomicBool>) -> Result<bool, String> {
-    until_free(app, stop).await?;
+    until_free(app, project, stop).await?;
     now(app, project, stop).await
 }
 

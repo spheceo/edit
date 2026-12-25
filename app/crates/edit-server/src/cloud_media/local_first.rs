@@ -668,6 +668,15 @@ pub(crate) fn master_coming(app: &App, key: &str) -> bool {
         .is_some_and(|job| job.live() && job.args.get("made") != Some(&true.into()))
 }
 
+/// Whether the master of any of `media` is still to be made here.
+pub(crate) fn any_coming(app: &App, media: &[edit_core::Media]) -> bool {
+    media.iter().any(|one| {
+        one.cloud
+            .as_ref()
+            .is_some_and(|cloud| master_coming(app, &cloud.original))
+    })
+}
+
 /// Holds work that has to start from the master (a clean, whose copy is made of what it reads) until there is one, and
 /// gives `media` back as the project has it then. `said` is told when there's something to wait for. It ends with the
 /// master's job, or as Edit or the work stops. Blocking, and never while holding a place among the heavy work: the
@@ -679,17 +688,12 @@ pub(crate) fn wait_for_masters(
     stopped: &dyn Fn() -> bool,
     said: &dyn Fn(&str),
 ) {
-    let coming = |one: &edit_core::Media| {
-        one.cloud
-            .as_ref()
-            .is_some_and(|cloud| master_coming(app, &cloud.original))
-    };
-    if !media.iter().any(coming) {
+    if !any_coming(app, media) {
         return;
     }
     said("waiting for its footage's originals");
     let stopping = &app.cloud_media.stopping;
-    while media.iter().any(coming)
+    while any_coming(app, media)
         && !stopped()
         && !stopping.load(std::sync::atomic::Ordering::Acquire)
     {

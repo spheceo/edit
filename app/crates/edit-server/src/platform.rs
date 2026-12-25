@@ -49,6 +49,9 @@ pub struct Platform {
     closing: tokio::sync::watch::Sender<bool>,
     loops: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) replacing: std::sync::atomic::AtomicBool,
+    /// Why this run stops, and why the last one did (#241: turns were cut off and nothing said by what).
+    stops_for: Mutex<String>,
+    last_stop: Mutex<String>,
 }
 
 impl Platform {
@@ -71,6 +74,8 @@ impl Platform {
             closing: tokio::sync::watch::channel(false).0,
             loops: Mutex::new(Vec::new()),
             replacing: std::sync::atomic::AtomicBool::new(false),
+            stops_for: Mutex::default(),
+            last_stop: Mutex::default(),
         }
     }
 
@@ -84,9 +89,30 @@ impl Platform {
         Some(self.used_at.load(Ordering::Relaxed)).filter(|at| *at > 0)
     }
 
-    /// Asks the server to stop (`edit stop`, the window's Quit).
-    pub fn ask_stop(&self) {
+    /// Asks the server to stop (`edit stop`, the window's Quit), and why: kept for the next run to say.
+    pub fn ask_stop(&self, why: &str) {
+        why.clone_into(&mut self.stops_for.lock());
         self.stop.send_replace(true);
+    }
+
+    /// Why this run stops. Nobody asked Edit itself: the system did (a shutdown, a sign-out, a service stopped).
+    pub fn stops_for(&self) -> String {
+        let why = self.stops_for.lock().clone();
+        if why.is_empty() {
+            "this computer shut down or signed out, or Edit's process was told to stop".to_owned()
+        } else {
+            why
+        }
+    }
+
+    /// Notes why the last run ended (lib.rs `serve`).
+    pub fn note_last_stop(&self, why: String) {
+        *self.last_stop.lock() = why;
+    }
+
+    /// Why the last run ended; empty when there was none.
+    pub fn last_stop(&self) -> String {
+        self.last_stop.lock().clone()
     }
 
     /// Resolves once a stop is asked for.

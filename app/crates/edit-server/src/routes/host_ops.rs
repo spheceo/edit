@@ -137,7 +137,9 @@ async fn stop(State(app): State<Arc<App>>) -> Response {
     tokio::spawn(async move {
         tokio::time::sleep(STOP_AFTER).await;
         crate::diag::info("edit", "asked to stop (edit stop, or Quit)");
-        later.platform.ask_stop();
+        later
+            .platform
+            .ask_stop("somebody quit Edit (its Quit, or `edit stop`)");
     });
     Json(json!({ "stopping": true, "pid": std::process::id(), "home": app.store.home() }))
         .into_response()

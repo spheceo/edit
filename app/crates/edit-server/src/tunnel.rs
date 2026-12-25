@@ -1754,7 +1754,11 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
                 if body.get("now") == Some(&Value::Bool(true)) {
                     tell("Restarting Edit now.");
                     diag::info("tunnel", &format!("admin {by}: restarting now"));
-                    crate::update::restart_soon(app, Duration::from_millis(1_500));
+                    crate::update::restart_soon(
+                        app,
+                        Duration::from_millis(1_500),
+                        "an admin asked for a restart now, from afar",
+                    );
                     return Ok(ok("restarting in 1.5 s"));
                 }
                 let detail = crate::remote_actions::restart(app)?;

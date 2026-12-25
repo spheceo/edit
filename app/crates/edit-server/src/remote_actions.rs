@@ -764,7 +764,7 @@ pub fn busy_with(app: &App) -> Vec<String> {
     out.extend(
         app.effects
             .renders
-            .busy_projects()
+            .drawing_projects()
             .into_iter()
             .map(|id| format!("effects for {id}")),
     );
@@ -795,7 +795,11 @@ pub fn restart(app: &Arc<App>) -> Result<String, String> {
         // Looked at again: work that started in the 3 s isn't cut off either.
         let started = busy_with(&app);
         if started.is_empty() {
-            crate::update::restart_soon(&app, Duration::ZERO);
+            crate::update::restart_soon(
+                &app,
+                Duration::ZERO,
+                "an admin asked for a restart from afar",
+            );
         } else {
             diag::warn(
                 "remote",
@@ -885,7 +889,11 @@ pub fn watch_idle(app: &Arc<App>) {
                             "remote",
                             "restart when idle: idle, starting again on the installed build",
                         );
-                        crate::update::restart_into(&app, exe);
+                        crate::update::restart_into(
+                            &app,
+                            exe,
+                            "a restart asked for once nothing ran",
+                        );
                         return;
                     }
                     Err(error) => diag::warn("remote", &format!("restart when idle: {error}")),

@@ -522,7 +522,7 @@ impl Server {
         if self.app.api_token.is_some() {
             let own = self.owns_process;
             let _ = tokio::task::spawn_blocking(move || leftovers::end(own, None)).await;
-            config::mark_quit(self.app.store.home());
+            config::mark_quit(self.app.store.home(), &self.app.platform.stops_for());
         }
     }
 
@@ -577,6 +577,12 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     // How the last run ended, read before this run marks itself running (log_ship.rs ships it).
     app.log_ship
         .note_stopped(log_ship::last_stop(app.store.home()));
+    if app.api_token.is_some() {
+        if let Some(why) = config::take_last_stop(app.store.home()) {
+            diag::info("edit", &format!("the last run ended: {why}"));
+            app.platform.note_last_stop(why);
+        }
+    }
     if let Some(token) = app.api_token.as_deref() {
         // This process's own children are leftovers only when an update re-ran it in place (the last run's pid is
         // this one's); otherwise they're another server's in the same process (a test's).
@@ -733,7 +739,7 @@ pub fn run(config: Config) -> std::io::Result<()> {
             () = quit_signal() => {}
             () = app.platform.stop_asked() => {}
         }
-        diag::info("edit", "stopping");
+        diag::info("edit", &format!("stopping: {}", app.platform.stops_for()));
         // A renderer that hangs never lets go of the card, and a restart is what gets Edit out of that (#220).
         if tokio::time::timeout(STOP_MOST, server.stop())
             .await

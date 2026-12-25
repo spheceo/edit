@@ -83,7 +83,33 @@ const PLAN_HELD: &str = "Your Claude plan is used up until";
 /// The chat's words while Edit waits out a busy model.
 const BUSY_RETRY: &str = "Claude is busy.";
 /// The turn that carries on one a restart cut short.
-const RESUMED: &str = "(Edit, automatically) Edit restarted while you were working, which cut your last turn off; your last tool call may not have finished. Carry on from where you stopped: get_edit_context shows what's already done; then finish the task.";
+const RESUMED: &str =
+    "(Edit, automatically) Edit restarted while you were working, which cut your last turn off";
+const RESUMED_THEN: &str = "Carry on from where you stopped: get_edit_context shows what's already done; then finish the task.";
+
+/// What a turn a restart cut off is told as it carries on: why Edit restarted, and the tool call that was going, which
+/// it looks at first instead of finding out what was lost (#241).
+fn resumed_words(why: &str, cut: Option<&Entry>) -> String {
+    let why = if why.is_empty() {
+        String::new()
+    } else {
+        format!(" ({why})")
+    };
+    let call = cut.map_or_else(
+        || "your last tool call may not have finished".to_owned(),
+        |one| {
+            let mut asked: String = one.text.chars().take(300).collect();
+            if asked.len() < one.text.len() {
+                asked.push('…');
+            }
+            format!(
+                "your last tool call was {} {asked}: see whether it finished, and make it again if it didn't",
+                one.tool.as_deref().unwrap_or("a tool")
+            )
+        },
+    );
+    format!("{RESUMED}{why}; {call}. {RESUMED_THEN}")
+}
 
 /// How many times in a row a turn cut off by a busy model is restarted.
 pub const MAX_RETRIES: u32 = 3;
@@ -4153,9 +4179,20 @@ async fn resume_turn(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
     for entry in updates {
         upsert(app, &key, entry);
     }
+    let words = {
+        let mut state = app.agent.state.lock();
+        let entries = &chat_mut(&mut state, app, &key).entries;
+        // The call it stopped in: the last thing it did, nothing said after it.
+        let cut = entries
+            .iter()
+            .rev()
+            .find(|one| matches!(one.kind.as_str(), "tool" | "assistant" | "user"))
+            .filter(|one| one.kind == "tool");
+        resumed_words(&app.platform.last_stop(), cut)
+    };
     let app = Arc::clone(app);
     tokio::spawn(async move {
-        if let Err(error) = send(&app, &key, RESUMED, None, None, "", Vec::new()).await {
+        if let Err(error) = send(&app, &key, &words, None, None, "", Vec::new()).await {
             diag::warn("agent", &format!("carrying on the turn in {key}: {error}"));
         }
     });
@@ -4456,4 +4493,27 @@ pub(crate) fn work_continues(app: &App, id: &str) -> bool {
             .chats
             .get(id)
             .is_some_and(|chat| !chat.queue.is_empty() && !chat.halted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_carried_on_is_told_why_edit_restarted_and_what_it_was_doing() {
+        let mut call = Entry::new("t1".to_owned(), "tool", "m3, 12 to 40 s");
+        call.tool = Some("clean_footage".to_owned());
+        let said = resumed_words("it updated to nightly-9", Some(&call));
+        assert!(
+            said.contains("Edit restarted while you were working, which cut your last turn off (it updated to nightly-9); your last tool call was clean_footage m3, 12 to 40 s: see whether it finished"),
+            "{said}"
+        );
+        let said = resumed_words("", None);
+        assert!(
+            said.contains(
+                "cut your last turn off; your last tool call may not have finished. Carry on"
+            ),
+            "{said}"
+        );
+    }
 }

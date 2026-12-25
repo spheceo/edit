@@ -4,6 +4,10 @@
 // The binary built is copied out of cargo's target (target/dev-server) before it runs: the target is shared between
 // checkouts (CARGO_TARGET_DIR), and another one's build there must never replace the server this one runs.
 //
+// An agent's edit is several saves minutes apart, and a build can take ten minutes of every core: a build waits until the
+// saves have stopped for a quarter of what the last one took (0.3 s after a quick build, never over two minutes), so one
+// build has them all (Dec 19-24: 270 builds, 44 h, 153 of them started on the heels of the one before).
+//
 // A change while the server is in the middle of something (Claude on a
 // thumbnail, an export: /api/health's busy) waits for it, at most 20 minutes,
 // so other sessions' saves don't cut a turn off. It's started again when it
@@ -42,8 +46,26 @@ let stopping = false;
 let restarting: Promise<void> | null = null;
 let startedAt = 0;
 
+let building = false;
+/** How long the last build took. */
+let lastBuildMs = 0;
+
 /** Builds the Rust server and copies it (and `edit`) to RUN_DIR; false when the build failed. */
 async function build(): Promise<boolean> {
+  building = true;
+  const began = Date.now();
+  try {
+    return await compile();
+  } finally {
+    building = false;
+    lastBuildMs = Date.now() - began;
+    // Saved meanwhile: built after it, once those saves have stopped too.
+    if (unbuilt !== null) unbuilt.first = Date.now();
+    buildOnceQuiet();
+  }
+}
+
+async function compile(): Promise<boolean> {
   const cargo = Bun.spawn(["cargo", "build", "-p", "edit-server", "-p", "edit-cli"], { cwd: ROOT, stdin: "ignore", stdout: "inherit", stderr: "inherit", env: process.env });
   if ((await cargo.exited) !== 0) return false;
   mkdirSync(RUN_DIR, { recursive: true });
@@ -56,32 +78,43 @@ async function build(): Promise<boolean> {
   return true;
 }
 
-/** Saves while a build runs build once more after it. */
-let building = false;
-let buildAgain = false;
+/** How long saves must have stopped for before a build: longer the more a build costs. */
+const quietMs = () => Math.min(120_000, Math.max(300, lastBuildMs / 4));
+
+/** Saves not built yet: the latest one's file, and when the first and the latest came. */
+let unbuilt: { file: string; first: number; latest: number } | null = null;
+let timer: ReturnType<typeof setTimeout> | null = null;
+
+function saved(file: string): void {
+  const now = Date.now();
+  unbuilt = { file, first: unbuilt?.first ?? now, latest: now };
+  buildOnceQuiet();
+}
+
+/** Builds what was saved once the saves have stopped (or have gone on for five times that long), and no build is running. */
+function buildOnceQuiet(): void {
+  if (timer !== null) clearTimeout(timer);
+  timer = null;
+  if (stopping || building || unbuilt === null) return;
+  const at = Math.min(unbuilt.latest + quietMs(), unbuilt.first + 5 * quietMs());
+  timer = setTimeout(() => {
+    timer = null;
+    const file = unbuilt?.file ?? "a file";
+    unbuilt = null;
+    rebuild(`${file} changed`);
+  }, Math.max(0, at - Date.now()));
+}
+
 function rebuild(why: string): void {
   if (stopping) return;
-  if (building) {
-    buildAgain = true;
-    return;
-  }
-  building = true;
   say(`${why}; building the server`);
-  void build()
-    .then(
-      (built) => {
-        if (built) changed(`${why}, built`);
-        else say("the server didn't build; the one running carries on (save again once it's fixed)");
-      },
-      (error: unknown) => say(`building the server: ${(error as Error).message}`),
-    )
-    .finally(() => {
-      building = false;
-      if (buildAgain) {
-        buildAgain = false;
-        rebuild("more changes");
-      }
-    });
+  void build().then(
+    (built) => {
+      if (built) changed(`${why}, built`);
+      else say("the server didn't build; the one running carries on (save again once it's fixed)");
+    },
+    (error: unknown) => say(`building the server: ${(error as Error).message}`),
+  );
 }
 
 function start(): void {
@@ -178,8 +211,7 @@ function restart(why: string): void {
   });
 }
 
-// Saves come in bursts (an editor's save, a branch switch, `just native`'s rename): one restart after the last.
-let pending: { timer: ReturnType<typeof setTimeout>; file: string } | null = null;
+// Saves come in bursts (an editor's save, a branch switch, `just native`'s rename): one build after the last.
 const watchers: FSWatcher[] = [];
 for (const one of WATCHED) {
   try {
@@ -187,15 +219,7 @@ for (const one of WATCHED) {
       watch(one.dir, { recursive: one.recursive }, (_event, file) => {
         const name = typeof file === "string" ? file : "";
         if (name === "" || !one.matches(name) || name.includes("node_modules") || /\.test\.ts$/.test(name)) return;
-        if (pending !== null) clearTimeout(pending.timer);
-        pending = {
-          file: name,
-          timer: setTimeout(() => {
-            const file = pending?.file ?? name;
-            pending = null;
-            rebuild(`${file} changed`);
-          }, 300),
-        };
+        saved(name);
       }),
     );
   } catch (error) {
@@ -236,6 +260,7 @@ const quit = () => {
   if (stopping) return;
   stopping = true;
   for (const one of watchers) one.close();
+  if (timer !== null) clearTimeout(timer);
   void stop().then(() => process.exit(0));
 };
 process.on("SIGINT", quit);

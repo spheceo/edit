@@ -4,6 +4,9 @@ inputs:
   target:
     required: true
     description: Rust target triple
+  compiler:
+    required: true
+    description: Rust version from scripts/ci-keys.sh
 runs:
   using: composite
   steps:
@@ -15,6 +18,7 @@ runs:
     - if: steps.firecrawl.outputs.cache-hit != 'true'
       uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       with:
+        toolchain: ${{ inputs.compiler }}
         targets: ${{ inputs.target }}
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:

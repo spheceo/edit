@@ -276,7 +276,7 @@ fn importing(job: &Value) -> Option<Value> {
     };
     let mut status = json!({
         "state": state, "ready": ready, "files": files.len(),
-        "share": (total > 0.0).then(|| received / total), "error": job.get("error"),
+        "share": (total > 0.0).then_some(received / total), "error": job.get("error"),
     });
     let fields = status.as_object_mut()?;
     if let Some(why) = waiting_on {

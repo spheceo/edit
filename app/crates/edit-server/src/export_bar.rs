@@ -611,33 +611,21 @@ pub fn gb(bytes: f64) -> String {
     }
 }
 
-/// "<what> needs about X GB free and this computer has Y GB. Free some space, then <then>." (storage.ts `roomLine`).
+/// "<what> needs about X GB free and this computer has Y GB. Free some space, then <then>." (storage.ts `roomLine`). What
+/// it needs is rounded up and what's there down, so a hair short never reads as the same number twice (#245: "needs
+/// about 3.4 GB free and this Mac has 3.4 GB").
 pub fn room_line(what: &str, need: f64, has: f64, then: &str) -> String {
+    let step = |bytes: f64| match bytes {
+        bytes if bytes >= 100.0 * GB => GB,
+        bytes if bytes >= 10.0 * GB => GB / 10.0,
+        _ => GB / 100.0,
+    };
+    let has = has.max(0.0);
     format!(
         "{what} needs about {} GB free and {THIS_MACHINE} has {} GB. Free some space, then {then}.",
-        gb(need),
-        gb(has.max(0.0))
+        gb((need / step(need) - 1e-6).ceil() * step(need)),
+        gb((has / step(has) + 1e-6).floor() * step(has))
     )
-}
-
-/// Leave the same swap room as the renderer and cleaner in storage.ts. A
-/// missing measurement (e.g. an unsupported filesystem) is not proof of a full disk.
-pub(crate) fn work_room(dir: &Path, what: &str, bytes: u64, retry: &str) -> Result<(), String> {
-    if bytes == 0 {
-        return Ok(());
-    }
-    let free = crate::cache_cleanup::free_bytes(dir);
-    let floor = if crate::browser::slots::total_memory() <= 8 << 30 {
-        3_000_000_000
-    } else {
-        2_000_000_000
-    };
-    let required = bytes.saturating_add(floor);
-    if free > 0 && free < required {
-        Err(room_line(what, required as f64, free as f64, retry))
-    } else {
-        Ok(())
-    }
 }
 
 /// Why the disks can't hold an export, or `None`: in one line with the numbers, before anything is written.
@@ -707,6 +695,22 @@ pub fn prep_line(video: (usize, usize), sound: (usize, usize)) -> Option<(String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hair_short_of_room_never_reads_as_the_same_number_twice() {
+        let said = room_line(
+            "Drawing it",
+            3.4021 * GB,
+            3.3987 * GB,
+            "it goes on by itself",
+        );
+        assert_eq!(said, format!("Drawing it needs about 3.41 GB free and {THIS_MACHINE} has 3.39 GB. Free some space, then it goes on by itself."));
+        let said = room_line("Drawing it", 41.02 * GB, 40.98 * GB, "again");
+        assert!(
+            said.contains("about 41.1 GB") && said.contains("has 40.9 GB"),
+            "{said}"
+        );
+    }
 
     #[test]
     fn preparation_shows_the_larger_backlog_and_weights_each_file_equally() {

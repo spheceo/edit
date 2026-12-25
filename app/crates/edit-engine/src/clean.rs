@@ -119,6 +119,10 @@ pub struct CleanOutput {
     /// Chunks with something to remove left as they are because nothing plays them (`CleanRequest::used`).
     #[serde(default)]
     pub chunks_unused: usize,
+    /// Guides asked for that matched nothing, by number from 1 (0: the camera clock). The rest
+    /// were applied (#225).
+    #[serde(default)]
+    pub unmatched: Vec<usize>,
     /// Local pixel processing, independent of the hardware video encoder.
     #[serde(default)]
     pub backend: String,
@@ -1070,19 +1074,12 @@ fn clean_video_with_encoder(
         chunk_files.push(path);
     }
 
-    if options.remove_timestamp && !total_stats.verified.contains(&0) {
-        return Err("Couldn't isolate a top-right camera timestamp. The timeline is unchanged for this source.".into());
-    }
-    for (i, guide) in options.guides.iter().enumerate() {
-        let shown = req.used.as_ref().is_none_or(|ranges| {
-            ranges
-                .iter()
-                .any(|[from, to]| guide.start < *to && guide.end > *from)
-        });
-        if shown && !total_stats.verified.contains(&(i + 1)) {
-            return Err(format!("Couldn't verify guide {} at {:.2}–{:.2}s. Tighten the bounds or adjust the times. The timeline is unchanged for this source.", i+1, guide.start, guide.end));
-        }
-    }
+    let unmatched = unmatched(
+        &options.guides,
+        options.remove_timestamp,
+        req.used.as_deref(),
+        &total_stats.verified,
+    )?;
 
     concat_chunks_with_audio(
         &chunk_files,
@@ -1117,9 +1114,53 @@ fn clean_video_with_encoder(
         chunks_cleaned: cleaned_count.load(Ordering::Relaxed),
         chunks_copied: copied_count.load(Ordering::Relaxed),
         chunks_unused,
+        unmatched,
         backend: backend_label,
         encoder: enc_profile.profile_name().to_owned(),
     })
+}
+
+/// The guides (and the camera clock, 0) asked for in what's played that matched nothing. One bad
+/// guide of thirty doesn't undo the others (#225): it fails only when none of them matched.
+fn unmatched(
+    guides: &[edit_clean::overlays::Guide],
+    clock: bool,
+    used: Option<&[[f64; 2]]>,
+    verified: &std::collections::BTreeSet<usize>,
+) -> Result<Vec<usize>, String> {
+    let mut asked: Vec<usize> = clock.then_some(0).into_iter().collect();
+    asked.extend(guides.iter().enumerate().filter_map(|(i, guide)| {
+        used.is_none_or(|ranges| {
+            ranges
+                .iter()
+                .any(|[from, to]| guide.start < *to && guide.end > *from)
+        })
+        .then_some(i + 1)
+    }));
+    let missed: Vec<usize> = asked
+        .iter()
+        .copied()
+        .filter(|one| !verified.contains(one))
+        .collect();
+    if missed.is_empty() || missed.len() < asked.len() {
+        return Ok(missed);
+    }
+    if missed == [0] {
+        return Err("Couldn't isolate a top-right camera timestamp. The timeline is unchanged for this source.".into());
+    }
+    let named = missed
+        .iter()
+        .filter_map(|one| {
+            let guide = guides.get(one.checked_sub(1)?)?;
+            Some(format!(
+                "guide {one} at {:.2}–{:.2}s",
+                guide.start, guide.end
+            ))
+        })
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!("Couldn't verify {named}. Tighten the bounds or adjust the times. The timeline is unchanged for this source."))
 }
 
 /// The waits before a chunk whose encoder failed is tried again (#75, #90): one try more than
@@ -2321,6 +2362,36 @@ mod tests {
         let (spans, at) = timed(&options);
         assert_eq!(spans, 1);
         assert!(!at.is_empty() && at.iter().all(|t| (40.0..44.0).contains(t)));
+    }
+
+    #[test]
+    fn one_guide_that_matches_nothing_does_not_undo_the_others() {
+        let guide = |start: f64| edit_clean::overlays::Guide {
+            kind: edit_clean::overlays::Target::Subtitle,
+            bounds: [0.2, 0.7, 0.8, 0.8],
+            start,
+            end: start + 2.,
+        };
+        let guides = [guide(0.), guide(10.), guide(20.)];
+        let found = |all: &[usize]| all.iter().copied().collect();
+        assert_eq!(
+            unmatched(&guides, false, None, &found(&[1, 2, 3])),
+            Ok(vec![])
+        );
+        assert_eq!(
+            unmatched(&guides, false, None, &found(&[1, 3])),
+            Ok(vec![2])
+        );
+        // What the edit doesn't play isn't missed.
+        assert_eq!(
+            unmatched(&guides, false, Some(&[[0., 5.]]), &found(&[1])),
+            Ok(vec![])
+        );
+        let failed = unmatched(&guides, false, Some(&[[9., 30.]]), &found(&[])).unwrap_err();
+        assert!(
+            failed.contains("guide 2 at 10.00–12.00s, guide 3") && !failed.contains("guide 1 "),
+            "{failed}"
+        );
     }
 
     #[test]

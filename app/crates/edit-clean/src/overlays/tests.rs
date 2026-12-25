@@ -395,7 +395,6 @@ fn reject_invalid_media_or_guides_including_attempts_to_change_the_camera_stamp(
         end: 1.,
     };
     for bounds in [
-        [0.70, 0.0, 1., 0.12],
         [0.65, 0.94, 1., 0.99],
         [0., 0.35, 1., 0.93],
         [0.2, 0.8, 0.1, 0.9],
@@ -513,6 +512,139 @@ fn distorted_noisy_and_edge_touching_guides_never_index_out_of_bounds() {
             ..Options::default()
         };
         assert!(Plan::fit(None, &samples, 2., &opts).is_err());
+        for kind in [Target::Subtitle, Target::Logo] {
+            let opts = Options {
+                guides: vec![Guide {
+                    kind,
+                    bounds: [0., 0., 0.4, 0.2],
+                    start: 0.,
+                    end: 1.,
+                }],
+                ..Options::default()
+            };
+            assert!(Plan::fit(None, &samples, 2., &opts).is_err());
+            let mut plan = Plan::fit_window(None, &samples, 2., &opts).unwrap();
+            unchanged(&mut plan, &samples[0]);
+        }
+    }
+}
+
+// A date and a unit number in small white letters, the seconds ticking.
+fn stamp(f: &mut Frame) {
+    for x in (430..620).step_by(6) {
+        let shift = if x > 590 && f.pts.value % 2 != 0 {
+            2
+        } else {
+            0
+        };
+        paint(f, (x + shift - 2, 10, x + shift + 4, 24), [31, 128, 128]);
+        paint(f, (x + shift, 12, x + shift + 2, 22), [235, 128, 128]);
+    }
+}
+
+fn top_guide(bounds: [f64; 4]) -> Options {
+    Options {
+        guides: vec![Guide {
+            kind: Target::Subtitle,
+            bounds,
+            start: 1.,
+            end: 2.,
+        }],
+        ..Options::default()
+    }
+}
+
+/// #224: "Watermark removal blocks top strip even when no camera stamp is there".
+#[test]
+fn a_guide_removes_a_popup_at_the_top_and_leaves_the_camera_line_beside_it() {
+    let mut clean = frames();
+    clean.iter_mut().for_each(stamp);
+    let mut shot = clean.clone();
+    for f in &mut shot[6..12] {
+        caption(f, 172, 404, 34, [193, 40, 155]);
+    }
+    // Automatic detection still reserves the whole header.
+    let mut automatic = Plan::fit(Some(&clean), &shot, 3., &Options::default()).unwrap();
+    unchanged(&mut automatic, &shot[8]);
+
+    let opts = top_guide([0.25, 0.08, 0.65, 0.19]);
+    for strict in [true, false] {
+        let mut plan = if strict {
+            Plan::fit(Some(&clean), &shot, 3., &opts).unwrap()
+        } else {
+            let reference = Reference::new(&clean[..]);
+            Plan::fit_window(Some(&reference), &shot, 3., &opts).unwrap()
+        };
+        for i in 7..11 {
+            let mut f = shot[i].clone();
+            plan.apply(&mut f).unwrap();
+            assert!(
+                f.y[44 * 640 + 174].abs_diff(clean[i].y[44 * 640 + 174]) < 5,
+                "sample {i}"
+            );
+            for y in 0..30 {
+                let row = y * 640 + 424..(y + 1) * 640;
+                assert_eq!(f.y[row.clone()], clean[i].y[row], "sample {i}");
+            }
+        }
+        unchanged(&mut plan, &shot[2]);
+        unchanged(&mut plan, &shot[14]);
+    }
+}
+
+/// The same issue's tag: "Actual case footage", there from start to end, its shadow below it and
+/// the camera's clock on the other side. The letters are twice the clock's.
+#[test]
+fn a_guide_removes_a_publishers_tag_and_its_shadow_beside_a_ticking_clock() {
+    let mut clean = frames();
+    clean.iter_mut().for_each(stamp);
+    let mut shot = clean.clone();
+    for f in &mut shot {
+        for d in (0..9).rev() {
+            let dark = (usize::from(f.y[300 * 640]) * (d + 4) / 13) as u8;
+            for x in (40..240).step_by(14) {
+                paint(f, (x, 20, x + 6, 40 + d), [dark, 128, 128]);
+            }
+        }
+        caption(f, 40, 240, 16, [235, 128, 128]);
+    }
+    for kind in [Target::Subtitle, Target::Logo] {
+        let mut opts = top_guide([0.02, 0.02, 0.42, 0.14]);
+        opts.guides[0].kind = kind;
+        opts.guides[0].start = 0.;
+        opts.guides[0].end = 3.;
+        let mut plan = Plan::fit(Some(&shot), &shot, 3., &opts).unwrap();
+        let mut f = shot[8].clone();
+        plan.apply(&mut f).unwrap();
+        for (p, (a, b)) in f.y.iter().zip(&clean[8].y).enumerate() {
+            assert!(
+                a.abs_diff(*b) < 8,
+                "{kind:?} {} {}: {a} {b}",
+                p % 640,
+                p / 640
+            );
+            assert!(
+                p / 640 > 30 || p % 640 < 424 || a == b,
+                "{kind:?} touched the clock"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_guide_over_a_camera_line_is_refused_or_left_out_of_that_window() {
+    let mut shot = frames();
+    shot.iter_mut().for_each(stamp);
+    let reference = shot.clone();
+    let opts = top_guide([0.6, 0., 1., 0.12]);
+    for refs in [None, Some(&reference[..])] {
+        let refused = Plan::fit(refs, &shot, 3., &opts).err().unwrap();
+        assert!(refused.contains("Guide 1"), "{refused}");
+    }
+    let refs = Reference::new(&reference[..]);
+    let mut plan = Plan::fit_window(Some(&refs), &shot, 3., &opts).unwrap();
+    for f in &shot {
+        unchanged(&mut plan, f);
     }
 }
 

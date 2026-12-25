@@ -103,6 +103,11 @@ impl Receipt {
         {
             return None;
         }
+        let mut notes = vec![format!(
+            "Nothing changed: the timeline already plays this footage's cleaned copy ({}), made with these same settings.",
+            saved.media
+        )];
+        notes.extend(saved.notes);
         Some(Item {
             original_media_id: original.id.clone(),
             cleaned_media_id: saved.media,
@@ -117,7 +122,7 @@ impl Receipt {
             chunks_unused: 0,
             backend: Some("cached".into()),
             encoder: Some(saved.encoder),
-            notes: (!saved.notes.is_empty()).then_some(saved.notes),
+            notes: Some(notes),
         })
     }
 

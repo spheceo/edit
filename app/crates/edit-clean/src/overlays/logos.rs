@@ -797,6 +797,11 @@ pub(super) fn locate(
             Method::Blend(Box::new(layer))
         } else if let Some(points) = night.or_else(|| solid(samples, &shown, rect, local, &probes))
         {
+            let points = if guided {
+                patch::with_shadow(&shown, points)
+            } else {
+                points
+            };
             let Some(p) = Patch::new((w, h), &points) else {
                 if strict && guided {
                     return Err("Couldn't isolate the logo strokes inside the timed guide".into());

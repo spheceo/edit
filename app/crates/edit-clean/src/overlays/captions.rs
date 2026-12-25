@@ -358,13 +358,18 @@ fn static_ink(
     cue: &Cue,
     plate: Option<&Plate>,
     white: &[usize],
+    guided: bool,
 ) -> Option<Patch> {
     let f = &samples[samples.len() / 2];
     let size = (f.w, f.h);
     if plate.is_none() && !white.is_empty() {
         // Include the antialiased outer edge of a dark outline.
         let radius = (f.h / 155).max(3) + 1;
-        return Patch::new(size, &patch::expand(white, size, radius, radius));
+        let mut points = patch::expand(white, size, radius, radius);
+        if guided {
+            points = patch::with_shadow(&samples.iter().collect::<Vec<_>>(), points);
+        }
+        return Patch::new(size, &points);
     }
     let (l, t, r, b) = plate
         .map(|p| p.rect)
@@ -554,7 +559,7 @@ impl Captions {
                 }
             }
             let patch = if fixed {
-                static_ink(samples, &cue, backing.as_ref(), &white)
+                static_ink(samples, &cue, backing.as_ref(), &white, guide.is_some())
             } else {
                 None
             };

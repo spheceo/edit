@@ -58,7 +58,7 @@ pub struct Ratio {
 impl Ratio {
     /// The value, when both parts are positive.
     pub fn value(self) -> Option<f64> {
-        (self.num > 0 && self.den > 0).then(|| self.num as f64 / self.den as f64)
+        (self.num > 0 && self.den > 0).then_some(self.num as f64 / self.den as f64)
     }
 }
 

@@ -253,6 +253,43 @@ describe("its tools", () => {
     expect((await use("free_space", { computer: "Mac mini" })).now).toContain("still deleting");
   });
 
+  it("read and keep a channel's lessons without a project, on a computer whose Edit can", async () => {
+    const lesson = (more: Json) => ({ lane: "edit", scope: "group", archived: false, shadowed: false, note: null, text: "Pins are red.", changed_by: "Jo", reason: "make pins red", ...more });
+    answers["GET /api/host/lessons/ch-2"] = () => ({
+      group: { key: "g", channels: [{ key: "ch-2", title: "Bodycam Files" }, { key: "ch-1", title: "The Fear Factory" }] },
+      lessons: [lesson({ name: "pins" }), lesson({ name: "old", archived: true }), lesson({ name: "guide", lane: "script", note: "Writing an intro", text: "x".repeat(2_000) })],
+    });
+    answers["POST /api/bots/lessons/ch-2"] = (one) => (one.body.settled ? { said: "Changed pins (version 2)." } : Response.json({ error: "It contradicts maps." }, { status: 400 }));
+    expect((await use("list_lessons", { channel: "Bodycam Files" })).refused).toContain("update_computer");
+    expect((await use("save_lesson", { channel: "Bodycam Files", computer: "MacBook Pro", lesson: "pins", text: "x", person_said: "x" })).refused).toContain("too old");
+    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), teaches: true });
+
+    const all = await use("list_lessons", { channel: "bodycam" });
+    expect(all).toMatchObject({ channel: "Bodycam Files", group: ["Bodycam Files", "The Fear Factory"], lessons: [{ lesson: "pins", about: "edit", kept_for: "group", text: "Pins are red." }, { lesson: "guide", about: "script", read_when: "Writing an intro", characters: 2_000 }] });
+    expect(JSON.stringify(all)).not.toContain("Jo");
+    expect((await use("list_lessons", { channel: "bodycam", lesson: "guide" })).lessons[0].text).toHaveLength(2_000);
+    expect((await use("list_lessons", { channel: "bodycam", lesson: "old" })).refused).toContain("no lesson called old");
+
+    const change = [{ old: "red", new: "blue" }];
+    const wanted = { channel: "Bodycam Files", lesson: "pins", change, person_said: "make them blue" };
+    expect((await use("save_lesson", wanted)).refused).toBe("It contradicts maps.");
+    expect(await use("save_lesson", { ...wanted, settled: "yes, blue", for: "channel" })).toEqual({ channel: "Bodycam Files", about: "edit", lesson: "pins", now: "Changed pins (version 2)." });
+    const kept = asked.filter((one) => one.path.startsWith("/api/bots/lessons/"));
+    expect(kept.map((one) => one.host)).toEqual([MINI, MINI]);
+    expect(kept[1].body).toEqual({ lane: "edit", name: "pins", reason: "make them blue", change, settled: "yes, blue", for: "channel" });
+    expect((await use("save_lesson", { channel: "Bodycam Files", lesson: "pins", person_said: "x" })).refused).toContain("text");
+  });
+
+  it("name what's there now to a bot that listed the tools long ago", async () => {
+    expect((await use("list_computers")).note).toContain("updates it there once");
+    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), update: { enabled: true, available: "nightly-2", phase: "idle" } });
+    expect((await use("list_computers")).note).toContain("newer Edit for Mac mini: update_computer");
+    const latest = () => ({ ...live(20), update: { enabled: true, available: null, phase: "idle" } });
+    answers[`${MINI} GET /api/bots/computer`] = latest;
+    answers[`${BOOK} GET /api/bots/computer`] = latest;
+    expect((await use("list_computers")).note).not.toContain("update_computer");
+  });
+
   it("say whether a review link has its full-quality video yet", async () => {
     const d1 = await local();
     try {
@@ -334,9 +371,9 @@ describe("its tools", () => {
     expect(asked.filter((one) => `${one.method} ${one.path}` === before)).toHaveLength(1);
   });
 
-  it("have no way to sign out, delete, change people or teach, and take no arguments they don't name", async () => {
+  it("have no way to sign out, delete or change people, and take no arguments they don't name", async () => {
     const { tools } = (await rpc("tools/list")).result;
-    expect(tools.map((one: Json) => one.name).filter((name: string) => /delete|sign|teach|person|people|remove|setting/u.test(name))).toEqual([]);
+    expect(tools.map((one: Json) => one.name).filter((name: string) => /delete|sign|forget|archive|person|people|remove|setting/u.test(name))).toEqual([]);
     expect((await rpc("tools/call", { name: "delete_project", arguments: {} })).error.code).toBe(-32602);
     expect((await use("send_message", { work: `edit:${PROJECT}`, text: "hi", model: "x" })).refused).toContain("takes no model");
     for (const work of ["edit:../../account", "edit:a/b", "edit:p1?x=1", "channel:abc", "https://evil.example/p/p123"]) expect((await use("get_status", { work })).refused, work).toContain("isn't a piece of work");
@@ -439,7 +476,7 @@ describe("problems", () => {
     answers["GET /repos/spheceo/edit/issues"] = () => [];
     answers["POST /repos/spheceo/edit/issues"] = () => ({ number: 7, html_url: "https://github.com/spheceo/edit/issues/7" });
     const problem = { title: "Export of Secret Case stops at 90%", what: "Secret Case never finished.", work: `edit:${PROJECT}` };
-    expect(await use("report_problem", problem)).toEqual({ issue: "https://github.com/spheceo/edit/issues/7", number: 7, added_to_existing: false });
+    expect(await use("report_problem", problem)).toMatchObject({ issue: "https://github.com/spheceo/edit/issues/7", number: 7, added_to_existing: false, tools_now: expect.arrayContaining(["update_computer"]) });
     const filed = asked.at(-1)!;
     expect(filed.body.title).toBe("Export of [name] stops at 90%");
     expect(filed.body.body).toContain(`edit:${PROJECT}`);

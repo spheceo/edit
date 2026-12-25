@@ -1051,7 +1051,8 @@ pub fn clean_file(
             projects: BTreeMap::new(),
             last_stats: None,
         });
-        let settings = extra.saved.unwrap_or_else(|| options.clone());
+        let mut settings = extra.saved.unwrap_or_else(|| options.clone());
+        forget_unmatched(&mut settings, options, &out.unmatched);
         if let Some(project) = extra.project {
             state.projects.insert(project.to_owned(), settings);
         } else {
@@ -3023,6 +3024,41 @@ fn remember_selection(app: &App, src: &str, id: &str, merged: &Options, given: &
     }
 }
 
+/// A guide is saved only once it has matched: one that didn't isn't looked for in the next clean.
+fn forget_unmatched(settings: &mut Options, asked: &Options, unmatched: &[usize]) {
+    if unmatched.contains(&0) {
+        settings.insert("remove_timestamp".to_owned(), json!(false));
+    }
+    let missed: Vec<Value> = unmatched
+        .iter()
+        .filter_map(|one| arr(asked, "guides").get(one.checked_sub(1)?).cloned())
+        .collect();
+    if let Some(guides) = settings.get_mut("guides").and_then(Value::as_array_mut) {
+        guides.retain(|guide| !missed.contains(guide));
+    }
+}
+
+/// What a clean says of the guides that matched nothing while the others went in (#225).
+fn unmatched_notes(asked: &Options, unmatched: &[usize]) -> Vec<String> {
+    unmatched
+        .iter()
+        .filter_map(|one| {
+            let Some(at) = one.checked_sub(1) else {
+                return Some("NOT REMOVED: the camera clock. Its ticking digits couldn't be told apart, so it's as it was.".to_owned());
+            };
+            let guide = arr(asked, "guides").get(at)?;
+            let time = |key: &str| guide.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            Some(format!(
+                "NOT REMOVED: the {} guide at {}–{} s, {}. Nothing there matched, or it covers the camera's own text. The other guides were applied. This one wasn't saved: check it with preview_overlays on that stretch, then give only its corrected guide.",
+                guide.get("kind").and_then(Value::as_str).unwrap_or("mark"),
+                to_fixed(time("start"), 2),
+                to_fixed(time("end"), 2),
+                guide.get("bounds").map(Value::to_string).unwrap_or_default(),
+            ))
+        })
+        .collect()
+}
+
 fn skipped(original: &Media, detections: Vec<Value>, notes: Vec<String>) -> Item {
     Item {
         original_media_id: original.id.clone(),
@@ -3522,6 +3558,7 @@ pub fn clean_project_media(
                         return Err(error);
                     }
                 };
+            notes.extend(unmatched_notes(&run_options, &cleaned.unmatched));
             notes.extend(reappeared_notes(
                 &src,
                 &cleaned.output.to_string_lossy(),
@@ -4170,6 +4207,25 @@ mod tests {
             Value::Object(reset),
             json!({"only": [], "keep": [], "method": "math", "overrides": [], "range_overrides": [], "custom_regions": []})
         );
+    }
+
+    #[test]
+    fn a_guide_that_matched_nothing_is_said_and_not_saved() {
+        let guide = |start: f64| json!({"kind":"subtitle","bounds":[0.2,0.1,0.8,0.2],"start":start,"end":start+2.0});
+        let asked = options(json!({"guides":[guide(1.0), guide(8.0)], "remove_timestamp": true}));
+        let mut saved = asked.clone();
+        forget_unmatched(&mut saved, &asked, &[2]);
+        assert_eq!(saved.get("guides"), Some(&json!([guide(1.0)])));
+        assert_eq!(saved.get("remove_timestamp"), Some(&json!(true)));
+        let notes = unmatched_notes(&asked, &[0, 2]);
+        assert_eq!(notes.len(), 2);
+        assert!(
+            notes[1]
+                .starts_with("NOT REMOVED: the subtitle guide at 8.00–10.00 s, [0.2,0.1,0.8,0.2]"),
+            "{notes:?}"
+        );
+        forget_unmatched(&mut saved, &asked, &[0]);
+        assert_eq!(saved.get("remove_timestamp"), Some(&json!(false)));
     }
 
     #[test]

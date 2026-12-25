@@ -1,17 +1,31 @@
-//! Camera markings can sit below a subtitle. Reserve the header regardless
-//! of confidence. Near the bottom corners require repeated neutral white
-//! strokes with dark edges. Only protect the pixels visible in this frame:
-//! never invent a digit occluded by publisher text.
+//! Camera markings can sit below a subtitle. Automatic repairs never touch
+//! the header, regardless of confidence. A timed guide can: a pop-up drawn
+//! up there is no camera's, nor is a publisher's tag that never leaves
+//! (#224). What tells a camera's text apart is its clock: where one ticks in
+//! the header, no guide may cover it or any other line of white lettering its
+//! size that stays there too (the date, a unit's ID). Near the bottom corners
+//! require repeated neutral white strokes with dark edges. Only protect the
+//! pixels visible in this frame: never invent a digit occluded by publisher
+//! text.
 
-use super::patch::{self, Patch};
-use crate::{mask::Rect, Frame};
+use super::{
+    patch::{self, Patch},
+    Guide,
+};
+use crate::{
+    mask::{overlaps, Rect},
+    Frame,
+};
+use std::borrow::Cow;
 
 fn ink(f: &Frame, p: usize) -> bool {
     let c = p / f.w / 2 * f.w + ((p % f.w) & !1);
     f.y[p] > 160 && f.uv[c].abs_diff(128) < 25 && f.uv[c + 1].abs_diff(128) < 25
 }
 
-fn stable(shot: &[Frame], (l, t, r, b): Rect) -> Vec<usize> {
+/// Neutral strokes brighter than `floor` in the same place in at least one of
+/// `most` samples.
+fn stable(shot: &[&Frame], (l, t, r, b): Rect, floor: u8, most: usize) -> Vec<usize> {
     let (w, h) = (shot[0].w, shot[0].h);
     let step = shot.len().div_ceil(16);
     let n = shot.len().div_ceil(step);
@@ -23,7 +37,7 @@ fn stable(shot: &[Frame], (l, t, r, b): Rect) -> Vec<usize> {
             let mut count = 0;
             for f in shot.iter().step_by(step) {
                 if ink(f, p)
-                    && (t > h / 2 || f.y[p] > 198)
+                    && f.y[p] > floor
                     && [p - d, p + d, p - d * w, p + d * w]
                         .iter()
                         .any(|&q| f.y[p].saturating_sub(f.y[q]) > 65)
@@ -31,7 +45,7 @@ fn stable(shot: &[Frame], (l, t, r, b): Rect) -> Vec<usize> {
                     count += 1;
                 }
             }
-            if 2 * count >= n {
+            if most * count >= n {
                 out.push(p);
             }
         }
@@ -41,17 +55,83 @@ fn stable(shot: &[Frame], (l, t, r, b): Rect) -> Vec<usize> {
 
 // Compact persistent corner strips get no automatic logo repair. The
 // publisher bugs we remove can be much larger, even in the same corner.
-pub(super) fn protected((l, t, r, b): Rect, (w, h): (usize, usize)) -> bool {
-    t < h / 6
-        || (b > h * 96 / 100
-            && b - t <= h / 12
-            && r - l > 2 * (b - t)
-            && (r < w * 2 / 5 || l > w * 3 / 5))
+pub(super) fn protected(rect: Rect, size: (usize, usize)) -> bool {
+    rect.1 < size.1 / 6 || corner_strip(rect, size)
+}
+
+pub(super) fn corner_strip((l, t, r, b): Rect, (w, h): (usize, usize)) -> bool {
+    b > h * 96 / 100 && b - t <= h / 12 && r - l > 2 * (b - t) && (r < w * 2 / 5 || l > w * 3 / 5)
+}
+
+/// Rows `save` keeps of the picture's top.
+fn header_rows(h: usize) -> usize {
+    2 * h.div_ceil(12)
+}
+
+/// Lines of small lettering among `points`: a camera's date, time or ID, or a
+/// publisher's tag. A window frame or a lamp has the brightness but not the
+/// row of letters.
+fn lines(points: &[usize], (w, h): (usize, usize)) -> Vec<Rect> {
+    let mut rows = vec![0usize; header_rows(h)];
+    for &p in points {
+        if let Some(n) = rows.get_mut(p / w) {
+            *n += 1;
+        }
+    }
+    let threshold = (w / 160).max(4);
+    let gap = (h / 270).max(1);
+    let mut out = Vec::new();
+    let mut y = 0;
+    while y < rows.len() {
+        if rows[y] < threshold {
+            y += 1;
+            continue;
+        }
+        let top = y;
+        let mut end = y + 1;
+        while y < rows.len() && y <= end + gap {
+            if rows[y] >= threshold {
+                end = y + 1;
+            }
+            y += 1;
+        }
+        if end - top < (h / 90).max(4) {
+            continue;
+        }
+        let mut band = points
+            .iter()
+            .copied()
+            .filter(|p| (top..end).contains(&(p / w)))
+            .collect::<Vec<_>>();
+        band.sort_unstable_by_key(|p| p % w);
+        // Words of one field. The date and a unit ID can sit at opposite sides.
+        let apart = (3 * (end - top)).min(w / 24);
+        let fields = band
+            .chunk_by(|a, b| b % w - a % w < apart)
+            .collect::<Vec<_>>();
+        if fields.len() > 1 {
+            // A tall tag on one side shares its rows with two lines on the other.
+            for field in fields {
+                out.extend(lines(field, (w, h)));
+            }
+            continue;
+        }
+        let (l, r) = (band[0] % w, band[band.len() - 1] % w);
+        let letters = band.windows(2).filter(|x| x[1] % w > x[0] % w + 1).count();
+        if end - top <= h / 14 && r - l >= w / 14 && letters >= 5 {
+            out.push((l, top, r + 1, end));
+        }
+    }
+    out
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Camera {
     header: Vec<u8>,
+    /// Where a guide may repair the header, and when. Even pixels, for the chroma.
+    open: Vec<(Rect, [f64; 2])>,
+    /// The camera's own lines up there, put back whatever overlaps them.
+    stamp: Vec<Rect>,
     bottom: Vec<Rect>,
     pub top: Option<Patch>,
     anchors: Vec<usize>,
@@ -76,7 +156,8 @@ fn hits(f: &Frame, anchors: &[usize]) -> usize {
 // the time. Separate those fields before looking for changing digits.
 fn timestamp(shot: &[Frame]) -> Option<Vec<usize>> {
     let (w, h) = (shot[0].w, shot[0].h);
-    let points = stable(shot, (w / 2, 0, w, h / 7));
+    let all = shot.iter().collect::<Vec<_>>();
+    let points = stable(&all, (w / 2, 0, w, h / 7), 198, 2);
     let mut rows = vec![0; h / 7];
     for &i in &points {
         rows[i / w] += 1;
@@ -144,6 +225,42 @@ fn timestamp(shot: &[Frame]) -> Option<Vec<usize>> {
     (changed >= height && changed * 3 < strokes.len()).then_some(strokes)
 }
 
+/// Whether a letter of a line changes while the rest stays: a clock's digits.
+/// A tag's and a unit ID's never do. Compression frays the edges of every
+/// letter a little, so a digit has to lose a good part of its strokes.
+fn ticks(shot: &[&Frame], points: &[usize], (l, t, r, b): Rect) -> bool {
+    let w = shot[0].w;
+    let cell = (b - t).max(4);
+    let strokes = points
+        .iter()
+        .copied()
+        .filter(|p| (l..r).contains(&(p % w)) && (t..b).contains(&(p / w)))
+        .collect::<Vec<_>>();
+    let mut held = vec![0usize; (r - l).div_ceil(cell)];
+    for &p in &strokes {
+        held[(p % w - l) / cell] += 1;
+    }
+    let mut seen = 0;
+    let mut changed = 0;
+    for f in shot {
+        if 10 * hits(f, &strokes) < 7 * strokes.len() {
+            continue;
+        }
+        seen += 1;
+        let mut lost = vec![0usize; held.len()];
+        for &p in strokes.iter().filter(|&&p| f.y[p] < 110) {
+            lost[(p % w - l) / cell] += 1;
+        }
+        changed += usize::from(
+            lost.iter()
+                .zip(&held)
+                .any(|(&lost, &held)| held >= cell && 4 * lost >= held),
+        );
+    }
+    // Once can be somebody walking behind it.
+    seen >= 2 && changed >= 2
+}
+
 impl Camera {
     // Repeated edges in a short shot can join a changing caption to
     // the stationary camera readout. Classifying the union as a publisher
@@ -163,8 +280,9 @@ impl Camera {
         let (w, h) = (shot[0].w, shot[0].h);
         let mut camera = Self::default();
         let pad = (h / 270).max(2);
+        let all = shot.iter().collect::<Vec<_>>();
         for (l, r) in [(0, w / 3), (w * 2 / 3, w)] {
-            let points = stable(shot, (l, h * 94 / 100, r, h - pad));
+            let points = stable(&all, (l, h * 94 / 100, r, h - pad), 160, 2);
             if let Some(bounds) = patch::bounds(&points, w) {
                 if points.len() > w / 5 && bounds.2 - bounds.0 > w / 12 {
                     camera.bottom.push(patch::pad(bounds, pad, (w, h)));
@@ -195,10 +313,97 @@ impl Camera {
         }
         camera
     }
+
+    /// Opens the header to the guides drawn there, and gives the guides to
+    /// look for. A camera's stamp is measured across the recording and before
+    /// and after the pop-up. A guide over one is refused, or in one window of
+    /// a long recording left out there.
+    pub fn open<'a>(
+        &mut self,
+        reference: Option<&[Frame]>,
+        shot: &[Frame],
+        guides: &'a [Guide],
+        strict: bool,
+    ) -> Result<Cow<'a, [Guide]>, String> {
+        let (w, h) = (shot[0].w, shot[0].h);
+        let strip = (0, 0, w, header_rows(h));
+        let above = |g: &Guide| overlaps(g.rect(w, h), strip);
+        if !guides.iter().any(above) {
+            return Ok(Cow::Borrowed(guides));
+        }
+        let clear = shot
+            .iter()
+            .filter(|f| {
+                let t = f.pts.seconds();
+                !guides.iter().any(|g| above(g) && t >= g.start && t < g.end)
+            })
+            .collect::<Vec<_>>();
+        let mut seen = Vec::new();
+        if let Some(refs) = reference {
+            // No caption stays for a third of a recording.
+            seen.push((refs.iter().collect::<Vec<_>>(), 3));
+        }
+        if clear.len() >= 4 {
+            seen.push((clear, 2));
+        }
+        if seen.is_empty() {
+            seen.push((shot.iter().collect(), 2));
+        }
+        let pad = (h / 135).max(2);
+        let clock = timestamp(shot).and_then(|points| patch::bounds(&points, w));
+        let mut clocks = clock.into_iter().collect::<Vec<_>>();
+        let mut stay = clocks.clone();
+        for (frames, most) in &seen {
+            let points = stable(frames, strip, 160, *most);
+            for line in lines(&points, (w, h)) {
+                if ticks(frames, &points, line) {
+                    clocks.push(line);
+                }
+                stay.push(line);
+            }
+        }
+        // A camera writes all its lines in one size.
+        let tall = |(_, t, _, b): Rect| b - t;
+        self.stamp = stay
+            .into_iter()
+            .filter(|&line| {
+                clocks.iter().any(|&clock| {
+                    2 * tall(line) <= 3 * tall(clock) && 2 * tall(clock) <= 3 * tall(line)
+                })
+            })
+            .map(|line| patch::pad(line, pad, (w, h)))
+            .collect();
+        let mut guides = Cow::Borrowed(guides);
+        for i in 0..guides.len() {
+            let g = &guides[i];
+            if !above(g) {
+                continue;
+            }
+            let rect = g.rect(w, h);
+            if let Some(&(l, t, r, b)) = self.stamp.iter().find(|line| overlaps(**line, rect)) {
+                if strict {
+                    let share = |n: usize, of: usize| n as f64 / of as f64;
+                    return Err(format!(
+                        "Guide {} covers the camera's own text at [{:.3}, {:.3}, {:.3}, {:.3}] (a clock ticks there or beside it). It's protected: keep the guide off it.",
+                        i + 1, share(l, w), share(t, h), share(r, w), share(b, h)
+                    ));
+                }
+                let g = &mut guides.to_mut()[i];
+                (g.start, g.end) = (0., 0.);
+                continue;
+            }
+            // The repair's soft edge and a shadow reach past the lettering.
+            let (l, t, r, b) = patch::pad(rect, h / 30, (w, h));
+            let even = (l & !1, t & !1, (r + 1) & !1, (b + 1) & !1);
+            self.open.push((even, [g.start, g.end]));
+        }
+        Ok(guides)
+    }
+
     pub fn save(&mut self, f: &Frame) -> Vec<(usize, u8, [u8; 2])> {
         // The feather around an otherwise valid guide can cross into the
         // header. Restore both planes before any explicit timestamp repair.
-        let n = f.h.div_ceil(12) * f.w;
+        let n = header_rows(f.h) / 2 * f.w;
         self.header.clear();
         self.header.extend_from_slice(&f.y[..2 * n]);
         self.header.extend_from_slice(&f.uv[..n]);
@@ -228,8 +433,40 @@ impl Camera {
         explicit: Option<&mut crate::Repair>,
     ) -> Result<bool, String> {
         let n = self.header.len() / 3;
-        f.y[..2 * n].copy_from_slice(&self.header[..2 * n]);
-        f.uv[..n].copy_from_slice(&self.header[2 * n..]);
+        let at = f.pts.seconds();
+        let within = |(l, t, r, b): Rect, x: usize, y: usize| x >= l && x < r && y >= t && y < b;
+        let open = self
+            .open
+            .iter()
+            .filter(|(_, span)| at >= span[0] && at < span[1])
+            .map(|&(rect, _)| rect)
+            .collect::<Vec<_>>();
+        if open.is_empty() {
+            f.y[..2 * n].copy_from_slice(&self.header[..2 * n]);
+            f.uv[..n].copy_from_slice(&self.header[2 * n..]);
+        } else {
+            // What a guide repaired up there stays. It's then the header to
+            // go back to, should a drawn fill reach in as well.
+            let w = f.w;
+            let repaired = |x: usize, y: usize| {
+                open.iter().any(|&r| within(r, x, y))
+                    && !self.stamp.iter().any(|&r| within(r, x, y))
+            };
+            for (p, saved) in self.header[..2 * n].iter_mut().enumerate() {
+                if repaired(p % w, p / w) {
+                    *saved = f.y[p];
+                } else {
+                    f.y[p] = *saved;
+                }
+            }
+            for (p, saved) in self.header[2 * n..].iter_mut().enumerate() {
+                if repaired(p % w, p / w * 2) {
+                    *saved = f.uv[p];
+                } else {
+                    f.uv[p] = *saved;
+                }
+            }
+        }
         if let Some(repair) = explicit {
             // A manually drawn fill can target the upper left. Guard the
             // camera clock and ID even if the box's feather overlaps them.

@@ -4,7 +4,8 @@
 //!
 //! An agent may read, without asking anyone:
 //! - the project's media, at exactly the paths the project names, and anything in its own media folder
-//! - the pictures its tools showed it (`cache/tool-pictures/<project>`), and the project's finished exports
+//! - the pictures its tools showed it (`cache/tool-pictures/<project>`), the before and after of its watermark previews
+//!   (`cache/clean-preview/<project>`, #225), and the project's finished exports
 //! - a file, or anything in a folder, whose path the person signed in here wrote to it in this chat, on this computer
 //!   (quoted or not, with spaces, `~`, `\ `)
 //! - another project's media, once they named that project the same way (its id, or its whole name)
@@ -215,6 +216,7 @@ impl Known {
             .map(|live| paths_of(&live.project))
             .unwrap_or_default();
         let folders = [
+            store.cache_dir().join("clean-preview").join(project),
             store.uploads_dir(project),
             store
                 .cache_dir()

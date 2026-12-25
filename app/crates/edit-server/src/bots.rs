@@ -7,8 +7,8 @@
 //!
 //!  - its person's own computers only, an admin's bot too, and always the computer the call names;
 //!  - the routes in `ALLOWED` only: starting work, talking to the in-app agent, its frames and clips, exports and
-//!    sharing, and how Edit runs on the computer. Nothing that signs out, deletes, changes people, teaching or other
-//!    settings, or reads files. A route added to Edit is closed to bots until it's written here;
+//!    sharing, how Edit runs on the computer, and what its channels are taught. Nothing that signs out, deletes, changes
+//!    people or other settings, or reads files. A route added to Edit is closed to bots until it's written here;
 //!  - the fields in `FIELDS` only, so a bot can't use a route's file paths or attachments.
 //!
 //! What the person may not do (their channels, their kinds of video) is refused by the routes themselves, as it is
@@ -25,6 +25,11 @@
 //!                                            space does it (cache_cleanup/by_hand.rs: only what comes back)
 //!   GET  /api/bots/projects/{id}/frame       ?at=seconds&max=px: the edit's frame then, as a JPEG (`x-edit-length`)
 //!   POST /api/bots/projects/{id}/clip        {start, end, kind: video|audio}: that stretch as a file, `{file, …}`
+//!   POST /api/bots/lessons/{channel}         {lane?, name, text | change, note?, reason, for?, settled?} → {said}: a
+//!                                            lesson added or changed (#226), as the channel's own agent keeps one with
+//!                                            `remember`: a teacher's to do, refused when it clashes or reaches past the
+//!                                            person's words. None is ever put away here. What's there is read with
+//!                                            GET /api/host/lessons/{channel} (teaching_read.rs)
 //!   POST /api/bots/diagnostics               {why}: this computer's report sent to the team's cloud, `{report}`
 //!   POST /api/report                         {title, what, work?}: a problem filed on Edit's GitHub (`edit report`)
 //!   GET  /files/{ticket}/{name}              a clip, by the unguessable ticket its answer gave (an hour), through the
@@ -97,6 +102,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("GET", "/api/bots/projects/*/frame"),
     ("POST", "/api/bots/projects/*/clip"),
     ("POST", "/api/bots/diagnostics"),
+    ("POST", "/api/bots/lessons/*"),
+    ("GET", "/api/host/lessons/*"),
     ("GET", "/api/channels"),
     ("GET", "/api/host/projects"),
     ("GET", "/api/host/projects/*/state"),
@@ -191,6 +198,11 @@ const FIELDS: &[&str] = &[
     "show_in",
     "pause",
     "now",
+    "lane",
+    "change",
+    "reason",
+    "for",
+    "settled",
 ];
 
 /// The most a bot's call may send.
@@ -323,6 +335,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/bots/projects/{id}/frame", get(frame))
         .route("/api/bots/projects/{id}/clip", post(clip))
         .route("/api/bots/diagnostics", post(diagnostics))
+        .route("/api/bots/lessons/{channel}", post(teach))
         .route("/api/report", post(report))
 }
 
@@ -468,6 +481,7 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "update": crate::update_paused::standing(&app),
         "restarts": true,
         "disk": true,
+        "teaches": true,
         "working": working,
     }))
     .into_response())
@@ -577,6 +591,47 @@ async fn restart(State(app): State<Arc<App>>, request: Request) -> ApiResult<Res
     let now = body.boolean("now")?.unwrap_or(false);
     let said = crate::update_paused::restart(&app, now).map_err(failed)?;
     Ok(Json(said).into_response())
+}
+
+/// A lesson of a channel's, or its group's, added or changed as its person asked their bot, without a project's agent to
+/// carry it (#226).
+async fn teach(
+    State(app): State<Arc<App>>,
+    Path(channel): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let body = Body::read(request).await?;
+    let mut args = Map::new();
+    for (name, kept) in [
+        ("name", "skill"),
+        ("text", "text"),
+        ("change", "change"),
+        ("note", "note"),
+        ("reason", "reason"),
+        ("for", "for"),
+        ("settled", "settled"),
+    ] {
+        let given = body
+            .raw(name)
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        if let Some(value) = given.filter(|value| !value.is_null()) {
+            args.insert(kept.to_owned(), value);
+        }
+    }
+    let args = Value::Object(args);
+    let lane = body.string("lane")?.unwrap_or_else(|| "edit".to_owned());
+    let found = crate::channels::read(&app, &channel).await?;
+    let key = crate::channels::key_of(&found).to_owned();
+    let said = if lane == "edit" {
+        crate::library_tools::remember_edit_lesson(&app, "", args, Some(&key)).await
+    } else {
+        let place = crate::lanes::Place::named(&key, &lane, "")
+            .ok_or_else(|| bad("lane is edit, script, ideas or thumbnails"))?;
+        crate::lanes::remember(&app, &place, &args).await
+    }
+    .map_err(bad)?;
+    diag::info("bots", &format!("a bot taught {key}'s {lane}: {said}"));
+    Ok(Json(json!({ "said": said.trim() })).into_response())
 }
 
 /// How Edit runs on this computer, as its person asked their bot. Never what would leave the computer out of reach: an
@@ -1360,6 +1415,8 @@ mod tests {
             (Method::POST, "/api/script/scripts/youtube"),
             (Method::POST, "/api/bots/update"),
             (Method::POST, "/api/bots/restart"),
+            (Method::GET, "/api/host/lessons/c1"),
+            (Method::POST, "/api/bots/lessons/c1"),
         ] {
             assert!(permitted(&method, path), "{path}");
         }
@@ -1371,7 +1428,11 @@ mod tests {
             (Method::DELETE, "/api/script/scripts/s1"),
             (Method::DELETE, "/api/ideas/i1"),
             (Method::DELETE, "/api/projects/p1/agent"),
-            // The account, the computer, people and what channels are taught.
+            // Lessons: added and changed, never put away or written without the checks.
+            (Method::DELETE, "/api/bots/lessons/c1"),
+            (Method::POST, "/api/host/lessons/c1"),
+            (Method::POST, "/api/host/lessons/c1/check"),
+            // The account, the computer and people.
             (Method::POST, "/api/account/sign-out"),
             (Method::POST, "/api/shell/open"),
             (Method::POST, "/api/channels"),

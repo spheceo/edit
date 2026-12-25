@@ -526,7 +526,19 @@ pub async fn preview_overlays(call: ToolCall) -> Answer {
         Some(options),
     )
     .await?;
-    Ok(text(pretty(&made)?))
+    let said = pretty(&made)?;
+    // The clips are made: a picture that can't be drawn doesn't undo them.
+    let seen = blocking(move || {
+        let (sheet, caption) = crate::clean::watermark::compare(&made)?;
+        super::look::picture(&sheet, caption)
+    })
+    .await;
+    let mut answer = text(said);
+    match seen {
+        Ok(picture) => answer.extend(picture),
+        Err(error) => diag::warn("clean", &format!("picturing an overlay preview: {error}")),
+    }
+    Ok(answer)
 }
 
 /// JSON as `JSON.stringify(value, null, 2)` writes it.
@@ -989,6 +1001,7 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
     let project = call.project.clone();
     let key = crate::jobs::key_of("clean", &project, "");
     let slot = format!("{}|{key}", app.store.home().display());
+    let failed_before = super::work::clean_failed(&app, &project);
     let request = crate::mcp::stable_stringify(&Value::Object(args.clone()));
     let joined_run = {
         let runs = AGENT_RUNS.lock();
@@ -1076,6 +1089,8 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
     #[derive(Serialize)]
     struct Done {
         #[serde(skip_serializing_if = "Option::is_none")]
+        last_time: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<&'static str>,
         items: Vec<crate::clean::Item>,
     }
@@ -1089,12 +1104,16 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
     }
     match outcome {
         Some(Err(error)) => Err(error.into()),
-        Some(Ok(items)) => Ok(text(pretty(&Done { note: said, items })?)),
+        Some(Ok(items)) => Ok(text(pretty(&Done {
+            last_time: failed_before,
+            note: said,
+            items,
+        })?)),
         None => Ok(text(pretty(&Running {
             now: running_line(&app, &key),
             running: key,
             note: said,
-            next: "It runs in the background, carried on through a restart. Go on with other work; wait {for: [\"clean\"]} gives its results (cleaned media, notes) when it ends.",
+            next: "It runs in the background, carried on through a restart. Go on with other work; wait {for: [\"clean\"]} says how it ended: what changed on the timeline, what wasn't removed, or why it failed.",
         })?)),
     }
 }

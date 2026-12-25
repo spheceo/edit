@@ -1405,7 +1405,7 @@ impl DecodeWait {
         error
             .into_inner()
             .and_then(|error| error.downcast::<Self>().ok())
-            .map_or_else(|| Self::Failed(message), |wait| *wait)
+            .map_or(Self::Failed(message), |wait| *wait)
     }
 }
 

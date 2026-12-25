@@ -31,11 +31,16 @@ pub(super) fn expand(
     before: usize,
     after: usize,
 ) -> Vec<usize> {
+    grow(points, size, [before, before, after, after])
+}
+
+/// `expand` by its own distance to the left, top, right and bottom.
+fn grow(points: &[usize], size: (usize, usize), [left, up, right, down]: [usize; 4]) -> Vec<usize> {
     let (w, _) = size;
     let Some(rect) = bounds(points, w) else {
         return vec![];
     };
-    let (l, t, r, b) = pad(rect, before.max(after), size);
+    let (l, t, r, b) = pad(rect, left.max(up).max(right).max(down), size);
     if l >= r || t >= b {
         return vec![];
     }
@@ -43,14 +48,14 @@ pub(super) fn expand(
     let mut used = vec![false; width * (b - t)];
     for &p in points {
         let (x, y) = (p % w, p / w);
-        let left = x.saturating_sub(before).max(l);
-        let right = (x + after + 1).min(r);
-        if left >= right {
+        let from = x.saturating_sub(left).max(l);
+        let to = (x + right + 1).min(r);
+        if from >= to {
             continue;
         }
-        for j in y.saturating_sub(before).max(t)..(y + after + 1).min(b) {
+        for j in y.saturating_sub(up).max(t)..(y + down + 1).min(b) {
             let i = (j - t) * width;
-            used[i + (left - l)..i + (right - l)].fill(true);
+            used[i + (from - l)..i + (to - l)].fill(true);
         }
     }
     used.into_iter()
@@ -58,6 +63,70 @@ pub(super) fn expand(
         .filter(|(_, on)| *on)
         .map(|(i, _)| (t + i / width) * w + l + i % width)
         .collect()
+}
+
+/// Takes in the soft shadow cast by a pop-up's lettering. The mask ends where
+/// its outline does, and a fill started inside the shadow smears it over the
+/// whole line. Each side is measured on its own, as the shadow leans to one:
+/// how far the picture stays darker than a little further out, over most
+/// letters and frames. Without a shadow the mask is unchanged.
+pub(super) fn with_shadow(frames: &[&Frame], points: Vec<usize>) -> Vec<usize> {
+    let Some(f) = frames.first() else {
+        return points;
+    };
+    let (w, h) = (f.w, f.h);
+    let most = (h / 45).max(4);
+    let far = most + 2;
+    let Some((l, t, r, b)) = bounds(&points, w) else {
+        return points;
+    };
+    let (width, height) = (r - l, b - t);
+    let mut used = vec![false; width * height];
+    for &p in &points {
+        used[(p / w - t) * width + p % w - l] = true;
+    }
+    let masked = |x: usize, y: usize| {
+        (l..r).contains(&x) && (t..b).contains(&y) && used[(y - t) * width + x - l]
+    };
+    let step = frames.len().div_ceil(8);
+    let sides = [(-1, 0), (0, -1), (1, 0), (0, 1)].map(|(dx, dy): (isize, isize)| {
+        let at = |x: usize, y: usize, d: usize| {
+            let x = x.checked_add_signed(dx * d as isize).filter(|&x| x < w)?;
+            let y = y.checked_add_signed(dy * d as isize).filter(|&y| y < h)?;
+            Some((x, y))
+        };
+        // The outside of the lettering, clear of the next letter.
+        let edges = points
+            .iter()
+            .map(|p| (p % w, p / w))
+            .filter(|&(x, y)| (1..=far).all(|d| at(x, y, d).is_some_and(|(x, y)| !masked(x, y))))
+            .collect::<Vec<_>>();
+        if edges.len() < most {
+            return 0;
+        }
+        let every = edges.len().div_ceil(512);
+        let darker = |d: usize| {
+            let mut by = Vec::new();
+            for &(x, y) in edges.iter().step_by(every) {
+                let (Some((x0, y0)), Some((x1, y1))) = (at(x, y, d), at(x, y, far)) else {
+                    continue;
+                };
+                for f in frames.iter().step_by(step) {
+                    by.push(i16::from(f.y[y1 * w + x1]) - i16::from(f.y[y0 * w + x0]));
+                }
+            }
+            let middle = by.len() / 2;
+            *by.select_nth_unstable(middle).1
+        };
+        if darker(1) < 8 {
+            return 0;
+        }
+        (1..=most).take_while(|&d| darker(d) >= 2).count() + 1
+    });
+    if sides == [0; 4] {
+        return points;
+    }
+    grow(&points, (w, h), sides)
 }
 
 #[derive(Clone)]

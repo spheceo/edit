@@ -439,6 +439,77 @@ fn renders_of(app: &App, id: &str) -> Value {
     }
 }
 
+/// Work here that counts how far it is, in numbers (#232): `{what, name?, state?, done, total, unit, percent,
+/// per_second?, eta_seconds?, at}`. Graphics (the one drawing first), then the export and the clean. An ETA is this
+/// computer's own pace on this work so far, absent until it has one.
+fn progress_of(app: &App, id: &str) -> Vec<Value> {
+    let now = now_ms();
+    let round = |value: f64| (value * 10.0).round() / 10.0;
+    let mut renders: Vec<_> = app
+        .effects
+        .renders
+        .all()
+        .into_iter()
+        .filter(|one| one.project == id)
+        .collect();
+    renders.sort_by_key(|one| (!one.at_work(), one.name.clone()));
+    let mut out: Vec<Value> = renders
+        .iter()
+        .map(|one| {
+            let pace = one.pace();
+            let mut row = json!({
+                "what": "render",
+                "name": one.name,
+                "state": if one.at_work() { one.held() } else { "waiting its turn" },
+                "done": pace.drawn,
+                "total": pace.frames,
+                "unit": "frames",
+                "percent": if pace.frames > 0 { round(pace.drawn as f64 * 100.0 / pace.frames as f64) } else { 0.0 },
+                "at": now,
+            });
+            if let Some(row) = row.as_object_mut() {
+                if row["state"] == "" {
+                    row.insert("state".into(), json!("drawing"));
+                }
+                if let Some(fps) = pace.fps {
+                    row.insert("per_second".into(), json!(round(fps)));
+                }
+                if let Some(left) = pace.left_s {
+                    row.insert("eta_seconds".into(), json!(left));
+                }
+                let (times, why) = one.started_over();
+                if times > 0 {
+                    row.insert("started_over".into(), json!({ "times": times, "why": why }));
+                }
+            }
+            row
+        })
+        .collect();
+    if let Some(export) = app
+        .exports
+        .now(id)
+        .filter(|one| one.state == "running" || one.state == "queued")
+    {
+        out.push(json!({
+            "what": "export",
+            "state": export.waiting.clone().or(export.phase.clone()).unwrap_or_else(|| export.state.to_owned()),
+            "percent": round(export.progress * 100.0),
+            "eta_seconds": export.eta_s,
+            "at": export.updated_ms,
+        }));
+    }
+    if let Some((label, share, left)) = app.scheduler.clean_of(id) {
+        out.push(json!({
+            "what": "clean",
+            "state": label,
+            "percent": share.map(|share| round(share * 100.0)),
+            "eta_seconds": left,
+            "at": now,
+        }));
+    }
+    out
+}
+
 /// `id`'s state now (`holders`: the cloud's locks, read once for many projects). Blocking (reads the effects).
 pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -> Option<Value> {
     let live = app.store.get(id)?;
@@ -540,6 +611,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
         },
         "lock": lock_of(id, holders),
         "renders": renders_of(app, id),
+        "progress": progress_of(app, id),
         "library": [],
         "export": exporting,
         "share": share,

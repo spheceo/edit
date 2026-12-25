@@ -1,6 +1,7 @@
 // What a person's bots are told of: something finished, needs an answer, went wrong for good, was given feedback, or
 // its computer went offline in the middle of it. Never something Edit is trying again by itself: a bot that asks how
-// it's going is told that (get_status).
+// it's going is told that (get_status). "finished" is never said of work whose agent is still at it: a version shared in
+// the middle is "shared". "stalled" is something that runs and gets nowhere (the server's stalls.rs).
 //
 // A computer says what happened (`POST /v1/bots/events`, the server's bots.rs) to its person's `BotEvents` object,
 // which keeps the last of them (`KEEP`, a week), so a bot that can't be woken catches up by asking, and tells the bots
@@ -52,7 +53,7 @@ const EXHAUSTED = -32025;
 const UNSUPPORTED = -32026;
 const CALLBACK = -32027;
 
-export const WHATS = ["finished", "needs_answer", "failed", "feedback", "offline"] as const;
+export const WHATS = ["finished", "shared", "needs_answer", "stalled", "failed", "feedback", "offline"] as const;
 type What = (typeof WHATS)[number];
 const NAME = "work.updated";
 const WORK = /^(?:edit|script|idea|thumbnail):[A-Za-z0-9_-]{3,80}$/u;
@@ -62,7 +63,7 @@ export const EVENTS = [
   {
     name: NAME,
     title: "Work in Edit updated",
-    description: "Something in Edit finished, needs an answer, failed for good, got feedback, or its computer went offline mid-work. Not sent for problems Edit is retrying by itself.",
+    description: "Something in Edit finished, was shared for review while its agent works on, needs an answer, stalled (running, but no further for a while), failed for good, got feedback, or its computer went offline mid-work. Not sent for problems Edit is retrying by itself.",
     delivery: ["webhook", "poll"],
     inputSchema: {
       type: "object",
@@ -82,6 +83,8 @@ export const EVENTS = [
         computer: { type: "string" },
         link: { type: "string" },
         review_link: { type: "string", description: "When an edit was shared for review, or its full-quality file landed there: the link to send people." },
+        agent_working: { type: "boolean", description: "Whether its agent is still at it. While true, what was shared may not be the last of it." },
+        rev: { type: "integer", description: "The edit's revision when this happened: it grows with every change to the edit." },
         full_quality: { type: "boolean", description: "With review_link: whether the full-quality video can be downloaded there yet. A share comes first with false; another event says true once the file is up." },
       },
       required: ["what", "work", "text"],
@@ -173,6 +176,9 @@ interface Kept {
   review?: string;
   /** Whether that link has its full-quality file. */
   full?: boolean;
+  /** Whether its agent was still at it, and the edit's revision then. */
+  working?: boolean;
+  rev?: number;
 }
 
 interface Hook {
@@ -354,12 +360,13 @@ export class BotEvents {
     const events = await this.events();
     if (events.some((one) => one.id === given.id)) return {};
     const seq = (await this.latest()) + 1;
-    const kept: Kept = { seq, id: given.id, what: given.what, work: given.work, text: given.text, at: given.at, machine: given.machine, computer: given.computer, ...(given.review === undefined ? {} : { review: given.review }), ...(given.full === undefined ? {} : { full: given.full }) };
+    const kept: Kept = { seq, id: given.id, what: given.what, work: given.work, text: given.text, at: given.at, machine: given.machine, computer: given.computer, ...(given.review === undefined ? {} : { review: given.review }), ...(given.full === undefined ? {} : { full: given.full }), ...(given.working === undefined ? {} : { working: given.working }), ...(given.rev === undefined ? {} : { rev: given.rev }) };
     await storage.put("seq", seq);
     await storage.put(eventKey(seq), kept);
     const old = events.filter((one, at) => at < events.length + 1 - KEEP || one.at < this.now() - KEEP_MS);
     for (const one of old) await storage.delete(eventKey(one.seq));
-    if (kept.what !== "feedback" && kept.what !== "offline") await storage.delete(`open:${kept.work}`);
+    // Heard of, and no longer going: its computer going offline is nothing to say then.
+    if (["finished", "needs_answer", "failed"].includes(kept.what)) await storage.delete(`open:${kept.work}`);
     for (const hook of await this.hooks()) if (await this.wants(hook.connection, hook.filter, kept)) await this.queue(hook, seq);
     for (const heard of this.waiting) heard();
     await this.wake();
@@ -402,7 +409,7 @@ export class BotEvents {
       eventId: event.id,
       name: NAME,
       timestamp: new Date(event.at).toISOString(),
-      data: { what: event.what, work: event.work, text: event.text, computer: event.computer, link: `https://edit.spheceo.com/${page}/${id}?machine=${event.machine}`, ...(event.review === undefined ? {} : { review_link: event.review }), ...(event.full === undefined ? {} : { full_quality: event.full }) },
+      data: { what: event.what, work: event.work, text: event.text, computer: event.computer, link: `https://edit.spheceo.com/${page}/${id}?machine=${event.machine}`, ...(event.review === undefined ? {} : { review_link: event.review }), ...(event.full === undefined ? {} : { full_quality: event.full }), ...(event.working === undefined ? {} : { agent_working: event.working }), ...(event.rev === undefined ? {} : { rev: event.rev }) },
     };
   }
 
@@ -838,7 +845,7 @@ export async function tellBots(request: Request, env: BotsEnv, sub: string): Pro
   if (id === "" || !/^[\w-]{8,64}$/u.test(machine) || !(WHATS as readonly unknown[]).includes(given.what)) return json(400, { error: "id, machine and what are required" });
   const at = typeof given.at === "number" && given.at > 0 && given.at <= Date.now() + HOUR ? given.at : Date.now();
   const review = line(given.review_link, 500);
-  await askEvents(env, sub, "tell", { id, what: given.what, work, text: line(given.text, 2_000), at, machine, computer, ...(review.startsWith("https://") ? { review } : {}), ...(typeof given.full_quality === "boolean" ? { full: given.full_quality } : {}) });
+  await askEvents(env, sub, "tell", { id, what: given.what, work, text: line(given.text, 2_000), at, machine, computer, ...(review.startsWith("https://") ? { review } : {}), ...(typeof given.full_quality === "boolean" ? { full: given.full_quality } : {}), ...(typeof given.agent_working === "boolean" ? { working: given.agent_working } : {}), ...(typeof given.rev === "number" && Number.isSafeInteger(given.rev) ? { rev: given.rev } : {}) });
   return json(200, {});
 }
 

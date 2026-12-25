@@ -37,9 +37,12 @@
 //! What a bot is told of (`attach`): each thing Edit tells the person of (`Window::notify`: a turn, idea, thumbnail,
 //! script, share ended, with its review link), the feed's exports, notes and trouble that won't pass by itself, and an
 //! import's questions (footage that couldn't be fetched), each once. Each goes to the relay (`POST /v1/bots/events`),
-//! which wakes the bots that asked. Work Edit tries again by itself is never sent.
+//! which wakes the bots that asked. Work Edit tries again by itself is never sent, until it stands still (stalls.rs),
+//! and neither are the exports an agent makes on its turn: `finished` is the turn over, an export the person asked for,
+//! or the review link's full-quality file. Each says whether the edit's agent is still at work (`agent_working`) and
+//! the edit's revision (`rev`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -89,6 +92,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("PUT", "/api/bots/computer"),
     ("POST", "/api/bots/update"),
     ("POST", "/api/bots/restart"),
+    ("GET", "/api/bots/space"),
+    ("POST", "/api/bots/space"),
     ("GET", "/api/bots/projects/*/frame"),
     ("POST", "/api/bots/projects/*/clip"),
     ("POST", "/api/bots/diagnostics"),
@@ -247,6 +252,8 @@ const QUESTIONS_EVERY: Duration = Duration::from_secs(15);
 enum Heard {
     Notice(Notice),
     Feed(EditEvent),
+    /// Time to look at the graphics of a project that failed.
+    Broken(String),
 }
 
 #[derive(Default)]
@@ -321,6 +328,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/bots/computer", get(computer).put(change_computer))
         .route("/api/bots/update", post(update))
         .route("/api/bots/restart", post(restart))
+        .route("/api/bots/space", get(space).post(free_space))
         .route("/api/bots/projects/{id}/frame", get(frame))
         .route("/api/bots/projects/{id}/clip", post(clip))
         .route("/api/bots/diagnostics", post(diagnostics))
@@ -469,6 +477,7 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "needs_you": needs_you(&app, &working),
         "update": crate::update_paused::standing(&app),
         "restarts": true,
+        "frees": true,
         "teaches": true,
         "working": working,
     }))
@@ -510,6 +519,56 @@ async fn restart(State(app): State<Arc<App>>, request: Request) -> ApiResult<Res
     let now = body.boolean("now")?.unwrap_or(false);
     let said = crate::update_paused::restart(&app, now).map_err(failed)?;
     Ok(Json(said).into_response())
+}
+
+/// The projects named when a computer's room is asked after: those that hold the most.
+const SPACE_PROJECTS: usize = 15;
+
+/// This computer's room: what its disk has free, what Free up space would give back now, and what holds the most.
+async fn space(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let could = crate::cache_cleanup::by_hand::free_up(&app, true)
+        .await
+        .map_err(failed)?;
+    let done = crate::cache_cleanup::Cleaner::done_on_home(&app).await;
+    let said = blocking(move || {
+        let mut ctx = crate::platform::cache_context(&app);
+        ctx.done = done;
+        let view = app.platform.cleaner.view(&ctx, now_ms());
+        let projects: Vec<Value> = view
+            .get("projects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|one| !one["id"].as_str().unwrap_or_default().is_empty())
+            .take(SPACE_PROJECTS)
+            .map(|one| {
+                json!({
+                    "work": format!("edit:{}", one["id"].as_str().unwrap_or_default()),
+                    "name": one["name"],
+                    "bytes": one["bytes"],
+                    "state": one["state"],
+                    "why": one["why"],
+                })
+            })
+            .collect();
+        json!({
+            "free": could.free,
+            "total": crate::cache_cleanup::disk_space(app.store.home()).map(|(_, total)| total),
+            "could_free": could.bytes,
+            "held": view.get("bytes"),
+            "projects": projects,
+        })
+    })
+    .await?;
+    Ok(Json(said).into_response())
+}
+
+/// Settings > Storage's Free up space, by its rules (cache_cleanup/by_hand.rs): never work, and never the only copy.
+async fn free_space(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let freed = crate::cache_cleanup::by_hand::free_up(&app, false)
+        .await
+        .map_err(failed)?;
+    Ok(Json(json!({ "freed": freed.bytes, "free": freed.free })).into_response())
 }
 
 /// A lesson of a channel's, or its group's, added or changed as its person asked their bot, without a project's agent to
@@ -850,8 +909,9 @@ fn work_of(path: &str) -> Option<String> {
     Some(format!("{kind}:{id}"))
 }
 
-/// A notice as an event: `None` for one about no work.
-fn event_of_notice(notice: &Notice) -> Option<Value> {
+/// A notice as an event: `None` for one about no work. `working`: the edit's agent is still on its turn, so a review
+/// link it put up is `shared`, not the work finished (#228).
+fn event_of_notice(notice: &Notice, working: bool) -> Option<Value> {
     let work = work_of(&notice.path)?;
     let title = notice.title.to_lowercase();
     let what = if title.contains("needs you") || title.contains("has a question") {
@@ -861,6 +921,8 @@ fn event_of_notice(notice: &Notice) -> Option<Value> {
         .any(|word| title.contains(word))
     {
         "failed"
+    } else if working && notice.title == crate::reviews::SHARED {
+        "shared"
     } else {
         "finished"
     };
@@ -872,9 +934,11 @@ fn event_of_notice(notice: &Notice) -> Option<Value> {
     }))
 }
 
-/// A line of the feed as an event: exports, notes, and trouble that needs somebody. Everything else is progress, or
-/// something Edit tries again by itself.
-fn event_of_feed(event: &EditEvent) -> Option<Value> {
+/// A line of the feed as an event: exports, notes, work that stands still, and trouble that needs somebody. Everything
+/// else is progress, or something Edit tries again by itself. While the edit's agent is on its turn (`working`) its
+/// exports are its own checks and their failures its own to deal with: neither is told (#228). Graphics that failed are
+/// `Broken`'s to tell.
+fn event_of_feed(event: &EditEvent, working: bool) -> Option<Value> {
     let project = event.project.as_ref()?;
     let field = |name: &str| event.data.as_ref().and_then(|data| data.get(name));
     let state = field("state").and_then(Value::as_str);
@@ -882,6 +946,10 @@ fn event_of_feed(event: &EditEvent) -> Option<Value> {
         // The turn's end is a notice's to say.
         ("agent", _) if state.is_none() => return None,
         ("notes", _) => "feedback",
+        ("stalled", _) => "stalled",
+        ("render", Severity::Error) => return None,
+        ("clean", _) if working => return None,
+        ("export", _) if working && field("by_agent") == Some(&json!(true)) => return None,
         ("export", Severity::Info) if field("path").is_some() => "finished",
         // The version's own file, not each other language's.
         ("full", Severity::Info)
@@ -894,8 +962,14 @@ fn event_of_feed(event: &EditEvent) -> Option<Value> {
         (_, Severity::Error) if field("retry_at").is_none() => "failed",
         _ => return None,
     };
+    let sound = field("path")
+        .and_then(Value::as_str)
+        .and_then(|path| std::path::Path::new(path).extension()?.to_str())
+        .is_some_and(|kind| ["mp3", "wav", "m4a", "aac", "flac"].contains(&kind));
     let text = if event.kind == "full" && what == "finished" {
         "its review link has the full-quality video to download now".to_owned()
+    } else if what == "finished" && sound {
+        "the export of its sound is done".to_owned()
     } else if what == "finished" {
         "the export is done".to_owned()
     } else {
@@ -907,6 +981,99 @@ fn event_of_feed(event: &EditEvent) -> Option<Value> {
         "work": format!("edit:{}", project.id),
         "text": format!("{}: {text}", project.name),
     }))
+}
+
+/// Graphics that failed for good, told together: one bug failed sixteen of them at once, and one graphic failed eleven
+/// times while its agent was mending it (#238). They're gathered until the agent's turn is over, or for `GATHER` with
+/// none, and only those still broken then are told, by cause.
+#[derive(Default)]
+struct Broken(HashMap<String, BTreeMap<String, String>>);
+
+const GATHER: Duration = Duration::from_secs(60);
+
+impl Broken {
+    /// A graphic that failed: its project, when that's the first one gathered there.
+    fn failed(&mut self, event: &EditEvent) -> Option<String> {
+        let project = event.project.as_ref()?;
+        let data = event.data.as_ref()?;
+        if event.kind != "render" || event.severity != Severity::Error {
+            return None;
+        }
+        let name = data.get("effect").and_then(Value::as_str)?;
+        let why = event
+            .text
+            .split_once(" didn't render: ")
+            .map_or(event.text.as_str(), |(_, why)| why);
+        let of = self.0.entry(project.id.clone()).or_default();
+        let first = of.is_empty();
+        of.insert(name.to_owned(), why.to_owned());
+        first.then(|| project.id.clone())
+    }
+
+    /// What's gathered of `project` as one event, and forgotten. `still`: whether that graphic's code now is still
+    /// what failed (the code's own version).
+    fn told(
+        &mut self,
+        project: &str,
+        name: &str,
+        still: impl Fn(&str) -> Option<String>,
+    ) -> Option<Value> {
+        let gathered = self.0.remove(project)?;
+        let mut id = String::new();
+        let mut causes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (graphic, why) in gathered {
+            let Some(key) = still(&graphic) else { continue };
+            id.push_str(&format!("{graphic}-{key} "));
+            causes.entry(why).or_default().push(graphic);
+        }
+        if causes.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = causes
+            .iter()
+            .map(|(why, names)| {
+                let why = why.trim_end_matches('.');
+                match names.as_slice() {
+                    [one] => format!("the {one} graphic didn't render: {why}"),
+                    many => format!(
+                        "{} graphics didn't render ({}): {why}",
+                        many.len(),
+                        many.join(", ")
+                    ),
+                }
+            })
+            .collect();
+        // The same graphics broken the same way are told once, however often they're tried.
+        let id = hash_of(&id);
+        Some(json!({
+            "id": format!("render:{project}:{id}"),
+            "what": "failed",
+            "work": format!("edit:{project}"),
+            "text": format!("{name}: {}", parts.join("; ")),
+        }))
+    }
+}
+
+fn hash_of(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = crate::effects::hex(&Sha256::digest(text.as_bytes()));
+    hash.truncate(16);
+    hash
+}
+
+/// The version of `graphic`'s code when that is on `project`'s timeline and still what failed.
+fn still_broken(app: &App, project: &str, graphic: &str) -> Option<String> {
+    let current = app
+        .effects
+        .needed(&app.store, project)
+        .into_iter()
+        .find(|one| one.name == graphic && !one.fresh)?
+        .current?;
+    app.effects
+        .renders
+        .running(project, graphic, &current.key)
+        .is_none()
+        .then_some(current.key)
 }
 
 /// The questions imports ask that bots have been told of, by project and question.
@@ -1015,6 +1182,7 @@ pub fn attach(app: &Arc<App>) {
         }
     });
     let mut feed = app.feed.subscribe();
+    let later = send.downgrade();
     tokio::spawn(async move {
         loop {
             match feed.recv().await {
@@ -1030,19 +1198,69 @@ pub fn attach(app: &Arc<App>) {
     });
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
+        let mut broken = Broken::default();
         // Ends when the app, which holds the sender, is dropped.
         while let Some(one) = heard.recv().await {
-            let event = match &one {
-                Heard::Notice(notice) => event_of_notice(notice),
-                Heard::Feed(event) => event_of_feed(event),
-            };
-            let Some(mut event) = event else { continue };
             let Some(app) = weak.upgrade() else { return };
             if !app.accounts.has_session() {
                 continue;
             }
+            let project = match &one {
+                Heard::Notice(notice) => work_of(&notice.path)
+                    .and_then(|work| work.strip_prefix("edit:").map(str::to_owned)),
+                Heard::Feed(event) => event.project.as_ref().map(|project| project.id.clone()),
+                Heard::Broken(project) => Some(project.clone()),
+            };
+            let working = project
+                .as_deref()
+                .is_some_and(|project| app.agent.running(project));
+            // Gathered graphics are looked at a while after the first of them, and as the agent's turn ends.
+            let look = match &one {
+                Heard::Feed(event) => broken.failed(event).map(|id| (id, GATHER)).or_else(|| {
+                    let id = event.project.as_ref()?.id.clone();
+                    (event.kind == "agent" && !working && broken.0.contains_key(&id))
+                        .then_some((id, Duration::from_secs(5)))
+                }),
+                _ => None,
+            };
+            if let (Some((id, wait)), Some(send)) = (look, later.upgrade()) {
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    let _ = send.send(Heard::Broken(id));
+                });
+            }
+            let event = match &one {
+                Heard::Notice(notice) => event_of_notice(notice, working),
+                Heard::Feed(event) => event_of_feed(event, working),
+                Heard::Broken(_) if working => None,
+                Heard::Broken(id) => {
+                    let (worker, id) = (Arc::clone(&app), id.clone());
+                    let name = app.feed.named(&id).name;
+                    let mut gathered = std::mem::take(&mut broken);
+                    let looked = blocking(move || {
+                        let event = gathered
+                            .told(&id, &name, |graphic| still_broken(&worker, &id, graphic));
+                        (gathered, event)
+                    })
+                    .await;
+                    match looked {
+                        Ok((rest, event)) => {
+                            broken = rest;
+                            event
+                        }
+                        Err(_) => None,
+                    }
+                }
+            };
+            let Some(mut event) = event else { continue };
             if let Some(fields) = event.as_object_mut() {
                 fields.insert("at".to_owned(), json!(now_ms()));
+                if let Some(project) = &project {
+                    fields.insert("agent_working".to_owned(), json!(working));
+                    if let Some(live) = app.store.cached(project) {
+                        fields.insert("rev".to_owned(), json!(live.rev));
+                    }
+                }
                 if let Some((link, full)) = shared_link(&app, &one) {
                     fields.insert("review_link".to_owned(), json!(link));
                     fields.insert("full_quality".to_owned(), json!(full));
@@ -1072,6 +1290,7 @@ fn shared_link(app: &App, heard: &Heard) -> Option<(String, bool)> {
                 event.severity == Severity::Info,
             )
         }
+        Heard::Broken(_) => return None,
     };
     Some((crate::reviews::link_of(app, project)?, full))
 }
@@ -1258,7 +1477,7 @@ mod tests {
     #[test]
     fn only_what_needs_somebody_wakes_a_bot() {
         let what = |event: &EditEvent| {
-            event_of_feed(event).map(|event| event["what"].as_str().unwrap().to_owned())
+            event_of_feed(event, false).map(|event| event["what"].as_str().unwrap().to_owned())
         };
         let waiting = |retry: Option<u64>| {
             let mut data = json!({ "state": "waiting" });
@@ -1312,17 +1531,89 @@ mod tests {
             body: "Case".into(),
             path: path.into(),
         };
-        let done = event_of_notice(&notice("Changes are done", "/p/p1")).unwrap();
+        let done = event_of_notice(&notice("Changes are done", "/p/p1"), false).unwrap();
         assert_eq!(done["what"], "finished");
         assert_eq!(done["work"], "edit:p1");
         for title in ["The agent has a question", "Claude has a question"] {
-            let asked = event_of_notice(&notice(title, "/p/p1")).unwrap();
+            let asked = event_of_notice(&notice(title, "/p/p1"), false).unwrap();
             assert_eq!(asked["what"], "needs_answer");
         }
-        let stopped = event_of_notice(&notice("Claude stopped on the idea", "/ideas/i1")).unwrap();
+        let stopped =
+            event_of_notice(&notice("Claude stopped on the idea", "/ideas/i1"), false).unwrap();
         assert_eq!(stopped["what"], "failed");
         assert_eq!(stopped["work"], "idea:i1");
-        assert!(event_of_notice(&notice("Hello", "/")).is_none());
+        assert!(event_of_notice(&notice("Hello", "/"), false).is_none());
+    }
+
+    /// One turn's six test exports each woke a bot with "finished", then the share did, all before it was done (#228).
+    #[test]
+    fn an_agents_own_exports_and_share_arent_the_work_finished() {
+        let export = |by_agent: bool| {
+            feed(
+                "export",
+                Severity::Info,
+                Some(json!({ "path": "/x.mp3", "by_agent": by_agent })),
+            )
+        };
+        assert!(event_of_feed(&export(true), true).is_none());
+        let asked = event_of_feed(&export(false), true).unwrap();
+        assert_eq!(asked["what"], "finished", "a person's own export");
+        assert_eq!(asked["text"], "Case: the export of its sound is done");
+        assert_eq!(
+            event_of_feed(&export(true), false).unwrap()["what"],
+            "finished"
+        );
+        let shared = Notice {
+            key: "share:p1:1".into(),
+            title: crate::reviews::SHARED.into(),
+            body: "Case v2".into(),
+            path: "/p/p1".into(),
+        };
+        assert_eq!(event_of_notice(&shared, true).unwrap()["what"], "shared");
+        assert_eq!(event_of_notice(&shared, false).unwrap()["what"], "finished");
+        assert_eq!(
+            event_of_feed(&feed("stalled", Severity::Warn, None), true).unwrap()["what"],
+            "stalled"
+        );
+    }
+
+    /// Sixteen graphics broken by one mistake were sixteen events, and each try at one its own (#238).
+    #[test]
+    fn broken_graphics_are_told_together_and_only_while_theyre_broken() {
+        let failed = |name: &str, why: &str| {
+            let mut event = feed(
+                "render",
+                Severity::Error,
+                Some(json!({ "effect": name, "state": "failed" })),
+            );
+            event.text = format!("{name} didn't render: {why}");
+            event
+        };
+        assert!(event_of_feed(&failed("a", "it threw"), false).is_none());
+        let mut broken = Broken::default();
+        assert_eq!(
+            broken.failed(&failed("a", "clips overlap")).as_deref(),
+            Some("p1")
+        );
+        assert!(broken.failed(&failed("a", "clips overlap")).is_none());
+        assert!(broken.failed(&failed("b", "clips overlap")).is_none());
+        assert!(broken.failed(&failed("c", "it threw")).is_none());
+        let told = broken
+            .told("p1", "Case", |name| (name != "c").then(|| "k1".to_owned()))
+            .unwrap();
+        assert_eq!(told["what"], "failed");
+        assert_eq!(
+            told["text"],
+            "Case: 2 graphics didn't render (a, b): clips overlap"
+        );
+        assert!(broken.told("p1", "Case", |_| None).is_none());
+        // The same ones again are the same event, which the relay tells once.
+        broken.failed(&failed("b", "clips overlap"));
+        broken.failed(&failed("a", "clips overlap"));
+        let again = broken
+            .told("p1", "Case", |_| Some("k1".to_owned()))
+            .unwrap();
+        assert_eq!(again["id"], told["id"]);
     }
 
     /// Dec 23: an edit laid out without a video it couldn't fetch asked for another link for hours, and no bot was told.

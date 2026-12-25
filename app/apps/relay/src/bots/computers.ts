@@ -48,14 +48,16 @@ export async function computersOf(ctx: Ctx): Promise<Listed[]> {
   return ((await answer.json()) as { devices: Listed[] }).devices;
 }
 
+export const NONE_ONLINE = "None of your computers is online. Open Edit on one (it needs no more than that), then try again.";
+
 /** Those a request may reach: offline ones never, one Cloudflare can't tell of tried. */
 export async function onlineOf(ctx: Ctx): Promise<Listed[]> {
   const online = (await computersOf(ctx)).filter((one) => one.online !== false);
-  if (online.length === 0) throw new Refused("None of your computers is online. Open Edit on one (it needs no more than that), then try again.");
+  if (online.length === 0) throw new Refused(NONE_ONLINE);
   return online;
 }
 
-const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/gu, "");
+export const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/gu, "");
 
 /** The computer `named` names: its id, its name, or the only one with that in its name. */
 export function pick(named: string, all: Listed[]): Listed {

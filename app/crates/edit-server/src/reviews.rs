@@ -127,6 +127,11 @@ impl Reviews {
         self.sharing.lock().keys().cloned().collect()
     }
 
+    /// What `id`'s share says it's doing, while one goes here.
+    pub fn sharing_line(&self, id: &str) -> Option<String> {
+        self.sharing.lock().get(id).cloned()
+    }
+
     /// Whether project `id` is being shared in this run now.
     pub fn sharing_now(&self, id: &str) -> bool {
         self.sharing.lock().contains_key(id)
@@ -761,11 +766,28 @@ fn new_id() -> String {
 pub struct Published {
     pub url: String,
     pub version: i64,
+    /// The version was there already and has this video now: nobody had a note on it.
+    pub replaced: bool,
+    /// The edit was that version's already: the same video.
+    pub unchanged: bool,
 }
 
 impl Published {
     pub fn json(&self) -> Value {
         json!({ "url": self.url, "version": self.version })
+    }
+
+    /// Its version in a line, never "v1" alone for a new video under an old number: two in a row read as nothing new
+    /// (#229).
+    fn line(&self) -> String {
+        let more = if self.replaced {
+            ", now with the new video in place of the one before"
+        } else if self.unchanged {
+            " again: the edit hasn't changed since"
+        } else {
+            ""
+        };
+        format!("v{}{more}", self.version)
     }
 }
 
@@ -1126,8 +1148,8 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                 )
             });
             let detail = match failed {
-                Some(failed) => format!(" v{}. {failed}", published.version),
-                None => format!(" v{}", published.version),
+                Some(failed) => format!(" {}. {failed}", published.line()),
+                None => format!(" {}", published.line()),
             };
             tell(SHARED, detail);
             span.end("ok", None)
@@ -1672,6 +1694,8 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 .get("version")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
+            replaced: published.get("replaced") == Some(&Value::Bool(true)),
+            unchanged: published.get("unchanged") == Some(&Value::Bool(true)),
         });
     }
     let resumed = share_job(app, project).is_some_and(|job| job.attempts > 0);
@@ -2247,6 +2271,8 @@ fn published(
     Published {
         url: url.to_owned(),
         version,
+        replaced,
+        unchanged,
     }
 }
 

@@ -165,6 +165,8 @@
   let stale = true;
   let loose = false;
   let elements = new Name();
+  /** Whether something in the elements can change with none of them changing: a GIF, a box's typed words. */
+  let restless = false;
   /** Whether the elements show words, so a font still loading changes them (a canvas's words say it themselves). */
   let wordy = true;
   let untold = "";
@@ -198,7 +200,8 @@
   const markup = (node) => (node.localName === "script" ? "" : node.outerHTML);
   const drawnBy = () => {
     if (seen.takeRecords().length) stale = true;
-    if (!stale && !loose) return elements;
+    // Never the name it had a frame ago.
+    if (!stale && !loose) return restless ? unlike(new Name().add(elements)) : elements;
     const root = document.documentElement;
     const name = faces();
     let { text } = rules();
@@ -209,10 +212,10 @@
     wordy = said || /content\s*:|<(li|summary)\b/i.test(text);
     // A picture a style or an element loads: by the contents of every file there is.
     if (/url\(|\bsrc|\bhref|poster/i.test(text)) for (const path of Object.keys(FILES).sort()) words(words(name, path), FILES[path]);
-    if (document.querySelector("iframe, object, embed, input, textarea, select, dialog, [popover], animate, animateTransform, animateMotion, set") || MOVING.some((path) => text.includes(path))) unlike(name);
+    restless = !!document.querySelector("iframe, object, embed, input, textarea, select, dialog, [popover], animate, animateTransform, animateMotion, set") || MOVING.some((path) => text.includes(path));
     stale = false;
     elements = name;
-    return elements;
+    return restless ? unlike(new Name().add(name)) : name;
   };
   const wrap = (kind, key, before, reading = false) => {
     const found = kind && Object.getOwnPropertyDescriptor(kind.prototype, key);
@@ -547,7 +550,11 @@
     },
     why: () => untold || hidden,
     /** What its elements are now, whatever is on its canvases; null when they can't be told. */
-    dom: () => (hidden || document.getAnimations().length ? null : drawnBy().text()),
+    dom: () => {
+      if (hidden || document.getAnimations().length) return null;
+      const name = drawnBy().text();
+      return restless ? null : name;
+    },
   };
 })();
 </script>

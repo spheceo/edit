@@ -1770,6 +1770,50 @@ fn pictures_of(path: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// A box typed into by its value changes what shows without changing any element, as a GIF does: no frame of it is taken
+/// for the one before, not even for a moment between the frames that are looked at again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_changes_by_itself_is_drawn_every_frame() {
+    let home = Home::new();
+    let Some((client, server)) = drawing(&home, 1).await else {
+        return;
+    };
+    let id = project(&client, "Typed", 640, 360, false).await;
+    let page = r##"<!doctype html><html><body style="margin:0;background:#fff"><input id=box style="border:0;outline:0;padding:0;width:640px;height:360px;font:700 90px Arimo;color:#000"><script>
+window.duration = 2;
+window.ready = Promise.resolve();
+window.seek = (t) => { box.value = t > 0.31 && t < 0.55 ? "MMMMMM" : "M"; };
+</script></body></html>"##;
+    let (made, _) = render_of(&client, &id, "typed", page, 60).await;
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i", &made.path])
+        .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .output()
+        .unwrap();
+    let dark: Vec<usize> = out
+        .stdout
+        .chunks(640 * 360)
+        .map(|frame| frame.iter().filter(|pixel| **pixel < 100).count())
+        .collect();
+    assert_eq!(dark.len(), 60);
+    for (at, dark) in dark.iter().enumerate() {
+        assert_eq!(
+            (10..=16).contains(&at),
+            *dark > 10_000,
+            "frame {at}: {dark}"
+        );
+    }
+    let said = std::fs::read_dir(home.path().join("logs"))
+        .unwrap()
+        .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+        .collect::<String>();
+    assert!(
+        !said.contains("typed's pictures aren't what their names say"),
+        "{said}"
+    );
+    server.stop().await;
+}
+
 /// Several pages draw an effect at once, and its video is the one a single page makes, frame for frame. One that
 /// draws by how often it's asked can't be shared out: that's seen, and one page draws all of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

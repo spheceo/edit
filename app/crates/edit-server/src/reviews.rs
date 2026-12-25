@@ -191,7 +191,7 @@ fn empty() -> Value {
     json!({ "cursor": 0, "shared": {}, "notes": {} })
 }
 
-fn stamp_of(path: &Path) -> String {
+pub fn stamp_of(path: &Path) -> String {
     match std::fs::metadata(path) {
         Ok(meta) => {
             #[cfg(unix)]

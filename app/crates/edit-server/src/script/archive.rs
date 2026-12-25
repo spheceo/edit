@@ -151,12 +151,30 @@ fn local_path(data: &Path) -> PathBuf {
     data.join("cloud").join("archive-local.json")
 }
 
-fn read(path: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
+/// Each archive file as last read, and its stamp then.
+static READ: Mutex<BTreeMap<PathBuf, Stamped>> = Mutex::new(BTreeMap::new());
+type Stamped = (String, Arc<Map<String, Value>>);
+
+/// One of the archive files, read again only once it changed: the sync asks for every script, every 3 s (three reads
+/// each for 241 scripts, Dec 25).
+fn read(path: &Path) -> Arc<Map<String, Value>> {
+    let stamp = crate::reviews::stamp_of(path);
+    if let Some((was, kept)) = READ.lock().get(path) {
+        if *was == stamp {
+            return Arc::clone(kept);
+        }
+    }
+    let all = Arc::new(
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
+            .unwrap_or_default(),
+    );
+    if crate::reviews::stamp_of(path) == stamp {
+        READ.lock()
+            .insert(path.to_path_buf(), (stamp, Arc::clone(&all)));
+    }
+    all
 }
 
 /// One change to `archive-local.json` at a time.
@@ -164,7 +182,7 @@ static LOCAL: Mutex<()> = Mutex::new(());
 
 fn change_local(data: &Path, id: &str, edit: impl FnOnce(&mut Map<String, Value>)) {
     let _one = LOCAL.lock();
-    let mut all = read(&local_path(data));
+    let mut all = Arc::unwrap_or_clone(read(&local_path(data)));
     let mut local = all
         .get(id)
         .and_then(Value::as_object)
@@ -338,7 +356,7 @@ fn free_here(app: &App, data: &Path, id: &str, dir: &Path) {
 /// Acts on archives heard from the cloud: frees an archived script's footage here, and lifts the archive of one asked
 /// back or that this Mac is working on.
 pub fn react(app: &Arc<App>, data: &Path) {
-    for (id, found) in read(&states_path(data)) {
+    for (id, found) in Arc::unwrap_or_clone(read(&states_path(data))) {
         if app.script.working(&id) || !store::id_ok(&id) {
             continue;
         }

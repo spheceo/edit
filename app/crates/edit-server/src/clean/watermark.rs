@@ -29,6 +29,12 @@ struct Repair {
     guides: Vec<overlays::Guide>,
 }
 
+/// What `compare` reads of a repaired region.
+#[derive(serde::Deserialize)]
+struct Spanned {
+    span: [f64; 2],
+}
+
 struct Scan {
     source: PathBuf,
     options: overlays::Options,
@@ -154,6 +160,58 @@ pub(crate) async fn preview(
     Ok(report)
 }
 
+/// The times to compare: the middle of what was repaired first, halfway and last.
+fn compared_at(regions: &[Spanned], duration: f64) -> Vec<f64> {
+    let mut middles: Vec<f64> = regions
+        .iter()
+        .map(|r| (r.span[0] + r.span[1]) / 2.)
+        .collect();
+    middles.sort_by(f64::total_cmp);
+    let last = middles.len().saturating_sub(1);
+    let mut times: Vec<f64> = Vec::new();
+    for i in [0, last / 2, last] {
+        let at = middles.get(i).copied().unwrap_or(duration / 2.);
+        let at = at.min(duration - 0.05).max(0.);
+        if !times.iter().any(|one| (one - at).abs() < 0.2) {
+            times.push(at);
+        }
+    }
+    times
+}
+
+/// What a preview changed, before beside after, for the agent to see with its answer (#225).
+pub(crate) fn compare(made: &Value) -> Result<(edit_engine::render::RgbaImage, String), String> {
+    let text = |key: &str| made.get(key).and_then(Value::as_str).ok_or("no preview");
+    let number = |key: &str| made.get(key).and_then(Value::as_f64).ok_or("no preview");
+    let (before, after) = (text("before")?, text("file")?);
+    let regions: Vec<Spanned> = made
+        .get("regions")
+        .and_then(|all| serde_json::from_value(all.clone()).ok())
+        .unwrap_or_default();
+    let times = compared_at(&regions, number("duration")?);
+    let size = super::sheet_size(number("width")? as u32, number("height")? as u32, 640);
+    let mut images = Vec::new();
+    let mut labels = Vec::new();
+    for &time in &times {
+        for (path, said) in [(before, "before"), (after, "after")] {
+            images.push(super::sheet_frame(path, time, size)?);
+            labels.push(format!("{} s {said}", super::to_fixed(time, 2)));
+        }
+    }
+    let plan = edit_engine::sheet::plan(
+        images.len(),
+        size,
+        edit_engine::sheet::budget_for(images.len(), true),
+        Some(2),
+        false,
+    );
+    let sheet = edit_engine::sheet::compose(&images, &labels, None, &plan);
+    Ok((
+        sheet,
+        "Before on the left, after on the right (excerpt seconds). Look closer, or at other moments, with look_at_media and the before or file path, zoom or detail.".to_owned(),
+    ))
+}
+
 fn repair_overlays(
     input: PathBuf,
     cancel: &AtomicBool,
@@ -234,6 +292,18 @@ fn repair(input: PathBuf, cancel: &AtomicBool, expected: Option<&str>) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_comparison_shows_repaired_moments_inside_the_excerpt() {
+        let at = |spans: &[[f64; 2]]| {
+            let regions: Vec<_> = spans.iter().map(|&span| super::Spanned { span }).collect();
+            super::compared_at(&regions, 10.)
+        };
+        assert_eq!(at(&[[6., 8.], [1., 3.], [4., 5.]]), [2., 4.5, 7.]);
+        assert_eq!(at(&[[0., 10.]]), [5.]);
+        assert_eq!(at(&[]), [5.]);
+        assert_eq!(at(&[[10., 12.]]), [9.95]);
+    }
+
     #[test]
     fn the_preview_is_always_a_short_excerpt() {
         assert!(super::range(12.3, 42.3, 45.).is_ok());

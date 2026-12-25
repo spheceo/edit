@@ -3153,7 +3153,7 @@
     "inputSchema": {
       "properties": {
         "for": {
-          "description": "Which: smooth, map, watch, export, import (B-roll), link (a link from import_link), render (effects' renders under way), clean (clean_footage or any removal of burned-in text, logos, watermarks; a clean_footage run's results come with its end) (default all).",
+          "description": "Which: smooth, map, watch, export, import (B-roll), link (a link from import_link), render (effects' renders under way), clean (clean_footage or any removal of burned-in text, logos, watermarks; how a clean_footage run ended comes with it: what changed, what wasn't removed, or why it failed) (default all).",
           "items": {
             "enum": [
               "smooth",
@@ -4766,7 +4766,7 @@
   },
   {
     "name": "preview_overlays",
-    "description": "Compare local before and after clips for up to 30 seconds of original footage. Detect and remove publisher logos and burned-in subtitles with local image processing. For a missed mark give its bounds and when it appears. Preserves camera timestamps. Returns local file paths, measured regions, timings and any review warning. Leaves the edit and original footage unchanged.",
+    "description": "Compare local before and after clips for up to 30 seconds of original footage. Detect and remove publisher logos and burned-in subtitles with local image processing. For a missed mark give its bounds and when it appears. Preserves camera timestamps: a guide can reach the top of the frame, but not cover a line of text that stays there as a camera's does. Returns a picture of before beside after, the clips' paths (look_at_media opens them by path, to zoom or see other moments), measured regions, timings and any review warning. Leaves the edit and original footage unchanged.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4801,7 +4801,7 @@
   },
   {
     "name": "clean_footage",
-    "description": "Remove burned-in subtitles and publisher marks from played footage using local mathematics. Protect camera timestamps, device IDs and GPS by default. Start with auto, then check transitions and moving detail. Use preview_overlays on a short excerpt to verify a missed mark. Give clean_footage a tight guide on the named media in original source seconds. Guides seek visible ink and never erase a whole box. Use a timed keep for false detections. Settings merge on the untouched original and unchanged chunks are reused. After new cuts call again. For a long job wait with clean to get its final results.",
+    "description": "Remove burned-in subtitles and publisher marks from played footage using local mathematics. Protect camera timestamps, device IDs and GPS by default. Start with auto, then check transitions and moving detail. Use preview_overlays on a short excerpt to verify a missed mark. Give clean_footage a tight guide on the named media in original source seconds. Guides seek visible ink and never erase a whole box. Use a timed keep for false detections. Settings merge on the untouched original and unchanged chunks are reused. After new cuts call again. For a long job wait with clean: it says how it ended, what changed on the timeline and any guide marked NOT REMOVED. A guide that matches nothing is left out and named, the rest are applied.",
     "inputSchema": {
       "type": "object",
       "properties": {

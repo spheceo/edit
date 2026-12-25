@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::common::{fixed, live};
-use crate::jobs::{chunk_progress, key_of};
+use crate::jobs::{chunk_progress, key_of, State};
 use crate::mcp::path_guard::{self, normalize, Want};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::App;
@@ -22,6 +22,8 @@ use crate::App;
 const WORK: [&str; 7] = [
     "watch", "smooth", "export", "clean", "render", "link", "import",
 ];
+/// How many of a clean's notes for one footage `wait` says.
+const NOTES_MOST: usize = 40;
 /// The longest one wait (below the prompt cache's five minutes).
 const MOST_S: u64 = 240;
 
@@ -154,6 +156,73 @@ fn cleaning(app: &App, project: &str) -> Option<(String, Option<u64>)> {
         ))
     );
     Some((said, eta))
+}
+
+/// Why the project's last removal of burned-in text failed, when nothing has gone well since.
+pub(super) fn clean_failed(app: &App, project: &str) -> Option<String> {
+    let row = app.jobs.get(&key_of("clean", project, ""))?;
+    if !matches!(row.state, State::Failed | State::GivenUp) {
+        return None;
+    }
+    let why = row.error.as_deref().or(row.given_up.as_deref());
+    Some(format!(
+        "the clean before this one FAILED: {}. The guides it was given weren't saved, so give the ones still needed again",
+        why.unwrap_or("it stopped").trim_end_matches('.')
+    ))
+}
+
+/// How the project's removal of burned-in text ended: it can take an hour, long after the call that asked for it, and
+/// "done" alone read as if it had worked when it had failed (#225).
+fn cleaned(app: &App, project: &str) -> Option<String> {
+    let row = app.jobs.get(&key_of("clean", project, ""))?;
+    if row.live() {
+        return None;
+    }
+    let mut said = Vec::new();
+    if matches!(row.state, State::Failed | State::GivenUp) {
+        let why = row.error.as_deref().or(row.given_up.as_deref());
+        said.push(format!(
+            "The clean FAILED and didn't finish: {}. The guides it was given weren't saved. Put that right and call clean_footage again, or tell the person what's left on screen.",
+            why.unwrap_or("it stopped").trim_end_matches('.')
+        ));
+    }
+    let items: Vec<crate::clean::Item> = row
+        .args
+        .get("items")
+        .and_then(|items| serde_json::from_value(items.clone()).ok())
+        .unwrap_or_default();
+    if items.is_empty() && said.is_empty() {
+        said.push("The clean ended with nothing to remove: the timeline is as it was.".to_owned());
+    }
+    for item in items {
+        let changed = match item.clips_updated {
+            0 => "no clip changed".to_owned(),
+            1 => format!(
+                "1 clip now plays its cleaned copy ({})",
+                item.cleaned_media_id
+            ),
+            many => format!(
+                "{many} clips now play its cleaned copy ({})",
+                item.cleaned_media_id
+            ),
+        };
+        said.push(format!(
+            "{} ({}): {changed}.",
+            item.name, item.original_media_id
+        ));
+        let notes = item.notes.unwrap_or_default();
+        let more = notes.len().saturating_sub(NOTES_MOST);
+        said.extend(
+            notes
+                .into_iter()
+                .take(NOTES_MOST)
+                .map(|note| format!("- {note}")),
+        );
+        if more > 0 {
+            said.push(format!("- and {more} more notes"));
+        }
+    }
+    Some(said.join("\n"))
 }
 
 /// The project's effects being rendered, in words.
@@ -295,8 +364,22 @@ pub async fn wait(call: ToolCall) -> Answer {
     let (app, project) = (&call.app, call.project.as_str());
     let running = || running_line(app, project, &kinds);
     let Some(before) = running() else {
-        return Ok(text("nothing of that is running: go on"));
+        // Asked for by name: it may have ended between calls.
+        let ended = named
+            .iter()
+            .any(|kind| kind == "clean")
+            .then(|| cleaned(app, project))
+            .flatten();
+        return Ok(text(match ended {
+            Some(ended) => format!("nothing of that is running. The last clean:\n{ended}"),
+            None => "nothing of that is running: go on".to_owned(),
+        }));
     };
+    let cleaning_before = kinds.contains(&"clean")
+        && app
+            .jobs
+            .get(&key_of("clean", project, ""))
+            .is_some_and(|row| row.live());
     let estimate = remaining_ms(app, project, &kinds).map(|ms| ms.div_ceil(1000));
     let asked = call.int("at_most").filter(|most| *most >= 0).map_or_else(
         || estimate.map_or(MOST_S, |eta| eta + 5),
@@ -329,7 +412,13 @@ pub async fn wait(call: ToolCall) -> Answer {
     .await;
     let waited = format!("{} s", started.elapsed().as_secs_f64().round());
     match last {
-        None => Ok(text(format!("done (waited {waited}; it was {before})"))),
+        None => {
+            let ended = cleaning_before.then(|| cleaned(app, project)).flatten();
+            let ended = ended.map_or_else(String::new, |ended| format!("\n{ended}"));
+            Ok(text(format!(
+                "done (waited {waited}; it was {before}){ended}"
+            )))
+        }
         Some(still) if kinds.contains(&"link") && crate::coming::linking(app, project) => Ok(text(format!(
             "still running after {waited}: {still}. {}",
             crate::coming::LINK_WAIT
@@ -361,5 +450,50 @@ mod tests {
         assert!(line.contains("file 1"));
         app.jobs.settle(&key, crate::jobs::State::Done, None, None);
         assert!(cleaning(&app, "p").is_none());
+    }
+
+    #[test]
+    fn wait_says_how_a_clean_ended() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        assert!(cleaned(&app, "p").is_none());
+        let begin = || {
+            app.jobs
+                .begin("clean", "p", Default::default(), "", Some("cleaning"))
+        };
+        let key = begin();
+        assert!(cleaned(&app, "p").is_none() && clean_failed(&app, "p").is_none());
+        let why =
+            "Couldn't verify guide 26 at 10.00–12.00s. The timeline is unchanged for this source.";
+        app.jobs.settle(&key, State::Failed, Some(why), None);
+        let said = cleaned(&app, "p").unwrap();
+        assert!(
+            said.contains("FAILED") && said.contains("guide 26") && !said.contains(".."),
+            "{said}"
+        );
+        assert!(clean_failed(&app, "p").unwrap().contains("guide 26"));
+
+        begin();
+        let item = serde_json::json!({
+            "originalMediaId": "m1", "cleanedMediaId": "m2", "name": "cam.mp4", "clipsUpdated": 3,
+            "detections": [], "stats": {}, "chunksTotal": 1, "chunksReused": 0, "chunksCleaned": 1,
+            "chunksCopied": 0, "notes": ["NOT REMOVED: the subtitle guide at 8.00–10.00 s"],
+        });
+        let args = serde_json::json!({ "items": [item] });
+        app.jobs.settle_with(
+            &key,
+            State::Done,
+            crate::jobs::Settled {
+                args: args.as_object().cloned().unwrap(),
+                ..Default::default()
+            },
+        );
+        let said = cleaned(&app, "p").unwrap();
+        assert!(
+            said.contains("3 clips now play its cleaned copy (m2)"),
+            "{said}"
+        );
+        assert!(said.contains("- NOT REMOVED"), "{said}");
+        assert!(clean_failed(&app, "p").is_none());
     }
 }

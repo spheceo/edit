@@ -2,6 +2,9 @@
 //! Only active workers count. A waiting agent lends its place to the work
 //! it needs. Exports and explicitly requested effects can always proceed.
 //! Background renders recheck at chunk boundaries, cleans run one at a time.
+//! On a small Mac one agent turn is the whole budget, so a clean waited until
+//! every turn had ended, its own project's too (#240): one goes beside turns
+//! alone, and waits only for renders, exports and another clean.
 use crate::{files::now_ms, App};
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
@@ -79,7 +82,8 @@ impl Line {
         }
     }
     fn next_clean(&self, view: &Snapshot, paused: &BTreeSet<String>) -> Option<u64> {
-        if view.entries.len() >= view.budget || self.active.values().any(|w| w.kind == "clean") {
+        let full = view.entries.len() >= view.budget && !self.active.is_empty();
+        if full || self.active.values().any(|w| w.kind == "clean") {
             return None;
         }
         self.pending
@@ -209,6 +213,16 @@ impl Scheduler {
         let (active, _) = app.agent.heavy_projects();
         self.line.lock().snapshot(&active, self.budget)
     }
+    /// `project`'s clean at work: what it says, how far it is (0..1) and the seconds it has left at its pace.
+    pub fn clean_of(&self, project: &str) -> Option<(String, Option<f64>, Option<u64>)> {
+        self.line
+            .lock()
+            .active
+            .values()
+            .find(|work| work.kind == "clean" && work.project == project)
+            .map(|work| (work.label.clone(), work.progress, work.eta_s))
+    }
+
     pub fn memory_wait(&self, project: &str, waiting: bool) -> String {
         let mut line = self.line.lock();
         if !waiting {
@@ -379,6 +393,11 @@ mod tests {
             line.next_clean(&view, &BTreeSet::from(["active".to_owned()])),
             Some(1)
         );
+        // A turn alone never holds a clean, however small the machine; a render or an export does.
+        let turn = line.snapshot(&agents, 1);
+        assert_eq!(line.next_clean(&turn, &BTreeSet::new()), Some(2));
+        line.active
+            .insert(3, Work::new("export", "other", "exporting".into()));
         let full = line.snapshot(&agents, 1);
         assert_eq!(line.next_clean(&full, &BTreeSet::new()), None);
         line.active

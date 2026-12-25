@@ -463,7 +463,7 @@ pub fn creator_text(text: &Texts, (from, to): (f64, f64)) -> Option<CreatorText>
 
 /// Whether `line` is the recording's own stamp, which every frame of it carries: never the uploader's text, however
 /// wide it is (cover_cut_in refused whole body camera files for it).
-fn camera_stamp(line: &Seen) -> bool {
+pub(crate) fn camera_stamp(line: &Seen) -> bool {
     let words = line
         .t
         .split(|c: char| !c.is_alphanumeric())

@@ -1844,7 +1844,7 @@
     }
   },
   {
-    "description": "Puts the edit up on its review link, when asked. Only when the user asks (\"put this up on the review site\"): it exports the whole edit as it is now with the last share's settings and watermark, then a 720p copy goes up on feedback.spheceo.com, where anyone with the link comments at a moment of the video. The first share makes the link; after that it replaces the latest version when no one has commented on it, or adds the next version when someone has (Edit decides, as the Export dialog does). It shows on the Exports page while it runs. Says which it did, with the link: give the user that line. Their notes wait for the user to ask you to pull them (pull_feedback).",
+    "description": "Puts the edit up on its review link, when asked. Only when the user asks (\"put this up on the review site\"): it exports the whole edit as it is now with the last share's settings and watermark, then a 720p copy goes up on feedback.spheceo.com, where anyone with the link comments at a moment of the video. The first share makes the link; after that it replaces the latest version when no one has commented on it, or adds the next version when someone has (Edit decides, as the Export dialog does). It shows on the Exports page while it runs. Says which it did, with the link: give the user that line. It also says where the file it put up is: check moments of it with check_sound (of \"review\") and look_at_media (path), never with another export. Their notes wait for the user to ask you to pull them (pull_feedback).",
     "inputSchema": {
       "properties": {
         "path": {
@@ -2086,7 +2086,7 @@
     "name": "level_footage"
   },
   {
-    "description": "Cached source loudness of unmuted audio clips after static volume (does not include fades, mutes, speed processing or combined mix), over a span of the timeline, in LUFS: integrated over stretches longer than 3 s, a short sound by its loudest moment. Use it to set music under the speech and voice-overs there, and to check a mix after placing sounds.",
+    "description": "Cached source loudness of unmuted audio clips after static volume (does not include fades, mutes, speed processing or combined mix), over a span of the timeline, in LUFS: integrated over stretches longer than 3 s, a short sound by its loudest moment. Use it to set music under the speech and voice-overs there; check_sound says what is heard of the finished mix.",
     "inputSchema": {
       "properties": {
         "clip_ids": {
@@ -2113,6 +2113,68 @@
       "type": "object"
     },
     "name": "measure_audio"
+  },
+  {
+    "description": "Hear a stretch of the finished sound without anyone playing it: mixes it as the export does and gives its level moment by moment, where it's silent, and for each sound clip there whether it's heard, buried under the rest, or silent. of \"review\" (the video on the review link) or an export's path sets that file's own sound against the timeline's and says which sounds are missing from it, so checking a few seconds never needs another export. words: true transcribes the stretch: how a muted or bleeped word, or a line that should be there, is checked. Use it after placing sounds or mutes, and after a share.",
+    "inputSchema": {
+      "properties": {
+        "end": {
+          "description": "Seconds on the timeline (default 10 s after start; at most 120 s in all).",
+          "type": "number"
+        },
+        "file_start": {
+          "description": "Where start is in the file, for an export of a range (default the same second).",
+          "type": "number"
+        },
+        "of": {
+          "description": "\"edit\" (default: the timeline as it would export now), \"review\" (the video last shared for review), or an exported file's path.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        },
+        "start": {
+          "description": "Seconds on the timeline.",
+          "type": "number"
+        },
+        "words": {
+          "description": "Transcribe the stretch too (a few cents' worth; use it where words matter).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "start"
+      ],
+      "type": "object"
+    },
+    "name": "check_sound"
+  },
+  {
+    "description": "One report of the text still readable in the cleaned footage as the timeline shows it, in place of sweeping frames by eye: reads a frame every half second and every frame around the edges of each thing a clean removed (where a pop-up flashes for a frame), and lists what's left with its timeline and source seconds and its box, and how many of the things the clean looked for are gone or still there. Run it once after clean_footage, fix all it lists in one clean_footage call with guides, and run it again on just those stretches.",
+    "inputSchema": {
+      "properties": {
+        "end": {
+          "description": "Seconds on the timeline (default the end).",
+          "type": "number"
+        },
+        "media_id": {
+          "description": "Read only this footage, cleaned or not (default every cleaned copy on screen).",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        },
+        "start": {
+          "description": "Seconds on the timeline (default 0).",
+          "type": "number"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "find_leftover_text"
   },
   {
     "name": "listen",
@@ -3046,7 +3108,7 @@
     "name": "track_region"
   },
   {
-    "description": "Export the project (default: the whole edit as an MP4, H.264 + AAC, at the project's size). Progress shows in the UI. Options as the export dialog: format, range (frames [start, end)), shape (vertical = 9:16 for Shorts/Reels, filled per fill: blur | crop | black), size (short side px), quality or target_mb, loudness (LUFS, e.g. -14 for YouTube), chapters. A whole subtitled video is then uploaded to the team's Subtitles folder on Drive (drive false: not; drive true: any whole video export, a normal edit to Render); its link becomes the project's drive.url.",
+    "description": "Export the project (default: the whole edit as an MP4, H.264 + AAC, at the project's size). Progress shows in the UI. Options as the export dialog: format, range (frames [start, end)), shape (vertical = 9:16 for Shorts/Reels, filled per fill: blur | crop | black), size (short side px), quality or target_mb, loudness (LUFS, e.g. -14 for YouTube), chapters. A whole subtitled video is then uploaded to the team's Subtitles folder on Drive (drive false: not; drive true: any whole video export, a normal edit to Render); its link becomes the project's drive.url. Never export the whole edit to check part of it: check_sound and render_frame show what would export, and a file of those seconds alone takes a range.",
     "inputSchema": {
       "properties": {
         "options": {
@@ -4801,7 +4863,7 @@
   },
   {
     "name": "clean_footage",
-    "description": "Remove burned-in subtitles and publisher marks from played footage using local mathematics. Protect camera timestamps, device IDs and GPS by default. Start with auto, then check transitions and moving detail. Use preview_overlays on a short excerpt to verify a missed mark. Give clean_footage a tight guide on the named media in original source seconds. Guides seek visible ink and never erase a whole box. Use a timed keep for false detections. Settings merge on the untouched original and unchanged chunks are reused. After new cuts call again. For a long job wait with clean: it says how it ended, what changed on the timeline and any guide marked NOT REMOVED. A guide that matches nothing is left out and named, the rest are applied.",
+    "description": "Remove burned-in subtitles and publisher marks from played footage using local mathematics. Protect camera timestamps, device IDs and GPS by default. Start with auto, then run find_leftover_text for what's still readable, and look at moving detail. Use preview_overlays on a short excerpt to verify a missed mark. Give clean_footage a tight guide on the named media in original source seconds. Guides seek visible ink and never erase a whole box. Use a timed keep for false detections. Settings merge on the untouched original and unchanged chunks are reused. After new cuts call again. For a long job wait with clean: it says how it ended, what changed on the timeline and any guide marked NOT REMOVED. A guide that matches nothing is left out and named, the rest are applied.",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -6,7 +6,8 @@
 //! (`effect_tools::dispatch`, the library and teaching ones in `library_tools`), the channel tools (`channel_tools`),
 //! speaker captions and region tracking (`speaker_captions`), `reframe` (`reframe`), `extend_clip` (`word_cuts`),
 //! S7b's script, voice-over, research and `reset_edit` tools (`script`), the review's feedback and sharing
-//! (`feedback`), and watching the footage (`watch`, `camera_clock`).
+//! (`feedback`), what finished work is checked with (`results`: `find_leftover_text`, `check_sound`), and watching the
+//! footage (`watch`, `camera_clock`).
 //!
 //! Every declared tool has a handler, checked by every_declared_tool_is_answered.
 
@@ -25,6 +26,7 @@ pub mod motion;
 pub mod plan;
 pub mod project;
 pub mod reports;
+pub mod results;
 pub mod review;
 pub mod script;
 pub mod shots;
@@ -135,6 +137,9 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add("add_sound_effect", handler!(media::add_sound_effect));
     add("voice_polish", handler!(media::voice_polish));
     add("measure_audio", handler!(media::measure_audio));
+    // What the agent checks its finished work with
+    add("check_sound", handler!(results::check_sound));
+    add("find_leftover_text", handler!(results::find_leftover_text));
     add("media_masks", handler!(media::media_masks));
     // captions_tools.ts, media_tools.ts `listen` (S6a-2)
     add("transcribe", handler!(hearing::transcribe));

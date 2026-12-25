@@ -423,8 +423,9 @@ pub struct Options {
 }
 
 /// What every run shares: the user's own `claude`, none of their setup (settings, CLAUDE.md, hooks, MCP servers,
-/// claude.ai connectors), the auto-updater off, tool calls given 15 minutes (watching footage takes minutes), and a
-/// compaction near 180k tokens unless a caller sets its own window.
+/// claude.ai connectors), the auto-updater off, tool calls given 15 minutes (watching footage takes minutes), a tool's
+/// answer of up to 40 pictures (it cuts off all after the 16th by itself, #235; mcp/mod.rs `fitted`), and a compaction
+/// near 180k tokens unless a caller sets its own window.
 pub fn base(binary: &Path, cwd: &Path) -> Options {
     Options {
         binary: binary.to_path_buf(),
@@ -440,6 +441,10 @@ pub fn base(binary: &Path, cwd: &Path) -> Options {
             ),
             ("MCP_TOOL_TIMEOUT".into(), "900000".into()),
             ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT".into(), "900000".into()),
+            (
+                "MAX_MCP_OUTPUT_TOKENS".into(),
+                crate::mcp::ANSWER_TOKENS.to_string(),
+            ),
             ("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "180000".into()),
         ],
         ..Options::default()

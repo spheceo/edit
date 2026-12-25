@@ -777,6 +777,11 @@ pub async fn call(
     let pictures = app.store.cache_dir().join(TOOL_PICTURES);
     let for_project = project.clone();
     let working = Working::begin(app, &project);
+    let most = if call.caller.in_app {
+        ANSWER_TOKENS
+    } else {
+        ANSWER_TOKENS_OUTSIDE
+    };
     let drawing = DRAWS
         .contains(&name)
         .then(|| Arc::clone(&app.mcp.drawing.0));
@@ -792,21 +797,12 @@ pub async fn call(
         let note = swap_note;
         match answer {
             Ok(content) => {
-                let mut content = if look {
-                    // Keeping the picture for the person has its own bound after the look.
-                    const KEEP_PICTURES: Duration = Duration::from_secs(5);
-                    tokio::time::timeout(
-                        KEEP_PICTURES,
-                        tokio::task::spawn_blocking(move || {
-                            with_picture_files(&pictures, &for_project, content)
-                        }),
-                    )
-                    .await
-                    .map_err(|_| "saving the look's pictures took over five seconds")?
-                    .map_err(|why| why.to_string())?
-                } else {
-                    with_picture_files(&pictures, &for_project, content)
-                };
+                let folder = pictures.join(&for_project);
+                let mut content = tokio::task::spawn_blocking(move || {
+                    with_picture_files(&folder, fitted(content, most))
+                })
+                .await
+                .map_err(|why| why.to_string())?;
                 if !note.is_empty() {
                     content.push(Content::Text(format!("({note})")));
                 }
@@ -856,19 +852,56 @@ async fn run_guarded(name: &str, handler: registry::Handler, call: ToolCall) -> 
     }
 }
 
-/// Each picture a tool shows the agent, kept as a file and named under it, so the agent can show it to the person.
-fn with_picture_files(
-    root: &std::path::Path,
-    project: &str,
-    content: Vec<Content>,
-) -> Vec<Content> {
+/// The most one tool's answer may hold for Edit's own agent, as Claude Code counts it (`MAX_MCP_OUTPUT_TOKENS`).
+pub const ANSWER_TOKENS: usize = 64_000;
+/// The same for another client: what Claude Code allows unless it's told otherwise.
+const ANSWER_TOKENS_OUTSIDE: usize = 25_000;
+/// What Claude Code counts a picture as, whatever its size.
+const PICTURE_TOKENS: usize = 1_600;
+/// Claude Code reads nothing of an answer over 16 MB.
+const ANSWER_BYTES: usize = 15_000_000;
+
+/// `content` in one answer the agent gets whole: what's past a limit is cut off without a word on which looks went, or
+/// all of them are refused together (#235). A picture there's no room for says so in its place.
+fn fitted(content: Vec<Content>, tokens: usize) -> Vec<Content> {
+    let said = |one: &Content| match one {
+        Content::Text(text) => text.len(),
+        Content::Image { .. } => 0,
+    };
+    let text: usize = content.iter().map(said).sum();
+    // Some left for the files' names.
+    let mut tokens = tokens.saturating_sub(text / 3 + 1_000);
+    let mut bytes = ANSWER_BYTES.saturating_sub(text * 2);
+    content
+        .into_iter()
+        .map(|one| {
+            let Content::Image { data, .. } = &one else {
+                return one;
+            };
+            // As base64, its file's name with it.
+            let (takes, long) = (PICTURE_TOKENS + 60, data.len() / 3 * 4 + 400);
+            if takes > tokens || long > bytes {
+                (tokens, bytes) = (0, 0);
+                return Content::Text(
+                    "NOT SHOWN: this answer is full. Look at it again in a call of its own.".into(),
+                );
+            }
+            tokens -= takes;
+            bytes -= long;
+            one
+        })
+        .collect()
+}
+
+/// Each picture a tool shows the agent, kept as a file in `folder` and named under it, so the agent can show it to the
+/// person. Not made sure of on the disk: under a render that took over five seconds, and the look with it (#235).
+fn with_picture_files(folder: &std::path::Path, content: Vec<Content>) -> Vec<Content> {
     if !content
         .iter()
         .any(|one| matches!(one, Content::Image { .. }))
     {
         return content;
     }
-    let folder = root.join(project);
     content
         .into_iter()
         .flat_map(|one| match &one {
@@ -886,11 +919,12 @@ fn with_picture_files(
                     .map(|byte| format!("{byte:02x}"))
                     .collect();
                 let out = folder.join(format!("{name}.{extension}"));
-                let kept = if out.is_file() {
+                let there = std::fs::metadata(&out).is_ok_and(|one| one.len() == data.len() as u64);
+                let kept = if there {
                     Ok(())
                 } else {
-                    std::fs::create_dir_all(&folder)
-                        .and_then(|()| crate::files::write_atomic(&out, data))
+                    std::fs::create_dir_all(folder)
+                        .and_then(|()| crate::files::write_cache(&out, data))
                 };
                 match kept {
                     Ok(()) => vec![
@@ -1051,4 +1085,39 @@ pub fn compare_keys(a: &str, b: &str) -> std::cmp::Ordering {
 pub fn stable_pretty(value: &Value) -> String {
     let sorted: Value = serde_json::from_str(&stable_stringify(value)).unwrap_or(Value::Null);
     serde_json::to_string_pretty(&sorted).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_answer_says_which_looks_it_left_out() {
+        let look = |n: usize, size: usize| {
+            [
+                Content::Text(format!("[{n}] render_frame: frame {n}")),
+                Content::Image {
+                    data: vec![0; size],
+                    mime: "image/jpeg",
+                },
+            ]
+        };
+        let shown = |content: &[Content]| {
+            let image = |one: &&Content| matches!(one, Content::Image { .. });
+            content.iter().filter(image).count()
+        };
+        let small: Vec<Content> = (0..30).flat_map(|n| look(n, 1000)).collect();
+        assert_eq!(shown(&fitted(small.clone(), ANSWER_TOKENS)), 30);
+        // Another client is told of the ones its own limit would have cut off.
+        let outside = fitted(small, ANSWER_TOKENS_OUTSIDE);
+        assert_eq!(shown(&outside), 14);
+        assert_eq!(outside.len(), 60);
+        assert!(matches!(&outside[29], Content::Text(said) if said.starts_with("NOT SHOWN")));
+        // Under 16 MB in all.
+        let large = (0..30).flat_map(|n| look(n, 900_000)).collect();
+        let kept = fitted(large, ANSWER_TOKENS);
+        assert_eq!(shown(&kept), 12);
+        let sent: usize = kept.iter().map(|one| one.to_json().to_string().len()).sum();
+        assert!(sent < 16_000_000);
+    }
 }

@@ -52,6 +52,7 @@ jobs:
       - uses: ./.github/actions/package-tools
         with:
           target: ${{ matrix.target }}
+          compiler: ${{ steps.keys.outputs.compiler }}
 
   wasm:
     runs-on: ubuntu-latest
@@ -67,6 +68,7 @@ jobs:
       - if: steps.wasm.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: ${{ steps.keys.outputs.compiler }}
           targets: wasm32-unknown-unknown
       - if: steps.wasm.outputs.cache-hit != 'true'
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2

@@ -173,6 +173,8 @@ pub struct Activity {
     pub started_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share: Option<bool>,
+    #[serde(skip)]
+    pub by_agent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub made: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,6 +215,9 @@ pub struct Extra {
     pub fresh_chunks: bool,
     /// The edit in this language (in_language.rs); its own when absent.
     pub language: Option<String>,
+    /// The edit's own agent asked for it, often only to check its work: its person's bots aren't told of it while that
+    /// turn goes on (bots.rs).
+    pub by_agent: bool,
 }
 
 /// A channel's watermark ready to lay over an edit: its picture here and its look (`resolve_mark`).
@@ -245,6 +250,7 @@ struct Running {
     options_key: String,
     clips: Vec<(String, i64, i64)>,
     share: bool,
+    by_agent: bool,
     note: Option<String>,
     waiting: Option<String>,
     stretch: bool,
@@ -1316,6 +1322,7 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
         .get("error")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let by_agent = running.by_agent;
     let (name, output, note, seconds, started_ms, share, made) = (
         running.name.clone(),
         running.output.clone(),
@@ -1388,6 +1395,9 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
     let mut event =
         json!({ "type": "export", "id": id, "state": state, "progress": progress, "path": output });
     if let Some(map) = event.as_object_mut() {
+        if by_agent {
+            map.insert("by_agent".to_owned(), json!(true));
+        }
         for (key, value) in extra {
             map.insert(key, value);
         }
@@ -1423,6 +1433,9 @@ fn publish_ended(app: &App, activity: Activity) {
     if let Some(event) = event.as_object_mut() {
         event.insert("type".to_owned(), json!("export"));
         event.insert("id".to_owned(), json!(activity.id));
+        if activity.by_agent {
+            event.insert("by_agent".to_owned(), json!(true));
+        }
     }
     app.exports
         .reg
@@ -1459,7 +1472,15 @@ fn say_unstarted(app: &App, id: &str, path: &Path, state: &'static str, why: Opt
     } else {
         (why, None)
     };
+    let by_agent = app
+        .exports
+        .reg
+        .lock()
+        .held
+        .get(id)
+        .is_some_and(|held| held.extra.by_agent);
     let activity = Activity {
+        by_agent,
         id: id.to_owned(),
         name,
         path: path.to_string_lossy().into_owned(),
@@ -2491,6 +2512,7 @@ fn begin(
         options_key: options_key(&options, extra.watermark.as_deref()),
         clips: clip_map(&edit),
         share: extra.share,
+        by_agent: extra.by_agent,
         note: extra.note.clone().filter(|note| !note.is_empty()),
         waiting: None,
         stretch: extra.stretch,

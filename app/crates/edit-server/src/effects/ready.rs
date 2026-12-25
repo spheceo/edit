@@ -99,6 +99,11 @@ pub async fn renders(
             };
             let state = app.effects.renders.state(project, &one.name, &current.key);
             match state {
+                // Room is made by a person: said now, not after an hour's wait, and tried again by itself as any
+                // full disk is.
+                Some(said) if !first && said.starts_with(render::NO_ROOM) => {
+                    return Err(format!("The {} effect is {said}", one.name));
+                }
                 Some(said) if !first && said.starts_with("its render failed") => {
                     return Err(format!("The {} effect: {said}", one.name));
                 }

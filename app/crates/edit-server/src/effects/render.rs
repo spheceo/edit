@@ -29,7 +29,7 @@ mod chunks;
 mod replace;
 mod turns;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -49,6 +49,8 @@ use crate::App;
 pub const SETTLE: Duration = Duration::from_secs(6);
 /// A failed render stands this long before it's tried again by itself.
 const FAILED_FOR: Duration = Duration::from_secs(5 * 60);
+/// A render tried again by itself is told of once it has failed this often.
+const TELL_AFTER: u32 = 4;
 /// Alpha at most this bright (of 255) on every frame: nothing drawn.
 pub const CLEAR_ALPHA_LUMA: u32 = 18;
 /// The profile prefix of the Chromes renders are drawn in.
@@ -104,9 +106,92 @@ pub struct Running {
     /// What it's holding for right now, in words ("" while it draws).
     holding: Mutex<&'static str>,
     limit: Mutex<DrawingLimit>,
+    /// The finished pieces read and found whole while this Edit ran.
+    pieces: Mutex<HashSet<PathBuf>>,
+    /// Times it started over from its first frame, and why the last time.
+    starts_over: Mutex<(u32, String)>,
+    /// The card's encoder refused it once with pieces made.
+    card_refused: AtomicBool,
+    /// How far it was when WebKit last broke on it.
+    webkit_broke: AtomicU64,
+    /// WebKit broke twice with nothing drawn between: Chrome draws it from here on.
+    in_chrome: AtomicBool,
+    /// What the disk is short of while it waits for room.
+    short: Mutex<String>,
+}
+
+/// How a render gets on, for a status with numbers in it.
+pub struct Pace {
+    pub drawn: u64,
+    pub frames: u64,
+    /// Frames a second while it draws, once a piece is made.
+    pub fps: Option<f64>,
+    /// Seconds left at that pace.
+    pub left_s: Option<u64>,
 }
 
 impl Running {
+    /// Its frames up to `lost` are drawn again from the first: said in the log, and counted (stalls.rs tells of one
+    /// that keeps doing it).
+    fn start_over(&self, lost: u64, why: &str) {
+        let times = {
+            let mut over = self.starts_over.lock();
+            over.0 += 1;
+            why.clone_into(&mut over.1);
+            over.0
+        };
+        self.pieces.lock().clear();
+        crate::diag::warn(
+            "effects",
+            &format!(
+                "{}: {} starts over from its first frame ({lost} of {} were drawn{}): {why}",
+                self.project,
+                self.name,
+                self.frames.load(Ordering::Acquire),
+                if times > 1 {
+                    format!("; time {times}")
+                } else {
+                    String::new()
+                },
+            ),
+        );
+    }
+
+    /// How often it started over, and why the last time.
+    pub fn started_over(&self) -> (u32, String) {
+        self.starts_over.lock().clone()
+    }
+
+    /// What it's holding for, in words ("" while it draws).
+    pub fn held(&self) -> &'static str {
+        *self.holding.lock()
+    }
+
+    /// Whether it has had a turn and isn't waiting for its next.
+    pub fn at_work(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
+    pub fn pace(&self) -> Pace {
+        let (drawn, frames) = (
+            self.drawn.load(Ordering::Acquire),
+            self.frames.load(Ordering::Acquire),
+        );
+        let fps = {
+            let limit = self.limit.lock();
+            (limit.made > 0 && limit.spent > Duration::ZERO)
+                .then(|| limit.made as f64 / limit.spent.as_secs_f64())
+        };
+        Pace {
+            drawn,
+            frames,
+            fps,
+            left_s: fps
+                .filter(|_| frames > 0)
+                .map(|fps| (frames.saturating_sub(drawn) as f64 / fps).ceil() as u64),
+        }
+    }
+
     fn hold(&self, why: &'static str) {
         *self.holding.lock() = why;
     }
@@ -133,6 +218,8 @@ pub struct Renders {
     pub(crate) repairs: effect_cloud::Repairs,
     /// Failed renders by `project/name/key`: what was said and when.
     failed: Mutex<HashMap<String, (String, Instant)>>,
+    /// How often each has failed since it last rendered.
+    failures: Mutex<HashMap<String, u32>>,
     /// Code failures awaiting the next message, independent of retries and the render cooldown.
     untold: Mutex<HashMap<String, HashMap<String, String>>>,
     preparing: Mutex<Vec<(String, Arc<AtomicBool>)>>,
@@ -147,6 +234,7 @@ impl Default for Renders {
             running: Mutex::new(HashMap::new()),
             repairs: effect_cloud::Repairs::default(),
             failed: Mutex::new(HashMap::new()),
+            failures: Mutex::default(),
             untold: Mutex::default(),
             preparing: Mutex::default(),
             settling: Mutex::new(HashMap::new()),
@@ -267,6 +355,23 @@ impl Renders {
                 .any(|one| one.project == project && !one.cancelled())
     }
 
+    /// Every render under way or waiting its turn.
+    pub fn all(&self) -> Vec<Arc<Running>> {
+        self.running.lock().values().cloned().collect()
+    }
+
+    /// `busy_projects` but for those that only wait for room on the disk: an update needn't wait for that.
+    pub fn drawing_projects(&self) -> Vec<String> {
+        let waiting: Vec<Arc<Running>> = self.all();
+        self.busy_projects()
+            .into_iter()
+            .filter(|id| {
+                let mut own = waiting.iter().filter(|one| one.project == *id).peekable();
+                own.peek().is_none() || own.any(|one| one.short.lock().is_empty())
+            })
+            .collect()
+    }
+
     pub fn busy_projects(&self) -> Vec<String> {
         let mut ids: Vec<_> = self
             .running
@@ -345,8 +450,24 @@ impl Renders {
             if running.placing.load(Ordering::Acquire) {
                 return Some("placing its rendered video in the edit".to_owned());
             }
+            {
+                let short = running.short.lock();
+                if !short.is_empty() {
+                    return Some(format!("{NO_ROOM}: {short}"));
+                }
+            }
             if !running.started.load(Ordering::Acquire) {
-                return Some("waiting behind another effect's render".to_owned());
+                let (drawn, frames) = (
+                    running.drawn.load(Ordering::Acquire),
+                    running.frames.load(Ordering::Acquire),
+                );
+                return Some(if frames > 0 && drawn > 0 {
+                    format!(
+                        "waiting behind another effect's render, {drawn} of {frames} frames drawn"
+                    )
+                } else {
+                    "waiting behind another effect's render".to_owned()
+                });
             }
             let frames = running.frames.load(Ordering::Acquire);
             let holding = *running.holding.lock();
@@ -698,6 +819,12 @@ fn queue_render(
             started: AtomicBool::new(false),
             holding: Mutex::new(""),
             limit: Mutex::default(),
+            pieces: Mutex::default(),
+            starts_over: Mutex::default(),
+            card_refused: AtomicBool::new(false),
+            webkit_broke: AtomicU64::new(0),
+            in_chrome: AtomicBool::new(false),
+            short: Mutex::default(),
         });
         all.insert(id(project, name, key), Arc::clone(&running));
         running
@@ -720,6 +847,7 @@ fn queue_render(
         match result {
             Ok(()) => {
                 app.effects.renders.failed.lock().remove(&slot);
+                app.effects.renders.failures.lock().remove(&slot);
             }
             Err(Ended::Cancelled) => crate::diag::info(
                 "effects",
@@ -735,12 +863,19 @@ fn queue_render(
                     &format!("{}: {} didn't render: {said}", render.project, render.name),
                 );
                 let at = Instant::now();
+                let again = tried_again(&said) && !render.replacing();
+                let times = {
+                    let mut all = app.effects.renders.failures.lock();
+                    let times = all.entry(slot.clone()).or_insert(0);
+                    *times += 1;
+                    *times
+                };
                 app.effects
                     .renders
                     .failed
                     .lock()
                     .insert(slot.clone(), (said.clone(), at));
-                if tried_again(&said) && !render.replacing() {
+                if again {
                     let (weak, project, slot) =
                         (Arc::downgrade(&app), render.project.clone(), slot.clone());
                     tokio::spawn(async move {
@@ -763,9 +898,29 @@ fn queue_render(
                     "render",
                     &format!("{} didn't render: {said}", render.name),
                     Some(&render.project),
-                    Severity::Error,
-                    Some(json!({ "effect": render.name })),
+                    if again {
+                        Severity::Warn
+                    } else {
+                        Severity::Error
+                    },
+                    Some(if again {
+                        json!({ "effect": render.name, "state": "waiting", "times": times,
+                            "retry_at": crate::files::now_ms() + FAILED_FOR.as_millis() as u64 })
+                    } else {
+                        json!({ "effect": render.name, "state": "failed" })
+                    }),
                 );
+                // Edit goes on trying, but somebody should know by now (#238: not of every try).
+                if again && times == TELL_AFTER {
+                    crate::stalls::tell(
+                        &app,
+                        &render.project,
+                        "render",
+                        &format!("the {} graphic failed {times} times and is still tried again by itself every {} minutes: {said}", render.name, FAILED_FOR.as_secs() / 60),
+                        times.saturating_sub(1) * (FAILED_FOR.as_secs() / 60) as u32,
+                        Some((&render.name, times)),
+                    );
+                }
             }
         }
         // Publish the terminal state before making the slot available to
@@ -858,6 +1013,11 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
                 render.hold("");
                 return place(app, render, out).await;
             }
+            Err(Ended::Failed(why)) if why.contains(NO_SPACE) => {
+                render.started.store(false, Ordering::Release);
+                ticket.release();
+                wait_for_room(app, render, why).await?;
+            }
             Err(Ended::Failed(why)) if !retried && retry_draw(&why) => {
                 retried = true;
                 render.started.store(false, Ordering::Release);
@@ -872,10 +1032,80 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
     }
 }
 
+/// A render waiting for the disk, as `state` says it.
+pub(super) const NO_ROOM: &str = "waiting for disk space";
+/// `room_line`'s words.
+const NO_SPACE: &str = "GB free";
+/// How often the disk is looked at again.
+const ROOM_EVERY: Duration = Duration::from_secs(30);
+/// After this it ends as failed: tried again every few minutes still, but the edit isn't held here for it.
+const ROOM_MOST: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Not enough room on the disk: the frames it has drawn are kept (it stays pinned), and it goes on by itself once there
+/// is, or ends when it's cancelled. It failed before, and was drawn on only when somebody asked (#245).
+async fn wait_for_room(app: &Arc<App>, render: &Arc<Running>, why: String) -> Result<(), Ended> {
+    let (drawn, frames) = (
+        render.drawn.load(Ordering::Acquire),
+        render.frames.load(Ordering::Acquire),
+    );
+    let kept = if drawn > 0 {
+        format!(" The {drawn} of {frames} frames it has drawn are kept.")
+    } else {
+        String::new()
+    };
+    crate::diag::warn("effects", &format!("{}: {why}{kept}", render.project));
+    let first = render.short.lock().is_empty();
+    render.short.lock().clone_from(&why);
+    if first {
+        app.feed.publish_about(
+            "render",
+            &format!("{why}{kept}"),
+            Some(&render.project),
+            Severity::Warn,
+            Some(json!({ "effect": render.name, "state": "waiting" })),
+        );
+    }
+    let began = Instant::now();
+    loop {
+        if began.elapsed() > ROOM_MOST {
+            render.short.lock().clear();
+            return Err(Ended::Failed(why));
+        }
+        for _ in 0..ROOM_EVERY.as_secs() {
+            if render.cancelled() {
+                return Err(Ended::Cancelled);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let (app, render) = (Arc::clone(app), Arc::clone(render));
+        let short = tokio::task::spawn_blocking(move || {
+            let live = app.store.get(&render.project)?;
+            let left = render
+                .frames
+                .load(Ordering::Acquire)
+                .saturating_sub(render.drawn.load(Ordering::Acquire))
+                .max(1);
+            let dir = renders_dir(&app, &render.project);
+            let short =
+                chunks::room(&app, &dir, &render.name, Frame::of(&live.project), left).err();
+            render
+                .short
+                .lock()
+                .clone_from(short.as_ref().unwrap_or(&String::new()));
+            short
+        })
+        .await
+        .map_err(|error| Ended::Failed(error.to_string()))?;
+        if short.is_none() {
+            return Ok(());
+        }
+    }
+}
+
 fn retry_draw(error: &str) -> bool {
     !code_failure(error)
         && !crate::export_bar::out_of_space(error)
-        && !error.contains("GB free")
+        && !error.contains(NO_SPACE)
         && !error.contains("drawing limit")
         && !error.contains("needs Google Chrome")
         && !error.contains("Permission denied")
@@ -1020,7 +1250,8 @@ fn canvas_svg_filter(dir: &Path) -> bool {
 
 /// The video hardware's H.264 encoder and its speed setting here, with the card's slot it holds (Linux): VideoToolbox
 /// on a Mac, NVENC with a slot of the card's, else None (libx264).
-fn hardware(label: &str) -> (Option<Vec<String>>, Option<edit_engine::gpu::Slot>) {
+/// `over`: counted beyond the card's places when they're all taken, for a render the card has begun.
+fn hardware(label: &str, over: bool) -> (Option<Vec<String>>, Option<edit_engine::gpu::Slot>) {
     if cfg!(target_os = "macos") {
         return (
             Some(
@@ -1034,7 +1265,12 @@ fn hardware(label: &str) -> (Option<Vec<String>>, Option<edit_engine::gpu::Slot>
     if !edit_engine::export::encoders().nvenc {
         return (None, None);
     }
-    match edit_engine::gpu::take(label) {
+    let slot = if over {
+        edit_engine::gpu::hold(label)
+    } else {
+        edit_engine::gpu::take(label)
+    };
+    match slot {
         Some(slot) => (
             Some(
                 ["-c:v", "h264_nvenc", "-preset", "p3"]
@@ -1205,7 +1441,7 @@ fn draw(
         let effect = fast_effect(&scene, frame)?;
         render.frames.store(effect.frames(), Ordering::Release);
         let partial = renders.join(format!("{}-{}.partial.mp4", render.name, render.key));
-        let (hardware, _slot) = hardware(&format!("rendering {}", render.name));
+        let (hardware, _slot) = hardware(&format!("rendering {}", render.name), false);
         let mut renderer = edit_engine::render::new_renderer(effect.width, effect.height)?;
         let total = effect.frames();
         let done = edit_engine::fast_effect::render_to(
@@ -1240,15 +1476,41 @@ fn draw(
         return Ok(Some(out));
     }
     let map = look::is_map(&dir);
-    let webkit = webkit_draws(&dir, map) && app.effects.browsers.webkit_helper().is_some();
+    let webkit = webkit_draws(&dir, map)
+        && !render.in_chrome.load(Ordering::Acquire)
+        && app.effects.browsers.webkit_helper().is_some();
     let drawn = if webkit {
         match in_browser(app, render, frame, &out, true, ticket, software, CARD_WAIT) {
             Ok(outcome) => Ok(outcome),
             Err(_) if render.cancelled() => return Err("cancelled".to_owned()),
-            Err(error) if error.contains("GB free") || error.contains("drawing limit") => {
+            Err(error) if error.contains(NO_SPACE) || error.contains("drawing limit") => {
                 return Err(error)
             }
+            // It broke further on than the last time: WebKit goes on from the pieces it has. Chrome can't join its own
+            // to them, and would draw them all again.
+            Err(error)
+                if render.pieces.lock().len() as u64
+                    > render.webkit_broke.load(Ordering::Acquire) =>
+            {
+                let made = render.pieces.lock().len() as u64;
+                render.webkit_broke.store(made, Ordering::Release);
+                crate::diag::warn(
+                    "effects",
+                    &format!(
+                        "{}: {}'s page broke in WebKit ({error}); opening it again and going on from what it has drawn",
+                        render.project, render.name
+                    ),
+                );
+                return Ok(None);
+            }
             Err(error) => {
+                render.in_chrome.store(true, Ordering::Release);
+                if !render.pieces.lock().is_empty() {
+                    render.start_over(
+                        render.drawn.load(Ordering::Acquire),
+                        "WebKit can't draw it any further, so Chrome draws it all",
+                    );
+                }
                 crate::diag::warn(
                     "effects",
                     &format!(
@@ -1397,7 +1659,6 @@ fn in_browser(
     *render.typing.lock() = loaded.typing;
     let count = (loaded.duration * frame.fps - 1e-6).ceil().max(1.0) as u64;
     render.frames.store(count, Ordering::Release);
-    render.drawn.store(0, Ordering::Release);
     chunks::Capture {
         app,
         render,

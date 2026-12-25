@@ -163,6 +163,7 @@ pub mod skills;
 pub mod slowed;
 pub mod speaker_captions;
 pub mod speakers;
+pub mod stalls;
 pub mod stills;
 pub mod store;
 pub mod storyboard;
@@ -599,6 +600,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         ),
     );
     events::attach(&app);
+    stalls::start(&app);
     outages::attach(&app);
     app.cloud.attach(&app);
     waits::connect(&app);

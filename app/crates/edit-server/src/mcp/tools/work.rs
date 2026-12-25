@@ -79,6 +79,7 @@ pub async fn export(call: ToolCall) -> Answer {
     let extra = crate::exports::Extra {
         rev: Some(found.rev),
         drive,
+        by_agent: call.caller.in_app,
         ..crate::exports::Extra::default()
     };
     let asked =
@@ -256,6 +257,17 @@ fn remaining_ms(app: &App, project: &str, kinds: &[&str]) -> Option<u64> {
     if kinds.contains(&"smooth") && super::footage::smoothing_count(app, project) > 0 {
         remaining = remaining.max(app.pace.queue(Instant::now()));
     }
+    if kinds.contains(&"render") {
+        let left = app
+            .effects
+            .renders
+            .all()
+            .iter()
+            .filter(|one| one.project == project && one.at_work())
+            .filter_map(|one| one.pace().left_s)
+            .max();
+        remaining = remaining.max(left.map(|s| s.saturating_mul(1000)));
+    }
     if kinds.contains(&"export") {
         let left = app
             .exports
@@ -419,13 +431,30 @@ pub async fn wait(call: ToolCall) -> Answer {
                 "done (waited {waited}; it was {before}){ended}"
             )))
         }
-        Some(still) if kinds.contains(&"link") && crate::coming::linking(app, project) => Ok(text(format!(
-            "still running after {waited}: {still}. {}",
-            crate::coming::LINK_WAIT
-        ))),
+        Some(still) if kinds.contains(&"link") && crate::coming::linking(app, project) => {
+            Ok(text(format!(
+                "still running after {waited}: {still}. {}",
+                crate::coming::LINK_WAIT
+            )))
+        }
         Some(still) => Ok(text(format!(
-            "still running after {waited}: {still}. Go on with other work, or wait once more for that long."
+            "still running after {waited}: {still}. {}",
+            what_next(remaining_ms(app, project, &kinds))
         ))),
+    }
+}
+
+/// Work with longer left than this isn't watched: the agent held its turn for hours beside one render (#233).
+const NOT_WATCHED_MS: u64 = 20 * 60_000;
+
+/// What the agent does while work with `left` (ms) to go runs on.
+fn what_next(left: Option<u64>) -> String {
+    match left.filter(|left| *left > NOT_WATCHED_MS) {
+        Some(left) => format!(
+            "It has {} left: don't watch it. Edit carries on with it by itself, after your turn and after a restart, starts a render that stopped again, and a share waits for its graphics. Do what doesn't need it, then end your turn saying what's still being made.",
+            crate::waits::about(left)
+        ),
+        None => "Go on with other work, or wait once more for that long.".to_owned(),
     }
 }
 
@@ -450,6 +479,17 @@ mod tests {
         assert!(line.contains("file 1"));
         app.jobs.settle(&key, crate::jobs::State::Done, None, None);
         assert!(cleaning(&app, "p").is_none());
+    }
+
+    #[test]
+    fn hours_of_work_arent_watched() {
+        assert!(what_next(None).contains("wait once more"));
+        assert!(what_next(Some(NOT_WATCHED_MS)).contains("wait once more"));
+        let said = what_next(Some(5 * 3_600_000));
+        assert!(
+            said.contains("about 300 min left") && said.contains("end your turn"),
+            "{said}"
+        );
     }
 
     #[test]

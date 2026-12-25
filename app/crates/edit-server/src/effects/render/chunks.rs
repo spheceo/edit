@@ -1,5 +1,10 @@
 //! Browser render checkpoints. Only complete, independently decodable MP4s
 //! survive a turn. A fresh page seeks to the next absolute project frame.
+//!
+//! The pieces of one render join only when one encoder and one browser made them all, so a render keeps to what it
+//! began with: changing over throws away every piece before it. It did so without a word whenever the card had no
+//! place free as a turn began (6,240 frames gone in an hour, #247); now it waits for the place, then goes over the
+//! card's count. When it does have to start over, the log says why and `Running::start_over` counts it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -15,6 +20,29 @@ fn chunk_frames(frame: Frame) -> u64 {
     let pixels = u64::from(frame.width) * u64::from(frame.height);
     let fit = 400_000_000 / pixels.saturating_mul(3).max(1);
     gop * (fit / gop).max(1)
+}
+
+/// How long a render whose pieces the card's encoder made waits for a place on it before it's counted beyond them.
+const ENCODER_WAIT: Duration = Duration::from_secs(120);
+
+/// Whether the disk has room for the next pieces of a render with `left` frames to go. Room is made first where Edit's
+/// cache can give it.
+pub(super) fn room(
+    app: &App,
+    dir: &Path,
+    name: &str,
+    frame: Frame,
+    left: u64,
+) -> Result<(), String> {
+    let (what, bytes) = (
+        format!("Drawing the {name} effect"),
+        render_bytes(frame, left),
+    );
+    let look = || crate::export_bar::work_room(dir, &what, bytes, "it goes on by itself");
+    look().or_else(|_| {
+        let _ = crate::cache_cleanup::admit(app, dir, bytes, &what, "");
+        look()
+    })
 }
 
 /// Enough for two concurrent PNG chunks and the encoded video plus its
@@ -132,6 +160,21 @@ impl Pieces {
     }
 }
 
+/// How many finished pieces `root` holds of the renders named `variant` (plain or see-through).
+fn pieces_in(root: &Path, variant: &str) -> u64 {
+    ["plain", "alpha"]
+        .iter()
+        .filter_map(|kind| std::fs::read_dir(root.join(format!("{variant}-{kind}"))).ok())
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("chunk-") && name.ends_with(".mp4")
+        })
+        .count() as u64
+}
+
 fn complete(path: &Path, frames: u64) -> bool {
     path.is_file()
         && edit_engine::probe::info(path).is_ok_and(|info| {
@@ -166,12 +209,26 @@ impl Capture<'_> {
         let per = chunk_frames(self.frame);
         let helper = self.page.webkit().filter(|_| cfg!(target_os = "macos"));
         let fallback = root.join("software");
-        let (hardware, _slot) =
-            if helper.is_some() || fallback.exists() || self.turn.software_only() {
-                (None, None)
-            } else {
-                super::hardware(&format!("rendering {}", self.render.name))
-            };
+        let engine = if self.page.webkit().is_some() {
+            "webkit"
+        } else {
+            "chrome"
+        };
+        let variant = |encoder: &str| format!("{engine}-{encoder}-{}-{per}", self.count);
+        // Pieces the card's encoder made already: the rest are made on it too, whichever turn this is.
+        let begun = pieces_in(&root, &variant("hardware"));
+        let (hardware, _slot) = if helper.is_some() || fallback.exists() {
+            (None, None)
+        } else if begun > 0 {
+            match self.card_again() {
+                Ok(held) => held,
+                Err(outcome) => return outcome,
+            }
+        } else if self.turn.software_only() {
+            (None, None)
+        } else {
+            super::hardware(&format!("rendering {}", self.render.name), false)
+        };
         let encoder = if helper.is_some() {
             "helper"
         } else if hardware.is_some() {
@@ -181,17 +238,15 @@ impl Capture<'_> {
             // in the primary slot. Different SPS/PPS cannot be concatenated.
             std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
             std::fs::write(&fallback, []).map_err(|e| e.to_string())?;
+            if begun > 0 {
+                self.render.start_over(
+                    begun * per,
+                    "the graphics card's encoder isn't there any more, and what it made can't be joined to another's",
+                );
+            }
             "x264"
         };
-        let variant = format!(
-            "{}-{encoder}-{}-{per}",
-            if self.page.webkit().is_some() {
-                "webkit"
-            } else {
-                "chrome"
-            },
-            self.count
-        );
+        let variant = variant(encoder);
         let result = self.draw(&root, &variant, per, hardware.as_deref());
         match result {
             Ok(Outcome::Ready) => {
@@ -203,15 +258,60 @@ impl Capture<'_> {
                     && error.starts_with("ffmpeg:")
                     && !self.render.cancelled() =>
             {
-                crate::diag::warn(
-                    "effects",
-                    &format!("{error}, retrying all chunks on libx264"),
+                // Once more on the card first when it has made some already: a session refused for a moment isn't
+                // worth drawing all of them again.
+                let kept = pieces_in(&root, &variant);
+                if kept > 0 && !self.render.card_refused.swap(true, Ordering::AcqRel) {
+                    crate::diag::warn(
+                        "effects",
+                        &format!(
+                            "{}: {}: {error}; trying its encoder again",
+                            self.render.project, self.render.name
+                        ),
+                    );
+                    return Ok(Outcome::Yield);
+                }
+                self.render.start_over(
+                    kept * per,
+                    &format!("{error}, so it's made without the card's encoder"),
                 );
                 std::fs::write(fallback, []).map_err(|e| e.to_string())?;
                 Ok(Outcome::Yield)
             }
             other => other,
         }
+    }
+
+    /// The card's encoder for a render it has begun: a place waited for, then taken beyond the count (as an export's
+    /// is), since its pieces can't be joined to another encoder's. `Err`: what the turn ends with instead.
+    #[allow(
+        clippy::type_complexity,
+        reason = "`hardware`'s own answer, or the turn's"
+    )]
+    fn card_again(
+        &self,
+    ) -> Result<(Option<Vec<String>>, Option<edit_engine::gpu::Slot>), Result<Outcome, String>>
+    {
+        let label = format!("rendering {}", self.render.name);
+        let began = std::time::Instant::now();
+        self.render.hold("waiting for a place on the video encoder");
+        let held = loop {
+            if self.render.cancelled() {
+                break Err(Err("cancelled".to_owned()));
+            }
+            let over = began.elapsed() >= ENCODER_WAIT;
+            let (hardware, slot) = super::hardware(&label, over);
+            // None beyond the count too: the card itself is gone.
+            if hardware.is_some() || over || !edit_engine::export::encoders().nvenc {
+                break Ok((hardware, slot));
+            }
+            if self.turn.should_yield(self.app) {
+                break Err(Ok(Outcome::Yield));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        self.render.hold("");
+        held
     }
 
     fn draw(
@@ -240,8 +340,11 @@ impl Capture<'_> {
                     return Err("cancelled".into());
                 }
                 let range = pieces.range(index);
-                self.render.drawn.store(range.start, Ordering::Release);
-                if !pieces.kept(index) {
+                // Each piece is read once, not again every time the render takes another turn.
+                let path = pieces.path(index);
+                let seen = self.render.pieces.lock().contains(&path);
+                if !seen && !pieces.kept(index) {
+                    self.render.drawn.store(range.start, Ordering::Release);
                     let mut play = super::turns::PlayFirst::default();
                     while play.waiting(self.app, self.render) {
                         if self.render.cancelled() {
@@ -253,11 +356,12 @@ impl Capture<'_> {
                         std::thread::sleep(Duration::from_millis(100));
                     }
                     self.render.hold("");
-                    crate::export_bar::work_room(
+                    room(
+                        self.app,
                         &pieces.dir,
-                        &format!("Drawing the {} effect", self.render.name),
-                        render_bytes(self.frame, self.count - range.start),
-                        "render it again",
+                        &self.render.name,
+                        self.frame,
+                        self.count - range.start,
                     )?;
                     let partial = pieces.dir.join("piece.partial.mp4");
                     // AVAssetWriter will not replace a partial file left by
@@ -278,6 +382,10 @@ impl Capture<'_> {
                         // Every piece must have the same picture format,
                         // including opaque frames preceding the first alpha.
                         let _ = std::fs::remove_dir_all(&pieces.dir);
+                        self.render.start_over(
+                            range.start,
+                            "it turned out see-through, so every frame keeps its transparency from the first on",
+                        );
                         continue 'format;
                     }
                     if !complete(&partial, range.end - range.start) {
@@ -289,6 +397,7 @@ impl Capture<'_> {
                         drawing.made += range.end - range.start;
                         drawing.spent += began.elapsed();
                     }
+                    self.render.pieces.lock().insert(path);
                     if index + 1 < pieces.count() {
                         self.render.drawn.store(range.end, Ordering::Release);
                         let resume = self.render.limit.lock().checkpoint(
@@ -297,17 +406,37 @@ impl Capture<'_> {
                             self.count,
                         )?;
                         if resume || self.turn.should_yield(self.app) {
+                            crate::diag::info(
+                                "effects",
+                                &format!(
+                                    "{}: {}: {} of {} frames drawn; {}",
+                                    self.render.project,
+                                    self.render.name,
+                                    range.end,
+                                    self.count,
+                                    if resume {
+                                        "going on with a fresh page"
+                                    } else {
+                                        "letting other work go first"
+                                    }
+                                ),
+                            );
                             return Ok(Outcome::Yield);
                         }
                     }
+                } else if !seen {
+                    self.render.pieces.lock().insert(path);
                 }
                 self.render.drawn.store(range.end, Ordering::Release);
                 index += 1;
             }
             let joining = std::time::Instant::now();
             if let Err(error) = pieces.join(self.out) {
+                // A piece missing or broken after all is read and drawn again, not trusted from memory.
+                self.render.pieces.lock().clear();
                 if error == "render chunks used different encoder setups" {
                     let _ = std::fs::remove_dir_all(&pieces.dir);
+                    self.render.start_over(self.count, &error);
                     return Err(format!("ffmpeg: {error}"));
                 }
                 return Err(error);

@@ -15,6 +15,12 @@
 //!   (`track` around a run, `estimate` before one): the biggest it took,
 //!   eased down 30% a run when it takes less.
 //!
+//! Freed memory is given back from here too: on Linux the allocator keeps what a
+//! burst of work freed, so a server held 2.8 GB on an ordinary minute and up to
+//! 6.1 GB (1,750 minutes, Dec 23-24). Once it has grown by `GIVE_BACK_AFTER`
+//! since the last time, and nobody is at the computer or memory is short, it's
+//! handed back (`edit_engine::util::give_back_memory`).
+//!
 //! Resident memory (`ps`'s RSS) throughout. The server has no JavaScript heap:
 //! `heap` is 0.
 //!
@@ -54,6 +60,8 @@ pub const SNAPSHOT_EVERY_MS: u64 = 10 * 60_000;
 pub const SNAPSHOTS_KEPT: usize = 5;
 /// Children of under this much a kind are said together at the end of the line.
 const SMALL_PART: u64 = 50 * MB;
+/// How much the server grows before what it freed is given back again.
+const GIVE_BACK_AFTER: u64 = 256 * MB;
 
 /// Edit's processes of one kind.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -173,6 +181,16 @@ struct State {
     estimates: BTreeMap<String, Learned>,
     trackers: Vec<Tracker>,
     next_tracker: u64,
+    /// The server's memory when what it freed was last given back.
+    given_back_at: u64,
+}
+
+/// Whether to give freed memory back now, `held` then and `rss` now: not while someone is at the computer with
+/// memory to spare (it holds each allocation up for a moment).
+fn give_back_due(room: &Headroom, held: u64, rss: u64) -> bool {
+    cfg!(target_os = "linux")
+        && (!room.user_active || room.memory.level != Level::Ok)
+        && rss >= held.saturating_add(GIVE_BACK_AFTER)
 }
 
 /// The record, kept in `<home>/memory/`.
@@ -301,6 +319,23 @@ impl Record {
                 crate::diag::warn("memory", &format!("the memory record: {error}"));
             }
             state = self.state.lock();
+            // Fallen by itself since: growth counts from there.
+            state.given_back_at = state.given_back_at.min(rss);
+            if give_back_due(room, state.given_back_at, rss) {
+                drop(state);
+                edit_engine::util::give_back_memory();
+                let left = server_rss();
+                crate::diag::info(
+                    "memory",
+                    &format!(
+                        "gave back what was freed: {} MB, {} MB before",
+                        left / MB,
+                        rss / MB
+                    ),
+                );
+                state = self.state.lock();
+                state.given_back_at = left;
+            }
         }
         if snapshot_due {
             state.snapshot_at = now;
@@ -516,6 +551,20 @@ mod tests {
         assert_eq!(learned(None, 500), 500);
         assert_eq!(learned(Some(1000), 2000), 2000);
         assert_eq!(learned(Some(1000), 0), 700);
+    }
+
+    #[test]
+    fn freed_memory_is_given_back_once_grown_and_nobody_is_there() {
+        let mut room = Headroom::default();
+        room.memory.level = Level::Ok;
+        let (held, grown) = (500 * MB, 500 * MB + GIVE_BACK_AFTER);
+        room.user_active = false;
+        assert_eq!(give_back_due(&room, held, grown), cfg!(target_os = "linux"));
+        assert!(!give_back_due(&room, held, grown - 1));
+        room.user_active = true;
+        assert!(!give_back_due(&room, held, grown));
+        room.memory.level = Level::Low;
+        assert_eq!(give_back_due(&room, held, grown), cfg!(target_os = "linux"));
     }
 
     #[test]

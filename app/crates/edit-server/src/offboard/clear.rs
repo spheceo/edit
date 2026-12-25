@@ -73,6 +73,7 @@ const CACHE: &[&str] = &[
     "reviews",
     "sharpness.json",
     "style-references",
+    "summaries.json",
     "thumbnails",
     "timeline",
     "tool-pictures",

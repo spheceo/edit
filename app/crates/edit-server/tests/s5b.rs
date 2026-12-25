@@ -93,6 +93,9 @@ struct World {
     // When each part of an upload came, and the line's speed in bytes a second (0: as fast as it goes).
     part_times: Vec<(String, u64, std::time::Instant)>,
     line: u64,
+    // Parts taken out of files already here, and what came over the line for the others.
+    parts_copied: usize,
+    part_bytes: usize,
 }
 
 type Shared = Arc<StdMutex<World>>;
@@ -189,6 +192,25 @@ async fn r2(
                 .collect();
             json!({ "urls": urls })
         }
+        "multipart/copy" => {
+            let id = body["uploadId"].as_str().unwrap_or_default().to_owned();
+            let at = |name: &str| usize::try_from(body[name].as_u64().unwrap()).unwrap();
+            let from = body["from"].as_str().unwrap_or_default();
+            let Some(bytes) = world.objects.get(from) else {
+                return Json(json!({ "gone": true })).into_response();
+            };
+            let (start, end) = (at("start"), at("start") + at("length"));
+            let Some(bytes) = bytes.get(start..end).map(<[u8]>::to_vec) else {
+                return refused(StatusCode::BAD_GATEWAY, "R2: InvalidRange");
+            };
+            let etag = format!("\"{:x}\"", md5::Md5::digest(&bytes));
+            world.parts_copied += 1;
+            let Some(upload) = world.uploads.get_mut(&id) else {
+                return Json(json!({ "gone": true })).into_response();
+            };
+            upload.insert(body["part"].as_u64().unwrap(), bytes);
+            json!({ "etag": etag })
+        }
         "multipart/complete" => {
             let id = body["uploadId"].as_str().unwrap_or_default();
             let Some(parts) = world.uploads.remove(id) else {
@@ -282,6 +304,7 @@ async fn part_put(
         };
         upload.insert(n, bytes.to_vec());
         world.part_times.push((id, n, std::time::Instant::now()));
+        world.part_bytes += bytes.len();
     }
     slowly(&mock, bytes.len()).await;
     ([(header::ETAG, format!("\"p{n}\""))], "").into_response()
@@ -1367,6 +1390,96 @@ async fn a_share_goes_up_while_its_export_renders() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// A file mostly like one sent before is put together in the cloud from that one (cloud/known.rs), and is its own bytes
+/// whatever became of the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_cloud_has_of_a_file_isnt_sent_again() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let cloud = &client.app.cloud;
+    let mut seed = 9_u64;
+    let mut noise = |length: usize| -> Vec<u8> {
+        std::iter::repeat_with(|| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()
+        })
+        .flatten()
+        .take(length)
+        .collect()
+    };
+    const MIB: usize = 1 << 20;
+    let first = noise(20 * MIB + 777);
+    // Its index is another one, and what was changed is a little longer: all after it moved.
+    let (index, changed) = (noise(3000), noise(MIB + 4321));
+    let second = [&index, &first[3000..9 * MIB], &changed, &first[10 * MIB..]].concat();
+    let send = |name: &'static str, bytes: Vec<u8>| {
+        let file = home.path().join(name);
+        std::fs::write(&file, &bytes).unwrap();
+        let mock = mock.clone();
+        async move {
+            let key = format!("edit/reviews/p/{name}/full.mp4");
+            {
+                let mut world = mock.world.lock().unwrap();
+                (world.parts_copied, world.part_bytes) = (0, 0);
+            }
+            cloud.upload_file(&file, &key, None, None).await.unwrap();
+            let world = mock.world.lock().unwrap();
+            assert!(world.objects[&key] == bytes, "{name} is its own bytes");
+            (world.parts_copied, world.part_bytes)
+        }
+    };
+    assert_eq!(send("one", first.clone()).await, (0, first.len()));
+    let (copied, sent) = send("two", second.clone()).await;
+    assert!(copied >= 17, "{copied} of 21 parts were there");
+    assert!(sent <= 4 * MIB, "{sent} bytes went up");
+    // Again, now that the first is gone: out of the second, but for an end too short to look for.
+    let end = second.len() % MIB;
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .remove("edit/reviews/p/one/full.mp4");
+    assert_eq!(send("three", second.clone()).await, (20, end));
+    // Something else at the keys it remembers: nothing of that is taken for this file's.
+    for object in mock.world.lock().unwrap().objects.values_mut() {
+        object.iter_mut().for_each(|byte| *byte ^= 1);
+    }
+    let (_, sent) = send("four", second.clone()).await;
+    assert_eq!(sent, second.len());
+    // Written while it's sent, as an export is.
+    let (file, key) = (
+        home.path().join("five.mp4"),
+        "edit/exports/p/0123456789abcdef0123456789abcdef/five.mp4",
+    );
+    std::fs::write(&file, &second).unwrap();
+    {
+        let mut world = mock.world.lock().unwrap();
+        (world.parts_copied, world.part_bytes) = (0, 0);
+    }
+    let ended = AtomicBool::new(false);
+    let written = edit_server::cloud::growing::Written {
+        head: 100,
+        behind: false,
+    };
+    let ending = async {
+        until("its parts are up", || {
+            mock.world.lock().unwrap().parts_copied >= 18
+        })
+        .await;
+        ended.store(true, Ordering::Release);
+    };
+    let (growing, ()) = tokio::join!(cloud.upload_growing(&file, key, written, &ended), ending);
+    cloud.settle(growing.unwrap(), &file).await.unwrap();
+    cloud.upload_file(&file, key, None, None).await.unwrap();
+    let world = mock.world.lock().unwrap();
+    assert!(world.objects[key] == second);
+    assert_eq!((world.parts_copied, world.part_bytes), (20, end));
+}
+
 /// Sharing an edit that was just exported shares that file: nothing renders again (#231), until the edit changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_share_right_after_an_export_shares_that_file() {
@@ -1504,6 +1617,36 @@ async fn a_share_of_an_edit_made_ahead_sends_what_was_made() {
     assert_eq!(edit_engine::chunks::frames_indexed(&shorter), Ok(450));
 }
 
+/// Presses Share on an edit shared before: seconds until the link has it, and until the full-quality file is up.
+async fn shared_again(client: &Client, id: &str, mock: &Mock) -> (f64, f64) {
+    {
+        let mut world = mock.world.lock().unwrap();
+        world.calls.clear();
+        world.metadata.clear();
+    }
+    let began = std::time::Instant::now();
+    let asked = client
+        .post(&format!("/api/projects/{id}/share"), json!({}))
+        .await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.text());
+    let (mut link, mut full) = (None, None);
+    while link.is_none() || full.is_none() {
+        let gone = began.elapsed().as_secs_f64();
+        assert!(gone < 3600.0, "it never went up");
+        if link.is_none() && !called(mock, "reviews:publish").is_empty() {
+            link = Some(gone);
+        }
+        let world = mock.world.lock().unwrap();
+        let up = world.metadata.get(id);
+        if full.is_none() && up.is_some_and(|meta| meta["fullKey"].is_string()) {
+            full = Some(gone);
+        }
+        drop(world);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (link.unwrap_or_default(), full.unwrap_or_default())
+}
+
 /// How long the link takes after its export, on a line as fast as the team's median upload:
 /// `cargo test -p edit-server --test s5b share_speed -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1512,9 +1655,10 @@ async fn share_speed() {
     let _turn = SERIAL.lock().await;
     let (base, mock) = mock().await;
     let line = 8_700_000;
+    let cuts = std::env::var("CUTS").map_or(60, |cuts| cuts.parse().unwrap());
     mock.world.lock().unwrap().line = line;
     let home = Home::new();
-    let Some(shared) = share_an_edit(&home, &base, &mock, 60, (1920, 1080)).await else {
+    let Some(shared) = share_an_edit(&home, &base, &mock, cuts, (1920, 1080)).await else {
         return;
     };
     let state = reviews_json(&home);
@@ -1536,17 +1680,43 @@ async fn share_speed() {
         })
         .collect();
     println!(
-        "300 s of 1080p: exported in {:.1} s ({} MB); the link {:.1} s after it; the full quality {:.1} s after it; up: {sizes:?}",
+        "{} s of 1080p: exported in {:.1} s ({} MB); the link {:.1} s after it; the full quality {:.1} s after it; up: {sizes:?}",
+        cuts * 5,
         shared.exporting.as_secs_f64(),
         std::fs::metadata(&file).unwrap().len() / 1_000_000,
         shared.link.as_secs_f64(),
         shared.full.as_secs_f64(),
     );
-    drop(shared.client);
+    let (client, id) = (shared.client, shared.id);
+    until("the first share ends", || {
+        !client.app.reviews.sharing_now(&id)
+    })
+    .await;
+    client
+        .app
+        .store
+        .update(&id, "test", |edit| {
+            for clip in edit.clips.iter_mut().filter(|clip| clip.start == 4500) {
+                clip.duration = 120;
+            }
+            Ok(())
+        })
+        .unwrap();
+    {
+        let mut world = mock.world.lock().unwrap();
+        (world.parts_copied, world.part_bytes) = (0, 0);
+    }
+    let (link, full) = shared_again(&client, &id, &mock).await;
+    let (copied, sent) = {
+        let world = mock.world.lock().unwrap();
+        (world.parts_copied, world.part_bytes / 1_000_000)
+    };
+    println!("one cut changed, shared again: the link {link:.1} s after Share, the full quality {full:.1} s; {sent} MB of its big files went up, {copied} parts were there");
+    drop(client);
 
     // The same edit made ahead, once its agent's turn was over.
     let home = Home::new();
-    let Some((client, id)) = an_edit(&home, &base, 60, (1920, 1080)).await else {
+    let Some((client, id)) = an_edit(&home, &base, cuts, (1920, 1080)).await else {
         return;
     };
     mock.world.lock().unwrap().calls.clear();

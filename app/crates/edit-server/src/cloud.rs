@@ -755,6 +755,7 @@ pub fn convex_value(answer: Value) -> Result<Value, ConvexFailure> {
 }
 
 pub mod growing;
+mod known;
 mod pace;
 
 /// Edit's cloud, for one server.
@@ -771,6 +772,8 @@ pub struct Cloud {
     asked_r2: Mutex<HashMap<String, u64>>,
     /// R2 sizes used by cache eviction. Backfill and cleanup share answers.
     pub(crate) original_checks: crate::cache_cleanup::Originals,
+    /// What's in the exports and review files sent before.
+    known: Arc<known::Store>,
 }
 
 impl Cloud {
@@ -786,6 +789,7 @@ impl Cloud {
             never_up: Mutex::new(HashSet::new()),
             asked_r2: Mutex::new(HashMap::new()),
             original_checks: Default::default(),
+            known: Arc::default(),
         }
     }
 
@@ -817,6 +821,7 @@ impl Cloud {
         let Some(dir) = self.journals_dir() else {
             return;
         };
+        known::prune(&dir, Duration::from_secs(30 * 24 * 60 * 60));
         let Ok(names) = std::fs::read_dir(&dir) else {
             return;
         };
@@ -1247,7 +1252,7 @@ impl Cloud {
         Ok(etag)
     }
 
-    /// One part, retried with a fresh URL; its ETag.
+    /// One part, retried with a fresh URL, or copied from a file that has it already (known.rs); its ETag.
     async fn put_part(
         &self,
         key: &str,
@@ -1257,6 +1262,10 @@ impl Cloud {
         progress: &Progress,
     ) -> Result<String, CloudError> {
         let length = u64::try_from(data.len()).unwrap_or(0);
+        if let Some(etag) = self.part_there(key, upload_id, number, &data).await {
+            progress.add(length);
+            return Ok(etag);
+        }
         self.retry(&format!("part {number} of {key}"), || {
             let data = Arc::clone(&data);
             async move {
@@ -1289,6 +1298,7 @@ impl Cloud {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        self.never_whole(upload_id);
         let me = Arc::clone(self);
         let (key, upload_id) = (key.to_owned(), upload_id.to_owned());
         runtime.spawn(async move {
@@ -1435,6 +1445,8 @@ impl Cloud {
                 )));
             }
         }
+        self.landed_whole(&done.key, &done.upload_id, done.part, count)
+            .await;
         Ok(())
     }
 

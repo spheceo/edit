@@ -12,6 +12,8 @@
  *   /v1/cloud/r2/multipart/urls     {key, uploadId, parts: [n…]}          → {urls: {n: url}}
  *   /v1/cloud/r2/multipart/complete {key, uploadId, parts: [{partNumber, etag}]} → {ok, size?, etag?}
  *   /v1/cloud/r2/multipart/abort    {key, uploadId}                        → {ok}
+ *   /v1/cloud/r2/multipart/copy     {key, uploadId, part, from, start, length}  (a part taken out of another of the
+ *                                   project's export or review files)      → {etag} | {gone: true}
  *   /v1/cloud/r2/head               {key}                                  → {exists, size?, etag?}
  *   /v1/cloud/r2/copy               {from, to}  (one project's export or review file to another) → {ok, size}
  *   /v1/cloud/r2/delete             {keys: [...]}  (at most 40)            → {ok, deleted}
@@ -57,7 +59,7 @@ import { idleOwners, referenceStamp, sameReferences } from "./db/ports/activity"
 import { deletes, freshMs, gather, GRACE, isSweepKind, kindOf, LISTED, plan, planLines, REVIEWS_DONE_DAYS, SHARED_ORIGINAL_MS, type Obj, type SweepPlan } from "./r2_sweep";
 import { tellChanged } from "./changes";
 import { BadRequest, Forbidden, isObject, json, Upstream } from "./http";
-import { encodePath, fileRoutes, importMaster, listObjects, objectUrl, r2Config, r2Fetch, unescapeXml, wellFormedKey, xmlValue, type R2 } from "./r2";
+import { encodePath, fileRoutes, importMaster, listObjects, needPartNumber, needUploadId, objectUrl, r2Config, r2Fetch, unescapeXml, wellFormedKey, xmlValue, type R2 } from "./r2";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv, LiveFootageEnv {
   YOUTUBE_API_KEY?: string;
@@ -369,6 +371,30 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     return json(200, { ok: true, size });
   },
 
+  // One part of an upload copied out of a file the project has here already (Dec 25): an edit exported again after a
+  // change is nearly all the last one's bytes, moved along a little, and all of it went up again (8 GB is 15 minutes at
+  // the team's 8.7 MB/s). The caller knows by the ETag, the part's MD5, whether it's what it asked for. The keys are
+  // checked as `copy` checks them. `gone`: the file isn't here any more.
+  async "multipart/copy"(body, r2, access) {
+    const from = needKey(body.from);
+    const key = needKey(body.key);
+    if (copyProject(from, key) === null) throw new BadRequest("Only a project's own exports and review files are copied, within that project.");
+    const uploadId = needUploadId(body.uploadId);
+    const part = needPartNumber(body.part);
+    const { start, length } = body;
+    if (typeof start !== "number" || typeof length !== "number" || !Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < 0 || length < 1 || length > COPY_PART) throw new BadRequest("start and length must be a stretch of the file.");
+    await mayTouch(access, "read", from);
+    await mayTouch(access, "write", from);
+    await mayTouch(access, "write", key);
+    const signed = { "x-amz-copy-source": `/${encodePath(r2.bucket)}/${encodePath(from)}`, "x-amz-copy-source-range": `bytes=${start}-${start + length - 1}` };
+    const answer = await r2Fetch(r2, "PUT", key, { partNumber: String(part), uploadId }, { signed, allow404: true });
+    if (answer.status === 404) return json(200, { gone: true });
+    const text = await answer.text();
+    const etag = xmlValue(text, "ETag");
+    if (text.includes("<Error>") || etag === undefined) throw new Upstream(`R2: ${xmlValue(text, "Code") ?? "Error"}: ${xmlValue(text, "Message") ?? text.slice(0, 300)}`);
+    return json(200, { etag: unescapeXml(etag) });
+  },
+
   async delete(body, r2, access) {
     if (!Array.isArray(body.keys) || body.keys.length > MAX_DELETE) throw new BadRequest(`keys must list at most ${MAX_DELETE} keys.`);
     const keys = body.keys.map(needKey);
@@ -406,9 +432,12 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
 const COPY_WHOLE = 5 * 1024 ** 3 - 1024 ** 2;
 const COPY_PART = 1024 ** 3;
 
-/** The project both keys of a copy are files of (its exports, `edit/exports/<p>/<name>`, or its review's, `edit/reviews/<p>/…`), or null. */
+/**
+ * The project both keys of a copy are files of (its exports, `edit/exports/<p>/<name>` or in a folder named by a hash,
+ * as the Rust server keeps them, or its review's, `edit/reviews/<p>/…`), or null.
+ */
 export function copyProject(from: string, to: string): string | null {
-  const of = (key: string) => /^edit\/exports\/(?!playback\/|results\/)([^/]+)\/[^/]+$/.exec(key)?.[1] ?? /^edit\/reviews\/([^/]+)\/.+$/.exec(key)?.[1] ?? null;
+  const of = (key: string) => /^edit\/exports\/(?!playback\/|results\/)([^/]+)\/(?:[0-9a-f]{32}\/|[0-9a-f]{64}\/)?[^/]+$/.exec(key)?.[1] ?? /^edit\/reviews\/([^/]+)\/.+$/.exec(key)?.[1] ?? null;
   const project = of(from);
   return project !== null && project === of(to) && from !== to ? project : null;
 }

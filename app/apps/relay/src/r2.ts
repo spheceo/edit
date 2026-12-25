@@ -23,12 +23,12 @@ export function r2Config(env: R2Env): R2 | null {
   return { host: `${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`, bucket: env.R2_BUCKET, accessKeyId: env.R2_ACCESS_KEY_ID, secret: env.R2_SECRET_ACCESS_KEY };
 }
 
-function needUploadId(id: unknown): string {
+export function needUploadId(id: unknown): string {
   if (typeof id !== "string" || !id || id.length > 1024 || /[\u0000-\u001f\u007f]/.test(id)) throw new BadRequest("Invalid uploadId.");
   return id;
 }
 
-function needPartNumber(part: unknown): number {
+export function needPartNumber(part: unknown): number {
   if (typeof part !== "number" || !Number.isInteger(part) || part < 1 || part > 10000) throw new BadRequest("Part numbers run from 1 to 10000.");
   return part;
 }

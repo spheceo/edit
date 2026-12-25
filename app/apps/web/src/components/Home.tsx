@@ -2,7 +2,7 @@ import { ComputerPicker, useWhere, type Where as Computer } from "./Devices";
 import { machineFetch } from "../lib/devices";
 import { Archive, Check, ChevronRight, CloudOff, Copy, ExternalLink, FileText, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Share2, Square, Trash2, TriangleAlert, X } from "lucide-react";
 import { motion } from "motion/react";
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, startTransition, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { makesVideos, useAccount, workKey, writesScripts } from "../lib/account";
 import { api, START_EDITING, type ProjectStatus, type Readiness, type ScriptRow } from "../lib/api";
@@ -717,6 +717,13 @@ function FirstEdit({ cloudOn, onNew }: { cloudOn: boolean; onNew: (() => void) |
 }
 
 /**
+ * Home's list opens with the rows a tall screen holds, the rest a moment later: a couple of hundred built at once, and
+ * again with each answer a launch gets, held the first ones back by a quarter of a second.
+ */
+const FIRST_ROWS = 40;
+const REST_AFTER_MS = 500;
+
+/**
  * Home's list: the column names, then each group (a stage, or a section in a
  * search) under its name, newest first. What came in since it was last shown
  * slides in, and a renamed row flashes once (state B laid over state A, not
@@ -735,6 +742,17 @@ function HomeList({ groups, solo, places, cross, lengthLabel }: { groups: { key:
     return () => watch.disconnect();
   }, []);
   const layout = layoutFor(width, solo, places);
+  const [whole, setWhole] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => startTransition(() => setWhole(true)), REST_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  let room = whole ? Infinity : FIRST_ROWS;
+  const shown = groups.flatMap((group) => {
+    const items = group.items.slice(0, room);
+    room -= items.length;
+    return items.length > 0 || group.items.length === 0 ? [{ ...group, items, count: group.items.length }] : [];
+  });
   // Unassigned rows show their saved category.
   const seen = useRef<Map<string, string> | null>(null);
   const [lately, setLately] = useState<{ added: Set<string>; renamed: Set<string> }>({ added: new Set(), renamed: new Set() });
@@ -784,12 +802,12 @@ function HomeList({ groups, solo, places, cross, lengthLabel }: { groups: { key:
           </span>
           <span role="columnheader">Updated</span>
         </div>
-        {groups.map((group) => (
+        {shown.map((group) => (
           <Fragment key={group.key}>
             {group.label !== null && (
               // The kit's section label: sentence case, 13/500, muted.
               <div className="col-span-full flex items-center gap-1.5 border-t border-line px-3 pt-5 pb-2 text-[13px] font-medium text-muted">
-                {group.label} <span className="font-normal text-faint tabular">{group.items.length}</span>
+                {group.label} <span className="font-normal text-faint tabular">{group.count}</span>
               </div>
             )}
             {group.items.map((item) => (

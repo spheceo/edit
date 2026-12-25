@@ -4,6 +4,7 @@
 import { create } from "zustand";
 
 import { discardFiles } from "./chatFiles";
+import { early } from "./early";
 import { keepFor } from "./kept";
 import { readSetting, writeSetting } from "./storage";
 import { hosted, selected } from "./devices";
@@ -110,7 +111,7 @@ export function accountAskAgainMs(gate: ReturnType<typeof accountGate>, account:
 export async function loadAccount(): Promise<Account | null> {
   const previous = useAccount.getState().account;
   try {
-    const response = await fetch("/api/account", { signal: AbortSignal.timeout(15_000) });
+    const response = await early("/api/account", () => fetch("/api/account", { signal: AbortSignal.timeout(15_000) }));
     if (!response.ok) return null;
     const account = (await response.json()) as Account;
     // The user may have started a new code or signed out while this poll was in flight.

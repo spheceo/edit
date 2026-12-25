@@ -164,12 +164,14 @@ fn read(path: &Path) -> Arc<Map<String, Value>> {
             return Arc::clone(kept);
         }
     }
-    let all = Arc::new(
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
-            .unwrap_or_default(),
-    );
+    let Some(all) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
+        .map(Arc::new)
+    else {
+        // Not kept: a read that failed for a moment (no file handles left) is tried again at the next ask.
+        return Arc::default();
+    };
     if crate::reviews::stamp_of(path) == stamp {
         READ.lock()
             .insert(path.to_path_buf(), (stamp, Arc::clone(&all)));
@@ -828,6 +830,26 @@ async fn clear_restore(app: &Arc<App>, data: &Path, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_that_fails_for_a_moment_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("archive.json");
+        let allow = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        std::fs::write(&path, r#"{"a":{}}"#).unwrap();
+        allow(0o000);
+        let _ = read(&path);
+        allow(0o600);
+        assert!(read(&path).contains_key("a"));
+        // Kept until the file changes.
+        assert!(Arc::ptr_eq(&read(&path), &read(&path)));
+        std::fs::write(&path, r#"{"a":{},"b":{}}"#).unwrap();
+        assert!(read(&path).contains_key("b"));
+    }
 
     #[test]
     fn a_sweeps_archive_ends_here_only_once_the_preview_is_back() {

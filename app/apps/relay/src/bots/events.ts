@@ -14,7 +14,8 @@
 //    may not read its own key (Grok Bot has it only as a shell variable, or as something its browser fills in, #221) is
 //    given an address to hand it to (`askForKey`): one use, an hour, a POST from its shell or a page with one field.
 //
-// A bot hears of its own work (what it started or messaged) unless it asks for everything. Before anything is sent the
+// A bot hears of its own work (what it started or messaged) unless it asks for everything, and of every kind of work
+// unless it names some (`kinds`). Before anything is sent the
 // accounts site is asked whether the bot is still connected; one that isn't loses everything kept for it here.
 
 import { issuer } from "../auth";
@@ -22,6 +23,7 @@ import type { D1 } from "../db/d1";
 import type { DevicesEnv, Listed } from "../devices";
 import { isObject, json } from "../http";
 import type { Ctx } from "./computers";
+import type { Kind } from "./work";
 
 interface Namespace {
   idFromName(name: string): unknown;
@@ -55,6 +57,8 @@ const CALLBACK = -32027;
 
 export const WHATS = ["finished", "shared", "needs_answer", "stalled", "failed", "feedback", "offline"] as const;
 type What = (typeof WHATS)[number];
+/** The kinds of work, as they start its name (`thumbnail:…`). */
+export const KINDS = ["edit", "script", "idea", "thumbnail"] as const satisfies readonly Kind[];
 const NAME = "work.updated";
 const WORK = /^(?:edit|script|idea|thumbnail):[A-Za-z0-9_-]{3,80}$/u;
 
@@ -71,6 +75,7 @@ export const EVENTS = [
         work: { type: "string", description: "Only this piece of work, like edit:p123. Leave out for all of it." },
         which: { type: "string", enum: ["mine", "all"], default: "mine", description: "mine: work this bot started or messaged. all: everything of the person's in Edit." },
         what: { type: "array", items: { type: "string", enum: [...WHATS] }, description: "Only these. Leave out for all." },
+        kinds: { type: "array", items: { type: "string", enum: [...KINDS] }, description: "Only these kinds of work, like [\"edit\", \"script\"]. Leave out for all." },
       },
       additionalProperties: false,
     },
@@ -97,18 +102,23 @@ interface Filter {
   work: string | null;
   which: "mine" | "all";
   what: What[];
+  /** Left out when it's every kind: a subscription is found again by its filter, and those from before had none. */
+  kinds?: Kind[];
 }
 
 function filterOf(value: unknown): Filter {
   const given = isObject(value) ? value : {};
-  for (const key of Object.keys(given)) if (!["work", "which", "what"].includes(key)) throw new EventError(INVALID, `${NAME} takes no ${key}.`);
+  for (const key of Object.keys(given)) if (!["work", "which", "what", "kinds"].includes(key)) throw new EventError(INVALID, `${NAME} takes no ${key}.`);
   const work = given.work ?? null;
   if (work !== null && (typeof work !== "string" || !WORK.test(work))) throw new EventError(INVALID, "work is a piece of work in Edit, like edit:p123.");
   const which = given.which ?? "mine";
   if (which !== "mine" && which !== "all") throw new EventError(INVALID, "which is mine or all.");
   const what = given.what ?? [];
   if (!Array.isArray(what) || !what.every((one): one is What => (WHATS as readonly unknown[]).includes(one))) throw new EventError(INVALID, `what is a list of: ${WHATS.join(", ")}.`);
-  return { work, which, what: WHATS.filter((one) => what.includes(one)) };
+  const kinds = given.kinds ?? [];
+  if (!Array.isArray(kinds) || !kinds.every((one): one is Kind => (KINDS as readonly unknown[]).includes(one))) throw new EventError(INVALID, `kinds is a list of: ${KINDS.join(", ")}.`);
+  const some = KINDS.filter((one) => kinds.includes(one));
+  return { work, which, what: WHATS.filter((one) => what.includes(one)), ...(some.length === 0 || some.length === KINDS.length ? {} : { kinds: some }) };
 }
 
 /** An address of the bot's: https on a public name. Edit's own, a bare IP or this network's never. */
@@ -307,7 +317,7 @@ export class BotEvents {
     if (op === "unsubscribe") return this.unsubscribe(connection, given);
     if (op === "hook") return this.hook(connection, given);
     if (op === "latest") return this.newest();
-    if (op === "hooks") return { hooks: (await this.hooks(connection)).filter((one) => one.kind === "bearer").map((one) => ({ url: one.url, which: one.filter.which, what: one.filter.what.length === 0 ? [...WHATS] : one.filter.what, last_sent: one.lastAt === null ? null : new Date(one.lastAt).toISOString(), last_error: one.lastError })) };
+    if (op === "hooks") return { hooks: (await this.hooks(connection)).filter((one) => one.kind === "bearer").map((one) => ({ url: one.url, which: one.filter.which, what: one.filter.what.length === 0 ? [...WHATS] : one.filter.what, kinds: one.filter.kinds ?? [...KINDS], last_sent: one.lastAt === null ? null : new Date(one.lastAt).toISOString(), last_error: one.lastError })) };
     if (op === "reporting") return this.reporting();
     if (op === "ticket_open") {
       const until = this.now() + TICKET_MS;
@@ -376,6 +386,7 @@ export class BotEvents {
   private async wants(connection: string, filter: Filter, event: Kept): Promise<boolean> {
     if (filter.work !== null && filter.work !== event.work) return false;
     if (filter.what.length > 0 && !filter.what.includes(event.what)) return false;
+    if (filter.kinds !== undefined && !filter.kinds.some((kind) => event.work.startsWith(`${kind}:`))) return false;
     return filter.which === "all" || filter.work !== null || (await this.state.storage.get<Record<string, number>>(`mine:${connection}`))?.[event.work] !== undefined;
   }
 

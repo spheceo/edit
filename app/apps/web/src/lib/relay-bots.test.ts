@@ -229,6 +229,33 @@ describe("its tools", () => {
     expect(asked.filter((one) => one.method === "POST").map((one) => [one.host, one.body])).toEqual([[MINI, { pause: false }], [MINI, { pause: true }]]);
   });
 
+  it("say what's new: in the latest build, in one, between two, and in what a computer updates to", async () => {
+    const release = (build: string, day: string, body: string, more: Json = {}) => ({ tag_name: build, published_at: `2026-12-${day}T00:00:00Z`, draft: false, html_url: `https://github.com/spheceo/edit/releases/tag/${build}`, body, ...more });
+    const all = [
+      release("nightly-4", "24", "", { draft: true, published_at: null }),
+      release("nightly-1", "20", "Nightly build of Edit.\n\n- The first"),
+      release("nightly-3", "23", "**2 changes**\n- a summary\n\n### #92\n- Censor bars stay\n\n### #93\n- Censor bars stay\n\n### Other changes\n- Links come in\n\n---\n- Nightly build of Edit.\n"),
+      release("nightly-2", "22", "### Changes\r\n- Quicker\r\n\r\n---\r\nNightly build"),
+    ];
+    // Its key may be for issues alone: these anyone can read.
+    answers["GET /repos/spheceo/edit/releases"] = (one) => (one.headers.has("authorization") ? new Response(null, { status: 403 }) : one.path.endsWith("page=1") ? all : []);
+    const third = { build: "nightly-3", changes: ["Censor bars stay (#92, #93)", "Links come in"] };
+    expect((await use("get_changelog")).builds).toMatchObject([third]);
+    expect((await use("get_changelog", { to: "1" })).builds).toMatchObject([{ build: "nightly-1", changes: ["The first"] }]);
+    expect((await use("get_changelog", { from: "nightly-1" })).builds).toMatchObject([third, { build: "nightly-2", changes: ["Quicker"] }]);
+    expect((await use("get_changelog", { from: "nightly-3", to: "nightly-1" })).refused).toContain("swap");
+    expect((await use("get_changelog", { to: "nightly-4" })).refused).toContain("The latest is nightly-3");
+
+    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), update: { enabled: true, available: "nightly-3", phase: "idle" } });
+    answers["POST /api/bots/update"] = () => ({ updating: true, build: "nightly-2", to: "nightly-3", now: "Updating" });
+    expect(await use("update_computer", { computer: "Mac mini" })).toMatchObject({ updating: true, changes: [third] });
+    // The update goes in whether or not GitHub answers.
+    answers["GET /repos/spheceo/edit/releases"] = () => new Response(null, { status: 503 });
+    expect(await use("update_computer", { computer: "Mac mini" })).toMatchObject({ updating: true, changes: null, changes_note: expect.stringContaining("get_changelog") });
+    answers["POST /api/bots/update"] = () => ({ updating: false, build: "nightly-3", now: "It has the latest" });
+    expect(await use("update_computer", { computer: "Mac mini" })).toEqual({ computer: "Mac mini", updating: false, build: "nightly-3", now: "It has the latest" });
+  });
+
   it("quit and reopen a computer's Edit, one that hangs too, and only one that can", async () => {
     answers["POST /api/bots/restart"] = (one) => ({ restarting: true, now: one.body.now ? "Closing" : "Finishing first" });
     expect((await use("restart_computer", { computer: "Mac mini" })).refused).toContain("too old");
@@ -585,6 +612,21 @@ describe("telling bots", () => {
     await tell({ id: "e2", what: "finished", work: "edit:p999", text: "Done" });
     await ring();
     expect(delivered()).toHaveLength(1);
+  });
+
+  it("tells a bot only of the kinds of work it asked for", async () => {
+    expect(await use("notify_me", { url: HOOK, key: "k-1", kinds: ["edit", "script"] })).toMatchObject({ set_up: true });
+    expect((await use("notify_me")).hooks).toMatchObject([{ which: "all", kinds: ["edit", "script"] }]);
+    await tell({ id: "e1", what: "finished", work: "thumbnail:t1", text: "Done" });
+    await tell({ id: "e2", what: "finished", work: "script:s1", text: "Done" });
+    await ring();
+    expect(delivered().map((one) => one.body.work)).toEqual(["script:s1"]);
+    expect((await use("recent_events", { kinds: ["thumbnail"] })).events).toMatchObject([{ work: "thumbnail:t1" }]);
+    expect((await use("recent_events")).events).toHaveLength(2);
+    expect((await use("notify_me", { url: HOOK, key: "k-1", kinds: ["video"] })).refused).toContain("kinds is a list of");
+    // Set up again without it, it hears of everything.
+    await use("notify_me", { url: HOOK, key: "k-1" });
+    expect((await use("notify_me")).hooks).toMatchObject([{ kinds: ["edit", "script", "idea", "thumbnail"] }]);
   });
 
   it("takes a key its bot can't read, at an address that works once", async () => {

@@ -1731,6 +1731,29 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
             }
             return Err("the agent is still working; stop it or wait".to_owned());
         }
+        // Nothing starts on a paused project but its resume (which unpauses it first): what Edit sends by itself (the
+        // case's research once footage is in) waits in the queue with the person's own messages (#246).
+        if state.paused.contains(project_of(key)) {
+            drop(state);
+            drop(guard);
+            if turn.generation.is_some() || turn.replay {
+                return Ok(None);
+            }
+            let (front, item) = turn.queue.unwrap_or_else(|| {
+                let item = Queued {
+                    id: new_id("queued"),
+                    text: turn.text.clone(),
+                    at: now_ms(),
+                    playhead: None,
+                    attachments: (!turn.attached.is_empty()).then(|| turn.attached.clone()),
+                    model: turn.model.clone(),
+                    effort: turn.effort.clone(),
+                    send_id: None,
+                };
+                (false, item)
+            });
+            return Ok(Some(enqueue(app, key, front, item)));
+        }
         if turn.generation.is_none() {
             state.pending.retain(|(one, _)| one != key);
             app.agent.save_pending(&state);
@@ -3838,10 +3861,14 @@ async fn carry_on_chat(app: &Arc<App>, key: &str) -> Result<(), String> {
     ensure_loaded(app, key).await;
     let last = {
         let mut state = app.agent.state.lock();
-        chat_mut(&mut state, app, key).last_user().map_or_else(
-            || "the work it was doing".to_owned(),
-            |one| one.text.clone(),
-        )
+        chat_mut(&mut state, app, key)
+            .last_user()
+            .map(|one| one.text.clone())
+    };
+    // Paused before its first turn: what was sent meanwhile goes now, and a first message goes by itself.
+    let Some(last) = last else {
+        send_queued(app, key);
+        return Ok(());
     };
     send_turn(
         app,

@@ -934,6 +934,48 @@ async fn pause_resume_cancel_and_stop() {
     live.stop().await;
 }
 
+/// Paused while its footage still comes in: its first message and what Edit sends by itself wait for the resume (#246).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_starts_on_a_paused_project_until_its_resumed() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home, |_| {}).await;
+    let id = live.project("Paused early").await;
+    live.post(&format!("/api/projects/{id}/agent/pause"), json!({}))
+        .await;
+    live.post(
+        &format!("/api/projects/{id}/first-prompt"),
+        json!({ "text": "Start the editing workflow." }),
+    )
+    .await;
+    edit_server::agent::send(
+        &live.app,
+        &id,
+        "(Edit, automatically) Research the case.",
+        None,
+        None,
+        "",
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(live.prompts().is_empty(), "{:?}", live.prompts());
+    assert!(!live.app.agent.running(&id));
+    assert!(edit_server::local::first_prompt(live.app.store.home(), &id).is_some());
+
+    live.post(&format!("/api/projects/{id}/agent/resume"), json!({}))
+        .await;
+    live.until_log("both to be sent once it's resumed", |log| {
+        log.iter().filter(|line| line["prompt"].is_string()).count() == 2
+    })
+    .await;
+    assert!(edit_server::local::first_prompt(live.app.store.home(), &id).is_none());
+    live.stop().await;
+}
+
 // ── Slots and first prompts ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

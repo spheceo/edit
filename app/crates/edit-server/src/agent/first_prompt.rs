@@ -4,7 +4,8 @@
 //! is imported, its agent isn't on a turn, and the machine has an agent slot free (slots.rs), oldest first. A project
 //! that's gone takes its message with it.
 //!
-//! A script still being imported or laid out holds it too, as does a channel known to have no teaching yet.
+//! A script still being imported or laid out holds it too, as does a channel known to have no teaching yet, and a
+//! project paused before it started.
 //! Manual requests and tools remain available so the team can teach the channel.
 
 use std::sync::Arc;
@@ -126,6 +127,15 @@ pub async fn send_ready(app: &Arc<App>) {
         }
         super::ensure_loaded(app, &project).await;
         if app.agent.running(&project) {
+            continue;
+        }
+        // Paused before it started, while its footage came in (#246): the message goes once it's resumed.
+        if app.agent.paused(&project) {
+            app.agent
+                .state
+                .lock()
+                .first_held
+                .insert(project.clone(), "waiting: the project is paused".to_owned());
             continue;
         }
         if waiting_for_teaching(app, &live.project).await {

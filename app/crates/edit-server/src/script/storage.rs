@@ -18,6 +18,9 @@
 //! (`come_back`, for archive.rs), but one recording that can't doesn't cost the script its preview: it plays black for as
 //! long as it was, until it comes or a link to the same video takes its place.
 //!
+//! A Drive recording goes to Edit's originals beside the import, so each round first asks which of them the cloud has
+//! whole by now and notes those (streamed.rs `note_drive`).
+//!
 //! `edit cache` lists each script's footage here and why it stays (`held_here`), and `edit cache clean` lets it go by the
 //! same rule (`clean`, and `clean_one` for a script named by hand): both ask `weigh`, so what's said is what's done.
 //!
@@ -1421,7 +1424,24 @@ fn kept_copy(dir: &Path, origin: &Origin) -> (Option<PathBuf>, Vec<String>) {
     };
     match origin {
         Origin::Case(name) => (Some(dir.join(name)).filter(usable), Vec::new()),
-        Origin::Drive { here, .. } | Origin::Folder { here, .. } => (
+        Origin::Drive { here, id } => {
+            let source = format!("drive:{id}");
+            let keys = read_json(&dir.join("edit-shared.json"))
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter(|one| {
+                    store::text(one, "source") == source && !store::truthy(one.get("pending"))
+                })
+                .map(|one| store::text(one, "key").to_owned())
+                .filter(|key| !key.is_empty())
+                .collect();
+            (
+                here.as_ref().map(|name| dir.join(name)).filter(usable),
+                keys,
+            )
+        }
+        Origin::Folder { here, .. } => (
             here.as_ref().map(|name| dir.join(name)).filter(usable),
             Vec::new(),
         ),
@@ -1494,6 +1514,12 @@ async fn fetch_stretch(
             }
         }
         Origin::Drive { id: file, .. } | Origin::Folder { id: file, .. } => {
+            let dest = again.join(format!("{step:02}.mp4"));
+            for key in &keys {
+                if app.cloud.download(key, &dest, None).await.is_ok() {
+                    return Ok(dest);
+                }
+            }
             let file = if matches!(stretch.origin, Origin::Folder { .. }) {
                 crate::drive_import::recordings_in(app, file)
                     .await
@@ -1922,6 +1948,19 @@ fn short_ids(ids: &[String]) -> String {
     out
 }
 
+/// Notes every script's Drive recordings the cloud has by now (`streamed::note_drive`): how many.
+pub async fn note_drive(app: &Arc<App>, data: &Path, asked: &mut HashMap<PathBuf, u64>) -> usize {
+    let listed = {
+        let data = data.to_path_buf();
+        tokio::task::spawn_blocking(move || store::ids(&data)).await
+    };
+    let mut noted = 0;
+    for id in listed.unwrap_or_default() {
+        noted += super::streamed::note_drive(app, data, &id, asked).await;
+    }
+    noted
+}
+
 /// Leaves the idle scripts' footage to the cloud as room runs short, a couple of minutes after Edit starts and then
 /// every ten, for as long as Edit runs.
 pub fn start(app: &Arc<App>) {
@@ -1929,6 +1968,7 @@ pub fn start(app: &Arc<App>) {
     tokio::spawn(async move {
         let mut said: HashMap<String, String> = HashMap::new();
         let mut told = 0;
+        let mut asked: HashMap<PathBuf, u64> = HashMap::new();
         tokio::time::sleep(FIRST).await;
         loop {
             let Some(app) = weak.upgrade() else {
@@ -1937,6 +1977,7 @@ pub fn start(app: &Arc<App>) {
             let data = store::data_dir(app.store.home());
             let projects = app.store.home().join("projects");
             let cache = app.store.cache_dir();
+            note_drive(&app, &data, &mut asked).await;
             let work = {
                 let app = Arc::clone(&app);
                 let mut kept = std::mem::take(&mut said);

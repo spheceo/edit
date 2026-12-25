@@ -4,6 +4,10 @@
 //! script's sync, recordings and room rounds leave alone), uploaded, and kept while there's room. One the cloud has
 //! already is read from there and never downloaded again. `edit-shared.json` says what's in the cloud
 //! (`[{source, key, file}]`), so the handoff shares the words and never uploads the footage again.
+//!
+//! A Drive recording goes up beside its import (cloud_media's drive_copy.rs), so it's noted there once the cloud has it
+//! whole (`note_drive`, asked by storage.rs's rounds). Until Dec 25 it never was: a script made from Drive videos kept
+//! every one on the computer that imported it for good, as the only copy (31 GB for one script).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -261,6 +265,191 @@ pub(super) fn settle_pending(app: &Arc<App>) {
     });
 }
 
+/// How long a Drive recording the cloud didn't have yet waits to be asked about again.
+const ASK_AGAIN_MS: u64 = 60 * 60_000;
+
+/// A Drive file the script in `dir` was imported from whole: its copy here, and its source in Edit's originals.
+#[derive(Debug, PartialEq)]
+struct FromDrive {
+    file: String,
+    source: String,
+    size: u64,
+}
+
+/// The Drive recordings `dir` keeps that `edit-shared.json` doesn't name (blocking): a compilation's by its link
+/// (`compilation/NN.mp4`), a case's by the list its import kept (`drive/NN.ext`).
+fn unnoted(dir: &Path) -> Vec<FromDrive> {
+    let read = |name: &str| -> Value {
+        std::fs::read(dir.join(name))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    };
+    let list = |value: &Value, field: &str| -> Vec<Value> {
+        value
+            .get(field)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let videos = list(&read("compilation/videos.json"), "videos");
+    let recordings = list(&read("drive/manifest.json"), "recordings");
+    let compiled =
+        videos.iter().enumerate().filter_map(|(at, video)| {
+            match super::imports::drive_of(store::text(video, "url")) {
+                Ok((false, id)) => Some((format!("compilation/{at:02}.mp4"), id)),
+                _ => None,
+            }
+        });
+    let case = recordings.iter().enumerate().map(|(at, one)| {
+        let extension = super::imports::extension(store::text(one, "name"));
+        (
+            format!("drive/{at:02}.{extension}"),
+            store::text(one, "id").to_owned(),
+        )
+    });
+    let mut kept = entries(dir);
+    let mut out = Vec::new();
+    for (file, id) in compiled.chain(case).filter(|(_, id)| !id.is_empty()) {
+        let source = format!("drive:{id}");
+        // One copy of a source is noted: a second of the same video stays.
+        if kept.iter().any(|row| {
+            store::text(row, "file") == file
+                || (store::text(row, "source") == source && !store::text(row, "file").is_empty())
+        }) {
+            continue;
+        }
+        let Some(size) = whole_size(&dir.join(&file)) else {
+            continue;
+        };
+        kept.push(json!({"source": source, "file": file}));
+        out.push(FromDrive { file, source, size });
+    }
+    out
+}
+
+/// A plain file's size, when it has any.
+fn whole_size(path: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() > 0)
+        .map(|meta| meta.len())
+}
+
+/// Notes the Drive recordings of script `id` that Edit's originals have whole, so its copies here may be left to the
+/// cloud as any other footage: how many. Only one at its own Drive key, registered as ready, and as large there as here;
+/// `asked` is when each was last asked about.
+pub async fn note_drive(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    asked: &mut std::collections::HashMap<PathBuf, u64>,
+) -> usize {
+    if !app.cloud.enabled() {
+        return 0;
+    }
+    let now = crate::files::now_ms();
+    let found = {
+        let (app, data, id) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let dir = store::script_dir(&data, &id).ok()?;
+            if !settled(&app, &data, &id, &dir) {
+                return None;
+            }
+            let found: Vec<FromDrive> = unnoted(&dir)
+                .into_iter()
+                // The script's own recording, which its sync keeps at the script's own keys.
+                .filter(|one| app.script.sync.file_key(&data, &id, &one.file).is_none())
+                .collect();
+            (!found.is_empty()).then_some((dir, found))
+        })
+        .await
+    };
+    let Ok(Some((dir, mut found))) = found else {
+        return 0;
+    };
+    found.retain(|one| {
+        asked
+            .get(&dir.join(&one.file))
+            .is_none_or(|at| now.saturating_sub(*at) >= ASK_AGAIN_MS)
+    });
+    if found.is_empty() {
+        return 0;
+    }
+    let sources: Vec<String> = found.iter().map(|one| one.source.clone()).collect();
+    // Unreachable is no answer: asked again next round.
+    let Ok(records) = crate::cloud_media::list_records(app, &sources).await else {
+        return 0;
+    };
+    let mut noted = 0;
+    for one in found {
+        let path = dir.join(&one.file);
+        let key = records
+            .iter()
+            .find(|record| record.source == one.source && [0, one.size].contains(&record.bytes()))
+            .and_then(|record| crate::cloud_media::ready_original(Some(record)))
+            .filter(|key| {
+                one.source
+                    .strip_prefix("drive:")
+                    .is_some_and(|file| crate::cloud_media::drive_copy::matching(file, key))
+            });
+        if let Some(key) = key {
+            let Ok(head) = app.cloud.head(&key).await else {
+                continue;
+            };
+            if head.is_some_and(|head| head.size == one.size) {
+                let (worker, data, id, dir) = (
+                    Arc::clone(app),
+                    data.to_path_buf(),
+                    id.to_owned(),
+                    dir.clone(),
+                );
+                let kept = tokio::task::spawn_blocking(move || {
+                    // Still the script as it was read, and the same file.
+                    let same = settled(&worker, &data, &id, &dir) && unnoted(&dir).contains(&one);
+                    if same {
+                        keep_shared(&dir, Some(&dir.join(&one.file)), &one.source, &key);
+                    }
+                    same
+                })
+                .await;
+                noted += usize::from(kept.unwrap_or(false));
+                continue;
+            }
+        }
+        asked.insert(path, now);
+    }
+    if noted > 0 {
+        diag::info(
+            "script",
+            &format!(
+                "{}: {noted} Drive recording{} noted as in the cloud",
+                super::cloud::named(id, ""),
+                if noted == 1 { " is" } else { "s are" }
+            ),
+        );
+    }
+    noted
+}
+
+/// A finished script nothing works on, that this computer may change and an archive didn't take.
+fn settled(app: &App, data: &Path, id: &str, dir: &Path) -> bool {
+    let ready = app
+        .script
+        .lists
+        .row_of(dir)
+        .or_else(|| store::read(dir).ok())
+        .is_some_and(|row| store::text(&row, "status") == "ready");
+    ready
+        && !app.script.working(id)
+        && !super::archive::archived(data, id)
+        && app
+            .script
+            .locks
+            .may_write(id, &app.cloud_projects.timing())
+            .is_ok()
+}
+
 /// Where a recording's original is in the cloud, and an address FFmpeg reads it from.
 #[derive(Clone, Debug)]
 pub struct InCloud {
@@ -444,6 +633,63 @@ mod tests {
             "edit/originals/youtube/abc/T [abc].mp4"
         );
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn drive_recordings_not_noted_yet_are_found_once_each() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let link = |id: &str| json!({"url": format!("https://drive.google.com/file/d/{id}/view")});
+    let write = |name: &str, bytes: &str| {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let (one, two, three) = (
+        "1aaaaaaaaaaaaaaaa",
+        "1bbbbbbbbbbbbbbbb",
+        "1cccccccccccccccc",
+    );
+    write(
+        "compilation/videos.json",
+        &json!({"videos": [
+            link(one),
+            {"url": "https://youtu.be/dQw4w9WgXcQ"},
+            {"url": format!("https://drive.google.com/drive/folders/{two}")},
+            link(one),
+            link(two),
+            link(three),
+        ]})
+        .to_string(),
+    );
+    for at in [0, 1, 2, 3, 5] {
+        write(&format!("compilation/{at:02}.mp4"), "video");
+    }
+    write(
+        "drive/manifest.json",
+        &json!({"recordings": [{"id": two, "name": "A.MOV"}]}).to_string(),
+    );
+    write("drive/00.mov", "case");
+    keep_shared(
+        dir,
+        Some(&dir.join("compilation/05.mp4")),
+        &format!("drive:{three}"),
+        "edit/originals/drive/x/x.mp4",
+    );
+    // Not a YouTube video, a folder, the same video twice, one that isn't here, or one that's noted.
+    let found = |file: &str, id: &str, size| FromDrive {
+        file: file.to_owned(),
+        source: format!("drive:{id}"),
+        size,
+    };
+    assert_eq!(
+        unnoted(dir),
+        [
+            found("compilation/00.mp4", one, 5),
+            found("drive/00.mov", two, 4)
+        ]
+    );
 }
 
 #[test]

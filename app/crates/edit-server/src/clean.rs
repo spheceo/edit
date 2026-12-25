@@ -1683,6 +1683,64 @@ pub struct DetectSummary {
     pub last_stats: Option<Value>,
 }
 
+/// One showing of something a clean was to remove: where (shares of the picture) and when (source seconds).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Looked {
+    pub name: String,
+    pub area: [f64; 4],
+    pub from: f64,
+    pub to: f64,
+}
+
+/// What `project`'s clean of `media` (an original) was to remove: each thing found and not kept, showing by showing,
+/// and each box drawn by hand. Its results are read against these (mcp/tools/results.rs).
+pub fn looked_for(app: &App, project: &str, media: &Media) -> Vec<Looked> {
+    let Some(state) = read_state(app, &state_path_of(app, media)) else {
+        return Vec::new();
+    };
+    let Some(settings) = state.settings(project) else {
+        return Vec::new();
+    };
+    let (only, keep) = (strings(settings, "only"), strings(settings, "keep"));
+    let named = |one: &Det, list: &[String]| list.iter().any(|name| selector_matches(one, name));
+    let mut out = Vec::new();
+    for one in dets(&state.detections) {
+        let [wide, high] = one.frame;
+        if named(&one, &keep)
+            || !(only.is_empty() || named(&one, &only))
+            || wide <= 0.0
+            || high <= 0.0
+        {
+            continue;
+        }
+        let said = if one.text.is_empty() {
+            &one.kind
+        } else {
+            &one.text
+        };
+        for span in &one.spans {
+            let [a, b, c, d] = span.bbox;
+            out.push(Looked {
+                name: format!("{} \"{said}\"", one.id),
+                area: [a / wide, b / high, c / wide, d / high],
+                from: span.start,
+                to: span.end,
+            });
+        }
+    }
+    for (at, guide) in arr(settings, "guides").iter().enumerate() {
+        if let Ok(guide) = engine::overlays::Guide::deserialize(guide) {
+            out.push(Looked {
+                name: format!("your guide {}", at + 1),
+                area: guide.bounds,
+                from: guide.start,
+                to: guide.end,
+            });
+        }
+    }
+    out
+}
+
 /// Detects overlays in the project's footage (blocking), under a job row of its own (`clean:<project>:detect`, #98).
 pub fn detect_project_media(
     app: &App,

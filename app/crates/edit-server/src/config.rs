@@ -118,9 +118,26 @@ pub fn mark_running(home: &Path, port: u16, token: &str) {
     }
 }
 
-/// This run quit: not a stop to report next time.
-pub fn mark_quit(home: &Path) {
-    let _ = std::fs::remove_file(home.join("logs").join("running.json"));
+/// This run quit: not a stop to report next time, and `why` is there for the next run to say (`take_last_stop`).
+pub fn mark_quit(home: &Path, why: &str) {
+    let logs = home.join("logs");
+    let _ = write_atomic(&logs.join("stopped-for"), why.as_bytes());
+    let _ = std::fs::remove_file(logs.join("running.json"));
+}
+
+/// Why the last run ended: what it said as it quit, else that it never did (its mark `running.json` is still there, so
+/// this is read before this run's own). `None` when there was no last run.
+pub fn take_last_stop(home: &Path) -> Option<String> {
+    let logs = home.join("logs");
+    let said = std::fs::read_to_string(logs.join("stopped-for")).ok();
+    let _ = std::fs::remove_file(logs.join("stopped-for"));
+    if logs.join("running.json").exists() {
+        return Some(
+            "Edit stopped without quitting: it crashed, was killed, or this computer went off"
+                .to_owned(),
+        );
+    }
+    said.filter(|why| !why.is_empty())
 }
 
 #[cfg(unix)]

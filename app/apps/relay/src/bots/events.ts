@@ -1,6 +1,7 @@
 // What a person's bots are told of: something finished, needs an answer, went wrong for good, was given feedback, or
 // its computer went offline in the middle of it. Never something Edit is trying again by itself: a bot that asks how
-// it's going is told that (get_status).
+// it's going is told that (get_status). "finished" is never said of work whose agent is still at it: a version shared in
+// the middle is "shared". "stalled" is something that runs and gets nowhere (the server's stalls.rs).
 //
 // A computer says what happened (`POST /v1/bots/events`, the server's bots.rs) to its person's `BotEvents` object,
 // which keeps the last of them (`KEEP`, a week), so a bot that can't be woken catches up by asking, and tells the bots
@@ -13,7 +14,8 @@
 //    may not read its own key (Grok Bot has it only as a shell variable, or as something its browser fills in, #221) is
 //    given an address to hand it to (`askForKey`): one use, an hour, a POST from its shell or a page with one field.
 //
-// A bot hears of its own work (what it started or messaged) unless it asks for everything. Before anything is sent the
+// A bot hears of its own work (what it started or messaged) unless it asks for everything, and of every kind of work
+// unless it names some (`kinds`). Before anything is sent the
 // accounts site is asked whether the bot is still connected; one that isn't loses everything kept for it here.
 
 import { issuer } from "../auth";
@@ -21,6 +23,7 @@ import type { D1 } from "../db/d1";
 import type { DevicesEnv, Listed } from "../devices";
 import { isObject, json } from "../http";
 import type { Ctx } from "./computers";
+import type { Kind } from "./work";
 
 interface Namespace {
   idFromName(name: string): unknown;
@@ -52,8 +55,10 @@ const EXHAUSTED = -32025;
 const UNSUPPORTED = -32026;
 const CALLBACK = -32027;
 
-export const WHATS = ["finished", "needs_answer", "failed", "feedback", "offline"] as const;
+export const WHATS = ["finished", "shared", "needs_answer", "stalled", "failed", "feedback", "offline"] as const;
 type What = (typeof WHATS)[number];
+/** The kinds of work, as they start its name (`thumbnail:…`). */
+export const KINDS = ["edit", "script", "idea", "thumbnail"] as const satisfies readonly Kind[];
 const NAME = "work.updated";
 const WORK = /^(?:edit|script|idea|thumbnail):[A-Za-z0-9_-]{3,80}$/u;
 
@@ -62,7 +67,7 @@ export const EVENTS = [
   {
     name: NAME,
     title: "Work in Edit updated",
-    description: "Something in Edit finished, needs an answer, failed for good, got feedback, or its computer went offline mid-work. Not sent for problems Edit is retrying by itself.",
+    description: "Something in Edit finished, was shared for review while its agent works on, needs an answer, stalled (running, but no further for a while), failed for good, got feedback, or its computer went offline mid-work. Not sent for problems Edit is retrying by itself.",
     delivery: ["webhook", "poll"],
     inputSchema: {
       type: "object",
@@ -70,6 +75,7 @@ export const EVENTS = [
         work: { type: "string", description: "Only this piece of work, like edit:p123. Leave out for all of it." },
         which: { type: "string", enum: ["mine", "all"], default: "mine", description: "mine: work this bot started or messaged. all: everything of the person's in Edit." },
         what: { type: "array", items: { type: "string", enum: [...WHATS] }, description: "Only these. Leave out for all." },
+        kinds: { type: "array", items: { type: "string", enum: [...KINDS] }, description: "Only these kinds of work, like [\"edit\", \"script\"]. Leave out for all." },
       },
       additionalProperties: false,
     },
@@ -82,6 +88,8 @@ export const EVENTS = [
         computer: { type: "string" },
         link: { type: "string" },
         review_link: { type: "string", description: "When an edit was shared for review, or its full-quality file landed there: the link to send people." },
+        agent_working: { type: "boolean", description: "Whether its agent is still at it. While true, what was shared may not be the last of it." },
+        rev: { type: "integer", description: "The edit's revision when this happened: it grows with every change to the edit." },
         full_quality: { type: "boolean", description: "With review_link: whether the full-quality video can be downloaded there yet. A share comes first with false; another event says true once the file is up." },
       },
       required: ["what", "work", "text"],
@@ -94,18 +102,23 @@ interface Filter {
   work: string | null;
   which: "mine" | "all";
   what: What[];
+  /** Left out when it's every kind: a subscription is found again by its filter, and those from before had none. */
+  kinds?: Kind[];
 }
 
 function filterOf(value: unknown): Filter {
   const given = isObject(value) ? value : {};
-  for (const key of Object.keys(given)) if (!["work", "which", "what"].includes(key)) throw new EventError(INVALID, `${NAME} takes no ${key}.`);
+  for (const key of Object.keys(given)) if (!["work", "which", "what", "kinds"].includes(key)) throw new EventError(INVALID, `${NAME} takes no ${key}.`);
   const work = given.work ?? null;
   if (work !== null && (typeof work !== "string" || !WORK.test(work))) throw new EventError(INVALID, "work is a piece of work in Edit, like edit:p123.");
   const which = given.which ?? "mine";
   if (which !== "mine" && which !== "all") throw new EventError(INVALID, "which is mine or all.");
   const what = given.what ?? [];
   if (!Array.isArray(what) || !what.every((one): one is What => (WHATS as readonly unknown[]).includes(one))) throw new EventError(INVALID, `what is a list of: ${WHATS.join(", ")}.`);
-  return { work, which, what: WHATS.filter((one) => what.includes(one)) };
+  const kinds = given.kinds ?? [];
+  if (!Array.isArray(kinds) || !kinds.every((one): one is Kind => (KINDS as readonly unknown[]).includes(one))) throw new EventError(INVALID, `kinds is a list of: ${KINDS.join(", ")}.`);
+  const some = KINDS.filter((one) => kinds.includes(one));
+  return { work, which, what: WHATS.filter((one) => what.includes(one)), ...(some.length === 0 || some.length === KINDS.length ? {} : { kinds: some }) };
 }
 
 /** An address of the bot's: https on a public name. Edit's own, a bare IP or this network's never. */
@@ -173,6 +186,9 @@ interface Kept {
   review?: string;
   /** Whether that link has its full-quality file. */
   full?: boolean;
+  /** Whether its agent was still at it, and the edit's revision then. */
+  working?: boolean;
+  rev?: number;
 }
 
 interface Hook {
@@ -301,7 +317,7 @@ export class BotEvents {
     if (op === "unsubscribe") return this.unsubscribe(connection, given);
     if (op === "hook") return this.hook(connection, given);
     if (op === "latest") return this.newest();
-    if (op === "hooks") return { hooks: (await this.hooks(connection)).filter((one) => one.kind === "bearer").map((one) => ({ url: one.url, which: one.filter.which, what: one.filter.what.length === 0 ? [...WHATS] : one.filter.what, last_sent: one.lastAt === null ? null : new Date(one.lastAt).toISOString(), last_error: one.lastError })) };
+    if (op === "hooks") return { hooks: (await this.hooks(connection)).filter((one) => one.kind === "bearer").map((one) => ({ url: one.url, which: one.filter.which, what: one.filter.what.length === 0 ? [...WHATS] : one.filter.what, kinds: one.filter.kinds ?? [...KINDS], last_sent: one.lastAt === null ? null : new Date(one.lastAt).toISOString(), last_error: one.lastError })) };
     if (op === "reporting") return this.reporting();
     if (op === "ticket_open") {
       const until = this.now() + TICKET_MS;
@@ -354,12 +370,13 @@ export class BotEvents {
     const events = await this.events();
     if (events.some((one) => one.id === given.id)) return {};
     const seq = (await this.latest()) + 1;
-    const kept: Kept = { seq, id: given.id, what: given.what, work: given.work, text: given.text, at: given.at, machine: given.machine, computer: given.computer, ...(given.review === undefined ? {} : { review: given.review }), ...(given.full === undefined ? {} : { full: given.full }) };
+    const kept: Kept = { seq, id: given.id, what: given.what, work: given.work, text: given.text, at: given.at, machine: given.machine, computer: given.computer, ...(given.review === undefined ? {} : { review: given.review }), ...(given.full === undefined ? {} : { full: given.full }), ...(given.working === undefined ? {} : { working: given.working }), ...(given.rev === undefined ? {} : { rev: given.rev }) };
     await storage.put("seq", seq);
     await storage.put(eventKey(seq), kept);
     const old = events.filter((one, at) => at < events.length + 1 - KEEP || one.at < this.now() - KEEP_MS);
     for (const one of old) await storage.delete(eventKey(one.seq));
-    if (kept.what !== "feedback" && kept.what !== "offline") await storage.delete(`open:${kept.work}`);
+    // Heard of, and no longer going: its computer going offline is nothing to say then.
+    if (["finished", "needs_answer", "failed"].includes(kept.what)) await storage.delete(`open:${kept.work}`);
     for (const hook of await this.hooks()) if (await this.wants(hook.connection, hook.filter, kept)) await this.queue(hook, seq);
     for (const heard of this.waiting) heard();
     await this.wake();
@@ -369,6 +386,7 @@ export class BotEvents {
   private async wants(connection: string, filter: Filter, event: Kept): Promise<boolean> {
     if (filter.work !== null && filter.work !== event.work) return false;
     if (filter.what.length > 0 && !filter.what.includes(event.what)) return false;
+    if (filter.kinds !== undefined && !filter.kinds.some((kind) => event.work.startsWith(`${kind}:`))) return false;
     return filter.which === "all" || filter.work !== null || (await this.state.storage.get<Record<string, number>>(`mine:${connection}`))?.[event.work] !== undefined;
   }
 
@@ -402,7 +420,7 @@ export class BotEvents {
       eventId: event.id,
       name: NAME,
       timestamp: new Date(event.at).toISOString(),
-      data: { what: event.what, work: event.work, text: event.text, computer: event.computer, link: `https://edit.spheceo.com/${page}/${id}?machine=${event.machine}`, ...(event.review === undefined ? {} : { review_link: event.review }), ...(event.full === undefined ? {} : { full_quality: event.full }) },
+      data: { what: event.what, work: event.work, text: event.text, computer: event.computer, link: `https://edit.spheceo.com/${page}/${id}?machine=${event.machine}`, ...(event.review === undefined ? {} : { review_link: event.review }), ...(event.full === undefined ? {} : { full_quality: event.full }), ...(event.working === undefined ? {} : { agent_working: event.working }), ...(event.rev === undefined ? {} : { rev: event.rev }) },
     };
   }
 
@@ -838,7 +856,7 @@ export async function tellBots(request: Request, env: BotsEnv, sub: string): Pro
   if (id === "" || !/^[\w-]{8,64}$/u.test(machine) || !(WHATS as readonly unknown[]).includes(given.what)) return json(400, { error: "id, machine and what are required" });
   const at = typeof given.at === "number" && given.at > 0 && given.at <= Date.now() + HOUR ? given.at : Date.now();
   const review = line(given.review_link, 500);
-  await askEvents(env, sub, "tell", { id, what: given.what, work, text: line(given.text, 2_000), at, machine, computer, ...(review.startsWith("https://") ? { review } : {}), ...(typeof given.full_quality === "boolean" ? { full: given.full_quality } : {}) });
+  await askEvents(env, sub, "tell", { id, what: given.what, work, text: line(given.text, 2_000), at, machine, computer, ...(review.startsWith("https://") ? { review } : {}), ...(typeof given.full_quality === "boolean" ? { full: given.full_quality } : {}), ...(typeof given.agent_working === "boolean" ? { working: given.agent_working } : {}), ...(typeof given.rev === "number" && Number.isSafeInteger(given.rev) ? { rev: given.rev } : {}) });
   return json(200, {});
 }
 

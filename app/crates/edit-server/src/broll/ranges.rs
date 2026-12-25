@@ -104,9 +104,62 @@ async fn download(
         }
         let runtime = crate::youtube_auth::runtime_args();
         args.extend(runtime.iter().map(String::as_str));
-        run(app, &args, id).await?;
+        from_youtube(app, id, &args).await?;
     }
     Ok(())
+}
+
+/// The longest a range waits here for YouTube to let up: past it the agent does the rest of the edit meanwhile.
+const LET_UP: Duration = Duration::from_secs(3 * 60);
+
+/// One section of a video from YouTube. Turned away, it asks again after a moment, then a minute, then two (#244: a
+/// whole batch was given up on the first refusal); when YouTube won't let up that soon, it says when to ask again. A
+/// video that can't be had says why, and what would get it. As footage's downloads, Chrome's sign-in is the last way in.
+async fn from_youtube(app: &App, id: &str, args: &[&str]) -> Result<(), String> {
+    use crate::ideas::youtube;
+    let mut given: Vec<String> = ["--no-warnings", "--socket-timeout", "20"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    given.extend(args.iter().map(|arg| (*arg).to_owned()));
+    let mut retry = youtube::Retry::new();
+    let began = std::time::Instant::now();
+    loop {
+        let refused =
+            match youtube::ask_signed_in_last(app, id, &given, |asked| asked.code == 0, None).await
+            {
+                Ok(_) => return Ok(()),
+                Err(refused) => refused,
+            };
+        if !refused.retryable() {
+            return Err(youtube::with_way_in(app.store.home(), refused.message).await);
+        }
+        let left = youtube::cooldown_left();
+        // Through the proxy it's soon asked from other addresses, over and over: for as long as a round may wait in all.
+        let proxied = !youtube::proxy_url(app).await.is_empty();
+        let over = proxied && began.elapsed() > LET_UP;
+        let wait = retry.next(left, proxied).map(Duration::from_millis);
+        let Some(wait) = wait.filter(|wait| *wait <= LET_UP && !over) else {
+            let at = left.max(Duration::from_secs(10 * 60));
+            return Err(later(crate::files::now_ms() + at.as_millis() as u64));
+        };
+        crate::diag::warn(
+            "youtube",
+            &format!(
+                "{id}: a B-roll range was refused; asking again in {} s",
+                wait.as_secs()
+            ),
+        );
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// What a range YouTube won't give now says.
+fn later(at: u64) -> String {
+    format!(
+        "YouTube is turning downloads away for now, which passes: go on with the rest of the edit and ask for this range again after {}",
+        crate::ideas::youtube::retry_at(at)
+    )
 }
 
 async fn one(
@@ -283,5 +336,16 @@ mod tests {
         assert!(ranges
             .iter()
             .all(|(a, b)| cuts.iter().any(|(x, y)| x <= a && y >= b)));
+    }
+    #[test]
+    fn a_range_refused_for_now_says_when_to_ask_again_and_not_to_wait_for_it() {
+        let said = later(crate::files::now_ms());
+        assert!(said.contains("go on with the rest"), "{said}");
+        // Never read as something only a person can put right.
+        assert_eq!(
+            crate::failure::surely_words(&said),
+            None,
+            "an ordinary passing refusal"
+        );
     }
 }

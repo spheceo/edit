@@ -31,7 +31,7 @@ use edit_core::ScriptBlock;
 use edit_server::cloud::SCRIPT_KEYS;
 use edit_server::script::docs::{KIND_PROPERTY, SCRIPT_PROPERTY};
 use edit_server::script::locks::{State as LockState, LOCK_PREFIX};
-use edit_server::script::{cloud as script_cloud, speech, streamed};
+use edit_server::script::{cloud as script_cloud, speech, storage, streamed};
 use serde_json::{json, Value};
 
 /// What a test waits for at most.
@@ -1920,6 +1920,82 @@ async fn a_youtube_original_goes_to_r2_once_and_is_read_from_there_after() {
         wrong.err().as_deref(),
         Some("https://example.com/v.mp4 isn't a YouTube video link.")
     );
+}
+
+/// Dec 24: a script made from 21 Drive videos kept all 31 GB of them on a full Mac as "only on this computer", though
+/// each had gone to Edit's originals beside its import: nothing had noted it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drive_recordings_the_cloud_has_leave_the_computer_and_come_back() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let (app, data) = (&client.app, data_of(&client));
+    let ids = ["1driveAAAAAAAAAA", "1driveBBBBBBBBBB", "1driveCCCCCCCCCC"];
+    let bytes: Vec<u8> = (0..90_000_u32).map(|at| (at % 251) as u8).collect();
+    let mut script = bun_script(SCRIPT, "Case");
+    script["sourceKind"] = json!("compilation");
+    let dir = put_script(&client, &script);
+    std::fs::create_dir_all(dir.join("compilation")).unwrap();
+    let videos: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({ "url": format!("https://drive.google.com/file/d/{id}/view"), "title": id }))
+        .collect();
+    std::fs::write(
+        dir.join("compilation/videos.json"),
+        json!({ "videos": videos, "skipped": [] }).to_string(),
+    )
+    .unwrap();
+    let file = |at: usize| dir.join(format!("compilation/{at:02}.mp4"));
+    let key = |at: usize| format!("edit/originals/drive/{0}/{0}.mp4", ids[at]);
+    for at in 0..3 {
+        std::fs::write(file(at), &bytes).unwrap();
+    }
+    {
+        // The first is there whole; the second is another version of it; the third is still going up.
+        let mut world = world.lock().unwrap();
+        world.objects.insert(key(0), bytes.clone());
+        world.objects.insert(key(1), bytes[1..].to_vec());
+        for (at, ready) in [(0, true), (1, true), (2, false)] {
+            let source = format!("drive:{}", ids[at]);
+            world.media.insert(
+                source.clone(),
+                json!({ "source": source, "name": "v.mp4", "originalKey": key(at), "originalReady": ready, "size": bytes.len() }),
+            );
+        }
+    }
+    start_sync(&client);
+    until("the script is in the cloud", || {
+        app.script.sync.rev_of(&data, SCRIPT).is_some()
+    })
+    .await;
+    let kept = storage::clean_one(app, &data, SCRIPT).unwrap();
+    assert_eq!(kept.files, 0, "{:?}", kept.kept);
+
+    let mut asked = HashMap::new();
+    assert_eq!(storage::note_drive(app, &data, &mut asked).await, 1);
+    assert_eq!(
+        read_json(&dir.join("edit-shared.json")),
+        json!([{ "source": format!("drive:{}", ids[0]), "key": key(0), "file": "compilation/00.mp4" }])
+    );
+    let cleaned = storage::clean_one(app, &data, SCRIPT).unwrap();
+    assert_eq!((cleaned.files, cleaned.bytes), (1, bytes.len() as u64));
+    assert!(!file(0).exists() && file(1).exists() && file(2).exists());
+
+    // The third lands. It isn't asked about again at once, and is once it has waited.
+    {
+        let mut world = world.lock().unwrap();
+        world.objects.insert(key(2), bytes.clone());
+        world.media.get_mut(&format!("drive:{}", ids[2])).unwrap()["originalReady"] = json!(true);
+    }
+    assert_eq!(storage::note_drive(app, &data, &mut asked).await, 0);
+    asked.clear();
+    assert_eq!(storage::note_drive(app, &data, &mut asked).await, 1);
+
+    // What's needed again comes from Edit's originals, not Drive.
+    let missing = storage::recordings(app, &data, SCRIPT, None).await.unwrap();
+    assert_eq!(missing, Vec::<String>::new());
+    assert_eq!(std::fs::read(file(0)).unwrap(), bytes);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

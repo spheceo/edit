@@ -266,6 +266,36 @@ impl Pixels {
     }
 }
 
+/// A guide is looked for this long either side of the time it was given (s): one pointed at frame by frame missed the
+/// mark's first and last frames, which flashed (#236). What isn't its mark there stays, as inside it: each frame is
+/// checked for the lettering itself. A caption's own line is followed past its guide instead (overlays/captions.rs
+/// `PAST_GUIDE`).
+const GUIDE_EDGE: f64 = 0.4;
+
+/// `guide` with its edges, up to the next guide of its kind over the same place.
+fn with_edges(guide: &Guide, all: &[Guide]) -> Guide {
+    let mut out = guide.clone();
+    if guide.kind != Target::Logo {
+        return out;
+    }
+    out.start = (guide.start - GUIDE_EDGE).max(0.);
+    out.end = guide.end + GUIDE_EDGE;
+    let meets = |other: &&Guide| {
+        let ([l, t, r, b], [x, y, u, v]) = (guide.bounds, other.bounds);
+        other.kind == guide.kind && l < u && x < r && t < v && y < b
+    };
+    for other in all.iter().filter(meets) {
+        if other.end <= guide.start {
+            out.start = out.start.max(other.end);
+        }
+        // Where two edges would cross, the later one has it.
+        if other.start >= guide.end {
+            out.end = out.end.min((other.start - GUIDE_EDGE).max(guide.end));
+        }
+    }
+    out
+}
+
 /// Bind the clipped guide list to its source IDs, independent of the order
 /// the detector found the lettering in. Old '=subs' boxes are searches too.
 pub struct Searches {
@@ -291,7 +321,7 @@ impl Searches {
             }
         };
         for (index, g) in options.guides.iter().enumerate() {
-            add(g.clone(), Owner::Guide(index));
+            add(with_edges(g, &options.guides), Owner::Guide(index));
         }
         for (index, d) in selected
             .iter()
@@ -329,9 +359,9 @@ impl Searches {
                 };
                 let place = g.bounds.map(f64::to_bits);
                 let (start, end) = (g.start.to_bits(), g.end.to_bits());
-                // Until #224 a guide left a shadow, and all of the header: a chunk made then isn't
-                // this one. Without guides nothing changed, so CHUNK_VERSION stays.
-                format!("{:?}+shadow/{owner}:{place:?}@{start}-{end}", g.kind)
+                // Until #224 a guide left a shadow, and all of the header; until #236 its first and last
+                // frames, and the mark beside it: a chunk made then isn't this one. Without guides nothing changed, so CHUNK_VERSION stays.
+                format!("{:?}+edges/{owner}:{place:?}@{start}-{end}", g.kind)
             })
             .collect::<Vec<_>>()
             .join(";")
@@ -688,5 +718,33 @@ impl<'a> Repair<'a> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_guide_looks_a_little_either_side_of_its_time_but_never_into_the_next_one() {
+        let guide = |bounds: [f64; 4], start: f64, end: f64| Guide {
+            kind: Target::Logo,
+            bounds,
+            start,
+            end,
+        };
+        let here = [0.1, 0.1, 0.3, 0.2];
+        let all = [
+            guide(here, 0.1, 5.),
+            guide(here, 5., 8.),
+            guide(here, 8.6, 10.),
+            guide([0.6, 0.6, 0.8, 0.7], 5.1, 6.),
+        ];
+        let spans = all
+            .iter()
+            .map(|one| with_edges(one, &all))
+            .map(|one| [one.start, one.end].map(|t| (t * 10.).round() / 10.))
+            .collect::<Vec<_>>();
+        assert_eq!(spans, [[0., 5.], [5., 8.2], [8.2, 10.4], [4.7, 6.4]]);
     }
 }

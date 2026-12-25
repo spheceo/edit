@@ -14,13 +14,19 @@
 //! One map session is shared by every map this Edit opens: Google bills a
 //! root tileset request, which starts a session good for three hours, so the
 //! root's answer is held in memory (never on disk) and handed to every map
-//! for two hours. Every file here is read and written off the async workers.
+//! for two hours.
+//!
+//! Google counts tiles a minute, for everybody's Edits together, and refuses what's over (#243). So the ones that aren't
+//! kept are asked for a little apart (`SPACED`), further apart for a while after a refusal, and one refused so waits
+//! with every other until the minute is over (`QUOTA_WAIT`), then is asked again: its map waits with it (`held`, which
+//! the page asks after) and draws on. Past `QUOTA_PATIENCE` the refusal goes to the page, its render fails with what it
+//! has drawn kept, and the next in line has its place until it's tried again. Every file here is read and written off the async workers.
 //! The route itself is the map effect's (S6c); these are its helpers.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -44,6 +50,65 @@ const ROOT: &str = "/v1/3dtiles/root.json";
 pub const SHARED_SESSION_MS: u64 = 2 * 60 * 60_000;
 /// Free space a kept tile must leave on its disk (storage.ts `cacheFloor`).
 const CACHE_FLOOR_BYTES: u64 = 15_000_000_000;
+
+/// Tiles asked of Google are this far apart: 6,000 a minute, where one map opening asked for them all at once.
+const SPACED: Duration = Duration::from_millis(10);
+/// And this far for `CAREFUL` after Google said they were too many.
+const SPACED_CAREFUL: Duration = Duration::from_millis(40);
+const CAREFUL: Duration = Duration::from_secs(10 * 60);
+/// How long every tile waits once Google says the minute's are used up, and the longest one waits so in all: under what
+/// a map's frame is given (render.rs `MAP_FRAME`).
+const QUOTA_WAIT: Duration = Duration::from_secs(20);
+const QUOTA_PATIENCE: Duration = Duration::from_secs(100);
+
+/// When the next tile may be asked of Google.
+#[derive(Default)]
+struct Pace {
+    next: Option<Instant>,
+    /// No tile is asked for until then.
+    held: Option<Instant>,
+    refused: Option<Instant>,
+}
+
+impl Pace {
+    /// How long from `now` this tile waits for its turn. It's asked again after the wait when others were refused in it.
+    fn turn(&mut self, now: Instant) -> Duration {
+        let careful = self.refused.is_some_and(|at| now < at + CAREFUL);
+        let from = [Some(now), self.next, self.held]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(now);
+        self.next = Some(from + if careful { SPACED_CAREFUL } else { SPACED });
+        from - now
+    }
+
+    fn refused(&mut self, now: Instant) {
+        self.refused = Some(now);
+        if self.held.is_none_or(|until| until <= now) {
+            self.held = Some(now + QUOTA_WAIT);
+            // The turns given out before belong to the hold: they start again from its end.
+            self.next = None;
+        }
+    }
+
+    fn held(&self, now: Instant) -> Option<Duration> {
+        self.held
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
+}
+
+/// Whether Google says a minute's tiles are used up: not the relay's own refusal, nor a day's allowance.
+fn over_the_minute(got: &Fetched) -> bool {
+    if got.status != 429 {
+        return false;
+    }
+    let said = String::from_utf8_lossy(&got.body);
+    serde_json::from_slice::<Value>(&got.body)
+        .is_ok_and(|value| value.pointer("/error/message").is_some() || value.is_array())
+        && !said.contains("per day")
+}
 
 /// A tile fetch's bounded retries: three tries end within about 25 s, inside the map page's 30 s stall.
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +163,7 @@ pub struct Tiles {
     coming: Mutex<HashMap<String, Coming>>,
     sizes: Mutex<HashMap<PathBuf, u64>>,
     pub retry: Mutex<TileRetry>,
+    pace: Mutex<Pace>,
     /// The free space kept on the disk (`CACHE_FLOOR_BYTES` when unset; tests set it).
     floor: Option<u64>,
 }
@@ -106,6 +172,11 @@ impl Tiles {
     /// Forgets the shared map session (tests).
     pub fn forget_session(&self) {
         *self.shared.lock() = None;
+    }
+
+    /// How long tiles wait still for Google's quota: a map that gets none meanwhile isn't stuck.
+    pub fn held(&self) -> Option<Duration> {
+        self.pace.lock().held(Instant::now())
     }
 }
 
@@ -421,6 +492,44 @@ async fn ask_tile(relay: &Relay, path: &str, query: &str, accept: &str) -> Resul
     Err(last)
 }
 
+/// `ask_tile` in its turn, waiting out a minute whose tiles are used up.
+async fn ask_in_turn(
+    relay: &Relay,
+    path: &str,
+    query: &str,
+    accept: &str,
+) -> Result<Fetched, String> {
+    let started = Instant::now();
+    loop {
+        let wait = relay.tiles.pace.lock().turn(Instant::now());
+        tokio::time::sleep(wait).await;
+        if relay.tiles.held().is_some() {
+            if started.elapsed() < QUOTA_PATIENCE {
+                continue;
+            }
+            return Err("Google's map quota is used up for now".to_owned());
+        }
+        let got = ask_tile(relay, path, query, accept).await?;
+        if !over_the_minute(&got) {
+            return Ok(got);
+        }
+        let new = relay.tiles.held().is_none();
+        relay.tiles.pace.lock().refused(Instant::now());
+        if new {
+            diag::warn(
+                "maps",
+                &format!(
+                    "Google's map tiles for this minute are used up: every map waits {} s and goes on",
+                    QUOTA_WAIT.as_secs()
+                ),
+            );
+        }
+        if started.elapsed() + QUOTA_WAIT > QUOTA_PATIENCE {
+            return Ok(got);
+        }
+    }
+}
+
 /// A tile's answer passed on to the page, its headers Google's.
 fn tile_answer(relay: &Relay, origin: Option<HeaderValue>, query: &str, got: Fetched) -> Response {
     let mut response = Response::new(Body::from(got.body));
@@ -568,7 +677,7 @@ pub async fn forward_tiles(
         .unwrap_or("*/*")
         .to_owned();
     let Some(dir) = kept_in else {
-        return match ask_tile(relay, path, query, &accept).await {
+        return match ask_in_turn(relay, path, query, &accept).await {
             Ok(got) => tile_answer(relay, origin, query, got),
             Err(error) => unreachable(origin, &error),
         };
@@ -607,7 +716,7 @@ pub async fn forward_tiles(
     );
     let got = cell
         .get_or_init(|| async {
-            let got = ask_tile(relay, path, query, &accept).await?;
+            let got = ask_in_turn(relay, path, query, &accept).await?;
             // Kept before the asking ends, so a page asking again meanwhile waits on this rather than fetching again.
             if got.status == 200 {
                 let relay = Arc::clone(relay);
@@ -649,6 +758,50 @@ mod tests {
         for code in [200, 400, 401, 403, 404, 429] {
             assert!(!retry_tile_status(code));
         }
+    }
+
+    #[test]
+    fn tiles_wait_out_a_minute_that_is_used_up_and_then_go_slower() {
+        let mut pace = Pace::default();
+        let now = Instant::now();
+        assert_eq!(pace.turn(now), Duration::ZERO);
+        assert_eq!(pace.turn(now), SPACED);
+        assert_eq!(pace.turn(now), SPACED * 2);
+        assert_eq!(pace.held(now), None);
+        pace.refused(now);
+        // The others of the same burst are refused too: one wait, not one after another.
+        let later = now + Duration::from_secs(1);
+        pace.refused(later);
+        assert_eq!(pace.held(later), Some(QUOTA_WAIT - Duration::from_secs(1)));
+        assert_eq!(pace.turn(later), QUOTA_WAIT - Duration::from_secs(1));
+        assert_eq!(
+            pace.turn(later),
+            QUOTA_WAIT - Duration::from_secs(1) + SPACED_CAREFUL
+        );
+        let over = now + QUOTA_WAIT + CAREFUL + Duration::from_secs(5);
+        assert_eq!(pace.held(over), None);
+        assert_eq!(pace.turn(over), Duration::ZERO);
+        assert_eq!(pace.turn(over), SPACED);
+    }
+
+    #[test]
+    fn only_googles_minute_is_waited_out() {
+        let said = |status: u16, body: &str| Fetched {
+            status,
+            headers: reqwest::header::HeaderMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+        let google = r#"{"error":{"code":429,"message":"Quota exceeded for quota metric '3D Tiles renderer uncharged requests' and limit '... per minute'","status":"RESOURCE_EXHAUSTED"}}"#;
+        assert!(over_the_minute(&said(429, google)));
+        assert!(!over_the_minute(&said(
+            429,
+            &google.replace("per minute", "per day")
+        )));
+        assert!(!over_the_minute(&said(
+            429,
+            r#"{"error":"Today's maps are used up"}"#
+        )));
+        assert!(!over_the_minute(&said(403, google)));
     }
 
     #[test]

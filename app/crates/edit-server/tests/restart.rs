@@ -21,7 +21,7 @@ async fn a_restart_notes_the_graphics_first_and_waits_for_a_paid_answer() {
     assert_eq!(server.stop_within(QUIT), QUIT, "Quit waits for none");
 
     let drawing = app.effects.renders.begin_preparation("p1").unwrap();
-    edit_server::update::restart_into(&app, "edit".into());
+    edit_server::update::restart_into(&app, "edit".into(), "it updated to nightly-9");
     assert!(server.stop_within(QUIT) >= QUIT + Duration::from_secs(120));
 
     let stopping = tokio::spawn(server.stop());
@@ -42,4 +42,11 @@ async fn a_restart_notes_the_graphics_first_and_waits_for_a_paid_answer() {
         .await
         .expect("it stops once answered")
         .unwrap();
+
+    // The next run knows why this one ended, once; a run that never quit is told as that (#241).
+    let why = || edit_server::config::take_last_stop(home.path());
+    assert_eq!(why().as_deref(), Some("it updated to nightly-9"));
+    assert_eq!(why(), None);
+    edit_server::config::mark_running(home.path(), 7700, "t");
+    assert!(why().unwrap().contains("stopped without quitting"));
 }

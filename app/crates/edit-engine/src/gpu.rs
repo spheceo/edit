@@ -76,9 +76,14 @@ fn parse_bar1_mib(resource: &str) -> Option<u64> {
     Some((end - start + 1) / (1024 * 1024))
 }
 
+/// Whether the card's window to the computer (NVIDIA's BAR1) is a small one, 256 MiB or less.
+pub fn small_window() -> bool {
+    bar1_mib().is_some_and(|mib| mib <= 256)
+}
+
 /// Effective GPU context cap on this machine (3 when NVIDIA BAR1 <= 256 MiB, else `CAP`).
 pub fn cap() -> usize {
-    if bar1_mib().is_some_and(|mib| mib <= 256) {
+    if small_window() {
         SMALL_BAR1_CAP
     } else {
         CAP

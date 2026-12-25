@@ -613,10 +613,15 @@ pub fn gb(bytes: f64) -> String {
 
 /// "<what> needs about X GB free and this computer has Y GB. Free some space, then <then>." (storage.ts `roomLine`).
 pub fn room_line(what: &str, need: f64, has: f64, then: &str) -> String {
+    let (needs, there) = (gb(need), gb(has.max(0.0)));
+    // The same number twice says nothing (#245: "needs about 3.4 GB free and this Mac has 3.4 GB").
+    let short = if needs == there {
+        format!(" ({} MB short)", ((need - has).max(1e6) / 1e6).ceil())
+    } else {
+        String::new()
+    };
     format!(
-        "{what} needs about {} GB free and {THIS_MACHINE} has {} GB. Free some space, then {then}.",
-        gb(need),
-        gb(has.max(0.0))
+        "{what} needs about {needs} GB free and {THIS_MACHINE} has {there} GB{short}. Free some space, then {then}."
     )
 }
 

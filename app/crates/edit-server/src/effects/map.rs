@@ -226,6 +226,11 @@ pub async fn serve(
             );
             Some(response)
         }
+        // Whether tiles are waiting on Google's quota (map_tiles.rs), for a page that gets none.
+        ["held"] => Some(answer(
+            StatusCode::OK,
+            json!({ "ms": app.relay.tiles.held().map_or(0, |left| left.as_millis() as u64) }),
+        )),
         ["v1", "3dtiles", ..] => {
             let path = format!("/{}", rest.join("/"));
             Some(

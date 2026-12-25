@@ -1,0 +1,1138 @@
+//! What the agent checks its finished work with, so nobody has to sweep frames or play the edit for it (#230, #235,
+//! #236, #237):
+//!
+//! `find_leftover_text` reads the footage as the timeline shows it (the cleaned copies, unless told which), every half
+//! second and every frame around the edges of what a clean removed, where a pop-up flashes for a frame or two. It says
+//! what's still readable, where, and how each thing the clean looked for came out: gone, or still there and when.
+//!
+//! `check_sound` mixes a stretch as the export does and says how loud it is moment by moment, where it's silent, and
+//! for each clip whether it's heard over the rest. Given a finished file (the review's, or an export) it finds that
+//! clip's sound in the file's own, so a sound that's on the timeline and missing from the file is told. `words` hears
+//! the stretch, which is how a mute is checked.
+//!
+//! Both read a stretch at a time, off the async workers, with the turn's slot lent meanwhile.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use edit_core::{ClipContent, MediaKind, Project};
+use edit_engine::mix::{self, RATE};
+use edit_engine::screen_text::{self, Seen};
+
+use super::common::{blocking, fixed, live};
+use crate::checks::onscreen::camera_stamp;
+use crate::clean::Looked;
+use crate::clean_view::{covers_of, pieces_of, seen_rect, Rect};
+use crate::mcp::path_guard::{self, Want};
+use crate::mcp::registry::{text, Answer, ToolCall};
+use crate::App;
+
+// ---------------------------------------------------------------------------
+// Text left on screen
+
+/// Seconds between the frames read through a stretch.
+const EVERY: f64 = 0.5;
+/// Every frame is read this close (s) to where something removed starts or ends.
+const EDGE: f64 = 0.3;
+/// Frames read in one call: a minute or two of reading.
+const MOST_FRAMES: usize = 1500;
+/// Reads of one text this far apart (s) are one showing.
+const SAME_SHOWING: f64 = 1.2;
+/// Text there this long (s) in one place is probably the scene's or the camera's.
+const LONG: f64 = 20.0;
+
+/// A stretch of footage on screen, to read.
+struct Stretch {
+    media: String,
+    path: PathBuf,
+    size: (u32, u32),
+    fps: f64,
+    from: f64,
+    to: f64,
+    /// The timeline second `from` plays at, and the clip's speed.
+    at: f64,
+    speed: f64,
+    view: Rect,
+    looked: Arc<Vec<Looked>>,
+}
+
+impl Stretch {
+    fn on_timeline(&self, source: f64) -> f64 {
+        self.at + (source - self.from) / self.speed.max(0.01)
+    }
+
+    /// The seconds to read: a grid, its first and last frames, and every frame round the edges of what was removed.
+    fn times(&self) -> Vec<f64> {
+        let last = (self.to - 0.5 / self.fps).max(self.from);
+        let mut frames: Vec<i64> = Vec::new();
+        #[allow(clippy::cast_possible_truncation)]
+        let frame = |time: f64| (time * self.fps + 0.001).floor() as i64;
+        let mut at = self.from;
+        while at < last {
+            frames.push(frame(at));
+            at += EVERY;
+        }
+        frames.push(frame(last));
+        for edge in self.looked.iter().flat_map(|one| [one.from, one.to]) {
+            let (from, to) = ((edge - EDGE).max(self.from), (edge + EDGE).min(last));
+            if from <= to {
+                frames.extend(frame(from)..=frame(to));
+            }
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        // A quarter into each frame, so a time on its edge can't land on its neighbour.
+        #[allow(clippy::cast_precision_loss)]
+        frames
+            .into_iter()
+            .map(|frame| (frame as f64 + 0.25) / self.fps)
+            .collect()
+    }
+}
+
+/// One showing of a text.
+#[derive(Clone, Debug, PartialEq)]
+struct Showing {
+    text: String,
+    area: Rect,
+    from: f64,
+    to: f64,
+    reads: usize,
+}
+
+fn letters(said: &str) -> String {
+    said.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The share of the smaller box the two have in common.
+fn overlap(a: Rect, b: Rect) -> f64 {
+    let wide = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let high = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    let size = |one: Rect| ((one[2] - one[0]) * (one[3] - one[1])).max(1e-9);
+    wide * high / size(a).min(size(b))
+}
+
+/// Whether two reads are of the same words, a letter misread here and there: most of their letter pairs the same.
+fn alike(a: &str, b: &str) -> bool {
+    let pairs =
+        |said: &str| -> Vec<(char, char)> { said.chars().zip(said.chars().skip(1)).collect() };
+    let (a, mut b) = (pairs(a), pairs(b));
+    let all = a.len() + b.len();
+    let shared = a
+        .iter()
+        .filter(|pair| {
+            let at = b.iter().position(|one| one == *pair);
+            at.map(|at| b.swap_remove(at)).is_some()
+        })
+        .count();
+    shared * 4 >= all
+}
+
+/// What was read, in time order, as showings: the same words in the same place, a moment apart. The camera's own
+/// clock and ID, what the clip crops away and stray marks are left out.
+fn showings(reads: &[(f64, Vec<Seen>)], view: Rect) -> Vec<Showing> {
+    let mut out: Vec<Showing> = Vec::new();
+    for (time, lines) in reads {
+        for line in lines {
+            let word = letters(&line.t);
+            if word.chars().count() < 3 || camera_stamp(line) || overlap(line.b, view) < 0.3 {
+                continue;
+            }
+            let same = out.iter_mut().rev().find(|one| {
+                time - one.to <= SAME_SHOWING
+                    && overlap(one.area, line.b) > 0.5
+                    && alike(&letters(&one.text), &word)
+            });
+            match same {
+                Some(one) => {
+                    if line.t.len() > one.text.len() {
+                        one.text.clone_from(&line.t);
+                        one.area = line.b;
+                    }
+                    one.to = *time;
+                    one.reads += 1;
+                }
+                None => out.push(Showing {
+                    text: line.t.clone(),
+                    area: line.b,
+                    from: *time,
+                    to: *time,
+                    reads: 1,
+                }),
+            }
+        }
+    }
+    out
+}
+
+/// The thing a clean looked for that `shown` is, if any.
+fn is_of(shown: &Showing, looked: &[Looked]) -> Option<usize> {
+    looked.iter().position(|one| {
+        shown.from <= one.to + EDGE
+            && one.from <= shown.to + EDGE
+            && overlap(shown.area, one.area) > 0.3
+    })
+}
+
+/// The stretches of the project's footage on screen in [from, to) (timeline seconds): the cleaned copies, or `wanted`
+/// (an original's id takes its cleaned copies too).
+fn stretches(
+    app: &App,
+    id: &str,
+    project: &Project,
+    wanted: Option<&str>,
+    (from, to): (f64, f64),
+) -> Vec<Stretch> {
+    let covers = covers_of(project);
+    let fps = project.fps();
+    let mut looked: std::collections::HashMap<String, Arc<Vec<Looked>>> = Default::default();
+    let mut out = Vec::new();
+    for clip in &project.clips {
+        let ClipContent::Video { media, speed, .. } = &clip.content else {
+            continue;
+        };
+        let Some(media) = project.media(media) else {
+            continue;
+        };
+        let picked = match wanted {
+            Some(wanted) => media.id == wanted || media.cleaned_from.as_deref() == Some(wanted),
+            None => media.cleaned_from.is_some(),
+        };
+        if !picked || media.kind != MediaKind::Video || *speed <= 0.0 {
+            continue;
+        }
+        let known = looked.entry(media.id.clone()).or_insert_with(|| {
+            let original = media
+                .cleaned_from
+                .as_deref()
+                .and_then(|original| project.media(original))
+                .unwrap_or(media);
+            Arc::new(crate::clean::looked_for(app, id, original))
+        });
+        for piece in pieces_of(project, clip, &covers, fps) {
+            // The part of it in the stretch asked for.
+            let at = piece.at / fps;
+            let begin = piece.from + (from - at).max(0.0) * speed;
+            let end = piece.to.min(piece.from + (to - at) * speed);
+            if end <= begin {
+                continue;
+            }
+            out.push(Stretch {
+                media: media.id.clone(),
+                path: PathBuf::from(&media.path),
+                size: (media.width, media.height),
+                fps: if media.fps > 0.0 { media.fps } else { fps },
+                from: begin,
+                to: end,
+                at: at + (begin - piece.from) / speed,
+                speed: *speed,
+                view: seen_rect(project, clip, Some(media)),
+                looked: Arc::clone(known),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.at.total_cmp(&b.at));
+    out
+}
+
+/// "0:41.20–0:41.90 on the timeline (212.40–213.10 s of m3)".
+fn place(stretch: &Stretch, from: f64, to: f64) -> String {
+    format!(
+        "{}–{} s on the timeline ({}–{} s of {})",
+        fixed(stretch.on_timeline(from), 2),
+        fixed(stretch.on_timeline(to), 2),
+        fixed(from, 2),
+        fixed(to, 2),
+        stretch.media
+    )
+}
+
+fn percents(area: Rect) -> String {
+    let [a, b, c, d] = area.map(|side| fixed(side, 3));
+    format!("[{a}, {b}, {c}, {d}]")
+}
+
+pub async fn find_leftover_text(call: ToolCall) -> Answer {
+    let project = live(&call.app, &call.project)?.project;
+    let from = call.number("start").unwrap_or(0.0).max(0.0);
+    #[allow(clippy::cast_precision_loss)]
+    let whole = project.duration() as f64 / project.fps();
+    let to = call.number("end").unwrap_or(whole).min(whole);
+    if to <= from {
+        return Err("end has to be after start, inside the edit".into());
+    }
+    let wanted = call.string("media_id").map(str::to_owned);
+    if let Some(wanted) = &wanted {
+        if project.media(wanted).is_none() {
+            return Err(format!("no media {wanted}").into());
+        }
+    }
+    let (app, id) = (Arc::clone(&call.app), call.project.clone());
+    let reading = blocking(move || {
+        let project = crate::cloud_media::for_export_checked(&app, &project)?;
+        let found = stretches(&app, &id, &project, wanted.as_deref(), (from, to));
+        if found.is_empty() {
+            return Err(match wanted {
+                Some(wanted) => format!("{wanted} isn't on screen in that stretch"),
+                None => "no cleaned footage is on screen in that stretch: name the media_id to read footage as it is".to_owned(),
+            });
+        }
+        report_text(&found)
+    });
+    let said = crate::agent::while_waiting(&call.app, &call.project, reading).await?;
+    Ok(text(said))
+}
+
+fn report_text(found: &[Stretch]) -> Result<String, String> {
+    let mut left = MOST_FRAMES;
+    let (mut frames, mut carry_on) = (0, None);
+    let (mut there, mut scene): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    // Each thing the clean looked for (by footage and place in its list): whether it's still seen.
+    let mut results: std::collections::BTreeMap<(String, usize), Vec<String>> = Default::default();
+    for stretch in found {
+        let mut times = stretch.times();
+        if times.len() > left {
+            carry_on = Some(
+                times
+                    .get(left)
+                    .map_or(stretch.at, |time| stretch.on_timeline(*time)),
+            );
+            times.truncate(left);
+        }
+        left -= times.len();
+        frames += times.len();
+        let Some(last) = times.last().copied() else {
+            break;
+        };
+        let reads = screen_text::read_at(
+            &stretch.path,
+            stretch.size,
+            stretch.fps,
+            [0.0, 0.0, 1.0, 1.0],
+            &times,
+        )
+        .map_err(|error| format!("{}'s frames couldn't be read: {error}", stretch.media))?;
+        let reads: Vec<(f64, Vec<Seen>)> = times.into_iter().zip(reads).collect();
+        for (index, one) in stretch.looked.iter().enumerate() {
+            if one.from < last && one.to > stretch.from {
+                results.entry((stretch.media.clone(), index)).or_default();
+            }
+        }
+        for shown in showings(&reads, stretch.view) {
+            let where_ = place(stretch, shown.from, shown.to);
+            let line = format!(
+                "\"{}\" at {} {where_}, {} read{}",
+                shown.text,
+                percents(shown.area),
+                shown.reads,
+                if shown.reads == 1 { "" } else { "s" }
+            );
+            if let Some(index) = is_of(&shown, &stretch.looked) {
+                let name = stretch
+                    .looked
+                    .get(index)
+                    .map_or("", |one| one.name.as_str());
+                results
+                    .entry((stretch.media.clone(), index))
+                    .or_default()
+                    .push(where_.clone());
+                there.push(format!("{line}: still there, {name}"));
+            } else if shown.to - shown.from >= LONG {
+                scene.push(line);
+            } else {
+                there.push(line);
+            }
+        }
+        if carry_on.is_some() {
+            break;
+        }
+    }
+    let still = results.values().filter(|places| !places.is_empty()).count();
+    let mut out = format!(
+        "Read {frames} frames: one every {EVERY} s, and every frame within {EDGE} s of where something removed starts or ends."
+    );
+    if !results.is_empty() {
+        let _ = write!(
+            out,
+            "\nOf {} things the clean looked for on screen here, {} left no readable text and {still} still show some.",
+            results.len(),
+            results.len() - still
+        );
+    }
+    if there.is_empty() {
+        out.push_str("\nNo text left over.");
+    } else {
+        let _ = write!(
+            out,
+            "\nStill readable ({}; boxes are left, top, right, bottom as shares of the footage's picture, as clean_footage's guides take):\n- {}",
+            there.len(),
+            there.join("\n- ")
+        );
+    }
+    if !scene.is_empty() {
+        let _ = write!(
+            out,
+            "\nThere for {LONG} s or more in one place, so probably the scene's own or the camera's (look once):\n- {}",
+            scene.join("\n- ")
+        );
+    }
+    out.push_str("\nThis reads words: a logo with none in it has to be looked at. The camera's own clock and ID are left out.");
+    if let Some(at) = carry_on {
+        let _ = write!(
+            out,
+            "\nNOT ALL READ: it stopped at {} s on the timeline. Call it again with start {} for the rest.",
+            fixed(at, 2),
+            fixed((at - EVERY).max(0.0), 2)
+        );
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// What's heard
+
+/// The longest stretch listened to in one call (s): what a mix holds in memory.
+const LONGEST: f64 = 120.0;
+/// Quieter than this (dBFS) is silence.
+const SILENT_DB: f64 = -60.0;
+/// The moments a sound is weighed against the rest in: 50 ms of stereo samples.
+const MOMENT: usize = RATE / 20 * 2;
+/// This far under everything else (dB) at its best moment, a sound isn't heard.
+const BURIED_DB: f64 = -14.0;
+/// The most a file's sound may sit off the timeline's (s): an encoder's lead-in.
+const MOST_LAG: f64 = 0.15;
+/// Samples averaged for the first look for that lag.
+const COARSE: usize = 6;
+
+fn db(power: f64) -> f64 {
+    10.0 * power.max(1e-12).log10()
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn power(samples: &[f32]) -> f64 {
+    samples
+        .iter()
+        .map(|one| f64::from(*one).powi(2))
+        .sum::<f64>()
+        / samples.len().max(1) as f64
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+        .sum()
+}
+
+/// How a clip's sound (`solo`) stands in the whole mix.
+#[derive(Debug, PartialEq)]
+enum Heard {
+    Silent,
+    /// Its loudest moment (dBFS), and the most it's over (or under) the rest at one of its loud moments.
+    Over(f64, f64),
+}
+
+fn heard(solo: &[f32], mix: &[f32]) -> Heard {
+    let moments: Vec<(f64, f64)> = solo
+        .chunks(MOMENT)
+        .zip(mix.chunks(MOMENT))
+        .map(|(solo, mix)| {
+            let rest: Vec<f32> = mix.iter().zip(solo).map(|(mix, solo)| mix - solo).collect();
+            (db(power(solo)), db(power(&rest)))
+        })
+        .collect();
+    let loudest = moments
+        .iter()
+        .map(|one| one.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if loudest < SILENT_DB {
+        return Heard::Silent;
+    }
+    let over = moments
+        .iter()
+        .filter(|one| one.0 > loudest - 12.0)
+        .map(|(solo, rest)| solo - rest.max(SILENT_DB))
+        .fold(f64::NEG_INFINITY, f64::max);
+    Heard::Over(loudest, over)
+}
+
+/// How much of a clip's sound is in a file's, against how much of everything else is (1: as in the mix, 0: not there);
+/// `None` when it can't be told.
+fn in_file(file: &[f32], solo: &[f32], mix: &[f32], gain: f64) -> Option<f64> {
+    let rest: Vec<f32> = mix.iter().zip(solo).map(|(mix, solo)| mix - solo).collect();
+    let (ss, rr, sr) = (dot(solo, solo), dot(&rest, &rest), dot(solo, &rest));
+    let (fs, fr) = (dot(file, solo), dot(file, &rest));
+    if ss <= 0.0 {
+        return None;
+    }
+    let alone = rr <= ss * 1e-6;
+    let (own, others) = if alone {
+        (fs / ss, gain)
+    } else {
+        let det = ss * rr - sr * sr;
+        // Its sound is the rest's too (the same file twice): nothing tells them apart.
+        if det < ss * rr * 0.02 {
+            return None;
+        }
+        ((fs * rr - fr * sr) / det, (fr * ss - fs * sr) / det)
+    };
+    // What neither explains: a sound far under it can't be told from an encoder's noise.
+    let left = dot(file, file) - own * fs - others * fr;
+    if ss * gain * gain < left.max(0.0) * 1e-4 {
+        return None;
+    }
+    let level = if others > gain * 0.3 { others } else { gain };
+    (level > 0.0).then_some(own / level)
+}
+
+/// Whether the file is silent wherever `solo` plays.
+fn silent_there(file: &[f32], solo: &[f32]) -> bool {
+    file.chunks(MOMENT)
+        .zip(solo.chunks(MOMENT))
+        .filter(|(_, solo)| db(power(solo)) >= SILENT_DB)
+        .all(|(file, _)| db(power(file)) < SILENT_DB)
+}
+
+/// Mono at a sixth of the rate, for the first look at a lag.
+fn coarse(samples: &[f32]) -> Vec<f32> {
+    samples
+        .chunks(COARSE * 2)
+        .map(|some| some.iter().sum::<f32>())
+        .collect()
+}
+
+/// How far (frames) `file` starts after `mix`, where the two match best.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn lag(file: &[f32], mix: &[f32]) -> i64 {
+    let best = |file: &[f32], mix: &[f32], about: i64, reach: i64, wide: usize| {
+        (about - reach..=about + reach)
+            .map(|lag| {
+                let (file_from, mix_from) = (lag.max(0) as usize, (-lag).max(0) as usize);
+                let score = dot(
+                    file.get(file_from * wide..).unwrap_or_default(),
+                    mix.get(mix_from * wide..).unwrap_or_default(),
+                );
+                (score, lag)
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.abs().cmp(&a.1.abs())))
+            .map_or(0, |one| one.1)
+    };
+    // Twenty seconds tell it.
+    let some = RATE * 2 * 20;
+    let (file, mix) = (
+        file.get(..some).unwrap_or(file),
+        mix.get(..some).unwrap_or(mix),
+    );
+    let reach = (MOST_LAG * RATE as f64 / COARSE as f64) as i64;
+    let about = best(&coarse(file), &coarse(mix), 0, reach, 1) * COARSE as i64;
+    best(file, mix, about, COARSE as i64 + 1, 2)
+}
+
+/// `file` moved by `lag` frames onto the mix's clock, `long` samples of it.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn moved(file: &[f32], lag: i64, long: usize) -> Vec<f32> {
+    let mut out = vec![0.0; (-lag).max(0) as usize * 2];
+    out.extend_from_slice(file.get(lag.max(0) as usize * 2..).unwrap_or_default());
+    out.resize(long, 0.0);
+    out
+}
+
+/// The stretch's levels, a row of moments a line, and where it's silent.
+#[allow(clippy::cast_precision_loss)]
+fn levels(samples: &[f32], start: f64) -> String {
+    let seconds = samples.len() as f64 / (RATE * 2) as f64;
+    let step = [0.1, 0.25, 0.5, 1.0, 2.0]
+        .into_iter()
+        .find(|step| seconds / step <= 60.0)
+        .unwrap_or(2.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let size = (step * RATE as f64) as usize * 2;
+    let each: Vec<f64> = samples.chunks(size).map(|some| db(power(some))).collect();
+    let mut out = format!("Level (dBFS) every {step} s:");
+    for (row, some) in each.chunks(10).enumerate() {
+        let said: Vec<String> = some
+            .iter()
+            .map(|one| {
+                if *one < SILENT_DB {
+                    "silent".to_owned()
+                } else {
+                    fixed(*one, 0)
+                }
+            })
+            .collect();
+        let _ = write!(
+            out,
+            "\n  {} s: {}",
+            fixed(start + (row * 10) as f64 * step, 1),
+            said.join(" ")
+        );
+    }
+    let peak = samples
+        .iter()
+        .fold(0.0_f32, |peak, one| peak.max(one.abs()));
+    let _ = write!(
+        out,
+        "\nLoudest sample {} dBFS.",
+        fixed(db(f64::from(peak).powi(2)), 1)
+    );
+    let mut quiet: Vec<(f64, f64)> = Vec::new();
+    for (index, some) in samples.chunks(MOMENT).enumerate() {
+        if db(power(some)) >= SILENT_DB {
+            continue;
+        }
+        let long = MOMENT as f64 / (RATE * 2) as f64;
+        let at = start + index as f64 * long;
+        match quiet.last_mut() {
+            Some(last) if at - last.1 < 0.001 => last.1 = at + long,
+            _ => quiet.push((at, at + long)),
+        }
+    }
+    let quiet: Vec<String> = quiet
+        .into_iter()
+        .filter(|(from, to)| to - from >= 0.25)
+        .map(|(from, to)| format!("{}–{}", fixed(from, 2), fixed(to, 2)))
+        .collect();
+    if !quiet.is_empty() {
+        let _ = write!(out, "\nSilent at {} s.", quiet.join(", "));
+    }
+    out
+}
+
+/// Where a file's sound isn't the mix's (seconds from `start`), and the share of it that is.
+#[allow(clippy::cast_precision_loss)]
+fn differs(file: &[f32], mix: &[f32], gain: f64, start: f64) -> Vec<(f64, f64)> {
+    let size = RATE / 2 * 2;
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (index, (file, mix)) in file.chunks(size).zip(mix.chunks(size)).enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        let off: Vec<f32> = file
+            .iter()
+            .zip(mix)
+            .map(|(file, mix)| file - mix * gain as f32)
+            .collect();
+        let louder = power(file).max(power(mix) * gain * gain);
+        if db(louder) < SILENT_DB || power(&off) < louder * 0.3 {
+            continue;
+        }
+        let at = start + index as f64 * 0.5;
+        match out.last_mut() {
+            Some(last) if at - last.1 < 0.001 => last.1 = at + 0.5,
+            _ => out.push((at, at + 0.5)),
+        }
+    }
+    out
+}
+
+/// A stretch of a file's sound, as the mix is (48 kHz stereo).
+fn read_file(path: &Path, start: f64, seconds: f64) -> Result<Vec<f32>, String> {
+    let read = edit_engine::util::ffmpeg_command()
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
+        .args([
+            "-ss",
+            &format!("{start:.6}"),
+            "-t",
+            &format!("{seconds:.6}"),
+        ])
+        .arg("-i")
+        .arg(path)
+        .args(["-map", "0:a:0", "-vn", "-ac", "2", "-ar", &RATE.to_string()])
+        .args(["-f", "f32le", "-"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("ffmpeg: {error}"))?;
+    if !read.status.success() {
+        let said = String::from_utf8_lossy(&read.stderr);
+        return Err(format!(
+            "{}'s sound couldn't be read: {}",
+            path.display(),
+            said.lines().last().unwrap_or("it has none")
+        ));
+    }
+    Ok(read
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect())
+}
+
+/// One clip heard in the stretch.
+struct Sound {
+    said: String,
+    segments: Vec<edit_core::AudioSegment>,
+}
+
+/// What `check_sound` listened to, and what it says.
+struct Listened {
+    said: String,
+    samples: Vec<f32>,
+}
+
+fn listen(
+    project: &Project,
+    file: Option<(&Path, f64)>,
+    start: f64,
+    end: f64,
+) -> Result<Listened, String> {
+    let fps = project.fps();
+    let seconds = end - start;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let total = (seconds * RATE as f64).round() as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let segments = edit_engine::render::heard_segments(
+        project,
+        (start * fps).floor() as i64,
+        (end * fps).ceil() as i64,
+    );
+    let path = |media: &str| {
+        project
+            .media(media)
+            .map(|media| PathBuf::from(media.path.clone()))
+    };
+    let mixed = |some: &[edit_core::AudioSegment]| -> Result<Vec<f32>, String> {
+        let mut out = Vec::with_capacity(total * 2);
+        mix::mix(
+            &mix::parts(some, path, start, seconds),
+            total,
+            &AtomicBool::new(false),
+            |_| {},
+            |window| {
+                out.extend_from_slice(window);
+                Ok(())
+            },
+        )?;
+        out.resize(total * 2, 0.0);
+        Ok(out)
+    };
+    let mix = mixed(&segments)?;
+    let mut sounds: Vec<Sound> = Vec::new();
+    for clip in &project.clips {
+        let own: Vec<_> = segments
+            .iter()
+            .filter(|one| one.clip == clip.id)
+            .cloned()
+            .collect();
+        let Some(first) = own.first() else {
+            continue;
+        };
+        let name = clip.name.clone().unwrap_or_else(|| {
+            project
+                .media(&first.media)
+                .map_or_else(|| first.media.clone(), |media| media.name.clone())
+        });
+        let until = own
+            .iter()
+            .map(|one| one.start + one.duration)
+            .fold(0.0, f64::max);
+        sounds.push(Sound {
+            said: format!(
+                "{} {name}, {}–{} s",
+                clip.id,
+                fixed(first.start, 2),
+                fixed(until, 2)
+            ),
+            segments: own,
+        });
+    }
+    let mut out = String::new();
+    let mut from_file = None;
+    if let Some((path, from)) = file {
+        let read = read_file(path, from, seconds)?;
+        if read.is_empty() {
+            return Err(format!(
+                "{} ends before {} s",
+                path.display(),
+                fixed(from, 1)
+            ));
+        }
+        let late = lag(&read, &mix);
+        let read = moved(&read, late, mix.len());
+        let whole = dot(&mix, &mix);
+        // One gain brings the mix to the file's level: the export's loudness.
+        let gain = if whole > 0.0 {
+            dot(&read, &mix) / whole
+        } else {
+            0.0
+        };
+        let alike = if whole > 0.0 && dot(&read, &read) > 0.0 {
+            gain * dot(&read, &mix) / dot(&read, &read)
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            out,
+            "{} from {} s, set against the edit as it is now: {}% of its sound is this mix's.",
+            path.display(),
+            fixed(from, 2),
+            fixed(alike.max(0.0) * 100.0, 0)
+        );
+        let off = differs(&read, &mix, gain, start);
+        if !off.is_empty() {
+            let off: Vec<String> = off
+                .iter()
+                .map(|(from, to)| format!("{}–{}", fixed(*from, 1), fixed(*to, 1)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "It differs at {} s: a sound missing or added there, or the edit has changed since the file was made.",
+                off.join(", ")
+            );
+        }
+        from_file = Some((read, gain, alike > 0.2));
+    }
+    let listened = from_file.as_ref().map_or(&mix, |one| &one.0);
+    out.push_str(&levels(listened, start));
+    if sounds.is_empty() {
+        out.push_str("\nNo sound clip plays in this stretch of the timeline.");
+    } else {
+        out.push_str("\nEach sound here, against everything else playing with it:");
+    }
+    for sound in &sounds {
+        let solo = mixed(&sound.segments)?;
+        let verdict = match heard(&solo, &mix) {
+            Heard::Silent => "SILENT: nothing of it is heard (its volume, mutes, fades, or that stretch of its source)".to_owned(),
+            Heard::Over(loudest, over) => {
+                let level = format!("loudest {} dBFS", fixed(loudest, 0));
+                let mut said = if over < BURIED_DB {
+                    format!("BURIED: {level}, never closer than {} dB under the rest", fixed(-over, 0))
+                } else if over < 0.0 {
+                    format!("heard under the rest: {level}, {} dB under it at best", fixed(-over, 0))
+                } else {
+                    format!("heard: {level}, {} dB over the rest at best", fixed(over, 0))
+                };
+                if let Some((read, gain, trusted)) = &from_file {
+                    let share = if silent_there(read, &solo) {
+                        Some(0.0)
+                    } else {
+                        trusted
+                            .then(|| in_file(read, &solo, &mix, *gain))
+                            .flatten()
+                    };
+                    said.push_str(&match share {
+                        None => "; whether it's in the file can't be told".to_owned(),
+                        Some(share) if share < 0.25 => "; NOT IN THE FILE".to_owned(),
+                        Some(share) if share < 0.7 => format!("; in the file, {} dB quieter than on the timeline", fixed(-20.0 * share.log10(), 0)),
+                        Some(_) => "; in the file".to_owned(),
+                    });
+                }
+                said
+            }
+        };
+        let _ = write!(out, "\n- {}: {verdict}", sound.said);
+    }
+    Ok(Listened {
+        said: out,
+        samples: if file.is_some() {
+            from_file.map(|one| one.0).unwrap_or_default()
+        } else {
+            mix
+        },
+    })
+}
+
+/// The stretch written as a file, to be heard.
+fn write_sound(samples: &[f32], path: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut child = edit_engine::util::ffmpeg_command()
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "f32le",
+            "-ac",
+            "2",
+            "-ar",
+            &RATE.to_string(),
+            "-i",
+            "-",
+        ])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("ffmpeg: {error}"))?;
+    let bytes: Vec<u8> = samples.iter().flat_map(|one| one.to_le_bytes()).collect();
+    let fed = child
+        .stdin
+        .take()
+        .ok_or("ffmpeg took no sound")?
+        .write_all(&bytes);
+    let done = child.wait().map_err(|error| error.to_string())?;
+    if !done.success() || fed.is_err() {
+        return Err("the stretch couldn't be written to be heard".to_owned());
+    }
+    Ok(())
+}
+
+/// What's said in the stretch, as the transcriber hears the finished sound.
+async fn words_in(app: &Arc<App>, samples: Vec<f32>, start: f64) -> Result<String, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("edit-listen-")
+        .tempdir()
+        .map_err(|error| error.to_string())?;
+    let (sound, target) = (dir.path().join("mix.wav"), dir.path().join("heard.json"));
+    let file = sound.clone();
+    blocking(move || write_sound(&samples, &file)).await?;
+    crate::transcribe::transcribe_file(app, &sound.to_string_lossy(), &target, &[], false)
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    let heard = crate::transcribe::Transcript::read(&target).unwrap_or_default();
+    let words: Vec<String> = heard
+        .words
+        .iter()
+        .map(|word| format!("{}@{}", word.text.trim(), fixed(start + word.start, 1)))
+        .collect();
+    let events: Vec<String> = heard
+        .events
+        .iter()
+        .map(|event| {
+            format!(
+                "{} {}–{}",
+                event.label,
+                fixed(start + event.start, 1),
+                fixed(start + event.end, 1)
+            )
+        })
+        .collect();
+    let mut out = if words.is_empty() {
+        "No words are heard.".to_owned()
+    } else {
+        format!("Words heard (word@second): {}", words.join(" "))
+    };
+    if !events.is_empty() {
+        let _ = write!(out, "\nOther sounds heard: {}.", events.join(", "));
+    }
+    Ok(out)
+}
+
+pub async fn check_sound(call: ToolCall) -> Answer {
+    let project = live(&call.app, &call.project)?.project;
+    #[allow(clippy::cast_precision_loss)]
+    let whole = project.duration() as f64 / project.fps();
+    let start = call.number("start").ok_or("start is required")?.max(0.0);
+    let end = call.number("end").unwrap_or(start + 10.0).min(whole);
+    if end - start < 0.1 {
+        return Err(format!(
+            "give at least 0.1 s inside the edit, which is {} s long",
+            fixed(whole, 1)
+        )
+        .into());
+    }
+    if end - start > LONGEST {
+        return Err(format!("at most {LONGEST} s at a time: check where the sounds are").into());
+    }
+    let of = call.string("of").map_or("edit", str::trim);
+    let file = match of {
+        "" | "edit" => None,
+        "review" => {
+            let path = crate::reviews::newest_version(&call.app, &call.project)
+                .and_then(|one| Some(PathBuf::from(one.get("path")?.as_str()?)))
+                .ok_or("this edit hasn't been shared for review from this computer")?;
+            Some(path)
+        }
+        path if call.caller.in_app => {
+            Some(path_guard::allowed(&call.app, &call.project, path, Want::Read).await?)
+        }
+        path => Some(crate::files::expand_home(path)),
+    };
+    if let Some(file) = &file {
+        if !crate::drives::present(file)
+            .await
+            .map_err(|why| why.to_string())?
+        {
+            return Err(format!("{} isn't on this computer any more", file.display()).into());
+        }
+    }
+    let from = call.number("file_start").unwrap_or(start).max(0.0);
+    let app = Arc::clone(&call.app);
+    let listening = async {
+        let found = blocking(move || {
+            let project = crate::cloud_media::for_export_checked(&app, &project)?;
+            listen(
+                &project,
+                file.as_deref().map(|file| (file, from)),
+                start,
+                end,
+            )
+        })
+        .await?;
+        let mut said = found.said;
+        if call.flag("words") == Some(true) {
+            let heard = words_in(&call.app, found.samples, start)
+                .await
+                .unwrap_or_else(|why| format!("Its words couldn't be heard: {why}"));
+            let _ = write!(said, "\n{heard}");
+        }
+        Ok::<String, String>(said)
+    };
+    let said = crate::agent::while_waiting(&call.app, &call.project, listening).await?;
+    Ok(text(said))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+mod tests {
+    use super::*;
+
+    fn line(t: &str, b: Rect) -> Seen {
+        Seen { b, t: t.to_owned() }
+    }
+
+    const POPUP: Rect = [0.1, 0.4, 0.4, 0.5];
+
+    #[test]
+    fn a_text_left_over_is_one_showing_with_when_and_where() {
+        let reads = vec![
+            (1.0, vec![line("SUBSCRIBE NOW", POPUP)]),
+            (1.5, vec![line("SUBSCRIBE NOW", POPUP), line("ok", POPUP)]),
+            // The camera's own clock, and a word the clip crops away.
+            (
+                2.0,
+                vec![
+                    line("2024-01-11 09:55:58", [0.7, 0.02, 0.95, 0.06]),
+                    line("CHANNEL", [0.0, 0.9, 0.05, 0.95]),
+                ],
+            ),
+            // Other words in its place are another showing, a letter misread isn't.
+            (6.0, vec![line("SUBSCRIBE NOW", POPUP)]),
+            (6.5, vec![line("SUBSCRlBE NOW", POPUP)]),
+            (7.0, vec![line("Watch till the end", POPUP)]),
+        ];
+        let found = showings(&reads, [0.1, 0.0, 1.0, 0.85]);
+        let when: Vec<_> = found
+            .iter()
+            .map(|one| (one.text.as_str(), one.from, one.to, one.reads))
+            .collect();
+        assert_eq!(
+            when,
+            [
+                ("SUBSCRIBE NOW", 1.0, 1.5, 2),
+                ("SUBSCRIBE NOW", 6.0, 6.5, 2),
+                ("Watch till the end", 7.0, 7.0, 1)
+            ]
+        );
+        // It's the pop-up the clean looked for, a moment before its removal starts.
+        let looked = [Looked {
+            name: "d3".to_owned(),
+            area: POPUP,
+            from: 1.7,
+            to: 4.0,
+        }];
+        assert_eq!(is_of(&found[0], &looked), Some(0));
+        assert_eq!(is_of(&found[1], &looked), None);
+    }
+
+    #[test]
+    fn every_frame_is_read_where_a_removal_starts_and_ends() {
+        let stretch = Stretch {
+            media: "m1".to_owned(),
+            path: PathBuf::new(),
+            size: (1920, 1080),
+            fps: 30.0,
+            from: 10.0,
+            to: 20.0,
+            at: 100.0,
+            speed: 2.0,
+            view: [0.0, 0.0, 1.0, 1.0],
+            looked: Arc::new(vec![Looked {
+                name: String::new(),
+                area: POPUP,
+                from: 13.0,
+                to: 30.0,
+            }]),
+        };
+        let times = stretch.times();
+        let near = times.iter().filter(|at| (**at - 13.0).abs() < 0.3).count();
+        assert!(near >= 17, "{near} frames round the edge");
+        assert!(times.len() < 45, "{} frames in all", times.len());
+        assert!(*times.last().unwrap() > 19.9);
+        assert!((stretch.on_timeline(14.0) - 102.0).abs() < 1e-9);
+    }
+
+    /// A tone in stereo over `[from, to)` of `seconds`.
+    fn tone(hz: f64, level: f64, seconds: f64, from: f64, to: f64) -> Vec<f32> {
+        (0..(seconds * RATE as f64) as usize)
+            .flat_map(|frame| {
+                let at = frame as f64 / RATE as f64;
+                let on = at >= from && at < to;
+                // A sweep, so only one lag fits it.
+                let wave = (std::f64::consts::TAU * (hz + 90.0 * at) * at).sin();
+                let one = if on { (wave * level) as f32 } else { 0.0 };
+                [one, one]
+            })
+            .collect()
+    }
+
+    fn sum(a: &[f32], b: &[f32]) -> Vec<f32> {
+        a.iter().zip(b).map(|(a, b)| a + b).collect()
+    }
+
+    #[test]
+    fn a_sound_is_silent_buried_or_heard() {
+        let bed = tone(200.0, 0.3, 2.0, 0.0, 2.0);
+        let typing = tone(900.0, 0.2, 2.0, 0.5, 1.0);
+        let faint = tone(900.0, 0.01, 2.0, 0.5, 1.0);
+        let none = vec![0.0; bed.len()];
+        assert_eq!(heard(&none, &bed), Heard::Silent);
+        let Heard::Over(_, over) = heard(&typing, &sum(&bed, &typing)) else {
+            panic!("it's heard");
+        };
+        assert!((over + 3.5).abs() < 1.0, "{over}");
+        let Heard::Over(_, over) = heard(&faint, &sum(&bed, &faint)) else {
+            panic!("it's there");
+        };
+        assert!(over < BURIED_DB, "{over}");
+    }
+
+    #[test]
+    fn a_sound_missing_from_the_file_is_told_whatever_the_files_level_and_lead_in() {
+        let bed = tone(200.0, 0.3, 2.0, 0.0, 2.0);
+        let typing = tone(900.0, 0.1, 2.0, 0.5, 1.0);
+        let mix = sum(&bed, &typing);
+        // The file: 6 dB quieter, and 1024 frames late.
+        let file = |sound: &[f32]| {
+            let mut out = vec![0.0; 2048];
+            out.extend(sound.iter().map(|one| one * 0.5));
+            out
+        };
+        for (file, there) in [(file(&mix), true), (file(&bed), false)] {
+            let late = lag(&file, &mix);
+            assert_eq!(late, 1024);
+            let file = moved(&file, late, mix.len());
+            let gain = dot(&file, &mix) / dot(&mix, &mix);
+            let share = in_file(&file, &typing, &mix, gain).unwrap();
+            assert_eq!(share > 0.7, there, "{share}");
+            assert_eq!(share < 0.25, !there, "{share}");
+        }
+        // The only sound there, and the file has none of it.
+        let quiet = vec![0.0; mix.len()];
+        assert!(silent_there(&quiet, &typing) && !silent_there(&mix, &typing));
+        assert_eq!(
+            differs(&quiet, &typing, 1.0, 10.0),
+            [(10.5, 11.0)],
+            "where it's missing"
+        );
+    }
+
+    #[test]
+    fn silence_is_told_with_its_seconds() {
+        let said = levels(&tone(300.0, 0.2, 2.0, 0.0, 1.0), 40.0);
+        assert!(said.contains("Silent at 41.00–42.00 s."), "{said}");
+    }
+}

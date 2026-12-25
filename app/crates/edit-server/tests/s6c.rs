@@ -1808,8 +1808,13 @@ async fn an_effect_drawn_by_several_pages_is_the_one_a_single_page_draws() {
                 .unwrap()
                 .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
                 .collect::<String>();
-            assert!(said.contains("counting doesn't draw the same picture for the same time"));
-            assert!(!said.contains("moving doesn't draw the same picture"));
+            let apart = |name: &str| {
+                said.lines().any(|line| {
+                    line.contains(&format!(": {name} starts over"))
+                        && line.contains("doesn't draw the same picture for the same time")
+                })
+            };
+            assert!(apart("counting") && !apart("moving"), "{said}");
         }
         server.stop().await;
     }
@@ -1869,7 +1874,11 @@ window.seek = (t) => {{
         eprintln!("{name}: read and shot, the worst frame is {worst} dB apart");
         assert!(worst > 48.0, "{name}: {worst} dB");
     }
-    let shot = |name: &str| said().contains(&format!("{name} shows more than its canvases"));
+    let shot = |name: &str| {
+        said().lines().any(|line| {
+            line.contains(&format!(": {name} ")) && line.contains("shows more than its canvases")
+        })
+    };
     assert!(shot("shot") && !shot("read"), "{}", said());
     // Something else comes halfway.
     let id = project(&client, "Later", 640, 360, false).await;

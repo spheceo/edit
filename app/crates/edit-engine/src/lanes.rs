@@ -11,6 +11,8 @@
 //!   32.6 s with one, two and three lanes, 222 frames a second, and FFmpeg alone, only decoding and encoding, gets 226;
 //! - under 16 cores or 12 GB: a lane keeps some eight threads busy and holds under 1.5 GB;
 //! - smooth playback's render, which stays behind the person's work;
+//! - a card with a small window to the computer (`gpu::small_window`): mandalorian's RTX 4060 has 256 MiB of it, and its
+//!   driver ran out of room there with a single lane beside other work (Dec 25), which can hang the card;
 //! - the card's budget (`gpu::cap`), of which each lane past the first needs a free place.
 //!
 //! While somebody watches a play here the lanes past the first take no new chunk. A failure with several (the card
@@ -73,7 +75,13 @@ pub(crate) fn of(chunks: usize, on_card: bool) -> usize {
             mac: cfg!(target_os = "macos"),
             cores: std::thread::available_parallelism().map_or(1, usize::from),
             memory: crate::loudness::total_memory_bytes(),
-            card: on_card.then(crate::gpu::free),
+            card: on_card.then(|| {
+                if crate::gpu::small_window() {
+                    1
+                } else {
+                    crate::gpu::free()
+                }
+            }),
         })
     };
     many.min(chunks).max(1)
@@ -128,9 +136,10 @@ mod tests {
         assert_eq!(on(true, 8, 8, None), 1);
         assert_eq!(on(true, 10, 16, None), 1);
         assert_eq!(on(true, 16, 64, None), 1);
-        // mandalorian: 32 threads, 30 GB, an RTX 4060 with room for three (gpu.rs `SMALL_BAR1_CAP`).
-        assert_eq!(on(false, 32, 30, Some(3)), 3);
+        // mandalorian: 32 threads, 30 GB, an RTX 4060 whose window is small.
         assert_eq!(on(false, 32, 30, Some(1)), 1);
+        // The same with a card that has places free.
+        assert_eq!(on(false, 32, 30, Some(3)), 3);
         assert_eq!(on(false, 32, 30, Some(0)), 1);
         assert_eq!(on(false, 32, 30, None), 4);
         // A small cloud machine, and one of 16 threads.

@@ -1,7 +1,7 @@
 // The four kinds of work a bot starts and follows in Edit (an edit, a script, an idea, a thumbnail), each answered the
 // same way whatever Edit keeps underneath. Named `kind:id`; a link into Edit is taken too.
 
-import { ask, forNew, Missing, onlineOf, pick, reach, Refused, type Ctx, type Row } from "./computers";
+import { ask, computersOf, forNew, Missing, NONE_ONLINE, pick, reach, Refused, slug, type Ctx, type Row } from "./computers";
 import { livePortCtx } from "../db/port-kit";
 import { answerOf } from "../db/ports";
 import type { Listed } from "../devices";
@@ -68,28 +68,71 @@ function seenOf(work: Work, computer: Listed, row: Row): Seen {
   return { computer, row, running: text(run, "state") === "running" && (text(run, "holder") ?? "").includes(computer.name), holds: false };
 }
 
-/** The computer a work is on, and what it says of it. `null`: it's on none that's online (an edit or script in the cloud). */
-export async function find(ctx: Ctx, work: Work, named: string | null): Promise<Seen | null> {
-  const online = await onlineOf(ctx);
+/** One of the person's computers a work is on, that can't say how it's going. */
+export interface Away {
+  computer: Listed;
+  why: string;
+}
+
+/** Who has an edit open, by the cloud's own lock on it. `undefined`: the cloud can't say now. */
+async function holderOf(ctx: Ctx, work: Work, seen: Seen | undefined): Promise<string | null | undefined> {
+  if (work.kind !== "edit") return undefined;
+  const lock = inner(seen?.row, "lock");
+  if (lock !== null) return lock.here === true ? null : text(lock, "holder");
+  const project = await cloudSays(ctx, "edit:getProject", { projectId: work.id });
+  if (project === undefined) return undefined;
+  const held = isObject(project) ? inner(project, "lock") : null;
+  // Kept as "name #folder".
+  return held !== null && Number(held.until) > ctx.now() ? (text(held, "holder") ?? "").replace(/ #[a-z0-9]{8,32}$/u, "") : null;
+}
+
+/**
+ * Where a work is: what the computer it's on says of it, and `away` when that computer can't be asked. Another's old
+ * copy of an edit is never passed off as how it's going (#242): the cloud's lock says whose it is.
+ */
+export async function where(ctx: Ctx, work: Work, named: string | null): Promise<{ seen: Seen | null; away: Away | null }> {
+  const all = await computersOf(ctx);
+  const online = all.filter((one) => one.online !== false);
+  if (online.length === 0) throw new Refused(NONE_ONLINE);
   const asked = named === null ? online : [pick(named, online)];
-  const answers = await Promise.all(
-    asked.map(async (computer): Promise<Seen | Refused> => {
+  const silent: Away[] = [];
+  const found: Seen[] = [];
+  let refused: Refused | null = null;
+  let missing = false;
+  await Promise.all(
+    asked.map(async (computer) => {
       try {
-        return seenOf(work, computer, await ask(ctx, computer, "GET", pathOf(work), undefined, 20_000));
+        found.push(seenOf(work, computer, await ask(ctx, computer, "GET", pathOf(work), undefined, 20_000)));
       } catch (error) {
-        if (error instanceof Refused) return error;
-        throw error;
+        if (!(error instanceof Refused)) throw error;
+        if (error instanceof Missing && error.status === 404) missing = true;
+        else {
+          refused ??= error;
+          silent.push({ computer, why: error.message });
+        }
       }
     }),
   );
-  const seen = answers.filter((one): one is Seen => !(one instanceof Refused));
-  if (seen.length === 0) {
-    // Not having it is an answer; being kept from it, or not reached at all, is what the bot hears.
-    const other = answers.find((one): one is Refused => one instanceof Refused && !(one instanceof Missing && one.status === 404));
-    if (other !== undefined && !answers.some((one) => one instanceof Missing && one.status === 404)) throw other;
-    return null;
+  const seen = found.sort((a, b) => Number(b.running) - Number(a.running) || Number(b.holds) - Number(a.holds))[0] as Seen | undefined;
+  if (named === null && !(seen?.running === true || seen?.holds === true) && (work.kind === "edit" || work.kind === "script")) {
+    const holder = await holderOf(ctx, work, seen);
+    if (typeof holder === "string") {
+      const away = silent.find((one) => slug(one.computer.name) === slug(holder));
+      if (away !== undefined) return { seen: seen ?? null, away };
+      const off = all.find((one) => one.online === false && slug(one.name) === slug(holder));
+      if (off !== undefined) return { seen: seen ?? null, away: { computer: off, why: `${off.name} is offline.` } };
+    } else if (holder === undefined && seen === undefined && silent.length > 0) return { seen: null, away: silent[0] };
   }
-  return seen.sort((a, b) => Number(b.running) - Number(a.running) || Number(b.holds) - Number(a.holds))[0];
+  // Not having it is an answer; being kept from it is what the bot hears.
+  if (seen === undefined && refused !== null && !missing) throw refused;
+  return { seen: seen ?? null, away: null };
+}
+
+/** `where`, for what needs the computer itself. `null`: it's on none that's online (an edit or script in the cloud). */
+export async function find(ctx: Ctx, work: Work, named: string | null): Promise<Seen | null> {
+  const { seen, away } = await where(ctx, work, named);
+  if (away !== null) throw new Refused(`${nameOf(work)} is on ${away.computer.name}, which can't be asked now: ${away.why} Nothing was changed. Try again in a few minutes.`);
+  return seen;
 }
 
 /** The computer a work is on, brought from the cloud to the freest one (or the one named) when it's on none. */
@@ -150,13 +193,37 @@ export async function conversation(ctx: Ctx, work: Work, seen: Seen): Promise<Sa
   return turns(doc(work, seen.row).chat);
 }
 
-/** An edit's review link, once it has one. */
-export async function reviewLink(ctx: Ctx, computer: Listed, work: Work): Promise<string | null> {
+/** What the relay's own database says, as the person. `undefined`: it can't be read just now. */
+async function cloudSays(ctx: Ctx, path: string, args: Record<string, unknown>): Promise<unknown> {
+  if (ctx.env.DB === undefined) return undefined;
+  try {
+    const answer = await answerOf(path, "query", livePortCtx(ctx.env.DB, ""), { ...args, caller: { sub: ctx.sub, admin: ctx.may.admin, perms: ctx.may.perms } });
+    if (answer.status === "success") return answer.value;
+  } catch (error) {
+    console.warn(`${path} for a bot: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return undefined;
+}
+
+/** An edit's review: its link, and whether that has the full-quality video (`qualityOf`). */
+export interface Review {
+  link: string | null;
+  full: Row | null;
+}
+
+/**
+ * An edit's review by the cloud's record, the same whichever computer shared it and whether or not that one answers;
+ * by `computer`'s word when the cloud can't be read.
+ */
+export async function reviewOf(ctx: Ctx, computer: Listed | null, work: Work): Promise<Review> {
+  const kept = await cloudSays(ctx, "reviews:get", { app: "edit", sourceId: work.id });
+  if (isObject(kept)) return { link: text(kept, "url"), full: qualityOf(ctx, kept) };
+  if (kept === null || computer === null) return { link: null, full: null };
   try {
     const review = await ask(ctx, computer, "GET", `/api/projects/${work.id}/review`);
-    return text(review, "url") ?? text(inner(review, "review"), "url");
+    return { link: text(review, "url") ?? text(inner(review, "review"), "url"), full: null };
   } catch (error) {
-    if (error instanceof Missing) return null;
+    if (error instanceof Missing) return { link: null, full: null };
     throw error;
   }
 }
@@ -165,22 +232,11 @@ export async function reviewLink(ctx: Ctx, computer: Listed, work: Work): Promis
 const HANDOFF_MS = 10 * 60_000;
 
 /**
- * Whether an edit's review link has the full-quality video to download, or only the small copy people watch: the
- * newest version's own word, from the relay's database as the person, so it's the same whichever computer shared it.
- * Null when there's no review, or it can't be read just now.
+ * Whether a review has the full-quality video to download, or only the small copy people watch: its newest version's
+ * own word. Null when it has none.
  */
-export async function fullQuality(ctx: Ctx, work: Work): Promise<Row | null> {
-  if (ctx.env.DB === undefined) return null;
-  const caller = { sub: ctx.sub, admin: ctx.may.admin, perms: ctx.may.perms };
-  let answer: Record<string, unknown>;
-  try {
-    answer = await answerOf("reviews:get", "query", livePortCtx(ctx.env.DB, ""), { app: "edit", sourceId: work.id, caller });
-  } catch (error) {
-    console.warn(`a review's full quality for a bot: ${error instanceof Error ? error.message : String(error)}`);
-    return null;
-  }
-  if (answer.status !== "success" || !isObject(answer.value)) return null;
-  const [newest] = rows(answer.value.versions).filter((one) => one.deleted !== true).sort((a, b) => Number(b.n) - Number(a.n));
+function qualityOf(ctx: Ctx, review: Row): Row | null {
+  const [newest] = rows(review.versions).filter((one) => one.deleted !== true).sort((a, b) => Number(b.n) - Number(a.n));
   if (newest === undefined) return null;
   const meta = isObject(newest.meta) ? newest.meta : {};
   const upload = isObject(meta.fullUpload) ? meta.fullUpload : null;
@@ -193,6 +249,9 @@ export async function fullQuality(ctx: Ctx, work: Work): Promise<Row | null> {
     ready: state === "ready",
     state,
     version: newest.n,
+    // A share over a version nobody had a note on keeps its number: when tells the new video from the one before.
+    shared_at: when(put),
+    ...(Number(meta.replacedAt) > 0 ? { replaced_the_one_before: true } : {}),
     ...(state === "uploading" && typeof upload?.total === "number" && upload.total > 0 ? { megabytes: Math.round(upload.total / 1e6), since: when(upload.since) } : {}),
     ...(state === "failed" ? { why } : {}),
     ...(state === "none" ? { why: "Only the small copy is there. share_for_review again puts the full-quality one up." } : {}),
@@ -209,7 +268,23 @@ async function askList(ctx: Ctx, computer: Listed, path: string): Promise<unknow
 
 export interface Status extends Row {
   work: string;
-  state: "working" | "needs_answer" | "retrying" | "failed" | "paused" | "idle";
+  state: "working" | "needs_answer" | "retrying" | "failed" | "paused" | "idle" | "unreachable";
+}
+
+/** What's known of a work whose computer can't be asked: never that it's idle. */
+export async function unreachable(ctx: Ctx, work: Work, seen: Seen | null, away: Away): Promise<Status> {
+  const { link, full } = work.kind === "edit" ? await reviewOf(ctx, null, work) : { link: null, full: null };
+  return {
+    work: nameOf(work),
+    ...(text(seen?.row, "name") === null ? {} : { name: seen?.row.name }),
+    state: "unreachable",
+    computer: away.computer.name,
+    link: linkOf(work, away.computer),
+    why: away.why,
+    note: "It's on that computer, so how it's going isn't known now: it may well still be working. Ask again in a few minutes before you count it as idle or done.",
+    ...(work.kind === "edit" ? { review_link: link } : {}),
+    ...(link === null || full === null ? {} : { full_quality: full }),
+  };
 }
 
 /** Where a work stands: what it's doing, what it waits on, when Edit tries again, what it asks, what it last said. */
@@ -217,7 +292,7 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
   const { computer, row } = seen;
   const base = { work: nameOf(work), computer: computer.name, link: linkOf(work, computer) };
   if (work.kind === "edit") {
-    const [jobs, said, review, full] = await Promise.all([ask(ctx, computer, "GET", "/api/host/jobs"), conversation(ctx, work, seen), reviewLink(ctx, computer, work), fullQuality(ctx, work)]);
+    const [jobs, said, { link: review, full }] = await Promise.all([ask(ctx, computer, "GET", "/api/host/jobs"), conversation(ctx, work, seen), reviewOf(ctx, computer, work)]);
     const mine = rows(jobs.jobs).filter((job) => job.project === work.id && ["running", "waiting", "queued", "failed"].includes(text(job, "state") ?? ""));
     const agent = inner(row, "agent");
     const doing = [
@@ -236,7 +311,7 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
     const failed = problems.some((one) => one.state === "failed" && one.retries_at === null);
     const state = agent?.paused === true ? "paused" : questions.length > 0 || asks !== null ? "needs_answer" : seen.running && agent?.running === true ? "working" : problems.some((one) => one.retries_at !== null) ? "retrying" : failed ? "failed" : seen.running || doing.length > 0 ? "working" : "idle";
     const last = said.filter((one) => one.who === "agent").at(-1);
-    return { ...base, name: row.name, state, doing, queued_messages: agent?.queued ?? 0, problems, waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, ...(review === null || full === null ? {} : { full_quality: full }), last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
+    return { ...base, name: row.name, state, doing, ...(rows(row.progress).length === 0 ? {} : { progress: rows(row.progress).map(({ at, ...one }) => ({ ...one, at: when(at) })) }), queued_messages: agent?.queued ?? 0, problems, waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, ...(review === null || full === null ? {} : { full_quality: full }), last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
   }
   if (work.kind === "script") {
     const said = await conversation(ctx, work, seen);

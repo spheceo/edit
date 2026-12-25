@@ -537,6 +537,7 @@ impl Bridge {
                     return;
                 };
                 let state = words(event.get("state"));
+                let by_agent = event.get("by_agent") == Some(&Value::Bool(true));
                 let waiting = words(event.get("waiting"));
                 let now = format!("{state}:{waiting}");
                 let was = self.last_export.insert(id.clone(), now.clone());
@@ -587,7 +588,7 @@ impl Bridge {
                             &format!("export done: {}", words(event.get("path"))),
                             Some(&id),
                             Severity::Info,
-                            Some(json!({ "path": path })),
+                            Some(json!({ "path": path, "by_agent": by_agent })),
                         );
                     }
                     "failed" => {
@@ -600,7 +601,7 @@ impl Bridge {
                             ),
                             Some(&id),
                             Severity::Error,
-                            None,
+                            Some(json!({ "by_agent": by_agent })),
                         );
                     }
                     "cancelled" => {

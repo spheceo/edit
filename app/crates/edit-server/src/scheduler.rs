@@ -212,6 +212,16 @@ impl Scheduler {
         let (active, _) = app.agent.heavy_projects();
         self.line.lock().snapshot(&active, self.budget)
     }
+    /// `project`'s clean at work: what it says, how far it is (0..1) and the seconds it has left at its pace.
+    pub fn clean_of(&self, project: &str) -> Option<(String, Option<f64>, Option<u64>)> {
+        self.line
+            .lock()
+            .active
+            .values()
+            .find(|work| work.kind == "clean" && work.project == project)
+            .map(|work| (work.label.clone(), work.progress, work.eta_s))
+    }
+
     pub fn memory_wait(&self, project: &str, waiting: bool) -> String {
         let mut line = self.line.lock();
         if !waiting {

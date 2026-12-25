@@ -76,7 +76,25 @@
   // coming, each level of Google's tree a round trip through Edit and the relay). A wait goes on while any tile's bytes
   // are arriving, and stops at once on a refusal, saying it (signed out, no key, today's maps used up, a key Google
   // blocks), never as a timeout.
-  const tiles = { came: 0, waiting: 0, refused: null, failed: null };
+  const tiles = { came: 0, waiting: 0, refused: null, failed: null, held: false };
+  // Google's tiles for the minute used up: Edit holds them a while and asks again (map_tiles.rs), and a map that gets
+  // none meanwhile isn't stuck. Asked only once none has come for a few seconds.
+  let asking = false;
+  let askedAt = 0;
+  const heldBack = () => {
+    const now = Date.now();
+    if (asking || tiles.waiting === 0 || now - tiles.came < 5000 || now - askedAt < 2000) return;
+    asking = true;
+    askedAt = now;
+    fetched(new URL("held", base).href)
+      .then((answer) => answer.json())
+      .then(({ ms }) => {
+        tiles.held = ms > 0;
+        if (tiles.held) tiles.came = Date.now();
+      })
+      .catch(() => {})
+      .finally(() => (asking = false));
+  };
   const isTile = (href) => {
     try {
       return new URL(String(href), here).pathname.includes("/v1/3dtiles/");
@@ -348,6 +366,7 @@
       const started = Date.now();
       while (!settled) {
         if (tiles.refused !== null) throw new Error(tiles.refused);
+        heldBack();
         if (Date.now() - Math.max(tiles.came, started) > STALL) throw new Error(stalled());
         render();
         await sleep(30);
@@ -556,10 +575,11 @@
         let idleTicks = 0;
         while (!tileset.tilesLoaded && mine === drawing) {
           if (tiles.refused !== null) throw new Error(tiles.refused);
+          heldBack();
           const now = Date.now();
           if (now - Math.max(tiles.came, started) > STALL) throw new Error(stalled());
           if (now - started > PATIENCE) {
-            const waiting = tiles.waiting > 0 ? `, ${tiles.waiting} asked for and unanswered` : "";
+            const waiting = tiles.held ? " (Google's map quota for this minute is used up; Edit goes on with it in a minute)" : tiles.waiting > 0 ? `, ${tiles.waiting} asked for and unanswered` : "";
             throw new Error(`the map's tiles didn't finish loading in ${Math.round(PATIENCE / 1000)} s${waiting}; the frame wasn't drawn`);
           }
           // WebKitGTK can hold tilesLoaded=false on low-priority off-screen tiles after all visible tiles finish.

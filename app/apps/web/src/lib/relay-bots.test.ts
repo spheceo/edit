@@ -229,6 +229,33 @@ describe("its tools", () => {
     expect(asked.filter((one) => one.method === "POST").map((one) => [one.host, one.body])).toEqual([[MINI, { pause: false }], [MINI, { pause: true }]]);
   });
 
+  it("say what's new: in the latest build, in one, between two, and in what a computer updates to", async () => {
+    const release = (build: string, day: string, body: string, more: Json = {}) => ({ tag_name: build, published_at: `2026-12-${day}T00:00:00Z`, draft: false, html_url: `https://github.com/spheceo/edit/releases/tag/${build}`, body, ...more });
+    const all = [
+      release("nightly-4", "24", "", { draft: true, published_at: null }),
+      release("nightly-1", "20", "Nightly build of Edit.\n\n- The first"),
+      release("nightly-3", "23", "**2 changes**\n- a summary\n\n### #92\n- Censor bars stay\n\n### #93\n- Censor bars stay\n\n### Other changes\n- Links come in\n\n---\n- Nightly build of Edit.\n"),
+      release("nightly-2", "22", "### Changes\r\n- Quicker\r\n\r\n---\r\nNightly build"),
+    ];
+    // Its key may be for issues alone: these anyone can read.
+    answers["GET /repos/spheceo/edit/releases"] = (one) => (one.headers.has("authorization") ? new Response(null, { status: 403 }) : one.path.endsWith("page=1") ? all : []);
+    const third = { build: "nightly-3", changes: ["Censor bars stay (#92, #93)", "Links come in"] };
+    expect((await use("get_changelog")).builds).toMatchObject([third]);
+    expect((await use("get_changelog", { to: "1" })).builds).toMatchObject([{ build: "nightly-1", changes: ["The first"] }]);
+    expect((await use("get_changelog", { from: "nightly-1" })).builds).toMatchObject([third, { build: "nightly-2", changes: ["Quicker"] }]);
+    expect((await use("get_changelog", { from: "nightly-3", to: "nightly-1" })).refused).toContain("swap");
+    expect((await use("get_changelog", { to: "nightly-4" })).refused).toContain("The latest is nightly-3");
+
+    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), update: { enabled: true, available: "nightly-3", phase: "idle" } });
+    answers["POST /api/bots/update"] = () => ({ updating: true, build: "nightly-2", to: "nightly-3", now: "Updating" });
+    expect(await use("update_computer", { computer: "Mac mini" })).toMatchObject({ updating: true, changes: [third] });
+    // The update goes in whether or not GitHub answers.
+    answers["GET /repos/spheceo/edit/releases"] = () => new Response(null, { status: 503 });
+    expect(await use("update_computer", { computer: "Mac mini" })).toMatchObject({ updating: true, changes: null, changes_note: expect.stringContaining("get_changelog") });
+    answers["POST /api/bots/update"] = () => ({ updating: false, build: "nightly-3", now: "It has the latest" });
+    expect(await use("update_computer", { computer: "Mac mini" })).toEqual({ computer: "Mac mini", updating: false, build: "nightly-3", now: "It has the latest" });
+  });
+
   it("quit and reopen a computer's Edit, one that hangs too, and only one that can", async () => {
     answers["POST /api/bots/restart"] = (one) => ({ restarting: true, now: one.body.now ? "Closing" : "Finishing first" });
     expect((await use("restart_computer", { computer: "Mac mini" })).refused).toContain("too old");
@@ -298,11 +325,15 @@ describe("its tools", () => {
       await write("reviews:publish", { title: "Cut", kind: "video", key: `${folder}/video.mp4`, meta: { languages } });
       const set = (meta: Json) => write("reviews:setMeta", { version: 1, meta });
       await set({ fullUpload: { folder, sent: 0, total: 2_400_000_000, at: clock, since: clock } });
-      expect(await quality()).toEqual({ ready: false, state: "uploading", version: 1, megabytes: 2_400, since: new Date(clock).toISOString(), languages: { es: false } });
+      expect(await quality()).toEqual({ ready: false, state: "uploading", version: 1, shared_at: expect.any(String), megabytes: 2_400, since: new Date(clock).toISOString(), languages: { es: false } });
       await set({ fullUpload: { folder, sent: 0, total: 9, at: clock, failed: "the drive went away" } });
       expect(await quality()).toMatchObject({ ready: false, state: "failed", why: "the drive went away" });
       await set({ fullKey: `${folder}/full.mp4`, fullUpload: null });
       expect(await quality()).toMatchObject({ ready: true, state: "ready", version: 1 });
+      expect(await quality()).not.toHaveProperty("replaced_the_one_before");
+      const replacedAt = Date.now() + 5_000;
+      await set({ replacedAt });
+      expect(await quality()).toMatchObject({ version: 1, shared_at: new Date(replacedAt).toISOString(), replaced_the_one_before: true });
       expect(await said("get_feedback")).toMatchObject({ ready: true });
       // Cleared to save room long after: only the small copy is left.
       await set({ fullKey: null });
@@ -321,6 +352,44 @@ describe("its tools", () => {
     expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "needs_answer", asks: "Which county is it?", answer_with: "send_message", review_link: "https://feedback.example/r/abc" });
     answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: true, queued: 0 } });
     expect((await use("get_status", { work: `edit:${PROJECT}` })).state).toBe("working");
+  });
+
+  it("never call an edit idle by another computer's old copy when its own doesn't answer", async () => {
+    const work = `edit:${PROJECT}`;
+    answers[`${MINI} GET /api/host/projects/${PROJECT}/state`] = () => {
+      throw new Error("no answer");
+    };
+    answers[`${BOOK} GET /api/host/projects/${PROJECT}/state`] = () => state({ lock: { cloud: true, here: false, holder: "Mac mini" } });
+    expect(await use("get_status", { work })).toMatchObject({ state: "unreachable", computer: "Mac mini", why: expect.stringContaining("can't be reached"), review_link: null });
+    // Nor is a message put on the old copy.
+    expect((await use("send_message", { work, text: "Shorter" })).refused).toContain("is on Mac mini");
+    expect(asked.some((one) => one.path.endsWith("/agent"))).toBe(false);
+    // On nobody else's, and the cloud can't say whose it is.
+    delete answers[`${BOOK} GET /api/host/projects/${PROJECT}/state`];
+    expect((await use("get_status", { work })).state).toBe("unreachable");
+    // Offline, with its lock not run out yet.
+    answers[`${BOOK} GET /api/host/projects/${PROJECT}/state`] = () => state({ lock: { cloud: true, here: false, holder: "Mac mini" } });
+    devices[0].online = false;
+    expect(await use("get_status", { work })).toMatchObject({ state: "unreachable", why: "Mac mini is offline." });
+    // Somebody else's computer has it: this one's copy is what there is.
+    answers[`${BOOK} GET /api/host/projects/${PROJECT}/state`] = () => state({ lock: { cloud: true, here: false, holder: "A teammate's" } });
+    expect((await use("get_status", { work })).state).toBe("idle");
+  });
+
+  it("give what a render has done, how fast and what's left", async () => {
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ progress: [{ what: "render", name: "map", done: 300, total: 900, unit: "frames", percent: 33, per_second: 10, eta_seconds: 60, at: clock }] });
+    expect((await use("get_status", { work: `edit:${PROJECT}` })).progress).toEqual([{ what: "render", name: "map", done: 300, total: 900, unit: "frames", percent: 33, per_second: 10, eta_seconds: 60, at: new Date(clock).toISOString() }]);
+  });
+
+  it("see and free a computer's disk space, and only when asked", async () => {
+    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), frees: true, storage: { free: 6_200_000_000, total: 245_000_000_000 } });
+    answers["GET /api/bots/space"] = () => ({ free: 6_200_000_000, total: 245_000_000_000, held: 90e9, could_free: 41_260_000_000, projects: [{ work: "edit:p1", name: "A", bytes: 30e9, state: "idle", why: "opened 9 days ago" }] });
+    answers["POST /api/bots/space"] = () => ({ freed: 41_260_000_000, free: 47_460_000_000 });
+    expect((await use("list_computers")).computers[0]).toMatchObject({ disk_free_gb: 6.2 });
+    expect(await use("computer_storage", { computer: "mini" })).toEqual({ computer: "Mac mini", free_gb: 6.2, total_gb: 245, edit_holds_gb: 90, could_free_gb: 41.3, projects: [{ work: "edit:p1", name: "A", state: "idle", why: "opened 9 days ago", gb: 30 }] });
+    expect(asked.some((one) => one.method === "POST" && one.path === "/api/bots/space")).toBe(false);
+    expect(await use("computer_storage", { computer: "mini", free_up: true })).toEqual({ computer: "Mac mini", freed_gb: 41.3, free_gb: 47.5 });
+    expect((await use("computer_storage", { computer: "book" })).refused).toContain("too old");
   });
 
   it("start an edit from a script's document on the freest computer, for the channel last used", async () => {
@@ -538,11 +607,26 @@ describe("telling bots", () => {
     await tell({ id: "e1", what: "finished", work: "edit:p999", text: "Shared for review", review: "https://feedback.example.com/r/1", full: false });
     await ring();
     expect(delivered().map((one) => one.body)).toMatchObject([{ work: "edit:p999", review_link: "https://feedback.example.com/r/1", full_quality: false }]);
-    expect((await use("notify_me")).hooks).toMatchObject([{ which: "all", what: ["finished", "needs_answer", "failed", "feedback", "offline"] }]);
+    expect((await use("notify_me")).hooks).toMatchObject([{ which: "all", what: ["finished", "shared", "needs_answer", "stalled", "failed", "feedback", "offline"] }]);
     await use("notify_me", { url: HOOK, key: "k-1", which: "mine" });
     await tell({ id: "e2", what: "finished", work: "edit:p999", text: "Done" });
     await ring();
     expect(delivered()).toHaveLength(1);
+  });
+
+  it("tells a bot only of the kinds of work it asked for", async () => {
+    expect(await use("notify_me", { url: HOOK, key: "k-1", kinds: ["edit", "script"] })).toMatchObject({ set_up: true });
+    expect((await use("notify_me")).hooks).toMatchObject([{ which: "all", kinds: ["edit", "script"] }]);
+    await tell({ id: "e1", what: "finished", work: "thumbnail:t1", text: "Done" });
+    await tell({ id: "e2", what: "finished", work: "script:s1", text: "Done" });
+    await ring();
+    expect(delivered().map((one) => one.body.work)).toEqual(["script:s1"]);
+    expect((await use("recent_events", { kinds: ["thumbnail"] })).events).toMatchObject([{ work: "thumbnail:t1" }]);
+    expect((await use("recent_events")).events).toHaveLength(2);
+    expect((await use("notify_me", { url: HOOK, key: "k-1", kinds: ["video"] })).refused).toContain("kinds is a list of");
+    // Set up again without it, it hears of everything.
+    await use("notify_me", { url: HOOK, key: "k-1" });
+    expect((await use("notify_me")).hooks).toMatchObject([{ kinds: ["edit", "script", "idea", "thumbnail"] }]);
   });
 
   it("takes a key its bot can't read, at an address that works once", async () => {
@@ -609,6 +693,22 @@ describe("telling bots", () => {
     await tell({ work: "edit:p555", of: "script:abc" });
     await tell({ id: "e1", what: "finished", work: "edit:p555", text: "Done" });
     expect((await use("recent_events")).events).toMatchObject([{ what: "finished", work: "edit:p555" }]);
+  });
+
+  it("keeps a version shared while the agent works on apart from the work being done", async () => {
+    await mark();
+    await use("notify_me", { url: HOOK, key: "k-1", what: ["finished"] });
+    await tell({ id: "s1", what: "shared", work: "edit:p123", text: "Shared for review: v2", review: "https://feedback.example.com/r/1", working: true, rev: 41 });
+    await tell({ id: "s2", what: "stalled", work: "edit:p123", text: "No further for 12 minutes" });
+    await ring();
+    expect(delivered()).toHaveLength(0);
+    // It's still going, so its computer going offline is still said.
+    devices[0].online = false;
+    await tell({ id: "e1", what: "finished", work: "edit:p999", text: "Done" });
+    const { events } = await use("recent_events");
+    expect(events).toMatchObject([{ what: "shared", agent_working: true, rev: 41, review_link: "https://feedback.example.com/r/1" }, { what: "stalled" }, { what: "finished" }]);
+    await ring(clock + 600_000);
+    expect((await use("recent_events")).events.map((one: Json) => one.what)).toContain("offline");
   });
 
   it("says once when a computer goes offline in the middle", async () => {

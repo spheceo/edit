@@ -13,7 +13,7 @@ use crate::mcp::registry::{Answer, Content, Failure, ToolCall, LOOK_TOOLS};
 use crate::App;
 
 /// Tools that can't go in a batch: they take long, or run batches themselves.
-const SLOW: [&str; 13] = [
+const SLOW: [&str; 14] = [
     "build_edit_stage",
     "batch",
     "caption_speakers",
@@ -25,6 +25,7 @@ const SLOW: [&str; 13] = [
     "place_voiceovers",
     "collect_images",
     "transcribe",
+    "find_leftover_text",
     "export",
     "wait",
 ];

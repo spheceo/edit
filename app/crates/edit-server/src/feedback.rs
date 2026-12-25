@@ -2632,9 +2632,6 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
         );
     }
     let path = call.string("path").map(str::to_owned);
-    let latest = reviews::newest_version(app, &project)
-        .and_then(|version| version.get("n").and_then(Value::as_i64))
-        .unwrap_or(0);
     let (_, replace) = reviews::next_share(app, &project);
     let languages = match call.args.get("languages").filter(|asked| asked.is_array()) {
         None => Vec::new(),
@@ -2669,11 +2666,24 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
     let shared = started
         .await
         .map_err(|error| format!("the share crashed ({error}); this is a bug in Edit"))??;
-    let replaced = latest > 0 && shared.version == latest;
+    // The file it was made from, to check moments of: another export of the whole edit was made for that (#230).
+    let file = reviews::newest_version(app, &project)
+        .and_then(|one| Some(one.get("path")?.as_str()?.to_owned()))
+        .map_or_else(String::new, |path| {
+            format!("\nThe file it was made from: {path} (check_sound with of \"review\" hears it, look_at_media with this path shows it).")
+        });
     Ok(text(format!(
-        "{} on the review link: {}{}",
-        if replaced {
-            format!("Replaced v{}", shared.version)
+        "{} on the review link: {}{}{file}",
+        if shared.replaced {
+            format!(
+                "Replaced v{} with this video (nobody had a note on it, so it keeps its number)",
+                shared.version
+            )
+        } else if shared.unchanged {
+            format!(
+                "The edit hasn't changed since v{0}, so it's still v{0}",
+                shared.version
+            )
         } else {
             format!("Shared as v{}", shared.version)
         },

@@ -1559,7 +1559,10 @@ async fn a_share_right_after_an_export_shares_that_file() {
         })
         .unwrap();
     share().await;
-    assert_eq!(versions(), 2, "a changed edit is the next version");
+    // With no note on it, the version there takes the new video, and the share says so (#229).
+    assert_eq!(versions(), 1, "a changed edit takes its place");
+    let job = client.app.jobs.get(&reviews::share_key(id)).unwrap();
+    assert_eq!(job.args["published"]["replaced"], true);
     let made = client.app.exports.list(home.path(), id);
     assert_eq!(made.len(), 1, "exported over the last one's file");
     assert_eq!(made[0].0.frames, 150, "and it's the edit as it is now");

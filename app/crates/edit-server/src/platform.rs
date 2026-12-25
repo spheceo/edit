@@ -436,7 +436,11 @@ async fn cache_pass(app: &Weak<App>, clean: bool) {
             crate::diag::info("cache", &line);
             if clean {
                 if let Some(app) = app.upgrade() {
-                    crate::exports::retention::run(app, false).await;
+                    crate::exports::retention::run(Arc::clone(&app), false).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::cache_cleanup::twins::run(&app);
+                    })
+                    .await;
                 }
             }
         }

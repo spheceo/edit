@@ -106,6 +106,8 @@ pub struct Entry {
     pub bytes: u64,
     /// `dev:ino`: the file, whichever of its names this is.
     pub file: (u64, u64),
+    /// Whose room it takes: its own, or the file's it shares its bytes with (cache_cleanup/twins.rs).
+    pub room: (u64, u64),
     /// The disk it's on.
     pub disk: u64,
     pub kind: Kind,
@@ -509,7 +511,7 @@ pub fn by_area<'a>(
     let mut areas: HashMap<String, u64> = HashMap::new();
     let mut seen = HashSet::new();
     for entry in entries {
-        if !seen.insert(entry.file) {
+        if !seen.insert(entry.room) {
             continue;
         }
         *areas.entry(area_of(cache, home, &entry.path)).or_default() += entry.bytes;
@@ -553,6 +555,7 @@ fn entry_of(root: &Root, path: &Path, meta: &std::fs::Metadata) -> Entry {
     Entry {
         bytes: meta.len(),
         file,
+        room: file,
         disk,
         kind: class.kind,
         at: mtime_ms(meta),
@@ -623,6 +626,46 @@ struct Inner {
     roots: Vec<Root>,
     built_roots: Vec<PathBuf>,
     built_at: u64,
+    twins: Twins,
+}
+
+/// Files that share their bytes with others (cache_cleanup/twins.rs).
+#[derive(Clone, Debug, Default)]
+pub struct Twins {
+    /// Each file, and the one whose room it takes.
+    pub of: HashMap<(u64, u64), (u64, u64)>,
+    /// How many share that room.
+    pub sharing: HashMap<(u64, u64), u64>,
+}
+
+impl Twins {
+    pub fn new(of: HashMap<(u64, u64), (u64, u64)>) -> Self {
+        let mut sharing = HashMap::new();
+        for room in of.values() {
+            *sharing.entry(*room).or_default() += 1;
+        }
+        Self { of, sharing }
+    }
+
+    /// Puts each of `entries` in the room it takes.
+    pub fn place(&self, entries: &mut [Entry]) {
+        for entry in entries {
+            if let Some(room) = self.of.get(&entry.file) {
+                entry.room = *room;
+            }
+        }
+    }
+
+    /// `file` removed: whether another still holds its bytes.
+    pub fn let_go(&mut self, file: (u64, u64)) -> bool {
+        let Some(room) = self.of.remove(&file) else {
+            return false;
+        };
+        self.sharing.get_mut(&room).is_some_and(|left| {
+            *left = left.saturating_sub(1);
+            *left > 0
+        })
+    }
 }
 
 /// The ledger itself: one per server.
@@ -659,6 +702,7 @@ impl Ledger {
         let mut entries = walk(&roots);
         {
             let inner = self.inner.lock();
+            inner.twins.place(&mut entries);
             // Whose each file is, as the last pass worked out, stays until it's worked out again.
             for entry in &mut entries {
                 if let Some(was) = inner.entries.get(&entry.path) {
@@ -702,6 +746,19 @@ impl Ledger {
         self.inner.lock().entries.get(path).cloned()
     }
 
+    pub fn twins(&self) -> Twins {
+        self.inner.lock().twins.clone()
+    }
+
+    /// The files that share their bytes, as last found.
+    pub fn set_twins(&self, twins: Twins) {
+        let mut inner = self.inner.lock();
+        for entry in inner.entries.values_mut() {
+            entry.room = twins.of.get(&entry.file).copied().unwrap_or(entry.file);
+        }
+        inner.twins = twins;
+    }
+
     /// Whose files are whose, as a pass worked out.
     pub fn set_owners(&self, owners: &[(String, Vec<String>)]) {
         let mut inner = self.inner.lock();
@@ -726,6 +783,7 @@ impl Ledger {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => {
                 let mut entry = entry_of(root, path, &meta);
+                inner.twins.place(std::slice::from_mut(&mut entry));
                 if let Some(was) = inner.entries.get(&shown) {
                     if was.file == entry.file && entry.project.is_none() {
                         entry.owners.clone_from(&was.owners);
@@ -795,7 +853,7 @@ impl Ledger {
             inner
                 .entries
                 .values()
-                .filter(|entry| entry.evictable && entry.disk == disk && seen.insert(entry.file))
+                .filter(|entry| entry.evictable && entry.disk == disk && seen.insert(entry.room))
                 .map(|entry| entry.bytes)
                 .sum(),
         )
@@ -807,7 +865,7 @@ impl Ledger {
         let mut out: BTreeMap<u64, Totals> = BTreeMap::new();
         let mut seen = HashSet::new();
         for entry in inner.entries.values() {
-            if seen.insert(entry.file) {
+            if seen.insert(entry.room) {
                 out.entry(entry.disk).or_default().add(entry);
             }
         }
@@ -826,7 +884,7 @@ impl Ledger {
                 entry.owners.iter().map(String::as_str).collect()
             };
             for owner in owners {
-                if seen.insert((owner.to_owned(), entry.file)) {
+                if seen.insert((owner.to_owned(), entry.room)) {
                     out.entry(owner.to_owned()).or_default().add(entry);
                 }
             }

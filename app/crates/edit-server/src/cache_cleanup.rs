@@ -53,6 +53,7 @@ pub(crate) mod archived;
 pub(crate) mod by_hand;
 mod confirm;
 mod storage;
+pub(crate) mod twins;
 pub(crate) use storage::{
     admit, admit_video_batch, ask_for_room, cache_floor, prepare_import, room_to_go_on, work_floor,
 };
@@ -1018,10 +1019,12 @@ fn intermediate(entry: &Entry, cache: &Path, used: &Used, recent_project: bool) 
 /// A preview can be a second name for a working copy. Only the last
 /// unlink frees its bytes. Count links together for a single directory
 /// deletion, since they are still all present while we walk the directory.
+/// The same goes for files that share their bytes (`twins`).
 fn released_bytes(
     path: &Path,
     meta: &std::fs::Metadata,
     links: &mut HashMap<(u64, u64), u64>,
+    twins: &mut ledger::Twins,
 ) -> u64 {
     if meta.is_dir() {
         return names_in(path)
@@ -1029,7 +1032,7 @@ fn released_bytes(
             .map(|name| path.join(name))
             .filter_map(|child| {
                 let meta = std::fs::symlink_metadata(&child).ok()?;
-                Some(released_bytes(&child, &meta, links))
+                Some(released_bytes(&child, &meta, links, twins))
             })
             .sum();
     }
@@ -1044,7 +1047,11 @@ fn released_bytes(
             }
         }
     }
-    meta.len()
+    if twins.let_go(ledger::file_id(meta).0) {
+        0
+    } else {
+        meta.len()
+    }
 }
 
 fn old_folder(path: &Path, cutoff: u64) -> bool {
@@ -1210,6 +1217,7 @@ struct Pass<'a> {
     gone_dirs: HashSet<String>,
     /// The names of each file with several counted so far, when nothing is deleted.
     links: HashMap<(u64, u64), u64>,
+    twins: ledger::Twins,
     why: HashMap<String, String>,
 }
 
@@ -1511,9 +1519,9 @@ impl Pass<'_> {
             return;
         }
         let bytes = if self.limits.dry {
-            released_bytes(path, &meta, &mut self.links)
+            released_bytes(path, &meta, &mut self.links, &mut self.twins)
         } else {
-            released_bytes(path, &meta, &mut HashMap::new())
+            released_bytes(path, &meta, &mut HashMap::new(), &mut self.twins)
         };
         let kind = entry.map_or("other", |entry| entry.kind.name()).to_owned();
         let removed = if self.limits.dry {
@@ -2176,6 +2184,7 @@ impl Cleaner {
     pub fn count(&self, ctx: &Context) -> String {
         let _lane = self.lane.lock();
         self.entries(ctx);
+        twins::remembered(&self.ledger, &ctx.cache);
         self.ledger.summary()
     }
 
@@ -2205,7 +2214,9 @@ impl Cleaner {
         let app = self.owner.get().and_then(std::sync::Weak::upgrade);
         let started = std::time::Instant::now();
         let mut entries = if limits.dry {
-            ledger::walk(&ledger::roots_of(&ctx.home, &ctx.cache))
+            let mut entries = ledger::walk(&ledger::roots_of(&ctx.home, &ctx.cache));
+            self.ledger.twins().place(&mut entries);
+            entries
         } else {
             self.entries(ctx)
         };
@@ -2229,6 +2240,7 @@ impl Cleaner {
             gone: HashSet::new(),
             gone_dirs: HashSet::new(),
             links: HashMap::new(),
+            twins: self.ledger.twins(),
             why: HashMap::new(),
         };
         let names = names_in(&ctx.cache);
@@ -2360,7 +2372,7 @@ impl Cleaner {
         let mut bytes = 0;
         let mut owned: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         for entry in &entries {
-            if seen.insert(entry.file) {
+            if seen.insert(entry.room) {
                 bytes += entry.bytes;
             }
             let owners: Vec<&str> = if entry.owners.is_empty() {
@@ -2369,7 +2381,7 @@ impl Cleaner {
                 entry.owners.iter().map(String::as_str).collect()
             };
             for owner in owners {
-                if !owned_seen.insert((owner.to_owned(), entry.file)) {
+                if !owned_seen.insert((owner.to_owned(), entry.room)) {
                     continue;
                 }
                 let one = owned.entry(owner.to_owned()).or_default();
@@ -2481,7 +2493,7 @@ impl Cleaner {
                         && is_copy(entry)
                         && self.ledger.get(&entry.path).is_none()
                     {
-                        if seen.insert(entry.file) {
+                        if seen.insert(entry.room) {
                             bytes += entry.bytes;
                         }
                         files += 1;
@@ -2500,6 +2512,7 @@ impl Cleaner {
                     gone: HashSet::new(),
                     gone_dirs: HashSet::new(),
                     links: HashMap::new(),
+                    twins: self.ledger.twins(),
                     why,
                 };
                 held = pass.held(&entries, |entry| {
@@ -2535,6 +2548,7 @@ impl Cleaner {
                     gone: HashSet::new(),
                     gone_dirs: HashSet::new(),
                     links: HashMap::new(),
+                    twins: self.ledger.twins(),
                     why,
                 };
                 held = pass.held(&entries, |entry| {

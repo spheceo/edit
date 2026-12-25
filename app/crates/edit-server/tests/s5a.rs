@@ -3582,6 +3582,9 @@ async fn only_the_mac_editing_a_project_fetches_its_footage_back() {
     }
     let _turn = SERIAL.lock().await;
     let (base, world) = mock().await;
+    // A keeps the project through a stall of the whole computer longer than the usual 3 s (Dec 25, CI's Mac: B had it
+    // before the footage was back).
+    world.lock().unwrap().lease_ms = Some(60_000);
     let (home_a, home_b) = (Home::new(), Home::new());
     let a = open(&home_a, &base, true);
     let b = open(&home_b, &base, true);

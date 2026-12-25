@@ -1761,6 +1761,14 @@ async fn render_of(
     (made, began.elapsed())
 }
 
+/// What Edit has logged. Its file is whichever home's was opened last, and the other tests open theirs meanwhile.
+fn said() -> String {
+    edit_server::diag::lines(usize::MAX)
+        .iter()
+        .map(|line| format!("{}\n", line.message))
+        .collect()
+}
+
 /// The pictures of a video, each by its hash.
 fn pictures_of(path: &str) -> String {
     let out = std::process::Command::new("ffmpeg")
@@ -1820,12 +1828,10 @@ window.seek = (t) => { box.value = t > 0.31 && t < 0.55 ? "MMMMMM" : "M"; };
             "frame {at}: {dark}"
         );
     }
-    let said = std::fs::read_dir(home.path().join("logs"))
-        .unwrap()
-        .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
-        .collect::<String>();
+    let said = said();
     assert!(
-        !said.contains("typed's pictures aren't what their names say"),
+        said.contains("typed rendered in Chrome")
+            && !said.contains("typed's pictures aren't what their names say"),
         "{said}"
     );
     server.stop().await;
@@ -1866,10 +1872,7 @@ async fn an_effect_drawn_by_several_pages_is_the_one_a_single_page_draws() {
             let id = project(&client, "Counting", 1920, 1080, false).await;
             let counting = moving_page(1920, 1080, 6, true);
             render_of(&client, &id, "counting", &counting, 180).await;
-            let said = std::fs::read_dir(home.path().join("logs"))
-                .unwrap()
-                .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
-                .collect::<String>();
+            let said = said();
             let apart = |name: &str| {
                 said.lines().any(|line| {
                     line.contains(&format!(": {name} starts over"))
@@ -1890,13 +1893,6 @@ async fn a_canvas_is_read_as_the_browser_shows_it() {
     let home = Home::new();
     let Some((client, server)) = drawing(&home, 1).await else {
         return;
-    };
-    // The file is whichever home's was opened last, and the other tests open theirs meanwhile.
-    let said = || -> String {
-        edit_server::diag::lines(usize::MAX)
-            .iter()
-            .map(|line| format!("{}\n", line.message))
-            .collect()
     };
     let shape = |style: &str, more: &str, each: &str| {
         format!(

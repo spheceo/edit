@@ -559,6 +559,30 @@ impl Logo {
             Method::Blend(_) => "inverse-blend",
         }
     }
+    /// Where its own edges are. A guide can be drawn wider than the mark, and
+    /// a caption that crosses the rest of it is still a caption.
+    pub fn ink(&self, (w, h): (usize, usize)) -> Rect {
+        if self.guide.is_none() || matches!(self.method, Method::Solid(..)) {
+            return self.rect;
+        }
+        let points = self.probes.iter().map(|p| {
+            if p.uv {
+                (p.i / w * 2 + 1) * w + (p.i % w)
+            } else {
+                p.i
+            }
+        });
+        let ink = patch::bounds(&points.collect::<Vec<_>>(), w);
+        let (l, t, r, b) = patch::pad(ink.unwrap_or(self.rect), h / 90, (w, h));
+        let (x0, y0, x1, y1) = self.rect;
+        (l.max(x0), t.max(y0), r.min(x1), b.min(y1))
+    }
+
+    /// Whether it can be seen in this frame.
+    pub fn shown(&self, f: &Frame) -> bool {
+        let at = f.pts.seconds();
+        at >= self.span[0] && at < self.span[1] && visible(&self.probes, f)
+    }
     pub fn apply(
         &mut self,
         f: &mut Frame,
@@ -566,8 +590,7 @@ impl Logo {
         motion: Option<&super::motion::Motion>,
         nearby: &[std::sync::Arc<super::motion::View>],
     ) -> Result<bool, String> {
-        let at = f.pts.seconds();
-        if at < self.span[0] || at >= self.span[1] || !visible(&self.probes, f) {
+        if !self.shown(f) {
             return Ok(false);
         }
         match &mut self.method {
@@ -703,7 +726,6 @@ pub(super) fn locate(
         }) {
             return Err("Combine overlapping logo guides for the same time range".into());
         }
-        marks.retain(|m| m.guide.is_some() || !overlaps(m.rect, rect));
         marks.push(Mark {
             rect,
             span: [g.start, g.end],
@@ -781,7 +803,14 @@ pub(super) fn locate(
         }
         // Bound retained blend tables and brush geometry across all guides.
         let (l, t, r, b) = patch::pad(rect, h / 24, (w, h));
-        area += (r - l) * (b - t);
+        // The same mark inside a guide is only there once.
+        let twice = !guided
+            && guides
+                .iter()
+                .any(|g| g.kind == Target::Logo && overlaps(g.rect(w, h), rect));
+        if !twice {
+            area += (r - l) * (b - t);
+        }
         if area > 5_000_000 {
             return Err(
                 "Too many large logo masks. Try a shorter preview or tighter guides.".into(),

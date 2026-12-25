@@ -5,6 +5,7 @@
 
 use super::{
     band::Band,
+    flash::Flashes,
     glyph::{self, Row},
     patch::{self, Patch},
     plate::{self, Plate},
@@ -12,13 +13,17 @@ use super::{
 };
 use crate::{mask::Rect, Frame};
 type Yuv = [u8; 3];
+/// How far past a guide's times the line it points at is followed, in seconds.
+const PAST_GUIDE: f64 = 0.5;
+/// The share of a line's strokes that have to show for it to be read.
+const READ: usize = 69;
 fn yuv(f: &Frame, p: usize) -> Yuv {
     let c = p / f.w / 2 * f.w + ((p % f.w) & !1);
     [f.y[p], f.uv[c], f.uv[c + 1]]
 }
 
 #[derive(Clone)]
-struct Cue {
+pub(super) struct Cue {
     pub rect: Rect,
     pub ink: Yuv,
     pub probe: Vec<usize>,
@@ -111,7 +116,7 @@ impl Cue {
             class,
             hits,
         } = *rows.iter().max_by_key(|r| r.hits)?;
-        let (w, h) = (f.w, f.h);
+        let (_, h) = (f.w, f.h);
         for r in &rows {
             if class == r.class
                 && r.hits >= hits / 5
@@ -126,7 +131,19 @@ impl Cue {
                 );
             }
         }
-        if rect.3 - rect.1 > h / 5 {
+        Self::inside(f, rect, class, hits, exclude)
+    }
+
+    /// The lettering of one colour inside a line's box.
+    pub fn inside(
+        f: &Frame,
+        rect: Rect,
+        class: usize,
+        hits: usize,
+        exclude: &[Rect],
+    ) -> Option<Self> {
+        let (w, h) = (f.w, f.h);
+        if rect.3.saturating_sub(rect.1) > h / 5 {
             return None;
         }
         let mut pts = vec![];
@@ -171,7 +188,7 @@ impl Cue {
     fn timed(&self, shot: &[Frame], i: usize, j: usize) -> bool {
         let frame = &shot[i];
         let (w, h) = (frame.w, frame.h);
-        let (l, t, r, b) = self.rect;
+        let (l, t, r, _) = self.rect;
         if t < h / 2 || r - l < w / 8 || j - i < 3 {
             return false;
         }
@@ -179,29 +196,8 @@ impl Cue {
             if self.score(off) > 40 {
                 return false;
             }
-            let (x0, y0, x1, y1) = patch::pad(self.rect, h / 9, (w, h));
-            let mut same = 0;
-            let mut changed = 0;
-            let mut count = 0;
-            let margin = (h / 48).max(2);
-            for y in (y0..y1).step_by((h / 65).max(2)) {
-                for x in (x0..x1).step_by((h / 65).max(2)) {
-                    if x + margin >= l && x < r + margin && y + margin >= t && y < b + margin {
-                        continue;
-                    }
-                    let p = y * w + x;
-                    let a = yuv(off, p);
-                    let b = yuv(on, p);
-                    changed += usize::from(a[0].abs_diff(b[0]) >= 3);
-                    same += usize::from(
-                        a[0].abs_diff(b[0]) < 19
-                            && a[1].abs_diff(b[1]) < 13
-                            && a[2].abs_diff(b[2]) < 13,
-                    );
-                    count += 1;
-                }
-            }
-            same > 20 && same * 4 >= count * 3 && changed * 20 >= count
+            let near = self.surroundings(off, on);
+            near.stay() && near.move_a_little()
         };
         // A repeated background picture can coincide with the very first
         // or last frame of a caption. Check one frame farther inside the
@@ -212,6 +208,33 @@ impl Cue {
                     .iter()
                     .rev()
                     .any(|on| transition(&shot[j], on)))
+    }
+
+    /// The picture around the line in two frames.
+    pub fn surroundings(&self, off: &Frame, on: &Frame) -> Surroundings {
+        let (w, h) = (off.w, off.h);
+        let (l, t, r, b) = self.rect;
+        let (x0, y0, x1, y1) = patch::pad(self.rect, h / 9, (w, h));
+        let margin = (h / 48).max(2);
+        let mut near = Surroundings::default();
+        for y in (y0..y1).step_by((h / 65).max(2)) {
+            for x in (x0..x1).step_by((h / 65).max(2)) {
+                if x + margin >= l && x < r + margin && y + margin >= t && y < b + margin {
+                    continue;
+                }
+                let p = y * w + x;
+                let a = yuv(off, p);
+                let b = yuv(on, p);
+                near.changed += usize::from(a[0].abs_diff(b[0]) >= 3);
+                near.same += usize::from(
+                    a[0].abs_diff(b[0]) < 19
+                        && a[1].abs_diff(b[1]) < 13
+                        && a[2].abs_diff(b[2]) < 13,
+                );
+                near.count += 1;
+            }
+        }
+        near
     }
 
     fn like(&self, [y, u, v]: Yuv) -> bool {
@@ -225,6 +248,39 @@ impl Cue {
             y.abs_diff(c) < 39 && u.abs_diff(d).max(v.abs_diff(e)) < 26
         }
     }
+    /// Whether the line is in this frame too, a little way off.
+    pub fn moved(&self, f: &Frame) -> bool {
+        let far = (f.h / 24) as isize;
+        let probes = self
+            .probe
+            .iter()
+            .step_by(self.probe.len().div_ceil(80))
+            .collect::<Vec<_>>();
+        let most = probes.len() / 4;
+        let d = (f.h / 230).max(2) * 5;
+        let shown = |x: usize, y: usize| {
+            x >= d
+                && x + d < f.w
+                && y < f.h
+                && self.like(yuv(f, y * f.w + x))
+                && (self.plain || !self.white || glyph::contrast(f, x, y, 1))
+        };
+        let step = (f.h / 360).max(1);
+        (-far..=far).step_by(step).any(|dy| {
+            (-far..=far).step_by(step).any(|dx| {
+                let mut missed = 0;
+                probes.iter().all(|&&p| {
+                    let on = (p % f.w)
+                        .checked_add_signed(dx)
+                        .zip((p / f.w).checked_add_signed(dy))
+                        .is_some_and(|(x, y)| shown(x, y));
+                    missed += usize::from(!on);
+                    missed <= most
+                })
+            })
+        })
+    }
+
     pub fn score(&self, f: &Frame) -> usize {
         self.probe
             .iter()
@@ -238,19 +294,164 @@ impl Cue {
     }
 }
 
+/// How many of the points around a line stayed, and how many moved at all.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Surroundings {
+    same: usize,
+    changed: usize,
+    count: usize,
+}
+
+impl Surroundings {
+    pub fn stay(self) -> bool {
+        self.same > 20 && self.same * 4 >= self.count * 3
+    }
+    /// Another picture altogether.
+    pub fn gone(self) -> bool {
+        self.same * 2 < self.count
+    }
+    /// Footage, not a title on a flat card.
+    pub fn move_a_little(self) -> bool {
+        self.changed * 20 >= self.count
+    }
+}
+
 #[derive(Clone)]
-struct Entry {
+pub(super) struct Entry {
     track: usize,
+    /// Which of the plan's regions it's part of.
+    region: usize,
     cue: Cue,
     span: [f64; 2],
+    /// When its strokes are there in full. On either side it fades.
+    solid: [f64; 2],
     search: Rect,
     backing: Option<Plate>,
     patch: Option<Patch>,
 }
 
+impl Entry {
+    pub fn solid(self, solid: [f64; 2]) -> Self {
+        Self { solid, ..self }
+    }
+
+    /// On a plate the scene shows through, which is lifted by how dark it is.
+    pub fn see_through(&self) -> bool {
+        self.backing.as_ref().is_some_and(|p| !p.opaque())
+    }
+
+    /// The same words in the same place.
+    pub fn is(&self, other: &Self) -> bool {
+        let near = |a: usize, b: usize| a.abs_diff(b) <= 6;
+        let (a, b) = (self.cue.rect, other.cue.rect);
+        let covers = |one: &Self, two: &Self| {
+            two.patch.as_ref().is_none_or(|patch| {
+                let (l, t, r, b) = patch.rect;
+                let w = patch.width();
+                let on = |p: usize| {
+                    let (x, y) = (p % w, p / w);
+                    (l..r).contains(&x) && (t..b).contains(&y) && patch.covers(x, y)
+                };
+                let hits = one.cue.probe.iter().filter(|&&p| on(p)).count();
+                hits * 10 >= one.cue.probe.len() * 9
+            })
+        };
+        near(a.0, b.0)
+            && near(a.1, b.1)
+            && near(a.2, b.2)
+            && near(a.3, b.3)
+            && covers(self, other)
+            && covers(other, self)
+    }
+
+    pub fn bounds(&self) -> Rect {
+        self.backing.as_ref().map_or(self.cue.rect, |p| p.rect)
+    }
+
+    fn fill(
+        &mut self,
+        f: &mut Frame,
+        band: &mut Band,
+        score: usize,
+        plates: &mut Vec<Rect>,
+    ) -> Result<bool, String> {
+        let Some(patch) = &mut self.patch else {
+            let line = (score >= 85).then_some(self.cue.rect);
+            return Ok(band.repair(f, self.search, self.cue.ink, line));
+        };
+        if let Some(backing) = &self.backing {
+            backing.restore(f);
+        }
+        patch.apply(f)?;
+        match &self.backing {
+            None => patch.texture(f, &[]),
+            Some(plate) if !plate.opaque() => {
+                plate.stabilize(f);
+                plates.push(plate.rect);
+            }
+            Some(_) => {}
+        }
+        Ok(true)
+    }
+
+    fn method(&self) -> &'static str {
+        match &self.backing {
+            Some(p) if p.opaque() => "opaque-plate",
+            Some(_) => "inverse-plate",
+            None if self.patch.is_some() => "strokes",
+            None => "tracked-ink",
+        }
+    }
+
+    /// The fill for a line read on these frames. None where its strokes can't be told apart.
+    pub fn read(
+        samples: &[Frame],
+        mut cue: Cue,
+        area: Option<Rect>,
+        exclude: &[Rect],
+        guided: bool,
+    ) -> Option<Self> {
+        let (w, h) = (samples.first()?.w, samples.first()?.h);
+        let white = white_ink(samples, &cue, area, exclude);
+        if let Some(rect) = patch::bounds(&white, w) {
+            cue.rect = rect;
+        }
+        let backing = plate::measure(samples, cue.rect, area).filter(|p| {
+            // A cast shadow behind coloured letters can make a dark
+            // baseline. A real plate extends past both ends of the ink.
+            let pad = (h / 180).max(1);
+            cue.white
+                || (p.rect.0 + pad < cue.rect.0
+                    && p.rect.2 > cue.rect.2 + pad
+                    && p.rect.1 + pad <= cue.rect.1
+                    && p.rect.3 >= cue.rect.3 + pad)
+        });
+        let patch = if cue.plain || cue.white || backing.is_some() {
+            Some(static_ink(samples, &cue, backing.as_ref(), &white, guided)?)
+        } else {
+            None
+        };
+        let (_, t, _, b) = cue.rect;
+        Some(Self {
+            track: 0,
+            region: 0,
+            solid: [f64::NEG_INFINITY, f64::INFINITY],
+            search: area.unwrap_or((0, t.saturating_sub(h / 18), w, (b + h / 18).min(h))),
+            span: [0.; 2],
+            cue,
+            backing,
+            patch,
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Captions {
     entries: Vec<Entry>,
+    /// Lines, and ends of lines, only the look at every frame saw (`flash`).
+    brief: Vec<Entry>,
+    /// Those that could be read in the frame being repaired.
+    read: Vec<(Cue, usize)>,
     band: Band,
 }
 
@@ -422,7 +623,6 @@ impl Captions {
         guides: &[Guide],
         duration: f64,
         regions: &mut Vec<Region>,
-        strict: bool,
     ) -> Result<Self, String> {
         let mut out = Self::default();
         // Guides add independent rows. A left-aligned translation must not
@@ -446,11 +646,116 @@ impl Captions {
             for region in regions.iter_mut().rev().take(out.entries.len() - first) {
                 region.guide = guide.map(|(index, _)| index);
             }
-            if strict && guide.is_some() && out.entries.len() == first {
-                return Err("Couldn't verify any lettering inside the timed subtitle guide".into());
-            }
         }
         Ok(out)
+    }
+
+    /// Takes in what the look at every frame found. A line the samples also
+    /// saw stays one line, with the frames on either side they didn't. A guide
+    /// vouches for what's inside it, and takes the line to its real ends if
+    /// they're only just past the times it was given.
+    pub fn add(
+        &mut self,
+        flashes: &Flashes,
+        guides: &[(usize, Rect, [f64; 2])],
+        regions: &mut Vec<Region>,
+        keep: impl Fn(Rect) -> bool,
+    ) -> Vec<Region> {
+        let mut unsure = Vec::new();
+        for flash in &flashes.0 {
+            let entry = &flash.entry;
+            let bounds = entry.bounds();
+            let [start, end] = flash.span;
+            let mut guided = false;
+            for &(guide, area, [from, to]) in guides {
+                let shared = (bounds.2.min(area.2)).saturating_sub(bounds.0.max(area.0))
+                    * (bounds.3.min(area.3)).saturating_sub(bounds.1.max(area.1));
+                let whole = (bounds.2 - bounds.0) * (bounds.3 - bounds.1);
+                if start >= to || end <= from || shared * 10 < whole * 7 {
+                    continue;
+                }
+                guided = true;
+                let near = |at: f64, edge: f64| {
+                    if (at - edge).abs() <= PAST_GUIDE {
+                        at
+                    } else {
+                        edge
+                    }
+                };
+                let span = [
+                    if start < from {
+                        near(start, from)
+                    } else {
+                        start
+                    },
+                    if end > to { near(end, to) } else { end },
+                ];
+                regions.push(Region {
+                    kind: "subtitle",
+                    guide: Some(guide),
+                    method: entry.method(),
+                    bounds,
+                    span: [span[0].max(0.), span[1]],
+                });
+                self.brief.push(Entry {
+                    track: usize::MAX,
+                    region: regions.len() - 1,
+                    span,
+                    ..entry.clone()
+                });
+            }
+            if keep(bounds) {
+                continue;
+            }
+            if !flash.proven {
+                if flash.likely && !guided {
+                    unsure.push(Region {
+                        kind: "subtitle",
+                        guide: None,
+                        method: entry.method(),
+                        bounds,
+                        span: [start.max(0.), end],
+                    });
+                }
+                continue;
+            }
+            let same = self.entries.iter().find(|e| {
+                let span = regions[e.region].span;
+                regions[e.region].guide.is_none()
+                    && span[0] < end
+                    && start < span[1]
+                    && crate::mask::overlaps(e.cue.rect, entry.cue.rect)
+            });
+            let region = if let Some(line) = same {
+                let region = &mut regions[line.region];
+                region.span = [region.span[0].min(start.max(0.)), region.span[1].max(end)];
+                line.region
+            } else {
+                regions.push(Region {
+                    kind: "subtitle",
+                    guide: None,
+                    method: entry.method(),
+                    bounds,
+                    span: [start.max(0.), end],
+                });
+                regions.len() - 1
+            };
+            self.brief.push(Entry {
+                track: usize::MAX,
+                region,
+                span: flash.span,
+                ..entry.clone()
+            });
+        }
+        // What the samples took is no longer in question.
+        unsure.retain(|one| {
+            !regions.iter().any(|r| {
+                r.span[0] < one.span[1]
+                    && one.span[0] < r.span[1]
+                    && crate::mask::overlaps(r.bounds, one.bounds)
+            })
+        });
+        unsure
     }
 
     fn scan(
@@ -504,36 +809,13 @@ impl Captions {
                 (time - step).max(guide.map_or(0., |g| g.start)),
                 (shot[j - 1].pts.seconds() + 2. * step).min(guide.map_or(duration, |g| g.end)),
             ];
-            // A guide owns the timing of this line, even when the normal
-            // detector can also read it. Leave other lines independent.
-            if guide.is_none()
-                && self.entries.iter().any(|e| {
-                    e.track != track
-                        && time < e.span[1]
-                        && shot[j - 1].pts.seconds() >= e.span[0]
-                        && crate::mask::overlaps(e.cue.rect, cue.rect)
-                })
-            {
+            let Some(entry) = Entry::read(samples, cue, area, exclude, guide.is_some()) else {
                 i = j;
                 continue;
-            }
-            let white = white_ink(samples, &cue, area, exclude);
-            if let Some(rect) = patch::bounds(&white, w) {
-                cue.rect = rect;
-            }
-            let backing = plate::measure(samples, cue.rect, area).filter(|p| {
-                // A cast shadow behind coloured letters can make a dark
-                // baseline. A real plate extends past both ends of the ink.
-                let pad = (h / 180).max(1);
-                cue.white
-                    || (p.rect.0 + pad < cue.rect.0
-                        && p.rect.2 > cue.rect.2 + pad
-                        && p.rect.1 + pad <= cue.rect.1
-                        && p.rect.3 >= cue.rect.3 + pad)
-            });
-            let fixed = cue.plain || cue.white || backing.is_some();
+            };
+            let cue = &entry.cue;
             if cue.white
-                && backing.is_none()
+                && entry.backing.is_none()
                 && guide.is_none()
                 && (cue.ink[0] < 203
                     || cue.strength < 160
@@ -543,8 +825,8 @@ impl Captions {
                 i = j;
                 continue;
             }
-            let bounds = backing.as_ref().map_or(cue.rect, |p| p.rect);
-            if fixed {
+            let bounds = entry.bounds();
+            if entry.patch.is_some() {
                 // A long run of changing 4K plates can otherwise accumulate
                 // a full brush for every sample, multiplied by the workers.
                 let area = |r: Rect| (r.2 - r.0) * (r.3 - r.1);
@@ -555,30 +837,25 @@ impl Captions {
                     .map(|p| area(p.rect))
                     .sum::<usize>();
                 if used + area(bounds) > 5_000_000 {
+                    // A guide has this line already.
+                    if guide.is_none()
+                        && self.entries.iter().any(|e| {
+                            e.track != track
+                                && time < e.span[1]
+                                && shot[j - 1].pts.seconds() >= e.span[0]
+                                && crate::mask::overlaps(e.cue.rect, entry.cue.rect)
+                        })
+                    {
+                        i = j;
+                        continue;
+                    }
                     return Err("Too many large caption masks. Try a shorter preview.".into());
                 }
             }
-            let patch = if fixed {
-                static_ink(samples, &cue, backing.as_ref(), &white, guide.is_some())
-            } else {
-                None
-            };
-            if fixed && patch.is_none() {
-                i = j;
-                continue;
-            }
-            let (_, t, _, b) = cue.rect;
-            let search = area.unwrap_or((0, t.saturating_sub(h / 18), w, (b + h / 18).min(h)));
-            let method = match &backing {
-                Some(p) if p.opaque() => "opaque-plate",
-                Some(_) => "inverse-plate",
-                None if fixed => "strokes",
-                None => "tracked-ink",
-            };
             regions.push(Region {
                 kind: "subtitle",
                 guide: None,
-                method,
+                method: entry.method(),
                 bounds,
                 span: [
                     time,
@@ -587,70 +864,102 @@ impl Captions {
             });
             self.entries.push(Entry {
                 track,
-                cue,
+                region: regions.len() - 1,
                 span,
-                search,
-                backing,
-                patch,
+                ..entry
             });
             i = j;
         }
         Ok(())
     }
+    /// Gives the see-through plates it lifted, and every line it repaired.
     pub fn apply(
         &mut self,
         f: &mut Frame,
-        offset: usize,
         policy: &mut Option<&mut crate::Repair>,
-    ) -> Result<Vec<Rect>, String> {
+    ) -> Result<(Vec<Rect>, Vec<Rect>), String> {
         let at = f.pts.seconds();
         let mut choices = self
             .entries
             .iter_mut()
-            .enumerate()
-            .filter(|(i, e)| {
+            .filter(|e| {
                 at >= e.span[0]
                     && at < e.span[1]
-                    && policy.as_ref().is_none_or(|p| p.automatic(offset + *i, at))
+                    && policy.as_ref().is_none_or(|p| p.automatic(e.region, at))
             })
-            .map(|(i, e)| (e.cue.score(f), i, e))
+            .map(|e| (e.cue.score(f), e))
             .collect::<Vec<_>>();
-        choices.sort_unstable_by_key(|(score, _, e)| (e.track, std::cmp::Reverse(*score)));
+        choices.sort_by_key(|(score, e)| (e.track, std::cmp::Reverse(*score)));
+        // The next words can cover half of this line's strokes by chance, and
+        // its brush would leave them in pieces. Theirs fits better.
+        let mut brief = self
+            .brief
+            .iter_mut()
+            .filter(|e| {
+                at >= e.span[0]
+                    && at < e.span[1]
+                    && policy.as_ref().is_none_or(|p| p.automatic(e.region, at))
+            })
+            .map(|e| (e.cue.score(f), e))
+            .collect::<Vec<_>>();
+        brief.sort_by_key(|(_, e)| std::cmp::Reverse(e.cue.strength));
+        choices.retain(|(score, line)| {
+            !brief.iter().any(|(better, e)| {
+                *better > score + 12 && crate::mask::overlaps(e.cue.rect, line.cue.rect)
+            })
+        });
+        self.read.clear();
+        if policy.is_some() {
+            let all = choices.iter().chain(&brief);
+            let read = all.filter(|(score, _)| *score > READ);
+            self.read
+                .extend(read.map(|(_, e)| (e.cue.clone(), e.region)));
+        }
         let mut placed = Vec::new();
         let mut plates = Vec::new();
-        for (score, index, e) in choices {
+        for (score, e) in choices {
             if placed
                 .iter()
                 .any(|&(track, rect)| track == e.track || crate::mask::overlaps(rect, e.cue.rect))
             {
                 continue;
             }
-            if let Some(p) = &mut e.patch {
-                if score < 52 {
-                    continue;
-                }
-                if let Some(backing) = &e.backing {
-                    backing.restore(f);
-                }
-                p.apply(f)?;
-                if e.backing.is_none() {
-                    p.texture(f, &[]);
-                }
-                if let Some(plate) = e.backing.as_ref().filter(|p| !p.opaque()) {
-                    plate.stabilize(f);
-                    plates.push(plate.rect);
-                }
-            } else if !self
-                .band
-                .repair(f, e.search, e.cue.ink, (score >= 85).then_some(e.cue.rect))
+            if e.patch.is_some() && score < 52 {
+                continue;
+            }
+            if !e.fill(f, &mut self.band, score, &mut plates)? {
+                continue;
+            }
+            if let Some(p) = policy.as_mut() {
+                p.applied(e.region);
+            }
+            placed.push((e.track, e.cue.rect));
+        }
+        for (score, e) in brief {
+            let solid = at >= e.solid[0] && at < e.solid[1];
+            if (solid && e.patch.is_some() && score < 52)
+                || placed
+                    .iter()
+                    .any(|&(_, rect)| crate::mask::overlaps(rect, e.cue.rect))
+                || !e.fill(f, &mut self.band, 100, &mut plates)?
             {
                 continue;
             }
             if let Some(p) = policy.as_mut() {
-                p.applied(offset + index);
+                p.applied(e.region);
             }
             placed.push((e.track, e.cue.rect));
         }
-        Ok(plates)
+        let placed = placed.into_iter().map(|(_, rect)| rect).collect();
+        Ok((plates, placed))
+    }
+
+    /// The regions whose words can still be read after the repair.
+    pub fn left(&self, f: &Frame) -> Vec<usize> {
+        self.read
+            .iter()
+            .filter(|(cue, _)| cue.score(f) > READ)
+            .map(|&(_, region)| region)
+            .collect()
     }
 }

@@ -41,6 +41,14 @@ fn caption(f: &mut Frame, x0: usize, x1: usize, top: usize, ink: [u8; 3]) {
         paint(f, (x, top, x + 4, top + 22), ink);
     }
 }
+fn fit(
+    reference: Option<&[Frame]>,
+    shot: &[Frame],
+    duration: f64,
+    options: &Options,
+) -> Result<Plan, String> {
+    Plan::fit(reference, shot, duration, options, &Default::default())
+}
 fn unchanged(plan: &mut Plan, f: &Frame) {
     let mut copy = f.clone();
     plan.apply(&mut copy).unwrap();
@@ -55,10 +63,10 @@ fn never_learn_a_still_sign_or_apply_a_publisher_mask_after_a_cut() {
         stripes(f, [225, 128, 128]);
     }
     let still = vec![shot[0].clone(); 18];
-    let mut known = Plan::fit(None, &still, 3., &Options::default()).unwrap();
+    let mut known = fit(None, &still, 3., &Options::default()).unwrap();
     assert!(known.regions.is_empty());
     unchanged(&mut known, &still[2]);
-    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 3., &Options::default()).unwrap();
     assert_eq!(plan.regions.len(), 1);
     assert_eq!(plan.regions[0].method, "strokes");
     unchanged(&mut plan, &frame(6, 117));
@@ -79,7 +87,7 @@ fn a_cut_to_credits_does_not_change_the_ink_or_erase_the_titles() {
         *f = frame(i as i64, 34);
         caption(f, 134, 506, 280, [225, 128, 128]);
     }
-    let mut plan = Plan::fit(Some(&reference), &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(Some(&reference), &shot, 3., &Options::default()).unwrap();
     assert_eq!(plan.regions.len(), 1);
     assert_eq!(plan.regions[0].method, "strokes");
     let mut first = shot[0].clone();
@@ -89,7 +97,7 @@ fn a_cut_to_credits_does_not_change_the_ink_or_erase_the_titles() {
 }
 
 #[test]
-fn logo_hints_bound_the_real_render_not_just_the_detector() {
+fn a_logo_hint_leaves_the_automatic_removal_on_around_it() {
     let mut shot = frames();
     for f in &mut shot {
         stripes(f, [225, 128, 128]);
@@ -104,14 +112,17 @@ fn logo_hints_bound_the_real_render_not_just_the_detector() {
         guides: vec![hint],
         ..Options::default()
     };
-    let mut plan = Plan::fit(None, &shot, 3., &opts).unwrap();
-    assert_eq!(plan.regions.len(), 1);
-    assert_eq!(plan.regions[0].span, [1., 2.]);
-    unchanged(&mut plan, &shot[5]);
-    unchanged(&mut plan, &shot[12]);
-    let mut first = shot[6].clone();
-    plan.apply(&mut first).unwrap();
-    assert_eq!(first.y[281 * 640 + 46], 108);
+    let mut plan = fit(None, &shot, 3., &opts).unwrap();
+    let found = plan.regions.iter().map(|r| (r.guide, r.span));
+    assert_eq!(
+        found.collect::<Vec<_>>(),
+        [(None, [0., 3.]), (Some(0), [1., 2.])]
+    );
+    for f in &shot {
+        let mut clean = f.clone();
+        plan.apply(&mut clean).unwrap();
+        assert_eq!(clean.y[281 * 640 + 46], f.y[0]);
+    }
 }
 
 #[test]
@@ -121,7 +132,7 @@ fn inverse_blend_keeps_the_light_change_through_the_glyph() {
         let bright = (0.7 * f.y[0] as f32 + 0.3 * 235.).round() as u8;
         stripes(f, [bright, 128, 128]);
     }
-    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 3., &Options::default()).unwrap();
     assert_eq!(plan.regions[0].method, "inverse-blend");
     for i in [1, 8, 16] {
         let mut f = shot[i].clone();
@@ -139,7 +150,7 @@ fn coloured_letters_are_traced_again_and_do_not_authorize_erasing_a_similar_coat
     for f in &mut shot[2..12] {
         caption(f, 160, 480, 272, [193, 40, 155]);
     }
-    let mut plan = Plan::fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
     assert_eq!(plan.regions[0].method, "tracked-ink");
     let mut shifted = refs[5].clone();
     caption(&mut shifted, 172, 464, 278, [193, 40, 155]);
@@ -159,7 +170,7 @@ fn a_blue_caption_on_blue_footage_only_seeds_the_lettering() {
     for f in &mut shot[2..12] {
         caption(f, 260, 380, 272, [79, 171, 89]);
     }
-    let mut plan = Plan::fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
     assert_eq!(plan.regions[0].method, "tracked-ink");
     let mut f = shot[4].clone();
     paint(&mut f, (10, 246, 244, 314), [92, 153, 105]);
@@ -205,12 +216,13 @@ fn outlined_white_letters_are_complete_strokes_even_with_long_crossbars() {
         end: 2.,
     };
     for guides in [vec![], vec![hint]] {
+        let found = 1 + guides.len();
         let options = Options {
             guides,
             ..Options::default()
         };
-        let mut plan = Plan::fit(Some(&refs), &shot, 3., &options).unwrap();
-        assert_eq!(plan.regions.len(), 1);
+        let mut plan = fit(Some(&refs), &shot, 3., &options).unwrap();
+        assert_eq!(plan.regions.len(), found);
         let line = &plan.regions[0];
         assert_eq!(line.method, "strokes");
         assert_eq!(line.bounds, (146, 270, 496, 294));
@@ -234,7 +246,7 @@ fn a_reflection_below_the_first_word_does_not_hide_a_real_opaque_plate() {
         paint(f, (136, 294, 143, 305), [23, 128, 128]);
         paint(f, (138, 296, 141, 303), [235, 128, 128]);
     }
-    let mut plan = Plan::fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
     let line = plan.regions.iter().find(|r| r.kind == "subtitle").unwrap();
     assert_eq!(line.method, "opaque-plate");
     assert_eq!(line.bounds, (158, 266, 482, 300));
@@ -253,7 +265,7 @@ fn inverse_plate_keeps_photometry_and_does_not_paint_through_a_bright_cut() {
         paint(f, (150, 264, 486, 300), [dark, 128, 128]);
         caption(f, 160, 480, 272, [231, 128, 128]);
     }
-    let mut plan = Plan::fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
     assert_eq!(plan.regions[0].method, "inverse-plate");
     let mut f = shot[7].clone();
     plan.apply(&mut f).unwrap();
@@ -280,8 +292,8 @@ fn camera_header_is_preserved_and_the_clock_opt_in_leaves_the_id_and_badge() {
         paint(f, (582, 12, 606, 36), [210, 32, 143]);
         stripes(f, [225, 128, 128]);
     }
-    let mut def = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
-    let mut opt = Plan::fit(
+    let mut def = fit(None, &shot, 3., &Options::default()).unwrap();
+    let mut opt = fit(
         None,
         &shot,
         3.,
@@ -319,7 +331,7 @@ fn the_camera_number_next_to_a_ticking_clock_is_a_separate_field() {
         remove_timestamp: true,
         ..Options::default()
     };
-    let mut plan = Plan::fit(None, &shot, 3., &opt).unwrap();
+    let mut plan = fit(None, &shot, 3., &opt).unwrap();
     let mut f = shot[1].clone();
     plan.apply(&mut f).unwrap();
     assert_eq!(f.y[15 * 640 + 338], 31);
@@ -361,7 +373,7 @@ fn a_cut_can_interrupt_a_ticking_banner_and_change_the_camera_id() {
         remove_timestamp: true,
         ..Options::default()
     };
-    let mut plan = Plan::fit(None, &shot, 3., &opt).unwrap();
+    let mut plan = fit(None, &shot, 3., &opt).unwrap();
     let mut after = shot[7].clone();
     plan.apply(&mut after).unwrap();
     assert_eq!(after.y[15 * 640 + 338], 31);
@@ -378,8 +390,8 @@ fn a_cut_can_interrupt_a_ticking_banner_and_change_the_camera_id() {
 fn reject_invalid_media_or_guides_including_attempts_to_change_the_camera_stamp() {
     let mut frames = frames();
     let opts = Options::default();
-    assert!(Plan::fit(None, &[], 3., &opts).is_err());
-    let mut plan = Plan::fit(None, &frames, 3., &opts).unwrap();
+    assert!(fit(None, &[], 3., &opts).is_err());
+    let mut plan = fit(None, &frames, 3., &opts).unwrap();
     let bad = |g: Guide| {
         assert!(Options {
             guides: vec![g],
@@ -425,7 +437,7 @@ fn reject_invalid_media_or_guides_including_attempts_to_change_the_camera_stamp(
     .is_err());
     frames[0].uv.pop();
     assert!(plan.apply(&mut frames[0]).is_err());
-    assert!(Plan::fit(None, &frames, 3., &opts).is_err());
+    assert!(fit(None, &frames, 3., &opts).is_err());
 }
 
 #[test]
@@ -446,7 +458,7 @@ fn a_timed_offcentre_translation_can_coexist_with_the_regular_line() {
         guides: vec![guide],
         ..Options::default()
     };
-    let mut plan = Plan::fit(Some(&refs), &shot, 3., &opts).unwrap();
+    let mut plan = fit(Some(&refs), &shot, 3., &opts).unwrap();
     assert_eq!(plan.regions.len(), 2);
     for i in [4, 6, 10, 12, 14] {
         let mut f = shot[i].clone();
@@ -467,7 +479,7 @@ fn dense_logo_fill_stays_within_the_mask_and_never_imports_an_unrelated_scene() 
         paint(f, (44, 236, 126, 306), [47, 184, 91]);
         stripes(f, [225, 128, 128]);
     }
-    let mut plan = Plan::fit(None, &frames, 3., &Options::default()).unwrap();
+    let mut plan = fit(None, &frames, 3., &Options::default()).unwrap();
     let block = plan
         .regions
         .iter()
@@ -500,7 +512,7 @@ fn distorted_noisy_and_edge_touching_guides_never_index_out_of_bounds() {
                 uv: vec![128; w * h / 2],
             })
             .collect::<Vec<_>>();
-        let mut plan = Plan::fit(None, &samples, 2., &Options::default()).unwrap();
+        let mut plan = fit(None, &samples, 2., &Options::default()).unwrap();
         unchanged(&mut plan, &samples[0]);
         let opts = Options {
             guides: vec![Guide {
@@ -511,7 +523,7 @@ fn distorted_noisy_and_edge_touching_guides_never_index_out_of_bounds() {
             }],
             ..Options::default()
         };
-        assert!(Plan::fit(None, &samples, 2., &opts).is_err());
+        assert!(fit(None, &samples, 2., &opts).is_err());
         for kind in [Target::Subtitle, Target::Logo] {
             let opts = Options {
                 guides: vec![Guide {
@@ -522,8 +534,9 @@ fn distorted_noisy_and_edge_touching_guides_never_index_out_of_bounds() {
                 }],
                 ..Options::default()
             };
-            assert!(Plan::fit(None, &samples, 2., &opts).is_err());
-            let mut plan = Plan::fit_window(None, &samples, 2., &opts).unwrap();
+            assert!(fit(None, &samples, 2., &opts).is_err());
+            let mut plan =
+                Plan::fit_window(None, &samples, 2., &opts, &Default::default()).unwrap();
             unchanged(&mut plan, &samples[0]);
         }
     }
@@ -564,16 +577,16 @@ fn a_guide_removes_a_popup_at_the_top_and_leaves_the_camera_line_beside_it() {
         caption(f, 172, 404, 34, [193, 40, 155]);
     }
     // Automatic detection still reserves the whole header.
-    let mut automatic = Plan::fit(Some(&clean), &shot, 3., &Options::default()).unwrap();
+    let mut automatic = fit(Some(&clean), &shot, 3., &Options::default()).unwrap();
     unchanged(&mut automatic, &shot[8]);
 
     let opts = top_guide([0.25, 0.08, 0.65, 0.19]);
     for strict in [true, false] {
         let mut plan = if strict {
-            Plan::fit(Some(&clean), &shot, 3., &opts).unwrap()
+            fit(Some(&clean), &shot, 3., &opts).unwrap()
         } else {
             let reference = Reference::new(&clean[..]);
-            Plan::fit_window(Some(&reference), &shot, 3., &opts).unwrap()
+            Plan::fit_window(Some(&reference), &shot, 3., &opts, &Default::default()).unwrap()
         };
         for i in 7..11 {
             let mut f = shot[i].clone();
@@ -613,7 +626,7 @@ fn a_guide_removes_a_publishers_tag_and_its_shadow_beside_a_ticking_clock() {
         opts.guides[0].kind = kind;
         opts.guides[0].start = 0.;
         opts.guides[0].end = 3.;
-        let mut plan = Plan::fit(Some(&shot), &shot, 3., &opts).unwrap();
+        let mut plan = fit(Some(&shot), &shot, 3., &opts).unwrap();
         let mut f = shot[8].clone();
         plan.apply(&mut f).unwrap();
         for (p, (a, b)) in f.y.iter().zip(&clean[8].y).enumerate() {
@@ -638,18 +651,18 @@ fn a_guide_over_a_camera_line_is_refused_or_left_out_of_that_window() {
     let reference = shot.clone();
     let opts = top_guide([0.6, 0., 1., 0.12]);
     for refs in [None, Some(&reference[..])] {
-        let refused = Plan::fit(refs, &shot, 3., &opts).err().unwrap();
+        let refused = fit(refs, &shot, 3., &opts).err().unwrap();
         assert!(refused.contains("Guide 1"), "{refused}");
     }
     let refs = Reference::new(&reference[..]);
-    let mut plan = Plan::fit_window(Some(&refs), &shot, 3., &opts).unwrap();
+    let mut plan = Plan::fit_window(Some(&refs), &shot, 3., &opts, &Default::default()).unwrap();
     for f in &shot {
         unchanged(&mut plan, f);
     }
 }
 
 #[test]
-fn a_guided_caption_limits_the_same_automatically_detected_line() {
+fn a_guided_caption_leaves_the_automatic_removal_on_around_it() {
     let refs = frames();
     let mut shot = refs.clone();
     for f in &mut shot {
@@ -664,13 +677,13 @@ fn a_guided_caption_limits_the_same_automatically_detected_line() {
         }],
         ..Options::default()
     };
-    let mut plan = Plan::fit(Some(&refs), &shot, 3., &opts).unwrap();
-    assert_eq!(plan.regions.len(), 1);
-    unchanged(&mut plan, &shot[5]);
-    unchanged(&mut plan, &shot[12]);
-    let mut first = shot[6].clone();
-    plan.apply(&mut first).unwrap();
-    assert!(first.y[285 * 640 + 162].abs_diff(refs[6].y[0]) < 5);
+    let mut plan = fit(Some(&refs), &shot, 3., &opts).unwrap();
+    assert_eq!(plan.regions.len(), 2);
+    for (f, clean) in shot.iter().zip(&refs) {
+        let mut copy = f.clone();
+        plan.apply(&mut copy).unwrap();
+        assert!(copy.y[285 * 640 + 162].abs_diff(clean.y[0]) < 5);
+    }
 }
 
 #[test]
@@ -697,7 +710,7 @@ fn never_expand_a_too_short_or_ambiguous_logo_guide() {
             guides,
             ..Options::default()
         };
-        assert!(Plan::fit(None, &shot, 3., &opts).is_err());
+        assert!(fit(None, &shot, 3., &opts).is_err());
     }
 }
 
@@ -708,7 +721,7 @@ fn the_motion_window_is_bounded_and_drains_in_order_even_on_short_inputs() {
         paint(f, (44, 236, 126, 306), [47, 184, 91]);
         stripes(f, [225, 128, 128]);
     }
-    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 3., &Options::default()).unwrap();
     for count in [3, 18] {
         let mut window = plan.window(30., 0.);
         assert_eq!(window.radius, 7);
@@ -783,7 +796,7 @@ fn a_plate_later_in_a_recording_is_filled_as_well_as_one_at_its_start() {
     }
     let ask = crate::RemoveOptions::default();
     let fill = |start: f64| {
-        let mut plan = Plan::fit(None, &plain, 3., &Options::default()).unwrap();
+        let mut plan = fit(None, &plain, 3., &Options::default()).unwrap();
         // The scene behind the plate moves, so what its neighbours show is what fills it.
         plan.motion = plan.motion.map(|m| motion::Motion::new(&shot, m.rect));
         assert!(plan.motion.is_some());
@@ -830,7 +843,7 @@ fn a_long_caption_on_a_standalone_excerpt_is_not_a_fixed_logo() {
     for f in &mut shot[0..13] {
         caption(f, 160, 480, 272, [193, 40, 155]);
     }
-    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 3., &Options::default()).unwrap();
     assert_eq!(plan.regions.len(), 1);
     assert_eq!(plan.regions[0].kind, "subtitle");
     let mut f = shot[6].clone();
@@ -848,7 +861,7 @@ fn a_repeated_edge_that_moves_with_the_scene_is_not_locked_to_the_screen() {
             paint(f, (x + dx, 244, x + dx + 8, 302), [235, 128, 128]);
         }
     }
-    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 3., &Options::default()).unwrap();
     assert!(plan.regions.is_empty(), "{:?}", plan.regions);
     unchanged(&mut plan, &shot[7]);
 }
@@ -860,7 +873,7 @@ fn edges_repeated_in_the_same_place_with_opposite_contrast_do_not_form_one_logo(
         let shade = if f.pts.value % 6 == 5 { 18 } else { 235 };
         stripes(f, [shade, 128, 128]);
     }
-    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 3., &Options::default()).unwrap();
     assert!(plan.regions.is_empty());
     unchanged(&mut plan, &shot[4]);
 }
@@ -895,7 +908,7 @@ fn a_dim_moving_surface_can_anchor_a_coloured_mark_but_a_static_or_bright_one_ca
     assert!(lit.y[p].abs_diff(75) < 8, "{}", lit.y[p]);
     assert!(dark.uv[122 * 640 + 242].abs_diff(128) < 4);
     let still = vec![shots[0].clone(); 30];
-    let mut p = Plan::fit(None, &still, 5., &Options::default()).unwrap();
+    let mut p = fit(None, &still, 5., &Options::default()).unwrap();
     unchanged(&mut p, &still[0]);
     let bright = vec![frame(0, 195); 30];
     assert!(alpha::Layer::on_shadows(&bright, rect).is_none());
@@ -912,7 +925,14 @@ fn verification_never_reports_a_logo_found_only_beyond_the_cut() {
         *f = frame(i as i64, 92);
     }
     let source = Reference::new(marked.as_slice());
-    let plan = Plan::fit_window(Some(&source), &sequence, 3., &Options::default()).unwrap();
+    let plan = Plan::fit_window(
+        Some(&source),
+        &sequence,
+        3.,
+        &Options::default(),
+        &Default::default(),
+    )
+    .unwrap();
     let mut detections = vec![];
     crate::detect::record(&mut detections, &plan, 20., [21., 21.8]);
     assert!(detections.is_empty());
@@ -965,7 +985,8 @@ fn a_timed_search_in_a_later_window_only_repairs_source_frames_in_the_guide() {
     };
     let (selected, methods) = ask.resolve(&[], (640, 360)).unwrap();
     let searches = crate::Searches::new(&ask, &selected, 120., 123.);
-    let mut plan = Plan::fit_window(None, &samples, 3., &searches.options).unwrap();
+    let mut plan =
+        Plan::fit_window(None, &samples, 3., &searches.options, &Default::default()).unwrap();
     let mut repair = crate::Repair::new(
         120.,
         123.,
@@ -996,7 +1017,7 @@ fn a_timed_search_in_a_later_window_only_repairs_source_frames_in_the_guide() {
             assert!(out.y == original.y && out.uv == original.uv);
         }
     }
-    assert!(repair.stats.verified.contains(&1));
+    assert!(repair.stats.found.verified.contains(&1));
     assert_eq!(repair.stats.math, 6);
 }
 
@@ -1054,14 +1075,35 @@ fn reusing_source_evidence_does_not_reuse_the_shots_decision() {
         stripes(f, [225, 128, 128]);
     }
     let source = Reference::new(marked.as_slice());
-    let first = Plan::fit_window(Some(&source), &marked, 3., &Options::default()).unwrap();
+    let first = Plan::fit_window(
+        Some(&source),
+        &marked,
+        3.,
+        &Options::default(),
+        &Default::default(),
+    )
+    .unwrap();
     assert!(first.regions.iter().any(|r| r.kind == "logo"));
     let plain = frames();
-    let mut cut = Plan::fit_window(Some(&source), &plain, 3., &Options::default()).unwrap();
+    let mut cut = Plan::fit_window(
+        Some(&source),
+        &plain,
+        3.,
+        &Options::default(),
+        &Default::default(),
+    )
+    .unwrap();
     assert!(cut.regions.is_empty());
     unchanged(&mut cut, &plain[4]);
-    let mut resumed = Plan::fit_window(Some(&source), &marked, 3., &Options::default()).unwrap();
-    let mut preview = Plan::fit(Some(&marked), &marked, 3., &Options::default()).unwrap();
+    let mut resumed = Plan::fit_window(
+        Some(&source),
+        &marked,
+        3.,
+        &Options::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    let mut preview = fit(Some(&marked), &marked, 3., &Options::default()).unwrap();
     for original in &marked {
         let mut a = original.clone();
         let mut b = original.clone();
@@ -1105,7 +1147,7 @@ fn a_slate_without_the_logo_cannot_cut_holes_in_its_white_strokes() {
     for (i, f) in reference.iter_mut().enumerate().skip(14) {
         *f = frame(i as i64, 108);
     }
-    let mut plan = Plan::fit(Some(&reference), &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(Some(&reference), &shot, 3., &Options::default()).unwrap();
     assert_eq!(plan.regions[0].method, "strokes");
     let mut cleaned = shot[8].clone();
     plan.apply(&mut cleaned).unwrap();
@@ -1133,7 +1175,7 @@ fn faint_header(moving: bool) -> Vec<Frame> {
 #[test]
 fn faint_moving_ink_on_an_obscured_header_never_erases_a_visible_clock() {
     let shot = faint_header(true);
-    let mut plan = Plan::fit(None, &shot, 5., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 5., &Options::default()).unwrap();
     assert!(plan.faint.is_some());
     for (i, source) in shot.iter().enumerate() {
         let mut cleaned = source.clone();
@@ -1180,7 +1222,7 @@ fn a_timed_second_line_over_dark_footage_keeps_its_own_strokes() {
             .collect::<Vec<_>>()
     };
     let shot = make(true);
-    let mut plan = Plan::fit(None, &shot, 4., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 4., &Options::default()).unwrap();
     assert_eq!(plan.regions.len(), 1);
     assert_eq!(plan.regions[0].kind, "subtitle");
     unchanged(&mut plan, &shot[3]);
@@ -1192,7 +1234,7 @@ fn a_timed_second_line_over_dark_footage_keeps_its_own_strokes() {
     }
     // The same words appearing on a static black slate may be credits.
     let still = make(false);
-    let mut plan = Plan::fit(None, &still, 4., &Options::default()).unwrap();
+    let mut plan = fit(None, &still, 4., &Options::default()).unwrap();
     unchanged(&mut plan, &still[10]);
     // If the camera repeats a picture on both transition frames, the
     // next sample inside the caption still sees the background moving.
@@ -1201,7 +1243,7 @@ fn a_timed_second_line_over_dark_footage_keeps_its_own_strokes() {
         let level = duplicate[on].y[0];
         duplicate[off].y.fill(level);
     }
-    let mut plan = Plan::fit(None, &duplicate, 4., &Options::default()).unwrap();
+    let mut plan = fit(None, &duplicate, 4., &Options::default()).unwrap();
     assert_eq!(plan.regions.len(), 1);
     assert_eq!(plan.regions[0].kind, "subtitle");
     unchanged(&mut plan, &duplicate[3]);
@@ -1218,7 +1260,7 @@ fn a_quiet_night_scene_can_reveal_a_neutral_mark_without_learning_a_static_sign(
             f
         })
         .collect::<Vec<_>>();
-    let mut plan = Plan::fit(None, &shot, 5., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 5., &Options::default()).unwrap();
     assert_eq!(plan.regions.len(), 1);
     assert_eq!(plan.regions[0].kind, "logo");
     for original in &shot {
@@ -1228,7 +1270,7 @@ fn a_quiet_night_scene_can_reveal_a_neutral_mark_without_learning_a_static_sign(
     }
     let still = shot[0].clone();
     shot.fill(still.clone());
-    let mut plan = Plan::fit(None, &shot, 5., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 5., &Options::default()).unwrap();
     unchanged(&mut plan, &still);
 }
 
@@ -1239,7 +1281,7 @@ fn dense_ink_next_to_a_fixed_light_does_not_include_the_light() {
         paint(f, (80, 166, 86, 250), [224, 128, 128]);
         stripes(f, [223, 128, 128]);
     }
-    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(None, &shot, 3., &Options::default()).unwrap();
     assert_eq!(plan.regions.len(), 1);
     assert_eq!(plan.regions[0].kind, "logo");
     let mut f = shot[4].clone();
@@ -1342,7 +1384,7 @@ fn four_agreeing_edges_allow_inverting_a_dark_caption_plate() {
         paint(f, (150, 264, 486, 300), [dark, 128, 128]);
         caption(f, 160, 480, 272, [231, 128, 128]);
     }
-    let mut plan = Plan::fit(Some(&orig), &shot, 3., &Options::default()).unwrap();
+    let mut plan = fit(Some(&orig), &shot, 3., &Options::default()).unwrap();
     assert_eq!(plan.regions[0].method, "inverse-plate");
     let mut sample = shot[9].clone();
     plan.apply(&mut sample).unwrap();
@@ -1374,7 +1416,7 @@ fn a_corner_logo_can_recur_in_a_minority_of_cases_but_a_single_local_sign_is_saf
                 f
             })
             .collect::<Vec<_>>();
-        let mut plan = Plan::fit(Some(&refs), &shot, 5., &Options::default()).unwrap();
+        let mut plan = fit(Some(&refs), &shot, 5., &Options::default()).unwrap();
         if repeat {
             assert_eq!(plan.regions.len(), 1);
             assert_eq!(plan.regions[0].kind, "logo");
@@ -1390,7 +1432,7 @@ fn a_corner_logo_can_recur_in_a_minority_of_cases_but_a_single_local_sign_is_saf
             for i in [0, 1, 28, 29] {
                 padded[i] = frame(i as i64, 72);
             }
-            let mut plan = Plan::fit(Some(&refs), &padded, 5., &Options::default()).unwrap();
+            let mut plan = fit(Some(&refs), &padded, 5., &Options::default()).unwrap();
             let marks = plan.measured_regions().collect::<Vec<_>>();
             assert_eq!(marks.len(), 1);
             assert_eq!(marks[0].kind, "logo");
@@ -1407,4 +1449,121 @@ fn a_corner_logo_can_recur_in_a_minority_of_cases_but_a_single_local_sign_is_saf
             unchanged(&mut plan, &shot[10]);
         }
     }
+}
+
+/// Every frame of `seconds` at 30 fps, over blocks that drift under the lettering.
+fn drifting(seconds: f64) -> Vec<Frame> {
+    (0..(seconds * 30.) as usize)
+        .map(|i| {
+            let mut f = frame(i as i64, 0);
+            f.pts.scale = 30;
+            for (p, y) in f.y.iter_mut().enumerate() {
+                let (x, row) = (p % 640 + i, p / 640);
+                *y = 60 + ((x / 40 * 7 + row / 40 * 11) % 9 * 8) as u8;
+            }
+            f
+        })
+        .collect()
+}
+
+/// "HEH HEH" in white, outlined, as strong as `share`.
+fn words(f: &mut Frame, x: usize, y: usize, share: f64) {
+    let mut strokes = Vec::new();
+    for (i, x) in (x..).step_by(30).enumerate().take(8) {
+        strokes.extend([(x, y, x + 6, y + 26), (x + 14, y, x + 20, y + 26)]);
+        strokes.push((x, y + 10, x + 20, y + 15));
+        if i % 2 == 1 {
+            strokes.extend([(x, y, x + 20, y + 5), (x, y + 21, x + 20, y + 26)]);
+        }
+    }
+    for (grow, ink) in [(2, 16.), (0, 236.)] {
+        for &(l, t, r, b) in &strokes {
+            for y in t - grow..b + grow {
+                for p in &mut f.y[y * 640 + l - grow..y * 640 + r + grow] {
+                    *p = (f64::from(*p) * (1. - share) + ink * share).round() as u8;
+                }
+            }
+        }
+    }
+}
+
+/// The plan of one window as it's really made: six samples a second, and a look at every frame.
+fn dense(all: &[Frame], options: &Options) -> Plan {
+    let mut scan = Scan::new((640, 360), 30.);
+    all.iter().for_each(|f| scan.push(f.clone()));
+    let shot = all.iter().skip(2).step_by(5).cloned().collect::<Vec<_>>();
+    let seconds = all.len() as f64 / 30.;
+    Plan::fit_window(None, &shot, seconds, options, &scan.finish()).unwrap()
+}
+
+/// The frames that still show the words: their ink is nowhere else in the picture.
+fn left(plan: &mut Plan, shown: &[Frame]) -> Vec<usize> {
+    let ink = |f: &Frame| f.y.iter().filter(|y| !(48..=136).contains(*y)).count();
+    let left = shown.iter().map(|f| {
+        let mut f = f.clone();
+        plan.apply(&mut f).unwrap();
+        ink(&f) > 20
+    });
+    let left = left.collect::<Vec<_>>();
+    (0..shown.len()).filter(|&i| left[i]).collect()
+}
+
+/// #235: pop-ups between two samples, and the ends of a fade.
+#[test]
+fn a_caption_of_a_few_frames_goes_and_so_do_the_ends_of_a_fade() {
+    let mut shown = drifting(4.);
+    words(&mut shown[33], 206, 240, 1.);
+    for f in &mut shown[63..66] {
+        words(f, 200, 200, 1.);
+    }
+    for (i, f) in shown.iter_mut().enumerate().take(106).skip(80) {
+        let share = (i.min(185 - i) - 79) as f64 / 4.;
+        words(f, 200, 270, share.min(1.));
+    }
+    let mut plan = dense(&shown, &Options::default());
+    assert_eq!(left(&mut plan, &shown), [0_usize; 0]);
+    for i in [32, 34, 62, 66, 76, 110] {
+        unchanged(&mut plan, &shown[i]);
+    }
+}
+
+#[test]
+fn lettering_of_the_scene_and_a_blinking_light_are_left_alone() {
+    // A sign the camera pans past, and a lamp in one place.
+    let mut shown = drifting(4.);
+    for (i, f) in shown.iter_mut().enumerate() {
+        if i < 60 {
+            words(f, 300 - 4 * i, 240, 1.);
+        } else if i / 8 % 2 == 0 {
+            words(f, 200, 200, 1.);
+        }
+    }
+    let mut scan = Scan::new((640, 360), 30.);
+    shown.iter().for_each(|f| scan.push(f.clone()));
+    let found = scan.finish().0;
+    assert!(!found.is_empty() && found.iter().all(|f| !f.proven));
+}
+
+/// #236: the guide was a little short at both ends, and a third one stood in between.
+#[test]
+fn a_guide_takes_a_line_to_its_own_first_and_last_frames() {
+    let mut shown = drifting(4.);
+    // The same words three times: nothing but a guide says they're a caption.
+    for at in [20, 50, 80] {
+        for f in &mut shown[at..at + 4] {
+            words(f, 60, 200, 1.);
+        }
+    }
+    let guide = |start, end| Guide {
+        kind: Target::Subtitle,
+        bounds: [0.05, 0.5, 0.55, 0.68],
+        start,
+        end,
+    };
+    let mut options = Options::default();
+    let none = left(&mut dense(&shown, &options), &shown);
+    assert_eq!(none.len(), 12);
+    options.guides = vec![guide(51. / 30., 53. / 30.)];
+    let mut plan = dense(&shown, &options);
+    assert_eq!(left(&mut plan, &shown), [20, 21, 22, 23, 80, 81, 82, 83]);
 }

@@ -23,14 +23,55 @@ pub struct PipelineStats {
     pub texture: usize,
     pub smooth: usize,
     pub kept: usize,
-    /// Guided requests actually applied to emitted frames. Zero is the clock,
-    /// positive values are one-based guide numbers. Separate from user IDs.
     #[serde(skip)]
-    pub verified: std::collections::BTreeSet<usize>,
+    pub found: Found,
     /// The same per overlay (its id), so a bad pick on one box shows without a frame-by-frame
     /// search (#68).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub regions: std::collections::BTreeMap<String, RegionStats>,
+}
+
+/// Stretches of the source, in milliseconds.
+pub type Times = Vec<[u64; 2]>;
+
+/// What came of each thing to remove, frame by frame (#236). Kept with each cleaned chunk, so one
+/// that's reused still says it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Found {
+    /// Guided requests actually applied to emitted frames. Zero is the clock,
+    /// positive values are one-based guide numbers. Separate from user IDs.
+    pub verified: std::collections::BTreeSet<usize>,
+    /// When each guide's mark was repaired.
+    pub guided: std::collections::BTreeMap<usize, Times>,
+    /// When something could still be read after its repair, by its name.
+    pub left: std::collections::BTreeMap<String, Times>,
+}
+
+impl Found {
+    fn add(&mut self, other: &Self) {
+        self.verified.extend(&other.verified);
+        for (guide, times) in &other.guided {
+            self.guided.entry(*guide).or_default().extend(times);
+        }
+        for (id, times) in &other.left {
+            self.left.entry(id.clone()).or_default().extend(times);
+        }
+    }
+
+    /// Joins frames next to each other. `frame` is how long one lasts, in seconds.
+    pub fn settle(&mut self, frame: f64) {
+        let next = (frame * 1500.) as u64;
+        for times in self.guided.values_mut().chain(self.left.values_mut()) {
+            times.sort_unstable();
+            times.dedup_by(|b, a| {
+                let joined = b[0] <= a[1] + next;
+                if joined {
+                    a[1] = a[1].max(b[1]);
+                }
+                joined
+            });
+        }
+    }
 }
 
 /// One overlay's counts in [`PipelineStats::regions`].
@@ -48,7 +89,7 @@ impl PipelineStats {
         self.texture += other.texture;
         self.smooth += other.smooth;
         self.kept += other.kept;
-        self.verified.extend(&other.verified);
+        self.found.add(&other.found);
         for (id, r) in &other.regions {
             let m = self.regions.entry(id.clone()).or_default();
             m.math += r.math;
@@ -94,9 +135,13 @@ pub struct Repair<'a> {
     methods: &'a RemovePlan,
     tracked: &'a [Option<Arc<TrackedMark>>],
     owners: Vec<Owner>,
+    /// The same for each guide of the window, in the order it was asked in.
+    asked: Vec<Owner>,
     explicit: Vec<Fill>,
     turns: Turns,
     smooth: SmoothOptions,
+    /// The source time of the frame being repaired, in milliseconds.
+    now: u64,
     pub stats: PipelineStats,
 }
 
@@ -362,9 +407,11 @@ impl<'a> Repair<'a> {
             methods,
             tracked,
             owners,
+            asked: searches.owners.clone(),
             turns: Turns::ring(1, 0, explicit.len()).remove(0),
             explicit,
             smooth,
+            now: 0,
             stats: PipelineStats::default(),
         }
     }
@@ -380,6 +427,7 @@ impl<'a> Repair<'a> {
                 methods: self.methods,
                 tracked: self.tracked,
                 owners: self.owners.clone(),
+                asked: self.asked.clone(),
                 explicit: self
                     .explicit
                     .iter()
@@ -390,6 +438,7 @@ impl<'a> Repair<'a> {
                     .collect(),
                 turns,
                 smooth: self.smooth,
+                now: 0,
                 stats: PipelineStats::default(),
             })
             .collect()
@@ -397,6 +446,10 @@ impl<'a> Repair<'a> {
 
     pub fn start(&self) -> f64 {
         self.start
+    }
+
+    pub(crate) fn at(&mut self, pts: Time) {
+        self.now = (pts.seconds() * 1000.).round().max(0.) as u64;
     }
 
     pub(crate) fn automatic(&self, index: usize, time: f64) -> bool {
@@ -411,15 +464,39 @@ impl<'a> Repair<'a> {
         }
     }
 
+    /// What a guide asked for was repaired without it.
+    pub(crate) fn answered(&mut self, guide: usize) {
+        if let Some(Owner::Guide(g)) = self.asked.get(guide).copied() {
+            self.guided(g + 1);
+        }
+    }
+
+    fn guided(&mut self, number: usize) {
+        self.stats.found.verified.insert(number);
+        let times = self.stats.found.guided.entry(number).or_default();
+        times.push([self.now; 2]);
+    }
+
+    /// Still to be seen in the repaired frame.
+    pub(crate) fn left(&mut self, index: usize) {
+        let id = match self.owners[index] {
+            Owner::Skip | Owner::Timestamp => return,
+            Owner::Guide(g) => format!("guide {}", g + 1),
+            Owner::Detection(i) => self.selected[i].id.clone(),
+        };
+        let times = self.stats.found.left.entry(id).or_default();
+        times.push([self.now; 2]);
+    }
+
     pub(crate) fn applied(&mut self, index: usize) {
         match self.owners[index] {
             Owner::Skip => {}
             Owner::Guide(g) => {
-                self.stats.verified.insert(g + 1);
+                self.guided(g + 1);
                 self.stats.record(&format!("guide{}", g + 1), Method::Math);
             }
             Owner::Timestamp => {
-                self.stats.verified.insert(0);
+                self.stats.found.verified.insert(0);
                 self.stats.record("timestamp", Method::Math);
             }
             Owner::Detection(i) => self.stats.record(&self.selected[i].id, Method::Math),

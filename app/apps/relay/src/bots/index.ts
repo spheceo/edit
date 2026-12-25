@@ -12,7 +12,8 @@
 //
 // The tools do nothing themselves. They reach the person's own computers down their tunnels with the bot's own token,
 // which each computer checks for itself and holds to a short list of routes (the server's bots.rs): what the person
-// may not do, their bot may not, and signing out, removing a computer, people's access and deleting are never a bot's.
+// may not do, their bot may not, and signing out, removing a computer, people's access and deleting are never a bot's (what channels are taught it may
+// add to and change, never take away).
 // Work is done by Edit's in-app agent, which a bot messages as the person would.
 
 import { allow, burstKey, caller, KeysUnread, uncheckable, type Caller } from "../auth";

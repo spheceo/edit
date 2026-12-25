@@ -43,6 +43,7 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
     let item = |key: &str, one: &Value| json!({ "key": key, "kind": key.split(':').next(), "name": one["name"], "note": one["note"], "current": one["n"], "latest": one["n"], "archived": false, "at": 1.0 });
     let value = match body["path"].as_str().unwrap_or_default() {
         "channels:listChannels" => json!(world.channels),
+        "channels:getChannel" => json!(world.channels.iter().find(|one| one["key"] == key)),
         "groups:listGroups" => json!(world.groups),
         "edit:listLibrary" => world
             .library
@@ -501,4 +502,62 @@ async fn a_lesson_that_clashes_isnt_kept_until_its_settled() {
         reason,
         "Ted: titles should run long (settled against what was taught: the new one holds)"
     );
+}
+
+/// #226: a person's bot adds and changes a channel's lessons, with no project and through the same checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_teaches_a_channel_without_a_project() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
+    let home = Home::new();
+    let (base, world) = mock().await;
+    world.lock().unwrap().channels = vec![channel("daily", "Daily Interrogation", "daily", "")];
+    let client = open(&home, &base, json!([]));
+    let teach = |lane: &str, more: Value| {
+        let mut body =
+            json!({ "lane": lane, "name": "pins-are-red", "reason": "make every pin red" });
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        body
+    };
+    let path = "/api/bots/lessons/daily";
+    for lane in ["edit", "script"] {
+        let kept = client
+            .post(path, teach(lane, json!({ "text": "Map pins are red." })))
+            .await;
+        assert_eq!(kept.status, 200, "{lane}: {}", kept.text());
+        let changed = client
+            .post(
+                path,
+                teach(
+                    lane,
+                    json!({ "change": [{ "old": "red", "new": "bright red" }] }),
+                ),
+            )
+            .await;
+        assert_eq!(changed.status, 200, "{lane}: {}", changed.text());
+        let key = format!("skill:@daily--{lane}/pins-are-red");
+        let world = world.lock().unwrap();
+        let one = &world.library[&key];
+        assert_eq!(one["n"], 2, "{lane}");
+        assert!(
+            one["text"]
+                .as_str()
+                .unwrap()
+                .contains("Map pins are bright red."),
+            "{one}"
+        );
+    }
+    let wrong = client
+        .post(path, teach("music", json!({ "text": "Loud." })))
+        .await;
+    assert_eq!(wrong.status, 400, "{}", wrong.text());
+    let nowhere = client
+        .post(
+            "/api/bots/lessons/nobody",
+            teach("edit", json!({ "text": "Loud." })),
+        )
+        .await;
+    assert!(nowhere.status.is_client_error(), "{}", nowhere.text());
+    assert_eq!(world.lock().unwrap().library.len(), 2);
 }

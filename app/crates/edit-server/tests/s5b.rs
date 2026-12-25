@@ -1636,12 +1636,10 @@ async fn shared_again(client: &Client, id: &str, mock: &Mock) -> (f64, f64) {
         if link.is_none() && !called(mock, "reviews:publish").is_empty() {
             link = Some(gone);
         }
-        let world = mock.world.lock().unwrap();
-        let up = world.metadata.get(id);
+        let up = mock.world.lock().unwrap().metadata.get(id).cloned();
         if full.is_none() && up.is_some_and(|meta| meta["fullKey"].is_string()) {
             full = Some(gone);
         }
-        drop(world);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     (link.unwrap_or_default(), full.unwrap_or_default())

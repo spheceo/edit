@@ -409,6 +409,8 @@ pub struct Options {
     pub tools: Option<Vec<String>>,
     pub allowed_tools: Vec<String>,
     pub disallowed_tools: Vec<String>,
+    /// The sub-agents its `Agent` tool can start (`--agents`), by name.
+    pub agents: Option<Value>,
     pub permission_mode: Option<String>,
     pub max_turns: Option<u32>,
     pub max_budget_usd: Option<f64>,
@@ -453,8 +455,8 @@ impl Options {
 
     /// A script's evidence can exceed the OS argument limit before Claude even starts.
     /// Let the CLI load large prompts itself, without giving the model file access.
-    fn argv(&self) -> std::io::Result<(Vec<String>, Option<tempfile::TempPath>)> {
-        let mut prompt_file = None;
+    fn argv(&self) -> std::io::Result<(Vec<String>, Vec<tempfile::TempPath>)> {
+        let mut files = Vec::new();
         let mut out: Vec<String> = [
             "-p",
             "--input-format",
@@ -475,7 +477,7 @@ impl Options {
                 let mut file = tempfile::NamedTempFile::new()?;
                 std::io::Write::write_all(&mut file, prompt.as_bytes())?;
                 flag("--system-prompt-file", file.path().display().to_string());
-                prompt_file = Some(file.into_temp_path());
+                files.push(file.into_temp_path());
             } else {
                 flag("--system-prompt", prompt.clone());
             }
@@ -504,6 +506,18 @@ impl Options {
         if !self.disallowed_tools.is_empty() {
             flag("--disallowedTools", self.disallowed_tools.join(","));
         }
+        if let Some(agents) = &self.agents {
+            let agents = agents.to_string();
+            // Linux takes 128 KiB in one argument.
+            if agents.len() >= 120 * 1024 {
+                let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
+                std::io::Write::write_all(&mut file, agents.as_bytes())?;
+                flag("--agents", file.path().display().to_string());
+                files.push(file.into_temp_path());
+            } else {
+                flag("--agents", agents);
+            }
+        }
         flag(
             "--mcp-config",
             json!({ "mcpServers": Value::Object(self.mcp_servers.clone()) }).to_string(),
@@ -527,7 +541,7 @@ impl Options {
             out.push("--json-schema".to_owned());
             out.push(schema.to_string());
         }
-        Ok((out, prompt_file))
+        Ok((out, files))
     }
 }
 
@@ -569,8 +583,8 @@ type Waiting = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
 
 /// One running Claude Code process: messages in on its stdin, out on its stdout.
 pub struct Session {
-    // Keep the private file until the child has finished reading it, including on slow starts.
-    _prompt_file: Option<tempfile::TempPath>,
+    // Keep the private files until the child has finished reading them, including on slow starts.
+    _files: Vec<tempfile::TempPath>,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     messages: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     waiting: Waiting,
@@ -586,7 +600,7 @@ impl Session {
     pub fn start(options: &Options) -> std::io::Result<Arc<Self>> {
         let _ = std::fs::create_dir_all(&options.cwd);
         let mut command = tokio::process::Command::new(&options.binary);
-        let (argv, prompt_file) = options.argv()?;
+        let (argv, files) = options.argv()?;
         command
             .args(argv)
             .current_dir(&options.cwd)
@@ -642,7 +656,7 @@ impl Session {
             });
         }
         Ok(Arc::new(Self {
-            _prompt_file: prompt_file,
+            _files: files,
             stdin,
             messages: tokio::sync::Mutex::new(receiver),
             waiting,
@@ -1109,7 +1123,10 @@ mod tests {
         let mut options = base(Path::new("/bin/sh"), dir.path());
         let evidence = "w1234: transcript – ".repeat(30_000);
         options.system_prompt = Some(evidence.clone());
-        let (argv, file) = options.argv()?;
+        // The section agents' instructions go the same way when they're long, never past what one argument takes.
+        options.agents = Some(json!({ "section": { "prompt": evidence.clone() } }));
+        let (argv, files) = options.argv()?;
+        assert!(argv.iter().all(|one| one.len() < 128 * 1024));
         let output = std::process::Command::new("/bin/sh")
             .args([
                 "-c",
@@ -1125,12 +1142,10 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout.len(), evidence.len());
         assert!(output.stdout == evidence.as_bytes());
-        let path = file
-            .as_deref()
-            .ok_or_else(|| std::io::Error::other("no prompt file"))?
-            .to_owned();
-        drop(file);
-        assert!(!path.exists());
+        let paths: Vec<PathBuf> = files.iter().map(|file| file.to_path_buf()).collect();
+        assert_eq!(paths.len(), 2);
+        drop(files);
+        assert!(paths.iter().all(|path| !path.exists()));
         Ok(())
     }
 
@@ -1145,8 +1160,9 @@ mod tests {
         options.permission_mode = Some("dontAsk".into());
         options.include_partial_messages = true;
         options.system_prompt = Some("short".into());
-        let (argv, file) = options.argv()?;
-        assert!(file.is_none());
+        options.agents = Some(json!({ "section": {} }));
+        let (argv, files) = options.argv()?;
+        assert!(files.is_empty());
         let after = |flag: &str| {
             argv.iter()
                 .position(|one| one == flag)
@@ -1155,6 +1171,7 @@ mod tests {
         };
         assert_eq!(argv.first().map(String::as_str), Some("-p"));
         assert_eq!(after("--system-prompt").as_deref(), Some("short"));
+        assert_eq!(after("--agents").as_deref(), Some(r#"{"section":{}}"#));
         assert_eq!(after("--input-format").as_deref(), Some("stream-json"));
         assert_eq!(after("--output-format").as_deref(), Some("stream-json"));
         assert!(argv.contains(&"--verbose".to_owned()));

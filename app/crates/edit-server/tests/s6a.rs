@@ -911,6 +911,114 @@ async fn a_refused_plan_is_kept_for_its_fixes() {
     assert_eq!(clips(), 5, "{said}");
 }
 
+/// An edit's sections are built side by side (agent/sections.rs): each stage stays in its own frames, on the edit as its
+/// agent read it, whatever the others saved since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sections_are_built_side_by_side_and_keep_to_themselves() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Sections").await;
+    let clips = || client.app.store.get(&id).unwrap().project.clips.clone();
+    let rev = || client.app.store.get(&id).unwrap().rev;
+    let card = |start: i64| json!({"op":"add","clip":{"type":"solid","start":start,"duration":30}});
+    let all: Vec<Value> = (0..20).map(|n| card(n * 30)).collect();
+    ok(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":rev(),"operations":all}),
+    )
+    .await;
+    // Every section's agent read the same edit.
+    ok(&client, &id, "get_edit_context", json!({})).await;
+    let read = rev();
+    let sections: Vec<Value> = (0..5)
+        .map(|n| json!({"start":n * 120,"end":(n + 1) * 120}))
+        .collect();
+    let name = |n: usize| format!("made by {n}");
+    let stages = sections.iter().enumerate().map(|(n, section)| {
+        let (start, name) = (section["start"].as_i64().unwrap(), name(n));
+        let operations = json!([
+            {"op":"add","clip":{"type":"text","text":name,"start":start + 30,"duration":60,"track":"new"}},
+            {"op":"update","select":{"type":"solid","start":start,"end":start + 30},"patch":{"name":name}},
+        ]);
+        tool(
+            &client,
+            &id,
+            "build_edit_stage",
+            json!({"base_rev":read,"section":section,"operations":operations,"review_frames":[start + 40]}),
+        )
+    });
+    for (n, (_, said)) in futures_util::future::join_all(stages)
+        .await
+        .iter()
+        .enumerate()
+    {
+        assert!(said.contains("apply_edit_plan: "), "section {n}: {said}");
+        assert!(!said.contains("elsewhere"), "section {n}: {said}");
+        assert!(!said.contains("revision conflict"), "section {n}: {said}");
+    }
+    for n in 0..5 {
+        let start = i64::try_from(n).unwrap() * 120;
+        let mine: Vec<_> = clips()
+            .into_iter()
+            .filter(|clip| clip.name.as_deref() == Some(&name(n)))
+            .collect();
+        assert!(
+            mine.iter().any(|clip| clip.start == start),
+            "section {n}: {mine:?}"
+        );
+    }
+    let texts = clips()
+        .iter()
+        .filter(|clip| matches!(clip.content, edit_core::ClipContent::Text { .. }))
+        .count();
+    assert_eq!(texts, 5);
+    let mut ids: Vec<String> = clips().iter().map(|clip| clip.id.clone()).collect();
+    let made = ids.len();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), made, "no two clips share an id");
+
+    // What's in another section isn't this one's to change; its refused plan is kept as its own.
+    let before = clips();
+    let said = refused(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":rev(),"section":sections[1],"operations":[card(130), {"op":"delete","select":{"type":"solid","start":390,"end":420}}]}),
+    )
+    .await;
+    assert!(said.contains("frames 120 to 240"), "{said}");
+    assert!(said.contains("frames 390 to 420"), "{said}");
+    assert_eq!(clips(), before);
+    let other = refused(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":rev(),"section":sections[2],"fixes":{"2":null}}),
+    )
+    .await;
+    assert!(other.contains("no refused plan"), "{other}");
+    ok(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":rev(),"section":sections[1],"fixes":{"1":{"op":"add","clip":{"type":"solid","start":130,"duration":30,"track":"new"}},"2":null}}),
+    )
+    .await;
+    assert_eq!(clips().len(), before.len() + 1);
+
+    let said = refused(
+        &client,
+        &id,
+        "build_edit_stage",
+        json!({"base_rev":rev(),"section":sections[1],"finish":true,"review_frames":[130]}),
+    )
+    .await;
+    assert!(said.contains("finish is the whole edit's"), "{said}");
+}
+
 #[tokio::test]
 async fn a_batch_runs_calls_in_order_with_references() {
     let home = Home::new();

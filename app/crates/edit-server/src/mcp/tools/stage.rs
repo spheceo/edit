@@ -4,7 +4,9 @@
 //! levels (untouched only), each sound, and `review_edit` or `finish_edit`; last, a contact sheet of the chosen
 //! review frames. Every pass done is kept and reported even when a later one fails, the failure saying how many
 //! steps finished and where it stopped. A call with only `review_frames`/`finish` reviews the latest revision even
-//! if `base_rev` is behind (a render upload may have raced it). One stage at a time per edit.
+//! if `base_rev` is behind (a render upload may have raced it). One stage at a time per edit, or one a section
+//! (`section`, the frames it's for: agent/sections.rs) while they don't overlap: a section's plan stays inside it, its
+//! base_rev may be behind what the others saved since, and it's reviewed for what's in it alone.
 //! A stage whose operations were refused is kept whole: the next call gives `fixes` (plan.rs) and the rest runs as given.
 
 use std::collections::{HashMap, HashSet};
@@ -12,9 +14,11 @@ use std::sync::{LazyLock, Mutex};
 
 use serde_json::{json, Map, Value};
 
+use super::plan::Section;
 use crate::mcp::registry::{Answer, Content, Failure, ToolCall};
 
-const FIELDS: [&str; 10] = [
+const FIELDS: [&str; 11] = [
+    "section",
     "base_rev",
     "operations",
     "fixes",
@@ -26,36 +30,63 @@ const FIELDS: [&str; 10] = [
     "finish",
     "project_id",
 ];
-const REVIEW_ONLY: [&str; 4] = ["project_id", "base_rev", "review_frames", "finish"];
+const REVIEW_ONLY: [&str; 5] = [
+    "project_id",
+    "base_rev",
+    "section",
+    "review_frames",
+    "finish",
+];
 
-/// The edits with a stage running.
-static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// The stages running: their edits, and the section each is for.
+static RUNNING: Mutex<Vec<(String, Option<Section>)>> = Mutex::new(Vec::new());
 
-/// Each edit's last stage whose operations were refused: `fixes` runs it, its other passes as they were given.
+/// Each edit's (or section's, `Section::key`) last stage whose operations were refused: `fixes` runs it, its other
+/// passes as they were given.
 static REFUSED: LazyLock<Mutex<HashMap<String, Map<String, Value>>>> =
     LazyLock::new(Mutex::default);
 
 /// Lets the edit run another stage when its stage ends, however it ends.
-struct Running(String);
+struct Running(String, Option<Section>);
 
 impl Running {
-    fn begin(project: &str) -> Result<Self, String> {
+    fn begin(project: &str, section: Option<Section>) -> Result<Self, String> {
         let mut running = RUNNING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !running.insert(project.to_owned()) {
-            return Err("A stage is already running on this edit.".into());
+        let apart = |other: Option<Section>| {
+            section
+                .zip(other)
+                .is_some_and(|(one, other)| one.end <= other.start || other.end <= one.start)
+        };
+        if let Some((_, other)) = running
+            .iter()
+            .find(|(edit, other)| edit == project && !apart(*other))
+        {
+            return Err(match other.filter(|_| section.is_some()) {
+                Some(other) => format!(
+                    "A stage is already running on frames {} to {}, part of this section.",
+                    other.start, other.end
+                ),
+                None => "A stage is already running on this edit.".into(),
+            });
         }
-        Ok(Self(project.to_owned()))
+        running.push((project.to_owned(), section));
+        Ok(Self(project.to_owned(), section))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        RUNNING
+        let mut running = RUNNING
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = running
+            .iter()
+            .position(|(edit, section)| (edit, section) == (&self.0, &self.1))
+        {
+            running.swap_remove(at);
+        }
     }
 }
 
@@ -211,29 +242,29 @@ fn kept_with(call: &ToolCall) -> Result<Value, String> {
     let mut stage = REFUSED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&call.project)
+        .get(&Section::key(&call.project, Section::of(call)?))
         .cloned()
-        .ok_or("No refused stage is kept for this edit. Give operations.")?;
+        .ok_or(
+            "No refused stage is kept for this edit, or for this section of it. Give operations.",
+        )?;
     stage.remove("operations");
     stage.extend(given);
     Ok(Value::Object(stage))
 }
 
 /// Keeps a stage whose operations never landed.
-fn keep(call: &ToolCall, operations: Option<&[Map<String, Value>]>) {
+fn keep(call: &ToolCall, section: Option<Section>, operations: Option<&[Map<String, Value>]>) {
+    let key = Section::key(&call.project, section);
     if let Some(operations) = operations {
         super::plan::keep(
-            &call.project,
+            &key,
             operations.iter().cloned().map(Value::Object).collect(),
         );
     }
     REFUSED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            call.project.clone(),
-            call.args.as_object().cloned().unwrap_or_default(),
-        );
+        .insert(key, call.args.as_object().cloned().unwrap_or_default());
 }
 
 pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
@@ -251,6 +282,7 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
     if call.arg("fixes").is_some() {
         call.args = kept_with(&call)?;
     }
+    let section = Section::of(&call)?;
     let operations = list(call.args.get("operations"), "operations")?;
     let review_only = call
         .args
@@ -258,15 +290,26 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
         .is_some_and(|fields| fields.keys().all(|key| REVIEW_ONLY.contains(&key.as_str())));
     let base_rev = call.arg("base_rev").and_then(safe_index);
     let before = rev_of(&call);
-    let Some(before) =
-        before.filter(|rev| base_rev.is_some() && (review_only || Some(*rev) == base_rev))
+    // Another section's stage may have saved since this one's agent read the edit: its plan says whether that matters.
+    let read = |rev: u64| {
+        section.is_some()
+            && base_rev.is_some_and(|base| {
+                call.app.mcp.shown(&call.project, base).is_some() && base <= rev
+            })
+    };
+    let Some(before) = before
+        .filter(|rev| base_rev.is_some() && (review_only || Some(*rev) == base_rev || read(*rev)))
     else {
         let current = before.map_or_else(|| "missing".to_owned(), |rev| rev.to_string());
         let mut why = format!(
             "Read get_edit_context again: base_rev must match the current revision ({current}). Nothing saved."
         );
         if !operations.is_empty() || call.arg("fixes").is_some() {
-            keep(&call, (!operations.is_empty()).then_some(&operations));
+            keep(
+                &call,
+                section,
+                (!operations.is_empty()).then_some(&operations),
+            );
             why = format!("{why} {}.", super::plan::KEPT);
         }
         return Err(why.into());
@@ -303,16 +346,31 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
         Some(Value::Bool(finish)) => *finish,
         Some(_) => return Err("finish must be a boolean".into()),
     };
+    if finish && section.is_some() {
+        return Err("finish is the whole edit's, once every section is in it.".into());
+    }
+    // What a pass is told of the section, when the stage has one.
+    let of_section = |mut args: Value| {
+        if let (Some(section), Some(fields)) = (section, args.as_object_mut()) {
+            fields.insert("section".into(), section.value());
+        }
+        args
+    };
+    let base = if section.is_some() {
+        base_rev.unwrap_or(before)
+    } else {
+        before
+    };
     let mut steps: Vec<(&str, Value)> = Vec::new();
     if !operations.is_empty() {
         steps.push((
             "apply_edit_plan",
-            json!({ "base_rev": before, "operations": &operations }),
+            of_section(json!({ "base_rev": base, "operations": &operations })),
         ));
     } else if let Some(fixes) = call.arg("fixes") {
         steps.push((
             "apply_edit_plan",
-            json!({ "base_rev": before, "fixes": fixes }),
+            of_section(json!({ "base_rev": base, "fixes": fixes })),
         ));
     }
     for mask in masks {
@@ -333,19 +391,28 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
     }
     steps.push((
         if finish { "finish_edit" } else { "review_edit" },
-        json!({}),
+        of_section(json!({})),
     ));
 
     let mut output: Vec<Content> = Vec::new();
-    if Some(before) != base_rev {
+    if section.is_none() && Some(before) != base_rev {
         output.push(Content::Text(format!(
             "Reviewing current revision {before} instead of requested {}. Recheck that the selected frames still cover your intended shots.",
             base_rev.unwrap_or_default()
         )));
     }
-    let _running = Running::begin(&call.project)?;
+    let _running = Running::begin(&call.project, section)?;
     let mut step = 0usize;
-    let ran = run(&call, &steps, &frames, before, &mut output, &mut step).await;
+    let ran = run(
+        &call,
+        section,
+        &steps,
+        &frames,
+        before,
+        &mut output,
+        &mut step,
+    )
+    .await;
     match ran {
         Ok(sheet) => {
             output.extend(sheet);
@@ -354,7 +421,11 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
         Err(failure) => {
             let stopped = steps.get(step).map_or("visual review", |(tool, _)| *tool);
             if stopped == "apply_edit_plan" {
-                keep(&call, (!operations.is_empty()).then_some(&operations));
+                keep(
+                    &call,
+                    section,
+                    (!operations.is_empty()).then_some(&operations),
+                );
             }
             let message = format!(
                 "{step} of {} steps completed. Stopped at {stopped}: {}. Check the current edit before retrying only unfinished work.",
@@ -383,8 +454,24 @@ async fn in_tool(call: &ToolCall, tool: &str, args: Value) -> Answer {
     .await
 }
 
+/// Whether the edit is still as it was at `rev`: all of it, or a section's stage's own part.
+fn still(call: &ToolCall, section: Option<Section>, rev: u64) -> bool {
+    let Some(now) = call.app.store.get(&call.project) else {
+        return false;
+    };
+    now.rev == rev
+        || section.is_some_and(|section| {
+            call.app
+                .mcp
+                .shown(&call.project, rev)
+                .is_some_and(|then| !section.changed(&then.project, &now.project))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run(
     call: &ToolCall,
+    section: Option<Section>,
     steps: &[(&str, Value)],
     frames: &[u64],
     before: u64,
@@ -399,7 +486,8 @@ async fn run(
     if !ids.is_empty() {
         prepare_sounds(call, &ids).await?;
     }
-    if rev_of(call) != Some(before) {
+    // A section's plan is held to what changed since it was read as it's applied.
+    if section.is_none() && rev_of(call) != Some(before) {
         return Err("Project changed while preparing sounds. Read get_edit_context again.".into());
     }
     for (tool, args) in steps {
@@ -411,7 +499,7 @@ async fn run(
                     .and_then(|report| report.get("rev").and_then(Value::as_u64)),
                 _ => None,
             };
-            if reported.is_none() || reported != rev_of(call) {
+            if !reported.is_some_and(|rev| still(call, section, rev)) {
                 return Err(
                     "The edit changed during the audit. Review the latest revision.".into(),
                 );
@@ -428,6 +516,9 @@ async fn run(
         *step += 1;
     }
     let live = super::common::live(&call.app, &call.project)?;
+    if section.is_some() {
+        call.app.mcp.show_agent(&live, true);
+    }
     let duration = u64::try_from(live.project.duration()).unwrap_or(0);
     if frames.iter().any(|frame| *frame >= duration) {
         return Err("A review frame is past the resulting timeline. Review the saved changes at valid frames.".into());
@@ -445,7 +536,7 @@ async fn run(
     {
         return Err("No review image returned. Inspect the saved changes again.".into());
     }
-    if rev_of(call) != Some(live.rev) {
+    if !still(call, section, live.rev) {
         return Err("Timeline changed during review. Recheck the current revision.".into());
     }
     Ok(sheet)

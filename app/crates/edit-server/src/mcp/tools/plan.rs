@@ -15,13 +15,17 @@
 //! corrected operations by number) in place of the whole plan. Written out again a plan is thousands of tokens, 20 to
 //! 60 s each time, and 46 of 201 were refused (December, eight edits).
 //!
+//! An edit's sections are built side by side (agent/sections.rs): a plan with `section`, the frames it's for, is refused
+//! whole when it touches a clip outside them, and is kept apart from the other sections' when it's refused. Plans of
+//! one edit are worked out one at a time, each on the edit the last one left, so two never give two clips one id.
+//!
 //! Every plan is also held to what Edit sets by itself: zooms inside what their source holds, the vignettes it laid
 //! fading in and out, typing sounds exactly as long as their lines type.
 
 #[path = "looks.rs"]
 mod looks;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use edit_core::{Clip, ClipContent, Keyframe, Project, SoundChannel, TrackKind};
 use parking_lot::Mutex;
@@ -33,7 +37,7 @@ use super::project::{
     every_overlap, free_track, merge_clip, placed_key, play_key, runs_out, separate_overlaps,
     tidy_tracks, touches_people, track_above,
 };
-use super::review::{scoped_audit, with_review};
+use super::review::{scoped_audit, section_audit, with_review};
 use crate::checks::{framing, sounds, vignettes};
 use crate::mcp::registry::{int_of, Answer, ToolCall};
 use crate::store::UpdateError;
@@ -67,12 +71,87 @@ pub const KEPT: &str = "The plan is kept: call again with base_rev and fixes, an
 /// Wrong operations a refused plan says at most.
 const SAID: usize = 12;
 
-/// Each edit's last refused plan, for `fixes`.
+/// Each edit's last refused plan, or each of its sections', for `fixes` (`Section::key`).
 static REFUSED: LazyLock<Mutex<HashMap<String, Vec<Value>>>> = LazyLock::new(Mutex::default);
 
-/// Keeps `operations` as `project`'s refused plan.
-pub fn keep(project: &str, operations: Vec<Value>) {
-    REFUSED.lock().insert(project.to_owned(), operations);
+/// One plan of an edit at a time: the next waits until it's saved or refused.
+static PLANNING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
+
+/// Keeps `operations` as the refused plan of `key`.
+pub fn keep(key: &str, operations: Vec<Value>) {
+    REFUSED.lock().insert(key.to_owned(), operations);
+}
+
+/// The stretch of the edit a call is for, in frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub start: i64,
+    pub end: i64,
+}
+
+impl Section {
+    /// `section` as a call gives it, if it does.
+    pub fn of(call: &ToolCall) -> Result<Option<Self>, String> {
+        let Some(given) = call.arg("section") else {
+            return Ok(None);
+        };
+        let at = |name: &str| given.get(name).and_then(int_of);
+        match (at("start"), at("end")) {
+            (Some(start), Some(end)) if start >= 0 && end > start => Ok(Some(Self { start, end })),
+            _ => Err("section: {start, end} in timeline frames, end past start".to_owned()),
+        }
+    }
+
+    pub fn value(self) -> Value {
+        json!({ "start": self.start, "end": self.end })
+    }
+
+    /// What the plans refused of `section` (the whole edit's without one) are kept by.
+    pub fn key(project: &str, section: Option<Self>) -> String {
+        section.map_or_else(
+            || project.to_owned(),
+            |one| format!("{project} {}-{}", one.start, one.end),
+        )
+    }
+
+    /// The clips changed between two looks at the edit that aren't this section's. A transition reaches a little over
+    /// its cut.
+    fn outside(
+        self,
+        before: &HashMap<String, (i64, i64, String)>,
+        after: &HashMap<String, (i64, i64, String)>,
+        fps: f64,
+    ) -> Vec<String> {
+        #[allow(clippy::cast_possible_truncation)]
+        let over = fps.round() as i64;
+        let within = |one: Option<&(i64, i64, String)>| {
+            one.is_none_or(|(from, to, _)| *from >= self.start - over && *to <= self.end + over)
+        };
+        let mut out: Vec<(i64, String)> = before
+            .iter()
+            .chain(after)
+            .filter(|(id, _)| before.get(*id) != after.get(*id))
+            .filter(|(id, _)| !within(before.get(*id)) || !within(after.get(*id)))
+            .map(|(id, (from, to, _))| (*from, format!("{id} (frames {from} to {to})")))
+            .collect();
+        out.sort();
+        out.dedup_by(|a, b| a.1.split(' ').next() == b.1.split(' ').next());
+        out.into_iter().map(|(_, said)| said).collect()
+    }
+
+    /// Whether anything of this section changed between two looks at the edit.
+    pub fn changed(self, before: &Project, after: &Project) -> bool {
+        let (before, after) = (clip_spans(before), clip_spans(after));
+        let here = |one: Option<&(i64, i64, String)>| {
+            one.is_some_and(|(from, to, _)| *from < self.end && *to > self.start)
+        };
+        before
+            .keys()
+            .chain(after.keys())
+            .filter(|id| before.get(*id) != after.get(*id))
+            .any(|id| here(before.get(id)) || here(after.get(id)))
+    }
 }
 
 /// The operations a call asks for: its own, or the refused plan's with its `fixes` in place (null leaves one out, its
@@ -91,9 +170,16 @@ fn asked(call: &ToolCall) -> Result<Vec<Value>, String> {
             "give operations (a new plan) or fixes (to the one refused), not both".to_owned(),
         );
     }
-    let mut operations = REFUSED.lock().get(&call.project).cloned().ok_or(
-        "no refused plan is kept for this edit (it saved, or Edit restarted): give operations",
-    )?;
+    let section = Section::of(call)?;
+    let mut operations = REFUSED
+        .lock()
+        .get(&Section::key(&call.project, section))
+        .cloned()
+        .ok_or(if section.is_some() {
+            "no refused plan is kept for this section (it saved, or its start and end aren't those it was given with): give operations"
+        } else {
+            "no refused plan is kept for this edit (it saved, or Edit restarted): give operations"
+        })?;
     let fixes = fixes
         .as_object()
         .ok_or("fixes: an object of operation number to the corrected operation, or null")?;
@@ -965,17 +1051,23 @@ fn as_value(project: &Project) -> Value {
 
 pub async fn apply_edit_plan(call: ToolCall) -> Answer {
     let operations = asked(&call)?;
+    let section = Section::of(&call)?;
+    let key = Section::key(&call.project, section);
     let mut landed = false;
-    let answer = apply(&call, operations.clone(), &mut landed).await;
+    let answer = {
+        let turn = Arc::clone(PLANNING.lock().entry(call.project.clone()).or_default());
+        let _turn = turn.lock().await;
+        apply(&call, operations.clone(), section, &mut landed).await
+    };
     let mut kept = REFUSED.lock();
     match answer {
         Err(failure) if !landed => {
-            kept.insert(call.project.clone(), operations);
+            kept.insert(key, operations);
             Err(format!("{}. {KEPT}", failure.message().trim_end_matches('.')).into())
         }
         answer => {
             if landed {
-                kept.remove(&call.project);
+                kept.remove(&key);
             }
             answer
         }
@@ -983,7 +1075,12 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
 }
 
 /// Applies `operations` as one save; `landed` once it's saved.
-async fn apply(call: &ToolCall, mut operations: Vec<Value>, landed: &mut bool) -> Answer {
+async fn apply(
+    call: &ToolCall,
+    mut operations: Vec<Value>,
+    section: Option<Section>,
+    landed: &mut bool,
+) -> Answer {
     let Some(base) = call.int("base_rev").filter(|base| *base >= 0) else {
         return Err("base_rev is required".into());
     };
@@ -1053,11 +1150,25 @@ async fn apply(call: &ToolCall, mut operations: Vec<Value>, landed: &mut bool) -
         return Err(format!("{reserved} Nothing saved.").into());
     }
     let fps = project.fps();
-    let scoped = scoped_audit(
-        &crate::checks::of_copy(&call.app, project.clone()).await?,
-        changed_span(&spans, &clip_spans(&project)),
-        fps,
-    );
+    let now = clip_spans(&project);
+    if let Some(section) = section {
+        let outside = section.outside(&spans, &now, fps);
+        if !outside.is_empty() {
+            return Err(format!(
+                "this section is frames {} to {}, and the plan changes {}{}: leave what's in another section to it; nothing saved",
+                section.start,
+                section.end,
+                outside.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
+                if outside.len() > 6 { format!(" and {} more", outside.len() - 6) } else { String::new() },
+            )
+            .into());
+        }
+    }
+    let audit = crate::checks::of_copy(&call.app, project.clone()).await?;
+    let scoped = match section {
+        Some(section) => section_audit(&audit, section, fps),
+        None => scoped_audit(&audit, changed_span(&spans, &now), fps),
+    };
     let dry_run = call.flag("dry_run").unwrap_or(false);
     let saved = if dry_run {
         crate::store::Live {

@@ -186,6 +186,10 @@ impl Drop for Working {
 
 /// How many revisions shown to the agent are kept a project.
 const SEEN_KEPT: usize = 3;
+/// More are kept while they're small: an edit's sections built side by side (agent/sections.rs) each plan on what they
+/// read before the others saved.
+const SEEN_MOST: usize = 32;
+const SEEN_BYTES: usize = 12 * 1024 * 1024;
 
 impl Mcp {
     /// How long since Edit's tools last worked for `project`: zero while one runs, `None` when none has since Edit
@@ -245,7 +249,10 @@ impl Mcp {
             live: live.clone(),
             read,
         });
-        if kept.len() > SEEN_KEPT {
+        while kept.len() > SEEN_KEPT
+            && (kept.len() > SEEN_MOST
+                || kept.iter().map(|one| one.live.json.len()).sum::<usize>() > SEEN_BYTES)
+        {
             // A batch may save dozens of times without telling the agent; its latest explicit read stays.
             let last_read = kept.iter().rposition(|one| one.read);
             kept.remove(if last_read == Some(0) { 1 } else { 0 });

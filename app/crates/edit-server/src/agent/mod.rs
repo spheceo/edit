@@ -1,7 +1,8 @@
 //! Edit's built-in agent (agent.ts): the person's own Claude Code (claude.rs), one process per turn over its
 //! stream-json wire, resuming the chat's conversation by its id so a restart picks it back up. Edit's MCP server is
 //! its only tool server (`/mcp?project=<id>&by=edit`, pre-approved), plus the file tools held to the project's effects
-//! folder and ToolSearch: nothing of the person's own Claude setup is loaded.
+//! folder, ToolSearch, and Agent for building a full edit's sections at once (sections.rs): nothing of the person's own
+//! Claude setup is loaded.
 //!
 //! Per chat (a project's, or a sub-agent's `<project>~<name>`): one turn at a time (`sending`), a queue of the
 //! person's messages sent while it runs (each goes when the turn before it ends as it should, or now by Steer), Stop
@@ -31,6 +32,7 @@ pub mod models;
 pub mod pictures;
 pub mod plan;
 pub mod plan_use;
+mod sections;
 pub mod sessions;
 pub mod slots;
 pub mod support;
@@ -1981,7 +1983,10 @@ async fn claude_turn(
     options.mcp_servers.insert("edit".to_owned(), server);
     // The channel's lessons and add-ons as they are now (each read at most once a while, and never waited on long).
     tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
-    options.system_prompt = Some(instructions::agent_instructions(app, &live.project));
+    sections::offer(
+        &mut options,
+        &instructions::agent_instructions(app, &live.project),
+    );
     options.include_partial_messages = true;
     // Compact at Claude Code's 400k window, and non-core MCP schemas deferred behind ToolSearch.
     options.set_env(

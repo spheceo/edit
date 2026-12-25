@@ -210,8 +210,6 @@ pub struct Extra {
     pub stretch: bool,
     /// A stretch's batch's row, noted as moving as the stretch's render moves.
     pub beats: Option<String>,
-    /// The project's own agent asked for it, often only to check its work (bots.rs: no bot is told while it works).
-    pub agent: bool,
     /// The agent's only to check its work: never sent to the cloud, and deleted as its turn ends.
     pub check: bool,
     /// An update retry of a broken render starts without its old chunks.
@@ -253,7 +251,6 @@ struct Running {
     note: Option<String>,
     waiting: Option<String>,
     stretch: bool,
-    agent: bool,
     check: bool,
     beats: Option<String>,
     sizes: Sizes,
@@ -1394,7 +1391,6 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
         running.share,
         running.made,
     );
-    let (part, by_agent) = (running.share || running.stretch, running.agent);
     let queue = (state == "queued")
         .then(|| queue_info(&mut reg, id, now))
         .flatten();
@@ -1463,12 +1459,6 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
         }
         if let Some(phase) = phase {
             map.insert("phase".to_owned(), Value::String(phase));
-        }
-        // A share's file or one stretch of a batch: what it's part of says when it's done.
-        for (name, on) in [("part", part), ("by_agent", by_agent)] {
-            if on {
-                map.insert(name.to_owned(), Value::Bool(true));
-            }
         }
         if let Some(waiting) = waiting {
             map.insert("waiting".to_owned(), Value::String(waiting));
@@ -2528,7 +2518,6 @@ fn begin(
         ("saved", extra.saved),
         ("share", extra.share),
         ("replace", extra.replace),
-        ("agent", extra.agent),
         ("check", extra.check),
     ] {
         if on {
@@ -2578,7 +2567,6 @@ fn begin(
         note: extra.note.clone().filter(|note| !note.is_empty()),
         waiting: None,
         stretch: extra.stretch,
-        agent: extra.agent,
         check: extra.check,
         beats: if extra.stretch {
             extra.beats.clone()
@@ -3683,7 +3671,6 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
         keep_local: flag("keepLocal"),
         saved: flag("saved"),
         replace: flag("replace"),
-        agent: flag("agent"),
         check: flag("check"),
         note: text("note"),
         watermark: text("watermark"),

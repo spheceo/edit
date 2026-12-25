@@ -15,7 +15,6 @@ use super::pixels::{self, Mailbox, SHOT};
 use super::prints::{self, Drawn, Known, Print, Record};
 use super::{turns::Ticket, video_rate, Frame, Page, Running};
 use crate::browser::{capture, Waits};
-use crate::cache_cleanup::{admit, room_to_go_on};
 use crate::App;
 
 /// About 200 MB of PNGs, at least one whole keyframe interval.
@@ -25,9 +24,6 @@ fn chunk_frames(frame: Frame) -> u64 {
     let fit = 400_000_000 / pixels.saturating_mul(3).max(1);
     gop * (fit / gop).max(1)
 }
-
-/// How a render stopped for room carries on: `tried_again`, every `FAILED_FOR`.
-const GOES_ON: &str = "it goes on by itself within five minutes";
 
 /// Enough for two concurrent PNG chunks and the encoded video plus its
 /// share of the join. Large transparent scenes don't reserve hours at peak bitrate.
@@ -146,27 +142,7 @@ impl Pieces {
         complete(&path, range.end - range.start)
     }
 
-    /// What's still to be written from frame `start` on, as big as the parts before it came out: the rest, and the whole
-    /// again as they're joined. 0 with none to go by.
-    fn ahead(&self, start: u64) -> u64 {
-        const SAMPLE: u64 = 8;
-        let last = start / self.per;
-        let sizes: Vec<u64> = (last.saturating_sub(SAMPLE)..last)
-            .filter_map(|index| std::fs::metadata(self.path(index)).ok())
-            .map(|meta| meta.len())
-            .collect();
-        let count = u64::try_from(sizes.len()).unwrap_or(0);
-        let Some(each) = sizes.iter().sum::<u64>().checked_div(count) else {
-            return 0;
-        };
-        each.saturating_mul(
-            self.count()
-                .saturating_sub(last)
-                .saturating_add(self.count()),
-        )
-    }
-
-    fn join(&self, app: &App, output: &Path) -> Result<(), String> {
+    fn join(&self, output: &Path) -> Result<(), String> {
         let partial = output.with_extension("partial.mp4");
         if self.count() == 1 {
             return std::fs::rename(self.path(0), output).map_err(|e| e.to_string());
@@ -176,8 +152,7 @@ impl Pieces {
                 std::fs::metadata(self.path(index)).map(|meta| size.saturating_add(meta.len()))
             })
             .map_err(|e| e.to_string())?;
-        let what = "Joining the effect, all of it drawn and kept,";
-        admit(app, &self.dir, bytes, what, GOES_ON)?;
+        crate::export_bar::work_room(&self.dir, "Joining the effect", bytes, "render it again")?;
         let mut list = String::new();
         let mut setup = None;
         for i in 0..self.count() {
@@ -614,7 +589,7 @@ impl Capture<'_> {
 
     fn join(&self, pieces: &Pieces, record: &Record) -> Result<(), String> {
         let joining = Instant::now();
-        if let Err(error) = pieces.join(self.app, self.out) {
+        if let Err(error) = pieces.join(self.out) {
             if error == "render chunks used different encoder setups" {
                 let _ = std::fs::remove_dir_all(&pieces.dir);
                 return Err(format!("ffmpeg: {error}"));
@@ -801,19 +776,11 @@ impl Hand<'_> {
         }
         of.render.hold("");
         self.held.set(self.held.get() + began.elapsed());
-        // Seen hours ahead, a disk too small for all of it is made room on while the parts that fit are drawn.
-        let _ = room_to_go_on(of.app, pieces.ahead(start));
-        admit(
-            of.app,
+        crate::export_bar::work_room(
             &pieces.dir,
+            &format!("Drawing the {} effect", of.render.name),
             render_bytes(of.frame, of.count - start),
-            &format!(
-                "Drawing the {} effect ({} of {} frames drawn and kept)",
-                of.render.name,
-                of.render.drawn.load(Ordering::Acquire),
-                of.count
-            ),
-            GOES_ON,
+            "render it again",
         )?;
         Ok(false)
     }
@@ -858,9 +825,6 @@ impl Hand<'_> {
         // AVAssetWriter will not replace a partial file left by
         // a stopped helper. Only the atomic chunk path is final.
         let _ = std::fs::remove_file(&partial);
-        of.render
-            .began
-            .get_or_init(|| (Instant::now(), of.render.drawn.load(Ordering::Acquire)));
         // Another page draws up to here: what this one has there says whether the two are one.
         let before = index.checked_sub(1);
         let follows = before == self.last.get() || !self.spare && self.last.get().is_none();
@@ -1335,12 +1299,7 @@ mod tests {
         assert!(!resumed.kept(1));
         super::super::encode_pngs(dir, frame, "30", false, &resumed.path(1), &[3], None).unwrap();
         let out = dir.join("render.mp4");
-        // What's still to come goes by the parts there are: the second one, and both again as they're joined.
-        let first = std::fs::metadata(resumed.path(0)).unwrap().len();
-        assert_eq!(resumed.ahead(3), first * 3);
-        assert_eq!(resumed.ahead(0), 0);
-        let app = App::open(&crate::Config::new(dir.join("home"))).unwrap();
-        resumed.join(&app, &out).unwrap();
+        resumed.join(&out).unwrap();
         assert!(complete(&out, 4));
     }
 }

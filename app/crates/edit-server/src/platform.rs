@@ -46,9 +46,6 @@ pub struct Platform {
     /// When the window was last used (ms; 0: not since the server started).
     used_at: Arc<AtomicU64>,
     stop: tokio::sync::watch::Sender<bool>,
-    /// Why this run is stopping, as it was first asked, and how the one before it ended (log_ship.rs `Ended`).
-    stopping_for: Mutex<Option<String>>,
-    pub(crate) last_end: Mutex<Option<crate::log_ship::Ended>>,
     closing: tokio::sync::watch::Sender<bool>,
     loops: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) replacing: std::sync::atomic::AtomicBool,
@@ -71,8 +68,6 @@ impl Platform {
             background: Background::default(),
             used_at: Arc::new(AtomicU64::new(0)),
             stop: tokio::sync::watch::channel(false).0,
-            stopping_for: Mutex::new(None),
-            last_end: Mutex::new(None),
             closing: tokio::sync::watch::channel(false).0,
             loops: Mutex::new(Vec::new()),
             replacing: std::sync::atomic::AtomicBool::new(false),
@@ -89,20 +84,9 @@ impl Platform {
         Some(self.used_at.load(Ordering::Relaxed)).filter(|at| *at > 0)
     }
 
-    /// Asks the server to stop, `why` kept for the next run to say (#241).
-    pub fn ask_stop(&self, why: &str) {
-        self.stopping_for
-            .lock()
-            .get_or_insert_with(|| why.to_owned());
+    /// Asks the server to stop (`edit stop`, the window's Quit).
+    pub fn ask_stop(&self) {
         self.stop.send_replace(true);
-    }
-
-    /// Why this run is stopping; the window's own quit asks for no stop, it ends its server itself.
-    pub fn stopping_for(&self) -> String {
-        self.stopping_for
-            .lock()
-            .clone()
-            .unwrap_or_else(|| "Edit's window was quit".to_owned())
     }
 
     /// Resolves once a stop is asked for.

@@ -143,13 +143,12 @@ impl Default for Drawing {
 const DRAWING_AT_ONCE: usize = 3;
 
 /// The looks that decode or draw pictures, or listen to a stretch of sound.
-const DRAWS: [&str; 7] = [
+const DRAWS: [&str; 6] = [
     "render_frame",
     "contact_sheet",
     "look_at_media",
     "look_at_effect",
     "check_shots",
-    "hear_edit",
     "listen",
 ];
 

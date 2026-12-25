@@ -20,9 +20,6 @@
 //!                                            with its agents paused for it (update_paused.rs)
 //!   POST /api/bots/restart                   {now?} → {restarting, now}: Edit quit and opened again here, what was
 //!                                            running carrying on after (update_paused.rs `restart`)
-//!   GET  /api/bots/disk                      the disk's room, what Edit holds on it by project, and how much could go
-//!   POST /api/bots/disk                      {freed, free}: that much let go now, as Settings > Storage's Free up
-//!                                            space does it (cache_cleanup/by_hand.rs: only what comes back)
 //!   GET  /api/bots/projects/{id}/frame       ?at=seconds&max=px: the edit's frame then, as a JPEG (`x-edit-length`)
 //!   POST /api/bots/projects/{id}/clip        {start, end, kind: video|audio}: that stretch as a file, `{file, …}`
 //!   POST /api/bots/lessons/{channel}         {lane?, name, text | change, note?, reason, for?, settled?} → {said}: a
@@ -41,13 +38,8 @@
 //! script, share ended, with its review link), the feed's exports, notes and trouble that won't pass by itself, and an
 //! import's questions (footage that couldn't be fetched), each once. Each goes to the relay (`POST /v1/bots/events`),
 //! which wakes the bots that asked. Work Edit tries again by itself is never sent.
-//!
-//! What a project's agent makes and breaks while it works is its own to deal with (Dec 24: one edit woke its bot 38
-//! times with graphics the agent was already mending, and six times with exports it made to check itself). Its exports
-//! aren't told, and what fails is kept (`Troubles`) until its turn ends: then only what's still broken is told, in one
-//! event for each cause.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -97,8 +89,6 @@ const ALLOWED: &[(&str, &str)] = &[
     ("PUT", "/api/bots/computer"),
     ("POST", "/api/bots/update"),
     ("POST", "/api/bots/restart"),
-    ("GET", "/api/bots/disk"),
-    ("POST", "/api/bots/disk"),
     ("GET", "/api/bots/projects/*/frame"),
     ("POST", "/api/bots/projects/*/clip"),
     ("POST", "/api/bots/diagnostics"),
@@ -331,7 +321,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/bots/computer", get(computer).put(change_computer))
         .route("/api/bots/update", post(update))
         .route("/api/bots/restart", post(restart))
-        .route("/api/bots/disk", get(disk).post(free_disk))
         .route("/api/bots/projects/{id}/frame", get(frame))
         .route("/api/bots/projects/{id}/clip", post(clip))
         .route("/api/bots/diagnostics", post(diagnostics))
@@ -480,7 +469,6 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "needs_you": needs_you(&app, &working),
         "update": crate::update_paused::standing(&app),
         "restarts": true,
-        "disk": true,
         "teaches": true,
         "working": working,
     }))
@@ -506,75 +494,6 @@ fn needs_you(app: &App, working: &[Value]) -> Vec<Value> {
         }
     }
     out
-}
-
-/// The projects said by name of what Edit holds: the largest.
-const DISK_PROJECTS: usize = 15;
-
-/// What fills this computer's disk (#234), read as Settings > Storage reads it. Nothing is deleted.
-async fn disk(State(app): State<Arc<App>>) -> ApiResult<Response> {
-    let done = crate::cache_cleanup::Cleaner::done_on_home(&app).await;
-    let could = crate::cache_cleanup::by_hand::free_up(&app, true)
-        .await
-        .map_err(failed)?;
-    let worker = Arc::clone(&app);
-    let (view, space) = blocking(move || {
-        let mut ctx = crate::platform::cache_context(&worker);
-        ctx.done = done;
-        (
-            worker.platform.cleaner.view(&ctx, now_ms()),
-            crate::cache_cleanup::disk_space(worker.store.home()),
-        )
-    })
-    .await?;
-    let bytes_of = |one: &Value| one.get("bytes").and_then(Value::as_u64).unwrap_or(0);
-    let projects: Vec<Value> = view
-        .get("projects")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|one| one.get("name").is_some_and(Value::is_string) && bytes_of(one) > 0)
-        .take(DISK_PROJECTS)
-        .map(|one| {
-            json!({
-                "work": format!("edit:{}", one.get("id").and_then(Value::as_str).unwrap_or_default()),
-                "name": one.get("name"),
-                "bytes": bytes_of(one),
-                "state": one.get("state"),
-                "why": one.get("why"),
-            })
-        })
-        .collect();
-    let (free, total) = space.map_or((None, None), |(free, total)| (Some(free), Some(total)));
-    Ok(Json(json!({
-        "free": free,
-        "total": total,
-        "keeps_free": view.get("keepFree"),
-        "held": bytes_of(&view),
-        "could_free": could.bytes,
-        "areas": view.get("areas"),
-        "projects": projects,
-    }))
-    .into_response())
-}
-
-/// How long a bot's call waits for it: it goes on by itself after, well within what the relay waits for an answer.
-const FREE_ANSWER: Duration = Duration::from_secs(15);
-
-async fn free_disk(State(app): State<Arc<App>>) -> ApiResult<Response> {
-    let worker = Arc::clone(&app);
-    let mut freeing =
-        tokio::spawn(async move { crate::cache_cleanup::by_hand::free_up(&worker, false).await });
-    let answer = match tokio::time::timeout(FREE_ANSWER, &mut freeing).await {
-        Ok(done) => {
-            let freed = done
-                .map_err(|error| failed(error.to_string()))?
-                .map_err(failed)?;
-            json!({ "freed": freed.bytes, "free": freed.free })
-        }
-        Err(_) => json!({ "freeing": true }),
-    };
-    Ok(Json(answer).into_response())
 }
 
 async fn update(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
@@ -963,12 +882,7 @@ fn event_of_feed(event: &EditEvent) -> Option<Value> {
         // The turn's end is a notice's to say.
         ("agent", _) if state.is_none() => return None,
         ("notes", _) => "feedback",
-        // A share's file and a batch's stretches are told of by what they're part of.
-        ("export", Severity::Info)
-            if field("path").is_some() && field("part") != Some(&json!(true)) =>
-        {
-            "finished"
-        }
+        ("export", Severity::Info) if field("path").is_some() => "finished",
         // The version's own file, not each other language's.
         ("full", Severity::Info)
             if field("done") == Some(&json!(true))
@@ -993,159 +907,6 @@ fn event_of_feed(event: &EditEvent) -> Option<Value> {
         "work": format!("edit:{}", project.id),
         "text": format!("{}: {text}", project.name),
     }))
-}
-
-/// How long a failure is kept with no agent at work on it: what fails for one cause fails together.
-const TROUBLE_MS: u64 = 15_000;
-/// How often what's kept is looked at.
-const TROUBLES_EVERY: Duration = Duration::from_secs(5);
-/// How many times a graphic Edit tries again by itself fails before somebody is told (it's tried every 5 minutes).
-const TRIES: u32 = 4;
-
-/// One thing that failed and hasn't come right.
-struct Trouble {
-    name: String,
-    project: String,
-    /// The graphic it is, when it's one's render.
-    effect: Option<String>,
-    why: String,
-    since: u64,
-    times: u32,
-    again: bool,
-}
-
-/// What failed, kept while its project's agent works on it or Edit tries it again.
-#[derive(Default)]
-struct Troubles {
-    open: BTreeMap<(String, String), Trouble>,
-    /// The graphics bots were told of, and why, until they render: the same news isn't told twice.
-    told: HashMap<(String, String), String>,
-}
-
-impl Troubles {
-    /// Takes `event` when it's a failure to keep (`true`), and lets go of what it says came right.
-    fn heard(&mut self, event: &EditEvent, now: u64) -> bool {
-        let Some(project) = &event.project else {
-            return false;
-        };
-        let field = |name: &str| event.data.as_ref().and_then(|data| data.get(name));
-        let effect = field("effect").and_then(Value::as_str);
-        let key = (
-            project.id.clone(),
-            format!("{}:{}", event.kind, effect.unwrap_or_default()),
-        );
-        let right = match event.kind.as_str() {
-            "render" => field("done") == Some(&json!(true)),
-            "export" => field("path").is_some(),
-            _ => false,
-        };
-        if event.severity != Severity::Error {
-            if right {
-                self.open.remove(&key);
-                self.told.remove(&key);
-            }
-            return false;
-        }
-        if event_of_feed(event).is_none() {
-            return false;
-        }
-        let why = effect
-            .and(field("why"))
-            .and_then(Value::as_str)
-            .map_or_else(|| event.text.clone(), str::to_owned);
-        let before = self.open.get(&key);
-        let trouble = Trouble {
-            name: project.name.clone(),
-            project: project.id.clone(),
-            effect: effect.map(str::to_owned),
-            why,
-            since: before.map_or(now, |one| one.since),
-            times: before.map_or(1, |one| one.times.saturating_add(1)),
-            again: field("again") == Some(&json!(true)),
-        };
-        self.open.insert(key, trouble);
-        true
-    }
-
-    /// The events for what's still broken where no agent is at work (`busy`), one for each project and cause.
-    fn due(&mut self, busy: &HashSet<String>, now: u64) -> Vec<Value> {
-        let ready: Vec<(String, String)> = self
-            .open
-            .iter()
-            .filter(|(_, one)| {
-                !busy.contains(&one.project)
-                    && now.saturating_sub(one.since) >= TROUBLE_MS
-                    && (!one.again || one.times >= TRIES)
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        let mut causes: BTreeMap<(String, String), Vec<Trouble>> = BTreeMap::new();
-        for key in ready {
-            let Some(one) = self.open.remove(&key) else {
-                continue;
-            };
-            if one.effect.is_some()
-                && self.told.insert(key, one.why.clone()).as_ref() == Some(&one.why)
-            {
-                continue;
-            }
-            causes
-                .entry((one.project.clone(), one.why.clone()))
-                .or_default()
-                .push(one);
-        }
-        causes
-            .into_iter()
-            .filter_map(|((project, why), all)| {
-                let first = all.first()?;
-                let names: Vec<&str> = all.iter().filter_map(|one| one.effect.as_deref()).collect();
-                let text = match names.as_slice() {
-                    [] => why,
-                    [one] if first.times > 1 => {
-                        format!("{one} didn't render in {} tries: {why}", first.times)
-                    }
-                    [one] => format!("{one} didn't render: {why}"),
-                    many => format!(
-                        "{} graphics didn't render ({}): {why}",
-                        many.len(),
-                        some_of(many)
-                    ),
-                };
-                Some(json!({
-                    "id": format!("trouble:{project}:{}:{now}", names.first().unwrap_or(&"")),
-                    "what": "failed",
-                    "work": format!("edit:{project}"),
-                    "text": format!(
-                        "{}: {text}{}",
-                        first.name,
-                        if all.iter().all(|one| one.again) { ". Edit keeps trying" } else { "" }
-                    ),
-                }))
-            })
-            .collect()
-    }
-}
-
-/// "a, b, c and 13 more".
-fn some_of(names: &[&str]) -> String {
-    let shown: Vec<&str> = names.iter().take(3).copied().collect();
-    let more = names.len().saturating_sub(shown.len());
-    if more == 0 {
-        shown.join(", ")
-    } else {
-        format!("{} and {more} more", shown.join(", "))
-    }
-}
-
-/// Whether `event` is a file its project's agent made while still at work: the end of its turn is what's told.
-fn agents_own(event: &EditEvent, busy: &HashSet<String>) -> bool {
-    event.kind == "export"
-        && event.severity == Severity::Info
-        && event.data.as_ref().and_then(|data| data.get("by_agent")) == Some(&json!(true))
-        && event
-            .project
-            .as_ref()
-            .is_some_and(|project| busy.contains(&project.id))
 }
 
 /// The questions imports ask that bots have been told of, by project and question.
@@ -1269,42 +1030,15 @@ pub fn attach(app: &Arc<App>) {
     });
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
-        let busy =
-            |app: &App| -> HashSet<String> { app.agent.running_projects().into_iter().collect() };
-        let mut troubles = Troubles::default();
-        let mut look = tokio::time::interval(TROUBLES_EVERY);
-        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Ends when the app, which holds the sender, is dropped.
-        loop {
-            let one = tokio::select! {
-                one = heard.recv() => match one {
-                    Some(one) => one,
-                    None => return,
-                },
-                _ = look.tick() => {
-                    let Some(app) = weak.upgrade() else { return };
-                    if troubles.open.is_empty() || !app.accounts.has_session() {
-                        continue;
-                    }
-                    for mut event in troubles.due(&busy(&app), now_ms()) {
-                        if let Some(fields) = event.as_object_mut() {
-                            fields.insert("at".to_owned(), json!(now_ms()));
-                        }
-                        send_on(&app, event);
-                    }
-                    continue;
-                }
-            };
+        while let Some(one) = heard.recv().await {
             let event = match &one {
                 Heard::Notice(notice) => event_of_notice(notice),
-                Heard::Feed(event) if troubles.heard(event, now_ms()) => None,
                 Heard::Feed(event) => event_of_feed(event),
             };
             let Some(mut event) = event else { continue };
             let Some(app) = weak.upgrade() else { return };
-            if !app.accounts.has_session()
-                || matches!(&one, Heard::Feed(event) if agents_own(event, &busy(&app)))
-            {
+            if !app.accounts.has_session() {
                 continue;
             }
             if let Some(fields) = event.as_object_mut() {
@@ -1545,15 +1279,6 @@ mod tests {
             Some("finished")
         );
         assert_eq!(what(&feed("export", Severity::Info, None)), None);
-        assert_eq!(
-            what(&feed(
-                "export",
-                Severity::Info,
-                Some(json!({ "path": "/x", "part": true }))
-            )),
-            None,
-            "a share's file: the share says it"
-        );
         // A review's full-quality file landing: the version's own, not each other language's.
         let full = |language: Value| {
             feed(
@@ -1598,86 +1323,6 @@ mod tests {
         assert_eq!(stopped["what"], "failed");
         assert_eq!(stopped["work"], "idea:i1");
         assert!(event_of_notice(&notice("Hello", "/")).is_none());
-    }
-
-    /// Dec 23: 22 maps and 16 key-line effects failed while the agent mended them, one event each.
-    #[test]
-    fn what_fails_is_told_once_its_agent_is_done_and_once_for_each_cause() {
-        let failed = |effect: &str, why: &str, again: bool| {
-            let data = json!({ "effect": effect, "why": why, "again": again });
-            feed("render", Severity::Error, Some(data))
-        };
-        let drawn = |effect: &str| {
-            let data = json!({ "effect": effect, "done": true });
-            feed("render", Severity::Info, Some(data))
-        };
-        let busy = HashSet::from(["p1".to_owned()]);
-        let idle = HashSet::new();
-        let mut troubles = Troubles::default();
-        let overlap = "clips c1 and c2 overlap";
-        for effect in ["line-1", "line-2", "line-3", "line-4", "map-2", "map-2"] {
-            let why = if effect == "map-2" {
-                "no WebGL"
-            } else {
-                overlap
-            };
-            assert!(troubles.heard(&failed(effect, why, false), 0));
-        }
-        assert!(
-            troubles.due(&busy, 60_000).is_empty(),
-            "its agent works on it"
-        );
-        assert!(troubles.due(&idle, 1_000).is_empty(), "more may follow");
-        assert!(!troubles.heard(&drawn("line-4"), 2_000), "mended");
-        let events = troubles.due(&idle, 60_000);
-        let texts: Vec<&str> = events
-            .iter()
-            .map(|one| one["text"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            texts,
-            [
-                "Case: 3 graphics didn't render (line-1, line-2, line-3): clips c1 and c2 overlap",
-                "Case: map-2 didn't render in 2 tries: no WebGL",
-            ]
-        );
-        assert!(troubles.due(&idle, 120_000).is_empty(), "told once");
-        troubles.heard(&failed("map-2", "no WebGL", false), 130_000);
-        assert!(troubles.due(&idle, 200_000).is_empty(), "the same news");
-        troubles.heard(&drawn("map-2"), 200_000);
-        troubles.heard(&failed("map-2", "no WebGL", false), 210_000);
-        assert_eq!(troubles.due(&idle, 300_000).len(), 1, "broken anew");
-
-        // One Edit tries again by itself is told when it goes on failing.
-        for tried in 1..=TRIES {
-            assert!(troubles.due(&idle, 400_000).is_empty(), "try {tried}");
-            troubles.heard(&failed("map-3", "Google's quota", true), 300_000);
-        }
-        let events = troubles.due(&idle, 400_000);
-        assert_eq!(
-            events[0]["text"],
-            "Case: map-3 didn't render in 4 tries: Google's quota. Edit keeps trying"
-        );
-
-        // Trouble Edit waits out is nobody's.
-        let waits = json!({ "state": "failed", "retry_at": 5 });
-        assert!(!troubles.heard(&feed("export", Severity::Error, Some(waits)), 0));
-    }
-
-    /// Dec 24: six "the export is done" from exports an agent made to check its own work, before it was done.
-    #[test]
-    fn an_export_the_agent_makes_while_it_works_is_not_told() {
-        let done = |by_agent: bool| {
-            let data = json!({ "path": "/x", "part": false, "by_agent": by_agent });
-            feed("export", Severity::Info, Some(data))
-        };
-        let busy = HashSet::from(["p1".to_owned()]);
-        assert!(agents_own(&done(true), &busy));
-        assert!(
-            !agents_own(&done(true), &HashSet::new()),
-            "it ended its turn first"
-        );
-        assert!(!agents_own(&done(false), &busy), "a person's");
     }
 
     /// Dec 23: an edit laid out without a video it couldn't fetch asked for another link for hours, and no bot was told.

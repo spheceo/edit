@@ -380,67 +380,6 @@ pub struct Stopped {
     pub tail: Vec<String>,
 }
 
-/// How the run before this one ended (#241: turns were cut off three times and nothing said why).
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
-pub struct Ended {
-    pub at: u64,
-    pub why: String,
-    /// What it cut off.
-    pub running: Vec<String>,
-}
-
-fn ended_file(home: &Path) -> PathBuf {
-    home.join("logs").join("stopped.json")
-}
-
-/// Kept as this run stops, for the next to say.
-pub fn note_end(home: &Path, why: &str, running: Vec<String>) {
-    let ended = Ended {
-        at: crate::files::now_ms(),
-        why: why.to_owned(),
-        running,
-    };
-    diag::info("edit", &format!("stopping: {}", end_text(&ended)));
-    let kept = serde_json::to_vec(&ended)
-        .map_err(std::io::Error::other)
-        .and_then(|text| crate::files::write_atomic(&ended_file(home), &text));
-    if let Err(error) = kept {
-        diag::warn("edit", &format!("couldn't note why Edit stopped: {error}"));
-    }
-}
-
-/// How the last run ended, read once as this one starts: as it noted, or (its mark still there) killed or crashed.
-pub fn take_end(home: &Path) -> Option<Ended> {
-    let file = ended_file(home);
-    let noted = std::fs::read(&file)
-        .ok()
-        .and_then(|text| serde_json::from_slice(&text).ok());
-    let _ = std::fs::remove_file(&file);
-    noted.or_else(|| {
-        last_stop(home).map(|run| Ended {
-            at: 0,
-            why: format!(
-                "it ended without quitting: it crashed, was killed, or the computer went off ({})",
-                if run.build.is_empty() {
-                    "build unknown"
-                } else {
-                    &run.build
-                }
-            ),
-            running: Vec::new(),
-        })
-    })
-}
-
-/// "nightly-160 was installed; cut off: an agent turn, an export".
-pub fn end_text(ended: &Ended) -> String {
-    if ended.running.is_empty() {
-        ended.why.clone()
-    } else {
-        format!("{}; cut off: {}", ended.why, ended.running.join(", "))
-    }
-}
-
 /// The pid in the last run's mark (`logs/running.json`), if it didn't quit.
 pub(crate) fn last_pid(home: &Path) -> Option<u32> {
     let value: Value =

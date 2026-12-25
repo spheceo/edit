@@ -4260,7 +4260,7 @@ pub fn export(
 }
 
 /// The file each heard media's sound is mixed from: its copy in `sounds`, else its own.
-pub(crate) fn sound_path(
+fn sound_path(
     project: &Project,
     sounds: &HashMap<String, PathBuf>,
     media: &str,

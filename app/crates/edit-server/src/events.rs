@@ -587,11 +587,7 @@ impl Bridge {
                             &format!("export done: {}", words(event.get("path"))),
                             Some(&id),
                             Severity::Info,
-                            Some(json!({
-                                "path": path,
-                                "part": event.get("part") == Some(&Value::Bool(true)),
-                                "by_agent": event.get("by_agent") == Some(&Value::Bool(true)),
-                            })),
+                            Some(json!({ "path": path })),
                         );
                     }
                     "failed" => {

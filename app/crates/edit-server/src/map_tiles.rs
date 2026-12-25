@@ -14,19 +14,13 @@
 //! One map session is shared by every map this Edit opens: Google bills a
 //! root tileset request, which starts a session good for three hours, so the
 //! root's answer is held in memory (never on disk) and handed to every map
-//! for two hours.
-//!
-//! Google's per-minute limit is waited out here, by every map on this
-//! computer together (`Tiles::pause`): a refused tile used to fail the whole
-//! render at once, which was drawn again from where it was into the same
-//! limit (#243). Meanwhile the page asks `HELD` whether that's what its tiles
-//! wait on, so it doesn't take them for stalled. Every file here is read and written off the async workers.
+//! for two hours. Every file here is read and written off the async workers.
 //! The route itself is the map effect's (S6c); these are its helpers.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -47,8 +41,6 @@ pub const MOST_BYTES: u64 = 512 * 1024 * 1024;
 const LONGEST_S: u64 = 24 * 60 * 60;
 /// The tileset's root, held in memory as the shared session.
 const ROOT: &str = "/v1/3dtiles/root.json";
-/// Answered here: whether tiles wait on Google's per-minute limit (effect_map.html `held`).
-const HELD: &str = "/v1/3dtiles/held";
 pub const SHARED_SESSION_MS: u64 = 2 * 60 * 60_000;
 /// Free space a kept tile must leave on its disk (storage.ts `cacheFloor`).
 const CACHE_FLOOR_BYTES: u64 = 15_000_000_000;
@@ -59,10 +51,6 @@ pub struct TileRetry {
     pub tries: u32,
     pub timeout: Duration,
     pub backoff: Duration,
-    /// How long nothing is asked once Google's per-minute limit is met, and the longest one tile waits on it in all:
-    /// past the minute it's counted over, and under a render's wait for a frame (render.rs `MAP_FRAME`).
-    pub quota: Duration,
-    pub quota_most: Duration,
 }
 
 impl Default for TileRetry {
@@ -71,8 +59,6 @@ impl Default for TileRetry {
             tries: 3,
             timeout: Duration::from_secs(8),
             backoff: Duration::from_millis(400),
-            quota: Duration::from_secs(15),
-            quota_most: Duration::from_secs(130),
         }
     }
 }
@@ -112,8 +98,6 @@ pub struct Tiles {
     coming: Mutex<HashMap<String, Coming>>,
     sizes: Mutex<HashMap<PathBuf, u64>>,
     pub retry: Mutex<TileRetry>,
-    /// Until when no tile is asked for: Google's per-minute limit was met.
-    paused: Mutex<Option<Instant>>,
     /// The free space kept on the disk (`CACHE_FLOOR_BYTES` when unset; tests set it).
     floor: Option<u64>,
 }
@@ -123,46 +107,6 @@ impl Tiles {
     pub fn forget_session(&self) {
         *self.shared.lock() = None;
     }
-
-    fn pause(&self, wait: Duration) {
-        let until = Instant::now() + wait;
-        let mut paused = self.paused.lock();
-        if paused.is_none_or(|before| before + wait / 2 < until) {
-            diag::info(
-                "maps",
-                &format!(
-                    "Google's per-minute limit on map tiles was met: none asked for {} s",
-                    wait.as_secs()
-                ),
-            );
-        }
-        *paused = Some(paused.map_or(until, |before| before.max(until)));
-    }
-
-    fn held(&self) -> bool {
-        self.paused
-            .lock()
-            .is_some_and(|until| Instant::now() < until)
-    }
-
-    async fn resumed(&self) {
-        // Ends as the pause does: each is at most `TileRetry::quota` long.
-        loop {
-            let paused = *self.paused.lock();
-            match paused.filter(|until| Instant::now() < *until) {
-                Some(until) => tokio::time::sleep_until(until.into()).await,
-                None => return,
-            }
-        }
-    }
-}
-
-/// Google's limit on tiles a minute, which passes by itself; never a day's, nor the relay's own words.
-fn per_minute(status: u16, body: &[u8]) -> bool {
-    status == 429
-        && String::from_utf8_lossy(body)
-            .to_lowercase()
-            .contains("per minute")
 }
 
 /// The seconds a tile may be kept (its `max-age`), or `None` when it may not be (none, no-store, no-cache).
@@ -433,13 +377,10 @@ async fn ask_tile(relay: &Relay, path: &str, query: &str, accept: &str) -> Resul
         format!("{}{path}?{query}", relay.url())
     };
     let mut last = String::new();
-    let began = Instant::now();
-    let mut attempt = 0;
-    while attempt < tries {
+    for attempt in 0..tries {
         if attempt > 0 {
             tokio::time::sleep(retry.backoff * 2_u32.saturating_pow(attempt - 1)).await;
         }
-        relay.tiles.resumed().await;
         let mut headers = auth_headers(used.as_deref())?;
         if let Ok(accept) = reqwest::header::HeaderValue::from_str(accept) {
             headers.insert("accept", accept);
@@ -457,10 +398,6 @@ async fn ask_tile(relay: &Relay, path: &str, query: &str, accept: &str) -> Resul
         {
             Ok(answer) => {
                 relay.note_answered();
-                if per_minute(answer.status, &answer.body) && began.elapsed() < retry.quota_most {
-                    relay.tiles.pause(retry.quota);
-                    continue;
-                }
                 if !retry_tile_status(answer.status) || attempt + 1 >= tries {
                     return Ok(Fetched {
                         status: answer.status,
@@ -480,7 +417,6 @@ async fn ask_tile(relay: &Relay, path: &str, query: &str, accept: &str) -> Resul
                 last = said;
             }
         }
-        attempt += 1;
     }
     Err(last)
 }
@@ -626,18 +562,6 @@ pub async fn forward_tiles(
     if path == ROOT {
         return shared_root(relay, origin, query).await;
     }
-    if path == HELD {
-        let mut response = Response::new(Body::from(
-            json!({ "held": relay.tiles.held() }).to_string(),
-        ));
-        let headers = response.headers_mut();
-        headers.insert("content-type", HeaderValue::from_static("application/json"));
-        headers.insert("cache-control", HeaderValue::from_static("no-store"));
-        if let Some(origin) = origin {
-            headers.insert("access-control-allow-origin", origin);
-        }
-        return response;
-    }
     let accept = asked
         .get("accept")
         .and_then(|value| value.to_str().ok())
@@ -725,31 +649,6 @@ mod tests {
         for code in [200, 400, 401, 403, 404, 429] {
             assert!(!retry_tile_status(code));
         }
-    }
-
-    #[test]
-    fn only_googles_minute_is_waited_out() {
-        let minute = br#"{"error":{"message":"Quota exceeded for quota metric '3D Tiles renderer uncharged requests' and limit '3D Tiles renderer uncharged requests per minute' of service"}}"#;
-        assert!(per_minute(429, minute));
-        assert!(!per_minute(403, minute));
-        assert!(!per_minute(
-            429,
-            br#"{"error":{"message":"Quota exceeded: root requests per day"}}"#
-        ));
-        assert!(!per_minute(429, br#"{"error":"today's maps are used up"}"#));
-    }
-
-    #[tokio::test]
-    async fn every_tile_waits_while_the_limit_passes() {
-        let tiles = Tiles::default();
-        assert!(!tiles.held());
-        tiles.resumed().await;
-        tiles.pause(Duration::from_millis(60));
-        assert!(tiles.held());
-        let began = Instant::now();
-        tokio::join!(tiles.resumed(), tiles.resumed());
-        assert!(began.elapsed() >= Duration::from_millis(50));
-        assert!(!tiles.held());
     }
 
     #[test]

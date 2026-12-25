@@ -30,9 +30,9 @@ import { Button, cx, Modal, Select } from "./ui";
  * 320 kbps sound, −14 LUFS, the script's chapters) and puts it on the
  * project's review link, where anyone with it watches and leaves notes at a
  * moment, and the notes come back to the agent. The first share makes the
- * link. A later share of a changed edit, or once anyone commented, adds the
- * next version; the same edit again replaces the latest one, and its button
- * says which ("Share as v3", "Replace v2"), as the server answers.
+ * link. A later share replaces the latest version when it has no comments,
+ * and adds the next version when it has any, and its button says which
+ * ("Replace v2", "Share as v3"), as the server answers.
  *
  * Export is back beside it (JJ, Nov 10: "an export option that is only to
  * export on your pc … not to the feedback link where it takes a year"): the
@@ -412,7 +412,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
     }
   };
 
-  // The server's answer: a changed edit, or a reviewer's comment on the latest version, makes the next share a new version.
+  // The server's answer: a reviewer's comment on the latest version makes the next share a new version, else it replaces it.
   const next = review?.next ?? null;
   // The one action says what it will do (Sphe, Nov 21: "we then are given the option to replace V2 and not the option
   // to share as V3"): sending for feedback to a link with versions, the server's answer; the first share; a save.

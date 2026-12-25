@@ -2670,15 +2670,8 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
         .await
         .map_err(|error| format!("the share crashed ({error}); this is a bug in Edit"))??;
     let replaced = latest > 0 && shared.version == latest;
-    // Another 20-minute export was made because this didn't say where the file is (#230).
-    let file = reviews::newest_version(app, &project)
-        .and_then(|version| Some(version.get("path")?.as_str()?.to_owned()))
-        .filter(|path| std::path::Path::new(path).is_file())
-        .map_or_else(String::new, |path| {
-            format!("\nThe full-quality file it's made of: {path}. hear_edit with file \"review\" checks its sound.")
-        });
     Ok(text(format!(
-        "{} on the review link: {}{}{file}",
+        "{} on the review link: {}{}",
         if replaced {
             format!("Replaced v{}", shared.version)
         } else {

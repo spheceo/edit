@@ -1866,7 +1866,7 @@
     }
   },
   {
-    "description": "Puts the edit up on its review link, when asked. Only when the user asks (\"put this up on the review site\"): it exports the whole edit as it is now with the last share's settings and watermark, then a 720p copy goes up on feedback.spheceo.com, where anyone with the link comments at a moment of the video. The first share makes the link; after that a changed edit is the next version, and the same edit again replaces the latest one when no one has commented on it (Edit decides, as the Export dialog does). It shows on the Exports page while it runs. Says which it did, with the link: give the user that line. Their notes wait for the user to ask you to pull them (pull_feedback).",
+    "description": "Puts the edit up on its review link, when asked. Only when the user asks (\"put this up on the review site\"): it exports the whole edit as it is now with the last share's settings and watermark, then a 720p copy goes up on feedback.spheceo.com, where anyone with the link comments at a moment of the video. The first share makes the link; after that it replaces the latest version when no one has commented on it, or adds the next version when someone has (Edit decides, as the Export dialog does). It shows on the Exports page while it runs. Says which it did, with the link: give the user that line. Their notes wait for the user to ask you to pull them (pull_feedback).",
     "inputSchema": {
       "properties": {
         "path": {
@@ -2135,34 +2135,6 @@
       "type": "object"
     },
     "name": "measure_audio"
-  },
-  {
-    "name": "hear_edit",
-    "description": "Hears a stretch of the edit (at most 120 s) for you, mixed as its export mixes it, in seconds: when each clip is first and last heard, how loud it is against everything else, any that's silent or buried, what the mutes left, silences and clipping. With file, also whether each sound is really in an export already made or in the video behind the review link, and in time. Use it after placing, moving or muting sounds and before saying they're right, and to check a fix in what was shared, instead of exporting again or asking the person to listen.",
-    "inputSchema": {
-      "properties": {
-        "start": {
-          "description": "Seconds on the timeline.",
-          "type": "number"
-        },
-        "end": {
-          "description": "Seconds on the timeline (default start + 30).",
-          "type": "number"
-        },
-        "file": {
-          "description": "\"review\" for the full-quality file behind the review link's latest version, or the path of one of this project's exports.",
-          "type": "string"
-        },
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "start"
-      ],
-      "type": "object"
-    }
   },
   {
     "name": "listen",
@@ -3096,7 +3068,7 @@
     "name": "track_region"
   },
   {
-    "description": "Export the project (default: the whole edit as an MP4, H.264 + AAC, at the project's size). To check a fix, export only its stretch (range, check: true), never the whole edit again; for sound alone, hear_edit. Progress shows in the UI. Options as the export dialog: format, range (frames [start, end)), shape (vertical = 9:16 for Shorts/Reels, filled per fill: blur | crop | black), size (short side px), quality or target_mb, loudness (LUFS, e.g. -14 for YouTube), chapters. A whole subtitled video is then uploaded to the team's Subtitles folder on Drive (drive false: not; drive true: any whole video export, a normal edit to Render); its link becomes the project's drive.url.",
+    "description": "Export the project (default: the whole edit as an MP4, H.264 + AAC, at the project's size). To check a fix, export only its stretch (range, check: true), never the whole edit again; for sound alone, check_sound. Progress shows in the UI. Options as the export dialog: format, range (frames [start, end)), shape (vertical = 9:16 for Shorts/Reels, filled per fill: blur | crop | black), size (short side px), quality or target_mb, loudness (LUFS, e.g. -14 for YouTube), chapters. A whole subtitled video is then uploaded to the team's Subtitles folder on Drive (drive false: not; drive true: any whole video export, a normal edit to Render); its link becomes the project's drive.url.",
     "inputSchema": {
       "properties": {
         "options": {

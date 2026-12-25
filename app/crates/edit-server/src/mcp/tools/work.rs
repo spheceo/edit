@@ -79,7 +79,6 @@ pub async fn export(call: ToolCall) -> Answer {
     let extra = crate::exports::Extra {
         rev: Some(found.rev),
         drive,
-        agent: call.caller.in_app,
         check: call.caller.in_app && call.flag("check") == Some(true) && drive != Some(true),
         ..crate::exports::Extra::default()
     };

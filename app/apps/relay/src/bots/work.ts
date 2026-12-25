@@ -1,7 +1,7 @@
 // The four kinds of work a bot starts and follows in Edit (an edit, a script, an idea, a thumbnail), each answered the
 // same way whatever Edit keeps underneath. Named `kind:id`; a link into Edit is taken too.
 
-import { ask, forNew, Missing, onlineOf, pick, reach, Refused, Unanswered, type Ctx, type Row } from "./computers";
+import { ask, forNew, Missing, onlineOf, pick, reach, Refused, type Ctx, type Row } from "./computers";
 import { livePortCtx } from "../db/port-kit";
 import { answerOf } from "../db/ports";
 import type { Listed } from "../devices";
@@ -69,10 +69,7 @@ function seenOf(work: Work, computer: Listed, row: Row): Seen {
 }
 
 /** The computer a work is on, and what it says of it. `null`: it's on none that's online (an edit or script in the cloud). */
-export const find = async (ctx: Ctx, work: Work, named: string | null): Promise<Seen | null> => (await seek(ctx, work, named)).seen;
-
-/** `find`, with what the online computers that didn't answer said (`away`): any of them may be the one it's on. */
-export async function seek(ctx: Ctx, work: Work, named: string | null): Promise<{ seen: Seen | null; away: string[] }> {
+export async function find(ctx: Ctx, work: Work, named: string | null): Promise<Seen | null> {
   const online = await onlineOf(ctx);
   const asked = named === null ? online : [pick(named, online)];
   const answers = await Promise.all(
@@ -86,14 +83,13 @@ export async function seek(ctx: Ctx, work: Work, named: string | null): Promise<
     }),
   );
   const seen = answers.filter((one): one is Seen => !(one instanceof Refused));
-  const away = answers.flatMap((one) => (one instanceof Unanswered ? [one.message] : []));
   if (seen.length === 0) {
     // Not having it is an answer; being kept from it, or not reached at all, is what the bot hears.
     const other = answers.find((one): one is Refused => one instanceof Refused && !(one instanceof Missing && one.status === 404));
     if (other !== undefined && !answers.some((one) => one instanceof Missing && one.status === 404)) throw other;
-    return { seen: null, away };
+    return null;
   }
-  return { seen: seen.sort((a, b) => Number(b.running) - Number(a.running) || Number(b.holds) - Number(a.holds))[0], away };
+  return seen.sort((a, b) => Number(b.running) - Number(a.running) || Number(b.holds) - Number(a.holds))[0];
 }
 
 /** The computer a work is on, brought from the cloud to the freest one (or the one named) when it's on none. */
@@ -169,11 +165,11 @@ export async function reviewLink(ctx: Ctx, computer: Listed, work: Work): Promis
 const HANDOFF_MS = 10 * 60_000;
 
 /**
- * An edit's review as the relay's database has it, read as the person, so it's the same whichever computer shared it:
- * its link, and whether that has the full-quality video to download or only the small copy people watch (`full`, the
- * newest version's own word). Null when there's no review, or it can't be read just now.
+ * Whether an edit's review link has the full-quality video to download, or only the small copy people watch: the
+ * newest version's own word, from the relay's database as the person, so it's the same whichever computer shared it.
+ * Null when there's no review, or it can't be read just now.
  */
-export async function inCloud(ctx: Ctx, work: Work): Promise<{ url: string | null; full: Row } | null> {
+export async function fullQuality(ctx: Ctx, work: Work): Promise<Row | null> {
   if (ctx.env.DB === undefined) return null;
   const caller = { sub: ctx.sub, admin: ctx.may.admin, perms: ctx.may.perms };
   let answer: Record<string, unknown>;
@@ -193,7 +189,7 @@ export async function inCloud(ctx: Ctx, work: Work): Promise<{ url: string | nul
   const state = text(meta, "fullKey") !== null ? "ready" : why !== null ? "failed" : upload !== null || ctx.now() - put < HANDOFF_MS ? "uploading" : "none";
   // Its other languages' files go up on their own.
   const languages = rows(meta.languages).filter((one) => one.original !== true && text(one, "code") !== null);
-  const full = {
+  return {
     ready: state === "ready",
     state,
     version: newest.n,
@@ -202,7 +198,6 @@ export async function inCloud(ctx: Ctx, work: Work): Promise<{ url: string | nul
     ...(state === "none" ? { why: "Only the small copy is there. share_for_review again puts the full-quality one up." } : {}),
     ...(languages.length === 0 ? {} : { languages: Object.fromEntries(languages.map((one) => [one.code, text(one, "fullKey") !== null])) }),
   };
-  return { url: text(answer.value, "url"), full };
 }
 
 /** A route that answers a list on its own, or in a field. */
@@ -214,31 +209,7 @@ async function askList(ctx: Ctx, computer: Listed, path: string): Promise<unknow
 
 export interface Status extends Row {
   work: string;
-  state: "working" | "needs_answer" | "retrying" | "failed" | "paused" | "idle" | "unreachable";
-}
-
-/**
- * An edit whose computer is online and didn't answer. Another computer's old copy said "idle", with no review link,
- * and bots took it as done (#242).
- */
-export async function unreachable(ctx: Ctx, work: Work, seen: Seen | null, away: string[]): Promise<Row> {
-  const review = work.kind === "edit" ? await inCloud(ctx, work) : null;
-  return {
-    work: nameOf(work),
-    ...(seen === null ? {} : { name: seen.row.name }),
-    state: "unreachable",
-    computer: text(inner(seen?.row, "lock"), "holder"),
-    why: away.join(" "),
-    note: "What it's doing isn't known until its computer answers. It may well be working: ask again in a minute.",
-    ...(review === null ? {} : { review_link: review.url, full_quality: review.full }),
-  };
-}
-
-/** Whether `seen` is only an old copy of an edit another computer holds, or may hold (its lock couldn't be read). */
-export function heldElsewhere(work: Work, seen: Seen): boolean {
-  if (work.kind !== "edit" || seen.holds || seen.running) return false;
-  const lock = inner(seen.row, "lock");
-  return lock === null || text(lock, "holder") !== null;
+  state: "working" | "needs_answer" | "retrying" | "failed" | "paused" | "idle";
 }
 
 /** Where a work stands: what it's doing, what it waits on, when Edit tries again, what it asks, what it last said. */
@@ -246,14 +217,12 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
   const { computer, row } = seen;
   const base = { work: nameOf(work), computer: computer.name, link: linkOf(work, computer) };
   if (work.kind === "edit") {
-    const [jobs, said, review, full] = await Promise.all([ask(ctx, computer, "GET", "/api/host/jobs"), conversation(ctx, work, seen), reviewLink(ctx, computer, work), inCloud(ctx, work)]);
+    const [jobs, said, review, full] = await Promise.all([ask(ctx, computer, "GET", "/api/host/jobs"), conversation(ctx, work, seen), reviewLink(ctx, computer, work), fullQuality(ctx, work)]);
     const mine = rows(jobs.jobs).filter((job) => job.project === work.id && ["running", "waiting", "queued", "failed"].includes(text(job, "state") ?? ""));
     const agent = inner(row, "agent");
     const doing = [
       ...(agent?.running === true ? [text(agent, "line") ?? "the agent is working"] : []),
-      ...["import", "export"].map((key) => text(inner(row, key), "line")),
-      // The graphics being drawn, a line on its own.
-      text(row, "renders"),
+      ...["import", "export", "renders"].map((key) => text(inner(row, key), "line")),
       text(row, "share"),
       text(inner(agent, "first"), "why") === null ? null : `the first message ${text(inner(agent, "first"), "why")}`,
     ].filter((one): one is string => one !== null && one !== "imported");
@@ -267,7 +236,7 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
     const failed = problems.some((one) => one.state === "failed" && one.retries_at === null);
     const state = agent?.paused === true ? "paused" : questions.length > 0 || asks !== null ? "needs_answer" : seen.running && agent?.running === true ? "working" : problems.some((one) => one.retries_at !== null) ? "retrying" : failed ? "failed" : seen.running || doing.length > 0 ? "working" : "idle";
     const last = said.filter((one) => one.who === "agent").at(-1);
-    return { ...base, name: row.name, state, doing, queued_messages: agent?.queued ?? 0, progress: rows(row.progress), problems, waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review ?? full?.url ?? null, ...(full === null ? {} : { full_quality: full.full }), last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
+    return { ...base, name: row.name, state, doing, queued_messages: agent?.queued ?? 0, problems, waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, ...(review === null || full === null ? {} : { full_quality: full }), last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
   }
   if (work.kind === "script") {
     const said = await conversation(ctx, work, seen);

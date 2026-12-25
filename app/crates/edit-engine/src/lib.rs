@@ -24,7 +24,6 @@ pub mod fast_effect;
 pub mod gpu;
 pub mod growing;
 pub mod gunfire;
-pub mod heard;
 pub mod lanes;
 pub mod log;
 pub mod loudness;

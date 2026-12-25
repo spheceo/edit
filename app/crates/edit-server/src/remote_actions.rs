@@ -795,7 +795,7 @@ pub fn restart(app: &Arc<App>) -> Result<String, String> {
         // Looked at again: work that started in the 3 s isn't cut off either.
         let started = busy_with(&app);
         if started.is_empty() {
-            crate::update::restart_soon(&app, Duration::ZERO, "an admin restarted it from afar");
+            crate::update::restart_soon(&app, Duration::ZERO);
         } else {
             diag::warn(
                 "remote",
@@ -885,11 +885,7 @@ pub fn watch_idle(app: &Arc<App>) {
                             "remote",
                             "restart when idle: idle, starting again on the installed build",
                         );
-                        crate::update::restart_into(
-                            &app,
-                            exe,
-                            "it was idle, with an update installed",
-                        );
+                        crate::update::restart_into(&app, exe);
                         return;
                     }
                     Err(error) => diag::warn("remote", &format!("restart when idle: {error}")),

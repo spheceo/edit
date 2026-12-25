@@ -37,7 +37,7 @@ mod turns;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -111,35 +111,11 @@ pub struct Running {
     /// What it's holding for right now, in words ("" while it draws).
     holding: Mutex<&'static str>,
     limit: Mutex<DrawingLimit>,
-    /// When it first drew here, and from which frame.
-    began: OnceLock<(Instant, u64)>,
     /// Frames its spare pages drew (`hands`).
     shared: AtomicU64,
 }
 
-/// Fewer frames than this say nothing of its pace yet.
-const PACE_FRAMES: u64 = 30;
-
-/// Frames a second from `drawn` new frames in `spent`, and the seconds `left` more take at that.
-fn pace(drawn: u64, spent: Duration, left: u64) -> Option<(f64, u64)> {
-    let rate = drawn as f64 / spent.as_secs_f64().max(1e-3);
-    (drawn >= PACE_FRAMES).then(|| {
-        (
-            (rate * 10.0).round() / 10.0,
-            (left as f64 / rate).ceil() as u64,
-        )
-    })
-}
-
 impl Running {
-    /// Its pace since it began here and how long it has left, what it waited for included: `(fps, seconds)`.
-    fn pace(&self) -> Option<(f64, u64)> {
-        let (at, from) = self.began.get()?;
-        let drawn = self.drawn.load(Ordering::Acquire);
-        let left = self.frames.load(Ordering::Acquire).saturating_sub(drawn);
-        pace(drawn.saturating_sub(*from), at.elapsed(), left)
-    }
-
     fn hold(&self, why: &'static str) {
         *self.holding.lock() = why;
     }
@@ -730,7 +706,6 @@ fn queue_render(
             placing: AtomicBool::new(false),
             started: AtomicBool::new(false),
             holding: Mutex::new(""),
-            began: OnceLock::new(),
             shared: AtomicU64::new(0),
             limit: Mutex::default(),
         });
@@ -775,8 +750,7 @@ fn queue_render(
                     .failed
                     .lock()
                     .insert(slot.clone(), (said.clone(), at));
-                let again = tried_again(&said) && !render.replacing();
-                if again {
+                if tried_again(&said) && !render.replacing() {
                     let (weak, project, slot) =
                         (Arc::downgrade(&app), render.project.clone(), slot.clone());
                     tokio::spawn(async move {
@@ -800,7 +774,7 @@ fn queue_render(
                     &format!("{} didn't render: {said}", render.name),
                     Some(&render.project),
                     Severity::Error,
-                    Some(json!({ "effect": render.name, "why": said, "again": again })),
+                    Some(json!({ "effect": render.name })),
                 );
             }
         }
@@ -915,9 +889,6 @@ fn retry_draw(error: &str) -> bool {
         && !error.contains("drawing limit")
         && !error.contains("needs Google Chrome")
         && !error.contains("Permission denied")
-        // Waited out for as long as it passes by itself (map_tiles.rs): others draw meanwhile, and it's tried later.
-        && !error.contains("Google's map quota")
-        && !error.contains("map's tiles were refused")
 }
 
 /// A turn ends with a completed render or a checkpoint when a rival needs the slot.
@@ -1944,7 +1915,6 @@ pub fn under_way(app: &App) -> Vec<Value> {
         .lock()
         .values()
         .map(|running| {
-            let pace = running.pace();
             json!({
                 "project": running.project,
                 "effect": running.name,
@@ -1952,8 +1922,6 @@ pub fn under_way(app: &App) -> Vec<Value> {
                 "drawn": running.drawn.load(Ordering::Acquire),
                 "frames": running.frames.load(Ordering::Acquire),
                 "holding": *running.holding.lock(),
-                "fps": pace.map(|(fps, _)| fps),
-                "eta_s": pace.map(|(_, left)| left),
             })
         })
         .collect()
@@ -1967,14 +1935,6 @@ pub fn engine_of(page: &Page) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Dec 24: 201,720 frames at about 10 a second, and nothing said how long that had left.
-    #[test]
-    fn a_long_render_says_its_pace_and_what_it_has_left() {
-        let hour = Duration::from_secs(3600);
-        assert_eq!(pace(36_000, hour, 165_720), Some((10.0, 16_572)));
-        assert_eq!(pace(PACE_FRAMES - 1, Duration::from_secs(1), 100), None);
-    }
 
     #[test]
     fn a_map_with_canvas_shadows_draws_in_chrome() {

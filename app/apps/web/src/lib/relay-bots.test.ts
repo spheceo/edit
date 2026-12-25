@@ -238,21 +238,6 @@ describe("its tools", () => {
     expect(await use("restart_computer", { computer: "Mac mini", now: true })).toMatchObject({ now: "Closing" });
   });
 
-  it("see what fills a computer's disk and free what comes back by itself", async () => {
-    const GB = 1024 ** 3;
-    answers["GET /api/bots/disk"] = () => ({ free: 9 * GB, total: 460 * GB, keeps_free: 20 * GB, held: 152 * GB, could_free: 31 * GB, areas: [{ area: "originals", bytes: 66 * GB }, { area: "icons", bytes: 12 }], projects: [{ work: `edit:${PROJECT}`, name: "Secret Case", bytes: 12 * GB, state: "idle", why: "not opened in 9 days" }] });
-    let freed: Json = { freed: 30 * GB, free: 39 * GB };
-    answers["POST /api/bots/disk"] = () => freed;
-    expect((await use("disk_use", { computer: "Mac mini" })).refused).toContain("needs updating");
-    const before = answers[`${MINI} GET /api/bots/computer`];
-    answers[`${MINI} GET /api/bots/computer`] = (one: Asked) => ({ ...(before(one) as Json), disk: true });
-    expect(await use("disk_use", { computer: "Mac mini" })).toEqual({ computer: "Mac mini", free_gb: 9, total_gb: 460, edit_keeps_free_gb: 20, edit_holds_gb: 152, free_space_would_free_gb: 31, kinds: [{ kind: "originals", gb: 66 }], projects: [{ work: `edit:${PROJECT}`, name: "Secret Case", gb: 12, state: "idle", why: "not opened in 9 days" }] });
-    expect(asked.some((one) => one.method === "POST")).toBe(false);
-    expect(await use("free_space", { computer: "Mac mini" })).toEqual({ computer: "Mac mini", freed_gb: 30, free_gb: 39 });
-    freed = { freeing: true };
-    expect((await use("free_space", { computer: "Mac mini" })).now).toContain("still deleting");
-  });
-
   it("read and keep a channel's lessons without a project, on a computer whose Edit can", async () => {
     const lesson = (more: Json) => ({ lane: "edit", scope: "group", archived: false, shadowed: false, note: null, text: "Pins are red.", changed_by: "Jo", reason: "make pins red", ...more });
     answers["GET /api/host/lessons/ch-2"] = () => ({
@@ -395,26 +380,6 @@ describe("its tools", () => {
     answers[`GET /api/host/projects/${PROJECT}/chat`] = () => ({ messages: [{ at: clock, who: "agent", text: "Laid out." }] });
     answers["GET /api/host/jobs"] = () => ({ jobs: [{ key: "k", kind: "export", project: PROJECT, state: "waiting", why: "the network is down", retry_at: clock + 60_000 }] });
     expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "retrying", problems: [{ why: "the network is down", retries_at: "2026-12-22T12:01:00.000Z" }], last_reply: { text: "Laid out." } });
-  });
-
-  it("say how far a long graphic is, and how long it has left", async () => {
-    const progress = [{ what: "graphic", name: "titles", done: 39_997, total: 201_720, unit: "frames", percent: 19, per_second: 10.2, eta_seconds: 15_855, note: null }];
-    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: true, line: "working for 2 h" }, renders: "rendering the titles effect · 39997 of 201720 frames", progress });
-    expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "working", doing: ["working for 2 h", "rendering the titles effect · 39997 of 201720 frames"], progress });
-  });
-
-  it("say an edit's computer didn't answer, never what another's old copy says of it", async () => {
-    const path = `GET /api/host/projects/${PROJECT}/state`;
-    const gone = () => new Response("bad gateway", { status: 530 });
-    answers[`${MINI} ${path}`] = gone;
-    answers[`${BOOK} ${path}`] = () => state({ lock: { cloud: true, here: false, holder: "Mac mini" } });
-    expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "unreachable", computer: "Mac mini", why: expect.stringContaining("can't be reached") });
-    // Not on the one that answered at all.
-    answers[`${BOOK} ${path}`] = () => Response.json({ error: "no such project" }, { status: 404 });
-    expect((await use("get_status", { work: `edit:${PROJECT}` })).state).toBe("unreachable");
-    // Nobody has it: the one that answered knows.
-    answers[`${BOOK} ${path}`] = () => state({ lock: { cloud: true, here: false, holder: null } });
-    expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "idle", computer: "MacBook Pro" });
   });
 
   it("show frames as pictures and clips as links through this server", async () => {

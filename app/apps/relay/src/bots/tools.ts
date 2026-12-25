@@ -10,7 +10,7 @@ import { isObject } from "../http";
 import { ask, computersOf, fileLink, forNew, freest, look, Missing, onlineOf, reach, Refused, type Ctx, type Live, type Row } from "./computers";
 import { askEvents, askForKey, EventError, WHATS } from "./events";
 import { fileProblem } from "./reports";
-import { bring, conversation, cut, doc, editOf, find, heldElsewhere, inCloud, inner, linkOf, nameOf, reviewLink, rows, seek, status, text, unreachable, when, workOf, type Kind, type Work } from "./work";
+import { bring, conversation, cut, doc, editOf, find, fullQuality, inner, linkOf, nameOf, reviewLink, rows, status, text, when, workOf, type Kind, type Work } from "./work";
 
 const ACCOUNTS = "https://accounts.spheceo.com/account";
 
@@ -77,8 +77,6 @@ export const TOOLS = [
     ["computer"],
     "write",
   ),
-  tool("disk_use", "See what fills a disk", "A computer's free disk space, what Edit holds on it (by kind and by project, largest first, each with why it's kept) and how much free_space would free there. Nothing is deleted.", { computer: string("The computer's name or id from list_computers.") }, ["computer"], "read"),
-  tool("free_space", "Free disk space", "Frees disk space on a computer: deletes only what Edit gets back by itself when it's wanted (footage and exports the cloud has whole, and caches). Edits in work, files people saved and anything not uploaded yet stay. disk_use says how much that is.", { computer: string("The computer's name or id from list_computers.") }, ["computer"], "write"),
   tool("list_channels", "List channels", "The YouTube channels the person works on, for start_work's channel.", {}, [], "read"),
   tool(
     "list_lessons",
@@ -137,7 +135,7 @@ export const TOOLS = [
     ["work", "text"],
     "write",
   ),
-  tool("get_status", "Get status", "How a piece of work is going: what's being done now and how far (progress: each graphic, export or removal of burned-in text under way, with its percent, frames, frames a second and eta_seconds), what's wrong and when Edit tries again, what the agent asked at the end of its turn (asks), questions waiting for an answer, the agent's last reply, its review link, and whether that link has the full-quality video yet (full_quality: ready, or still uploading, failed or none; without it people can watch and leave notes, but only the small copy).", { work: WORK }, ["work"], "read"),
+  tool("get_status", "Get status", "How a piece of work is going: what's being done now and how far, what's wrong and when Edit tries again, what the agent asked at the end of its turn (asks), questions waiting for an answer, the agent's last reply, its review link, and whether that link has the full-quality video yet (full_quality: ready, or still uploading, failed or none; without it people can watch and leave notes, but only the small copy).", { work: WORK }, ["work"], "read"),
   tool("read_conversation", "Read the conversation", "The latest messages between the person, you and the agent about a piece of work.", { work: WORK, last: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, ["work"], "read"),
   tool("answer_question", "Answer a question", "Answers one of the questions get_status shows for an edit (footage that couldn't be fetched, for one). Ask the person when you don't know the answer.", { work: WORK, question: string("The question's id."), answer: string("One of the answers it takes, or a link if it asks for one.") }, ["work", "question", "answer"], "write"),
   tool("control_work", "Pause, resume or stop", "Pauses, resumes or stops the agent on a piece of work. Nothing made is lost. Only edits can be paused.", { work: WORK, action: { type: "string", enum: ["pause", "resume", "stop"] } }, ["work", "action"], "stop"),
@@ -191,14 +189,6 @@ const mine = (ctx: Ctx, work: Work | string, computer: Listed) =>
 
 const gb = (bytes: unknown) => (typeof bytes === "number" ? Math.round(bytes / 1024 ** 3) : null);
 
-async function withDisk(ctx: Ctx, given: Given): Promise<Listed> {
-  const computer = await forNew(ctx, must(given, "computer"));
-  const now = await look(ctx, computer);
-  if (typeof now === "string") throw new Refused(now);
-  if (now.disk === undefined) throw new Refused(`Edit on ${computer.name} needs updating first: update_computer does it.`);
-  return computer;
-}
-
 const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
   async list_computers(ctx, given) {
     const all = await computersOf(ctx);
@@ -237,10 +227,9 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
           needs_you: live.needs_you,
           edit_build: live.build,
           update: live.update,
-          storage_free_gb: gb(storage?.free),
           start_at_login: live.start_at_login,
           show_in: live.show_in,
-          ...(given.details === true ? { model: live.model, system: live.os, chip: live.chip, cores: live.cores, graphics: live.gpu, memory_pressure: memory?.level, storage_total_gb: gb(storage?.total), power: live.power } : {}),
+          ...(given.details === true ? { model: live.model, system: live.os, chip: live.chip, cores: live.cores, graphics: live.gpu, memory_pressure: memory?.level, storage_free_gb: gb(storage?.free), storage_total_gb: gb(storage?.total), power: live.power } : {}),
         };
       }),
       last_event: isObject(newest.event) && isObject(newest.event.data) ? { cursor: newest.cursor, at: newest.event.timestamp, ...newest.event.data } : null,
@@ -264,29 +253,6 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     if (typeof now === "string") throw new Refused(now);
     if (now.update === undefined) throw new Refused(`Edit on ${computer.name} is too old to be updated from here. Update it there once; after that it can be.`);
     return { computer: computer.name, ...(await ask(ctx, computer, "POST", "/api/bots/update", { pause: given.pause_first === true })) };
-  },
-
-  async disk_use(ctx, given) {
-    const computer = await withDisk(ctx, given);
-    const at = await ask(ctx, computer, "GET", "/api/bots/disk");
-    const list = (value: unknown) => (Array.isArray(value) ? value.filter(isObject) : []);
-    return {
-      computer: computer.name,
-      free_gb: gb(at.free),
-      total_gb: gb(at.total),
-      edit_keeps_free_gb: gb(at.keeps_free),
-      edit_holds_gb: gb(at.held),
-      free_space_would_free_gb: gb(at.could_free),
-      kinds: list(at.areas).map((one) => ({ kind: one.area, gb: gb(one.bytes) })).filter((one) => (one.gb ?? 0) > 0),
-      projects: list(at.projects).map((one) => ({ work: one.work, name: one.name, gb: gb(one.bytes), state: one.state, why: one.why })),
-    };
-  },
-
-  async free_space(ctx, given) {
-    const computer = await withDisk(ctx, given);
-    const done = await ask(ctx, computer, "POST", "/api/bots/disk");
-    if (done.freeing === true) return { computer: computer.name, now: "It's still deleting. disk_use shows the room it makes." };
-    return { computer: computer.name, freed_gb: gb(done.freed), free_gb: gb(done.free) };
   },
 
   async restart_computer(ctx, given) {
@@ -483,8 +449,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
 
   async get_status(ctx, given) {
     const work = workOf(must(given, "work"));
-    const { seen, away } = await seek(ctx, work, null);
-    if (away.length > 0 && (seen === null || heldElsewhere(work, seen))) return unreachable(ctx, work, seen, away);
+    const seen = await find(ctx, work, null);
     if (seen === null) return { work: nameOf(work), state: "idle", note: "It isn't on any computer that's online, or doesn't exist. If it was being worked on, that computer is offline and carries on when Edit is open there again; list_computers says which are." };
     return status(ctx, work, seen);
   },
@@ -568,11 +533,11 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     if (work.kind === "idea") throw new Refused("An idea has no review link.");
     if (work.kind === "thumbnail") throw new Refused("Notes on a thumbnail are on its review page; Edit doesn't give them here. Its link is in get_status.");
     const { computer } = await bring(ctx, work, null);
-    const [answer, review, full] = await Promise.all([ask(ctx, computer, "GET", `/api/host/${work.kind === "edit" ? "projects" : "scripts"}/${work.id}/feedback`), work.kind === "edit" ? reviewLink(ctx, computer, work) : null, work.kind === "edit" ? inCloud(ctx, work) : null]);
+    const [answer, review, full] = await Promise.all([ask(ctx, computer, "GET", `/api/host/${work.kind === "edit" ? "projects" : "scripts"}/${work.id}/feedback`), work.kind === "edit" ? reviewLink(ctx, computer, work) : null, work.kind === "edit" ? fullQuality(ctx, work) : null]);
     return {
       work: nameOf(work),
-      review_link: review ?? full?.url ?? text(inner(answer, "script"), "reviewUrl"),
-      ...(full === null ? {} : { full_quality: full.full }),
+      review_link: review ?? text(inner(answer, "script"), "reviewUrl"),
+      ...(full === null ? {} : { full_quality: full }),
       notes: rows(answer.notes).map(({ id, at, quote, author, text: words, status: state, replies, fix }) => ({ id, ...(typeof at === "number" ? { at_seconds: at } : {}), ...(quote == null ? {} : { about: quote }), author, text: words, state, replies, ...(fix == null ? {} : { fix }) })),
     };
   },

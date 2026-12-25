@@ -32,6 +32,7 @@ pub mod channel_marks;
 pub mod channel_tools;
 pub mod channel_uses;
 pub mod channels;
+pub mod chapters;
 pub mod chat_sync;
 pub mod checks;
 pub mod claude;
@@ -564,6 +565,9 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     let _ = tokio::task::spawn_blocking(move || offboard::clear_if_told(&home)).await;
     let app = App::open(&config)?;
     offboard::mark_left(&app);
+    // Read while the page loads, so Home's list is there when it asks.
+    let ahead = Arc::clone(&app);
+    drop(tokio::task::spawn_blocking(move || ahead.store.list()));
     if let Some((before, after)) = files.filter(|(before, after)| after > before) {
         diag::info("server", &format!("open files allowed: {before} → {after}"));
     }
@@ -627,6 +631,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     accounts::attach(&app);
     offboard::attach(&app);
     exports::attach(&app);
+    exports::ahead::watch(&app);
     playback::attach(&app);
     refetch::attach(&app);
     // Install handlers before any recovered job can enter a script workflow.

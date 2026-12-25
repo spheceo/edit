@@ -1072,6 +1072,9 @@ pub async fn touching<T>(
 
 async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), String> {
     if upload.upload_original {
+        if local_first::master_coming(app, &upload.original_key) {
+            return Err("its master is still being made".to_owned());
+        }
         if let Some(key) = drive_copy::registered(app, upload).await? {
             let there = Upload {
                 original_key: key,
@@ -1302,31 +1305,7 @@ async fn adopt_landed_master(app: &Arc<App>, upload: &Upload, size: u64) -> Resu
             remember_local_original(&cache, &key, &dest);
         }
         worker.media.evicted(&dest.to_string_lossy());
-        for project in worker.store.list() {
-            let differs =
-                |cloud: &edit_core::CloudMedia| cloud.original == key && cloud.size != size;
-            if !worker.store.get(&project.id).is_some_and(|live| {
-                live.project
-                    .media
-                    .iter()
-                    .filter_map(|m| m.cloud.as_ref())
-                    .any(differs)
-            }) {
-                continue;
-            }
-            worker.store.update(&project.id, "cloud", |live| {
-                for cloud in live
-                    .media
-                    .iter_mut()
-                    .filter_map(|m| m.cloud.as_mut())
-                    .filter(|c| differs(c))
-                {
-                    cloud.size = size;
-                }
-                Ok(())
-            })?;
-            worker.cloud_projects.wrote(&project.id, false);
-        }
+        local_first::name_original(&worker, &key, &key, size)?;
         Ok(size)
     })
     .await
@@ -1341,6 +1320,9 @@ fn resume_upload(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
     }
     if args.get("working").is_some_and(Value::is_string) {
         return local_first::resume(app, job);
+    }
+    if args.get("master").is_some_and(Value::is_string) {
+        return local_first::make_master(app, job);
     }
     let upload: Upload = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|_| Resume::Gone("not an upload".to_owned()))?;
@@ -2656,7 +2638,7 @@ pub(crate) fn encode_restored_proxy(
     out: &Path,
 ) -> Result<(), String> {
     if key.starts_with(local_first::WORKING) {
-        return masters::converted(app, from, None, out, None).map(|_| ());
+        return masters::converted(app, from, None, Some(out), None).map(|_| ());
     }
     let probe = edit_engine::media::probe(from)?;
     if probe.kind == MediaKind::Audio {
@@ -3670,6 +3652,10 @@ async fn check_originals(app: &Arc<App>, id: &str) -> Value {
         };
         let key = &cloud.original;
         if !valid_key(key) || now_up.contains(key) || !seen.insert(key.clone()) {
+            continue;
+        }
+        if local_first::master_coming(app, key) {
+            going_up.push(media.name.clone());
             continue;
         }
         let at_key = local_path(&cache, key);

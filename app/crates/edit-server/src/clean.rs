@@ -19,7 +19,9 @@
 //! play. As the clean ends, each such still is grabbed again from the cleaned copy and its clips moved onto it; an
 //! effect's file from before the clean is said in the notes to be given again. As the copy lands, the removed
 //! detections are sampled against the original (`reappeared_notes`): one still essentially unchanged inside its box is
-//! said in the notes.
+//! said in the notes. Every repaired frame is also checked as it's made (`Found`, kept with its chunk), so the notes
+//! say when each guide's mark was removed, when anything could still be read, and which brief lettering was left alone
+//! because it may be part of the scene (`found_notes`, `unsure_notes`, #235, #236).
 //!
 //! A clean cut off by a restart carries on by itself (#72, `resume_here`): its job row keeps what it was asked, each
 //! footage's options as first worked out and the footage finished, so it goes on under the same ticket and the engine
@@ -60,6 +62,7 @@ use serde_json::{json, Map, Value};
 use crate::clean_view::{
     covers_of, pieces_of, share_of, unseen, views_of, Rect, Seen, Unseen, View, WHOLE,
 };
+use crate::cloud_media::local_first::wait_for_masters;
 use crate::events::Severity;
 use crate::files::now_ms;
 use crate::jobs::{key_of, Cancelled, Job, Resume, Resumers, Settled, State};
@@ -78,7 +81,7 @@ impl Drop for CancelOnDrop {
 }
 
 const STATE_FILE: &str = "clean-v2.json";
-const SCAN_VERSION: u32 = 5;
+const SCAN_VERSION: u32 = 6;
 const CHUNKS_DIR: &str = "clean-chunks";
 /// `only`'s manual-regions selector: hand boxes are always added beside selected detections.
 pub const BOXES_SELECTOR: &str = "boxes";
@@ -678,6 +681,9 @@ pub struct CleanState {
     /// strokes and chunks, never permission to erase a clock in another edit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, Options>,
+    /// Brief lettering the scan left alone, as it may be part of the scene.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsure: Vec<engine::Unsure>,
     #[serde(default, rename = "lastStats", skip_serializing_if = "Option::is_none")]
     pub last_stats: Option<Value>,
 }
@@ -881,6 +887,7 @@ fn scan_file(
             None,
         ));
     }
+    let mut unsure = previous.map_or_else(Vec::new, |state| state.unsure.clone());
     let previous = previous.and_then(|state| {
         Some((
             serde_json::from_value(Value::Array(state.detections.clone())).ok()?,
@@ -891,6 +898,8 @@ fn scan_file(
         engine::detect_ranges(Path::new(path), used, previous, cancel, progress)
     })
     .and_then(|done| done)?;
+    unsure.extend(&out.unsure);
+    unsure.sort_by(|a, b| a.start.total_cmp(&b.start));
     let detections = match serde_json::to_value(&out.detections) {
         Ok(Value::Array(all)) => all,
         _ => Vec::new(),
@@ -929,6 +938,7 @@ fn scan_file(
                 .map(|one| one.projects.clone())
                 .unwrap_or_default(),
             options: existing.as_ref().and_then(|one| one.options.clone()),
+            unsure,
             last_stats: existing.and_then(|one| one.last_stats),
         },
     );
@@ -1048,6 +1058,7 @@ pub fn clean_file(
             detections: Vec::new(),
             options: None,
             projects: BTreeMap::new(),
+            unsure: Vec::new(),
             last_stats: None,
         });
         let mut settings = extra.saved.unwrap_or_else(|| options.clone());
@@ -1638,6 +1649,12 @@ pub fn local_original_path(app: &App, media: &Media) -> Result<String, String> {
         if local.exists() {
             return Ok(local.to_string_lossy().into_owned());
         }
+        if crate::cloud_media::local_first::master_coming(app, original) {
+            return Err(format!(
+                "{} only just came in and its original is still being made, ask again in a few minutes",
+                media.name
+            ));
+        }
         return Err(format!(
             "{}'s original isn't on this computer yet, and fetching it needs Edit's cloud connection",
             media.name
@@ -1746,6 +1763,11 @@ pub fn detect_project_media(
     app.cleans.register(&key, &run, &flag);
     let result = (|| -> Result<Vec<DetectSummary>, String> {
         let mut out = Vec::new();
+        let mut targets = targets.clone();
+        let stopped = || flag.load(Ordering::Acquire);
+        wait_for_masters(app, id, &mut targets, &stopped, &|why| {
+            app.jobs.step(&key, why, Map::new())
+        });
         for (at, media) in targets.iter().enumerate() {
             app.jobs.step(
                 &key,
@@ -3084,6 +3106,16 @@ fn forget_unmatched(settings: &mut Options, asked: &Options, unmatched: &[usize]
     }
 }
 
+fn guide_name(guide: &Value) -> String {
+    let time = |key: &str| guide.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    format!(
+        "the {} guide at {}–{} s",
+        guide.get("kind").and_then(Value::as_str).unwrap_or("mark"),
+        to_fixed(time("start"), 2),
+        to_fixed(time("end"), 2),
+    )
+}
+
 /// What a clean says of the guides that matched nothing while the others went in (#225).
 fn unmatched_notes(asked: &Options, unmatched: &[usize]) -> Vec<String> {
     unmatched
@@ -3093,16 +3125,127 @@ fn unmatched_notes(asked: &Options, unmatched: &[usize]) -> Vec<String> {
                 return Some("NOT REMOVED: the camera clock. Its ticking digits couldn't be told apart, so it's as it was.".to_owned());
             };
             let guide = arr(asked, "guides").get(at)?;
-            let time = |key: &str| guide.get(key).and_then(Value::as_f64).unwrap_or(0.0);
             Some(format!(
-                "NOT REMOVED: the {} guide at {}–{} s, {}. Nothing there matched, or it covers the camera's own text. The other guides were applied. This one wasn't saved: check it with preview_overlays on that stretch, then give only its corrected guide.",
-                guide.get("kind").and_then(Value::as_str).unwrap_or("mark"),
-                to_fixed(time("start"), 2),
-                to_fixed(time("end"), 2),
+                "NOT REMOVED: {}, {}. Nothing there matched, or it covers the camera's own text. The other guides were applied. This one wasn't saved: check it with preview_overlays on that stretch, then give only its corrected guide.",
+                guide_name(guide),
                 guide.get("bounds").map(Value::to_string).unwrap_or_default(),
             ))
         })
         .collect()
+}
+
+/// How many places a note names before it only counts the rest.
+const NAMED: usize = 12;
+
+/// `12.40–12.53 s`, the first few of them.
+fn times(all: impl IntoIterator<Item = [f64; 2]>) -> String {
+    let mut all = all.into_iter();
+    let named = all.by_ref().take(NAMED);
+    let named = named.map(|[start, end]| {
+        let (start, end) = (to_fixed(start, 2), to_fixed(end, 2));
+        if start == end {
+            format!("{start} s")
+        } else {
+            format!("{start}–{end} s")
+        }
+    });
+    let named = named.collect::<Vec<_>>().join(", ");
+    match all.count() {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
+/// What every repaired frame showed afterwards, so nobody has to look at them one by one (#235, #236).
+/// `gone` is whether the finished copy showed nothing again (`reappeared_notes`).
+fn found_notes(asked: &Options, found: &engine::Found, gone: bool) -> Vec<String> {
+    let name = |id: &str| {
+        let number = id.strip_prefix("guide ").and_then(|n| n.parse().ok());
+        let guide = number.and_then(|n: usize| arr(asked, "guides").get(n.checked_sub(1)?));
+        guide.map_or_else(|| id.to_owned(), guide_name)
+    };
+    let seconds = |all: &engine::Times| {
+        let all = all.iter().map(|one| one.map(|ms| ms as f64 / 1000.));
+        times(all.collect::<Vec<_>>())
+    };
+    let mut notes = Vec::new();
+    if !found.guided.is_empty() {
+        let each = found.guided.iter();
+        let each = each
+            .map(|(guide, all)| format!("{}: {}", name(&format!("guide {guide}")), seconds(all)));
+        notes.push(format!(
+            "Removed, frame for frame in source time. {}.",
+            each.collect::<Vec<_>>().join("; ")
+        ));
+    }
+    if found.left.is_empty() && gone {
+        let boxes = if arr(asked, "add").is_empty() {
+            ""
+        } else {
+            " Only the hand-drawn boxes aren't checked: look at those."
+        };
+        notes.push(format!("Every repaired frame was checked: nothing removed can still be read, so none of them needs a look for that.{boxes}"));
+    } else if !found.left.is_empty() {
+        let each = found.left.iter();
+        let each = each.map(|(id, all)| format!("{}: {}", name(id), seconds(all)));
+        notes.push(format!(
+            "STILL READABLE after the repair, in source time: {}. Look at those. Nothing else that was removed can be read.",
+            each.collect::<Vec<_>>().join("; ")
+        ));
+    }
+    notes
+}
+
+/// The brief lettering that was left alone in what's played, with its place, unless a guide or a box took it.
+fn unsure_notes(
+    unsure: &[engine::Unsure],
+    asked: &Options,
+    used: &[[f64; 2]],
+    (width, height): (u32, u32),
+) -> Option<String> {
+    let place = |b: (usize, usize, usize, usize)| {
+        let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
+        [
+            b.0 as f64 / w,
+            b.1 as f64 / h,
+            b.2 as f64 / w,
+            b.3 as f64 / h,
+        ]
+    };
+    let guides = arr(asked, "guides");
+    let guided = |one: &engine::Unsure| {
+        guides.iter().any(|guide| {
+            let at = |key: &str| guide.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            let bounds = guide.get("bounds").and_then(Value::as_array);
+            let [l, t, r, b] = place(one.bbox);
+            at("start") < one.end
+                && at("end") > one.start
+                && bounds.is_some_and(|area| {
+                    let edge = |i: usize| area.get(i).and_then(Value::as_f64).unwrap_or(0.0);
+                    edge(0) < r && edge(2) > l && edge(1) < b && edge(3) > t
+                })
+        })
+    };
+    let left = unsure
+        .iter()
+        .filter(|one| used.is_empty() || used.iter().any(|r| one.start < r[1] && one.end > r[0]))
+        .filter(|one| !guided(one))
+        .collect::<Vec<_>>();
+    if left.is_empty() {
+        return None;
+    }
+    let each = left.iter().take(NAMED).map(|one| {
+        let place = place(one.bbox).map(|share| to_fixed(share, 2)).join(",");
+        format!("{} [{place}]", times([[one.start, one.end]]))
+    });
+    let more = match left.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(format!(
+        "Left alone, as it may be part of the scene: lettering on screen for under a second at {}{more}. Look at those, and guide the ones that are captions.",
+        each.collect::<Vec<_>>().join("; ")
+    ))
 }
 
 fn skipped(original: &Media, detections: Vec<Value>, notes: Vec<String>) -> Item {
@@ -3261,6 +3404,10 @@ pub fn clean_project_media(
         let mut results: Vec<Item> = carried.items.clone();
         // A second run under this key replaces the one before it.
         app.cleans.abort_except(&key, Some(&run_id));
+        let mut targets = targets.clone();
+        wait_for_masters(app, project_id, &mut targets, &aborted, &|why| {
+            run.step(why, Map::new())
+        });
         if let Some(ahead) = app.cleans.ahead() {
             run.step(
                 &format!("waiting for the clean of {ahead} to end"),
@@ -3601,7 +3748,10 @@ pub fn clean_project_media(
                     }
                 };
             notes.extend(unmatched_notes(&run_options, &cleaned.unmatched));
-            notes.extend(reappeared_notes(
+            let unsure = read_state(app, &src).map_or_else(Vec::new, |state| state.unsure);
+            let size = (cleaned.width, cleaned.height);
+            notes.extend(unsure_notes(&unsure, &run_options, &used, size));
+            let seen_again = reappeared_notes(
                 &src,
                 &cleaned.output.to_string_lossy(),
                 &found,
@@ -3610,7 +3760,15 @@ pub fn clean_project_media(
                 cleaned.width,
                 cleaned.height,
                 cleaned.duration,
-            ));
+            );
+            if cleaned.chunks_cleaned + cleaned.chunks_reused > 0 {
+                notes.extend(found_notes(
+                    &run_options,
+                    &cleaned.stats.found,
+                    seen_again.is_empty(),
+                ));
+            }
+            notes.extend(seen_again);
             notes.extend(tracked_blur_notes(
                 app.store
                     .get(project_id)
@@ -4268,6 +4426,45 @@ mod tests {
         );
         forget_unmatched(&mut saved, &asked, &[0]);
         assert_eq!(saved.get("remove_timestamp"), Some(&json!(false)));
+    }
+
+    /// #235, #236: the notes stand in for a look at every frame.
+    #[test]
+    fn a_clean_says_what_each_guide_removed_and_where_to_look() {
+        let guide = |start: f64| json!({"kind":"subtitle","bounds":[0.2,0.6,0.8,0.8],"start":start,"end":start+2.0});
+        let asked = options(json!({"guides":[guide(1.0), guide(8.0)]}));
+        let mut found = engine::Found::default();
+        found.guided.insert(2, vec![[8130, 9570], [9900, 9900]]);
+        let notes = found_notes(&asked, &found, true);
+        assert_eq!(
+            notes[0],
+            "Removed, frame for frame in source time. the subtitle guide at 8.00–10.00 s: 8.13–9.57 s, 9.90 s."
+        );
+        assert!(notes[1].starts_with("Every repaired frame was checked"));
+        assert_eq!(found_notes(&asked, &found, false).len(), 1);
+        found
+            .left
+            .insert("subs1".to_owned(), vec![[12_400, 12_530]]);
+        let notes = found_notes(&asked, &found, true);
+        assert!(notes[1]
+            .contains("STILL READABLE after the repair, in source time: subs1: 12.40–12.53 s."));
+
+        let brief = |start: f64| engine::Unsure {
+            start,
+            end: start + 0.1,
+            bbox: (576, 756, 1344, 810),
+        };
+        // In a guide, out of what's played, and one to look at.
+        let all = [brief(8.5), brief(70.0), brief(20.0)];
+        let note = unsure_notes(&all, &asked, &[[0.0, 60.0]], (1920, 1080)).unwrap();
+        assert!(
+            note.contains("at 20.00–20.10 s [0.30,0.70,0.70,0.75]. Look"),
+            "{note}"
+        );
+        assert_eq!(
+            unsure_notes(&all[..2], &asked, &[[0.0, 60.0]], (1920, 1080)),
+            None
+        );
     }
 
     #[test]

@@ -546,6 +546,33 @@ async fn pkce_sign_in_keeps_the_refresh_token_and_sign_out_revokes_it() {
     assert!(!kept.contains("refresh-1-abcdefgh"), "forgotten here too");
 }
 
+/// Edit opens on the last person's work, theirs alone, before the accounts site has renewed their sign-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_start_shows_the_last_person_before_the_accounts_site_answers() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    sign_in_with_code(&client, &world, &["edit.bodycam"], false).await;
+    drop(client);
+
+    let client = open(&home, "http://127.0.0.1:1");
+    let status = client.get("/api/account").await.json();
+    assert_eq!(status["restoring"], true, "{status}");
+    assert_eq!(status["signed_in"], true);
+    assert_eq!(status["person"]["email"], "sam@example.com");
+    assert_eq!(status["perms"], json!(["edit.bodycam"]));
+    assert!(client.app.accounts.access_token().is_none());
+    let granted = client.app.store.signed.snapshot().granted.unwrap();
+    assert!(granted.contains("edit.bodycam") && granted.len() == 1);
+    client.post("/api/account/sign-out", json!({})).await;
+    drop(client);
+
+    let client = open(&home, &base);
+    let status = client.get("/api/account").await.json();
+    assert_eq!(status["person"], Value::Null, "gone with the sign-in");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_code_signs_in_and_a_refused_token_is_renewed_once() {
     let _turn = SERIAL.lock().await;

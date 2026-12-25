@@ -311,6 +311,31 @@ async fn an_effects_files_are_served_by_this_starts_key_alone() {
     assert_eq!(data.status, StatusCode::OK, "{}", data.text());
     assert_eq!(data.text(), r#"{"a":1}"#);
 
+    // It hands a render's pictures back to that render alone, and posts nowhere else.
+    for (path, answer) in [
+        (
+            format!("{key}/{id}/title-card/edit-pixels/0123/7"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("{key}/{id}/title-card/data.json"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("0123456789abcdef0123456789abcdef/{id}/title-card/edit-pixels/0123/7"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let posted = client
+            .send(common::bare(
+                Method::POST,
+                &format!("/api/effects/{path}"),
+                &[("host", HOST), ("origin", "null")],
+            ))
+            .await;
+        assert_eq!(posted.status, answer, "{path}: {}", posted.text());
+    }
+
     // Another start's key, another path or a way out of the folder: nothing.
     let wrong = client
         .send(common::bare(
@@ -1648,4 +1673,468 @@ window.seek = (t) => { document.body.style.background = t < 1 ? "#cc0000" : "#00
     let app = Arc::clone(&client.app);
     server.stop().await;
     assert_eq!(app.effects.looks.count(), 0);
+}
+
+/// A scene of a title over a wall, its second line red from 4 s: `later` is what that line says.
+fn title_page(later: &str) -> String {
+    format!(
+        r##"<!doctype html><html><body style="margin:0"><canvas id=c width=640 height=360></canvas><script>
+const SETTINGS = {{ title: "THE CASE", later: "{later}" }};
+window.duration = 8;
+const ctx = c.getContext("2d");
+const wall = new OffscreenCanvas(640, 360);
+{{ const w = wall.getContext("2d"); w.fillStyle = "#203040"; w.fillRect(0, 0, 640, 360);
+  for (let i = 0; i < 300; i += 1) {{ w.fillStyle = `rgba(255,255,255,${{Math.random() * 0.2}})`; w.fillRect(Math.random() * 640, Math.random() * 360, 9, 9); }} }}
+window.ready = Promise.resolve();
+window.seek = (t) => {{
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, 640, 360); ctx.drawImage(wall, 0, 0);
+  ctx.save(); ctx.globalAlpha = Math.min(1, t); ctx.fillStyle = "#fff"; ctx.font = "700 60px Arimo"; ctx.fillText(SETTINGS.title, 60, 150); ctx.restore();
+  if (t >= 4) {{ ctx.fillStyle = "#f33"; ctx.font = "700 60px Arimo"; ctx.fillText(SETTINGS.later, 60 + Math.max(0, 5 - t) * 40, 280); }}
+}};
+</script></body></html>"##
+    )
+}
+
+/// A scene where every frame is another picture, `width` by `height`, `seconds` long. `counts`: it draws how often it
+/// was asked, not when, as no effect may.
+fn moving_page(width: u32, height: u32, seconds: u32, counts: bool) -> String {
+    let at = if counts { "(asked += 1) / 4" } else { "t" };
+    format!(
+        r##"<!doctype html><html><body style="margin:0"><canvas id=c width={width} height={height}></canvas><script>
+window.duration = {seconds};
+const x = c.getContext("2d");
+let asked = 0;
+window.ready = Promise.resolve();
+window.seek = (t) => {{
+  const now = {at};
+  x.setTransform({width} / 1920, 0, 0, {height} / 1080, 0, 0);
+  const wash = x.createLinearGradient(0, 0, 1920, 1080);
+  wash.addColorStop(0, "#112233"); wash.addColorStop(1, `hsl(${{now * 40}} 60% 40%)`);
+  x.fillStyle = wash; x.fillRect(0, 0, 1920, 1080);
+  for (let i = 0; i < 60; i += 1) {{ x.fillStyle = `hsla(${{i * 6 + now * 50}} 80% 60% / .5)`; x.beginPath(); x.arc(960 + Math.cos(i + now) * 600, 540 + Math.sin(i * 1.7 + now) * 400, 30 + i, 0, 7); x.fill(); }}
+  x.fillStyle = "#fff"; x.font = "700 120px Arimo"; x.fillText(`THE CASE ${{t.toFixed(2)}}`, 200, 600);
+}};
+</script></body></html>"##
+    )
+}
+
+/// An Edit that draws effects in Chrome without a card, `pages` browsers at most at once.
+async fn drawing(home: &Home, pages: usize) -> Option<(Client, edit_server::Server)> {
+    common::ffmpeg()?;
+    let server = edit_server::serve(home.config()).await.unwrap();
+    let app = Arc::clone(&server.app);
+    if !app.effects.browsers.has_chrome() {
+        eprintln!("skipped: no Chrome here");
+        return None;
+    }
+    app.effects.browsers.use_webkit(None);
+    app.effects.browsers.allow_gpu(false);
+    app.effects.browsers.slots.set_capacity(pages);
+    let client = Client {
+        router: edit_server::http::router(Arc::clone(&app)),
+        token: app.api_token.clone().unwrap(),
+        app,
+    };
+    Some((client, server))
+}
+
+/// `page` rendered as effect `name` of project `id`, and how long that took.
+async fn render_of(
+    client: &Client,
+    id: &str,
+    name: &str,
+    page: &str,
+    frames: u32,
+) -> (edit_core::Media, Duration) {
+    let dir = folder(client, id, name);
+    std::fs::write(dir.join("scene.html"), page).unwrap();
+    placed(client, id, name, i64::from(frames)).await;
+    let began = Instant::now();
+    let started = client
+        .post(
+            &format!("/api/projects/{id}/effects/render"),
+            json!({ "name": name }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let made = rendered(client, id, name).await;
+    (made, began.elapsed())
+}
+
+/// What Edit has logged. Its file is whichever home's was opened last, and the other tests open theirs meanwhile.
+fn said() -> String {
+    edit_server::diag::lines(usize::MAX)
+        .iter()
+        .map(|line| format!("{}\n", line.message))
+        .collect()
+}
+
+/// The pictures of a video, each by its hash.
+fn pictures_of(path: &str) -> String {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i", path, "-f", "framemd5", "-"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Videos `a` and `b` show the same pictures, frame for frame: to the pixel, or on a Mac, whose video hardware doesn't
+/// encode the same pictures to the same bytes each time, within 35 dB. The nearest wrong picture is 29 dB off: a moving
+/// page's next frame, or a title page's other words.
+fn same_pictures(a: &Path, b: &Path) {
+    let pictures = [a, b].map(|video| pictures_of(video.to_str().unwrap()));
+    let [one, two] = pictures.each_ref().map(|all| all.lines().count());
+    assert_eq!(one, two);
+    if !cfg!(target_os = "macos") {
+        assert_eq!(pictures[0], pictures[1]);
+        return;
+    }
+    let near = psnrs(a, b);
+    let worst = near.iter().copied().fold(f64::INFINITY, f64::min);
+    eprintln!("{}: the worst frame is {worst} dB apart", a.display());
+    assert!(!near.is_empty() && worst > 35.0, "{near:?}");
+}
+
+/// A box typed into by its value changes what shows without changing any element, as a GIF does: no frame of it is taken
+/// for the one before, not even for a moment between the frames that are looked at again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_changes_by_itself_is_drawn_every_frame() {
+    let home = Home::new();
+    let Some((client, server)) = drawing(&home, 1).await else {
+        return;
+    };
+    let id = project(&client, "Typed", 640, 360, false).await;
+    let page = r##"<!doctype html><html><body style="margin:0;background:#fff"><input id=box style="border:0;outline:0;padding:0;width:640px;height:360px;font:700 90px Arimo;color:#000"><script>
+window.duration = 2;
+window.ready = Promise.resolve();
+window.seek = (t) => { box.value = t > 0.31 && t < 0.55 ? "MMMMMM" : "M"; };
+</script></body></html>"##;
+    let (made, _) = render_of(&client, &id, "typed", page, 60).await;
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i", &made.path])
+        .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .output()
+        .unwrap();
+    let dark: Vec<usize> = out
+        .stdout
+        .chunks(640 * 360)
+        .map(|frame| frame.iter().filter(|pixel| **pixel < 100).count())
+        .collect();
+    assert_eq!(dark.len(), 60);
+    for (at, dark) in dark.iter().enumerate() {
+        assert_eq!(
+            (10..=16).contains(&at),
+            *dark > 10_000,
+            "frame {at}: {dark}"
+        );
+    }
+    let said = said();
+    assert!(
+        said.contains("typed rendered in Chrome")
+            && !said.contains("typed's pictures aren't what their names say"),
+        "{said}"
+    );
+    server.stop().await;
+}
+
+/// Several pages draw an effect at once, and its video is the one a single page makes, frame for frame. One that
+/// draws by how often it's asked can't be shared out: that's seen, and one page draws all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_effect_drawn_by_several_pages_is_the_one_a_single_page_draws() {
+    let kept = tempfile::tempdir().unwrap();
+    let whole = [1, 3].map(|pages| kept.path().join(format!("{pages}.mp4")));
+    for (pages, whole) in [1, 3].into_iter().zip(&whole) {
+        let home = Home::new();
+        let Some((client, server)) = drawing(&home, pages).await else {
+            return;
+        };
+        let id = project(&client, "Shared out", 1920, 1080, false).await;
+        // 60 frames to a chunk.
+        let page = moving_page(1920, 1080, 6, false);
+        let (made, _) = render_of(&client, &id, "moving", &page, 180).await;
+        std::fs::copy(&made.path, whole).unwrap();
+        if pages > 1 {
+            let id = project(&client, "See-through", 1920, 1080, false).await;
+            let see_through = page.replace(
+                "x.fillStyle = wash; x.fillRect(0, 0, 1920, 1080);",
+                "x.clearRect(0, 0, 1920, 1080);",
+            );
+            let (made, _) = render_of(&client, &id, "clear", &see_through, 180).await;
+            assert!(made.stacked_alpha);
+            assert_eq!(
+                pictures_of(&made.path)
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .count(),
+                180
+            );
+
+            let id = project(&client, "Counting", 1920, 1080, false).await;
+            let counting = moving_page(1920, 1080, 6, true);
+            render_of(&client, &id, "counting", &counting, 180).await;
+            let said = said();
+            let apart = |name: &str| {
+                said.lines().any(|line| {
+                    line.contains(&format!(": {name} starts over"))
+                        && line.contains("doesn't draw the same picture for the same time")
+                })
+            };
+            assert!(apart("counting") && !apart("moving"), "{said}");
+        }
+        server.stop().await;
+    }
+    same_pictures(&whole[0], &whole[1]);
+}
+
+/// A page that's only canvases is read from them, and the video is the one its screenshots make. One that shows
+/// something else beside them is shot, whenever that something comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_canvas_is_read_as_the_browser_shows_it() {
+    let home = Home::new();
+    let Some((client, server)) = drawing(&home, 1).await else {
+        return;
+    };
+    let shape = |style: &str, more: &str, each: &str| {
+        format!(
+            r##"<!doctype html><html><head><style>
+html, body {{ margin: 0; overflow: hidden }}
+#stage {{ position: relative; width: 640px; height: 360px; overflow: hidden }}
+canvas {{ position: absolute; left: 0; top: 0 }}
+{style}</style></head><body><div id="stage"><canvas id="under" width="640" height="360"></canvas><canvas id="over" width="640" height="360"></canvas></div>{more}<script>
+window.duration = 4;
+const [under, over] = ["under", "over"].map((id) => document.getElementById(id).getContext("2d"));
+window.ready = Promise.resolve();
+window.seek = (t) => {{
+  under.clearRect(0, 0, 640, 360);
+  const wash = under.createLinearGradient(0, 0, 640, 360);
+  wash.addColorStop(0, "rgba(200, 40, 20, 0.9)"); wash.addColorStop(1, "rgba(20, 60, 220, 0.4)");
+  under.fillStyle = wash; under.fillRect(40 + t * 30, 40, 400, 240);
+  over.clearRect(0, 0, 640, 360);
+  over.shadowColor = "rgba(0, 0, 0, 0.6)"; over.shadowBlur = 14;
+  over.fillStyle = "#ffe9b0"; over.font = "700 72px sans-serif"; over.fillText("NIGHT " + Math.floor(t * 10), 60 + t * 20, 200);
+  {each}
+}};
+</script></body></html>"##
+        )
+    };
+    // Words nobody can see, which only the browser knows: these are shot.
+    let unseen = r#"<p style="position: absolute; margin: 0; color: transparent">x</p>"#;
+    for (name, style) in [("plain", "body { background: #123a2c }"), ("clear", "")] {
+        let id = project(&client, name, 640, 360, false).await;
+        let (read, _) = render_of(&client, &id, "read", &shape(style, "", ""), 120).await;
+        let id = project(&client, name, 640, 360, false).await;
+        let (shot, _) = render_of(&client, &id, "shot", &shape(style, unseen, ""), 120).await;
+        assert_eq!(read.stacked_alpha, name == "clear");
+        assert_eq!(read.stacked_alpha, shot.stacked_alpha);
+        let near = psnrs(Path::new(&read.path), Path::new(&shot.path));
+        assert_eq!(near.len(), 120);
+        let worst = near.iter().copied().fold(f64::INFINITY, f64::min);
+        eprintln!("{name}: read and shot, the worst frame is {worst} dB apart");
+        assert!(worst > 48.0, "{name}: {worst} dB");
+    }
+    let shot = |name: &str| {
+        said().lines().any(|line| {
+            line.contains(&format!(": {name} ")) && line.contains("shows more than its canvases")
+        })
+    };
+    assert!(shot("shot") && !shot("read"), "{}", said());
+    // Something else comes halfway.
+    let id = project(&client, "Later", 640, 360, false).await;
+    let later = shape(
+        "body { background: #123a2c } #late { position: absolute; left: 0; top: 0; width: 640px; height: 360px }",
+        r#"<div id="late"></div>"#,
+        r##"document.getElementById("late").style.background = t >= 2.5 ? "#ff00ff" : "";"##,
+    );
+    let (made, _) = render_of(&client, &id, "later", &later, 120).await;
+    assert!(shot("later"), "{}", said());
+    let out = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            "3",
+            "-i",
+            &made.path,
+            "-frames:v",
+            "1",
+        ])
+        .args(["-f", "image2pipe", "-c:v", "png", "-"])
+        .output()
+        .unwrap();
+    assert!(near(middle(&out.stdout), [255, 0, 255]));
+    server.stop().await;
+}
+
+/// How long a full-size effect takes, for comparing two versions of it: `SECONDS` of 1080p with `PAGES` browsers, in
+/// Chrome or the helper `WEBKIT` names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn effect_speed() {
+    let number =
+        |name: &str, or: u32| std::env::var(name).map_or(or, |value| value.parse::<u32>().unwrap());
+    let (seconds, pages) = (number("SECONDS", 20), number("PAGES", 2));
+    let home = Home::new();
+    let Some((client, server)) = drawing(&home, pages as usize).await else {
+        return;
+    };
+    let webkit = std::env::var_os("WEBKIT").map(PathBuf::from);
+    client.app.effects.browsers.use_webkit(webkit);
+    let id = project(&client, "Speed", 1920, 1080, false).await;
+    let page = moving_page(1920, 1080, seconds, false);
+    let (_, took) = render_of(&client, &id, "moving", &page, seconds * 30).await;
+    for file in std::fs::read_dir(home.path().join("logs")).unwrap() {
+        for line in std::fs::read_to_string(file.unwrap().path())
+            .unwrap()
+            .lines()
+        {
+            if line.contains("[effects]") {
+                println!("{line}");
+            }
+        }
+    }
+    println!(
+        "effect: {seconds} s of 1080p with {pages} browsers in {:.1} s",
+        took.as_secs_f64()
+    );
+    server.stop().await;
+}
+
+/// The agent changes one line of a scene: only the seconds that show it are drawn again, and what's taken from the
+/// last render is the same video a whole new render makes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_effect_draws_only_what_changed() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let home = Home::new();
+    let server = edit_server::serve(home.config()).await.unwrap();
+    let app = Arc::clone(&server.app);
+    if !app.effects.browsers.has_chrome() {
+        eprintln!("skipped: no Chrome here");
+        return;
+    }
+    app.effects.browsers.use_webkit(None);
+    app.effects.browsers.allow_gpu(false);
+    let client = Client {
+        router: edit_server::http::router(Arc::clone(&app)),
+        token: app.api_token.clone().unwrap(),
+        app,
+    };
+    let id = project(&client, "Again", 640, 360, false).await;
+    let other = project(&client, "Whole", 640, 360, false).await;
+    let render = |id: String, name: &'static str| {
+        let client = &client;
+        async move {
+            let began = std::time::Instant::now();
+            let started = client
+                .post(
+                    &format!("/api/projects/{id}/effects/render"),
+                    json!({ "name": name }),
+                )
+                .await;
+            assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+            let made = rendered(client, &id, name).await;
+            (made, began.elapsed())
+        }
+    };
+    let dir = folder(&client, &id, "title");
+    std::fs::write(dir.join("scene.html"), title_page("ONE NIGHT")).unwrap();
+    let seconds = 240;
+    placed(&client, &id, "title", seconds).await;
+    let (first, whole) = render(id.clone(), "title").await;
+    let names = |media: &edit_core::Media| {
+        let bytes = std::fs::read(Path::new(&media.path).with_extension("prints")).unwrap();
+        let end = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        bytes[end..].as_chunks::<8>().0.to_vec()
+    };
+    let before = names(&first);
+    assert_eq!(before.len(), 240);
+    assert!(
+        before.iter().all(|name| *name != [0; 8]),
+        "every frame has a name"
+    );
+    assert_eq!(before[45], before[119], "the title holds still");
+
+    std::fs::write(dir.join("scene.html"), title_page("ANOTHER NIGHT")).unwrap();
+    let (second, again) = render(id.clone(), "title").await;
+    assert_ne!(second.path, first.path);
+    let after = names(&second);
+    assert_eq!(before[..120], after[..120]);
+    assert!(before[120..]
+        .iter()
+        .zip(&after[120..])
+        .all(|(one, two)| one != two));
+    // What it makes with the first half taken is what drawing all of it makes.
+    let fresh = folder(&client, &other, "fresh");
+    std::fs::write(fresh.join("scene.html"), title_page("ANOTHER NIGHT")).unwrap();
+    placed(&client, &other, "fresh", seconds).await;
+    let (drawn, _) = render(other.clone(), "fresh").await;
+    same_pictures(Path::new(&second.path), Path::new(&drawn.path));
+    eprintln!("drawn whole in {whole:?}, with half of it the same in {again:?}");
+
+    // Its colour is a state its markup and styles don't say, so its names say nothing of it: caught by looking, and all
+    // of it is drawn.
+    let lying = |states: &str| {
+        let wide: String = (0..8)
+            .map(|n| format!("x-box:state(w{n}) {{ width: {}px }}\n", n * 80))
+            .collect();
+        format!(
+            r##"<!doctype html><html><head><style>
+body {{ margin: 0; background: #000 }}
+x-box {{ display: block; width: 640px; height: 360px; background: #cc0000 }}
+x-box:state(blue) {{ background: #0000cc }}
+{wide}</style></head><body><x-box></x-box><script>
+window.duration = 8;
+let states = null;
+customElements.define("x-box", class extends HTMLElement {{ constructor() {{ super(); states = this.attachInternals().states; }} }});
+window.ready = Promise.resolve();
+window.seek = (t) => {{ states.clear(); for (const one of {states}) states.add(one); }};
+</script></body></html>"##
+        )
+    };
+    // The middle of eight cells across, a second apart.
+    let across = |media: &edit_core::Media, second: u32| {
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                &second.to_string(),
+                "-i",
+                &media.path,
+                "-frames:v",
+                "1",
+            ])
+            .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        let pixels = out.stdout.as_chunks::<4>().0;
+        (0..8)
+            .map(|cell| pixels[180 * 640 + cell * 80 + 40])
+            .collect::<Vec<_>>()
+    };
+    let painted = project(&client, "Painted", 640, 360, false).await;
+    let lie = folder(&client, &painted, "lie");
+    std::fs::write(lie.join("scene.html"), lying("[]")).unwrap();
+    placed(&client, &painted, "lie", seconds).await;
+    let (red, _) = render(painted.clone(), "lie").await;
+    assert_eq!(names(&red)[0], names(&red)[239]);
+    assert!(across(&red, 3).iter().all(|cell| near(*cell, [204, 0, 0])));
+    std::fs::write(lie.join("scene.html"), lying(r#"["blue"]"#)).unwrap();
+    let (blue, _) = render(painted.clone(), "lie").await;
+    assert!(across(&blue, 3).iter().all(|cell| near(*cell, [0, 0, 204])));
+    std::fs::write(
+        lie.join("scene.html"),
+        lying(r#"["blue", "w" + Math.floor(t)]"#),
+    )
+    .unwrap();
+    let (sweeping, _) = render(painted.clone(), "lie").await;
+    for second in 1..8 {
+        let blue = across(&sweeping, second)
+            .iter()
+            .filter(|cell| near(**cell, [0, 0, 204]))
+            .count();
+        assert_eq!(blue, second as usize, "{second} s in");
+    }
+    server.stop().await;
 }

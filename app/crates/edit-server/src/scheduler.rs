@@ -1,10 +1,11 @@
-//! CPU and memory shared by cleans, effects, exports and agent turns.
-//! Only active workers count. A waiting agent lends its place to the work
-//! it needs. Exports and explicitly requested effects can always proceed.
+//! CPU and memory shared by cleans, effects and exports.
+//! Only active workers count. An agent's turn doesn't: it's a process
+//! waiting on the model, in memory whether or not it holds a place, and
+//! how many run is capped on its own (agent/slots.rs). Counted, one turn
+//! was all an 8-core Mac could do: no effect was drawn and no footage
+//! cleaned until the turn ended, which the agent itself waited for (#240).
+//! Exports and explicitly requested effects can always proceed.
 //! Background renders recheck at chunk boundaries, cleans run one at a time.
-//! On a small Mac one agent turn is the whole budget, so a clean waited until
-//! every turn had ended, its own project's too (#240): one goes beside turns
-//! alone, and waits only for renders, exports and another clean.
 use crate::{files::now_ms, App};
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
@@ -17,9 +18,8 @@ use tokio::sync::Notify;
 
 const MEMORY_WAIT: Duration = Duration::from_secs(35);
 
-/// How many heavy jobs and agent turns this machine runs at once. Linux reports a 32 GB machine as 31.2, so a size is
-/// read a little generously. Dec 21: two agents' turns left one place of three on 32 threads for every effect and
-/// clean, so their fifty graphics were drawn one after another.
+/// How many heavy jobs this machine runs at once. Linux reports a 32 GB machine as 31.2, so a size is read a little
+/// generously.
 pub fn heavy_budget(cores: usize, bytes: u64) -> usize {
     let by_cpu = match cores {
         0..=8 => 1,
@@ -82,8 +82,7 @@ impl Line {
         }
     }
     fn next_clean(&self, view: &Snapshot, paused: &BTreeSet<String>) -> Option<u64> {
-        let full = view.entries.len() >= view.budget && !self.active.is_empty();
-        if full || self.active.values().any(|w| w.kind == "clean") {
+        if view.jobs().count() >= view.budget || self.active.values().any(|w| w.kind == "clean") {
             return None;
         }
         self.pending
@@ -106,28 +105,27 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    /// What holds a place: every entry but the agents' turns.
+    fn jobs(&self) -> impl Iterator<Item = &Work> {
+        self.entries.iter().filter(|work| work.kind != "agent")
+    }
     pub fn holds_render(&self, urgent: bool, running: bool) -> bool {
         !urgent
-            && (!self.memory.is_empty() || self.entries.len() >= self.budget + usize::from(running))
+            && (!self.memory.is_empty()
+                || self.jobs().count() >= self.budget + usize::from(running))
     }
     fn words(&self) -> String {
         let mut names = self
-            .entries
-            .iter()
+            .jobs()
             .take(3)
             .map(|w| w.label.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        if self.entries.len() > 3 {
-            names.push_str(&format!(", and {} more", self.entries.len() - 3));
+        let more = self.jobs().count().saturating_sub(3);
+        if more > 0 {
+            names.push_str(&format!(", and {more} more"));
         }
-        if let Some(eta) = self
-            .entries
-            .iter()
-            .filter_map(|w| w.eta_s)
-            .max()
-            .filter(|n| *n > 0)
-        {
+        if let Some(eta) = self.jobs().filter_map(|w| w.eta_s).max().filter(|n| *n > 0) {
             names.push_str(&format!(
                 ", the longest has about {} left",
                 crate::waits::about(eta.saturating_mul(1000))
@@ -155,7 +153,8 @@ impl Snapshot {
             }
         }
         let waits: Vec<_> = self.memory.iter().map(|id| name(id)).collect();
-        json!({"entries":self.entries,"memoryWaits":waits,"budget":self.budget,"used":self.entries.len(),"full":self.entries.len()>=self.budget,"counts":counts,"load":load,"cores":cores})
+        let used = self.jobs().count();
+        json!({"entries":self.entries,"memoryWaits":waits,"budget":self.budget,"used":used,"full":used>=self.budget,"counts":counts,"load":load,"cores":cores})
     }
 }
 
@@ -338,7 +337,7 @@ impl Scheduler {
             }
             let why = if paused.contains(project) {
                 "waiting for the project's agent work to resume".to_owned()
-            } else if view.entries.is_empty() {
+            } else if view.jobs().next().is_none() {
                 "waiting for the next clean turn".to_owned()
             } else {
                 format!("waiting for {} to finish", view.words())
@@ -393,13 +392,14 @@ mod tests {
             line.next_clean(&view, &BTreeSet::from(["active".to_owned()])),
             Some(1)
         );
-        // A turn alone never holds a clean, however small the machine; a render or an export does.
-        let turn = line.snapshot(&agents, 1);
-        assert_eq!(line.next_clean(&turn, &BTreeSet::new()), Some(2));
+        // An agent's own turn never holds up the clean it asked for, on the smallest machine too (#240).
+        let small = line.snapshot(&agents, 1);
+        assert_eq!(line.next_clean(&small, &BTreeSet::new()), Some(2));
         line.active
-            .insert(3, Work::new("export", "other", "exporting".into()));
+            .insert(3, Work::new("export", "other", "export of Film".into()));
         let full = line.snapshot(&agents, 1);
         assert_eq!(line.next_clean(&full, &BTreeSet::new()), None);
+        assert_eq!(full.words(), "export of Film");
         line.active
             .insert(3, Work::new("clean", "other", "cleaning".into()));
         let view = line.snapshot(&agents, 4);
@@ -459,10 +459,13 @@ mod tests {
             .await
             .is_err());
         assert!(!app.agent.waits_now("p"));
+        // An effect is drawn while the agent goes on working, one at a time on the smallest machine.
         let machine = machine(1);
-        assert!(machine
-            .render(&["p".to_owned()], "p", "title", false)
-            .is_none());
-        assert!(machine.render(&[], "p", "title", false).is_some());
+        let agents = ["p".to_owned()];
+        let first = machine.render(&agents, "p", "title", false);
+        assert!(first.is_some());
+        assert!(machine.render(&agents, "p", "map", false).is_none());
+        drop(first);
+        assert!(machine.render(&agents, "p", "map", false).is_some());
     }
 }

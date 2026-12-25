@@ -1,7 +1,7 @@
 //! Times `edit clean` on one video the way a project clean runs it: detection, then removal of
 //! every chunk from a cold chunk cache. Prints wall seconds, × realtime and how each overlay fill
 //! was made. A measurement, not a test: `cargo run -p edit-engine --release --example clean_bench
-//! -- <video> <out dir> [auto|math|texture|smooth] [auto|gpu|cpu]`. Detections are kept in
+//! -- <video> <out dir> [auto|math|texture|smooth] [auto|gpu|cpu] [guides.json]`. Detections are kept in
 //! `<out dir>/<video>.detections.json` so later runs time removal alone.
 
 // A measurement run by hand: a bad input should stop it loudly.
@@ -46,6 +46,9 @@ fn main() {
             d.duration / secs,
             d.detections.len()
         );
+        for one in &d.unsure {
+            println!("  unsure   {one:?}");
+        }
         std::fs::write(&det_path, serde_json::to_vec_pretty(&d.detections).unwrap()).unwrap();
         d.detections
     };
@@ -70,6 +73,9 @@ fn main() {
         options: RemoveOptions {
             method,
             device,
+            guides: args.get(4).map_or_else(Vec::new, |path| {
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+            }),
             ..RemoveOptions::default()
         },
         chunk_seconds: None,
@@ -94,5 +100,6 @@ fn main() {
         "  fills: math {} texture {} smooth {} kept {}",
         out.stats.math, out.stats.texture, out.stats.smooth, out.stats.kept
     );
+    println!("  {:?}", out.stats.found);
     println!("  {}", output.display());
 }

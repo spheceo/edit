@@ -608,7 +608,7 @@ async fn fetch(
         }
         let Some(wait) = retry
             .get_or_insert_with(youtube::Retry::new)
-            .next(youtube::cooldown_left())
+            .next(youtube::cooldown_left(), !base.is_empty())
         else {
             break;
         };

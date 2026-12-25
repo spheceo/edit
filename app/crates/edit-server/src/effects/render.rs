@@ -24,8 +24,13 @@
 //! renders keep that lease until placement. Watchers can use an existing lease but never claim one.
 //!
 //! What's beneath an effect is made from the timeline first (effect_beneath.rs).
+//!
+//! A frame that's the one before it, and a stretch the effect's last render has, aren't drawn again (`prints`).
 
 mod chunks;
+mod hands;
+pub mod pixels;
+pub mod prints;
 mod replace;
 mod turns;
 
@@ -53,6 +58,8 @@ const FAILED_FOR: Duration = Duration::from_secs(5 * 60);
 const TELL_AFTER: u32 = 4;
 /// Alpha at most this bright (of 255) on every frame: nothing drawn.
 pub const CLEAR_ALPHA_LUMA: u32 = 18;
+/// In a render page's address: its pictures are named as they're drawn (`prints`), and may be read from it (`pixels`).
+pub const NAMED: &str = "named";
 /// The profile prefix of the Chromes renders are drawn in.
 const PROFILE: &str = "edit-effect-render-";
 
@@ -106,6 +113,8 @@ pub struct Running {
     /// What it's holding for right now, in words ("" while it draws).
     holding: Mutex<&'static str>,
     limit: Mutex<DrawingLimit>,
+    /// Frames its spare pages drew (`hands`).
+    shared: AtomicU64,
     /// The finished pieces read and found whole while this Edit ran.
     pieces: Mutex<HashSet<PathBuf>>,
     /// Times it started over from its first frame, and why the last time.
@@ -818,6 +827,7 @@ fn queue_render(
             placing: AtomicBool::new(false),
             started: AtomicBool::new(false),
             holding: Mutex::new(""),
+            shared: AtomicU64::new(0),
             limit: Mutex::default(),
             pieces: Mutex::default(),
             starts_over: Mutex::default(),
@@ -1543,12 +1553,13 @@ fn draw(
     crate::diag::info(
         "effects",
         &format!(
-            "{}: {} rendered in {} ({} frames in {:.1} s)",
+            "{}: {} rendered in {} ({} frames in {:.1} s, {} of them by spare pages)",
             render.project,
             render.name,
             render.engine.lock(),
             render.frames.load(Ordering::Acquire),
-            started.elapsed().as_secs_f64()
+            started.elapsed().as_secs_f64(),
+            render.shared.load(Ordering::Acquire)
         ),
     );
     Ok(Some(out))
@@ -1558,6 +1569,8 @@ fn draw(
 /// place was taken by other work, and three maps were given up on at once).
 const CARD_WAIT: Duration = Duration::from_secs(10 * 60);
 const NO_WEBKIT: &str = "WebKit didn't start";
+/// There's no browser, or no place on the card, for a spare page now.
+const NO_PLACE: &str = "no place for another page now";
 /// How long a map's frame may take while its tiles keep coming (`map.js?`'s `patience`), and its seek a little more. A
 /// slow line brings a wide view's tiles in over a minute; none coming for 30 s still ends it.
 const MAP_FRAME: Duration = Duration::from_secs(170);
@@ -1619,29 +1632,39 @@ fn in_browser(
     } else {
         (WAITS, String::new())
     };
-    let token = format!("{}-{}", crate::files::now_ms(), render.key);
-    let url = format!(
-        "http://{}{}{ENTRY}?render={token}{patience}",
-        look::page_host(app),
-        app.effects.address_of(&render.project, &render.name)
-    );
-    let since = crate::files::now_ms();
-    let missed = || {
-        app.effects
-            .served
-            .misses_since(&render.project, &render.name, since)
+    // WebGL's pictures have no names, and one asked for again was wrong: all of it is drawn.
+    let dir = folder(&app.store, &render.project, &render.name)?;
+    let base = (!map && !render.replacing() && chunks::needs_no_card(&dir))
+        .then(|| prints::base(&app.effects, &app.store, &render.project, &dir, frame));
+    let named = if map {
+        String::new()
+    } else {
+        format!("&{NAMED}")
     };
-    let loaded = browser::load(
-        &page,
-        &url,
-        &token,
-        &Stuck {
+    let load = |page: &Page| {
+        static PAGE: AtomicU64 = AtomicU64::new(0);
+        let nth = PAGE.fetch_add(1, Ordering::Relaxed);
+        let token = format!("{}-{nth}-{}", crate::files::now_ms(), render.key);
+        let url = format!(
+            "http://{}{}{ENTRY}?render={token}{patience}{named}",
+            look::page_host(app),
+            app.effects.address_of(&render.project, &render.name)
+        );
+        let since = crate::files::now_ms();
+        let missed = || {
+            app.effects
+                .served
+                .misses_since(&render.project, &render.name, since)
+        };
+        let stuck = Stuck {
             name: &render.name,
             missed: &missed,
-        },
-        waits,
-    )?;
-    browser::see_through(&page)?;
+        };
+        let loaded = browser::load(page, &url, &token, &stuck, waits)?;
+        browser::see_through(page)?;
+        Ok::<_, String>(loaded)
+    };
+    let loaded = load(&page)?;
     let said = browser::said(&page)?;
     if let Some(rejected) = said
         .errors
@@ -1656,9 +1679,45 @@ fn in_browser(
     if loaded.duration <= 0.0 {
         return Err("its page has no window.duration".to_owned());
     }
-    *render.typing.lock() = loaded.typing;
+    render.typing.lock().clone_from(&loaded.typing);
     let count = (loaded.duration * frame.fps - 1e-6).ceil().max(1.0) as u64;
     render.frames.store(count, Ordering::Release);
+    let on_card = page.holds_gpu_slot();
+    let another = || {
+        // On the same hardware as the first, or its pictures aren't quite the same.
+        let card = if on_card {
+            Some(edit_engine::gpu::take(&opening.what).ok_or(NO_PLACE)?)
+        } else {
+            None
+        };
+        let opening = Opening {
+            spare: true,
+            what: opening.what.clone(),
+            ..opening
+        };
+        let spare =
+            browser::open_on(&app.effects.browsers, &opening, card).map_err(
+                |error| match error {
+                    browser::OpenError::NoSpare => NO_PLACE.to_owned(),
+                    error => error.to_string(),
+                },
+            )?;
+        if spare.engine() != page.engine() || spare.holds_gpu_slot() != on_card {
+            return Err("it opened as another kind of page".to_owned());
+        }
+        if load(&spare)?.duration.to_bits() != loaded.duration.to_bits() {
+            return Err("its page says another length".to_owned());
+        }
+        let effects = &app.effects;
+        if effects
+            .code_now(&app.store, &render.project, &render.name, true)
+            .as_deref()
+            != Some(render.key.as_str())
+        {
+            return Err("its code has changed".to_owned());
+        }
+        Ok(spare)
+    };
     chunks::Capture {
         app,
         render,
@@ -1669,6 +1728,8 @@ fn in_browser(
         count,
         waits,
         rate: rate_arg(app, &render.project),
+        base,
+        another: (!map).then_some(&another),
     }
     .run()
 }
@@ -2016,6 +2077,12 @@ fn prune(app: &App, project: &str, name: &str, kept: &Path) {
         return;
     };
     let prefix = format!("{name}-");
+    let kept_key = kept
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.strip_prefix(&prefix))
+        .unwrap_or_default()
+        .to_owned();
     let mut old = Vec::new();
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
@@ -2058,6 +2125,7 @@ fn prune(app: &App, project: &str, name: &str, kept: &Path) {
             let _ = std::fs::remove_file(path);
         }
     }
+    prints::prune(&renders_dir(app, project), &prefix, &kept_key);
 }
 
 /// What the agent is told of an effect's render (effects.ts `renderLine`): None while it isn't on the timeline.
@@ -2108,6 +2176,7 @@ pub fn under_way(app: &App) -> Vec<Value> {
         .lock()
         .values()
         .map(|running| {
+            let pace = running.pace();
             json!({
                 "project": running.project,
                 "effect": running.name,
@@ -2115,6 +2184,7 @@ pub fn under_way(app: &App) -> Vec<Value> {
                 "drawn": running.drawn.load(Ordering::Acquire),
                 "frames": running.frames.load(Ordering::Acquire),
                 "holding": *running.holding.lock(),
+                "eta_s": pace.left_s,
             })
         })
         .collect()

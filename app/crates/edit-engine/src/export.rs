@@ -266,7 +266,7 @@ pub struct ExportOptions {
 }
 
 impl ExportOptions {
-    fn youtube(&self) -> bool {
+    pub(crate) fn youtube(&self) -> bool {
         self.preset == Preset::Youtube
     }
 

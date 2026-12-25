@@ -32,6 +32,49 @@ impl Progress {
     }
 }
 
+/// Whether pieces are made by VideoToolbox. Pieces made by incompatible encoders are never put together.
+pub(super) const HARDWARE: bool = cfg!(target_os = "macos");
+
+/// Where a chunk folder keeps its review pieces.
+pub(super) fn pieces_dir(folder: &Path) -> PathBuf {
+    folder
+        .join("review")
+        .join(if HARDWARE { "vt" } else { "x264" })
+}
+
+/// One chunk's piece: `frames` of `source` from `at` seconds in (its own file's start, with none).
+pub(super) async fn piece(
+    source: &Path,
+    at: Option<f64>,
+    frames: i64,
+    piece: &Path,
+    behind: bool,
+    stop: &Arc<Stop>,
+) -> Result<(), String> {
+    let mut args = command();
+    if let Some(at) = at {
+        args.extend(["-ss".to_owned(), format!("{at:.6}")]);
+    }
+    args.extend(
+        [
+            "-i",
+            &source.to_string_lossy(),
+            "-frames:v",
+            &frames.to_string(),
+            "-an",
+            "-map_chapters",
+            "-1",
+            "-vf",
+            "scale=-2:720",
+        ]
+        .map(String::from),
+    );
+    if behind {
+        args = crate::process::low_priority(&args);
+    }
+    encode(args, piece, HARDWARE, stop, None).await
+}
+
 async fn encode(
     mut args: Vec<String>,
     output: &Path,
@@ -49,7 +92,7 @@ async fn encode(
     finish(args, &partial, output, stop, progress).await
 }
 
-async fn finish(
+pub(super) async fn finish(
     mut args: Vec<String>,
     partial: &Path,
     output: &Path,
@@ -69,7 +112,7 @@ async fn finish(
     result
 }
 
-fn command() -> Vec<String> {
+pub(super) fn command() -> Vec<String> {
     vec![
         ffmpeg(),
         "-v".into(),
@@ -163,7 +206,7 @@ fn odd_pieces(setups: &[Setup]) -> Vec<usize> {
         .collect()
 }
 
-fn check_pieces(paths: &[PathBuf], stop: &Stop) -> Result<(), String> {
+pub(super) fn check_pieces(paths: &[PathBuf], stop: &Stop) -> Result<(), String> {
     let mut setups = Vec::with_capacity(paths.len());
     for piece in paths {
         if stop.flag.load(Ordering::Acquire) {
@@ -204,11 +247,7 @@ pub(super) async fn pieces(
     {
         return Ok(false);
     }
-    let hardware = cfg!(target_os = "macos");
-    // Never concatenate pieces made by incompatible encoders.
-    let dir = folder
-        .join("review")
-        .join(if hardware { "vt" } else { "x264" });
+    let dir = pieces_dir(folder);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut list = String::new();
     let mut pieces = Vec::new();
@@ -229,30 +268,21 @@ pub(super) async fn pieces(
         }
         at = at.saturating_add(frames);
         let name = format!("{key}.mp4");
-        let piece = dir.join(&name);
-        if !piece.is_file() {
-            let mut args = command();
-            args.extend(
-                [
-                    "-ss",
-                    &format!("{:.6}", start as f64 / last.fps),
-                    "-i",
-                    &source.to_string_lossy(),
-                    "-frames:v",
-                    &frames.to_string(),
-                    "-an",
-                    "-map_chapters",
-                    "-1",
-                    "-vf",
-                    "scale=-2:720",
-                ]
-                .map(String::from),
-            );
-            encode(args, &piece, hardware, stop, None).await?;
+        let file = dir.join(&name);
+        if !file.is_file() {
+            piece(
+                source,
+                Some(start as f64 / last.fps),
+                frames,
+                &file,
+                false,
+                stop,
+            )
+            .await?;
         }
         list.push_str(&format!("file '{name}'\n"));
         keep.insert(name);
-        pieces.push(piece);
+        pieces.push(file);
         if let Some(progress) = progress {
             progress.update(at as f64 / last.fps);
         }

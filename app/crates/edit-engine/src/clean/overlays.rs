@@ -5,7 +5,10 @@
 use super::{run_with_cancel, stream_samples, watermark, EncoderProfile, Frame, Time};
 use crate::util::check_cancel;
 pub use edit_clean::overlays::{Guide, Options, Plan, Region};
-use edit_clean::{PipelineStats, Repair};
+use edit_clean::{
+    overlays::{Flashes, Scan},
+    PipelineStats, Repair,
+};
 use std::ops::Range;
 use std::{
     io::{Read, Write},
@@ -46,6 +49,64 @@ fn samples(
     Ok(out)
 }
 
+/// The samples a stretch is measured on and, when `dense`, what every one of its frames showed.
+/// Reading them all costs little more: the decoder makes them either way.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn look(
+    path: &Path,
+    size: (usize, usize),
+    fps: f64,
+    rate: f64,
+    from: Option<f64>,
+    duration: f64,
+    capacity: usize,
+    dense: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<Frame>, Flashes), String> {
+    let frames = (duration * fps).round() as usize;
+    let count = ((duration * rate).round() as usize).min(capacity);
+    // The fps filter takes the last source frame that rounds to each tick. Use its time on the
+    // constant-rate timeline, so a sampled view and its full-rate copy never get two votes.
+    let index = |i: usize| {
+        ((((i as f64 + 0.5) * fps / rate).ceil() - 1.) as usize).min(frames.saturating_sub(1))
+    };
+    let mut shot = Vec::with_capacity(count);
+    // The decoder doesn't wait for the look at each frame.
+    let found = thread::scope(|scope| {
+        let (frame, looks) = mpsc::sync_channel::<Frame>(4);
+        let looking = scope.spawn(move || {
+            let mut scan = Scan::new(size, fps);
+            for frame in looks {
+                scan.push(frame);
+            }
+            scan.finish()
+        });
+        let every = if dense { fps } else { rate };
+        let read = stream_samples(path, size, every, false, from, cancel, |i, mut f| {
+            let n = if dense { i } else { index(i) };
+            f.pts = Time {
+                value: (1_000_000. * n as f64 / fps).round() as i64,
+                scale: 1_000_000,
+            };
+            if !dense {
+                shot.push(f);
+                return shot.len() < count;
+            }
+            if shot.len() < count && index(shot.len()) == n {
+                shot.push(f.clone());
+            }
+            frame.send(f).is_ok() && i + 1 < frames
+        });
+        drop(frame);
+        let found = looking
+            .join()
+            .map_err(|_| "The look at every frame stopped");
+        read?;
+        Ok::<_, String>(found?)
+    })?;
+    Ok((shot, found))
+}
+
 pub(super) fn reference(
     path: &Path,
     (w, h): (usize, usize),
@@ -81,7 +142,7 @@ pub fn fit_while_preparing(
     cancel: &AtomicBool,
     prepare: impl FnOnce() -> Result<(), String>,
 ) -> Result<Plan, String> {
-    let (shot, refs, duration, count) = thread::scope(|scope| {
+    let (shot, flashes, refs, duration, count) = thread::scope(|scope| {
         let source_frames = scope.spawn(|| {
             run_with_cancel(Some(cancel), || {
                 let info = crate::media::probe(source)?;
@@ -104,30 +165,24 @@ pub fn fit_while_preparing(
             return Err("Use a readable video excerpt of up to 30 seconds".into());
         }
         let rate = (count as f64 / info.duration).min(6.).min(info.fps);
-        let mut shot = run_with_cancel(Some(cancel), || samples(input, size, rate, false, cancel))?;
-        if shot.len() < (rate * info.duration).floor() as usize {
+        let (shot, flashes) = run_with_cancel(Some(cancel), || {
+            let (fps, all) = (info.fps, info.duration);
+            look(input, size, fps, rate, None, all, count, true, Some(cancel))
+        })?;
+        check_cancel()?;
+        // One rounding tick at the end is possible.
+        if shot.len() + 1 < (rate * info.duration).floor() as usize {
             return Err("Overlay analysis stopped before the end of the excerpt".into());
-        }
-        // The fps filter takes the last source frame that rounds to
-        // each tick. Use its time on the constant-rate excerpt timeline,
-        // so a sampled view and its full-rate copy never get two votes.
-        for (i, frame) in shot.iter_mut().enumerate() {
-            let index = (((i as f64 + 0.5) * info.fps / rate).ceil() - 1.)
-                .min((info.duration * info.fps).round() - 1.);
-            frame.pts = Time {
-                value: (1_000_000. * index / info.fps).round() as i64,
-                scale: 1_000_000,
-            };
         }
         let refs = source_frames
             .join()
             .map_err(|_| "Source sampling failed")??;
-        Ok::<_, String>((shot, refs, info.duration, count))
+        Ok::<_, String>((shot, flashes, refs, info.duration, count))
     })?;
     let reference = (refs.len() >= count / 2).then_some(refs.as_slice());
     run_with_cancel(Some(cancel), || {
         check_cancel()?;
-        let plan = Plan::fit(reference, &shot, duration, options)?;
+        let plan = Plan::fit(reference, &shot, duration, options, &flashes)?;
         check_cancel()?;
         Ok(plan)
     })

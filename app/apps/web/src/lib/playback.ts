@@ -227,6 +227,26 @@ function clipsOnly(patch: patches.Patch): boolean {
   return Object.keys(patch.set).every((key) => key === "next_id") && patch.unset.length === 0 && Object.keys(patch.lists).every((key) => key === "clips");
 }
 
+function fontsHere() {
+  fontBytes ??= Promise.all(
+    FONTS.map(
+      async ([family, weight, file]) =>
+        [family, weight, new Uint8Array(await (await fetchRetrying(`/fonts/${file}`)).arrayBuffer())] as [string, number, Uint8Array],
+    ),
+  ).catch((error) => {
+    fontBytes = null; // try again next time rather than caching the failure
+    throw error;
+  });
+  return fontBytes;
+}
+
+/** The engine compiled, and the page's own player's fonts, before a project is opened: Home does it once it's shown. */
+export function warmPlayer(): void {
+  wasmReady ??= init();
+  wasmReady.catch(() => (wasmReady = null));
+  if (!nativeAvailable()) fontsHere().catch(() => {});
+}
+
 class Preview {
   engine: Engine | null = null;
   /**
@@ -996,16 +1016,8 @@ class Preview {
     this.attaching = true;
     this.setBuffering(true);
     try {
+      const fonts = fontsHere();
       wasmReady ??= init();
-      fontBytes ??= Promise.all(
-        FONTS.map(
-          async ([family, weight, file]) =>
-            [family, weight, new Uint8Array(await (await fetchRetrying(`/fonts/${file}`)).arrayBuffer())] as [string, number, Uint8Array],
-        ),
-      ).catch((error) => {
-        fontBytes = null; // try again next time rather than caching the failure
-        throw error;
-      });
       await wasmReady;
       let engine: Engine;
       try {
@@ -1018,7 +1030,7 @@ class Preview {
         if (generation !== this.generation) return;
         engine = await createEngine(canvas);
       }
-      for (const [family, weight, bytes] of await fontBytes) engine.addFont(family, weight, bytes);
+      for (const [family, weight, bytes] of await fonts) engine.addFont(family, weight, bytes);
       if (generation !== this.generation) {
         engine.free(); // detached, or attached again, while this one started
         return;

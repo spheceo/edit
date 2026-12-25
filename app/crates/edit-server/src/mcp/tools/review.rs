@@ -71,6 +71,16 @@ pub fn scoped_audit(audit: &Value, span: Option<(i64, i64)>, fps: f64) -> Value 
     out
 }
 
+/// An audit of one section: the issues in it, and nothing of the others', which are being built beside it.
+pub fn section_audit(audit: &Value, section: super::plan::Section, fps: f64) -> Value {
+    let mut out = scoped_audit(audit, Some((section.start, section.end)), fps);
+    if let Some(fields) = out.as_object_mut() {
+        fields.remove("elsewhere");
+        fields.remove("elsewhere_note");
+    }
+    out
+}
+
 // ------------------------------------------------------------------ the brief
 
 /// The full operating brief for an agent working on `project` (edit_tools.ts `buildProjectBrief`).
@@ -894,6 +904,14 @@ pub async fn review_edit(call: ToolCall) -> Answer {
     // Its footage's real sharpness measured first (bounded), so the audit's zoom check knows a soft source (#161).
     crate::sharpness::ensure(&call.app, &found.project).await;
     call.app.mcp.show_agent(&found, true);
+    if let Some(section) = super::plan::Section::of(&call)? {
+        let audit = crate::checks::audited(&call.app, &found).await?;
+        let report = json!({
+            "rev": found.rev,
+            "audit": section_audit(&audit, section, found.project.fps()),
+        });
+        return with_review(&call.app, &found, frames, report).await;
+    }
     let app = call.app.clone();
     let project = found.project.clone();
     let coverage = super::common::blocking(move || {

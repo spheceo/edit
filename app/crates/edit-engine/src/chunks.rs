@@ -70,8 +70,10 @@ pub const CUT_EVERY: u64 = 4;
 pub const RENDER_VERSION: u32 = 3;
 /// A new layout of the manifest or the keys is a new version.
 const VERSION: u32 = 1;
-const MANIFEST: &str = "manifest-v1.json";
+pub const MANIFEST: &str = "manifest-v1.json";
 const PLAN: &str = "plan-v1.json";
+/// The file being joined beside its render ([`Joining`]).
+pub const JOINING: &str = "joining-v1.json";
 
 /// Frames `[start, end)` of the timeline and what's in them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,6 +268,30 @@ pub struct Manifest {
     pub chunks: Vec<Saved>,
     /// The sound's key, when the file has sound.
     pub sound: Option<String>,
+    /// The whole file's key ([`whole_key`]): the same again is a twin of it, not a join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<String>,
+}
+
+/// Everything a joined file is made of: its chunks in order, its sound, its chapters and its format.
+pub fn whole_key(
+    chunks: &[Chunk],
+    sound: Option<&str>,
+    chapters: Option<&str>,
+    format: &str,
+) -> String {
+    let mut hashes = (
+        std::collections::hash_map::DefaultHasher::new(),
+        std::collections::hash_map::DefaultHasher::new(),
+    );
+    1_u8.hash(&mut hashes.1);
+    for hash in [&mut hashes.0, &mut hashes.1] {
+        (VERSION, format, sound, chapters, chunks.len()).hash(hash);
+        for chunk in chunks {
+            (&chunk.key, chunk.frames()).hash(hash);
+        }
+    }
+    format!("{:016x}{:016x}", hashes.0.finish(), hashes.1.finish())
 }
 
 /// The folder a project's chunks and manifest live in.
@@ -331,6 +357,7 @@ impl Manifest {
         fps: f64,
         chunks: &[Chunk],
         sound: Option<String>,
+        whole: String,
     ) -> Result<(), String> {
         let (size, modified_ns) = stamp(output).ok_or("the export isn't there")?;
         let first = chunks.first().map_or(0, |chunk| chunk.start);
@@ -349,6 +376,7 @@ impl Manifest {
                 })
                 .collect(),
             sound,
+            whole: Some(whole),
         };
         std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         let text = serde_json::to_string(&manifest).map_err(|error| error.to_string())?;
@@ -361,6 +389,20 @@ impl Manifest {
     pub fn find(&self, key: &str) -> Option<&Saved> {
         self.chunks.iter().find(|saved| saved.key == key)
     }
+}
+
+fn manifest_in(dir: &Path) -> Option<Manifest> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join(MANIFEST)).ok()?).ok()
+}
+
+/// The whole-file key of the last export made in `dir` ([`whole_key`]).
+pub fn whole_of(dir: &Path) -> Option<String> {
+    manifest_in(dir)?.whole
+}
+
+/// The file of the last export made in `dir`.
+pub fn output_of(dir: &Path) -> Option<PathBuf> {
+    manifest_in(dir).map(|manifest| manifest.output)
 }
 
 /// Chunk folders an export of this process is working in.
@@ -468,6 +510,48 @@ pub fn write_plan(dir: &Path, chunks: &[Chunk], extension: &str) -> Result<(), S
     let temporary = dir.join(format!("{PLAN}.partial"));
     std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
     std::fs::rename(&temporary, dir.join(PLAN)).map_err(|error| error.to_string())
+}
+
+/// A file being joined beside its render (growing.rs), for a review link to be made of as it's written
+/// (edit-server's reviews/ahead.rs): the file, its room at the front, its sound (there once it's mixed) and where each
+/// chunk's picture is, its own file (there once it's rendered) or a stretch of the last export.
+pub struct Joining<'a> {
+    pub output: &'a Path,
+    pub room: u64,
+    pub fps: f64,
+    pub sound: Option<&'a Path>,
+    pub list: &'a [Chunk],
+    pub pieces: &'a [(Piece, i64)],
+}
+
+impl Joining<'_> {
+    /// Written into the chunk folder; the next export's `tidy` takes it away.
+    pub fn write(&self, dir: &Path) -> Result<(), String> {
+        let chunks: Vec<serde_json::Value> = self
+            .list
+            .iter()
+            .zip(self.pieces)
+            .map(|(chunk, (piece, frames))| match piece {
+                Piece::File(file) => {
+                    serde_json::json!({"key": chunk.key, "frames": frames, "file": file})
+                }
+                Piece::Old { file, at } => {
+                    serde_json::json!({"key": chunk.key, "frames": frames, "file": file, "at": at})
+                }
+            })
+            .collect();
+        let text = serde_json::json!({
+            "output": self.output,
+            "room": self.room,
+            "fps": self.fps,
+            "sound": self.sound,
+            "chunks": chunks,
+        })
+        .to_string();
+        let temporary = dir.join(format!("{JOINING}.partial"));
+        std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
+        std::fs::rename(&temporary, dir.join(JOINING)).map_err(|error| error.to_string())
+    }
 }
 
 /// Where `chunk` comes in an export focused on frame `focus`: the one
@@ -1197,8 +1281,8 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "b273f452f9458f8e";
-    const SOUND_SOURCE_SEEN: &str = "8b305cbe0e8430c8";
+    const RENDER_SOURCE_SEEN: &str = "a7d5ba3f2f5dc5e1";
+    const SOUND_SOURCE_SEEN: &str = "f81d4b81a375955c";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {
@@ -1229,6 +1313,7 @@ mod tests {
                 frames: 10,
             }],
             sound: None,
+            whole: None,
         };
         let save = |prior: &Manifest| {
             std::fs::write(dir.join(MANIFEST), serde_json::to_vec(prior).unwrap()).unwrap()

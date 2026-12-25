@@ -1,5 +1,5 @@
 //! `batch` (edit_tools.ts `runBatch`): tool calls one after another in one call, "$N" in an argument the id of the clip
-//! call N added. A run of calls that only look (`SIDE_BY_SIDE`) with no "$N" in them goes three at a time; a slow tool
+//! call N added. A run of calls that only look (`only_looks`) with no "$N" in them goes side by side; a slow tool
 //! (`SLOW`) is refused inside a batch. One refused call stops the rest unless `keep_going`, and fails the batch with
 //! its whole answer kept and summed up at the end (#109).
 
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value};
 
-use crate::mcp::registry::{Answer, Content, Failure, ToolCall};
+use crate::mcp::registry::{Answer, Content, Failure, ToolCall, LOOK_TOOLS};
 use crate::App;
 
 /// Tools that can't go in a batch: they take long, or run batches themselves.
@@ -30,25 +30,14 @@ const SLOW: [&str; 14] = [
     "wait",
 ];
 
-/// Tools that only look (or each touch just their own clip) and take a while.
-const SIDE_BY_SIDE: [&str; 16] = [
-    "render_frame",
-    "contact_sheet",
-    "look_at_media",
-    "measure_audio",
-    "media_transcript",
-    "find_in_footage",
-    "read_transcript",
-    "still_frame",
-    "track_region",
-    "case_articles",
-    "case_files",
-    "read_page",
-    "read_youtube",
-    "channel_videos",
-    "search_youtube",
-    "list_library",
-];
+/// As many calls that only look as run at once: the ones that draw keep to fewer by themselves (mcp/mod.rs
+/// `DRAWING_AT_ONCE`).
+const AT_ONCE: usize = 8;
+
+/// Whether a tool only looks, or touches just its own clip, so it can run beside others like it.
+fn only_looks(name: &str) -> bool {
+    LOOK_TOOLS.contains(&name) || ["still_frame", "track_region"].contains(&name)
+}
 
 type Outcome = Result<Vec<Content>, String>;
 
@@ -177,7 +166,7 @@ pub async fn batch(call: ToolCall) -> Answer {
     let mut failures = 0usize;
     let mut ran: BTreeSet<usize> = BTreeSet::new();
     let independent = |index: usize| {
-        SIDE_BY_SIDE.contains(&tool_of(&calls, index).as_str())
+        only_looks(&tool_of(&calls, index))
             && !spec_of(&calls, index).get("args").is_some_and(has_refs)
     };
     let mut ready: VecDeque<(usize, Outcome)> = VecDeque::new();
@@ -187,7 +176,7 @@ pub async fn batch(call: ToolCall) -> Answer {
         let result = if let Some((_, waiting)) = ready.pop_front() {
             waiting
         } else if independent(index) {
-            // This call and the independent ones right after it, three at a time.
+            // This call and the independent ones right after it.
             let mut end = index;
             while end < calls.len() && independent(end) {
                 end += 1;
@@ -202,7 +191,7 @@ pub async fn batch(call: ToolCall) -> Answer {
                     snapshot.clone(),
                 )
             }))
-            .buffered(3)
+            .buffered(AT_ONCE)
             .collect()
             .await;
             for (offset, outcome) in results.into_iter().enumerate() {

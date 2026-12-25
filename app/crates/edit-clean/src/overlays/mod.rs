@@ -10,6 +10,7 @@ mod clock;
 mod detail;
 mod drift;
 mod faint;
+mod flash;
 mod glyph;
 mod logos;
 mod motion;
@@ -18,6 +19,7 @@ mod plate;
 mod texture;
 
 use crate::{mask::Rect, Frame, Time};
+pub use flash::{Flashes, Scan};
 pub use logos::Reference;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc};
@@ -127,7 +129,11 @@ pub struct Plan {
     motion: Option<motion::Motion>,
     drift: Option<drift::Track>,
     faint: Option<faint::Track>,
+    /// What was asked for, by its place in the options, to tell what of it was repaired.
+    asked: Vec<(usize, Rect, [f64; 2])>,
     pub regions: Vec<Region>,
+    /// Brief lettering left alone, as it may be part of the scene.
+    pub unsure: Vec<Region>,
 }
 
 /// Hold a few *unmodified* neighbours for a solid plate. The reader builds
@@ -215,27 +221,57 @@ impl Plan {
         shot: &[Frame],
         duration: f64,
         options: &Options,
+        flashes: &Flashes,
     ) -> Result<Self, String> {
         options.validate(duration)?;
-        Self::analyze(
-            reference.map(Reference::new).as_ref(),
-            shot,
-            duration,
-            options,
-            true,
-        )
+        let reference = reference.map(Reference::new);
+        let mut plan = Self::analyze(reference.as_ref(), shot, duration, options, true)?;
+        plan.add(options, flashes);
+        for (index, guide) in options.guides.iter().enumerate() {
+            if guide.kind == Target::Subtitle
+                && !plan.regions.iter().any(|r| r.guide == Some(index))
+            {
+                return Err("Couldn't verify any lettering inside the timed subtitle guide".into());
+            }
+        }
+        Ok(plan)
+    }
+
+    fn add(&mut self, options: &Options, flashes: &Flashes) {
+        let marks = self
+            .logos
+            .iter()
+            .map(|l| l.ink(self.size))
+            .collect::<Vec<_>>();
+        let lines = self
+            .asked
+            .iter()
+            .filter(|(index, ..)| options.guides[*index].kind == Target::Subtitle)
+            .copied()
+            .collect::<Vec<_>>();
+        self.unsure = self
+            .captions
+            .add(flashes, &lines, &mut self.regions, |rect| {
+                clock::protected(rect, self.size)
+                    || self.camera.includes_readout(rect)
+                    || marks.iter().any(|&m| crate::mask::overlaps(m, rect))
+            });
     }
 
     /// A guide or a camera clock can span many scenes. A window with no
     /// verified ink stays unchanged. Never relax the evidence threshold.
+    /// `flashes` is what a look at every frame of it found.
     pub fn fit_window(
         reference: Option<&Reference<'_>>,
         shot: &[Frame],
         duration: f64,
         options: &Options,
+        flashes: &Flashes,
     ) -> Result<Self, String> {
         options.validate_source(duration)?;
-        Self::analyze(reference, shot, duration, options, false)
+        let mut plan = Self::analyze(reference, shot, duration, options, false)?;
+        plan.add(options, flashes);
+        Ok(plan)
     }
 
     fn analyze(
@@ -268,6 +304,11 @@ impl Plan {
             return Err("Couldn't isolate a top-right camera timestamp".into());
         }
         let guides = camera.open(reference.map(|r| &*r.frames), shot, &options.guides, strict)?;
+        let asked = guides
+            .iter()
+            .enumerate()
+            .map(|(index, g)| (index, g.rect(w, h), [g.start, g.end]))
+            .collect();
         let logos = logos::locate(reference, shot, &guides, &camera, duration, strict)?;
         let mut regions = logos
             .iter()
@@ -279,9 +320,8 @@ impl Plan {
                 span: l.span,
             })
             .collect::<Vec<_>>();
-        let exclude = logos.iter().map(|m| m.rect).collect::<Vec<_>>();
-        let captions =
-            captions::Captions::fit(shot, &exclude, &guides, duration, &mut regions, strict)?;
+        let exclude = logos.iter().map(|m| m.ink((w, h))).collect::<Vec<_>>();
+        let captions = captions::Captions::fit(shot, &exclude, &guides, duration, &mut regions)?;
         let motion = if let ([logo], [region]) = (logos.as_slice(), regions.as_mut_slice()) {
             if camera.clear_bottom() && options.guides.is_empty() {
                 logo.block().map(|rect| {
@@ -319,7 +359,9 @@ impl Plan {
             faint,
             camera,
             captions,
+            asked,
             regions,
+            unsure: vec![],
         })
     }
     /// For explicit boxes on tiny clips where no automatic analysis is possible.
@@ -332,7 +374,9 @@ impl Plan {
             motion: None,
             drift: None,
             faint: None,
+            asked: vec![],
             regions: vec![],
+            unsure: vec![],
         }
     }
 
@@ -385,6 +429,7 @@ impl Plan {
         policy: &mut crate::Repair,
     ) -> Result<Frame, String> {
         let source_pts = input.frame.pts;
+        policy.at(source_pts);
         input.frame.pts = since(policy.start(), source_pts);
         self.apply_with(&mut input.frame, &input.nearby, Some(policy))?;
         input.frame.pts = source_pts;
@@ -403,17 +448,41 @@ impl Plan {
             return Err("Invalid overlay frame".into());
         }
         let protected = self.camera.save(f);
-        let plates = self.captions.apply(f, self.logos.len(), &mut policy)?;
-        for (index, logo) in self.logos.iter_mut().enumerate() {
-            if policy
-                .as_ref()
-                .is_some_and(|p| !p.automatic(index, f.pts.seconds()))
-            {
-                continue;
+        let (plates, mut repaired) = self.captions.apply(f, &mut policy)?;
+        // A guide goes first and the automatic removal carries on wherever it
+        // didn't: before and after its times too, so the mark never shows at
+        // either edge of it (#236).
+        let mut guided = Vec::new();
+        for asked in [true, false] {
+            for (index, logo) in self.logos.iter_mut().enumerate() {
+                if logo.guide.is_some() != asked
+                    || policy
+                        .as_ref()
+                        .is_some_and(|p| !p.automatic(index, f.pts.seconds()))
+                    || (!asked && guided.iter().any(|&r| crate::mask::overlaps(r, logo.rect)))
+                {
+                    continue;
+                }
+                if logo.apply(f, &plates, self.motion.as_ref(), nearby)? {
+                    if let Some(p) = &mut policy {
+                        p.applied(index);
+                    }
+                    if asked {
+                        guided.push(logo.rect);
+                    } else {
+                        repaired.push(logo.rect);
+                    }
+                }
             }
-            if logo.apply(f, &plates, self.motion.as_ref(), nearby)? {
-                if let Some(p) = &mut policy {
-                    p.applied(index);
+        }
+        if let Some(p) = &mut policy {
+            let at = f.pts.seconds();
+            for &(index, rect, [start, end]) in &self.asked {
+                if at >= start
+                    && at < end
+                    && repaired.iter().any(|&r| crate::mask::overlaps(r, rect))
+                {
+                    p.answered(index);
                 }
             }
         }
@@ -430,6 +499,16 @@ impl Plan {
         }
         if let Some(faint) = &mut self.faint {
             faint.apply(f, &self.regions, &mut policy)?;
+        }
+        if let Some(p) = &mut policy {
+            for (index, logo) in self.logos.iter().enumerate() {
+                if p.automatic(index, f.pts.seconds()) && logo.shown(f) {
+                    p.left(index);
+                }
+            }
+            for region in self.captions.left(f) {
+                p.left(region);
+            }
         }
         Ok(())
     }

@@ -159,7 +159,7 @@ fn main() -> ExitCode {
     };
     // Opened from Finder: the login shell's PATH and keys for the server inside, before any thread starts (it takes
     // none of the home's: `home` above stands).
-    edit_server::config::adopt_shell_env();
+    edit_server::config::adopt_shell_env(&home);
     // Host mode (the home's login service) serves, started now if it isn't; the window is only its window.
     let host = host_mode(&home);
     let served = if host {

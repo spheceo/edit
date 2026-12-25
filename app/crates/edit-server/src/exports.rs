@@ -65,6 +65,7 @@ use crate::jobs::{key_of, Job, Resume, Resumers, Settled, State};
 use crate::trace::Span;
 use crate::App;
 
+pub mod ahead;
 mod excerpts;
 pub(crate) mod managed;
 mod originals;
@@ -211,6 +212,8 @@ pub struct Extra {
     pub stretch: bool,
     /// A stretch's batch's row, noted as moving as the stretch's render moves.
     pub beats: Option<String>,
+    /// The agent's only to check its work: never sent to the cloud, and deleted as its turn ends.
+    pub check: bool,
     /// An update retry of a broken render starts without its old chunks.
     pub fresh_chunks: bool,
     /// The edit in this language (in_language.rs); its own when absent.
@@ -254,6 +257,7 @@ struct Running {
     note: Option<String>,
     waiting: Option<String>,
     stretch: bool,
+    check: bool,
     beats: Option<String>,
     sizes: Sizes,
     seconds: f64,
@@ -321,6 +325,8 @@ pub struct Exports {
     pub ranges: crate::ranges::Batches,
     /// Exports waiting for what they show to be made (`start_ready`), by project: what their Cancel sets.
     preparing: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Finished edits made before anyone asks (ahead.rs).
+    pub ahead: ahead::Ready,
     /// Each project's `timeline_hash`, and the project it was made of.
     timelines: Mutex<HashMap<String, (Weak<Project>, String)>>,
 }
@@ -835,6 +841,66 @@ pub fn clip_map(project: &Project) -> Vec<(String, i64, i64)> {
         .filter(|clip| matches!(clip.content, edit_core::ClipContent::Video { .. }))
         .map(|clip| (clip.id.clone(), clip.start, clip.duration))
         .collect()
+}
+
+/// Everything an export's file is made of, as a key: the edit with its watermark, what its footage and graphics hold now
+/// (a graphic drawn again keeps its place in the edit), and how it's encoded. The same key is the same file.
+fn made_of(app: &App, marked: &Project, options: &ExportOptions) -> String {
+    // The whole edit asked for by its length, or by naming no span, is one file.
+    let mut options = options.clone();
+    if let Ok(plan) = edit_engine::export::plan(&options, marked, true) {
+        options.range = Some([plan.start, plan.end]);
+    }
+    let mut digest = Sha256::new();
+    digest.update(timeline_hash(marked));
+    digest.update(options_key(&options, None));
+    for media in &marked.media {
+        let holds = content_of(media, Some(app))
+            .unwrap_or_else(|| edit_engine::chunks::content_key(Path::new(&media.path)));
+        digest.update(format!("|{}:{holds}", media.id));
+    }
+    let hash = digest.finalize();
+    hash.iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// What an export was made of ([`made_of`]), kept in its record.
+const MADE_OF: &str = "madeOf";
+
+/// A whole export already here that exporting `project` again as asked would only make over, byte for byte: a review
+/// link asked for right after one took its 5–18 minutes twice (#231). Reads files: off the async workers.
+pub fn already_made(
+    app: &App,
+    project: &Project,
+    options: &ExportOptions,
+    language: Option<&str>,
+    mark: Option<&Mark>,
+) -> Option<ExportRecord> {
+    let project = match language {
+        Some(code) => crate::in_language::in_language(project, code),
+        None => project.clone(),
+    };
+    let plan = edit_engine::render::export_plan(&project, options).ok()?;
+    let marked = match mark {
+        Some(mark) => with_mark(&project, &plan, mark).ok()?,
+        None => project.clone(),
+    };
+    let made = made_of(app, &marked, options);
+    app.exports
+        .list(app.store.home(), &project.id)
+        .into_iter()
+        .filter(|(record, missing)| {
+            !missing
+                && record.rest.get(MADE_OF).and_then(Value::as_str) == Some(made.as_str())
+                && record.start == Some(plan.start)
+                && record.frames == plan.end - plan.start
+        })
+        .map(|(record, _)| record)
+        .find(|record| {
+            std::fs::metadata(&record.path).is_ok_and(|meta| Some(meta.len()) == record.bytes)
+        })
 }
 
 /// Where an export's clip map is kept, by its timeline.
@@ -1653,10 +1719,14 @@ async fn prepare(
         let name = crate::in_language::english_name(code);
         waits.push(format!("making the {name} version"));
     }
-    if cut_off.is_none() && crate::cloud_media::cloud_project(app, id) {
-        waits.extend(lost_for(app, id).await?);
-    }
-    let undrawn = ready::unready(app, id, only.as_ref()).await?;
+    let footage = async {
+        if cut_off.is_none() && crate::cloud_media::cloud_project(app, id) {
+            return lost_for(app, id).await;
+        }
+        Ok(None)
+    };
+    let (lost, undrawn) = tokio::try_join!(footage, ready::unready(app, id, only.as_ref()))?;
+    waits.extend(lost);
     if preparing.stop.load(Ordering::Acquire) {
         return Err(WAIT_CANCELLED.to_owned());
     }
@@ -2503,6 +2573,7 @@ fn begin(
         ("saved", extra.saved),
         ("share", extra.share),
         ("replace", extra.replace),
+        ("check", extra.check),
     ] {
         if on {
             args.insert(name.to_owned(), Value::Bool(true));
@@ -2523,6 +2594,8 @@ fn begin(
     } else {
         app.jobs.begin("export", &project.id, args, "", None)
     };
+    // It carries on from the chunks made.
+    app.exports.ahead.stop(&project.id);
     let frames = (plan.end - plan.start).max(0);
     let mut bytes = Map::new();
     bytes.insert("bytes_expected".to_owned(), json!(sizes.bytes));
@@ -2550,6 +2623,7 @@ fn begin(
         note: extra.note.clone().filter(|note| !note.is_empty()),
         waiting: None,
         stretch: extra.stretch,
+        check: extra.check,
         beats: if extra.stretch {
             extra.beats.clone()
         } else {
@@ -2731,15 +2805,27 @@ fn run(app: &Arc<App>, job: Render) {
         *best.lock() = export_bar::shown_progress(None, Some((1.0 - JOIN_SHARE) * sound * made));
     }
     emit("running", 0.0, phase("preparing the footage"));
+    let made_from = made_of(app, &project, &options);
     let started = Instant::now();
     let folder = output
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut fresh = options.format == Format::H264 && nothing_to_reuse(&cache, &chunks);
+    let before = edit_engine::chunks::whole_of(&chunk_dir);
     let result = render_all(
         app, &project, &options, &plan, &output, &id, &stop, &span, &chunk_dir, &folder,
-        &mut fresh, &emit,
+        &mut fresh, false, &emit,
     );
+    if result.is_ok() {
+        // The last export's file again, or one made ahead: nothing of this computer's pace.
+        if before.is_some() && before == edit_engine::chunks::whole_of(&chunk_dir) {
+            if let Some(running) = app.exports.reg.lock().jobs.get_mut(&id) {
+                running.made = Some(1.0);
+            }
+            fresh = false;
+        }
+        ahead::used(app, &project.id, &chunk_dir);
+    }
     let cancelled = stop.load(Ordering::Acquire)
         || app
             .exports
@@ -2751,7 +2837,7 @@ fn run(app: &Arc<App>, job: Render) {
     release_one(app);
     let frames = (plan.end - plan.start).max(0);
     let took = started.elapsed().as_secs_f64();
-    let (key, timeline, rev, language, clips, made, snapshot, stretch, share) = {
+    let (key, timeline, rev, language, clips, made, snapshot, stretch, share, check) = {
         let reg = app.exports.reg.lock();
         match reg.jobs.get(&id) {
             Some(one) => (
@@ -2764,6 +2850,7 @@ fn run(app: &Arc<App>, job: Render) {
                 one.snapshot.clone(),
                 one.stretch,
                 one.share,
+                one.check,
             ),
             None => return,
         }
@@ -2826,6 +2913,11 @@ fn run(app: &Arc<App>, job: Render) {
             span.set(attrs);
             let listing = span.child("list the file", crate::trace::Options::default());
             let subtitles = fresh && frames >= SPEED_FRAMES;
+            let mut marks = managed::marks(&output, saved, !share && !drive);
+            marks.insert(MADE_OF.to_owned(), Value::String(made_from));
+            if check {
+                marks.insert(managed::CHECK.to_owned(), Value::Bool(true));
+            }
             let record = ExportRecord {
                 path: shown_path.clone(),
                 name: output.file_name().map_or_else(
@@ -2846,12 +2938,12 @@ fn run(app: &Arc<App>, job: Render) {
                 cloud_key: None,
                 rev,
                 language,
-                rest: managed::marks(&output, saved, !share && !drive),
+                rest: marks,
             };
             app.exports.remember(&home, &id, record.clone());
             // Shares have their own durable full-quality upload. Stretches
             // belong to the batch, which must keep its export row.
-            if !drive && !share && !stretch && !keep_local && app.cloud.enabled() {
+            if !drive && !share && !stretch && !keep_local && !check && app.cloud.enabled() {
                 archive = archive_handoff(app, &key, &id, record);
             }
             let map = serde_json::to_vec(&clips).unwrap_or_default();
@@ -3001,6 +3093,38 @@ pub fn subtitle_video(project: &Project) -> bool {
             .any(|clip| matches!(clip.content, edit_core::ClipContent::Text { .. }))
 }
 
+/// A place among the exports for work nobody waits on, given back through `give_way`: none once `stop`ped.
+fn begin_place(
+    app: &Arc<App>,
+    stop: &AtomicBool,
+    give_way: GiveWay,
+) -> Option<(Place, Option<crate::encoder::Lease>)> {
+    let look = Duration::from_millis(200);
+    while crate::encoder::reviewing() {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        std::thread::sleep(look);
+    }
+    let place = match app.exports.take_turn(app, Some(Arc::clone(&give_way))) {
+        TurnAsk::Now(place) => place,
+        TurnAsk::Later(turn, given) => loop {
+            if stop.load(Ordering::Acquire) {
+                app.exports.cancel_turn(turn);
+                // Given just as it was stopped: handed straight back (dropped).
+                drop(given.try_recv());
+                return None;
+            }
+            match given.recv_timeout(look) {
+                Ok(place) => break place,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        },
+    };
+    Some((place, crate::encoder::playback(give_way)))
+}
+
 /// The export's render: room asked for again, the footage as it reads now, and the engine watched to its end, started
 /// again when it stalls.
 #[allow(clippy::too_many_arguments)]
@@ -3016,6 +3140,7 @@ fn render_all(
     chunk_dir: &Path,
     folder: &Path,
     fresh: &mut bool,
+    quiet: bool,
     emit: &(dyn Fn(&'static str, f64, Map<String, Value>) + Sync),
 ) -> Result<(), Failure> {
     let cache = app.store.cache_dir();
@@ -3217,6 +3342,7 @@ fn render_all(
             &partial,
             attempt + stalled.len() as u64,
             &mut engine_at,
+            quiet,
             emit,
         );
         match ended {
@@ -3339,6 +3465,7 @@ fn watch_engine(
     partial: &Path,
     attempt: u64,
     engine_at: &mut f64,
+    quiet: bool,
     emit: &dyn Fn(&'static str, f64, Map<String, Value>),
 ) -> Ended {
     let mut attrs = Map::new();
@@ -3401,7 +3528,10 @@ fn watch_engine(
                 drop(owner);
                 let _inputs = (footage, sounds.pins);
                 let progress_to = sender.clone();
-                let result = edit_engine::util::catch("the export", || {
+                if quiet {
+                    edit_engine::util::background_thread();
+                }
+                let mut render = || {
                     let _pins = pin_graphics(&cache, &mut project, &cancel)?;
                     edit_engine::render::export_with_archive(
                         &project,
@@ -3420,6 +3550,13 @@ fn watch_engine(
                             let _ = progress_to.send(Heard::Progress(progress));
                         },
                     )
+                };
+                let result = edit_engine::util::catch("the export", || {
+                    if quiet {
+                        edit_engine::media::as_background(render)
+                    } else {
+                        render()
+                    }
                 })
                 .map_err(ExportError::from)
                 .and_then(|result| result);
@@ -3590,6 +3727,7 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
         keep_local: flag("keepLocal"),
         saved: flag("saved"),
         replace: flag("replace"),
+        check: flag("check"),
         note: text("note"),
         watermark: text("watermark"),
         ..Extra::default()

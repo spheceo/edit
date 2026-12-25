@@ -81,6 +81,8 @@ struct World {
     tokens: u32,
     media: BTreeMap<String, Value>,
     calls: Vec<(String, Value)>,
+    /// How long Convex takes to answer (ms).
+    answer_ms: u64,
     /// Google Drive's files, by id: name and bytes.
     drive: HashMap<String, (String, Vec<u8>)>,
     backfill_sockets: HashMap<String, tokio::sync::mpsc::UnboundedSender<Value>>,
@@ -375,6 +377,10 @@ fn row_json(world: &World, id: &str, row: &Row) -> Value {
 }
 
 async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
+    let answer_ms = world.lock().unwrap().answer_ms;
+    if answer_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(answer_ms)).await;
+    }
     let mut world = world.lock().unwrap();
     let path = body["path"].as_str().unwrap_or_default().to_owned();
     let args = body["args"].clone();
@@ -1044,6 +1050,84 @@ async fn a_headless_export_places_the_graphic_before_encoding() {
     .await;
     let live = project_of(&client, &id).unwrap();
     assert_ne!(live.media[0].effect_key.as_deref().unwrap(), "old");
+}
+
+/// An edit open here whose graphics are all rendered: its export asked the cloud about each one's code first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_of_an_edit_held_here_asks_nothing_of_its_finished_graphics() {
+    if common::ffmpeg().is_none() || edit_engine::render::new_renderer(64, 64).is_err() {
+        return;
+    }
+    const GRAPHICS: usize = 12;
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    world.lock().unwrap().lease_ms = Some(60_000);
+    let home = Home::new();
+    let client = open(&home, &base, true);
+    let app = &client.app;
+    let id = client.new_project("Many graphics").await;
+    let _view = view(&client, &id, "holder");
+    for at in 0..GRAPHICS {
+        let folder = edit_server::effects::folder(&app.store, &id, &format!("g{at}")).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let scene = json!({"width":320,"height":180,"fps":30,"duration":0.5,
+            "background":[1.0, at as f64 / 20.0, 0.0, 1.0],"layers":[]});
+        std::fs::write(folder.join("scene.json"), scene.to_string()).unwrap();
+    }
+    change(&client, &id, |project| {
+        project.settings.width = 320;
+        project.settings.height = 180;
+        project.settings.fps = 30;
+        project
+            .tracks
+            .push(serde_json::from_value::<Track>(json!({"id":"t1","kind":"video"})).unwrap());
+        for at in 0..GRAPHICS {
+            project.media.push(media(json!({
+                "id":format!("m{at}"),"name":format!("g{at}"),"effect":format!("g{at}"),"path":"old.mp4",
+                "kind":"video","width":320,"height":180,"fps":30,"duration":0.5
+            })));
+            project.clips.push(
+                serde_json::from_value::<Clip>(json!({
+                    "id":format!("c{at}"),"track":"t1","start":at * 15,"duration":15,"type":"video",
+                    "media":format!("m{at}")
+                }))
+                .unwrap(),
+            );
+        }
+    })
+    .await;
+    let route = format!("/api/projects/{id}/export");
+    let export = || async {
+        let into = json!({"path": home.path().join("many.mp4")});
+        let started = client.post(&route, into).await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+        started
+    };
+    let finished = || {
+        until_async("export finished", || async {
+            let state = client.get(&route).await.json()["export"].clone();
+            assert_ne!(state["state"], "failed", "{state}");
+            state["state"] == "done"
+        })
+    };
+    // The first draws them all.
+    export().await;
+    finished().await;
+    assert!(app.cloud_projects.holds_here(&id));
+
+    app.effects.forget_looks();
+    world.lock().unwrap().answer_ms = 100;
+    let asked = world.lock().unwrap().calls.len();
+    let began = std::time::Instant::now();
+    export().await;
+    eprintln!("started after {} ms", began.elapsed().as_millis());
+    let library: Vec<String> = world.lock().unwrap().calls[asked..]
+        .iter()
+        .map(|(path, _)| path.clone())
+        .filter(|path| path.starts_with("edit:library"))
+        .collect();
+    assert_eq!(library, Vec::<String>::new());
+    finished().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2448,7 +2532,7 @@ async fn a_cloud_transport_stream_export_resumes_the_original_before_rendering()
             .filter(|(id, _)| id.starts_with("edit/excerpts/drive/tape/"))
             .map(|(id, range)| (id.as_str(), range.as_str()))
             .collect::<Vec<_>>(),
-        [(key, "bytes=1024-"); 3]
+        [(key, format!("bytes=1024-{}", bytes.len() - 1).as_str()); 3]
     );
 }
 
@@ -3498,6 +3582,9 @@ async fn only_the_mac_editing_a_project_fetches_its_footage_back() {
     }
     let _turn = SERIAL.lock().await;
     let (base, world) = mock().await;
+    // A keeps the project through a stall of the whole computer longer than the usual 3 s (Dec 25, CI's Mac: B had it
+    // before the footage was back).
+    world.lock().unwrap().lease_ms = Some(60_000);
     let (home_a, home_b) = (Home::new(), Home::new());
     let a = open(&home_a, &base, true);
     let b = open(&home_b, &base, true);
@@ -4385,11 +4472,42 @@ async fn local_first_video_import_retains_the_source_and_publishes_verified_copi
         media.path,
         cloud_media::playback_path(&proxy, client.app.port())
     );
+    // The project has the master's shape at once, and reads the recording until there is one.
     assert_eq!(media.fps, 30.);
-    let to_export = cloud_media::for_export(&client.app, &project);
+    let cache = client.app.store.cache_dir();
+    let here = |key: &str| {
+        cloud_media::local_path(&cache, key)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let read = |project: &Project| {
+        cloud_media::for_export(&client.app, project).media[0]
+            .path
+            .clone()
+    };
+    if cloud.size == 0 {
+        assert_eq!(read(&project), here(&source));
+    }
+    until("the master takes the recording's place", || {
+        project_of(&client, &id).is_some_and(|now| {
+            now.media[0]
+                .cloud
+                .as_ref()
+                .is_some_and(|cloud| cloud.size > 0)
+                && read(&now) == here(&cloud.original)
+        })
+    })
+    .await;
+    let landed = project_of(&client, &id).unwrap();
+    let master = edit_engine::media::probe(std::path::Path::new(&here(&cloud.original))).unwrap();
     assert_eq!(
-        to_export.media[0].path,
-        cloud_media::local_path(&client.app.store.cache_dir(), &cloud.original).to_string_lossy()
+        (master.width, master.height, master.fps),
+        (media.width, media.height, media.fps)
+    );
+    assert!(media.duration <= master.duration + 1e-6);
+    assert_eq!(
+        landed.media[0].cloud.as_ref().unwrap().original,
+        cloud.original
     );
     until("sharing waits for the proxy PUT", || {
         let remote = world.lock().unwrap();
@@ -4429,6 +4547,59 @@ async fn local_first_video_import_retains_the_source_and_publishes_verified_copi
     assert!(world.lock().unwrap().media[&cloud.source]["proxyKey"].is_null());
     assert_eq!(world.lock().unwrap().objects[&source], bytes);
     assert_eq!(std::fs::read(input).unwrap(), bytes);
+    client.app.cloud_projects.stop();
+}
+
+/// How long a camera's file takes to be in the edit and exportable, for comparing two versions of it. `CAMERA` is a
+/// recording to bring in, else three minutes of grainy 1080p60 are made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn camera_import_speed() {
+    let _turn = SERIAL.lock().await;
+    let (base, _world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, true);
+    let id = client.new_project("Camera").await;
+    let input = std::env::var_os("CAMERA").map_or_else(
+        || {
+            let out = home.path().join("camera.mp4");
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=1920x1080:rate=60,noise=alls=8:allf=t")
+                .args(["-f", "lavfi", "-i", "sine=frequency=300", "-t", "180"])
+                .args(["-c:v", "libx264", "-preset", "ultrafast", "-b:v", "12M"])
+                .args(["-maxrate", "12M", "-bufsize", "24M", "-g", "60"])
+                .args(["-pix_fmt", "yuv420p", "-c:a", "aac"])
+                .arg(&out)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            out
+        },
+        PathBuf::from,
+    );
+    let size = std::fs::metadata(&input).unwrap().len();
+    let (worker, project) = (Arc::clone(&client.app), id.clone());
+    let path = input.to_string_lossy().into_owned();
+    let began = std::time::Instant::now();
+    let imported = tokio::task::spawn_blocking(move || {
+        edit_server::import::import_paths(&worker, &project, &[path], true, "import")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let took = began.elapsed().as_secs_f64();
+    assert!(imported.errors.is_empty(), "{:?}", imported.errors);
+    let project = project_of(&client, &id).unwrap();
+    let read = cloud_media::for_export(&client.app, &project).media[0]
+        .path
+        .clone();
+    assert!(std::path::Path::new(&read).is_file(), "{read}");
+    println!(
+        "camera: {:.0} s of footage, {:.0} MB, in the edit after {took:.2} s",
+        project.media[0].duration,
+        size as f64 / 1e6
+    );
     client.app.cloud_projects.stop();
 }
 
@@ -4787,7 +4958,8 @@ async fn script_import_resumes_after_disk_pressure_without_repeating_finished_wo
     let client = open(&home, &base, false);
     let id = client.new_project("Room for the working copy").await;
     client.app.cloud_projects.adopt(&id);
-    let recording = grainy(home.path(), "recording.mp4", 3, 12);
+    // One that can't stand in for its master, so the import itself encodes.
+    let recording = grainy(home.path(), "recording.mkv", 3, 12);
     let audio = home.path().join("audio.wav");
     assert!(std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=3"])

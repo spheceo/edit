@@ -67,6 +67,8 @@ pub use hash::fingerprint;
 pub const RUNTIME: &str = include_str!("effect_runtime.html");
 /// What Edit watches while a page gets ready: no part of a render's key, as it changes no picture.
 pub const WATCH: &str = include_str!("effect_watch.html");
+/// Where in its own folder a render's page hands its pictures back (`render::pixels`).
+pub const PIXELS: &str = "edit-pixels";
 /// The page an effect's folder must have (or `FAST_ENTRY`).
 pub const ENTRY: &str = "scene.html";
 /// An effect of text and solids Edit's compositor draws (`edit_engine::fast_effect::FastEffect`, as JSON).
@@ -379,6 +381,16 @@ fn walk(dir: &Path, under: &str, found: &mut Vec<Listed>) -> std::io::Result<()>
     Ok(())
 }
 
+/// Whether a file is read as code or its settings: what it says shows in what the page draws.
+pub(crate) fn code_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        ".html", ".htm", ".js", ".mjs", ".css", ".json", ".md", ".txt",
+    ]
+    .iter()
+    .any(|kind| lower.ends_with(kind))
+}
+
 /// Whether a file of an effect's folder is its code: not what Edit makes again from the timeline (`beneath.mp4`) nor a
 /// write that hasn't finished.
 pub fn is_code(path: &str) -> bool {
@@ -557,6 +569,12 @@ pub struct Effects {
 }
 
 impl Effects {
+    /// As if the minute a look at the kept code and fonts stands had passed (tests).
+    #[doc(hidden)]
+    pub fn forget_looks(&self) {
+        self.versions.forget();
+    }
+
     pub fn new(home: &Path) -> Self {
         let mut bytes = [0_u8; 16];
         if getrandom::fill(&mut bytes).is_err() {
@@ -610,6 +628,11 @@ impl Effects {
     /// The fonts an effect of `project` has beyond Edit's own.
     pub fn fonts_for(&self, store: &Store, project: &str) -> Vec<fonts::Font> {
         fonts::fonts_for(store, project, &self.cloud_fonts.read())
+    }
+
+    /// A file's sha256, kept while it stays the same.
+    pub(crate) fn content_of(&self, path: &Path) -> std::io::Result<String> {
+        self.read.sha256_of(path)
     }
 
     /// An effect's code as V2's cloud lists a version's files.
@@ -706,7 +729,7 @@ impl Effects {
     }
 
     /// Edit's extra rendering inputs beyond the runtime and bundled faces.
-    fn render_inputs(&self, store: &Store, project: &str, dir: &Path) -> String {
+    pub(crate) fn render_inputs(&self, store: &Store, project: &str, dir: &Path) -> String {
         let mut used = self.fonts_used(store, project, dir);
         if let Some(key) = map::roof_glow_key(dir) {
             used.push_str("\0canvas-roof-glow:");

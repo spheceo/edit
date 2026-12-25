@@ -115,7 +115,7 @@ pub fn on_message(
     now: u64,
 ) -> Done {
     let mut done = Done::default();
-    // A sub-agent's messages (none are offered, but just in case) stay out of the chat.
+    // A section's agent (sections.rs) works out of the chat: its row there is the call that started it.
     if message
         .get("parent_tool_use_id")
         .and_then(Value::as_str)

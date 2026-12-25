@@ -2532,7 +2532,7 @@ async fn a_cloud_transport_stream_export_resumes_the_original_before_rendering()
             .filter(|(id, _)| id.starts_with("edit/excerpts/drive/tape/"))
             .map(|(id, range)| (id.as_str(), range.as_str()))
             .collect::<Vec<_>>(),
-        [(key, "bytes=1024-"); 3]
+        [(key, format!("bytes=1024-{}", bytes.len() - 1).as_str()); 3]
     );
 }
 

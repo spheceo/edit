@@ -55,6 +55,11 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct World {
     base: String,
     objects: HashMap<String, Vec<u8>>,
+    // The ranges asked of them, and how many answers to break off half-way.
+    ranges: Vec<String>,
+    broken: usize,
+    // What one download gets of the line, however much of it is free (bytes a second).
+    each: usize,
     // Every object sent here, by key.
     sent: Vec<String>,
     uploads: HashMap<String, HashMap<u64, Vec<u8>>>,
@@ -289,7 +294,35 @@ async fn object_get(
     let Some(bytes) = mock.world.lock().unwrap().objects.get(&key).cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    ranged(bytes, &headers)
+    let answer = ranged(bytes, &headers);
+    let (broken, each) = {
+        let mut world = mock.world.lock().unwrap();
+        let range = headers.get(header::RANGE).map(|range| range.to_str());
+        let range = range.unwrap_or(Ok("whole")).unwrap().to_owned();
+        world.ranges.push(range);
+        let broken = world.broken > 0;
+        world.broken = world.broken.saturating_sub(1);
+        (broken, world.each)
+    };
+    if !broken && each == 0 {
+        return answer;
+    }
+    let (parts, body) = answer.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let whole = if broken { bytes.len() / 2 } else { bytes.len() };
+    let chunks: Vec<Bytes> = bytes[..whole]
+        .chunks(256 << 10)
+        .map(Bytes::copy_from_slice)
+        .collect();
+    use futures_util::StreamExt as _;
+    let body = futures_util::stream::iter(chunks).then(move |chunk| async move {
+        if each > 0 {
+            tokio::time::sleep(Duration::from_secs_f64(chunk.len() as f64 / each as f64)).await;
+        }
+        Ok::<_, std::io::Error>(chunk)
+    });
+    let end = futures_util::stream::iter(broken.then(|| Err(std::io::Error::other("cut off"))));
+    Response::from_parts(parts, axum::body::Body::from_stream(body.chain(end)))
 }
 
 async fn part_put(
@@ -3977,6 +4010,89 @@ async fn drive_resume_asks_the_saved_session_and_only_sends_missing_bytes() {
         Err(edit_server::jobs::Resume::Gone(_))
     ));
     assert_eq!(mock.world.lock().unwrap().sessions.len(), 1);
+}
+
+/// A cloud file comes down in pieces, several at once, and is byte for byte what's there: a piece cut off goes on from
+/// where it got to, a download begun before a restart from the end of what it has, and one of another version of the
+/// file starts over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_file_comes_down_in_pieces_and_carries_on() {
+    const MIB: usize = 1 << 20;
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    client
+        .app
+        .cloud
+        .set_timing(|timing| timing.retry_unit = Duration::from_millis(5));
+    let key = "edit/originals/big.mp4";
+    let bytes: Vec<u8> = (0..21 * MIB as u32 + 77)
+        .map(|at| (at.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(key.to_owned(), bytes.clone());
+    let dest = home.path().join("down/big.mp4");
+    let (partial, version) = (
+        home.path().join("down/big.mp4.partial"),
+        home.path().join("down/big.mp4.partial.etag"),
+    );
+    let fetched = || async {
+        mock.world.lock().unwrap().ranges.clear();
+        client.app.cloud.download(key, &dest, None).await.unwrap();
+        assert!(std::fs::read(&dest).unwrap() == bytes);
+        assert!(!partial.exists() && !version.exists());
+        std::fs::remove_file(&dest).unwrap();
+        mock.world.lock().unwrap().ranges.clone()
+    };
+    assert_eq!(fetched().await.len(), 6);
+    // Three answers cut off: the rest of each is asked for, not the piece again.
+    mock.world.lock().unwrap().broken = 3;
+    let asked = fetched().await;
+    assert_eq!(asked.len(), 9, "{asked:?}");
+    assert!(
+        asked.contains(&format!("bytes={}-{}", 2 * MIB, 4 * MIB - 1)),
+        "{asked:?}"
+    );
+    // Begun before a restart.
+    let etag = format!("\"e{}\"", bytes.len());
+    std::fs::write(&version, &etag).unwrap();
+    std::fs::write(&partial, &bytes[..9 * MIB + 5]).unwrap();
+    let asked = fetched().await;
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert!(asked.contains(&format!("bytes={}-{}", 9 * MIB + 5, 13 * MIB + 4)));
+    // What's here is of another version.
+    std::fs::write(&version, "\"other\"").unwrap();
+    std::fs::write(&partial, vec![7; 9 * MIB]).unwrap();
+    assert_eq!(fetched().await.len(), 6);
+    // While somebody watches a play it comes down too, two pieces at a time.
+    edit_engine::util::set_playing(true);
+    let asked = fetched().await;
+    edit_engine::util::set_playing(false);
+    assert_eq!(asked.len(), 6);
+}
+
+/// How long a cloud file takes where one download gets 2.3 MB/s of the line, the team's median.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement: run by hand"]
+async fn download_speed() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let key = "edit/originals/big.mp4";
+    {
+        let mut world = mock.world.lock().unwrap();
+        world.each = 2_300_000;
+        world.objects.insert(key.to_owned(), vec![3; 100_000_000]);
+    }
+    let began = std::time::Instant::now();
+    let dest = home.path().join("big.mp4");
+    client.app.cloud.download(key, &dest, None).await.unwrap();
+    println!("100 MB in {:.1} s", began.elapsed().as_secs_f64());
 }
 
 #[tokio::test]

@@ -7,7 +7,8 @@
 //! Each lane is that whole pipeline and takes the next chunk not taken yet, in order, so the file being joined beside
 //! them (`growing`) still grows from its start. One lane is what every export had before, and what's left where more
 //! wouldn't help or would get in the way:
-//! - a Mac, whose one media engine decodes and encodes every lane's frames (to be timed: TODO.md);
+//! - a Mac: one lane already keeps its media engine full. An M4 Air exported four minutes of 1080p in 32.4, 32.5 and
+//!   32.6 s with one, two and three lanes, 222 frames a second, and FFmpeg alone, only decoding and encoding, gets 226;
 //! - under 16 cores or 12 GB: a lane keeps some eight threads busy and holds under 1.5 GB;
 //! - smooth playback's render, which stays behind the person's work;
 //! - the card's budget (`gpu::cap`), of which each lane past the first needs a free place.

@@ -229,7 +229,8 @@ mod tests {
         assert_eq!(running_port(home.path()), Some(inside.port));
         inside.stop();
         assert_eq!(ending.recv().unwrap(), Ended::Quit);
-        assert!(edit_server::config::hold_lock(home.path()).is_some());
+        // Waited for, as a new window does: a program another test starts holds it too until it's running.
+        assert!(hold(home.path()).is_some());
         assert_eq!(running_port(home.path()), None, "its mark is gone");
     }
 

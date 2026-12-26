@@ -98,6 +98,19 @@ pub fn save_to_downloads(name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Moves a file made here into the person's Downloads as `name`: the path.
+pub fn keep_in_downloads(name: &str, from: &FilePath) -> std::io::Result<PathBuf> {
+    let folder = user_home().join("Downloads");
+    std::fs::create_dir_all(&folder)?;
+    let path = free_path(&folder, name);
+    // Another disk's can't be renamed across.
+    if std::fs::rename(from, &path).is_err() {
+        std::fs::copy(from, &path)?;
+    }
+    remember(&path);
+    Ok(path)
+}
+
 /// Shows `path` in Finder (or the file manager) on this machine. On Linux the desktop's file manager is asked over
 /// D-Bus to show it selected (GNOME's Files, Dolphin and the rest answer `org.freedesktop.FileManager1`), else its
 /// folder is opened.

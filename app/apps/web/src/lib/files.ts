@@ -4,7 +4,7 @@
 // a browser download there is a copy dropped somewhere unseen (Sphe, Nov 4).
 // From another device it's that device's own download.
 
-import { api } from "./api";
+import { api, request } from "./api";
 import { selected } from "./devices";
 import { copyText } from "./diagnostics";
 import { useEditor } from "./store";
@@ -36,6 +36,22 @@ export async function saveFile(name: string, blob: Blob): Promise<void> {
     useEditor.getState().toast(`Saved to Downloads as ${path.split("/").pop()}`, "info", { label: `Show in ${FILE_MANAGER}`, run: () => showInFinder(path) });
   } catch (error) {
     useEditor.getState().toastError(error, `save ${name}`);
+  }
+}
+
+/**
+ * What these channels are taught (every channel's: null), with their effects and Edit's code, as one zip in this Mac's
+ * Downloads for an agent outside Edit (server lessons_export.rs). It takes a minute or two, so it says it began.
+ */
+export async function exportLessons(channels: string[] | null, whose: string): Promise<void> {
+  const { toast, toastError } = useEditor.getState();
+  toast(`Exporting ${whose}'s lessons. It takes a minute or two.`);
+  try {
+    const made = await request<{ path: string; name: string; missing: string[] }>("POST", "/api/lessons/export", channels === null ? {} : { channels });
+    const without = made.missing.length === 0 ? "" : `, without ${made.missing.length} effect${made.missing.length === 1 ? "" : "s"} whose files are gone`;
+    toast(`Saved to Downloads as ${made.name}${without}`, "info", { label: `Show in ${FILE_MANAGER}`, run: () => showInFinder(made.path) });
+  } catch (error) {
+    toastError(error, `export ${whose}'s lessons`);
   }
 }
 

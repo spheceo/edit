@@ -98,6 +98,7 @@ pub mod languages;
 pub mod launcher;
 pub mod ledger;
 mod leftovers;
+mod lessons_export;
 pub mod library;
 pub mod library_tools;
 mod limited;

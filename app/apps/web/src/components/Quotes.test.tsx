@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { inlineQuote, quotedMessage } from "../lib/chatQuotes";
+import { inlineQuote, makeFrom, piecesOf, quotedMessage } from "../lib/chatQuotes";
 import { UserWords } from "./Quotes";
 
 describe("a sent message in the chat", () => {
@@ -22,6 +22,20 @@ describe("a sent message in the chat", () => {
     expect(html.endsWith("<span>punchier</span>")).toBe(true);
     // In a row of their own on top, the words under them.
     expect(html.startsWith('<span class="flex flex-wrap gap-1 mb-1.5">')).toBe(true);
+  });
+
+  it("shows a new thumbnail's guide whole, then what's asked of it", () => {
+    const guide = "A cop at the door.\n\nWords: “he abused me”\n\nNo logo.";
+    const message = makeFrom(guide, 2);
+    expect(piecesOf(message)).toEqual([
+      { kind: "quote", from: "the guide", text: 'A cop at the door.\n\nWords: “he abused me"\n\nNo logo.' },
+      { kind: "words", text: "Make it from the guide, with these reference pictures." },
+    ]);
+    const html = renderToStaticMarkup(<UserWords text={message} />);
+    expect(html).toContain("No logo.</q>");
+    expect(html).not.toContain("truncate");
+    expect(html.endsWith("<span>Make it from the guide, with these reference pictures.</span>")).toBe(true);
+    expect(makeFrom("", 1)).toBe("Make it from these reference pictures.");
   });
 
   it("shows a message with no quotes as it was written", () => {

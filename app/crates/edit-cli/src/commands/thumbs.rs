@@ -389,13 +389,31 @@ async fn make_thumb(client: &Client, given: &Flags, words: &[String]) -> Res<()>
     if !given.json {
         err(&format!("edit: made {id} ({title})"));
     }
-    // As the window's New asks it (thumbnails/new.tsx).
-    let asked = match (idea.is_empty(), pictures.is_empty()) {
-        (false, false) => "Make it from the guide, with these reference pictures.",
-        (false, true) => "Make it from the guide.",
-        _ => "Make it from these reference pictures.",
-    };
-    ask(client, given, &id, asked, &pictures).await
+    ask(
+        client,
+        given,
+        &id,
+        &make_from(&idea, !pictures.is_empty()),
+        &pictures,
+    )
+    .await
+}
+
+/// A new thumbnail's first message, as the window's New asks it (lib/chatQuotes.ts `makeFrom`): its guide quoted, then
+/// what's asked. A ” of the guide's own never closes the quote early.
+fn make_from(guide: &str, pictures: bool) -> String {
+    if guide.is_empty() {
+        return "Make it from these reference pictures.".to_owned();
+    }
+    format!(
+        "Quoted from the guide:\n“{}”\n\nMake it from the guide{}.",
+        guide.replace('”', "\""),
+        if pictures {
+            ", with these reference pictures"
+        } else {
+            ""
+        }
+    )
 }
 
 /// The first `units` UTF-16 units of `text` (a JS `slice(0, units)`), a half pair dropped.
@@ -970,6 +988,19 @@ async fn show_idea(client: &Client, given: &Flags, id: &str) -> Res<()> {
 mod tests {
     use super::*;
     use crate::table::chars;
+
+    #[test]
+    fn a_new_thumbnail_quotes_its_guide() {
+        assert_eq!(
+            make_from("A “calm” cop", true),
+            "Quoted from the guide:\n“A “calm\" cop”\n\nMake it from the guide, with these reference pictures."
+        );
+        assert!(make_from("A cop", false).ends_with("\n\nMake it from the guide."));
+        assert_eq!(
+            make_from("", true),
+            "Make it from these reference pictures."
+        );
+    }
 
     #[test]
     fn tables_fit_and_rows_resolve() {

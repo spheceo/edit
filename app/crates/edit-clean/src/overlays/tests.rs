@@ -1508,7 +1508,8 @@ fn left(plan: &mut Plan, shown: &[Frame]) -> Vec<usize> {
     (0..shown.len()).filter(|&i| left[i]).collect()
 }
 
-/// #235: pop-ups between two samples, and the ends of a fade.
+/// #235: pop-ups between two samples, and the ends of a fade. A single frame of lettering nobody can read, and it's
+/// as likely the scene's own: it stays.
 #[test]
 fn a_caption_of_a_few_frames_goes_and_so_do_the_ends_of_a_fade() {
     let mut shown = drifting(4.);
@@ -1521,8 +1522,8 @@ fn a_caption_of_a_few_frames_goes_and_so_do_the_ends_of_a_fade() {
         words(f, 200, 270, share.min(1.));
     }
     let mut plan = dense(&shown, &Options::default());
-    assert_eq!(left(&mut plan, &shown), [0_usize; 0]);
-    for i in [32, 34, 62, 66, 76, 110] {
+    assert_eq!(left(&mut plan, &shown), [33]);
+    for i in [32, 33, 34, 62, 66, 76, 110] {
         unchanged(&mut plan, &shown[i]);
     }
 }

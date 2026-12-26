@@ -5,9 +5,10 @@
 //! A bright row is only lettering burned in if it comes or goes while the
 //! picture around it stays: a sign, a window or a light leaves with the scene
 //! it's in. One that starts or ends on a cut, or beyond the window, needs its
-//! other end to show it, and off-centre lettering, which the samples leave
-//! alone, needs both. Two frames or less can't be read: on real footage they
-//! were a sleeve, a tree's edge or a wind chime, and taking them out blinks.
+//! other end to show it. Off-centre lettering, which the samples leave alone,
+//! is only said, for a guide to ask for: on eight pieces of real footage all
+//! nine such finds were a treetop, a sleeve or a wind chime. Two frames or
+//! less can't be read, and taking them out blinks.
 //! Lettering that slides out of its place moves with the scene, and one that
 //! comes back to it with nothing in between is a lamp, a camera's REC or a
 //! sign a car passed in front of.
@@ -360,7 +361,7 @@ impl Scan {
         let ends = [run.start, run.end];
         let alone = ends.iter().filter(|e| **e == End::Alone).count();
         let centred = (l + r).abs_diff(w) <= w / 6 && l <= w * 53 / 100 && r >= w * 47 / 100;
-        let own = t >= h / 4 && !ends.contains(&End::Slid) && alone >= if centred { 1 } else { 2 };
+        let own = t >= h / 4 && !ends.contains(&End::Slid) && centred && alone > 0;
         let middle = &run.samples[run.samples.len() / 2];
         // Its first frame can be half faded in.
         let cue = Cue::inside(middle, run.cue.rect, run.class, run.cue.strength, &[])

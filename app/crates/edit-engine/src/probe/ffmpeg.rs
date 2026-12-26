@@ -191,6 +191,24 @@ fn demuxer_line(line: &str) -> Option<&str> {
     .then_some(rest)
 }
 
+/// showinfo writes a frame's line in several goes, and FFmpeg's threads share
+/// the log: a packet logged in between lands on that line, with no prefix of
+/// its own.
+fn packet_run_on(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("[Parsed_showinfo")?;
+    rest.find("read_frame_internal ")
+        .and_then(|at| rest.get(at..))
+}
+
+#[test]
+fn a_packet_logged_inside_a_frames_line_is_still_read() {
+    let line = "[Parsed_showinfo_0 @ 0x1] n:   1 pts:    434 pts_time:0.434 iskey:1 type:I mean:[121 130 127] stdev:[read_frame_internal stream=0, pts=868, dts=868, size=1472, duration=33, flags=1";
+    assert!(worth_keeping(line));
+    let packet = packet_run_on(line).and_then(packet_line).unwrap();
+    assert_eq!(packet, (0, Some(868), Some(868), 33, 1, 1472));
+    assert!(packet_run_on("[Parsed_showinfo_0 @ 0x1] n:   1 pts:    434").is_none());
+}
+
 #[test]
 fn input_timings_survive_both_trace_formats() {
     for prefix in ["wav", "in#0/wav"] {
@@ -956,7 +974,7 @@ fn packets_logged(lines: &[String], info: &Info) -> Vec<Handed> {
             opened = true;
             continue;
         }
-        let Some(rest) = demuxer_line(line) else {
+        let Some(rest) = demuxer_line(line).or_else(|| packet_run_on(line)) else {
             continue;
         };
         let Some(packet) = packet_line(rest) else {

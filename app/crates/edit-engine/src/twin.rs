@@ -137,8 +137,10 @@ pub fn merge(keep: &Path, other: &Path, go_on: &dyn Fn() -> bool) -> Merged {
 /// A Mac's disk can't do that by itself: a twin of `keep` is compared with `other` and takes its place in one step.
 #[cfg(target_os = "macos")]
 pub fn merge(keep: &Path, other: &Path, go_on: &dyn Fn() -> bool) -> Merged {
+    use std::os::fd::AsRawFd;
+    use std::os::macos::fs::FileTimesExt;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let seen = |path: &Path| {
         let meta = std::fs::symlink_metadata(path).ok()?;
         (meta.is_file() && meta.nlink() == 1)
@@ -175,10 +177,25 @@ pub fn merge(keep: &Path, other: &Path, go_on: &dyn Fn() -> bool) -> Merged {
             }
             left = left.saturating_sub(a.len() as u64);
         }
-        std::fs::set_permissions(&aside, meta.permissions())?;
-        // A date can only be put on a file open for writing.
-        let dated = File::options().append(true).open(&aside)?;
-        dated.set_modified(meta.modified()?)?;
+        // A twin comes with everything of `keep`'s but its name: its tags, dates and permissions are `other`'s again.
+        // They can only be put on a file open for writing, which one kept read-only isn't until its last step here.
+        std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o600))?;
+        let made = File::options().append(true).open(&aside)?;
+        // SAFETY: both descriptors are open through the call, which takes no state.
+        let tagged = unsafe {
+            libc::fcopyfile(
+                two.as_raw_fd(),
+                made.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_XATTR | libc::COPYFILE_ACL,
+            )
+        };
+        if tagged != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let dates = std::fs::FileTimes::new().set_modified(meta.modified()?);
+        made.set_times(dates.set_created(meta.created()?))?;
+        made.set_permissions(meta.permissions())?;
         let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
         let (from, to) = (path(&aside)?, path(other)?);
         // SAFETY: both are NUL-ended paths that live through the call.
@@ -304,6 +321,48 @@ mod tests {
             std::fs::read_dir(&dir).unwrap().count(),
             3 + usize::from(can)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a Mac `other` is a new file afterwards: it keeps the tags, dates and permissions it had, and a read-only one
+    /// is merged too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_merged_file_keeps_its_own_tags_dates_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("edit-merge-tags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xattr = |args: &[&str], path: &Path| {
+            let out = std::process::Command::new("/usr/bin/xattr")
+                .args(args)
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (keep, other) = (dir.join("keep"), dir.join("other"));
+        for (path, tag) in [(&keep, "of-keep"), (&other, "of-other")] {
+            std::fs::write(path, vec![7; 100_000]).unwrap();
+            xattr(&["-w", &format!("com.example.{tag}"), tag], path);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let read_only = std::fs::Permissions::from_mode(0o440);
+        for path in [&keep, &other] {
+            std::fs::set_permissions(path, read_only.clone()).unwrap();
+        }
+        let before = std::fs::metadata(&other).unwrap();
+        assert_eq!(merge(&keep, &other, &|| true), Merged::Shared);
+        let after = std::fs::metadata(&other).unwrap();
+        assert_eq!(after.permissions(), before.permissions());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(after.created().unwrap(), before.created().unwrap());
+        let tags = xattr(&[], &other);
+        assert!(
+            tags.contains("com.example.of-other") && !tags.contains("of-keep"),
+            "{tags}"
+        );
+        assert!(xattr(&[], &keep).contains("com.example.of-keep"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

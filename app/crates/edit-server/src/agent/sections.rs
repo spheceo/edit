@@ -15,10 +15,15 @@
 //!   ends them with it.
 //!
 //! OpenCode's and Codex's agents have no sub-agents here, and build alone as before.
+//!
+//! Off (`OFFERED`) until edits built this way have been compared with ones built alone (TODO.md).
 
 use serde_json::{json, Value};
 
 use crate::claude::Options;
+
+/// Whether a turn's agent can hand sections out. While it's off, one agent builds the whole edit.
+pub const OFFERED: bool = false;
 
 /// Told to the agent that plans the edit, after its other instructions.
 const DIRECTOR: &str = include_str!("sections_director.txt");

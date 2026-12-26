@@ -1930,7 +1930,9 @@ window.seek = (t) => {{
         assert_eq!(near.len(), 120);
         let worst = near.iter().copied().fold(f64::INFINITY, f64::min);
         eprintln!("{name}: read and shot, the worst frame is {worst} dB apart");
-        assert!(worst > 48.0, "{name}: {worst} dB");
+        // A busy machine's encoder can give one of them up, which x264 then makes: 46.9 at the least. A wrong frame is
+        // under 25.
+        assert!(worst > 40.0, "{name}: {worst} dB");
     }
     let shot = |name: &str| {
         said().lines().any(|line| {

@@ -5,8 +5,10 @@
 //! A bright row is only lettering burned in if it comes or goes while the
 //! picture around it stays: a sign, a window or a light leaves with the scene
 //! it's in. One that starts or ends on a cut, or beyond the window, needs its
-//! other end to show it. Two frames or less need both, and off-centre
-//! lettering, which the samples leave alone, may have no end left in doubt.
+//! other end to show it. Off-centre lettering, which the samples leave alone,
+//! is only said, for a guide to ask for: on eight pieces of real footage all
+//! nine such finds were a treetop, a sleeve or a wind chime. Two frames or
+//! less can't be read, and taking them out blinks.
 //! Lettering that slides out of its place moves with the scene, and one that
 //! comes back to it with nothing in between is a lamp, a camera's REC or a
 //! sign a car passed in front of.
@@ -34,6 +36,8 @@ const FOLLOWED: usize = 16;
 const SAMPLES: usize = 8;
 /// The share of its strokes a line shows while it's on (`Cue::score`).
 const ON: usize = 69;
+/// Lines lower than this share of the picture's height aren't words to read.
+const SMALL: usize = 72;
 /// How much of a line still counts as there while it fades.
 const FAINT: f64 = 0.1;
 
@@ -357,13 +361,7 @@ impl Scan {
         let ends = [run.start, run.end];
         let alone = ends.iter().filter(|e| **e == End::Alone).count();
         let centred = (l + r).abs_diff(w) <= w / 6 && l <= w * 53 / 100 && r >= w * 47 / 100;
-        let proven = t >= h / 4
-            && !ends.contains(&End::Slid)
-            && match (run.count, centred) {
-                (0..=2, _) => alone == 2,
-                (_, true) => alone > 0,
-                (_, false) => alone > 0 && !ends.contains(&End::Unclear),
-            };
+        let own = t >= h / 4 && !ends.contains(&End::Slid) && centred && alone > 0;
         let middle = &run.samples[run.samples.len() / 2];
         // Its first frame can be half faded in.
         let cue = Cue::inside(middle, run.cue.rect, run.class, run.cue.strength, &[])
@@ -375,6 +373,9 @@ impl Scan {
         let Some(entry) = Entry::read(&run.samples, cue, None, &[], false) else {
             return;
         };
+        let (_, top, _, bottom) = entry.bounds();
+        let readable = run.count > 2 && (bottom - top) * SMALL >= h;
+        let proven = own && readable;
         let time = |frame: usize| (frame as f64 - 0.25) / self.fps;
         // Lifting a plate that isn't quite there yet would leave it bright.
         let span = if entry.see_through() {
@@ -386,7 +387,7 @@ impl Scan {
             entry: entry.solid([time(run.solid), time(run.solid + run.count)]),
             span,
             proven,
-            likely: !proven && alone > 0 && !ends.contains(&End::Slid),
+            likely: !proven && readable && alone > 0 && !ends.contains(&End::Slid),
             count: run.count,
         });
     }

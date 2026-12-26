@@ -4,7 +4,7 @@
 
 import { X } from "lucide-react";
 
-import { piecesOf, quoteLabel } from "../lib/chatQuotes";
+import { GUIDE, piecesOf, quoteLabel } from "../lib/chatQuotes";
 
 /** The chip's look, shared with the composer's own (built there as DOM, inside its editable box). */
 export const CHIP = "mx-0.5 inline-flex max-w-[min(11rem,100%)] items-center gap-1 rounded-md bg-[#5b8cff]/12 px-1.5 align-bottom text-[12.5px] leading-[19px] text-[#8fb0ff]";
@@ -30,7 +30,8 @@ export function QuoteChip({ from, text, onRemove }: { from: string; text: string
  * What was sent: its words, each quote a chip where it was put. Quotes before
  * any words sit together in a row on top, the words under them: chips one
  * after another ran into the words a line at a time (Sphe, Nov 12: "it looks
- * so weird").
+ * so weird"). A new thumbnail's guide is the message itself, so it's there to
+ * read, whole.
  */
 export function UserWords({ text }: { text: string }) {
   const pieces = piecesOf(text);
@@ -39,12 +40,15 @@ export function UserWords({ text }: { text: string }) {
   while (lead < pieces.length && (pieces[lead]!.kind === "quote" || pieces[lead]!.text.trim() === "")) lead++;
   const leading = pieces.slice(0, lead).filter((piece): piece is Extract<typeof piece, { kind: "quote" }> => piece.kind === "quote");
   const rest = pieces.slice(lead);
+  const guide = leading.find((piece) => piece.from === GUIDE);
+  const chips = leading.filter((piece) => piece !== guide);
   if (rest[0]?.kind === "words") rest[0] = { kind: "words", text: rest[0].text.replace(/^\s+/u, "") };
   return (
     <>
-      {leading.length > 0 && (
+      {guide && <q className={`block border-l-2 border-line pl-2.5 text-secondary ${rest.length > 0 ? "mb-2" : ""}`}>{guide.text}</q>}
+      {chips.length > 0 && (
         <span className={`flex flex-wrap gap-1 ${rest.length > 0 ? "mb-1.5" : ""}`}>
-          {leading.map((piece, index) => (
+          {chips.map((piece, index) => (
             <QuoteChip key={index} from={piece.from} text={piece.text} />
           ))}
         </span>

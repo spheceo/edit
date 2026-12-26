@@ -67,6 +67,17 @@ export function quotedMessage(quotes: readonly ChatQuote[], words: string): stri
   return [...blocks, words].filter((one) => one !== "").join("\n\n");
 }
 
+/** What a new thumbnail's first message quotes: its guide, shown whole in the chat (Quotes.tsx), never cut to a chip. */
+export const GUIDE = "the guide";
+
+/** A new thumbnail's first message: its guide quoted, then what's asked (Sphe, Dec 26: "we should quote the guide then say make from the guide"). The CLI's is the same (edit-cli commands/thumbs.rs). */
+export function makeFrom(guide: string, pictures: number): string {
+  if (guide === "") return "Make it from these reference pictures.";
+  // As inlineQuote's: a ” of its own never closes it early.
+  const quote = { id: 0, from: GUIDE, text: guide.replace(/”/gu, '"') };
+  return quotedMessage([quote], pictures > 0 ? "Make it from the guide, with these reference pictures." : "Make it from the guide.");
+}
+
 /** "narration 3" → "Narration 3", "the thumbnail guide" → "Thumbnail guide": the quote's label in the chat. */
 export function quoteLabel(from: string): string {
   const name = from.replace(/^the /u, "");

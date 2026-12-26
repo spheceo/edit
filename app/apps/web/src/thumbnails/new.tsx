@@ -14,6 +14,7 @@ import { useChannelChoice } from "../components/Channels";
 import { BOX, channelOf, NewShell, TextBox, TitleInput, useNewComputer } from "../components/NewWork";
 import { ProblemView } from "../components/ProblemView";
 import { cx } from "../components/ui";
+import { makeFrom } from "../lib/chatQuotes";
 import type { Machine } from "../lib/devices";
 import { ideasApi } from "../lib/ideas";
 
@@ -118,8 +119,7 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
       });
       // A guide or pictures given: Claude starts on them; only a title: the person's first word starts it.
       if (starts) {
-        const asked = guide.trim() !== "" && ids.length > 0 ? "Make it from the guide, with these reference pictures." : guide.trim() !== "" ? "Make it from the guide." : "Make it from these reference pictures.";
-        await thumbnailsApi.chat(id, asked, ids, undefined, machine);
+        await thumbnailsApi.chat(id, makeFrom(guided, ids.length), ids, undefined, machine);
       }
       setMade(null);
       onClose();

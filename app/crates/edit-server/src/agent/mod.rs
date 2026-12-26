@@ -2039,10 +2039,12 @@ async fn claude_turn(
     options.mcp_servers.insert("edit".to_owned(), server);
     // The channel's lessons and add-ons as they are now (each read at most once a while, and never waited on long).
     tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
-    sections::offer(
-        &mut options,
-        &instructions::agent_instructions(app, &live.project),
-    );
+    let instructions = instructions::agent_instructions(app, &live.project);
+    if sections::OFFERED {
+        sections::offer(&mut options, &instructions);
+    } else {
+        options.system_prompt = Some(instructions);
+    }
     options.include_partial_messages = true;
     // Compact at Claude Code's 400k window, and non-core MCP schemas deferred behind ToolSearch.
     options.set_env(

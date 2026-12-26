@@ -4575,13 +4575,37 @@
     "name": "draft_teaching"
   },
   {
-    "description": "Keep your teaching draft in the channel, word for word, through the same tools a kept lesson and a kept effect take (a teacher's): when the person says yes to one you asked about (names), or to teach what you've talked about (all of it, names left out). What's kept leaves the draft; what's refused (it contradicts what's taught, say) stays, with why.",
+    "description": "Keep your teaching draft in the channel, word for word, through the same tools a kept lesson and a kept effect take (a teacher's): when the person says yes to one you asked about (names), or to teach what you've talked about (all of it, names left out); or, without asking, one that draft_teaching says was asked for on other videos too (repeats). What's kept leaves the draft; what's refused (it contradicts what's taught, say) stays, with why.",
     "inputSchema": {
       "properties": {
         "names": {
           "description": "The draft's names to keep; leave it out for the whole draft",
           "items": {
             "type": "string"
+          },
+          "type": "array"
+        },
+        "repeats": {
+          "description": "Only these are kept: drafted lessons that are the same ask as one draft_teaching listed from other videos",
+          "items": {
+            "properties": {
+              "name": {
+                "description": "The drafted lesson's name",
+                "type": "string"
+              },
+              "videos": {
+                "description": "The ids of the other videos it was asked for on, as listed",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name",
+              "videos"
+            ],
+            "type": "object"
           },
           "type": "array"
         },

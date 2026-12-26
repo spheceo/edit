@@ -15,6 +15,7 @@ pub mod agent_library;
 pub mod app_icon;
 pub mod archive;
 pub mod ask_claude;
+pub mod asked_before;
 pub mod avatars;
 pub mod awake;
 pub mod bots;
@@ -296,6 +297,8 @@ pub struct App {
     /// Slice 6a-3: the small questions asked of Claude (a stand-in in tests), and pyannote's voices.
     pub asks: ask_claude::Asks,
     pub voicing: voices::Voicing,
+    /// What other videos asked for and nobody has made a lesson (asked_before.rs).
+    pub asked_before: asked_before::AskedBefore,
     /// Slice 8: ideas (the team's, kept in the cloud) and Claude's runs on them.
     pub ideas: ideas::Ideas,
     /// Slice 8: thumbnails (the team's, kept in the cloud), Claude's turns on them, OpenArt and the renderer.
@@ -366,6 +369,7 @@ impl App {
             agent: agent::Agents::open(&home),
             asks: ask_claude::Asks::default(),
             voicing: voices::Voicing::default(),
+            asked_before: asked_before::AskedBefore::default(),
             ideas: ideas::Ideas::default(),
             thumbnails: thumbnails::Thumbnails::default(),
             skills: skills::Skills::default(),

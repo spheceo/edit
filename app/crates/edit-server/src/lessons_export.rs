@@ -38,6 +38,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::agent_library as library;
+use crate::asked_before::{self, Asked};
 use crate::config::current_build;
 use crate::http::error::{bad, failed, ApiError, ApiResult};
 use crate::routes::blocking;
@@ -125,16 +126,6 @@ fn in_use(taught: &Value, field: &str) -> Vec<Value> {
         })
         .cloned()
         .collect()
-}
-
-/// Something asked for on one video and drafted as a lesson, never kept.
-struct Asked {
-    lane: String,
-    name: String,
-    text: String,
-    said: String,
-    video: String,
-    at: u64,
 }
 
 struct Channel {
@@ -416,70 +407,6 @@ The team's music and sound effect folders are on its Google Drive, not here: ask
     )
 }
 
-/// What's drafted on these channels' videos and never kept, by channel key, newest first.
-async fn asked_for(
-    app: &Arc<App>,
-    channels: &HashSet<String>,
-) -> ApiResult<HashMap<String, Vec<Asked>>> {
-    let listed = crate::cloud_projects::list(app).await;
-    if let Some(error) = listed.get("error").and_then(Value::as_str) {
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            format!("the projects couldn't be listed: {error}"),
-        ));
-    }
-    let there: HashSet<String> = app
-        .cloud
-        .list("edit/drafts/")
-        .await
-        .map_err(|error| failed(error.message()))?
-        .into_iter()
-        .map(|one| one.key)
-        .collect();
-    let videos: Vec<(String, String, String)> = listed
-        .get("projects")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            let id = text(row, "id").to_owned();
-            let channel = row.pointer("/summary/channel").and_then(Value::as_str)?;
-            let drafted = there.contains(&format!("edit/drafts/{id}.json"))
-                || crate::teaching::draft_path(app.store.home(), &id).is_file();
-            (channels.contains(channel) && drafted)
-                .then(|| (id, channel.to_owned(), text(row, "name").to_owned()))
-        })
-        .collect();
-    let read: Vec<(String, Vec<Asked>)> = stream::iter(videos)
-        .map(|(id, channel, video)| async move {
-            let draft = teaching_read::try_read_draft(app, &id).await?;
-            let asked = draft
-                .lessons
-                .into_iter()
-                .map(|one| Asked {
-                    lane: one.lane,
-                    name: one.name,
-                    text: one.text,
-                    said: one.said,
-                    video: video.clone(),
-                    at: one.at,
-                })
-                .collect();
-            Ok::<_, ApiError>((channel, asked))
-        })
-        .buffer_unordered(AT_ONCE)
-        .try_collect()
-        .await?;
-    let mut out: HashMap<String, Vec<Asked>> = HashMap::new();
-    for (channel, asked) in read {
-        out.entry(channel).or_default().extend(asked);
-    }
-    for all in out.values_mut() {
-        all.sort_by_key(|one| std::cmp::Reverse(one.at));
-    }
-    Ok(out)
-}
-
 /// Edit's code as GitHub has it: this build's tag, or `main` for a build that has none. Which it was.
 async fn fetch_code(base: &str, build: &str, to: &Path) -> Result<String, String> {
     let client = reqwest::Client::builder()
@@ -666,7 +593,7 @@ async fn export(app: &Arc<App>, keys: Option<Vec<String>>) -> ApiResult<Value> {
         .iter()
         .map(|one| text(&one.page, "key").to_owned())
         .collect();
-    let mut asked = asked_for(app, &wanted).await?;
+    let mut asked = asked_before::for_channels(app, &wanted).await?;
     for one in &mut channels {
         one.asked = asked.remove(text(&one.page, "key")).unwrap_or_default();
     }
@@ -782,12 +709,15 @@ mod tests {
             ],
             addons: vec!["Held B-roll".to_owned()],
             asked: vec![Asked {
+                project: "p9".to_owned(),
+                channel_only: false,
                 lane: "edit".to_owned(),
                 name: "riser".to_owned(),
                 text: "A riser before each cut-in.".to_owned(),
                 said: "add risers".to_owned(),
                 video: "Case 9".to_owned(),
                 at: 1_766_000_000_000,
+                against: None,
             }],
         }
     }

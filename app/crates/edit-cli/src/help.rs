@@ -108,6 +108,8 @@ USAGE
                           What the person told its agent, its review notes (and what was done for each)
                           and changes made outside its chat, against what its channel is taught:
                           missing, clashing, awaiting a decision (one model call)
+  edit lessons waiting    What was asked for on several videos and goes against a lesson: which holds is
+                          a person's to say (every channel's)
   edit lessons export [<channel> …] [-o <file.zip>]
                           What the channels are taught (every one's when none is named) as skills, with
                           their effects and Edit's code: one zip to hand to Claude Code or Codex, in

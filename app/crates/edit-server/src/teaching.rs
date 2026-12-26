@@ -9,7 +9,8 @@
 //!   taught and against the person's own words; a clash or a reach past their words keeps nothing until they settle
 //!   it. One note never rewrites a second lesson silently (`cross_lesson_rewrite_refusal`).
 //! - **The draft** (`<home>/projects/<id>.draft.json`): what might be taught, unseen, moved word for word by
-//!   teach_drafted.
+//!   teach_drafted. Clashes and scope are checked then, not as it's drafted. What comes back from other videos is kept
+//!   without asking (asked_before.rs).
 //! - **The queue** (`<home>/teaching-queue.json`): a lesson remembered while what's taught can't be read yet is kept
 //!   here and saved once it reads, with its id as the version's source so it's never saved twice.
 
@@ -106,7 +107,20 @@ pub fn keep_rule(word: &str, how: &str, asks: bool, grouped: bool) -> String {
     )
 }
 
-pub const DRAFT_RULE: &str = "YOUR TEACHING DRAFT: what could become this channel's teaching but isn't said to hold (a taste that sounds general, an effect or a sound they liked, a fix that might hold for every video, a thought or liking said in passing however general) goes into your draft as you work, quietly, with draft_teaching: each lesson in the words it will be kept in, with its lane; each effect by its folder. Every drafted lesson keeps the scope of the person's words exactly, never wider (the case intros are never the cases or all in-case subtitles). The person never sees it; you're shown it with each of their messages. Still ask at the end of your turn as above, and mark what you asked (asked). A yes: teach_drafted with its names. A no: drop it. Unanswered, it stays in the draft and isn't asked again. \"Teach everything we talked about\" (\"teach this\", \"keep all of that\") is their yes to the whole draft: teach_drafted, then name what was kept and what wasn't, and why. They can ask what's in it, or tell you to drop one. Only what they plainly tell you to keep is kept at once, as above, never drafted; a fix for this video only is neither.";
+pub const DRAFT_RULE: &str = "YOUR TEACHING DRAFT: what could become this channel's teaching but isn't said to hold (a taste that sounds general, an effect or a sound they liked, a fix that might hold for every video, a thought or liking said in passing however general) goes into your draft as you work, quietly, with draft_teaching: each lesson in the words it will be kept in, with its lane; each effect by its folder. Every drafted lesson keeps the scope of the person's words exactly, never wider (the case intros are never the cases or all in-case subtitles). The person never sees it; you're shown it with each of their messages. Still ask at the end of your turn as above, and mark what you asked (asked). A yes: teach_drafted with its names. A no: drop it. Unanswered, it stays in the draft and isn't asked again on this video. ASKED FOR ON OTHER VIDEOS TOO: draft_teaching answers with what the channel's other videos asked for and never kept. When one is really the same ask (not only some of the same words) and no lesson says it, that it came back is their yes: don't ask. Keep it at once with teach_drafted's repeats, and end your reply with a line for it, counting this video: \"You've asked for this on 3 videos, so I'll do it from now on: a riser into every cut-in.\" It's the only thing kept without their word, so never for what is this case's alone (its people, places, moments). A no to it: put it away (archive_in_library) and keep it to this video. Refused because it goes against what's taught: leave it, and say in that line which lesson it goes against and that you haven't changed it. \"Teach everything we talked about\" (\"teach this\", \"keep all of that\") is their yes to the whole draft: teach_drafted, then name what was kept and what wasn't, and why. They can ask what's in it, or tell you to drop one. Only what they plainly tell you to keep is kept at once, as above, never drafted. DRAFT EVERY NOTE ON HOW THINGS ARE DONE, before your reply, in every turn that has one, even one said as a fix for this video or that you only answer: where something sits, how it looks, sounds, moves or cuts, which music, how often (\"put the date on top of the map\", \"a riser before the cut-ins\", \"not this song\"). The draft is the only way the next video knows it was asked for here. Only what is this case's alone is neither drafted nor kept: a name, a typo, a wrong clip, one moment cut or moved.";
+
+/// How a refusal says a lesson goes against one that's taught (`refusal`, `scope_clash_refusal`).
+pub const CONTRADICTS: &str = "contradicts what's taught already:\n";
+
+/// The lines a refusal quotes as contradicted, without what it tells the agent to do about them.
+pub fn contradicted(refusal: &str) -> Option<String> {
+    let (_, after) = refusal.split_once(CONTRADICTS)?;
+    let lines: Vec<&str> = after
+        .lines()
+        .take_while(|line| line.starts_with("- "))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
 
 /// A lesson changed in place, as a diff: each change's `old` words, found exactly once, become its `new`, in order.
 /// The whole new text, and the words put in (what a clash is checked on).
@@ -411,7 +425,7 @@ pub struct Review {
     pub scope: Vec<Problem>,
 }
 
-const SYSTEM: &str = "A teacher is keeping a new lesson for a video team's AI editor, beside the lessons it has already. List each existing lesson line the new one contradicts: where doing both is impossible or they tell the editor opposite things about the same thing (e.g. \"white words in a black box, with speaker labels\" against \"all white, no box, no labels\"; \"music under the footage\" against \"no music under the footage\"). Not a contradiction: a lesson that adds to another, narrows it with a clear scope (\"only in the intro\", \"for this channel\"), or covers something else; a lesson about one part of the edit (the intro and its teasers, the outro, a title card, a 911 call, one effect) governs that part, so a general rule it departs from there is its exception, not a clash. Flag only what an editor couldn't follow both of in the same place. Read each line for its subject, the thing it governs, from the lesson it's in: two lines clash only when they govern the same thing. Lines that share words but not a subject never clash (a title card's level against a date title's; \"one song at a time, never two overlapping\" against a crossfade from one bed into the next, which is a change of song, not two playing on). When the new lesson changes words in one that's there, read the words it puts in as part of that lesson, about what it's about. Quote the clashing line exactly as the existing lesson has it, name that lesson, name the subject both govern in a few words, and say why in a few words. None: an empty list. SCOPE IS A HARD LIMIT: when the person's words are given, the lesson may rephrase them as a rule but may cover no more moments, footage, text, sections, cases or channels than they named. If they said \"the case intros\", the lesson governs the case intros alone — never the cases generally, in-case footage, all in-case subtitles, or the whole video; if they named one section, effect, speaker or moment, that limit must remain unmistakable in the lesson. Do not flag a lesson merely because the quote is terse or an attribution alone, and do not flag breadth the quote itself plainly asks for (all, every, always, throughout, the whole video). In scope_problems, list broader-than-reason when the new or changed lesson itself drops a narrowing qualifier or otherwise covers more than the quote; list override-beyond-reason when it rewrites, contradicts or overrules an existing lesson over a wider scope than the quote permits. A clearly narrow exception inside its own part is neither. For each scope problem, skill is the lesson the offending line is in (the new one's name or the existing lesson's), line quotes that lesson exactly, subject is what it governs, and why says in a few words how it passes the quote. None: an empty list.";
+const SYSTEM: &str = "A teacher is keeping a new lesson for a video team's AI editor, beside the lessons it has already. List each existing lesson line the new one contradicts: where doing both is impossible or they tell the editor opposite things about the same thing (e.g. \"white words in a black box, with speaker labels\" against \"all white, no box, no labels\"; \"music under the footage\" against \"no music under the footage\"). Not a contradiction: a lesson that adds to another, narrows it with a clear scope (\"only in the intro\", \"for this channel\"), or covers something else; a lesson about one part of the edit (the intro and its teasers, the outro, a title card, a 911 call, one effect) governs that part, so a general rule it departs from there is its exception, not a clash. Flag only what an editor couldn't follow both of in the same place. Read each line for its subject, the thing it governs, from the lesson it's in: two lines clash only when they govern the same thing. Lines that share words but not a subject never clash (a title card's level against a date title's; \"one song at a time, never two overlapping\" against a crossfade from one bed into the next, which is a change of song, not two playing on). When the new lesson changes words in one that's there, read the words it puts in as part of that lesson, about what it's about. Quote the clashing line exactly as the existing lesson has it, name that lesson, name the subject both govern in a few words, and say why in a few words. None: an empty list. SCOPE IS A HARD LIMIT: when the person's words are given, the lesson may rephrase them as a rule but may cover no more moments, footage, text, sections, cases or channels than they named. If they said \"the case intros\", the lesson governs the case intros alone — never the cases generally, in-case footage, all in-case subtitles, or the whole video; if they named one section, effect, speaker or moment, that limit must remain unmistakable in the lesson. When the words open with \"Asked for on N videos\" and quote each, asking again is their yes to it on every video of the channel: that breadth is theirs, and wherever one quote is wider than another the wider holds; a part, section or effect all of them name still limits it. Do not flag a lesson merely because the quote is terse or an attribution alone, and do not flag breadth the quote itself plainly asks for (all, every, always, throughout, the whole video). In scope_problems, list broader-than-reason when the new or changed lesson itself drops a narrowing qualifier or otherwise covers more than the quote; list override-beyond-reason when it rewrites, contradicts or overrules an existing lesson over a wider scope than the quote permits. A clearly narrow exception inside its own part is neither. For each scope problem, skill is the lesson the offending line is in (the new one's name or the existing lesson's), line quotes that lesson exactly, subject is what it governs, and why says in a few words how it passes the quote. None: an empty list.";
 
 fn schema() -> Value {
     let item = json!({
@@ -704,16 +718,10 @@ pub fn refusal(found: &[Problem], put_away: &str) -> String {
 }
 
 /// What the agent is told when a lesson reaches past the person's words.
-pub fn scope_refusal(found: &[Problem], drafted: bool) -> String {
+pub fn scope_refusal(found: &[Problem]) -> String {
     format!(
-        "Not {} yet: it reaches past the person's words:\n{}\nKeep the quote's limits exactly (if they said \"the case intros\", the lesson says the case intros — never the cases generally or all in-case subtitles). {}",
-        if drafted { "drafted" } else { "kept" },
-        scope_lines(found),
-        if drafted {
-            "Rewrite the draft inside those limits, or ask the person whether they mean the wider rule first."
-        } else {
-            "Show the person the exact wording before any wider rule or change to another lesson; only once they say yes to that wording, remember it again with settled (their yes). Otherwise rewrite it inside the quote."
-        }
+        "Not kept yet: it reaches past the person's words:\n{}\nKeep the quote's limits exactly (if they said \"the case intros\", the lesson says the case intros — never the cases generally or all in-case subtitles). Show the person the exact wording before any wider rule or change to another lesson; only once they say yes to that wording, remember it again with settled (their yes). Otherwise rewrite it inside the quote (a drafted one too: draft it again narrower, then keep it).",
+        scope_lines(found)
     )
 }
 
@@ -770,6 +778,9 @@ pub struct DraftLesson {
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<bool>,
+    /// Asked for again on another video and not kept: what's taught that it goes against (asked_before.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub against: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

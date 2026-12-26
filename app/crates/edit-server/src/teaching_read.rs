@@ -388,7 +388,14 @@ pub fn described(tool: &str, args: &Value) -> (String, String, Option<String>) {
             (all.join(", "), parts.join("; "), quote(said))
         }
         "teach_drafted" => {
-            let named = names(args.get("names"));
+            let mut named = names(args.get("names"));
+            let repeats = args
+                .get("repeats")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|one| text(one, "name"));
+            named.extend(repeats.map(str::to_owned));
             if named.is_empty() {
                 (
                     "the whole draft".to_owned(),

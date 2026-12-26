@@ -73,6 +73,8 @@ struct World {
     base: String,
     objects: BTreeMap<String, Vec<u8>>,
     downloads: Vec<String>,
+    /// The team's projects, as the cloud lists them.
+    projects: Vec<Value>,
     /// Each Convex call: its path and args.
     convex: Vec<(String, Value)>,
     library: BTreeMap<String, Kept>,
@@ -200,6 +202,7 @@ fn answer(world: &mut World, path: &str, args: &Value) -> Result<Value, String> 
             }
             Value::Null
         }
+        "edit:listProjects" => Value::Array(world.projects.clone()),
         other if other.contains(":list") => json!([]),
         _ => Value::Null,
     })
@@ -223,6 +226,16 @@ async fn r2(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let world = world.lock().unwrap();
+    if op == "list" {
+        let under = body["prefix"].as_str().unwrap();
+        let objects: Vec<Value> = world
+            .objects
+            .iter()
+            .filter(|(key, _)| key.starts_with(under))
+            .map(|(key, bytes)| json!({ "key": key, "size": bytes.len() }))
+            .collect();
+        return Json(json!({ "objects": objects }));
+    }
     let key = body["key"].as_str().unwrap();
     Json(match op.as_str() {
         "url" => json!({"url":format!("{}/objects/{key}",world.base)}),
@@ -845,6 +858,133 @@ async fn wait_knows_smoothing() {
 }
 
 // ── The library, teaching and the channel's places ──
+
+/// What's drafted on one video is answered with what's like it from the channel's others, never kept (Dec 26: the same
+/// asks came back on video after video).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draft_is_told_what_other_videos_asked_for() {
+    let home = Home::new();
+    let (base, world) = mock().await;
+    let client = open(&home, &base);
+    let _asked = claude(&client);
+    let id = client.new_project("Case 10").await;
+    client
+        .app
+        .store
+        .update(&id, "test", |project| {
+            project.channel = Some("case-files".to_owned());
+            Ok(())
+        })
+        .unwrap();
+    {
+        let mut world = world.lock().unwrap();
+        world.projects = vec![json!({
+            "projectId": "p2-2", "name": "Case 9", "rev": 1, "updatedAt": 1,
+            "summary": { "channel": "case-files", "style": "video" },
+        })];
+        let draft = json!({ "savedAt": 5, "effects": [], "lessons": [
+            { "name": "officer-captions", "lane": "edit", "text": "Every officer line has a caption.", "said": "we need captions on the officers", "at": 1_796_651_207_357_u64 },
+            { "name": "map-dates", "lane": "edit", "text": "The date sits over the map.", "said": "date on the map", "at": 1 },
+        ] });
+        world.objects.insert(
+            "edit/drafts/p2-2.json".to_owned(),
+            draft.to_string().into_bytes(),
+        );
+    }
+    edit_server::cloud_projects::start(&client.app);
+    let said = ok(
+        &client,
+        &id,
+        "draft_teaching",
+        json!({ "lessons": [
+            { "name": "captions", "lane": "edit", "text": "Caption every officer line.", "said": "caption the officers" },
+        ] }),
+    )
+    .await;
+    assert!(
+        said.contains("ASKED FOR ON OTHER VIDEOS")
+            && said.contains("\"Case 9\"")
+            && said.contains("we need captions on the officers")
+            && !said.contains("date on the map"),
+        "{said}"
+    );
+    assert!(said.contains("p2-2 \"Case 9\""), "{said}");
+
+    // Kept as a repeat for both videos' words, without the rest of the draft.
+    ok(
+        &client,
+        &id,
+        "draft_teaching",
+        json!({ "lessons": [
+            { "name": "outro-length", "lane": "edit", "text": "The outro is short.", "said": "short outro" },
+        ] }),
+    )
+    .await;
+    let said = ok(
+        &client,
+        &id,
+        "teach_drafted",
+        json!({ "repeats": [{ "name": "captions", "videos": ["p2-2"] }] }),
+    )
+    .await;
+    assert!(said.contains("Remembered as captions"), "{said}");
+    {
+        let world = world.lock().unwrap();
+        let kept = &world.library["skill:@case-files--edit/captions"].versions[0];
+        let reason = kept["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("Asked for on 2 videos: ")
+                && reason.contains("caption the officers")
+                && reason.contains("we need captions on the officers"),
+            "{reason}"
+        );
+        assert!(!world
+            .library
+            .contains_key("skill:@case-files--edit/outro-length"));
+    }
+
+    // One nobody else asked for isn't a repeat, and one that would replace a lesson waits, with why.
+    let said = ok(
+        &client,
+        &id,
+        "teach_drafted",
+        json!({ "repeats": [{ "name": "outro-length", "videos": ["p2-2"] }] }),
+    )
+    .await;
+    assert!(
+        said.contains("Nothing was kept") && said.contains("asked for nothing like it"),
+        "{said}"
+    );
+    ok(
+        &client,
+        &id,
+        "draft_teaching",
+        json!({ "lessons": [
+            { "name": "captions", "lane": "edit", "text": "No officer line has a caption.", "said": "no captions on officers" },
+        ] }),
+    )
+    .await;
+    let said = ok(
+        &client,
+        &id,
+        "teach_drafted",
+        json!({ "repeats": [{ "name": "captions", "videos": ["p2-2"] }] }),
+    )
+    .await;
+    assert!(said.contains("nothing is changed"), "{said}");
+    let draft = std::fs::read_to_string(
+        home.path()
+            .join("projects")
+            .join(format!("{id}.draft.json")),
+    )
+    .unwrap();
+    assert!(
+        draft.contains("is taught already, and says: Caption every officer line."),
+        "{draft}"
+    );
+    let answer = client.get("/api/host/lessons/waiting").await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_channel_keeps_its_lessons_drafts_and_add_ons() {

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent_library::{self as library, Item, Version};
+use crate::asked_before;
 use crate::effect_tools::{settings, text, Answer, Call, Content};
 use crate::effects::{self, fonts};
 use crate::lanes;
@@ -2109,7 +2110,7 @@ pub async fn remember_edit_lesson(
         }
     }
     if !scope.is_empty() {
-        return Err(teaching::scope_refusal(&scope, false));
+        return Err(teaching::scope_refusal(&scope));
     }
     if let Some(found) = clashes.as_ref().filter(|found| !found.is_empty()) {
         return Err(teaching::refusal(found, &put_away));
@@ -2238,7 +2239,14 @@ pub async fn draft_teaching(call: Call) -> Answer {
         }
     };
     let mut done: Vec<String> = Vec::new();
+    let mut drafted: Vec<DraftLesson> = Vec::new();
     place_here(app, project).await;
+    // Read behind the drafting.
+    let before = args
+        .get("lessons")
+        .and_then(Value::as_array)
+        .filter(|all| !all.is_empty())
+        .map(|_| asked_before::begin(app, &channel));
     let now_ms = crate::files::now_ms();
     for given in list(args.get("lessons"), "lessons")? {
         let name = library_name(given.get("name"), "a lesson's name")?;
@@ -2296,13 +2304,8 @@ pub async fn draft_teaching(call: Call) -> Answer {
             ));
             continue;
         }
-        let scope = teaching::review(app, &name, &lesson_text, &taught, None, Some(&quoted))
-            .await
-            .map(|found| found.scope)
-            .unwrap_or_default();
-        if !scope.is_empty() {
-            return Err(format!("{name}: {}", teaching::scope_refusal(&scope, true)));
-        }
+        // How far it reaches is checked when it's kept, not here: refused drafts lost 38 of the team's asks in a month,
+        // so nobody knew the next video had asked for the same (Dec 26).
         let lesson = DraftLesson {
             name: name.clone(),
             lane: lane.clone(),
@@ -2312,7 +2315,9 @@ pub async fn draft_teaching(call: Call) -> Answer {
             note,
             for_: for_of(given.get("for"))?,
             asked: None,
+            against: None,
         };
+        drafted.push(lesson.clone());
         let at = now
             .lessons
             .iter()
@@ -2419,8 +2424,12 @@ pub async fn draft_teaching(call: Call) -> Answer {
     teaching::save_draft(app, project, &now)?;
     let lessons = now.lessons.len();
     let effects_held = now.effects.len();
+    let before = match before {
+        Some(reading) => asked_before::note(reading, project, &channel, &drafted).await,
+        None => String::new(),
+    };
     Ok(text(format!(
-        "{}. The draft holds {lessons} lesson{} and {effects_held} effect{}, unseen by the person.",
+        "{}. The draft holds {lessons} lesson{} and {effects_held} effect{}, unseen by the person.{before}",
         if done.is_empty() {
             "marked as asked".to_owned()
         } else {
@@ -2444,6 +2453,12 @@ fn text_of(content: &[Content]) -> String {
         .to_owned()
 }
 
+#[derive(serde::Deserialize)]
+struct Repeat {
+    name: String,
+    videos: Vec<String>,
+}
+
 pub async fn teach_drafted(call: Call) -> Answer {
     let (app, project, args) = (&call.app, call.project.clone(), call.args.clone());
     project_of(app, &project)?;
@@ -2456,7 +2471,16 @@ pub async fn teach_drafted(call: Call) -> Answer {
         .ok_or("This project isn't a channel's, so nothing is drafted or kept from it.")?;
     let home = app.store.home().to_path_buf();
     let now = teaching::read_draft(&home, &project);
-    let wanted: Option<HashSet<String>> = match args.get("names") {
+    // Asked for on other videos too: each lesson's name, and those videos (asked_before.rs).
+    let repeats: HashMap<String, Vec<String>> = match args.get("repeats") {
+        None | Some(Value::Null) => HashMap::new(),
+        given => serde_json::from_value::<Vec<Repeat>>(given.cloned().unwrap_or_default())
+            .map_err(|_| "repeats is a list of {name, videos}: a drafted lesson, and the ids of the other videos it was asked for on")?
+            .into_iter()
+            .map(|one| (one.name, one.videos))
+            .collect(),
+    };
+    let mut wanted: Option<HashSet<String>> = match args.get("names") {
         None | Some(Value::Null) => None,
         Some(Value::Array(all)) if all.iter().all(Value::is_string) => Some(
             all.iter()
@@ -2470,6 +2494,18 @@ pub async fn teach_drafted(call: Call) -> Answer {
             )
         }
     };
+    if !repeats.is_empty() {
+        if let Some(missing) = repeats
+            .keys()
+            .find(|name| !now.lessons.iter().any(|one| one.name == **name))
+        {
+            return Err(format!("repeats: there's no lesson {missing} in the draft"));
+        }
+        // Only what's named is kept: repeats never take the rest of the draft with them.
+        wanted
+            .get_or_insert_default()
+            .extend(repeats.keys().cloned());
+    }
     if let Some(wanted) = &wanted {
         for name in wanted {
             if !now.lessons.iter().any(|one| one.name == *name)
@@ -2486,6 +2522,7 @@ pub async fn teach_drafted(call: Call) -> Answer {
     let mut kept: Vec<String> = Vec::new();
     let mut left: Vec<String> = Vec::new();
     let mut kept_lessons: Vec<DraftLesson> = Vec::new();
+    let mut against: HashMap<String, String> = HashMap::new();
     let mut kept_effects: Vec<DraftEffect> = Vec::new();
     for one in now.lessons.iter().filter(|one| chosen(&one.name)) {
         if taught_in(app, &channel, &one.lane)
@@ -2496,7 +2533,33 @@ pub async fn teach_drafted(call: Call) -> Answer {
             kept_lessons.push(one.clone());
             continue;
         }
-        let mut given = json!({ "skill": one.name, "text": one.text, "reason": one.said });
+        let mut reason = one.said.clone();
+        if let Some(videos) = repeats.get(&one.name) {
+            // Nobody said yes to this one, so it never replaces what's taught.
+            if let Some(there) = taught_in(app, &channel, &one.lane)
+                .iter()
+                .find(|there| there.name == one.name)
+            {
+                let why = format!(
+                    "- {} is taught already, and says: {}",
+                    there.name, there.text
+                );
+                left.push(format!(
+                    "{}: a lesson of that name is there, so nothing is changed. Say so in its line, and ask nothing:\n{why}",
+                    one.name
+                ));
+                against.insert(one.name.clone(), why);
+                continue;
+            }
+            match asked_before::said_on(app, &project, &channel, one, videos).await {
+                Ok(said) => reason = said,
+                Err(error) => {
+                    left.push(format!("{}: {error}", one.name));
+                    continue;
+                }
+            }
+        }
+        let mut given = json!({ "skill": one.name, "text": one.text, "reason": reason });
         if let Some(fields) = given.as_object_mut() {
             if let Some(note) = &one.note {
                 fields.insert("note".into(), json!(note));
@@ -2517,7 +2580,22 @@ pub async fn teach_drafted(call: Call) -> Answer {
                 kept.push(said);
                 kept_lessons.push(one.clone());
             }
-            Err(error) => left.push(format!("{}: {error}", one.name)),
+            Err(error) => {
+                let clash = repeats
+                    .contains_key(&one.name)
+                    .then(|| teaching::contradicted(&error))
+                    .flatten();
+                match clash {
+                    Some(clash) => {
+                        left.push(format!(
+                            "{}: it goes against what's taught, so it isn't kept and nothing is changed. Say so in its line, naming the lesson, and ask nothing:\n{clash}",
+                            one.name
+                        ));
+                        against.insert(one.name.clone(), clash);
+                    }
+                    None => left.push(format!("{}: {error}", one.name)),
+                }
+            }
         }
     }
     for one in now.effects.iter().filter(|one| chosen(&one.name)) {
@@ -2559,6 +2637,11 @@ pub async fn teach_drafted(call: Call) -> Answer {
             .iter()
             .any(|gone| gone.name == one.name && gone.lane == one.lane && gone.text == one.text)
     });
+    for one in &mut after.lessons {
+        if let Some(why) = against.remove(&one.name) {
+            one.against = Some(why);
+        }
+    }
     after.effects.retain(|one| {
         !kept_effects
             .iter()

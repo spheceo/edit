@@ -6,6 +6,7 @@
 //!   lessons <channel|project> [<name>]
 //!   lessons check <project> [--since 7d] | lessons check --channel <name|key> | lessons check <channel>
 //!   lessons add "<lesson>" --channel <name|key> [--name <slug>] [--note "…"] [--reason "…"] [--for group|channel]
+//!   lessons waiting
 //!   lessons export [<channel> …] [-o <file.zip>]
 //!   channels
 //!   channel <name|key> [--open]
@@ -35,6 +36,7 @@ const LESSONS_USAGE: &str = "usage: edit lessons <channel|project> [<name>] [--j
        edit lessons check <project> [--since 7d] [--json]
        edit lessons check --channel <name|key> [--json]
        edit lessons add \"<lesson>\" --channel <name|key> [--name <slug>] [--note \"…\"] [--reason \"…\"] [--for group|channel] [--json]
+       edit lessons waiting [--json]
        edit lessons export [<channel> …] [-o <file.zip>] [--json]";
 const CHANNELS_USAGE: &str = "usage: edit channels [--json]";
 const CHANNEL_USAGE: &str = "usage: edit channel <name|key> [--open] [--json]
@@ -93,6 +95,10 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             Some("add") => {
                 given.check(&["channel", "name", "note", "reason", "for"], LESSONS_USAGE)?;
                 add_lesson(client, &given).await
+            }
+            Some("waiting") => {
+                given.check(&[], LESSONS_USAGE)?;
+                waiting(client, &given).await
             }
             Some("export") => {
                 given.check(&["o", "out"], LESSONS_USAGE)?;
@@ -998,6 +1004,38 @@ const EXPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(1800);
 
 /// `edit lessons export [<channel> …] [-o <file.zip>]`: what the channels are taught (every one's when none is named),
 /// their effects and Edit's code as one zip for an agent outside Edit, in Downloads or where `-o` says.
+/// What was asked for on several videos and goes against a lesson, so somebody has to say which holds.
+async fn waiting(client: &Client, given: &Flags) -> Res<()> {
+    let answer = client.api("GET", "/api/host/lessons/waiting", None).await?;
+    print(given, &answer, || waiting_text(&answer));
+    Ok(())
+}
+
+fn waiting_text(answer: &J) -> String {
+    let lines: Vec<String> = answer
+        .get("waiting")
+        .arr()
+        .iter()
+        .map(|one| {
+            format!(
+                "{}: {} [{}], asked for again on \"{}\" ({})\n  {}\n  They said: \"{}\"\n  Against:\n  {}",
+                one.get("channel").text(),
+                one.get("name").text(),
+                one.get("lane").text(),
+                one.get("video").text(),
+                one.get("project").text(),
+                one.get("text").text(),
+                one.get("said").text(),
+                one.get("against").text().replace('\n', "\n  ")
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        return "Nothing waits: no ask that came back goes against a lesson.".to_owned();
+    }
+    lines.join("\n\n")
+}
+
 async fn export(client: &Client, given: &Flags) -> Res<()> {
     let to = given.get("o").or_else(|| given.get("out"));
     if to.is_some() && client.remote() {

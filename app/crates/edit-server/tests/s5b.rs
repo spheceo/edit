@@ -4033,8 +4033,9 @@ async fn a_cloud_file_comes_down_in_pieces_and_carries_on() {
         mock.world.lock().unwrap().ranges.clone()
     };
     assert_eq!(fetched().await.len(), 6);
-    // The first three answers cut off halfway, of whichever pieces they are: each goes on from what came of it (all but
-    // the last 256 KiB sent at most, which can go with the connection), not from its start.
+    // The first three answers cut off halfway, of whichever pieces they are: each goes on from what came of it, not from
+    // its start. What the server hadn't sent yet goes with the connection: hyper holds up to 408 KiB
+    // and one more of its chunks.
     mock.world.lock().unwrap().broken = 3;
     let asked = fetched().await;
     assert_eq!(asked.len(), 9, "{asked:?}");
@@ -4047,7 +4048,7 @@ async fn a_cloud_file_comes_down_in_pieces_and_carries_on() {
         );
         if let Some(before) = pieces.insert(end, start) {
             let half = before + (end - before) / 2;
-            assert!(start <= half && start + (256 << 10) > half, "{asked:?}");
+            assert!(start <= half && start + MIB > half, "{asked:?}");
         }
     }
     assert_eq!(pieces.len(), 6, "{asked:?}");

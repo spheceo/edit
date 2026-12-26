@@ -6168,6 +6168,27 @@ mod tests {
         output.stdout
     }
 
+    /// How far apart two pictures' values are at most, of 255. A Mac has more than one way to turn a video's colours
+    /// into RGB, which round differently (Dec 25: 1 apart, on GitHub's virtual one), and picks between them itself.
+    fn most_apart(one: &[u8], other: &[u8]) -> u8 {
+        assert_eq!(one.len(), other.len());
+        let apart = one.iter().zip(other).map(|(a, b)| a.abs_diff(*b));
+        apart.max().unwrap_or(0)
+    }
+
+    /// `one` and `other` are the same video: byte for byte, or on a Mac, where the footage may be read a shade apart
+    /// (`most_apart`), the same pictures.
+    fn same_video(one: &Path, other: &Path) {
+        let said = format!("{} and {}", one.display(), other.display());
+        let same = std::fs::read(one).unwrap() == std::fs::read(other).unwrap();
+        if same || !cfg!(target_os = "macos") {
+            assert!(same, "{said} aren't the same file");
+            return;
+        }
+        let apart = most_apart(&decode_video(one), &decode_video(other));
+        assert!(apart <= 4, "{said} are {apart} apart");
+    }
+
     fn decode_sound(path: &Path) -> Vec<f32> {
         let output = crate::util::ffmpeg_command()
             .args(["-v", "error", "-i"])
@@ -7542,7 +7563,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Chunks drawn several at once (`crate::lanes`) are the files one at a time makes, byte for byte: nobody's export
+    /// Chunks drawn several at once (`crate::lanes`) are the files one at a time makes (`same_video`): nobody's export
     /// looks different for it, and one that's part made carries on with either. When the lanes fail (a card that
     /// refuses one more encoder) what's left is drawn one at a time, and Stop ends them all.
     #[test]
@@ -7582,13 +7603,14 @@ mod tests {
                 "{told:?}"
             );
             files
-                .iter()
-                .map(|file| std::fs::read(file).unwrap())
-                .collect::<Vec<_>>()
         };
         let alone = made(1);
         assert_eq!(alone.len(), list.len());
-        assert!(alone == made(3), "three at once made other files");
+        let at_once = made(3);
+        assert_eq!(at_once.len(), list.len());
+        for (alone, at_once) in alone.iter().zip(&at_once) {
+            same_video(alone, at_once);
+        }
 
         let chunks: Vec<ChunkFile> = list
             .iter()
@@ -7638,7 +7660,7 @@ mod tests {
         };
         draw(true, &AtomicBool::new(false)).unwrap();
         for (chunk, alone) in chunks.iter().zip(&alone) {
-            assert!(std::fs::read(&chunk.2).unwrap() == *alone);
+            same_video(&chunk.2, alone);
             std::fs::remove_file(&chunk.2).unwrap();
         }
         assert_eq!(
@@ -8224,7 +8246,7 @@ mod tests {
     /// The same with NTSC's 30000/1001 and a GOP longer than a cell (CCTV,
     /// screen recordings): a cell begins on the frame grid, ⌊30·n·fps⌋, well
     /// past the keyframe before it, and every frame read from the excerpt is
-    /// the very picture read from the original.
+    /// the very picture read from the original (`most_apart`).
     #[test]
     fn excerpts_of_long_gops_at_ntsc_rates_read_as_the_original() {
         let dir = temp_dir("excerpt-ntsc");
@@ -8286,7 +8308,14 @@ mod tests {
         for n in [899_i64, 900, 901, 950, 1100, 1180] {
             let time = n as f64 / fps;
             let want = here.frame_at(time).unwrap().to_vec();
-            assert_eq!(there.frame_at(time).unwrap(), &want[..], "frame {n}");
+            let apart = most_apart(there.frame_at(time).unwrap(), &want);
+            assert!(
+                apart <= u8::from(cfg!(target_os = "macos")),
+                "frame {n}: {apart}"
+            );
+            // The next frame is nowhere near as close.
+            let next = here.frame_at((n + 1) as f64 / fps).unwrap();
+            assert!(most_apart(next, &want) > 50, "frame {n}");
         }
         #[cfg(target_os = "macos")]
         assert!(there

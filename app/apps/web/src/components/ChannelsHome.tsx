@@ -49,6 +49,7 @@ import { Loader } from "./Logo";
 import { Button, ConfirmDialog, cx, IconButton, Select, spring, Switch } from "./ui";
 import { STYLES } from "../lib/types";
 import { ChannelWatermark } from "./ChannelWatermark";
+import { exportLessons, onThisMac } from "../lib/files";
 import { navigate } from "../lib/route";
 import { VoicePicker } from "./VoicePicker";
 
@@ -115,6 +116,22 @@ export function ChannelsTitle() {
   );
 }
 
+/** A page's quieter actions, behind "…": Export lessons (for the channels it shows, all of them on the table) first. */
+function More({ channels, whose, items = [] }: { channels: string[] | null; whose: string; items?: MenuItem[] }) {
+  const own: MenuItem[] = onThisMac() ? [{ label: channels === null ? "Export all lessons" : "Export lessons", onSelect: () => void exportLessons(channels, whose) }] : [];
+  if (own.length + items.length === 0) return null;
+  return (
+    <button
+      title="More"
+      aria-label="More"
+      onClick={(event) => toggleMenu(event.currentTarget, [...own, ...items], { width: 160 })}
+      className="flex size-[34px] items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-fg data-[menu-open]:bg-active data-[menu-open]:text-fg"
+    >
+      <Ellipsis size={16} />
+    </button>
+  );
+}
+
 /** The header's buttons: Add channel over the table; a page's own on a page (a teacher's, but Open on YouTube). */
 export function ChannelsActions() {
   const teacher = useChannels((state) => state.teacher);
@@ -122,9 +139,12 @@ export function ChannelsActions() {
   const { channel, group } = useOpen();
   if (open === null)
     return teacher ? (
-      <Button variant="primary" onClick={() => dialog("add")}>
-        <Plus size={15} strokeWidth={2.2} /> Add channel
-      </Button>
+      <>
+        <More channels={null} whose="every channel" />
+        <Button variant="primary" onClick={() => dialog("add")}>
+          <Plus size={15} strokeWidth={2.2} /> Add channel
+        </Button>
+      </>
     ) : null;
   if (channel !== null)
     return (
@@ -149,6 +169,7 @@ export function ChannelsActions() {
             Open on YouTube <ExternalLink size={13} className="text-muted" />
           </a>
         )}
+        {teacher && <More channels={[channel.key]} whose={channel.title} />}
       </>
     );
   if (group === null || !teacher) return null;
@@ -157,14 +178,7 @@ export function ChannelsActions() {
       <Button variant="subtle" onClick={() => dialog("add-to-group")}>
         <Plus size={14} /> Add a channel
       </Button>
-      <button
-        title="More"
-        aria-label="More"
-        onClick={(event) => toggleMenu(event.currentTarget, [{ label: "Ungroup…", onSelect: () => dialog("ungroup") }], { width: 160 })}
-        className="flex size-[34px] items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-fg data-[menu-open]:bg-active data-[menu-open]:text-fg"
-      >
-        <Ellipsis size={16} />
-      </button>
+      <More channels={group.members.map((one) => one.key)} whose={groupTitle(group.group, group.members)} items={[{ label: "Ungroup…", onSelect: () => dialog("ungroup") }]} />
     </>
   );
 }

@@ -108,6 +108,10 @@ USAGE
                           What the person told its agent, its review notes (and what was done for each)
                           and changes made outside its chat, against what its channel is taught:
                           missing, clashing, awaiting a decision (one model call)
+  edit lessons export [<channel> …] [-o <file.zip>]
+                          What the channels are taught (every one's when none is named) as skills, with
+                          their effects and Edit's code: one zip to hand to Claude Code or Codex, in
+                          Downloads unless -o says where (a teacher's)
   edit remember <project> <name> "<lesson>" --reason "<their words>" [--dry-run]
   edit remember <project> <name> --old "<words>" --new "<words>" --reason "…" [--dry-run]
                           Teach its channel's edit style a lesson, or change one's words (--for channel:

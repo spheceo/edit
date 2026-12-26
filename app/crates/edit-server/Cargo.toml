@@ -61,6 +61,8 @@ png = "0.18"
 # rustls already has); shipped logs are gzipped; the team's live line is a websocket over reqwest's connection.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 flate2 = "1"
+# The lessons export (src/lessons_export.rs): written, and GitHub's copy of the code read into it.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 brotli = "9"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 tokio-tungstenite = "0.29"

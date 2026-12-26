@@ -107,7 +107,7 @@ describe("New thumbnail", () => {
     expect(change).toHaveBeenCalledWith("t1", { title: "Cop's worst day", brief: "The officer at the door" }, null);
     expect(postFile).toHaveBeenCalledTimes(3);
     expect(postFile.mock.calls[2]![1].name).toBe("b.png");
-    expect(chat).toHaveBeenCalledWith("t1", "Make it from the guide, with these reference pictures.", ["i1", "i2"], undefined, null);
+    expect(chat).toHaveBeenCalledWith("t1", "Quoted from the guide:\n“The officer at the door”\n\nMake it from the guide, with these reference pictures.", ["i1", "i2"], undefined, null);
     expect(navigate).toHaveBeenCalledWith("/thumbnails/t1");
     expect(closed).toBe(1);
   });

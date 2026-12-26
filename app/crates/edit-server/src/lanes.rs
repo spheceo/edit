@@ -844,7 +844,7 @@ pub async fn remember(app: &Arc<App>, place: &Place, args: &Value) -> Result<Str
     let clashing = clashes.as_deref().filter(|found| !found.is_empty());
     match (scope.is_empty(), clashing) {
         (false, Some(found)) => return Err(teaching::scope_clash_refusal(&scope, found, "forget")),
-        (false, None) => return Err(teaching::scope_refusal(&scope, false)),
+        (false, None) => return Err(teaching::scope_refusal(&scope)),
         (true, Some(found)) => return Err(teaching::refusal(found, "forget")),
         (true, None) => {}
     }

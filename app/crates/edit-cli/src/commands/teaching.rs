@@ -6,6 +6,7 @@
 //!   lessons <channel|project> [<name>]
 //!   lessons check <project> [--since 7d] | lessons check --channel <name|key> | lessons check <channel>
 //!   lessons add "<lesson>" --channel <name|key> [--name <slug>] [--note "…"] [--reason "…"] [--for group|channel]
+//!   lessons export [<channel> …] [-o <file.zip>]
 //!   channels
 //!   channel <name|key> [--open]
 //!   channel <name|key> watermark <file> | preview | clear | --opacity … (its look)
@@ -33,7 +34,8 @@ const CHAT_USAGE: &str =
 const LESSONS_USAGE: &str = "usage: edit lessons <channel|project> [<name>] [--json]
        edit lessons check <project> [--since 7d] [--json]
        edit lessons check --channel <name|key> [--json]
-       edit lessons add \"<lesson>\" --channel <name|key> [--name <slug>] [--note \"…\"] [--reason \"…\"] [--for group|channel] [--json]";
+       edit lessons add \"<lesson>\" --channel <name|key> [--name <slug>] [--note \"…\"] [--reason \"…\"] [--for group|channel] [--json]
+       edit lessons export [<channel> …] [-o <file.zip>] [--json]";
 const CHANNELS_USAGE: &str = "usage: edit channels [--json]";
 const CHANNEL_USAGE: &str = "usage: edit channel <name|key> [--open] [--json]
        edit channel <name|key> watermark <file> [--opacity 0.02..1] [--size 0.03..0.5] [--speed 0..0.5] [--still|--moving] [--reset-look] [--preview] [--project <id>] [--at <time>] [-o <file>] [--open] [--json]
@@ -91,6 +93,10 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             Some("add") => {
                 given.check(&["channel", "name", "note", "reason", "for"], LESSONS_USAGE)?;
                 add_lesson(client, &given).await
+            }
+            Some("export") => {
+                given.check(&["o", "out"], LESSONS_USAGE)?;
+                export(client, &given).await
             }
             _ => {
                 given.check(&[], LESSONS_USAGE)?;
@@ -984,6 +990,72 @@ async fn add_lesson(client: &Client, given: &Flags) -> Res<()> {
         )
         .await?;
     print(given, &answer, || answer.get("said").cell());
+    Ok(())
+}
+
+/// The longest an export may take: every channel's effects, and Edit's code, are downloaded for it.
+const EXPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// `edit lessons export [<channel> …] [-o <file.zip>]`: what the channels are taught (every one's when none is named),
+/// their effects and Edit's code as one zip for an agent outside Edit, in Downloads or where `-o` says.
+async fn export(client: &Client, given: &Flags) -> Res<()> {
+    let to = given.get("o").or_else(|| given.get("out"));
+    if to.is_some() && client.remote() {
+        return Err(Fail::new(
+            "-o is for the Edit on this computer: another one's export stays in its own Downloads",
+        ));
+    }
+    let named = given.rest.get(1..).unwrap_or(&[]);
+    let mut body = obj! {};
+    if !named.is_empty() {
+        let list = channels(client).await?;
+        let mut keys = Vec::new();
+        for name in named {
+            let Some(channel) = one_channel(name, &list)? else {
+                return Err(Fail::new(format!("no channel matches \"{name}\"")));
+            };
+            keys.push(J::from(channel.get("key").text()));
+        }
+        body.set("channels", J::Arr(keys));
+    }
+    if !given.json {
+        err("edit: putting the lessons, effects and code together (a minute or two)…");
+    }
+    let mut answer = client
+        .api_wait("POST", "/api/lessons/export", Some(&body), EXPORT_WAIT)
+        .await?;
+    if let Some(to) = to {
+        let from = PathBuf::from(answer.get("path").text());
+        let to = std::path::absolute(&to).map_err(|error| Fail::new(format!("{to}: {error}")))?;
+        // Another disk's can't be renamed across.
+        if std::fs::rename(&from, &to).is_err() {
+            std::fs::copy(&from, &to)
+                .map_err(|error| Fail::new(format!("{}: {error}", to.display())))?;
+            let _ = std::fs::remove_file(&from);
+        }
+        answer.set("path", J::from(to.to_string_lossy().into_owned()));
+    }
+    print(given, &answer, || {
+        let count = |key: &str| answer.get(key).cell();
+        let missing: Vec<&str> = answer.get("missing").arr().iter().map(J::text).collect();
+        let without = if missing.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nLeft out, their files gone from the cloud: {}",
+                missing.join(", ")
+            )
+        };
+        format!(
+            "{}\n{} MB: {} lessons, {} effects and sounds, {} asks never kept, and Edit's code ({}). Unzip it and open Claude Code or Codex in the folder.{without}",
+            answer.get("path").text(),
+            to_fixed(answer.get("bytes").num().unwrap_or(0.0) / 1e6, 0),
+            count("lessons"),
+            count("effects"),
+            count("asked"),
+            answer.get("code").text(),
+        )
+    });
     Ok(())
 }
 

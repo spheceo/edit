@@ -126,7 +126,7 @@ fn cut(text: &str, most: usize) -> String {
 }
 
 /// "2026-12-15 10:04" (UTC), as the chat dates a message.
-fn day(ms: u64) -> String {
+pub(crate) fn day(ms: u64) -> String {
     crate::diag::stamp(ms)
         .chars()
         .take(16)
@@ -708,6 +708,14 @@ pub async fn read_chat(
 
 /// A project's teaching draft, the newer of this machine's and the cloud's (empty: none).
 async fn read_draft_now(app: &Arc<App>, id: &str) -> Draft {
+    match try_read_draft(app, id).await {
+        Ok(draft) => draft,
+        Err(_) => read_draft(app.store.home(), id),
+    }
+}
+
+/// The same, or why the cloud's copy couldn't be read when there's none here.
+pub(crate) async fn try_read_draft(app: &Arc<App>, id: &str) -> ApiResult<Draft> {
     let local = crate::teaching::draft_path(app.store.home(), id);
     let saved_at = |text: &str| {
         serde_json::from_str::<Value>(text)
@@ -715,13 +723,13 @@ async fn read_draft_now(app: &Arc<App>, id: &str) -> Draft {
             .and_then(|value| value.get("savedAt").and_then(Value::as_f64))
             .unwrap_or(0.0)
     };
-    match newer(app, &local, &format!("edit/drafts/{id}.json"), saved_at, id).await {
-        Ok(Some((_, "here"))) | Ok(None) | Err(_) => read_draft(app.store.home(), id),
-        Ok(Some((text, _))) => {
+    match newer(app, &local, &format!("edit/drafts/{id}.json"), saved_at, id).await? {
+        Some((_, "here")) | None => Ok(read_draft(app.store.home(), id)),
+        Some((text, _)) => {
             let dir = app.store.cache_dir().join("reads");
             let _ = std::fs::create_dir_all(dir.join("projects"));
             let _ = std::fs::write(dir.join("projects").join(format!("{id}.draft.json")), text);
-            read_draft(&dir, id)
+            Ok(read_draft(&dir, id))
         }
     }
 }
@@ -1751,7 +1759,7 @@ async fn lessons_route(
 }
 
 /// A JSON body read loosely: none, `null` or one that isn't JSON is no fields.
-async fn loose(request: Request) -> Value {
+pub(crate) async fn loose(request: Request) -> Value {
     let bytes = axum::body::to_bytes(request.into_body(), crate::http::body::BODY_LIMIT)
         .await
         .unwrap_or_default();

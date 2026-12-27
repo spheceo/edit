@@ -7,6 +7,7 @@
 //! Nightlies load the signed UI once (package.rs). Stable releases embed it (build.rs). Both serve
 //! from memory unless given a folder (`--web`, tests). Source builds use the checkout's apps/web/dist.
 
+use crate::http::uri::decode_segment as percent_decode;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -186,30 +187,6 @@ pub async fn fallback(State(app): State<Arc<App>>, request: Request) -> Response
         }
     }
     response
-}
-
-fn percent_decode(path: &str) -> String {
-    let bytes = path.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        let hex = (byte == b'%')
-            .then(|| bytes.get(at + 1..at + 3))
-            .flatten()
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match hex {
-            Some(value) => {
-                out.push(value);
-                at += 3;
-            }
-            None => {
-                out.push(byte);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]

@@ -41,6 +41,7 @@ mod reader;
 pub(crate) use proxy_reads::{block_cache_key, is_footage_proxy, repair_proxy};
 pub(crate) mod recover;
 
+pub use crate::http::uri::component as encode_component;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -360,19 +361,6 @@ pub fn original_key(hex: &str, name: &str) -> String {
 /// This machine's copy of `key`.
 pub fn local_path(cache: &Path, key: &str) -> PathBuf {
     cloud_local_path(cache, key)
-}
-
-/// `encodeURIComponent`.
-pub fn encode_component(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// This server's loopback address of `key` (cloud_playback.ts `playbackPath`).

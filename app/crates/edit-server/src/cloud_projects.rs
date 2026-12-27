@@ -26,6 +26,7 @@
 //! An agent turn or a script's import running here keeps the lock (`working_here`); a turn stops when someone else
 //! takes over (agent.rs). Preparing, queued and running effects keep a held lock through placement.
 
+use crate::http::uri::decode_segment as percent_decode;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1801,29 +1802,6 @@ pub fn export_keys(text: &str) -> std::collections::BTreeSet<String> {
         }
     }
     out
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes.get(at).copied().unwrap_or(0);
-        if byte == b'%' {
-            let hex = bytes
-                .get(at + 1..at + 3)
-                .and_then(|pair| std::str::from_utf8(pair).ok())
-                .and_then(|pair| u8::from_str_radix(pair, 16).ok());
-            if let Some(value) = hex {
-                out.push(value);
-                at += 3;
-                continue;
-            }
-        }
-        out.push(byte);
-        at += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ── The loop ──

@@ -22,6 +22,7 @@
 //!   POST /api/channels/{key}/watermark/preview the same with a picture's bytes, before it's uploaded
 //!   POST /api/channels/{key}/watermark         a picture's bytes → {channel}: uploaded as its watermark
 
+use crate::http::uri::query_value as encode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -591,18 +592,6 @@ pub(crate) async fn drive_get(app: &App, url: &str, timeout: Duration) -> Result
         return Err(drive_error(answer.status, &answer.text()));
     }
     Ok(answer.body)
-}
-
-fn encode(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// The folder's pictures, by name; looked up again after five minutes.

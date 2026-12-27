@@ -303,17 +303,7 @@ fn display(value: f64) -> String {
 
 /// A place for the map search's query: unreserved bytes as they are, spaces as +, the rest %XX.
 pub fn urlencode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-            out.push(char::from(byte));
-        } else if byte == b' ' {
-            out.push('+');
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
+    crate::http::uri::query_value(text).replace("%20", "+")
 }
 
 async fn relay_json(app: &App, route: &str) -> Result<Value, String> {

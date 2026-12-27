@@ -28,9 +28,9 @@
 //!   GET    /api/seen                    {on, seen};   POST {key, at?} → {ok}
 //!   GET    /api/later                   {entries};    POST {key, done | back}
 
+use crate::http::uri::component as url_encode;
 use std::sync::Arc;
 
-use axum::body::to_bytes;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -42,7 +42,7 @@ use crate::channel_marks::{self, PreviewAsk};
 use crate::channels::{
     self, archived_of, key_of, mutation, need_cloud, need_teacher, query, title_of,
 };
-use crate::http::body::Body;
+use crate::http::body::{bounded, Body};
 use crate::http::error::{bad, failed, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::routes::blocking;
@@ -757,26 +757,15 @@ async fn watermark_picture(
         .into_response())
 }
 
-/// A request's bytes, at most `limit` (413 past it).
-async fn bytes_of(request: Request, limit: usize) -> ApiResult<Vec<u8>> {
-    to_bytes(request.into_body(), limit)
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(|_| {
-            ApiError::plain(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Failed to buffer the request body: length limit exceeded",
-            )
-        })
-}
-
 async fn upload_watermark(
     State(app): State<Arc<App>>,
     Path(key): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
     need_teacher(&app)?;
-    let bytes = bytes_of(request, channel_marks::UPLOAD_LIMIT).await?;
+    let bytes = bounded(request, channel_marks::UPLOAD_LIMIT)
+        .await?
+        .to_vec();
     let channel = channel_marks::upload_watermark(&app, &key, bytes).await?;
     Ok(ok(json!({ "channel": channel })))
 }
@@ -853,19 +842,6 @@ fn preview_response(preview: channel_marks::Preview) -> Response {
     response
 }
 
-/// `encodeURIComponent`.
-fn url_encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
 async fn preview_saved(
     State(app): State<Arc<App>>,
     Path(key): Path<String>,
@@ -885,7 +861,9 @@ async fn preview_given(
     request: Request,
 ) -> ApiResult<Response> {
     let channel = channels::read(&app, &key).await?;
-    let bytes = bytes_of(request, channel_marks::UPLOAD_LIMIT).await?;
+    let bytes = bounded(request, channel_marks::UPLOAD_LIMIT)
+        .await?
+        .to_vec();
     let ask = PreviewAsk {
         bytes: Some(bytes),
         ..preview_ask(raw.as_deref())?

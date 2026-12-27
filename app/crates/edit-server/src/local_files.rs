@@ -10,12 +10,12 @@
 //!
 //! Exports copied to a folder (`/api/exports/copy`, routes/exports.rs) are remembered here too, so they can be shown.
 
+use crate::http::uri::component as uri_part;
 use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -24,8 +24,9 @@ use serde_json::json;
 
 use crate::export_capacity::THIS_MACHINE;
 use crate::files::user_home;
+use crate::http::body::bounded;
 use crate::http::body::Body;
-use crate::http::error::{bad, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, not_found, ApiResult};
 use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::App;
@@ -169,41 +170,12 @@ pub async fn reveal(path: &FilePath) -> Result<(), String> {
     Err("couldn't open a file browser on this machine".to_owned())
 }
 
-/// `encodeURIComponent` for one part of a path.
-fn uri_part(part: &str) -> String {
-    let mut out = String::new();
-    for byte in part.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
 async fn save(RawQuery(query): RawQuery, request: Request) -> ApiResult<Response> {
     let name = query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_default();
     if name.trim().is_empty() {
         return Err(bad("name is required"));
     }
-    let too_big = || {
-        ApiError::plain(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Failed to buffer the request body: length limit exceeded",
-        )
-    };
-    let declared = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > SAVE_LIMIT) {
-        return Err(too_big());
-    }
-    let bytes = axum::body::to_bytes(request.into_body(), SAVE_LIMIT)
-        .await
-        .map_err(|_| too_big())?;
+    let bytes = bounded(request, SAVE_LIMIT).await?;
     let path = blocking(move || save_to_downloads(&name, &bytes))
         .await?
         .map_err(|error| bad(error.to_string()))?;

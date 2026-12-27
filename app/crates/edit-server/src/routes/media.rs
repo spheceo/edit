@@ -15,7 +15,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -25,7 +24,7 @@ use edit_core::{Media, MediaKind};
 use serde_json::{json, Value};
 
 use crate::files::is_file;
-use crate::http::body::{bad_shape, kind_of, Body, BODY_LIMIT};
+use crate::http::body::{bad_shape, json_bytes, kind_of, Body};
 use crate::http::error::{bad, bad_query, failed, not_found, ApiError, ApiResult};
 use crate::http::files::serve_file;
 use crate::http::host::query_param;
@@ -46,49 +45,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/projects/{id}/footage/ready", get(footage_ready))
         .route("/api/library", get(library_list))
         .route("/api/projects/{id}/library", post(library_import))
-}
-
-/// A JSON body's bytes, read as http/router.ts `readJson` reads them: 415 without a JSON content type, 413 past the
-/// limit, 400 when it doesn't parse.
-pub(crate) async fn json_bytes(request: Request) -> ApiResult<Bytes> {
-    let kind = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let mime = kind.split(';').next().unwrap_or("").trim().to_lowercase();
-    if !(mime == "application/json"
-        || (mime.starts_with("application/") && mime.ends_with("+json")))
-    {
-        return Err(ApiError::plain(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Expected request with `Content-Type: application/json`",
-        ));
-    }
-    let too_big = || {
-        ApiError::plain(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Failed to buffer the request body: length limit exceeded",
-        )
-    };
-    let declared = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > BODY_LIMIT) {
-        return Err(too_big());
-    }
-    let bytes = axum::body::to_bytes(request.into_body(), BODY_LIMIT)
-        .await
-        .map_err(|_| too_big())?;
-    if let Err(error) = serde_json::from_slice::<Value>(&bytes) {
-        return Err(ApiError::plain(
-            StatusCode::BAD_REQUEST,
-            format!("Failed to parse the request body as JSON: {error}"),
-        ));
-    }
-    Ok(bytes)
 }
 
 fn json_text(status: StatusCode, value: &Value) -> Response {

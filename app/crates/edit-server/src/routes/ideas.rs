@@ -32,6 +32,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
+use crate::http::body::{bounded, read_json};
 use crate::http::error::{bad, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::ideas::policy::{
@@ -75,7 +76,6 @@ const NO_IDEAS: &str =
 const NOT_THEIR_IDEA: &str =
     "This idea isn't available to your account: ask an admin at accounts.spheceo.com.";
 const PICTURE_LIMIT: usize = 16 * 1024 * 1024;
-const JSON_LIMIT: usize = 2 * 1024 * 1024;
 
 fn guard(app: &App) -> ApiResult<()> {
     if may_ideas(app.store.signed.granted().as_deref()) {
@@ -137,40 +137,6 @@ fn workspace_in(given: Option<&Value>) -> ApiResult<String> {
         Some(Value::String(text)) => Err(bad(format!("There are no {text} ideas."))),
         Some(_) => Err(bad("There are no such ideas.")),
     }
-}
-
-/// A JSON body, as readJson reads it.
-pub(crate) async fn read_json(request: Request) -> ApiResult<Value> {
-    let kind = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let mime = kind.split(';').next().unwrap_or("").trim().to_lowercase();
-    if !(mime == "application/json"
-        || (mime.starts_with("application/") && mime.ends_with("+json")))
-    {
-        return Err(ApiError::plain(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Expected request with `Content-Type: application/json`",
-        ));
-    }
-    let bytes = axum::body::to_bytes(request.into_body(), JSON_LIMIT)
-        .await
-        .map_err(|_| too_big())?;
-    serde_json::from_slice(&bytes).map_err(|error| {
-        ApiError::plain(
-            StatusCode::BAD_REQUEST,
-            format!("Failed to parse the request body as JSON: {error}"),
-        )
-    })
-}
-
-fn too_big() -> ApiError {
-    ApiError::plain(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "Failed to buffer the request body: length limit exceeded",
-    )
 }
 
 fn string_of<'a>(body: &'a Value, field: &str) -> Option<&'a str> {
@@ -1611,19 +1577,9 @@ async fn upload(
 }
 
 async fn picture_bytes(request: Request) -> ApiResult<(HeaderMap, Vec<u8>)> {
-    let (parts, body) = request.into_parts();
-    let declared = parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > PICTURE_LIMIT) {
-        return Err(too_big());
-    }
-    let bytes = axum::body::to_bytes(body, PICTURE_LIMIT)
-        .await
-        .map_err(|_| too_big())?;
-    Ok((parts.headers, bytes.to_vec()))
+    let headers = request.headers().clone();
+    let bytes = bounded(request, PICTURE_LIMIT).await?;
+    Ok((headers, bytes.to_vec()))
 }
 
 async fn add_image(

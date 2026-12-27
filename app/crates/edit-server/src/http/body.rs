@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use axum::body::Body as AxumBody;
+use axum::body::Bytes;
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, StatusCode};
 use serde_json::value::RawValue;
@@ -66,11 +66,76 @@ pub fn kind_of(value: &Value) -> String {
     }
 }
 
+fn too_big() -> ApiError {
+    ApiError::plain(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "Failed to buffer the request body: length limit exceeded",
+    )
+}
+
+/// Enforce the supplied limit for both declared lengths and streamed bodies.
+/// The route owns its file size policy.
+pub(crate) async fn bounded(request: Request, limit: usize) -> ApiResult<Bytes> {
+    let length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    if length.is_some_and(|n| n > limit) {
+        return Err(too_big());
+    }
+    axum::body::to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|_| too_big())
+}
+
+pub(crate) fn require_json(headers: &HeaderMap) -> ApiResult<()> {
+    let kind = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let mime = kind.split(';').next().unwrap_or("").trim().to_lowercase();
+    if mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json")) {
+        return Ok(());
+    }
+    Err(ApiError::plain(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "Expected request with `Content-Type: application/json`",
+    ))
+}
+
+pub(crate) fn parse_json(bytes: &[u8]) -> ApiResult<Value> {
+    if bytes.len() > BODY_LIMIT {
+        return Err(too_big());
+    }
+    serde_json::from_slice(bytes).map_err(|error| {
+        ApiError::plain(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to parse the request body as JSON: {error}"),
+        )
+    })
+}
+
+async fn json_payload(request: Request) -> ApiResult<Bytes> {
+    require_json(request.headers())?;
+    bounded(request, BODY_LIMIT).await
+}
+
+pub(crate) async fn read_json(request: Request) -> ApiResult<Value> {
+    parse_json(&json_payload(request).await?)
+}
+
+/// For second-pass typed deserialization that needs the original number text.
+pub(crate) async fn json_bytes(request: Request) -> ApiResult<Bytes> {
+    let bytes = json_payload(request).await?;
+    parse_json(&bytes)?;
+    Ok(bytes)
+}
+
 impl Body {
     /// The request's body as a JSON object.
     pub async fn read(request: Request) -> ApiResult<Self> {
-        let (parts, body) = request.into_parts();
-        Self::from_parts(&parts.headers, body).await
+        Self::parse(&json_payload(request).await?)
     }
 
     /// `Option<Json<T>>`: no content type is no body (the defaults); one is read as `Json`.
@@ -81,39 +146,6 @@ impl Body {
             });
         }
         Self::read(request).await
-    }
-
-    async fn from_parts(headers: &HeaderMap, body: AxumBody) -> ApiResult<Self> {
-        let kind = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        let mime = kind.split(';').next().unwrap_or("").trim().to_lowercase();
-        if !(mime == "application/json"
-            || (mime.starts_with("application/") && mime.ends_with("+json")))
-        {
-            return Err(ApiError::plain(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Expected request with `Content-Type: application/json`",
-            ));
-        }
-        let declared = headers
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok());
-        let too_big = || {
-            ApiError::plain(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Failed to buffer the request body: length limit exceeded",
-            )
-        };
-        if declared.is_some_and(|length| length > BODY_LIMIT) {
-            return Err(too_big());
-        }
-        let bytes = axum::body::to_bytes(body, BODY_LIMIT)
-            .await
-            .map_err(|_| too_big())?;
-        Self::parse(&bytes)
     }
 
     /// A body's bytes as a JSON object.
@@ -235,6 +267,43 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn all_readers_agree_on_media_type_size_and_malformed_json() {
+        let body = |text: &'static str| {
+            Request::builder()
+                .header(
+                    header::CONTENT_TYPE,
+                    "Application/vnd.edit+Json; charset=utf-8",
+                )
+                .body(axum::body::Body::from(text))
+                .unwrap()
+        };
+        assert_eq!(json_bytes(body("-0")).await.unwrap(), "-0");
+        assert_eq!(read_json(body("true")).await.unwrap(), Value::Bool(true));
+        assert_eq!(
+            read_json(body("{")).await.unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        let missing = Request::new(axum::body::Body::empty());
+        assert_eq!(
+            read_json(missing).await.unwrap_err().status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(bounded(body("123"), 3).await.unwrap(), "123");
+        assert_eq!(
+            bounded(body("1234"), 3).await.unwrap_err().status,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let mut declared = body("1");
+        declared
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, "4".parse().unwrap());
+        assert_eq!(
+            bounded(declared, 3).await.unwrap_err().status,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
 
     #[test]
     fn fields_are_refused_as_serde_words_them() {

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -408,31 +408,9 @@ pub async fn handle(
 
 /// A JSON body as `readJson` reads it: 415 without a JSON content type, 400 when it doesn't parse.
 pub fn read_json(headers: &HeaderMap, body: &[u8]) -> Result<Value, Box<Response>> {
-    let kind = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let mime = kind.split(';').next().unwrap_or("").trim().to_lowercase();
-    if !(mime == "application/json"
-        || (mime.starts_with("application/") && mime.ends_with("+json")))
-    {
-        return Err(Box::new(plain(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Expected request with `Content-Type: application/json`",
-        )));
-    }
-    if body.len() > crate::http::body::BODY_LIMIT {
-        return Err(Box::new(plain(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Failed to buffer the request body: length limit exceeded",
-        )));
-    }
-    serde_json::from_slice(body).map_err(|error| {
-        Box::new(plain(
-            StatusCode::BAD_REQUEST,
-            format!("Failed to parse the request body as JSON: {error}"),
-        ))
-    })
+    crate::http::body::require_json(headers)
+        .and_then(|()| crate::http::body::parse_json(body))
+        .map_err(|error| Box::new(error.into_response()))
 }
 
 fn error(id: &Value, code: i64, message: impl Into<String>) -> Value {

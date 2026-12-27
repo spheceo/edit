@@ -2,6 +2,7 @@
 //! model by name and id, whether it was paid, the file by a name a person can read, how much of it, and what came
 //! back. `grep '\[hearing\]'` is every word Edit got.
 
+use crate::http::uri::decode_segment as percent_decode;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -104,27 +105,6 @@ pub fn known_as(keys_or_paths: &[String], name: &str) {
     for one in keys_or_paths {
         names.insert(without_place(one), name.to_owned());
     }
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&here) = bytes.get(at) {
-        if here == b'%' {
-            if let Some(byte) = text
-                .get(at + 1..at + 3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            {
-                out.push(byte);
-                at += 3;
-                continue;
-            }
-        }
-        out.push(here);
-        at += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Seconds as a clock: "21:38", "1:02:03".

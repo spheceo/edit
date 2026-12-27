@@ -40,6 +40,7 @@
 //! wait keeps the request in jobs.json until the rendered timeline replaces it. `begin` itself refuses an edit with a graphic
 //! never rendered (`undrawn`), so none goes out with a clear picture in its place whoever starts it.
 
+pub use crate::http::uri::component as encode;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -4044,19 +4045,6 @@ pub fn exports_of(app: &App, id: &str) -> Vec<Value> {
             row
         })
         .collect()
-}
-
-/// `encodeURIComponent`.
-pub fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]

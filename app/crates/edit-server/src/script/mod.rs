@@ -66,6 +66,7 @@ pub mod versions;
 pub mod window;
 pub mod work;
 
+pub use crate::http::uri::query_value as encode;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -427,19 +428,6 @@ fn thousands(value: u64) -> String {
             out.push(',');
         }
         out.push(char);
-    }
-    out
-}
-
-/// `value` as a URL's query value.
-pub fn encode(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
     }
     out
 }

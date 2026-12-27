@@ -10,6 +10,7 @@
 //!
 //! The development home can also use its own Google sign-in (google.rs).
 
+pub use crate::http::uri::query_value as encode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -312,19 +313,6 @@ pub fn clean_note(given: &str) -> Option<String> {
     }
     let joined = parts.join(", ");
     (!joined.is_empty()).then_some(joined)
-}
-
-/// URL-encodes a query value (every byte but unreserved ones as %XX).
-pub fn encode(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// A file name as a library folder takes it.

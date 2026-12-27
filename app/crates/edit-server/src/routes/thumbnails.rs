@@ -37,11 +37,11 @@ use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
+use crate::http::body::{bounded, read_json};
 use crate::http::error::{bad, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::ideas::types::short_id;
 use crate::ideas::{by, may_idea, may_ideas, workspaces_of};
-use crate::routes::ideas::read_json;
 use crate::team_docs::{now, Failure};
 use crate::thumbnails::design::{
     add_comment, edit_comment, same_design, switch_version, take_final,
@@ -621,24 +621,7 @@ async fn picture_body(request: Request) -> ApiResult<(Vec<u8>, String, &'static 
         "image/webp" => "webp",
         _ => return Err(bad("Add a JPEG, PNG or WebP picture.")),
     };
-    let too_big = || {
-        ApiError::plain(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Failed to buffer the request body: length limit exceeded",
-        )
-    };
-    let declared = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > PICTURE_LIMIT) {
-        return Err(too_big());
-    }
-    let bytes = axum::body::to_bytes(request.into_body(), PICTURE_LIMIT)
-        .await
-        .map_err(|_| too_big())?
-        .to_vec();
+    let bytes = bounded(request, PICTURE_LIMIT).await?.to_vec();
     Ok((bytes, kind, extension))
 }
 

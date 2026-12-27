@@ -5,6 +5,7 @@
 //! `GET /api/projects/{id}/native-sources` → `{cache, sources, sounds, excerpts, of, coming}`. Streamed sources in use are
 //! fetched in playhead order. The window asks again as their whole copies land.
 
+use crate::http::uri::component as encode;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -15,18 +16,6 @@ use crate::files::is_file;
 use crate::http::host::PLAYBACK_ROUTE;
 use crate::media::cloud_local_path;
 use crate::App;
-
-fn encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
 
 fn present(path: &Path) -> bool {
     crate::drives::metadata_blocking(path).is_ok_and(|m| m.is_file() && m.len() > 0)

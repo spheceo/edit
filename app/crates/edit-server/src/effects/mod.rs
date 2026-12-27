@@ -49,6 +49,8 @@ pub mod serve;
 pub(crate) mod versions;
 pub mod watch;
 
+pub use crate::http::uri::component as encode_uri_component;
+pub use crate::http::uri::decode_segment;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
@@ -1046,42 +1048,6 @@ pub fn first_lines(error: &str) -> String {
         (true, Some(second)) => format!("{first} {second}"),
         _ => first.to_owned(),
     }
-}
-
-/// JavaScript's `encodeURIComponent`.
-pub fn encode_uri_component(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
-/// Percent-decoding of one path segment (an invalid escape kept as it is).
-pub fn decode_segment(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        if byte == b'%' {
-            let hex = bytes
-                .get(at + 1..at + 3)
-                .and_then(|hex| std::str::from_utf8(hex).ok())
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-            if let Some(value) = hex {
-                out.push(value);
-                at += 3;
-                continue;
-            }
-        }
-        out.push(byte);
-        at += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A folder of the cache's for one piece of work, gone with it.

@@ -18,6 +18,7 @@
 //!
 //! Everything still ends up in the cloud: what's here is a copy that can be ahead of it, never one kept only here.
 
+use crate::http::uri::decode_segment as decode;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -1391,38 +1392,7 @@ fn files(dir: &Path) -> Vec<String> {
 
 /// A document's file: its id as `encodeURIComponent` writes it.
 fn file_name(id: &str) -> String {
-    let mut out = String::new();
-    for byte in id.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out.push_str(".json");
-    out
-}
-
-fn decode(name: &str) -> String {
-    let bytes = name.as_bytes();
-    let mut out = Vec::new();
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        if byte == b'%' {
-            if let Some(code) = bytes
-                .get(at + 1..at + 3)
-                .and_then(|hex| std::str::from_utf8(hex).ok())
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            {
-                out.push(code);
-                at += 3;
-                continue;
-            }
-        }
-        out.push(byte);
-        at += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    format!("{}.json", crate::http::uri::component(id))
 }
 
 pub fn row_id(row: &Value) -> Option<&str> {

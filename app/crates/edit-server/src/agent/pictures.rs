@@ -5,6 +5,7 @@
 //! placed is shown named (`unavailable:`). And the pictures a person attaches to a message, given to the model as
 //! JPEGs this side of its size limit.
 
+use crate::http::uri::component as encode_component;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -132,19 +133,6 @@ fn decode(text: &str) -> String {
         at += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
-}
-
-/// `text` percent-encoded as encodeURIComponent does.
-fn encode_component(text: &str) -> String {
-    text.bytes()
-        .map(|byte| {
-            if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-                char::from(byte).to_string()
-            } else {
-                format!("%{byte:02X}")
-            }
-        })
-        .collect()
 }
 
 /// The answer with each picture's address one the page can load: `place` answers it for what the agent wrote.

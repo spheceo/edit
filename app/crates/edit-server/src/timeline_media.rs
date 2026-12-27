@@ -139,16 +139,7 @@ pub fn parse_ask(query: &str) -> Option<(Vec<f64>, u32)> {
 /// A loopback stream of the cloud's on this server, read as background work.
 fn streamed(port: u16, path: &str) -> Option<String> {
     let key = playback_key(path)?;
-    let encoded: String = key
-        .bytes()
-        .map(|byte| {
-            if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-                char::from(byte).to_string()
-            } else {
-                format!("%{byte:02X}")
-            }
-        })
-        .collect();
+    let encoded = crate::http::uri::component(&key);
     Some(format!(
         "http://127.0.0.1:{port}{PLAYBACK_ROUTE}?key={encoded}&behind=1"
     ))

@@ -3,6 +3,7 @@
 //! already have a video, the titles the team approved, where a sent card is now, the cards waiting on changes, and an
 //! idea's card written as the board writes one (Titles, Thumbnail Guide, Case).
 
+pub use crate::http::uri::component as encode;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -74,18 +75,6 @@ fn named(at: &Where) -> Map<String, Value> {
 
 fn tag(at: &Where) -> String {
     at.channel.clone().unwrap_or_else(|| at.workspace.clone())
-}
-
-pub fn encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// What was read of the boards a while: Home asks every few seconds, and many runs ask at once.

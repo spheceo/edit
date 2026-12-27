@@ -23,14 +23,15 @@
 //! `/api/host/agents` is the agent's (routes/agent.rs).
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path as UrlPath, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use edit_core::{ClipContent, Project, ScriptBlock};
@@ -694,10 +695,7 @@ pub async fn in_flight_all(app: &Arc<App>) -> ApiResult<Vec<Value>> {
     Ok(out)
 }
 
-async fn state_route(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-) -> ApiResult<Response> {
+async fn state_route(Target(app, id): Target) -> Reply {
     let holders = holders_snapshot(&app).await;
     let state = state_now(&app, &id, holders)
         .await?
@@ -705,7 +703,7 @@ async fn state_route(
     Ok(Json(state).into_response())
 }
 
-async fn inflight_route(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn inflight_route(State(app): State<Arc<App>>) -> Reply {
     Ok(Json(json!({ "projects": in_flight_all(&app).await? })).into_response())
 }
 
@@ -772,11 +770,7 @@ pub async fn answer(app: &Arc<App>, id: &str, question: &str, value: &str) -> Ap
     Ok("fetching it from the new link".to_owned())
 }
 
-async fn answer_route(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn answer_route(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let (Some(Value::String(question)), Some(Value::String(value))) =
         (body.value("question")?, body.value("value")?)
@@ -886,10 +880,7 @@ fn named_notes<'a>(notes: impl Iterator<Item = &'a Value>, id: &str) -> Vec<Stri
         .collect()
 }
 
-async fn note_project_route(
-    State(app): State<Arc<App>>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn note_project_route(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
     let note = query_param(query.as_deref().unwrap_or(""), "note").unwrap_or_default();
     Ok(Json(note_project(&app, &note)?).into_response())
 }
@@ -938,10 +929,7 @@ pub async fn review_project(app: &Arc<App>, link: &str) -> ApiResult<Value> {
     ))
 }
 
-async fn review_project_route(
-    State(app): State<Arc<App>>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn review_project_route(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
     let link = query_param(query.as_deref().unwrap_or(""), "link").unwrap_or_default();
     Ok(Json(review_project(&app, &link).await?).into_response())
 }
@@ -1070,10 +1058,7 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
     Ok(out)
 }
 
-async fn feedback_route(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-) -> ApiResult<Response> {
+async fn feedback_route(Target(app, id): Target) -> Reply {
     Ok(Json(json!({ "notes": feedback_of(&app, &id).await? })).into_response())
 }
 
@@ -1388,15 +1373,12 @@ pub async fn resolve_script(app: &Arc<App>, query: &str) -> ApiResult<Option<Val
         .find(|row| text(row, "id") == Some(id.as_str())))
 }
 
-async fn scripts_route(
-    State(app): State<Arc<App>>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn scripts_route(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
     let all = query_param(query.as_deref().unwrap_or(""), "all").as_deref() == Some("1");
     Ok(Json(json!({ "scripts": list_scripts(&app, all).await? })).into_response())
 }
 
-async fn script_pull_route(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn script_pull_route(State(app): State<Arc<App>>, request: Request) -> Reply {
     let bytes = axum::body::to_bytes(request.into_body(), crate::http::body::BODY_LIMIT)
         .await
         .unwrap_or_default();
@@ -1415,10 +1397,7 @@ async fn script_pull_route(State(app): State<Arc<App>>, request: Request) -> Api
     Ok(Json(found).into_response())
 }
 
-async fn script_resolve_route(
-    State(app): State<Arc<App>>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn script_resolve_route(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
     let reference = query_param(query.as_deref().unwrap_or(""), "ref").unwrap_or_default();
     let found = resolve_script(&app, &reference).await?.ok_or_else(|| {
         not_found(format!(
@@ -1649,10 +1628,7 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
     )
 }
 
-async fn script_outline_route(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-) -> ApiResult<Response> {
+async fn script_outline_route(Target(app, id): Target) -> Reply {
     let data = script_store::data_dir(app.store.home());
     let outline = blocking(move || script_outline(&data, &id)).await??;
     Ok(Json(outline).into_response())
@@ -1733,10 +1709,7 @@ pub async fn script_feedback(app: &Arc<App>, reference: &str) -> ApiResult<Value
     Ok(json!({ "script": row, "notes": notes }))
 }
 
-async fn script_feedback_route(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-) -> ApiResult<Response> {
+async fn script_feedback_route(Target(app, id): Target) -> Reply {
     Ok(Json(script_feedback(&app, &id).await?).into_response())
 }
 
@@ -1836,11 +1809,7 @@ async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResul
     Ok(answer)
 }
 
-async fn script_mark_route(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn script_mark_route(Target(app, id): Target, request: Request) -> Reply {
     let bytes = axum::body::to_bytes(request.into_body(), crate::http::body::BODY_LIMIT)
         .await
         .unwrap_or_default();

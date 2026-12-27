@@ -28,6 +28,7 @@
 //! Claude's tools are served at /mcp/thumbnails/<token> (mcp/scoped.rs), for the turns on this Mac only.
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, Request, State};
@@ -177,7 +178,7 @@ fn picture(bytes: Vec<u8>, kind: &str, cache: &str) -> Response {
 
 const KEPT: &str = "private, max-age=86400";
 
-async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn list(State(app): State<Arc<App>>) -> Reply {
     guard(&app)?;
     let rows = app.thumbnails.docs.list().await.map_err(failed)?;
     let given = app.store.signed.granted();
@@ -196,7 +197,7 @@ async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
     Ok(Json(json!({ "thumbnails": thumbnails })).into_response())
 }
 
-async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await.unwrap_or_else(|_| json!({}));
     let channel = match string_of(&body, "channel").filter(|key| !key.is_empty()) {
@@ -271,7 +272,7 @@ async fn renderer() -> Response {
         .into_response()
 }
 
-async fn font(Path(name): Path<String>) -> ApiResult<Response> {
+async fn font(Path(name): Path<String>) -> Reply {
     let Some((_, bytes)) = assets::FONT_FILES.iter().find(|(file, _)| *file == name) else {
         return Err(not_found("No such font."));
     };
@@ -293,7 +294,7 @@ async fn font(Path(name): Path<String>) -> ApiResult<Response> {
 }
 
 /// The team's OpenArt credits, all accounts together, and what a picture costs on the house's model.
-async fn openart_state(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn openart_state(State(app): State<Arc<App>>) -> Reply {
     guard(&app)?;
     let Some(credits) = openart::total_credits(&app).await else {
         return Err(gateway("OpenArt didn't answer."));
@@ -323,7 +324,7 @@ async fn add_asset(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     guard(&app)?;
     let query = query.unwrap_or_default();
     let name = clean_name(&query_param(&query, "name").unwrap_or_default(), "");
@@ -360,12 +361,12 @@ async fn add_asset(
     Ok(Json(json!({ "asset": asset })).into_response())
 }
 
-async fn asset_file(State(app): State<Arc<App>>, Path(asset): Path<String>) -> ApiResult<Response> {
+async fn asset_file(Target(app, asset): Target) -> Reply {
     let (bytes, kind) = assets::bytes_of(&app, &asset).await.map_err(failed)?;
     Ok(picture(bytes, kind, KEPT))
 }
 
-async fn page(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn page(Target(app, id): Target) -> Reply {
     guard(&app)?;
     let deleted = || not_found("This thumbnail was deleted.");
     let Some((thumb, _)) = app.thumbnails.docs.get(&id).await.map_err(failed)? else {
@@ -402,11 +403,7 @@ async fn page(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<
 }
 
 /// The person's change: its title or brief (only what's given). The layout is Claude's.
-async fn patch(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn patch(Target(app, id): Target, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
     let (title, brief) = (
@@ -426,7 +423,7 @@ async fn patch(
     Ok(answer(&thumb, rev))
 }
 
-async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn remove(Target(app, id): Target) -> Reply {
     guard(&app)?;
     app.thumbnails.runs.stop(&id);
     app.thumbnails
@@ -437,11 +434,7 @@ async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResul
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn chat(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn chat(Target(app, id): Target, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
     send_chat(
@@ -492,11 +485,7 @@ pub(super) async fn send_chat(
 }
 
 /// A comment pinned where the person clicked, on the version showing.
-async fn add_comment_route(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn add_comment_route(Target(app, id): Target, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
     let who = by(&app);
@@ -515,20 +504,16 @@ async fn add_comment_route(
 
 /// A comment's pin dragged to another spot, or its words changed.
 async fn edit_comment_route(
-    State(app): State<Arc<App>>,
-    Path((id, comment)): Path<(String, String)>,
+    Target(app, (id, comment)): Target<(String, String)>,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
     let (thumb, rev) = change(&app, &id, move |thumb| edit_comment(thumb, &comment, &body)).await?;
     Ok(answer(&thumb, rev))
 }
 
-async fn remove_comment(
-    State(app): State<Arc<App>>,
-    Path((id, comment)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn remove_comment(Target(app, (id, comment)): Target<(String, String)>) -> Reply {
     guard(&app)?;
     let (thumb, rev) = change(&app, &id, move |thumb| {
         let Some(comments) = thumb.comments.as_mut() else {
@@ -543,11 +528,7 @@ async fn remove_comment(
 }
 
 /// The version that ships.
-async fn final_version(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn final_version(Target(app, id): Target, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
     let wanted = body.get("version").cloned();
@@ -563,11 +544,7 @@ async fn final_version(
 }
 
 /// Another version showing.
-async fn show_version(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn show_version(Target(app, id): Target, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
     let wanted = body.get("version").cloned();
@@ -591,13 +568,13 @@ async fn show_version(
 }
 
 /// The thumbnail's versions as they stand put on its review link, in place of what it showed.
-async fn share(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn share(Target(app, id): Target) -> Reply {
     guard(&app)?;
     let url = review::share(&app, &id).await.map_err(failed)?;
     Ok(Json(json!({ "url": url })).into_response())
 }
 
-async fn stop(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn stop(Target(app, id): Target) -> Reply {
     guard(&app)?;
     Ok(Json(json!({ "stopped": app.thumbnails.runs.stop(&id) })).into_response())
 }
@@ -636,12 +613,7 @@ async fn picture_body(request: Request) -> ApiResult<(Vec<u8>, String, &'static 
     Ok((bytes, kind, extension))
 }
 
-async fn add_image(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> ApiResult<Response> {
+async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
     guard(&app)?;
     let (bytes, kind, extension) = picture_body(request).await?;
     let Some((width, height)) = size::size_of(&bytes) else {
@@ -677,10 +649,9 @@ async fn add_image(
 }
 
 async fn image(
-    State(app): State<Arc<App>>,
-    Path((id, image)): Path<(String, String)>,
+    Target(app, (id, image)): Target<(String, String)>,
     RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+) -> Reply {
     let found = app.thumbnails.docs.get(&id).await.map_err(failed)?;
     let Some(image) = found.as_ref().and_then(|(thumb, _)| thumb.image(&image)) else {
         return Err(not_found("That picture isn't with this thumbnail."));
@@ -694,10 +665,7 @@ async fn image(
 }
 
 /// A picture Claude showed in the chat (a look, a comparison), kept in the thumbnail's folder.
-async fn file(
-    State(app): State<Arc<App>>,
-    Path((id, file)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn file(Target(app, (id, file)): Target<(String, String)>) -> Reply {
     if !crate::team_docs::matches(crate::re!(r"^[a-f0-9]{24}\.(png|jpg|webp|gif)$"), &file)
         || !crate::team_docs::matches(crate::re!(r"(?i)^[a-z0-9-]+$"), &id)
     {
@@ -710,7 +678,7 @@ async fn file(
 
 /// The thumbnail as last drawn; drawn here and kept when it changed with nobody's page open to draw it (Claude's
 /// undo, another Mac), or its kept drawing is gone from the cloud.
-async fn drawing(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn drawing(Target(app, id): Target) -> Reply {
     guard(&app)?;
     let Some((thumb, _)) = app.thumbnails.docs.get(&id).await.map_err(failed)? else {
         return Err(not_found("This thumbnail was deleted."));

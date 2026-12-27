@@ -13,10 +13,11 @@
 //!   POST /api/projects/{id}/library                    {sound, origin} → {media, project, rev}
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -55,11 +56,7 @@ fn json_text(status: StatusCode, value: &Value) -> Response {
 // ---------------------------------------------------------------------------
 // Media in
 
-async fn import_media(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn import_media(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let paths: Vec<String> = match body.value("paths")? {
         None => return Err(bad_shape("missing field `paths`")),
@@ -121,11 +118,10 @@ fn u64_query(value: &str) -> ApiResult<u64> {
 /// Streams a file from the browser's device to disk, then imports it. The body is never buffered (no body limit), so
 /// multi-GB footage is fine; anything that isn't media is kept as one of the project's files.
 async fn upload_media(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
+    Target(app, id): Target,
     RawQuery(query): RawQuery,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let query = query.unwrap_or_default();
     let given = query_param(&query, "name").ok_or_else(|| bad_query("missing field `name`"))?;
     let size = query_param(&query, "size")
@@ -307,7 +303,7 @@ fn job_started(key: &str) -> Response {
 // ---------------------------------------------------------------------------
 // Previews and analysis
 
-async fn media_status(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn media_status(Target(app, id): Target) -> Reply {
     let value = blocking(move || {
         let live = live_or_404(&app, &id)?;
         Ok::<_, ApiError>(statuses_of(&app.media, &live.project))
@@ -316,10 +312,7 @@ async fn media_status(State(app): State<Arc<App>>, Path(id): Path<String>) -> Ap
     Ok(json_text(StatusCode::OK, &value))
 }
 
-async fn native_sources(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
+async fn native_sources(Target(app, id): Target) -> Reply {
     let (worker, project) = (Arc::clone(&app), id.clone());
     let value = blocking(move || {
         let live = live_or_404(&worker, &project)?;
@@ -384,12 +377,11 @@ fn chosen_file(app: &App, media: &Media, kind: &str, query: &str) -> ApiResult<(
 }
 
 async fn media_file(
-    State(app): State<Arc<App>>,
-    Path((id, media_id, kind)): Path<(String, String, String)>,
+    Target(app, (id, media_id, kind)): Target<(String, String, String)>,
     RawQuery(query): RawQuery,
     method: Method,
     headers: HeaderMap,
-) -> ApiResult<Response> {
+) -> Reply {
     let query = query.unwrap_or_default();
     let media = {
         let app = Arc::clone(&app);
@@ -483,7 +475,7 @@ async fn media_file(
 
 /// `GET …/media/{media}/frames?t=<seconds,…>&h=<px>`: the frames of a media at those seconds of it, packed as one body;
 /// one that couldn't be made now is empty, for the page to ask again. Kept a day by the browser once whole.
-async fn timeline_frames(app: Arc<App>, media: Media, query: &str) -> ApiResult<Response> {
+async fn timeline_frames(app: Arc<App>, media: Media, query: &str) -> Reply {
     let Some((times, h)) = timeline_media::parse_ask(query) else {
         return Err(bad(
             "t must be up to 32 seconds of the media, and h one of 36, 72, 108 or 144",
@@ -519,13 +511,13 @@ async fn timeline_frames(app: Arc<App>, media: Media, query: &str) -> ApiResult<
 // ---------------------------------------------------------------------------
 // Footage that isn't here
 
-async fn missing(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn missing(Target(app, id): Target) -> Reply {
     let state = blocking(move || missing_media::state(&app, &id, true)).await?;
     let state = state.ok_or_else(|| not_found("no such project"))?;
     Ok(json_text(StatusCode::OK, &state))
 }
 
-async fn missing_retry(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn missing_retry(Target(app, id): Target) -> Reply {
     let state = missing_media::try_again(&app, &id, true).await;
     let state = state.ok_or_else(|| not_found("no such project"))?;
     Ok(json_text(StatusCode::OK, &state))
@@ -533,11 +525,7 @@ async fn missing_retry(State(app): State<Arc<App>>, Path(id): Path<String>) -> A
 
 pub(crate) mod readiness;
 
-async fn footage_ready(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn footage_ready(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let waiting = query_param(&query.unwrap_or_default(), "waiting").as_deref() == Some("1");
     let result = readiness::readiness(&app, &id, waiting).await?;
     app.blocks
@@ -567,10 +555,7 @@ fn refresh_query(query: &str) -> ApiResult<bool> {
     }
 }
 
-async fn library_list(
-    State(app): State<Arc<App>>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn library_list(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
     let refresh = refresh_query(query.as_deref().unwrap_or(""))?;
     let listing = library::list(&app, refresh)
         .await
@@ -579,11 +564,7 @@ async fn library_list(
 }
 
 /// Downloads a library sound (the first time) and adds it to the project's media.
-async fn library_import(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn library_import(Target(app, id): Target, request: Request) -> Reply {
     let bytes = json_bytes(request).await?;
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     if !value.is_object() {

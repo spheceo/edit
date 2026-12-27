@@ -10,10 +10,11 @@
 //!   POST /api/projects/{id}/clean/remove   {…args} → {items}: the clean, held by the request (cancelled with it)
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -62,11 +63,7 @@ fn project_exists(app: &App, id: &str) -> ApiResult<()> {
         .ok_or_else(|| not_found("no such project"))
 }
 
-async fn start(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn start(Target(app, id): Target, request: Request) -> Reply {
     {
         let (app, id) = (Arc::clone(&app), id.clone());
         blocking(move || project_exists(&app, &id)).await??;
@@ -76,11 +73,7 @@ async fn start(
     Ok(answer(&started.map_err(failed)?))
 }
 
-async fn verify(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn verify(Target(app, id): Target, request: Request) -> Reply {
     let args = args_of(request).await?;
     let media = args.owned_string("media");
     let items = blocking(move || clean::verify_project_media(&app, &id, media.as_deref()))
@@ -89,11 +82,7 @@ async fn verify(
     Ok(answer(&json!({ "items": items })))
 }
 
-async fn preview(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn preview(Target(app, id): Target, request: Request) -> Reply {
     let mut args = args_of(request).await?;
     let span = args.remove("span");
     let span = span
@@ -107,7 +96,7 @@ async fn preview(
     Ok(answer(&previewed))
 }
 
-async fn status(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn status(Target(app, id): Target) -> Reply {
     let job = app
         .jobs
         .get(&key_of("clean", &id, ""))
@@ -125,11 +114,7 @@ async fn status(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResul
     Ok(answer(&row))
 }
 
-async fn watermark(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn watermark(Target(app, id): Target, request: Request) -> Reply {
     let args = args_of(request).await?;
     let media = args
         .string("media")
@@ -148,11 +133,7 @@ async fn watermark(
     Ok(answer(&made))
 }
 
-async fn detect(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn detect(Target(app, id): Target, request: Request) -> Reply {
     {
         let (app, id) = (Arc::clone(&app), id.clone());
         blocking(move || project_exists(&app, &id)).await??;
@@ -167,11 +148,7 @@ async fn detect(
     Ok(answer(&json!({ "items": items })))
 }
 
-async fn remove(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn remove(Target(app, id): Target, request: Request) -> Reply {
     {
         let (app, id) = (Arc::clone(&app), id.clone());
         blocking(move || project_exists(&app, &id)).await??;

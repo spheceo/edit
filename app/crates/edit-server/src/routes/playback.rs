@@ -18,17 +18,18 @@
 //!   GET  /api/projects/{id}/storyboard/{n}            `<n>.jpg?v=<stamp>`: sheet n
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, Path, RawQuery, Request, State};
+use axum::extract::{ConnectInfo, RawQuery, Request};
 use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::http::error::{not_found, ApiError, ApiResult};
+use crate::http::error::{not_found, ApiError};
 use crate::http::host::query_param;
 use crate::playback::{self, Serve, Viewer};
 use crate::playback_stream;
@@ -101,11 +102,7 @@ fn gone() -> ApiError {
     )
 }
 
-async fn script_cut(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn script_cut(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let rev = query
         .as_deref()
         .and_then(|q| query_param(q, "rev"))
@@ -115,11 +112,7 @@ async fn script_cut(
     let clock = blocking(move || playback::cut::clock(&app, &key, rev)).await??;
     Ok(Json(clock).into_response())
 }
-async fn status(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn status(Target(app, id): Target, request: Request) -> Reply {
     let writer = request.uri().path().starts_with("/api/writer/scripts/");
     let viewer = viewer_of(&request);
     if writer {
@@ -133,11 +126,7 @@ async fn status(
     Ok(Json(status).into_response())
 }
 
-async fn ask(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn ask(Target(app, id): Target, request: Request) -> Reply {
     let writer = request.uri().path().starts_with("/api/writer/scripts/");
     let viewer = viewer_of(&request);
     let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
@@ -160,11 +149,10 @@ async fn ask(
 }
 
 async fn playback_file(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
+    Target(app, id): Target,
     RawQuery(query): RawQuery,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let id = playback::cut::resolve(
         &app,
         id,
@@ -222,7 +210,7 @@ async fn playback_file(
     Ok(response)
 }
 
-async fn sections(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn sections(Target(app, id): Target) -> Reply {
     let answer = blocking(move || {
         app.store
             .get(&id)
@@ -233,12 +221,7 @@ async fn sections(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiRes
     Ok(Json(answer).into_response())
 }
 
-async fn stream(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> ApiResult<Response> {
+async fn stream(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
     let id = playback::cut::resolve(
         &app,
         id,
@@ -262,11 +245,10 @@ async fn stream(
 }
 
 async fn live_playlist(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
+    Target(app, id): Target,
     RawQuery(query): RawQuery,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let id = playback::cut::resolve(
         &app,
         id,
@@ -300,10 +282,9 @@ async fn live_playlist(
 }
 
 async fn hls_chunk(
-    State(app): State<Arc<App>>,
-    Path((id, rev, key)): Path<(String, String, String)>,
+    Target(app, (id, rev, key)): Target<(String, String, String)>,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let id = playback::cut::resolve(
         &app,
         id,
@@ -326,11 +307,7 @@ async fn hls_chunk(
     .await?
 }
 
-async fn segment(
-    State(app): State<Arc<App>>,
-    Path((id, key)): Path<(String, String)>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn segment(Target(app, (id, key)): Target<(String, String)>, request: Request) -> Reply {
     let id = playback::cut::resolve(
         &app,
         id,
@@ -351,12 +328,7 @@ async fn segment(
     .await
 }
 
-async fn sound(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> ApiResult<Response> {
+async fn sound(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
     let id = playback::cut::resolve(
         &app,
         id,
@@ -384,18 +356,14 @@ async fn sound(
     Ok(response)
 }
 
-async fn ready(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn ready(Target(app, id): Target) -> Reply {
     let ready = crate::routes::media::readiness::playable(&app, &id).await?;
     let keeping = app.blocks.keeping();
     Ok(Json(json!({ "ready": ready, "keeping": keeping })).into_response())
 }
 
 /// A seek alone doesn't end a play. Only explicit play and pause reports change the fill limits.
-async fn warm(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn warm(Target(app, id): Target, request: Request) -> Reply {
     let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
         .await
         .unwrap_or_default();
@@ -450,11 +418,7 @@ async fn warm(
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
-async fn board(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn board(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let stamp = query
         .as_deref()
         .and_then(|query| query_param(query, "v"))
@@ -475,11 +439,10 @@ async fn board(
 }
 
 async fn sheet(
-    State(app): State<Arc<App>>,
-    Path((id, n)): Path<(String, String)>,
+    Target(app, (id, n)): Target<(String, String)>,
     RawQuery(query): RawQuery,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let stamp = query
         .as_deref()
         .and_then(|query| query_param(query, "v"))

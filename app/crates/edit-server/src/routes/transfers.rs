@@ -7,6 +7,7 @@
 //! `GET …/uploads/{key}` answers 202 until the import's own answer is ready. Asking to
 //! finish the same transfer again returns the same job, never a second import.
 
+use crate::http::Reply;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::{post, put};
 use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
@@ -171,7 +172,7 @@ async fn begin(
     Extension(lane): Extension<Lane>,
     Path(id): Path<String>,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let size = Body::read(request)
         .await?
         .u64("size")?
@@ -246,7 +247,7 @@ async fn append(
     Path((id, key)): Path<(String, String)>,
     Query(position): Query<Position>,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let offset = position.offset;
     let mut stream = request.into_body().into_data_stream();
     let mut bytes = Vec::new();
@@ -324,7 +325,7 @@ async fn landed(
     State(app): State<Arc<App>>,
     Extension(lane): Extension<Lane>,
     Path((id, key)): Path<(String, String)>,
-) -> ApiResult<Response> {
+) -> Reply {
     if lane != Lane::Edit {
         return Err(expired());
     }

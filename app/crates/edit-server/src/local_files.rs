@@ -11,12 +11,13 @@
 //! Exports copied to a folder (`/api/exports/copy`, routes/exports.rs) are remembered here too, so they can be shown.
 
 use crate::http::uri::component as uri_part;
+use crate::http::Reply;
 use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use axum::extract::{RawQuery, Request, State};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use parking_lot::Mutex;
@@ -26,7 +27,7 @@ use crate::export_capacity::THIS_MACHINE;
 use crate::files::user_home;
 use crate::http::body::bounded;
 use crate::http::body::Body;
-use crate::http::error::{bad, not_found, ApiResult};
+use crate::http::error::{bad, not_found};
 use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::App;
@@ -170,7 +171,7 @@ pub async fn reveal(path: &FilePath) -> Result<(), String> {
     Err("couldn't open a file browser on this machine".to_owned())
 }
 
-async fn save(RawQuery(query): RawQuery, request: Request) -> ApiResult<Response> {
+async fn save(RawQuery(query): RawQuery, request: Request) -> Reply {
     let name = query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_default();
     if name.trim().is_empty() {
         return Err(bad("name is required"));
@@ -191,7 +192,7 @@ pub fn known(app: &App, path: &str) -> bool {
             .any(|one| one == path)
 }
 
-async fn reveal_route(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn reveal_route(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let Some(serde_json::Value::String(path)) = body.value("path")? else {
         return Err(bad("path is required"));

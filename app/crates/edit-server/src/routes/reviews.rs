@@ -19,10 +19,11 @@
 //! Share button, 1.5 s for an export already made); else `{started: true}` and it runs on, its job saying how.
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -66,17 +67,12 @@ fn here(app: &App, id: &str) -> ApiResult<()> {
     }
 }
 
-async fn review(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+async fn review(Target(app, id): Target) -> Response {
     Json(reviews::view(&app, &id).await).into_response()
 }
 
 /// One entry for an existing export and a fresh share. Preserve the first immediate outcome.
-async fn first(
-    app: &Arc<App>,
-    id: &str,
-    source: Share,
-    reviewed: Option<Value>,
-) -> ApiResult<Response> {
+async fn first(app: &Arc<App>, id: &str, source: Share, reviewed: Option<Value>) -> Reply {
     let wait = Duration::from_millis(if matches!(source, Share::Existing(_)) {
         1500
     } else {
@@ -104,11 +100,7 @@ async fn first(
     }
 }
 
-async fn share(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn share(Target(app, id): Target, request: Request) -> Reply {
     // A body that won't read is as none (Home's Share sends none).
     let given = Body::optional(request).await.ok();
     here(&app, &id)?;
@@ -147,16 +139,12 @@ async fn share(
     first(&app, &id, Share::Fresh(asked), value("reviewed")).await
 }
 
-async fn cancel(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn cancel(Target(app, id): Target) -> Reply {
     here(&app, &id)?;
     Ok(Json(json!({ "cancelled": reviews::cancel_share(&app, &id) })).into_response())
 }
 
-async fn review_share(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn review_share(Target(app, id): Target, request: Request) -> Reply {
     let given = Body::optional(request).await.ok();
     let path = given
         .as_ref()
@@ -168,34 +156,30 @@ async fn review_share(
     first(&app, &id, Share::Existing(path), reviewed).await
 }
 
-async fn review_pull(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn review_pull(Target(app, id): Target) -> Reply {
     let pulled = reviews::pull_review_file(&app, &id).await.map_err(bad)?;
     Ok(Json(pulled).into_response())
 }
 
-async fn approve(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn approve(Target(app, id): Target) -> Reply {
     let approved = reviews::approve(&app, &id).await.map_err(bad)?;
     Ok(Json(approved).into_response())
 }
 
-async fn remove_review(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn remove_review(Target(app, id): Target) -> Reply {
     here(&app, &id)?;
     let removed = reviews::remove_link(&app, &id).await.map_err(bad)?;
     Ok(Json(removed).into_response())
 }
 
-async fn fetch_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn fetch_export(Target(app, id): Target) -> Reply {
     let fetched = reviews::fetch_export(&app, &id).await.map_err(bad)?;
     Ok(Json(fetched).into_response())
 }
 
 /// An export's cloud copy, by its path (the key its record names) or its file name (where an export of that name
 /// goes): a signed link and its bytes, 404 while it isn't up.
-async fn export_in_cloud(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn export_in_cloud(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let query = query.unwrap_or_default();
     let path = query_param(&query, "path");
     let record = path.as_deref().and_then(|path| {
@@ -232,16 +216,12 @@ async fn export_in_cloud(
 
 // ── Drive ──
 
-async fn drive_link(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn drive_link(Target(app, id): Target) -> Reply {
     let file = crate::drive::checked(&app, &id).await.map_err(not_found)?;
     Ok(Json(json!({ "drive": file })).into_response())
 }
 
-async fn drive_again(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn drive_again(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let path = body.required_string("path")?;
     let Some(live) = app.store.get(&id) else {
@@ -254,11 +234,7 @@ async fn drive_again(
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
-async fn export_to_drive(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn export_to_drive(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let path = body.required_string("path")?;
     let folder = body.required_string("folder")?;
@@ -304,11 +280,7 @@ async fn export_to_drive(
     Ok(Json(json!(uploaded)).into_response())
 }
 
-async fn import_drive(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn import_drive(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let url = body.required_string("url")?;
     let place = body.boolean("place")?.unwrap_or(true);
@@ -343,7 +315,7 @@ async fn update_install(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let asked = query
         .as_deref()
         .and_then(|query| crate::http::host::query_param(query, "now"))
@@ -364,7 +336,7 @@ async fn update_install(
     Ok(Json(installed).into_response())
 }
 
-async fn update_channel(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn update_channel(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let channel = body.string("channel")?.unwrap_or_default();
     let set = crate::update::set_channel(&app, &channel)

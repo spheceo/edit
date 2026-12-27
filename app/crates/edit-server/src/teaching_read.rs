@@ -20,12 +20,13 @@
 //! the cloud is said to be on the machine that edits it. Nothing here opens a project, takes its lock or starts work.
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use edit_core::{ClipContent, Project};
@@ -1642,11 +1643,7 @@ pub fn lesson_name_of(text: &str) -> Result<String, String> {
 
 // ------------------------------------------------------------------------------------------------ routes
 
-async fn chat_route(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn chat_route(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let query = query.unwrap_or_default();
     let (project, from, saved, entries) = read_chat(&app, &id, false).await?;
     let since = query_param(&query, "since")
@@ -1694,11 +1691,7 @@ async fn chat_route(
     Ok(Json(answer).into_response())
 }
 
-async fn lessons_route(
-    State(app): State<Arc<App>>,
-    Path(channel): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn lessons_route(Target(app, channel): Target, RawQuery(query): RawQuery) -> Reply {
     let mut taught = taught_to(&app, &channel).await?;
     let project = query_param(query.as_deref().unwrap_or(""), "project")
         .filter(|project| !project.is_empty());
@@ -1730,11 +1723,7 @@ pub(crate) async fn loose(request: Request) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-async fn project_check_route(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn project_check_route(Target(app, id): Target, request: Request) -> Reply {
     let given = loose(request).await;
     let since = given
         .number("since")
@@ -1803,10 +1792,7 @@ async fn project_check_route(
     .into_response())
 }
 
-async fn channel_check_route(
-    State(app): State<Arc<App>>,
-    Path(channel): Path<String>,
-) -> ApiResult<Response> {
+async fn channel_check_route(Target(app, channel): Target) -> Reply {
     let taught = taught_to(&app, &channel).await?;
     Ok(Json(json!({
         "project": null,
@@ -1817,11 +1803,7 @@ async fn channel_check_route(
     .into_response())
 }
 
-async fn add_lesson_route(
-    State(app): State<Arc<App>>,
-    Path(channel): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn add_lesson_route(Target(app, channel): Target, request: Request) -> Reply {
     let given = loose(request).await;
     let lesson = text(&given, "text").unwrap_or("").trim().to_owned();
     if lesson.is_empty() {

@@ -8,11 +8,11 @@
 //! interrogation way: people talking over each other stacked, each speaker's lines under their face on a moving camera.
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::Request;
 use axum::http::StatusCode;
-use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use edit_core::{ClipContent, Project, Segment, SegmentKind};
@@ -313,11 +313,7 @@ fn optional_number(body: &Body, key: &str) -> ApiResult<Option<f64>> {
 }
 
 /// Repack's subtitles and mutes for a span (all of it by default), as the agent's repack_subtitles tool.
-async fn repack_route(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn repack_route(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::optional(request).await?;
     let start = optional_number(&body, "start")?;
     let end = optional_number(&body, "end")?;
@@ -342,10 +338,7 @@ async fn repack_route(
 }
 
 /// The channel word list as `edit words` reads it: the house list, and this channel's extra-list settings.
-async fn words_route(
-    State(app): State<Arc<App>>,
-    Path(channel): Path<String>,
-) -> ApiResult<Response> {
+async fn words_route(Target(app, channel): Target) -> Reply {
     crate::channels::refresh(&app).await;
     let effective = crate::addons::of_channel(&channel, "edit")
         .into_iter()

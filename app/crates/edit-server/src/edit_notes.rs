@@ -14,11 +14,12 @@
 //! them (`take`, `done`, `left`, `reopen`) are the agent's (Slice 6).
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::Request;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use edit_core::{Clip, ClipContent, Project};
@@ -291,15 +292,11 @@ fn as_box(value: Option<Value>) -> Option<Value> {
     Some(json!({ "x": part("x")?, "y": part("y")?, "w": part("w")?, "h": part("h")? }))
 }
 
-async fn listed(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn listed(Target(app, id): Target) -> Reply {
     Ok(Json(list(&app, &id).await?).into_response())
 }
 
-async fn added(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn added(Target(app, id): Target, request: Request) -> Reply {
     let body = lenient(request).await;
     let live = project_of(&app, &id)
         .await?
@@ -336,11 +333,7 @@ async fn added(
     Ok(Json(note).into_response())
 }
 
-async fn edited(
-    State(app): State<Arc<App>>,
-    Path((id, note)): Path<(String, String)>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn edited(Target(app, (id, note)): Target<(String, String)>, request: Request) -> Reply {
     let body = lenient(request).await;
     let text = field(body.as_ref(), "text")
         .and_then(|text| text.as_str().map(str::to_owned))
@@ -348,10 +341,7 @@ async fn edited(
     Ok(Json(edit(&app, &id, &note, &text).await?).into_response())
 }
 
-async fn removed(
-    State(app): State<Arc<App>>,
-    Path((id, note)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn removed(Target(app, (id, note)): Target<(String, String)>) -> Reply {
     remove(&app, &id, &note).await?;
     Ok(Json(json!({ "removed": true })).into_response())
 }

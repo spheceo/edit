@@ -5,12 +5,12 @@
 //! edit's own import is in (agent/first_prompt.rs); with `hold`, its narration is held for approval first.
 
 use crate::fields::Fields as _;
+use crate::http::Target;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use axum::body::Bytes;
-use axum::extract::{Path as UrlPath, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use parking_lot::Mutex;
@@ -156,11 +156,7 @@ pub fn start(app: &Arc<App>) {
 }
 
 /// `POST /api/script/scripts/{id}/auto-edit`.
-pub async fn route(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    bytes: Bytes,
-) -> Response {
+pub async fn route(Target(app, id): Target, bytes: Bytes) -> Response {
     let given: Value = if bytes.iter().all(u8::is_ascii_whitespace) {
         json!({})
     } else {

@@ -24,12 +24,12 @@
 //!   search first (script/finder.rs), which builds or revises after.
 
 use crate::fields::Fields as _;
+use crate::http::Target;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path as UrlPath, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -85,11 +85,7 @@ fn answered(done: Result<Value, String>) -> Response {
 }
 
 /// `POST /api/script/scripts/{id}/build` (with the S7a GET of its status).
-pub async fn build_route(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    bytes: Bytes,
-) -> Response {
+pub async fn build_route(Target(app, id): Target, bytes: Bytes) -> Response {
     let Some(given) = body_of(&bytes) else {
         return bad(NOT_JSON).into_response();
     };
@@ -104,11 +100,7 @@ pub async fn build_route(
     answered(start_build(&app, &id, &asked).map_err(NotStarted::message))
 }
 
-async fn revise_route(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    bytes: Bytes,
-) -> Response {
+async fn revise_route(Target(app, id): Target, bytes: Bytes) -> Response {
     let Some(given) = body_of(&bytes) else {
         return bad(NOT_JSON).into_response();
     };

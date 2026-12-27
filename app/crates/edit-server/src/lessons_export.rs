@@ -21,6 +21,7 @@
 //! cloud's downloads by their own limits, GitHub's by `CODE_WAIT`.
 
 use crate::fields::Fields as _;
+use crate::http::Reply;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -30,7 +31,7 @@ use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use futures_util::{stream, StreamExt, TryStreamExt};
@@ -68,7 +69,7 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new().route("/api/lessons/export", post(export_route))
 }
 
-async fn export_route(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn export_route(State(app): State<Arc<App>>, request: Request) -> Reply {
     let given = teaching_read::loose(request).await;
     let keys = match given.get("channels") {
         None | Some(Value::Null) => None,

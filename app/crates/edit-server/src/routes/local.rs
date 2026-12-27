@@ -9,9 +9,10 @@
 //!   GET  /api/projects/{id}/background                 {lines}
 //!   POST /api/projects/{id}/background/{key}/stop      {lines, said}
 
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -74,7 +75,7 @@ async fn marked(
     origin: &'static str,
     change: fn(&mut Project),
     test_only: bool,
-) -> ApiResult<Response> {
+) -> Reply {
     crate::cloud_projects::fetch_here(&app, &id)
         .await
         .map_err(|refused| {
@@ -105,7 +106,7 @@ async fn marked(
     .await?
 }
 
-async fn promote(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn promote(Target(app, id): Target) -> Reply {
     marked(
         app,
         id,
@@ -119,7 +120,7 @@ async fn promote(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResu
     .await
 }
 
-async fn mark_test(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn mark_test(Target(app, id): Target) -> Reply {
     marked(
         app,
         id,
@@ -133,15 +134,15 @@ async fn mark_test(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiRe
     .await
 }
 
-async fn show(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn show(Target(app, id): Target) -> Reply {
     marked(app, id, "show", |project| project.shown = true, true).await
 }
 
-async fn hide(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn hide(Target(app, id): Target) -> Reply {
     marked(app, id, "hide", |project| project.shown = false, true).await
 }
 
-async fn reset_pending(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+async fn reset_pending(Target(app, id): Target) -> Response {
     let pending = app
         .platform
         .resets
@@ -150,11 +151,7 @@ async fn reset_pending(State(app): State<Arc<App>>, Path(id): Path<String>) -> R
     Json(json!({ "pending": pending })).into_response()
 }
 
-async fn reset_answer(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn reset_answer(Target(app, id): Target, request: Request) -> Reply {
     let body = lenient(request).await;
     let Some(accept) = lenient_field(body.as_ref(), "accept").and_then(|accept| accept.as_bool())
     else {
@@ -169,11 +166,7 @@ async fn reset_answer(
     Ok(Json(json!({ "answered": true })).into_response())
 }
 
-async fn first_prompt(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn first_prompt(Target(app, id): Target, request: Request) -> Reply {
     here(&app, &id).await?;
     let body = Body::read(request).await?;
     let text = field(&body, "text")
@@ -188,15 +181,12 @@ async fn first_prompt(
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
-async fn background(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn background(Target(app, id): Target) -> Reply {
     here(&app, &id).await?;
     Ok(Json(json!({ "lines": app.platform.background.lines(&id) })).into_response())
 }
 
-async fn background_stop(
-    State(app): State<Arc<App>>,
-    Path((id, key)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn background_stop(Target(app, (id, key)): Target<(String, String)>) -> Reply {
     here(&app, &id).await?;
     let said = app
         .platform

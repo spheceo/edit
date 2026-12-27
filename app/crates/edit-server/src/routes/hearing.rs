@@ -7,16 +7,15 @@
 //! The captions package's other routes are their own modules': `/captions` (speaker_captions), `/watch` (watch),
 //! `/api/host/channels/{channel}/words` (subtitles_tools) and `/languages` (languages).
 
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
 use serde_json::json;
 
-use crate::http::error::{bad, not_found, ApiResult};
+use crate::http::error::{bad, not_found};
 use crate::routes::raw_json;
 use crate::App;
 
@@ -27,10 +26,7 @@ pub fn routes() -> Router<Arc<App>> {
     )
 }
 
-async fn transcribe(
-    State(app): State<Arc<App>>,
-    Path((id, media)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn transcribe(Target(app, (id, media)): Target<(String, String)>) -> Reply {
     let live = app
         .store
         .get(&id)

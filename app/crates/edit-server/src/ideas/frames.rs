@@ -10,13 +10,13 @@
 //! by). The proxy's address is a credential: never in a line.
 
 use crate::fields::Fields as _;
+use crate::http::Target;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
@@ -435,11 +435,7 @@ pub async fn grab(
 pub const FORWARD_ROUTE: &str = "/api/ideas/frames/{token}/video.mp4";
 
 /// One range FFmpeg asks of a grab's video, fetched the way the video's details came.
-pub async fn forward(
-    State(app): State<Arc<App>>,
-    UrlPath(token): UrlPath<String>,
-    headers: HeaderMap,
-) -> Response {
+pub async fn forward(Target(app, token): Target, headers: HeaderMap) -> Response {
     let Some(video) = app.ideas.forwarding.lock().get(&token).cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };

@@ -17,13 +17,13 @@
 //! Subtitles burned into the footage (burned_subtitles.rs) are one more thing a caption keeps off, as it keeps off faces.
 
 use crate::fields::Fields as _;
+use crate::http::Reply;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::StatusCode;
-use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
 use edit_core::{
@@ -2198,7 +2198,7 @@ async fn captions_route(
     State(app): State<Arc<App>>,
     AxumPath(id): AxumPath<String>,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let body = Body::optional(request).await?;
     let start = optional_number(&body, "start")?;
     let end = optional_number(&body, "end")?;

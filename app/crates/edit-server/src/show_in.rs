@@ -12,6 +12,7 @@
 //! ksni), and it's this server's own. A desktop with no tray shows nothing; one that starts later gets the icon then.
 
 use crate::fields::Fields as _;
+use crate::http::Reply;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -64,7 +65,7 @@ async fn current(State(app): State<Arc<App>>) -> Response {
     Json(json!({ "show_in": read(app.store.home()) })).into_response()
 }
 
-async fn pick(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn pick(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let place = set(&app, &body.string("show_in")?.unwrap_or_default())?;
     Ok(Json(json!({ "show_in": place })).into_response())

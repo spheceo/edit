@@ -14,6 +14,7 @@
 //! looks bring a cloud-only project here through the same read-only fetch as the editor before they start drawing.
 
 use crate::fields::Fields as _;
+use crate::http::Target;
 pub mod instructions;
 mod look_wait;
 pub(crate) mod path_guard;
@@ -27,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
@@ -342,8 +343,7 @@ pub fn routes() -> axum::Router<Arc<App>> {
 /// `POST /api/projects/{id}/tools/{name}`: one of `REMOTE_TOOLS` on this project, its arguments as the body, answered
 /// as `/mcp`'s result (`{content, isError}`), pictures as their bytes.
 async fn remote_tool(
-    State(app): State<Arc<App>>,
-    Path((id, name)): Path<(String, String)>,
+    Target(app, (id, name)): Target<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {

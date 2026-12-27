@@ -24,11 +24,12 @@
 //! Only listed exports may redirect to their own signed cloud copy.
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, HeaderValue, Method};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -135,11 +136,7 @@ async fn mark_of(
     Ok((Some(mark), Some(resolved)))
 }
 
-async fn start_export(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn start_export(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::optional(request).await?;
     let path = body.string("path")?;
     let drive = body.boolean("drive")?;
@@ -181,12 +178,12 @@ async fn start_export(
     start_now(app, id, options, output, extra, mark).await
 }
 
-async fn export_now(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn export_now(Target(app, id): Target) -> Reply {
     let now = blocking(move || crate::export_steps::export_now(&app, &id)).await?;
     Ok(Json(json!({ "export": now })).into_response())
 }
 
-async fn cancel_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+async fn cancel_export(Target(app, id): Target) -> Response {
     let cancelled = app.exports.cancel(&id) || {
         let app = Arc::clone(&app);
         crate::spawn_blocking(move || exports::cancel_waiting(&app, &id))
@@ -197,7 +194,7 @@ async fn cancel_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> R
 }
 
 /// Runs a failed or cancelled export again, the way it was started, with the edit as it is now.
-async fn retry_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn retry_export(Target(app, id): Target) -> Reply {
     let live = {
         let app = Arc::clone(&app);
         let id = id.clone();
@@ -219,10 +216,7 @@ async fn retry_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> Ap
     start_now(app, id, options, output, extra, mark).await
 }
 
-async fn project_exports(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
+async fn project_exports(Target(app, id): Target) -> Reply {
     let rows = blocking(move || exports::exports_of(&app, &id)).await?;
     Ok(Json(Value::Array(rows)).into_response())
 }
@@ -243,7 +237,7 @@ async fn file_response(
     path: &str,
     disposition: &str,
     archive: Option<(String, String)>,
-) -> ApiResult<Response> {
+) -> Reply {
     let available = crate::drives::settled(path).await;
     let there = available && {
         let path = PathBuf::from(path);
@@ -298,11 +292,10 @@ async fn file_response(
 }
 
 async fn project_export_file(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
+    Target(app, id): Target,
     RawQuery(query): RawQuery,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let path = required_query(query.as_deref(), "path")?;
     let listed = {
         let app = Arc::clone(&app);
@@ -328,11 +321,7 @@ async fn project_export_file(
     .await
 }
 
-async fn delete_project_export(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn delete_project_export(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let path = body.required_string("path")?;
     let rows = blocking(move || {
@@ -345,16 +334,12 @@ async fn delete_project_export(
     Ok(Json(Value::Array(rows)).into_response())
 }
 
-async fn latest_batch(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn latest_batch(Target(app, id): Target) -> Reply {
     let batch = blocking(move || ranges::latest_batch(&app, &id)).await?;
     Ok(Json(json!(batch)).into_response())
 }
 
-async fn export_ranges(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn export_ranges(Target(app, id): Target, request: Request) -> Reply {
     let live = {
         let app = Arc::clone(&app);
         blocking(move || app.store.get(&id)).await?
@@ -388,17 +373,13 @@ async fn export_ranges(
     Ok(Json(json!(batch)).into_response())
 }
 
-async fn cancel_ranges(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn cancel_ranges(Target(app, id): Target) -> Reply {
     let cancelled = blocking(move || ranges::cancel(&app, &id)).await?;
     Ok(Json(json!({ "cancelled": cancelled })).into_response())
 }
 
 /// `edit frames`: frames of the edit drawn in one pass and written as PNGs into `dir` on this machine.
-async fn frames_to_folder(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn frames_to_folder(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let wanted = || bad(format!("frames: 1 to {FRAMES_AT_ONCE} frame numbers"));
     let frames: Vec<i64> = match body.value("frames")? {
@@ -445,7 +426,7 @@ async fn frames_to_folder(
     Ok(Json(json!({ "files": files })).into_response())
 }
 
-async fn activity(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn activity(State(app): State<Arc<App>>) -> Reply {
     let rows = blocking(move || {
         let visible: HashSet<String> = app
             .store
@@ -459,13 +440,13 @@ async fn activity(State(app): State<Arc<App>>) -> ApiResult<Response> {
     Ok(Json(Value::Array(rows)).into_response())
 }
 
-async fn export_folder(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn export_folder(State(app): State<Arc<App>>) -> Reply {
     let folder =
         blocking(move || crate::export_folder::read_export_folder(app.store.home())).await?;
     Ok(Json(json!(folder)).into_response())
 }
 
-async fn set_export_folder(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn set_export_folder(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let path = body.required_string("path")?;
     reach(&app, &[&expand_home(path.trim()).to_string_lossy()]).await?;
@@ -481,7 +462,7 @@ async fn exported_file(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let path = required_query(query.as_deref(), "path")?;
     let (known, archive) = {
         let app = Arc::clone(&app);
@@ -595,7 +576,7 @@ pub(super) fn exports_here(app: &App) -> Vec<Value> {
     out.into_iter().map(|(_, value)| value).collect()
 }
 
-async fn exports_list(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn exports_list(State(app): State<Arc<App>>) -> Reply {
     let answer = blocking(move || {
         json!({ "viewed_ms": viewed_at(app.store.home(), now_ms()), "exports": exports_here(&app) })
     })
@@ -603,12 +584,12 @@ async fn exports_list(State(app): State<Arc<App>>) -> ApiResult<Response> {
     Ok(Json(answer).into_response())
 }
 
-async fn exports_viewed(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn exports_viewed(State(app): State<Arc<App>>) -> Reply {
     let at = blocking(move || mark_viewed(app.store.home(), now_ms())).await?;
     Ok(Json(json!({ "viewed_ms": at })).into_response())
 }
 
-async fn copy_export(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn copy_export(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let (Some(path), Some(folder)) = (body.string("path")?, body.string("folder")?) else {
         return Err(bad("path and folder are required"));
@@ -786,7 +767,7 @@ pub fn stored_paths(app: &App) -> Vec<String> {
         .collect()
 }
 
-async fn stored(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn stored(State(app): State<Arc<App>>) -> Reply {
     let answer = blocking(move || {
         let free = crate::cache_cleanup::free_bytes(&app.store.cache_dir());
         json!({ "exports": stored_exports(&app), "free": free })
@@ -797,7 +778,7 @@ async fn stored(State(app): State<Arc<App>>) -> ApiResult<Response> {
 
 /// Deletes export files picked in Settings → Storage: only one that list shows, never one in use. A listed export
 /// with a cloud copy keeps its entry; one without goes from the list with its file.
-async fn delete_stored(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn delete_stored(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let paths: Vec<String> = match body.value("paths")? {
         Some(Value::Array(list)) => list
@@ -878,7 +859,7 @@ async fn start_now(
     output: PathBuf,
     extra: Extra,
     mark: Option<exports::Mark>,
-) -> ApiResult<Response> {
+) -> Reply {
     crate::drives::require(&output).await.map_err(bad)?;
     let asked = exports::start_ready(&app, &id, options, output, extra, mark)
         .await

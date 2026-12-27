@@ -13,11 +13,11 @@
 //! script's cut-ins here: the media keeps the record.
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use axum::extract::{Path, State};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use edit_core::{ClipContent, Media, MediaKind, Project, ScriptBlock, SpokenBy};
@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::http::error::{not_found, ApiResult};
+use crate::http::error::not_found;
 use crate::voice::{Take, Voices};
 use crate::{diag, App};
 
@@ -293,7 +293,7 @@ fn save(app: &App, id: &str, records: HashMap<String, SpokenBy>) -> bool {
     }
 }
 
-async fn narration(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn narration(Target(app, id): Target) -> Reply {
     if app.store.get(&id).is_none() {
         return Err(not_found("no such project"));
     }

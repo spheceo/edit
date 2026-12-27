@@ -17,6 +17,7 @@
 //! One watch of a project at a time: a second waits for it, then answers from its cache.
 
 use crate::fields::Fields as _;
+use crate::http::Reply;
 pub mod bridges;
 pub mod cast;
 
@@ -28,7 +29,6 @@ use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::StatusCode;
-use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
 use edit_core::{Clip, ClipContent, Project, Segment, SegmentKind};
@@ -2770,7 +2770,7 @@ async fn watch_route(
     State(app): State<Arc<App>>,
     AxumPath(id): AxumPath<String>,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let body = Body::optional(request).await?;
     let force = optional_flag(&body, "force")?.unwrap_or(false);
     let segments = optional_flag(&body, "segments")?;

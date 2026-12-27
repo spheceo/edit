@@ -43,13 +43,14 @@
 //! the edit's revision (`rev`).
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -440,7 +441,7 @@ pub fn score(room: &Headroom, agents: usize, exports: usize) -> u8 {
     ((1.0 - busy - battery).clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
-async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn computer(State(app): State<Arc<App>>) -> Reply {
     let (kind, model) = crate::tunnel::hardware().await;
     let specs = specs().await;
     let working = crate::project_state::in_flight_all(&app).await?;
@@ -511,7 +512,7 @@ fn needs_you(app: &App, working: &[Value]) -> Vec<Value> {
     out
 }
 
-async fn update(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn update(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::optional(request).await?;
     let pause = body.boolean("pause")?.unwrap_or(false);
     let said = crate::update_paused::ask(&app, pause)
@@ -520,7 +521,7 @@ async fn update(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
     Ok(Json(said).into_response())
 }
 
-async fn restart(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn restart(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::optional(request).await?;
     let now = body.boolean("now")?.unwrap_or(false);
     let said = crate::update_paused::restart(&app, now).map_err(failed)?;
@@ -528,7 +529,7 @@ async fn restart(State(app): State<Arc<App>>, request: Request) -> ApiResult<Res
 }
 
 /// The relay authenticates the person, and the tunnel checks both the owner and machine again.
-async fn drives(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn drives(State(app): State<Arc<App>>) -> Reply {
     let report = app
         .storage
         .report()
@@ -536,7 +537,7 @@ async fn drives(State(app): State<Arc<App>>) -> ApiResult<Response> {
         .map_err(|e| failed(e.to_string()))?;
     Ok(Json(report).into_response())
 }
-async fn move_storage(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn move_storage(State(app): State<Arc<App>>, request: Request) -> Reply {
     let caller = request.extensions().get::<crate::tunnel::Caller>();
     if !caller.is_some_and(|who| {
         who.bot.is_some()
@@ -569,7 +570,7 @@ async fn move_storage(State(app): State<Arc<App>>, request: Request) -> ApiResul
 const SPACE_PROJECTS: usize = 15;
 
 /// This computer's room: what its disk has free, what Free up space would give back now, and what holds the most.
-async fn space(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn space(State(app): State<Arc<App>>) -> Reply {
     let could = crate::cache_cleanup::by_hand::free_up(&app, true)
         .await
         .map_err(failed)?;
@@ -606,7 +607,7 @@ async fn space(State(app): State<Arc<App>>) -> ApiResult<Response> {
 /// Settings > Storage's Free up space, by its rules (cache_cleanup/by_hand.rs): never work, and never the only copy.
 /// With `project`, that one's alone, however lately it was worked on, as `edit cache clean <project>` does it: a queue
 /// of videos on a small disk makes room for the next as each is finished (#267).
-async fn free_space(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn free_space(State(app): State<Arc<App>>, request: Request) -> Reply {
     if let Some(project) = Body::read(request).await?.string("project")? {
         live_or_404(&app, &project)?;
         let let_go = blocking(move || {
@@ -627,11 +628,7 @@ async fn free_space(State(app): State<Arc<App>>, request: Request) -> ApiResult<
 
 /// A lesson of a channel's, or its group's, added or changed as its person asked their bot, without a project's agent to
 /// carry it (#226).
-async fn teach(
-    State(app): State<Arc<App>>,
-    Path(channel): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn teach(Target(app, channel): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let mut args = Map::new();
     for (name, kept) in [
@@ -668,7 +665,7 @@ async fn teach(
 
 /// How Edit runs on this computer, as its person asked their bot. Never what would leave the computer out of reach: an
 /// Edit that's only running because it starts at login would stop, and nothing here could start it again.
-async fn change_computer(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn change_computer(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let given = |name: &str| {
         body.raw(name)
@@ -705,11 +702,7 @@ async fn change_computer(State(app): State<Arc<App>>, request: Request) -> ApiRe
 /// The most a frame's longest side is, in pixels.
 const FRAME_MOST: u32 = 1920;
 
-async fn frame(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn frame(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let asked = |name: &str| {
         query
             .as_deref()
@@ -763,11 +756,7 @@ impl Drop for Stop {
     }
 }
 
-async fn clip(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: axum::extract::Request,
-) -> ApiResult<Response> {
+async fn clip(Target(app, id): Target, request: axum::extract::Request) -> Reply {
     let body = Body::read(request).await?;
     let number = |name: &str| -> ApiResult<f64> {
         body.value(name)?
@@ -888,10 +877,7 @@ fn report_id(key: &str) -> String {
     name.rsplit('-').next().unwrap_or(name).to_owned()
 }
 
-async fn diagnostics(
-    State(app): State<Arc<App>>,
-    request: axum::extract::Request,
-) -> ApiResult<Response> {
+async fn diagnostics(State(app): State<Arc<App>>, request: axum::extract::Request) -> Reply {
     let why = Body::optional(request)
         .await?
         .string("why")?
@@ -904,10 +890,7 @@ async fn diagnostics(
 }
 
 /// `edit report`: the diagnostics sent, then the issue filed by the relay, which holds the GitHub key.
-async fn report(
-    State(app): State<Arc<App>>,
-    request: axum::extract::Request,
-) -> ApiResult<Response> {
+async fn report(State(app): State<Arc<App>>, request: axum::extract::Request) -> Reply {
     let body = Body::read(request).await?;
     let title = body.required_string("title")?;
     let what = body.string("what")?.unwrap_or_default();

@@ -24,10 +24,11 @@
 //!   POST /api/projects/{id}/footage/evict     its footage here let go
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -85,7 +86,7 @@ async fn cloud_list(State(app): State<Arc<App>>) -> Response {
     json_of(cloud_projects::list(&app).await)
 }
 
-async fn cloud_status(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+async fn cloud_status(Target(app, id): Target) -> Response {
     json_of(app.cloud_projects.status(&id))
 }
 
@@ -97,11 +98,7 @@ fn client_of(body: &Body) -> ApiResult<(String, bool)> {
     ))
 }
 
-async fn open(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn open(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let (client, heartbeat) = client_of(&body)?;
     // Keep a live editor pinned in memory. A heartbeat isn't a new visit.
@@ -118,29 +115,21 @@ async fn open(
         .map_err(refused)
 }
 
-async fn close(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn close(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let (client, _) = client_of(&body)?;
     app.cloud_projects.closed(&id, &client);
     Ok(json_of(json!({ "ok": true })))
 }
 
-async fn take_over(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn take_over(Target(app, id): Target) -> Reply {
     cloud_projects::take_over(&app, &id)
         .await
         .map(json_of)
         .map_err(refused)
 }
 
-async fn upload(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn upload(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::optional(request).await?;
     let footage = body.boolean("footage")? != Some(false);
     cloud_projects::move_to_cloud(&app, &id, footage)
@@ -149,7 +138,7 @@ async fn upload(
         .map_err(refused)
 }
 
-async fn backfill(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn backfill(Target(app, id): Target) -> Reply {
     cloud_media::backfill(&app, &id)
         .await
         .map(json_of)
@@ -160,14 +149,14 @@ async fn held(State(app): State<Arc<App>>) -> Response {
     json_of(json!({ "held": cloud_projects::held_here(&app) }))
 }
 
-async fn release(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn release(Target(app, id): Target) -> Reply {
     cloud_projects::release_here(&app, &id)
         .await
         .map(json_of)
         .map_err(refused)
 }
 
-async fn take(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn take(Target(app, id): Target) -> Reply {
     cloud_projects::take_here(&app, &id)
         .await
         .map(json_of)
@@ -180,7 +169,7 @@ async fn preview(
     RawQuery(query): RawQuery,
     method: Method,
     headers: HeaderMap,
-) -> ApiResult<Response> {
+) -> Reply {
     let key = query
         .as_deref()
         .and_then(|query| query_param(query, "key"))
@@ -209,8 +198,7 @@ async fn preview(
 }
 
 async fn reader(
-    State(app): State<Arc<App>>,
-    Path((id, _name)): Path<(String, String)>,
+    Target(app, (id, _name)): Target<(String, String)>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
@@ -277,7 +265,7 @@ fn importing(job: &Value) -> Option<Value> {
 
 /// Each project's line on Home. Include turns in any chat on the project,
 /// using the same live snapshot as the host's running agents.
-async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn statuses(State(app): State<Arc<App>>) -> Reply {
     let answer = blocking(move || {
         let home = app.store.home().to_path_buf();
         let here = archive::archived(&home);
@@ -355,7 +343,7 @@ async fn here_or_404(app: &Arc<App>, id: &str) -> ApiResult<()> {
     }
 }
 
-async fn footage(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn footage(Target(app, id): Target) -> Reply {
     here_or_404(&app, &id).await?;
     let running = archive::back_running(&app, &id);
     let job = archive::back_job(&app, &id);
@@ -367,11 +355,7 @@ async fn footage(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResu
     Ok(json_of(json!({ "cleared": cleared, "job": job })))
 }
 
-async fn footage_back(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn footage_back(Target(app, id): Target, request: Request) -> Reply {
     here_or_404(&app, &id).await?;
     if archive::back_running(&app, &id) {
         return Err(ApiError::new(
@@ -414,7 +398,7 @@ async fn footage_back(
     Ok(json_of(json!({ "started": true })))
 }
 
-async fn restore(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn restore(Target(app, id): Target) -> Reply {
     let home = app.store.home().to_path_buf();
     let archived = blocking(move || archive::archived(&home)).await?;
     if !archived.contains_key(&id) {
@@ -428,10 +412,7 @@ async fn footage_held(State(app): State<Arc<App>>) -> Response {
     json_of(footage_map::footage_held(&app).await)
 }
 
-async fn footage_idle(
-    State(app): State<Arc<App>>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn footage_idle(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
     let fresh = query
         .as_deref()
         .and_then(|query| query_param(query, "fresh"))
@@ -443,7 +424,7 @@ async fn footage_idle(
         .map_err(|why| ApiError::new(StatusCode::BAD_GATEWAY, why))
 }
 
-async fn footage_where(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+async fn footage_where(Target(app, id): Target) -> Response {
     let held = footage_map::footage_held(&app).await;
     let here = held
         .get("projects")
@@ -462,11 +443,7 @@ async fn footage_where(State(app): State<Arc<App>>, Path(id): Path<String>) -> R
     }))
 }
 
-async fn footage_pull(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn footage_pull(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let force = query
         .as_deref()
         .and_then(|query| query_param(query, "force"))
@@ -493,7 +470,7 @@ async fn footage_pull(
     }
 }
 
-async fn footage_evict(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn footage_evict(Target(app, id): Target) -> Reply {
     let answer = blocking(move || footage_map::evict(&app, &id)).await?;
     Ok(json_of(answer))
 }

@@ -24,6 +24,27 @@ use tower_http::compression::CompressionLayer;
 
 use crate::App;
 
+/// A handler's server and URL parameters. Keep the router's existing guard and
+/// axum's path decoding and rejections identical across all workspaces.
+pub struct Target<T = String>(pub Arc<App>, pub T);
+
+impl<T: serde::de::DeserializeOwned + Send + 'static> axum::extract::FromRequestParts<Arc<App>>
+    for Target<T>
+{
+    type Rejection = axum::extract::rejection::PathRejection;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        app: &Arc<App>,
+    ) -> Result<Self, Self::Rejection> {
+        let axum::extract::Path(params) =
+            axum::extract::Path::<T>::from_request_parts(parts, app).await?;
+        Ok(Self(Arc::clone(app), params))
+    }
+}
+
+pub type Reply = error::ApiResult<Response>;
+
 /// Smaller than this isn't worth a header's bytes (http/compress.ts `SMALLEST`).
 const SMALLEST: u16 = 1024;
 

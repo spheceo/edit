@@ -27,11 +27,12 @@
 //!   POST   /api/scripts/preview                        {url}: a Doc's (or card's) script as it would import
 
 use crate::fields::Fields as _;
+use crate::http::Target;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path as UrlPath, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -258,7 +259,7 @@ async fn list(State(app): State<Arc<App>>) -> Response {
     )
 }
 
-async fn read(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn read(Target(app, id): Target) -> Response {
     reply(
         run(&app, move |app, data| {
             let script = app.script.read_for(app, data, &id)?;
@@ -268,7 +269,7 @@ async fn read(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Resp
     )
 }
 
-async fn remove(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn remove(Target(app, id): Target) -> Response {
     let checked = {
         let id = id.clone();
         run(&app, move |app, data| app.script.check_for(app, data, &id)).await
@@ -313,12 +314,7 @@ async fn remove(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Re
 
 const READY: &str = "ready";
 
-async fn prepare(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     let ready = json!({"state": READY});
     let script = {
         let id = id.clone();
@@ -452,12 +448,7 @@ fn client_of(body: &Value) -> String {
     body.string("client").unwrap_or("page").to_owned()
 }
 
-async fn open(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn open(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     let body = match given(&headers, &bytes) {
         Ok(body) => body,
         Err(response) => return *response,
@@ -468,12 +459,7 @@ async fn open(
     ok(app.script.locks.status(&id, &app.script.timing()))
 }
 
-async fn close(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn close(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     let body = match given(&headers, &bytes) {
         Ok(body) => body,
         Err(response) => return *response,
@@ -482,7 +468,7 @@ async fn close(
     ok(json!({"ok": true}))
 }
 
-async fn takeover(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn takeover(Target(app, id): Target) -> Response {
     ok(locks::take_over(&app, &id, &cloud::lock_holder(&app)).await)
 }
 
@@ -522,12 +508,7 @@ async fn on_script(
     )
 }
 
-async fn title(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn title(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         let script = edits::rename(&app.script, data, id, &field_text(&body, "title"))?;
         Ok(app.script.detail(app, data, script))
@@ -548,28 +529,23 @@ async fn mark(app: Arc<App>, id: String, how: &'static str) -> Response {
     .await
 }
 
-async fn mark_test(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn mark_test(Target(app, id): Target) -> Response {
     mark(app, id, "test").await
 }
 
-async fn mark_show(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn mark_show(Target(app, id): Target) -> Response {
     mark(app, id, "show").await
 }
 
-async fn mark_hide(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn mark_hide(Target(app, id): Target) -> Response {
     mark(app, id, "hide").await
 }
 
-async fn mark_promote(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn mark_promote(Target(app, id): Target) -> Response {
     mark(app, id, "promote").await
 }
 
-async fn note(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn note(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     with_body(app, id, headers, bytes, |_, data, id, body| {
         let given = body.text("note");
         Ok(json!({"note": store::write_note(&store::script_dir(data, id)?, given)?}))
@@ -584,12 +560,7 @@ fn idle(app: &App, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-async fn clips(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn clips(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         idle(app, id)?;
         let given = body.items("clips").to_vec();
@@ -599,12 +570,7 @@ async fn clips(
     .await
 }
 
-async fn corrections(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn corrections(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         let script = edits::correct_word(
             &app.script,
@@ -619,12 +585,7 @@ async fn corrections(
     .await
 }
 
-async fn heading(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn heading(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         let script = edits::set_heading(
             &app.script,
@@ -638,17 +599,14 @@ async fn heading(
     .await
 }
 
-async fn version_list(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn version_list(Target(app, id): Target) -> Response {
     on_script(app, id, |_, data, id| {
         Ok(json!(versions::list(&store::script_dir(data, id)?)))
     })
     .await
 }
 
-async fn version(
-    State(app): State<Arc<App>>,
-    UrlPath((id, version)): UrlPath<(String, String)>,
-) -> Response {
+async fn version(Target(app, (id, version)): Target<(String, String)>) -> Response {
     on_script(app, id, move |_, data, id| {
         plain(versions::read(&store::script_dir(data, id)?, &version))
     })
@@ -663,8 +621,7 @@ fn not_while_claude(app: &App, id: &str) -> ApiResult<()> {
 }
 
 async fn restore_version(
-    State(app): State<Arc<App>>,
-    UrlPath((id, version)): UrlPath<(String, String)>,
+    Target(app, (id, version)): Target<(String, String)>,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
@@ -676,12 +633,7 @@ async fn restore_version(
     .await
 }
 
-async fn proposals(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn proposals(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         if app.script.working(id) {
             return Err(bad(
@@ -704,14 +656,14 @@ async fn proposals(
     .await
 }
 
-async fn chat_read(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn chat_read(Target(app, id): Target) -> Response {
     on_script(app, id, |_, data, id| {
         Ok(json!(chat::read(&store::script_dir(data, id)?)))
     })
     .await
 }
 
-async fn chat_clear(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn chat_clear(Target(app, id): Target) -> Response {
     on_script(app, id, |app, data, id| {
         not_while_claude(app, id)?;
         chat::clear(&store::script_dir(data, id)?);
@@ -720,12 +672,7 @@ async fn chat_clear(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -
     .await
 }
 
-async fn reset(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn reset(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         not_while_claude(app, id)?;
         let script = edits::reset_script(
@@ -739,14 +686,14 @@ async fn reset(
     .await
 }
 
-async fn build(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn build(Target(app, id): Target) -> Response {
     on_script(app, id, |app, data, id| {
         Ok(app.script.jobs.status(data, id).unwrap_or(Value::Null))
     })
     .await
 }
 
-async fn build_stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn build_stop(Target(app, id): Target) -> Response {
     on_script(app, id, |app, _, id| {
         plain(script::recovery::stop(app, id))?;
         Ok(json!({"ok": true}))
@@ -756,12 +703,7 @@ async fn build_stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -
 
 /// Tries a script's missing footage again now (the page's Retry), with a link to the same video for what `links` names
 /// by where it starts on the footage's clock (ms).
-async fn restore(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn restore(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         let links = body
             .object("links")
@@ -776,7 +718,7 @@ async fn restore(
     .await
 }
 
-async fn edit_project(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn edit_project(Target(app, id): Target) -> Response {
     on_script(app, id, |app, _, id| {
         Ok(json!({"project": app.script.edit_project(app, id)}))
     })
@@ -784,12 +726,7 @@ async fn edit_project(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>)
 }
 
 /// The preview: the file on this Mac, a range at a time; one made on another Mac is played from the cloud.
-async fn proxy(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    method: Method,
-    headers: HeaderMap,
-) -> Response {
+async fn proxy(Target(app, id): Target, method: Method, headers: HeaderMap) -> Response {
     let found = {
         let id = id.clone();
         run(&app, move |app, data| {
@@ -815,12 +752,7 @@ async fn proxy(
     }
 }
 
-async fn docs_export(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn docs_export(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     let body = match given(&headers, &bytes) {
         Ok(body) => body,
         Err(response) => return *response,
@@ -844,7 +776,7 @@ async fn docs_export(
     }
 }
 
-async fn docs_list(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn docs_list(Target(app, id): Target) -> Response {
     let data = script::data_of(&app);
     if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
@@ -852,7 +784,7 @@ async fn docs_list(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) ->
     docs::list_docs(&app, &id).await.map_or_else(said, ok)
 }
 
-async fn docs_comments(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn docs_comments(Target(app, id): Target) -> Response {
     let data = script::data_of(&app);
     if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
@@ -862,10 +794,7 @@ async fn docs_comments(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>
         .map_or_else(said, ok)
 }
 
-async fn doc_comments(
-    State(app): State<Arc<App>>,
-    UrlPath((id, doc)): UrlPath<(String, String)>,
-) -> Response {
+async fn doc_comments(Target(app, (id, doc)): Target<(String, String)>) -> Response {
     let data = script::data_of(&app);
     if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
@@ -979,7 +908,7 @@ async fn trello_remember(
     ok(json!({"ok": true}))
 }
 
-async fn trello_list(State(app): State<Arc<App>>, UrlPath(list): UrlPath<String>) -> Response {
+async fn trello_list(Target(app, list): Target) -> Response {
     let data = script::data_of(&app);
     let known = {
         let (app, data) = (Arc::clone(&app), data.clone());
@@ -1067,12 +996,7 @@ async fn from_compilation(
 }
 
 /// Answers a paused import, or retries one that failed or was stopped.
-async fn resume(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn resume(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     let body = match given(&headers, &bytes) {
         Ok(body) => body,
         Err(response) => return *response,
@@ -1104,28 +1028,20 @@ async fn job_on(
     start(&app, &id).map_or_else(said, ok)
 }
 
-async fn complete_transcription(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-) -> Response {
+async fn complete_transcription(Target(app, id): Target) -> Response {
     job_on(app, id, script::work::complete).await
 }
 
-async fn exact(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn exact(Target(app, id): Target) -> Response {
     job_on(app, id, script::exact::start).await
 }
 
-async fn speakers_retry(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn speakers_retry(Target(app, id): Target) -> Response {
     job_on(app, id, script::work::retry_speakers).await
 }
 
 /// A compilation's reused cases' videos, brought in for its opening's intro clips (all not yet in, by default).
-async fn reuses(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn reuses(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     let body = match given(&headers, &bytes) {
         Ok(body) => body,
         Err(response) => return *response,
@@ -1149,7 +1065,7 @@ async fn reuses(
 }
 
 /// Stops whatever runs on the script (its import, running or in line, and Claude) without deleting it (#202).
-async fn stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn stop(Target(app, id): Target) -> Response {
     on_script(app, id, |app, data, id| {
         script::imports::stop(app, data, id, "stopped from the script")
     })
@@ -1157,12 +1073,7 @@ async fn stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Resp
 }
 
 /// A file attached to a message in the script's chat, streamed here until the message adds it to the footage.
-async fn upload(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> Response {
+async fn upload(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Response {
     let query = query.unwrap_or_default();
     let name = crate::http::host::query_param(&query, "name").unwrap_or_default();
     let size = crate::http::host::query_param(&query, "size");
@@ -1234,7 +1145,7 @@ async fn upload(
 }
 
 /// The case's research as the page shows it (`null`: none yet).
-async fn research(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn research(Target(app, id): Target) -> Response {
     on_script(app, id, |_, data, id| {
         Ok(script::research::shown(&store::script_dir(data, id)?))
     })
@@ -1242,7 +1153,7 @@ async fn research(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> 
 }
 
 /// Looks for the case's news again.
-async fn research_again(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn research_again(Target(app, id): Target) -> Response {
     let data = script::data_of(&app);
     if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
@@ -1253,7 +1164,7 @@ async fn research_again(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String
 }
 
 /// What a reviewer would flag on the script as it is, and the Letter pages its Doc runs: shown before sharing.
-async fn audit(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn audit(Target(app, id): Target) -> Response {
     reply(
         run(&app, move |app, data| {
             let script = app.script.read_for(app, data, &id)?;
@@ -1268,7 +1179,7 @@ async fn audit(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Res
 }
 
 /// Shares the script for review: it runs on its own; refused at once says so, else the script says it's sharing.
-async fn share(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn share(Target(app, id): Target) -> Response {
     let data = script::data_of(&app);
     if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
@@ -1297,12 +1208,12 @@ async fn share(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Res
     )
 }
 
-async fn share_cancel(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn share_cancel(Target(app, id): Target) -> Response {
     ok(json!({"cancelled": app.script.reviews.cancel(&id)}))
 }
 
 /// A script's review as the page shows it: its notes, its blocks as shared, its approval.
-async fn review(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn review(Target(app, id): Target) -> Response {
     let data = script::data_of(&app);
     if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
@@ -1313,7 +1224,7 @@ async fn review(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Re
 }
 
 /// Deletes the script's review link for good: reviewers lose the page and their notes.
-async fn review_remove(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn review_remove(Target(app, id): Target) -> Response {
     let data = script::data_of(&app);
     if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
@@ -1325,7 +1236,7 @@ async fn review_remove(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>
 }
 
 /// Makes the script as it is now the review's only version, v1, on the same link.
-async fn review_compress(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn review_compress(Target(app, id): Target) -> Response {
     let data = script::data_of(&app);
     if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
@@ -1337,12 +1248,7 @@ async fn review_compress(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Strin
 }
 
 /// `{approve}`: approves the latest shared version (`false` takes it back); the review as it stands after.
-async fn review_approval(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn review_approval(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     let body = match given(&headers, &bytes) {
         Ok(body) => body,
         Err(response) => return *response,
@@ -1365,12 +1271,7 @@ async fn review_approval(
 }
 
 /// A note left from Edit on the review page, as a reviewer leaves one.
-async fn review_note(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
+async fn review_note(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
     let body = match given(&headers, &bytes) {
         Ok(body) => body,
         Err(response) => return *response,
@@ -1385,10 +1286,7 @@ async fn review_note(
         .map_or_else(said, |()| ok(json!({"ok": true})))
 }
 
-async fn review_note_delete(
-    State(app): State<Arc<App>>,
-    UrlPath((id, note)): UrlPath<(String, String)>,
-) -> Response {
+async fn review_note_delete(Target(app, (id, note)): Target<(String, String)>) -> Response {
     let data = script::data_of(&app);
     if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
@@ -1399,8 +1297,7 @@ async fn review_note_delete(
 }
 
 async fn review_reply(
-    State(app): State<Arc<App>>,
-    UrlPath((id, note)): UrlPath<(String, String)>,
+    Target(app, (id, note)): Target<(String, String)>,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
@@ -1419,8 +1316,7 @@ async fn review_reply(
 
 /// `{verdict: "confirmed" | "notFixed", text?}`: a person's word on a fix.
 async fn review_check(
-    State(app): State<Arc<App>>,
-    UrlPath((id, note)): UrlPath<(String, String)>,
+    Target(app, (id, note)): Target<(String, String)>,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {

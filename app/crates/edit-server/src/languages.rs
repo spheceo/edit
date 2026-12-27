@@ -22,13 +22,13 @@
 //! The language's cached card text is shared by the edit and its earlier videos for the duration of that export.
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::Request;
 use axum::http::StatusCode;
-use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use edit_core::{Clip, ClipContent, InLanguage, Media, Project, ScriptBlock, TextAlign, TextStyle};
@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 
 use crate::ask_claude::{self, Question};
 use crate::http::body::Body;
-use crate::http::error::{bad, ApiResult};
+use crate::http::error::bad;
 use crate::in_language::{known, language_name, LANGUAGE_NAMES, ORIGINAL};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::routes::{live_or_404, raw_json};
@@ -1641,16 +1641,12 @@ pub fn routes() -> Router<Arc<App>> {
     )
 }
 
-async fn languages_now(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn languages_now(Target(app, id): Target) -> Reply {
     live_or_404(&app, &id)?;
     Ok(raw_json(StatusCode::OK, state_of(&id).to_string()))
 }
 
-async fn add_language(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn add_language(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::optional(request).await?;
     let code = body
         .string("language")?

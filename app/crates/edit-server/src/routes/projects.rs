@@ -15,9 +15,10 @@
 //!   DELETE /api/projects/{id}                 {ok: true}
 //!   GET    /api/projects/{id}/frame/{frame}   PNG (`?max=` longest side, `?v=` cacheable)
 
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -46,7 +47,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/projects/{id}/frame/{frame}", get(frame))
 }
 
-async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn list(State(app): State<Arc<App>>) -> Reply {
     let projects = blocking(move || app.store.visible()).await?;
     Ok(Json(json!({ "projects": projects })).into_response())
 }
@@ -61,7 +62,7 @@ fn settings_for(body: &Body) -> ApiResult<Settings> {
     })
 }
 
-async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     let from_afar = request.headers().contains_key(FROM_AFAR);
     let body = Body::read(request).await?;
     let name = body.required_string("name")?;
@@ -112,7 +113,7 @@ fn unknown_style(given: &str) -> ApiError {
     ))
 }
 
-async fn read(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn read(Target(app, id): Target) -> Reply {
     let live = blocking(move || {
         let live = live_or_404(&app, &id)?;
         app.store.set_active(&id);
@@ -132,20 +133,12 @@ fn conflict(rev: u64, json: &str) -> Response {
     )
 }
 
-async fn save(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn save(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     put(app, id, body).await
 }
 
-async fn patch(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn patch(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     if body.has("project") {
         return Err(bad_shape(
@@ -159,7 +152,7 @@ async fn patch(
 }
 
 /// A save (routes.ts `putProject`): the whole project, or what changed (`patch`) against the revision it was made from.
-async fn put(app: Arc<App>, id: String, body: Body) -> ApiResult<Response> {
+async fn put(app: Arc<App>, id: String, body: Body) -> Reply {
     let base_rev = body.u64("base_rev")?;
     let origin = body.string("origin")?.unwrap_or_default();
     let whole = match body.raw("project") {
@@ -211,11 +204,7 @@ async fn put(app: Arc<App>, id: String, body: Body) -> ApiResult<Response> {
     .await?
 }
 
-async fn undo(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn undo(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::optional(request).await?;
     let chosen = body.has("revs") || body.has("back_to");
     let which = match body.value("revs")? {
@@ -255,16 +244,11 @@ async fn undo(
     .await
 }
 
-async fn redo(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn redo(Target(app, id): Target) -> Reply {
     undone(app, id, Undo::Redo, REDO_ORIGIN).await
 }
 
-async fn undone(
-    app: Arc<App>,
-    id: String,
-    which: Undo,
-    origin: &'static str,
-) -> ApiResult<Response> {
+async fn undone(app: Arc<App>, id: String, which: Undo, origin: &'static str) -> Reply {
     blocking(move || {
         live_or_404(&app, &id)?;
         let what = crate::changes::undo(&app.store, &id, which, origin).map_err(bad)?;
@@ -276,7 +260,7 @@ async fn undone(
 
 /// A cloud project goes from the cloud first (refused while someone else edits it or the cloud can't be reached);
 /// one only there, only there. Its effects' renders in the cloud go with it.
-async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn remove(Target(app, id): Target) -> Reply {
     let (local, renders) = {
         let (app, id) = (Arc::clone(&app), id.clone());
         blocking(move || {
@@ -326,10 +310,9 @@ fn u32_query(query: Option<&str>, name: &str) -> ApiResult<Option<u32>> {
 }
 
 async fn frame(
-    State(app): State<Arc<App>>,
-    Path((id, frame)): Path<(String, String)>,
+    Target(app, (id, frame)): Target<(String, String)>,
     RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+) -> Reply {
     let text = frame.trim_end_matches(".png");
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {

@@ -30,9 +30,10 @@
 
 use crate::fields::Fields as _;
 use crate::http::uri::component as url_encode;
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -98,7 +99,7 @@ fn param(query: Option<&str>, name: &str) -> Option<String> {
     query.and_then(|query| query_param(query, name))
 }
 
-async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn list(State(app): State<Arc<App>>) -> Reply {
     if !channels::enabled(&app) {
         return Ok(ok(
             json!({ "channels": [], "groups": [], "teacher": false }),
@@ -119,7 +120,7 @@ async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
     })))
 }
 
-async fn voices(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn voices(State(app): State<Arc<App>>) -> Reply {
     let listing = channels::voices(&app).await?;
     let given = if channels::enabled(&app) {
         match channels::list(&app, false).await {
@@ -140,7 +141,7 @@ async fn voices(State(app): State<Arc<App>>) -> ApiResult<Response> {
     })))
 }
 
-async fn board(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> ApiResult<Response> {
+async fn board(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Reply {
     need_teacher(&app)?;
     let link = param(raw.as_deref(), "url")
         .unwrap_or_default()
@@ -164,7 +165,7 @@ async fn board(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> ApiResul
     })))
 }
 
-async fn resolve(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> ApiResult<Response> {
+async fn resolve(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Reply {
     need_cloud(&app)?;
     let url = param(raw.as_deref(), "url").unwrap_or_default();
     Ok(ok(
@@ -178,7 +179,7 @@ fn nonempty(value: Option<&Value>) -> Option<&str> {
         .filter(|text| !text.trim().is_empty())
 }
 
-async fn add(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn add(State(app): State<Arc<App>>, request: Request) -> Reply {
     need_teacher(&app)?;
     let body = Body::read(request).await?;
     let title = body.value("title")?;
@@ -214,11 +215,7 @@ async fn add(State(app): State<Arc<App>>, request: Request) -> ApiResult<Respons
     Ok(ok(json!({ "channel": channel })))
 }
 
-async fn link(
-    State(app): State<Arc<App>>,
-    Path(key): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn link(Target(app, key): Target, request: Request) -> Reply {
     need_teacher(&app)?;
     let body = Body::read(request).await?;
     let url = body.value("url")?;
@@ -242,11 +239,7 @@ async fn link(
     Ok(ok(json!({ "channel": channel })))
 }
 
-async fn videos(
-    State(app): State<Arc<App>>,
-    Path(key): Path<String>,
-    RawQuery(raw): RawQuery,
-) -> ApiResult<Response> {
+async fn videos(Target(app, key): Target, RawQuery(raw): RawQuery) -> Reply {
     need_cloud(&app)?;
     let Some(channel) = channels::get(&app, &key).await? else {
         return Err(ApiError::new(
@@ -289,10 +282,7 @@ fn check_move_turn(app: &App, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-async fn move_project(
-    State(app): State<Arc<App>>,
-    Path((key, id)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn move_project(Target(app, (key, id)): Target<(String, String)>) -> Reply {
     let found = {
         let (app, id) = (Arc::clone(&app), id.clone());
         blocking(move || app.store.get(&id)).await?
@@ -344,7 +334,7 @@ async fn move_project(
     ))
 }
 
-async fn read(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiResult<Response> {
+async fn read(Target(app, key): Target) -> Reply {
     need_cloud(&app)?;
     let Some(channel) = channels::get(&app, &key).await? else {
         return Err(ApiError::new(
@@ -409,11 +399,7 @@ async fn read(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiResult
     })))
 }
 
-async fn change(
-    State(app): State<Arc<App>>,
-    Path(key): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn change(Target(app, key): Target, request: Request) -> Reply {
     need_teacher(&app)?;
     let body = Body::read(request).await?;
     let mut args = Map::new();
@@ -491,7 +477,7 @@ async fn change(
     Ok(ok(json!({ "channel": channel })))
 }
 
-async fn put_away(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiResult<Response> {
+async fn put_away(Target(app, key): Target) -> Reply {
     need_teacher(&app)?;
     mutation(
         &app,
@@ -503,7 +489,7 @@ async fn put_away(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiRe
     Ok(ok(json!({ "ok": true })))
 }
 
-async fn restore(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiResult<Response> {
+async fn restore(Target(app, key): Target) -> Reply {
     need_cloud(&app)?;
     let Some(mut channel) = channels::get(&app, &key).await? else {
         return Err(ApiError::new(
@@ -544,7 +530,7 @@ fn changed(app: &App) {
     app.channels.forget();
 }
 
-async fn read_group(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiResult<Response> {
+async fn read_group(Target(app, key): Target) -> Reply {
     need_cloud(&app)?;
     let groups = query(&app, "groups:listGroups", json!({})).await?;
     let group = groups
@@ -562,7 +548,7 @@ async fn read_group(State(app): State<Arc<App>>, Path(key): Path<String>) -> Api
     ))
 }
 
-async fn make_group(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn make_group(State(app): State<Arc<App>>, request: Request) -> Reply {
     need_teacher(&app)?;
     let body = Body::read(request).await?;
     let given = body.value("channels")?;
@@ -597,11 +583,7 @@ async fn make_group(State(app): State<Arc<App>>, request: Request) -> ApiResult<
     Ok(ok(json!({ "group": group })))
 }
 
-async fn change_group(
-    State(app): State<Arc<App>>,
-    Path(key): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn change_group(Target(app, key): Target, request: Request) -> Reply {
     need_teacher(&app)?;
     let body = Body::read(request).await?;
     let mut args = Map::new();
@@ -620,10 +602,7 @@ async fn change_group(
     Ok(ok(json!({ "group": group })))
 }
 
-async fn put_group_away(
-    State(app): State<Arc<App>>,
-    Path(key): Path<String>,
-) -> ApiResult<Response> {
+async fn put_group_away(Target(app, key): Target) -> Reply {
     need_teacher(&app)?;
     mutation(&app, "groups:archiveGroup", json!({ "key": key })).await?;
     diag::info!(
@@ -634,11 +613,7 @@ async fn put_group_away(
     Ok(ok(json!({ "ok": true })))
 }
 
-async fn add_to_group(
-    State(app): State<Arc<App>>,
-    Path(key): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn add_to_group(Target(app, key): Target, request: Request) -> Reply {
     need_teacher(&app)?;
     let body = Body::read(request).await?;
     let Some(Value::String(channel)) = body.value("channel")? else {
@@ -654,10 +629,7 @@ async fn add_to_group(
     Ok(ok(json!({ "group": group })))
 }
 
-async fn take_out_of_group(
-    State(app): State<Arc<App>>,
-    Path((key, channel)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn take_out_of_group(Target(app, (key, channel)): Target<(String, String)>) -> Reply {
     need_teacher(&app)?;
     let left = mutation(
         &app,
@@ -673,11 +645,7 @@ async fn take_out_of_group(
     Ok(ok(left))
 }
 
-async fn move_into_group(
-    State(app): State<Arc<App>>,
-    Path(_key): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn move_into_group(Target(app, _key): Target, request: Request) -> Reply {
     need_teacher(&app)?;
     let body = Body::read(request).await?;
     let Some(Value::String(item)) = body.value("item")? else {
@@ -690,7 +658,7 @@ async fn move_into_group(
 
 // ── Watermarks ──
 
-async fn watermarks(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> ApiResult<Response> {
+async fn watermarks(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Reply {
     let id = param(raw.as_deref(), "project").filter(|id| !id.is_empty());
     let channel = match id {
         Some(id) => {
@@ -716,10 +684,7 @@ async fn watermarks(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Api
     )?))
 }
 
-async fn watermark_picture(
-    State(app): State<Arc<App>>,
-    Path(key): Path<String>,
-) -> ApiResult<Response> {
+async fn watermark_picture(Target(app, key): Target) -> Reply {
     let channel = channels::read(&app, &key).await?;
     let path = channel_marks::channel_picture(&app, &channel)
         .await
@@ -744,11 +709,7 @@ async fn watermark_picture(
         .into_response())
 }
 
-async fn upload_watermark(
-    State(app): State<Arc<App>>,
-    Path(key): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn upload_watermark(Target(app, key): Target, request: Request) -> Reply {
     need_teacher(&app)?;
     let bytes = bounded(request, channel_marks::UPLOAD_LIMIT)
         .await?
@@ -829,11 +790,7 @@ fn preview_response(preview: channel_marks::Preview) -> Response {
     response
 }
 
-async fn preview_saved(
-    State(app): State<Arc<App>>,
-    Path(key): Path<String>,
-    RawQuery(raw): RawQuery,
-) -> ApiResult<Response> {
+async fn preview_saved(Target(app, key): Target, RawQuery(raw): RawQuery) -> Reply {
     let channel = channels::read(&app, &key).await?;
     let ask = preview_ask(raw.as_deref())?;
     Ok(preview_response(
@@ -842,11 +799,10 @@ async fn preview_saved(
 }
 
 async fn preview_given(
-    State(app): State<Arc<App>>,
-    Path(key): Path<String>,
+    Target(app, key): Target,
     RawQuery(raw): RawQuery,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let channel = channels::read(&app, &key).await?;
     let bytes = bounded(request, channel_marks::UPLOAD_LIMIT)
         .await?
@@ -862,11 +818,7 @@ async fn preview_given(
 
 // ── An older edit prepared for a channel ──
 
-async fn prepare(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn prepare(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::optional(request).await?;
     let choice = body.value("channel")?;
     Ok(ok(channels::prepare_edit(&app, &id, choice).await?))
@@ -950,7 +902,7 @@ fn record_activity(home: &std::path::Path, id: &str, at: u64) -> Result<(), Stri
     crate::files::write_atomic(&file, &bytes).map_err(|e| e.to_string())
 }
 
-async fn mark_activity(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn mark_activity(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let key = body
         .string("key")?
@@ -982,7 +934,7 @@ async fn mark_activity(State(app): State<Arc<App>>, request: Request) -> ApiResu
     Ok(ok(json!({ "ok": marked })))
 }
 
-async fn mark_seen(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn mark_seen(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let key = body.value("key")?;
     let Some(key) = key
@@ -1015,7 +967,7 @@ async fn mark_seen(State(app): State<Arc<App>>, request: Request) -> ApiResult<R
     Ok(ok(json!({ "ok": marked })))
 }
 
-async fn later(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn later(State(app): State<Arc<App>>) -> Reply {
     if !app.cloud.enabled() {
         return Ok(ok(json!({ "entries": [] })));
     }
@@ -1061,7 +1013,7 @@ async fn later(State(app): State<Arc<App>>) -> ApiResult<Response> {
     Ok(ok(json!({ "entries": entries })))
 }
 
-async fn mark_later(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn mark_later(State(app): State<Arc<App>>, request: Request) -> Reply {
     if !app.cloud.enabled() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,

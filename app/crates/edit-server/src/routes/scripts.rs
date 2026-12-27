@@ -15,9 +15,10 @@
 //!   GET  /api/projects/{id}/research/{item}/image   the found image (from the cloud the first time on another Mac)
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 
-use axum::extract::{Path as UrlPath, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -71,11 +72,7 @@ async fn loose(request: Request) -> Value {
 }
 
 /// The script read and attached to the project, its import started.
-async fn attach(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn attach(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let url = body.required_string("url")?;
     let recording_error = body
@@ -138,7 +135,7 @@ fn project_reply(app: &App, id: &str, live: &crate::store::Live) -> Response {
 /// `project.script` is cleared, with nothing else: its clips, media, captions and voice-overs stay as they are, and the
 /// save is a revision of its own (undo brings the script back). A script it was made from no longer names
 /// it as its edit, and its import's job is forgotten; the script itself is never touched.
-async fn detach(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
+async fn detach(Target(app, id): Target) -> Reply {
     live_or_404(&app, &id)?;
     if app.project_scripts.working(&id) {
         return Err(ApiError::new(
@@ -186,11 +183,7 @@ async fn detach(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Ap
 }
 
 /// The narration held, or let go: a yes isn't held again by the channel's add-on.
-async fn narration_hold(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn narration_hold(Target(app, id): Target, request: Request) -> Reply {
     live_or_404(&app, &id)?;
     let given = loose(request).await;
     let hold = given.get("hold") != Some(&json!(false));
@@ -208,7 +201,7 @@ async fn narration_hold(
     Ok(Json(json!({"hold": hold, "ok": true})).into_response())
 }
 
-async fn job(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
+async fn job(Target(app, id): Target) -> Reply {
     let live = live_or_404(&app, &id)?;
     Ok(Json(
         json!({"job": job_of(&app, &id), "unfinished": project_script::unfinished(&live.project)}),
@@ -236,11 +229,7 @@ fn recut_of(query: Option<&str>) -> ApiResult<bool> {
 }
 
 /// The import carried on, or the edit laid out again (`recut`).
-async fn resume(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn resume(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let recut = recut_of(query.as_deref())?;
     live_or_404(&app, &id)?;
     may_write(&app, &id)
@@ -260,19 +249,12 @@ async fn resume(
     Ok(Json(json!({"job": job_of(&app, &id)})).into_response())
 }
 
-async fn pull_changes(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-) -> ApiResult<Response> {
+async fn pull_changes(Target(app, id): Target) -> Reply {
     let report = project_script::changes(&app, &id).await.map_err(bad)?;
     Ok(Json(report).into_response())
 }
 
-async fn pull(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn pull(Target(app, id): Target, request: Request) -> Reply {
     let given = loose(request).await;
     let apply = given.get("apply") == Some(&json!(true));
     let report = project_script::pull(&app, &id, apply).await.map_err(bad)?;
@@ -280,11 +262,7 @@ async fn pull(
 }
 
 /// Footage the import couldn't fetch: another link for it (`url`), or go on without it (`skip`).
-async fn footage(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn footage(Target(app, id): Target, request: Request) -> Reply {
     live_or_404(&app, &id)?;
     let given = loose(request).await;
     let file = given.text("file").to_owned();
@@ -299,10 +277,7 @@ async fn footage(
     Ok(Json(json!({"job": job_of(&app, &id)})).into_response())
 }
 
-async fn research_list(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-) -> ApiResult<Response> {
+async fn research_list(Target(app, id): Target) -> Reply {
     live_or_404(&app, &id)?;
     let home = app.store.home().to_path_buf();
     let collecting = app.research.collecting(&id);
@@ -321,11 +296,7 @@ async fn research_list(
 }
 
 /// Images collected for the project's review, in the background.
-async fn research_collect(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn research_collect(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let queries = match body.value("queries")? {
         None => return Err(bad_shape("missing field `queries`")),
@@ -372,10 +343,9 @@ async fn research_collect(
 }
 
 async fn research_review(
-    State(app): State<Arc<App>>,
-    UrlPath((id, item)): UrlPath<(String, String)>,
+    Target(app, (id, item)): Target<(String, String)>,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     let body = Body::read(request).await?;
     let status = body.required_string("status")?;
     let origin = body.required_string("origin")?;
@@ -396,11 +366,10 @@ async fn research_review(
 }
 
 async fn research_image(
-    State(app): State<Arc<App>>,
-    UrlPath((id, item)): UrlPath<(String, String)>,
+    Target(app, (id, item)): Target<(String, String)>,
     method: Method,
     headers: HeaderMap,
-) -> ApiResult<Response> {
+) -> Reply {
     live_or_404(&app, &id)?;
     let found = research::items(app.store.home(), &id)
         .into_iter()

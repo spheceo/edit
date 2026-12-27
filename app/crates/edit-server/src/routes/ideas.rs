@@ -22,13 +22,14 @@
 //! Claude's tools are served at /mcp/ideas/<token> (mcp/scoped.rs), for the runs on this Mac only.
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
@@ -186,7 +187,7 @@ async fn source_of(app: &Arc<App>, link: &str) -> Result<Source, String> {
     Ok(sources::article(app, link).await?.0)
 }
 
-async fn workspaces(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn workspaces(State(app): State<Arc<App>>) -> Reply {
     guard(&app)?;
     Ok(
         Json(json!({ "workspaces": workspaces_of(app.store.signed.granted().as_deref()) }))
@@ -226,7 +227,7 @@ async fn places(
     }
 }
 
-async fn home(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn home(State(app): State<Arc<App>>) -> Reply {
     guard(&app)?;
     let given = app.store.signed.granted();
     let mine = workspaces_of(given.as_deref());
@@ -364,7 +365,7 @@ async fn home(State(app): State<Arc<App>>) -> ApiResult<Response> {
     .into_response())
 }
 
-async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
     let channel = match string_of(&body, "channel").filter(|key| !key.is_empty()) {
@@ -508,7 +509,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
     Ok(Json(json!({ "ideas": made, "refused": refused })).into_response())
 }
 
-async fn from_card(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn from_card(State(app): State<Arc<App>>, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
     let Some(card) = string_of(&body, "card")
@@ -734,7 +735,7 @@ async fn page_of(app: &Arc<App>, id: &str) -> ApiResult<(Idea, Value)> {
     Ok((idea, page))
 }
 
-async fn page(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn page(Target(app, id): Target) -> Reply {
     guard_id(&app, &id).await?;
     let (idea, mut shown) = page_of(&app, &id).await?;
     // Footage nobody has checked, named as it's opened.
@@ -1135,11 +1136,7 @@ async fn change_checked(
     }
 }
 
-async fn patch(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn patch(Target(app, id): Target, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let body = read_json(request).await?;
     let patch = Arc::new(read_patch(&body)?);
@@ -1167,7 +1164,7 @@ async fn patch(
     Ok(Json(json!({ "idea": idea, "rev": rev })).into_response())
 }
 
-async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn remove(Target(app, id): Target) -> Reply {
     guard_id(&app, &id).await?;
     app.ideas.runs.stop(&id);
     app.ideas
@@ -1178,11 +1175,7 @@ async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResul
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn repackage(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn repackage(Target(app, id): Target, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let body = read_json(request).await.unwrap_or_else(|_| json!({}));
     let who = by(&app);
@@ -1271,11 +1264,7 @@ fn chat_images(id: &str, given: Option<&Value>) -> ApiResult<Vec<Image>> {
         .collect()
 }
 
-async fn chat(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn chat(Target(app, id): Target, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let body = read_json(request).await?;
     send_chat(
@@ -1298,12 +1287,12 @@ pub(super) async fn send_chat(
     super::chat_queue::answer(run::chat(app, id, text, images).await, failed)
 }
 
-async fn stop(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn stop(Target(app, id): Target) -> Reply {
     guard_id(&app, &id).await?;
     Ok(Json(json!({ "stopped": app.ideas.runs.stop(&id) })).into_response())
 }
 
-async fn comments(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn comments(Target(app, id): Target) -> Reply {
     guard_id(&app, &id).await?;
     let Some((idea, _)) = app.ideas.docs.get(&id).await.map_err(failed)? else {
         return Err(not_found("This idea was deleted."));
@@ -1340,11 +1329,7 @@ async fn comments(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiRes
     Ok(Json(json!({ "changes": idea.changes })).into_response())
 }
 
-async fn send(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn send(Target(app, id): Target, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let body = read_json(request).await?;
     let Some(lane) = string_of(&body, "lane").map(str::to_owned) else {
@@ -1433,7 +1418,7 @@ async fn send(
     Ok(Json(json!({ "idea": idea })).into_response())
 }
 
-async fn update_card(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn update_card(Target(app, id): Target) -> Reply {
     guard_id(&app, &id).await?;
     let who = by(&app);
     let Some((found, _)) = app.ideas.docs.get(&id).await.map_err(failed)? else {
@@ -1531,12 +1516,7 @@ async fn picture_bytes(request: Request) -> ApiResult<(HeaderMap, Vec<u8>)> {
     Ok((headers, bytes.to_vec()))
 }
 
-async fn add_image(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> ApiResult<Response> {
+async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let (headers, bytes) = picture_bytes(request).await?;
     let name =
@@ -1555,11 +1535,10 @@ async fn add_image(
 
 /// A picture attached to a chat message: stored as the idea's are, but not one of its eight.
 async fn add_chat_image(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
+    Target(app, id): Target,
     RawQuery(query): RawQuery,
     request: Request,
-) -> ApiResult<Response> {
+) -> Reply {
     guard_id(&app, &id).await?;
     let (headers, bytes) = picture_bytes(request).await?;
     let name =
@@ -1569,7 +1548,7 @@ async fn add_chat_image(
 }
 
 /// A picture's bytes for the page: from the idea's folder on R2, YouTube's own, or a board's through the relay.
-async fn picture(app: &App, key: Option<&str>, url: Option<&str>) -> ApiResult<Response> {
+async fn picture(app: &App, key: Option<&str>, url: Option<&str>) -> Reply {
     if let Some(key) = key {
         let (bytes, kind) = cloud::get_picture(app, key)
             .await
@@ -1631,10 +1610,7 @@ async fn image_of(app: &Arc<App>, id: &str) -> ApiResult<Idea> {
     }
 }
 
-async fn chat_image(
-    State(app): State<Arc<App>>,
-    Path((id, image)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn chat_image(Target(app, (id, image)): Target<(String, String)>) -> Reply {
     let idea = image_of(&app, &id).await?;
     let Some(found) = idea
         .chat
@@ -1648,10 +1624,7 @@ async fn chat_image(
 }
 
 /// A picture Claude showed in the chat (a frame, a sheet), kept in the idea's folder.
-async fn file(
-    State(app): State<Arc<App>>,
-    Path((id, file)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn file(Target(app, (id, file)): Target<(String, String)>) -> Reply {
     guard_id(&app, &id).await?;
     if !crate::team_docs::matches(crate::re!(r"^[a-f0-9]+\.(png|jpg|webp|gif)$"), &file) {
         return Err(not_found("No such picture."));
@@ -1659,10 +1632,7 @@ async fn file(
     picture(&app, Some(&format!("edit/ideas/{id}/{file}")), None).await
 }
 
-async fn image(
-    State(app): State<Arc<App>>,
-    Path((id, image)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn image(Target(app, (id, image)): Target<(String, String)>) -> Reply {
     let idea = image_of(&app, &id).await?;
     let Some(found) = idea.images.iter().find(|one| one.id == image) else {
         return Err(not_found("That picture isn't with this idea."));

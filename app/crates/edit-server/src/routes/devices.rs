@@ -4,13 +4,14 @@
 //! streamed files. Only the loopback router mounts these routes. The browser and CLI supply an id, never a hostname
 //! or a credential. There is no fallback to another computer.
 
+use crate::http::{Reply, Target};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{any, delete, get};
@@ -120,7 +121,7 @@ fn effect_root(path: &str) -> Option<&str> {
     .then_some(root)
 }
 
-fn scene(app: &App, folder: Folder, query: Option<&str>) -> ApiResult<Response> {
+fn scene(app: &App, folder: Folder, query: Option<&str>) -> Reply {
     let mut previews = app.devices.previews.lock();
     let folders = previews.current(app);
     let ticket = if let Some((ticket, _)) = folders.iter().find(|(_, f)| **f == folder) {
@@ -163,7 +164,7 @@ fn preview_path(path: &str) -> Option<(&str, &str)> {
     Some((ticket, rest))
 }
 
-async fn preview(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn preview(State(app): State<Arc<App>>, request: Request) -> Reply {
     let missing = || not_found("No such effect file.");
     if request.method() != Method::GET || request.headers().contains_key(header::UPGRADE) {
         return Err(missing());
@@ -281,7 +282,7 @@ impl Directory {
     }
 }
 
-async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn list(State(app): State<Arc<App>>) -> Reply {
     if app.accounts.person().is_none() && app.accounts.has_session() {
         app.accounts.token_when_ready().await.ok_or_else(sign_in)?;
     }
@@ -323,10 +324,7 @@ async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
 
 /// Takes a computer off this person's list. The relay deletes its tunnel and nothing on the computer itself; Edit
 /// opened there while signed in asks for a new one, so it comes back by being used.
-async fn forget(
-    State(app): State<Arc<App>>,
-    Path(machine): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
+async fn forget(Target(app, machine): Target) -> ApiResult<Json<serde_json::Value>> {
     if !valid_id(&machine) {
         return Err(bad("Invalid computer id."));
     }
@@ -413,11 +411,7 @@ fn routed_path(path: &str, machine: &str) -> ApiResult<String> {
     Ok(format!("/{rest}"))
 }
 
-async fn proxy(
-    State(app): State<Arc<App>>,
-    Path((machine, _)): Path<(String, String)>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn proxy(Target(app, (machine, _)): Target<(String, String)>, request: Request) -> Reply {
     let path = routed_path(request.uri().path(), &machine)?;
     let (base, token, owner) = destination(&app, &machine).await?;
     if request.method() == Method::GET {
@@ -467,7 +461,7 @@ async fn forward(
     path: &str,
     request: Request,
     preview: Option<&str>,
-) -> ApiResult<Response> {
+) -> Reply {
     let (parts, body) = request.into_parts();
     let query = parts
         .uri
@@ -596,12 +590,11 @@ async fn forward(
 
 /// Only the page's JSON text goes both ways. A lost connection ends this socket and the page reconnects to the same id.
 async fn socket(
-    State(app): State<Arc<App>>,
-    Path(machine): Path<String>,
+    Target(app, machine): Target,
     Query(query): Query<std::collections::HashMap<String, String>>,
     headers: axum::http::HeaderMap,
     upgrade: WebSocketUpgrade,
-) -> ApiResult<Response> {
+) -> Reply {
     let mut changes = app.accounts.subscribe();
     let (base, token, _) = destination(&app, &machine).await?;
     let mut remote = tokio::time::timeout(

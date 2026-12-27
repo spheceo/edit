@@ -12,6 +12,7 @@
 //!   GET  /api/memory/record          the memory record: now, peak, snapshot, isolation, estimates
 
 use crate::fields::Fields as _;
+use crate::http::Reply;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::config::current_build;
-use crate::http::error::{not_found, ApiResult};
+use crate::http::error::not_found;
 use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::tunnel::ThroughDoor;
@@ -45,7 +46,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/memory/record", get(memory_record))
 }
 
-async fn font(Path(file): Path<String>) -> ApiResult<Response> {
+async fn font(Path(file): Path<String>) -> Reply {
     let bytes =
         edit_render::text::bundled_font_bytes(&file).ok_or_else(|| not_found("no such font"))?;
     let kind = if file.ends_with(".otf") {
@@ -84,7 +85,7 @@ fn present(ran: std::io::Result<crate::process::Output>) -> bool {
     }
 }
 
-async fn setup(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn setup(State(app): State<Arc<App>>) -> Reply {
     let ffmpeg = crate::spawn_blocking(ffmpeg_present);
     // Research and map shots can also use Edit's signed Headless Shell on macOS.
     let browsers = Arc::clone(&app.effects.browsers);
@@ -224,10 +225,7 @@ async fn memory(State(app): State<Arc<App>>, away: Option<Extension<ThroughDoor>
     Json(memory_answer(answer, away.is_some())).into_response()
 }
 
-async fn memory_record(
-    State(app): State<Arc<App>>,
-    away: Option<Extension<ThroughDoor>>,
-) -> ApiResult<Response> {
+async fn memory_record(State(app): State<Arc<App>>, away: Option<Extension<ThroughDoor>>) -> Reply {
     let record = Arc::clone(&app.platform.record);
     let view = blocking(move || {
         let view = record.view();

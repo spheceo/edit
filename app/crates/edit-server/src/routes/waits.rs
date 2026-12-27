@@ -7,6 +7,7 @@
 //!   DELETE /api/watches/{id}            {removed} (this machine's command only)
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -14,9 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use futures_util::StreamExt;
@@ -75,10 +76,7 @@ fn spec_from(given: &Map<String, Value>) -> ApiResult<Spec> {
     waits::spec_of(given).map_err(bad)
 }
 
-async fn wait(
-    State(app): State<Arc<App>>,
-    Query(query): Query<HashMap<String, String>>,
-) -> ApiResult<Response> {
+async fn wait(State(app): State<Arc<App>>, Query(query): Query<HashMap<String, String>>) -> Reply {
     let given: Map<String, Value> = query
         .into_iter()
         .map(|(name, value)| (name, Value::String(value)))
@@ -202,7 +200,7 @@ async fn wait(
         .into_response())
 }
 
-async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn list(State(app): State<Arc<App>>) -> Reply {
     let watches = blocking(move || {
         waits::read_watches(app.store.home())
             .iter()
@@ -213,7 +211,7 @@ async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
     Ok(Json(json!({ "watches": watches })).into_response())
 }
 
-async fn add(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn add(State(app): State<Arc<App>>, request: Request) -> Reply {
     local_cli(peer_of(&request), request.headers())?;
     let body = JsonBody::read(request).await?;
     let mut given = Map::new();
@@ -244,11 +242,7 @@ async fn add(State(app): State<Arc<App>>, request: Request) -> ApiResult<Respons
     Ok(Json(answer).into_response())
 }
 
-async fn remove(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn remove(Target(app, id): Target, request: Request) -> Reply {
     local_cli(peer_of(&request), request.headers())?;
     let removed = blocking(move || waits::remove_watch(&app, &id))
         .await?

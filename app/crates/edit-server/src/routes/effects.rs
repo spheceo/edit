@@ -11,9 +11,10 @@
 //!   GET  /v1/3dtiles/…                       the map page's tiles, through the relay with this Edit's sign-in
 
 use crate::fields::Fields as _;
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -52,7 +53,7 @@ async fn asked(request: Request) -> (Option<String>, bool) {
     (name, body.get("force") == Some(&Value::Bool(true)))
 }
 
-async fn list(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn list(Target(app, id): Target) -> Reply {
     crate::effects::versions::bring(&app, &id).await;
     let effects = blocking(move || -> ApiResult<Value> {
         live_or_404(&app, &id)?;
@@ -63,11 +64,7 @@ async fn list(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<
     Ok(raw_json(StatusCode::OK, effects.to_string()))
 }
 
-async fn start(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn start(Target(app, id): Target, request: Request) -> Reply {
     {
         let (app, id) = (Arc::clone(&app), id.clone());
         blocking(move || live_or_404(&app, &id).map(|_| ())).await??;
@@ -87,11 +84,7 @@ async fn start(
     Ok(raw_json(StatusCode::OK, started.to_string()))
 }
 
-async fn cancel(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn cancel(Target(app, id): Target, request: Request) -> Reply {
     {
         let (app, id) = (Arc::clone(&app), id.clone());
         blocking(move || live_or_404(&app, &id).map(|_| ())).await??;
@@ -107,12 +100,7 @@ async fn cancel(
 /// The deepest an effect's file is asked for: three folders in its own, eight in the map's (effects.ts `PARTS`).
 const DEEPEST: usize = 3 + 8;
 
-async fn file(
-    State(app): State<Arc<App>>,
-    method: Method,
-    headers: HeaderMap,
-    uri: Uri,
-) -> ApiResult<Response> {
+async fn file(State(app): State<Arc<App>>, method: Method, headers: HeaderMap, uri: Uri) -> Reply {
     let rest = uri.path().strip_prefix("/api/effects/").unwrap_or("");
     let segments: Vec<String> = rest.split('/').map(effects::decode_segment).collect();
     // As Bun's router: `{key}/{id}/{name}` and one to `DEEPEST` parts after, none of them empty.
@@ -130,7 +118,7 @@ async fn file(
 }
 
 /// A frame a render's own page hands back.
-async fn picture(State(app): State<Arc<App>>, uri: Uri, request: Request) -> ApiResult<Response> {
+async fn picture(State(app): State<Arc<App>>, uri: Uri, request: Request) -> Reply {
     let rest = uri.path().strip_prefix("/api/effects/").unwrap_or("");
     let segments: Vec<String> = rest.split('/').map(effects::decode_segment).collect();
     effects::serve::picture(&app, &segments, request.into_body()).await

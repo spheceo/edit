@@ -7,6 +7,7 @@
 //!   PUT /api/icon   {style} → {style}: picked, and shown everywhere at once
 
 use crate::fields::Fields as _;
+use crate::http::Reply;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::http::body::Body;
-use crate::http::error::{bad, ApiResult};
+use crate::http::error::bad;
 use crate::App;
 
 /// The styles, as Settings lists them; the first is Edit's own.
@@ -53,7 +54,7 @@ async fn current(State(app): State<Arc<App>>) -> Response {
     Json(json!({ "style": read(app.store.home()) })).into_response()
 }
 
-async fn pick(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn pick(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let asked = body.string("style")?.unwrap_or_default();
     let style = style(&asked).ok_or_else(|| bad(format!("no icon style {asked:?}")))?;

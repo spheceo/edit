@@ -7,13 +7,13 @@
 //! Every session also has the web's tools (web_tools.rs) and Kanban's (kanban.rs), added here so no chat can be without
 //! them.
 
+use crate::http::Target;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -251,10 +251,7 @@ async fn scoped_request(
 macro_rules! route {
     ($server:expr) => {
         post(
-            |State(app): State<Arc<App>>,
-             Path(token): Path<String>,
-             headers: HeaderMap,
-             body: Bytes| async move {
+            |Target(app, token): Target, headers: HeaderMap, body: Bytes| async move {
                 scoped_request($server, app, token, headers, body).await
             },
         )

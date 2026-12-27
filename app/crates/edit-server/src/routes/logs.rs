@@ -16,6 +16,7 @@
 //! What leaves through the tunnel goes through `diag::for_team`, as what's sent does (`through_the_door`).
 
 use crate::fields::Fields as _;
+use crate::http::Reply;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -170,7 +171,7 @@ fn show_in_files(path: &std::path::Path) -> bool {
     )
 }
 
-async fn reveal(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn reveal(State(app): State<Arc<App>>) -> Reply {
     let path = app.store.home().join("logs").join("edit.log");
     if !blocking(move || show_in_files(&path)).await? {
         return Err(failed("couldn't open a file browser on this machine"));
@@ -271,7 +272,7 @@ async fn remote_logs(app: &App, mac: &str, asked: LogQuery) -> ApiResult<log_rea
         .map_err(bad)
 }
 
-async fn host_logs(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult<Response> {
+async fn host_logs(State(app): State<Arc<App>>, Query(query): Asked) -> Reply {
     let mac = mac_of(&app, &query).await?;
     let wanted = |name: &str| query.get(name).cloned();
     let lines = number(query.get("lines"));
@@ -327,7 +328,7 @@ fn tool_version(tool: &std::ffi::OsStr) -> Option<String> {
     )
 }
 
-async fn diagnostics(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn diagnostics(State(app): State<Arc<App>>) -> Reply {
     // Looking for the packaged copy also touches the disk. Do that on the same worker as -version.
     let ffmpeg = blocking(|| {
         let tool = crate::config::tool("ffmpeg");
@@ -354,7 +355,7 @@ async fn diagnostics(State(app): State<Arc<App>>) -> ApiResult<Response> {
     .into_response())
 }
 
-async fn client_log(request: axum::extract::Request) -> ApiResult<Response> {
+async fn client_log(request: axum::extract::Request) -> Reply {
     let body = Body::read(request).await?;
     let level = body.required_string("level")?;
     let message: String = body
@@ -370,7 +371,7 @@ async fn client_log(request: axum::extract::Request) -> ApiResult<Response> {
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
-async fn client_timings(request: axum::extract::Request) -> ApiResult<Response> {
+async fn client_timings(request: axum::extract::Request) -> Reply {
     static NAME: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"^(preview|script preview): [\w ,()]{1,80}$").ok());
     let body = Body::read(request).await?;
@@ -394,7 +395,7 @@ async fn client_timings(request: axum::extract::Request) -> ApiResult<Response> 
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
-async fn trace_open() -> ApiResult<Response> {
+async fn trace_open() -> Reply {
     let spans = blocking(|| {
         trace::flush();
         trace::open_records()
@@ -403,7 +404,7 @@ async fn trace_open() -> ApiResult<Response> {
     Ok(Json(json!({ "spans": spans })).into_response())
 }
 
-async fn timeline(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult<Response> {
+async fn timeline(State(app): State<Arc<App>>, Query(query): Asked) -> Reply {
     let id = query
         .get("id")
         .filter(|id| !id.trim().is_empty())
@@ -430,7 +431,7 @@ async fn timeline(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult
     Ok(Json(answer).into_response())
 }
 
-async fn timings(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult<Response> {
+async fn timings(State(app): State<Arc<App>>, Query(query): Asked) -> Reply {
     let mac = mac_of(&app, &query).await?;
     let from = since(&query, Some(86_400_000))?;
     let filter = Filter {
@@ -444,7 +445,7 @@ async fn timings(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult<
 }
 
 /// The team's problem reports of the last `days` (7 unless said), an admin's to read (problem_reports.rs).
-async fn reports(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult<Response> {
+async fn reports(State(app): State<Arc<App>>, Query(query): Asked) -> Reply {
     let days = query
         .get("days")
         .and_then(|days| days.trim().parse::<f64>().ok())
@@ -460,7 +461,7 @@ async fn reports(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult<
 }
 
 /// Every Mac's latest report, whether it's on or not.
-async fn latest_reports(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn latest_reports(State(app): State<Arc<App>>) -> Reply {
     if !app.accounts.has_session() {
         return Err(bad(crate::problem_reports::ADMINS_ONLY));
     }

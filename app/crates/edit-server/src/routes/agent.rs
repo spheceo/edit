@@ -16,11 +16,12 @@
 //! A message sent again with the same `send_id` (its answer lost on the way) gets the first one's answer, not a
 //! second message.
 
+use crate::http::{Reply, Target};
 use std::sync::Arc;
 use std::sync::LazyLock;
 
 use axum::body::Body as AxumBody;
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -87,7 +88,7 @@ async fn claude_setup(State(app): State<Arc<App>>) -> Response {
     Json(agent::setup(&app, None)).into_response()
 }
 
-async fn claude_action(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn claude_action(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let action = body.required_string("action")?;
     if !["diagnose", "repair", "login", "cancel"].contains(&action.as_str()) {
@@ -96,7 +97,7 @@ async fn claude_action(State(app): State<Arc<App>>, request: Request) -> ApiResu
     Ok(Json(agent::setup(&app, Some(&action))).into_response())
 }
 
-async fn models(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> ApiResult<Response> {
+async fn models(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
     let refresh = query
         .as_deref()
         .and_then(|query| query_param(query, "refresh"))
@@ -112,7 +113,7 @@ async fn model_choice(State(app): State<Arc<App>>) -> Response {
 }
 
 /// `{revision, effort, edit_effort}` merged into the pick, or `{project, model}`: that project's own model.
-async fn pick_model(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn pick_model(State(app): State<Arc<App>>, request: Request) -> Reply {
     let bytes = axum::body::to_bytes(request.into_body(), crate::http::body::BODY_LIMIT)
         .await
         .map_err(|_| bad("expected {revision, effort}"))?;
@@ -154,11 +155,7 @@ async fn pick_model(State(app): State<Arc<App>>, request: Request) -> ApiResult<
     Ok(Json(answer).into_response())
 }
 
-async fn chat_route(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn chat_route(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     here(&app, &id)?;
     let key = chat_key(&id, query.as_deref())?;
     Ok(Json(agent::chat_json(&app, &key).await).into_response())
@@ -178,11 +175,7 @@ impl Drop for Sending<'_> {
 
 static SEND_ID: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[\w-]{1,100}$").ok());
 
-async fn send(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
+async fn send(Target(app, id): Target, request: Request) -> Reply {
     let here = sent_here(&request);
     let body = Body::read(request).await?;
     let text = body.required_string("text")?;
@@ -330,10 +323,7 @@ async fn take_message(
 
 /// A picture in Edit's chat: kept by content, so it never changes; one shown on another computer comes from the
 /// cloud.
-async fn picture(
-    State(app): State<Arc<App>>,
-    Path((id, name)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn picture(Target(app, (id, name)): Target<(String, String)>) -> Reply {
     let valid = !id.is_empty()
         && id
             .chars()
@@ -375,17 +365,13 @@ async fn picture(
         .into_response())
 }
 
-async fn stop(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Response> {
+async fn stop(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let key = chat_key(&id, query.as_deref())?;
     let dropped = agent::stop(&app, &key, true, true).await;
     Ok(Json(json!({ "ok": true, "dropped": dropped })).into_response())
 }
 
-async fn pause(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn pause(Target(app, id): Target) -> Reply {
     let id = app
         .store
         .resolve(Some(&id))
@@ -394,7 +380,7 @@ async fn pause(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult
     Ok(Json(json!({ "ok": true, "paused": true })).into_response())
 }
 
-async fn resume(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn resume(Target(app, id): Target) -> Reply {
     let id = app
         .store
         .resolve(Some(&id))
@@ -403,20 +389,14 @@ async fn resume(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResul
     Ok(Json(json!({ "ok": true, "paused": false })).into_response())
 }
 
-async fn cancel_queued(
-    State(app): State<Arc<App>>,
-    Path((id, qid)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn cancel_queued(Target(app, (id, qid)): Target<(String, String)>) -> Reply {
     here(&app, &id)?;
     agent::ensure_loaded(&app, &id).await;
     let cancelled = agent::cancel_queued(&app, &id, &qid);
     Ok(Json(json!({ "ok": true, "cancelled": cancelled })).into_response())
 }
 
-async fn steer(
-    State(app): State<Arc<App>>,
-    Path((id, qid)): Path<(String, String)>,
-) -> ApiResult<Response> {
+async fn steer(Target(app, (id, qid)): Target<(String, String)>) -> Reply {
     here(&app, &id)?;
     may_write(&app, &id).await?;
     agent::steer(&app, &id, &qid).await.map_err(failed)?;

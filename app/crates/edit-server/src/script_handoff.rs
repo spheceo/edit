@@ -16,12 +16,13 @@
 //! given as its finished video plays whole. Research comes with the script and a channel grant is checked before creating a project.
 
 use crate::fields::Fields as _;
+use crate::http::Target;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -831,11 +832,7 @@ async fn list_route(State(app): State<Arc<App>>) -> Response {
     }
 }
 
-async fn import_route(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-    bytes: Bytes,
-) -> Response {
+async fn import_route(Target(app, id): Target, bytes: Bytes) -> Response {
     let asked = serde_json::from_slice::<Value>(&bytes)
         .ok()
         .filter(Value::is_object)

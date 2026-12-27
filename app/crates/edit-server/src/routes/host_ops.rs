@@ -8,6 +8,7 @@
 //!   GET  /api/storage/space     {bytes, free}: about what Settings > Storage's Free up space would free
 //!   POST /api/storage/space     {bytes, free}: frees it (cache_cleanup/by_hand.rs)
 
+use crate::http::Reply;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -98,7 +99,7 @@ fn run_host_command(home: &Path, port: u16, what: &str) -> Result<(), String> {
     ))
 }
 
-async fn mode(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn mode(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let Some(on) = field(&body, "on").and_then(|on| on.as_bool()) else {
         return Err(bad("on: true or false"));
@@ -143,7 +144,7 @@ async fn stop(State(app): State<Arc<App>>) -> Response {
         .into_response()
 }
 
-async fn open(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn open(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     if field(&body, "focus") == Some(Value::Bool(true)) {
         return Ok(Json(json!({ "shown": app.platform.window.show_desktop("") })).into_response());
@@ -157,7 +158,7 @@ async fn open(State(app): State<Arc<App>>, request: Request) -> ApiResult<Respon
     Ok(Json(json!({ "shown": app.platform.window.open(&path) })).into_response())
 }
 
-async fn cache(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn cache(State(app): State<Arc<App>>) -> Reply {
     let done = crate::cache_cleanup::Cleaner::done_on_home(&app).await;
     let view = blocking(move || {
         let mut ctx = cache_context(&app);
@@ -188,7 +189,7 @@ fn positive(value: Option<Value>) -> Option<u64> {
         .map(|value| value as u64)
 }
 
-async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> Reply {
     // An older client posts nothing: the pass now.
     let json_body = request
         .headers()
@@ -272,12 +273,12 @@ async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> ApiResult
     Ok(Json(answer).into_response())
 }
 
-async fn space(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn space(State(app): State<Arc<App>>) -> Reply {
     let could = by_hand::free_up(&app, true).await.map_err(failed)?;
     Ok(Json(json!(could)).into_response())
 }
 
-async fn free_space(State(app): State<Arc<App>>) -> ApiResult<Response> {
+async fn free_space(State(app): State<Arc<App>>) -> Reply {
     let freed = by_hand::free_up(&app, false).await.map_err(failed)?;
     Ok(Json(json!(freed)).into_response())
 }

@@ -12,15 +12,15 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::provider_process::Process;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
 use tokio::sync::mpsc;
 
 use crate::claude;
@@ -37,14 +37,7 @@ pub const MODELS: [&str; 3] = [DEEPSEEK, GLM, MUSE];
 pub const NOT_INSTALLED: &str =
     "OpenCode isn't installed or isn't on PATH. Install it from https://opencode.ai, sign in, then send your message again.";
 
-/// How long a CLI's `--version` check may take before it's taken as not working.
-pub const CHECK: Duration = Duration::from_secs(20);
-
-/// The most of a run's stderr kept for its error.
-const STDERR_KEPT: usize = 8 * 1024;
-
-/// How long a finished run may take to exit once its output has ended, before it's ended.
-const EXIT_GRACE: Duration = Duration::from_secs(5);
+pub use crate::provider_process::CHECK;
 
 /// Whether `id` is one of the OpenCode models Edit offers.
 pub fn is_model(id: &str) -> bool {
@@ -112,32 +105,7 @@ pub fn runs(binary: &Path) -> bool {
     binary.is_file() && run_check(binary, &["--version"], CHECK).0 == Some(0)
 }
 
-/// `binary args…`'s exit code and stdout (blocking), stopped after `time`.
-pub fn run_check(binary: &Path, args: &[&str], time: Duration) -> (Option<i32>, String) {
-    let mut command = std::process::Command::new(binary);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let Ok(mut group) = crate::process::Group::spawn(command) else {
-        return (None, String::new());
-    };
-    let stdout = group.child().stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(mut pipe) = stdout {
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut out);
-        }
-        out
-    });
-    let status = group.wait_until(Instant::now() + time).ok().flatten();
-    if status.is_none() {
-        group.kill();
-    }
-    let out = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
-    (status.and_then(|status| status.code()), out)
-}
+pub use crate::provider_process::run_check;
 
 /// The user's `opencode` (blocking), or `given` when it's named outright (a test's stand-in, `EDIT_OPENCODE`).
 pub fn find(given: Option<&Path>) -> Option<PathBuf> {
@@ -290,15 +258,11 @@ impl Options {
 /// One running OpenCode process: its stdin (the prompt), stdout events translated as Claude Code messages, and its
 /// process group for stopping.
 pub struct Session {
-    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    process: Process,
     lines: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     pending: Mutex<VecDeque<Value>>,
     translator: Mutex<Translator>,
     finished: AtomicBool,
-    child: Mutex<Option<Child>>,
-    pid: Option<u32>,
-    stderr: Arc<Mutex<String>>,
-    closed: AtomicBool,
     interrupted: AtomicBool,
     started: Instant,
 }
@@ -309,15 +273,7 @@ impl Session {
         let _ = std::fs::create_dir_all(&options.cwd);
         let _ = std::fs::create_dir_all(&options.config_dir);
         let mut command = tokio::process::Command::new(&options.binary);
-        command
-            .args(options.argv())
-            .current_dir(&options.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
+        command.args(options.argv()).current_dir(&options.cwd);
         for (key, value) in environment() {
             match value {
                 Some(value) => command.env(key, value),
@@ -326,46 +282,17 @@ impl Session {
         }
         command.env("OPENCODE_CONFIG_DIR", &options.config_dir);
         command.env("OPENCODE_CONFIG", &options.config);
-        let mut child = command.spawn()?;
-        let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take()));
-        let stdout = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
+        let (process, stdout) = Process::spawn(command)?;
         let (sender, receiver) = mpsc::unbounded_channel();
-        let stderr = Arc::new(Mutex::new(String::new()));
-        let pid = child.id();
         if let Some(stdout) = stdout {
             tokio::spawn(read_events(stdout, sender));
         }
-        if let Some(mut pipe) = stderr_pipe {
-            let kept = Arc::clone(&stderr);
-            tokio::spawn(async move {
-                let mut buffer = [0_u8; 4096];
-                while let Ok(read) = pipe.read(&mut buffer).await {
-                    if read == 0 {
-                        break;
-                    }
-                    let mut text = kept.lock();
-                    text.push_str(&String::from_utf8_lossy(buffer.get(..read).unwrap_or(&[])));
-                    if text.len() > STDERR_KEPT {
-                        let cut = text.len() - STDERR_KEPT;
-                        let at = (cut..text.len())
-                            .find(|at| text.is_char_boundary(*at))
-                            .unwrap_or(text.len());
-                        text.drain(..at);
-                    }
-                }
-            });
-        }
         Ok(Arc::new(Self {
-            stdin,
+            process,
             lines: tokio::sync::Mutex::new(receiver),
             pending: Mutex::default(),
             translator: Mutex::new(Translator::new(options.model.clone())),
             finished: AtomicBool::new(false),
-            child: Mutex::new(Some(child)),
-            pid,
-            stderr,
-            closed: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
             started: Instant::now(),
         }))
@@ -373,7 +300,7 @@ impl Session {
 
     /// Sends the prompt and closes stdin, which is how `opencode run` starts reading it.
     pub async fn send(&self, text: &str) -> Result<(), String> {
-        let mut stdin = self.stdin.lock().await;
+        let mut stdin = self.process.stdin.lock().await;
         let Some(mut pipe) = stdin.take() else {
             return Err("OpenCode's input is closed".to_owned());
         };
@@ -416,7 +343,7 @@ impl Session {
         if self.finished.swap(true, Ordering::AcqRel) {
             return None;
         }
-        let failed = self.exit_failure().await;
+        let failed = self.process.exit_failure().await;
         let stderr = self.stderr();
         let interrupted = self.interrupted.load(Ordering::Acquire);
         let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -430,94 +357,27 @@ impl Session {
         first
     }
 
-    /// How the process exited once its output ended, when that wasn't normally; one still there after `EXIT_GRACE`
-    /// is left for `finish` to end.
-    async fn exit_failure(&self) -> Option<String> {
-        let mut child = self.child.lock().take()?;
-        match tokio::time::timeout(EXIT_GRACE, child.wait()).await {
-            Ok(Ok(status)) => (!status.success()).then(|| status.to_string()),
-            Ok(Err(_)) => None,
-            Err(_) => {
-                *self.child.lock() = Some(child);
-                None
-            }
-        }
-    }
-
     /// Stops the turn: kills its process group and waits up to `time` for it to exit.
     pub async fn interrupt(&self, time: Duration) -> Result<(), String> {
         self.interrupted.store(true, Ordering::Release);
-        self.kill_group();
-        let child = self.child.lock().take();
-        if let Some(mut child) = child {
-            let ended = tokio::time::timeout(time, child.wait()).await;
-            if ended.is_err() {
-                self.kill_group();
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-        }
+        self.process.interrupt(time).await;
         Ok(())
     }
 
-    /// No more input: its stdin closed, so it ends once it's done.
     pub async fn end_input(&self) {
-        self.stdin.lock().await.take();
+        self.process.end_input().await;
     }
 
-    /// Ends it now, and everything it started (its process group).
     pub fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.kill_group();
-        if let Some(mut child) = self.child.lock().take() {
-            let _ = child.start_kill();
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
-        }
+        self.process.close();
     }
 
-    /// Waits for its exit (a few seconds), then makes sure nothing it started stays behind.
     pub async fn finish(&self) {
-        self.end_input().await;
-        let child = self.child.lock().take();
-        if let Some(mut child) = child {
-            if tokio::time::timeout(EXIT_GRACE, child.wait())
-                .await
-                .is_err()
-            {
-                self.kill_group();
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-        }
-        self.closed.store(true, Ordering::Release);
-        self.kill_group();
+        self.process.finish().await;
     }
 
-    fn kill_group(&self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.pid.and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-            // SAFETY: kill only sends a signal; a negative pid names the group the child leads.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-    }
-
-    /// The last of what it wrote to stderr.
     pub fn stderr(&self) -> String {
-        self.stderr.lock().trim().to_owned()
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        if !self.closed.load(Ordering::Acquire) {
-            self.kill_group();
-        }
+        self.process.stderr()
     }
 }
 
@@ -1014,22 +874,17 @@ mod tests {
             for event in &events {
                 translator.on_event(event.clone(), 1);
             }
-            let child = tokio::process::Command::new("sh")
-                .args(["-c", &format!("exit {code}")])
-                .spawn()
-                .unwrap();
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", &format!("exit {code}")]);
+            let (process, _) = Process::spawn(command).unwrap();
             let (sender, receiver) = mpsc::unbounded_channel();
             drop(sender);
             let session = Session {
-                stdin: Arc::default(),
+                process,
                 lines: tokio::sync::Mutex::new(receiver),
                 pending: Mutex::default(),
                 translator: Mutex::new(translator),
                 finished: AtomicBool::new(false),
-                child: Mutex::new(Some(child)),
-                pid: None,
-                stderr: Arc::default(),
-                closed: AtomicBool::new(false),
                 interrupted: AtomicBool::new(false),
                 started: Instant::now(),
             };

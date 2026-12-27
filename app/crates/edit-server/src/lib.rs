@@ -138,6 +138,7 @@ pub mod problem_reports;
 pub mod process;
 pub mod project_script;
 pub mod project_state;
+mod provider_process;
 pub mod ranges;
 pub mod refetch;
 pub mod relay;

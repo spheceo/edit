@@ -15,15 +15,15 @@ pub(crate) mod media;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::provider_process::Process;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::claude;
@@ -46,14 +46,7 @@ pub const NOT_INSTALLED: &str =
 pub const NOT_LOGGED_IN: &str =
     "Codex isn't signed in. Run `codex login` on the machine running Edit.";
 
-/// How long a CLI's `--version` or sign-in check may take before it's taken as not working.
-pub const CHECK: Duration = Duration::from_secs(20);
-
-/// The most of a run's stderr kept for its error.
-const STDERR_KEPT: usize = 8 * 1024;
-
-/// How long a finished run may take to exit once its input has ended, before it's ended.
-const EXIT_GRACE: Duration = Duration::from_secs(5);
+pub use crate::provider_process::CHECK;
 
 /// Whether `id` is the Codex model Edit offers.
 pub fn is_model(id: &str) -> bool {
@@ -92,32 +85,7 @@ pub fn runs(binary: &Path) -> bool {
     binary.is_file() && run_check(binary, &["--version"], CHECK).0 == Some(0)
 }
 
-/// `binary args…`'s exit code and stdout (blocking), stopped after `time`.
-pub fn run_check(binary: &Path, args: &[&str], time: Duration) -> (Option<i32>, String) {
-    let mut command = std::process::Command::new(binary);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let Ok(mut group) = crate::process::Group::spawn(command) else {
-        return (None, String::new());
-    };
-    let stdout = group.child().stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(mut pipe) = stdout {
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut out);
-        }
-        out
-    });
-    let status = group.wait_until(Instant::now() + time).ok().flatten();
-    if status.is_none() {
-        group.kill();
-    }
-    let out = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
-    (status.and_then(|status| status.code()), out)
-}
+pub use crate::provider_process::run_check;
 
 /// The user's `codex` (blocking), or `given` when it's named outright (a test's stand-in, `EDIT_CODEX`).
 pub fn find(given: Option<&Path>) -> Option<PathBuf> {
@@ -220,7 +188,7 @@ type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Stri
 pub struct Session {
     options: Options,
     media: Option<Arc<dyn media::Tools>>,
-    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    process: Process,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     sender: mpsc::UnboundedSender<Value>,
     pending: Mutex<std::collections::VecDeque<Value>>,
@@ -230,10 +198,6 @@ pub struct Session {
     thread_id: Arc<Mutex<Option<String>>>,
     turn_id: Arc<Mutex<Option<String>>>,
     finished: AtomicBool,
-    child: Mutex<Option<Child>>,
-    pid: Option<u32>,
-    stderr: Arc<Mutex<String>>,
-    closed: AtomicBool,
     interrupted: AtomicBool,
     started: Instant,
 }
@@ -267,33 +231,22 @@ impl Session {
         }
         command
             .args(["app-server", "--stdio"])
-            .current_dir(&options.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
+            .current_dir(&options.cwd);
         if let Some(token) = &options.token {
             command.env("EDIT_CODEX_TOKEN", token);
         } else {
             command.env_remove("EDIT_CODEX_TOKEN");
         }
-        let mut child = command.spawn()?;
-        let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take()));
-        let stdout = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
+        let (process, stdout) = Process::spawn(command)?;
         let (sender, receiver) = mpsc::unbounded_channel();
         let waiting = PendingRequests::default();
         let thread_id = Arc::new(Mutex::new(None));
         let turn_id = Arc::new(Mutex::new(None));
-        let stderr = Arc::new(Mutex::new(String::new()));
-        let pid = child.id();
         if let Some(stdout) = stdout {
             tokio::spawn(read_events(
                 stdout,
                 sender.clone(),
-                Arc::clone(&stdin),
+                Arc::clone(&process.stdin),
                 Arc::clone(&waiting),
                 Arc::clone(&thread_id),
                 Arc::clone(&turn_id),
@@ -302,31 +255,11 @@ impl Session {
         } else {
             let _ = sender.send(json!({ "method": "edit/eof" }));
         }
-        if let Some(mut pipe) = stderr_pipe {
-            let kept = Arc::clone(&stderr);
-            tokio::spawn(async move {
-                let mut buffer = [0_u8; 4096];
-                while let Ok(read) = pipe.read(&mut buffer).await {
-                    if read == 0 {
-                        break;
-                    }
-                    let mut text = kept.lock();
-                    text.push_str(&String::from_utf8_lossy(buffer.get(..read).unwrap_or(&[])));
-                    if text.len() > STDERR_KEPT {
-                        let cut = text.len() - STDERR_KEPT;
-                        let at = (cut..text.len())
-                            .find(|at| text.is_char_boundary(*at))
-                            .unwrap_or(text.len());
-                        text.drain(..at);
-                    }
-                }
-            });
-        }
         let translator = Translator::new(options.model.clone(), Arc::clone(&thread_id));
         Ok(Arc::new(Self {
             options: options.clone(),
             media,
-            stdin,
+            process,
             events: tokio::sync::Mutex::new(receiver),
             sender,
             pending: Mutex::default(),
@@ -336,10 +269,6 @@ impl Session {
             thread_id,
             turn_id,
             finished: AtomicBool::new(false),
-            child: Mutex::new(Some(child)),
-            pid,
-            stderr,
-            closed: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
             started: Instant::now(),
         }))
@@ -351,7 +280,7 @@ impl Session {
         let (sender, receiver) = oneshot::channel();
         self.waiting.lock().insert(id, sender);
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(error) = write_json_line(&self.stdin, &message).await {
+        if let Err(error) = write_json_line(&self.process.stdin, &message).await {
             self.waiting.lock().remove(&id);
             return Err(error);
         }
@@ -364,7 +293,7 @@ impl Session {
     /// Sends one JSON-RPC notification (no response expected).
     async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
         write_json_line(
-            &self.stdin,
+            &self.process.stdin,
             &json!({ "jsonrpc": "2.0", "method": method, "params": params }),
         )
         .await
@@ -476,7 +405,7 @@ impl Session {
             .request("permissionProfile/list", json!({"cwd": self.options.cwd}))
             .await;
         if let (Some(files), Ok(_)) = (&self.options.files, &profiles) {
-            let (pid, binary) = (self.pid, self.options.binary.clone());
+            let (pid, binary) = (self.process.pid, self.options.binary.clone());
             let programs = tokio::task::spawn_blocking(move || confine::programs(pid, &binary))
                 .await
                 .unwrap_or_default();
@@ -597,77 +526,24 @@ impl Session {
             );
             let _ = tokio::time::timeout(Duration::from_secs(2).min(time), request).await;
         }
-        self.kill_group();
-        let child = self.child.lock().take();
-        if let Some(mut child) = child {
-            let ended = tokio::time::timeout(time, child.wait()).await;
-            if ended.is_err() {
-                self.kill_group();
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-        }
+        self.process.interrupt(time).await;
         Ok(())
     }
 
-    /// No more input: its stdin closed, so it ends once it's done.
     pub async fn end_input(&self) {
-        self.stdin.lock().await.take();
+        self.process.end_input().await;
     }
 
-    /// Ends it now, and everything it started (its process group).
     pub fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.kill_group();
-        if let Some(mut child) = self.child.lock().take() {
-            let _ = child.start_kill();
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
-        }
+        self.process.close();
     }
 
-    /// Waits for its exit (a few seconds), then makes sure nothing it started stays behind.
     pub async fn finish(&self) {
-        self.end_input().await;
-        let child = self.child.lock().take();
-        if let Some(mut child) = child {
-            if tokio::time::timeout(EXIT_GRACE, child.wait())
-                .await
-                .is_err()
-            {
-                self.kill_group();
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-        }
-        self.closed.store(true, Ordering::Release);
-        self.kill_group();
+        self.process.finish().await;
     }
 
-    fn kill_group(&self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.pid.and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-            // SAFETY: kill only sends a signal; a negative pid names the group the child leads.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-    }
-
-    /// The last of what it wrote to stderr.
     pub fn stderr(&self) -> String {
-        self.stderr.lock().trim().to_owned()
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        if !self.closed.load(Ordering::Acquire) {
-            self.kill_group();
-        }
+        self.process.stderr()
     }
 }
 

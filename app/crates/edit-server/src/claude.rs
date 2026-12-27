@@ -15,15 +15,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::provider_process::Process;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::diag;
@@ -38,8 +38,7 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Edit's own default thinking level, for the panel's catalog (`@edit/types/models` DEFAULT_EFFORT).
 pub const DEFAULT_EFFORT: &str = "medium";
 
-/// How long a CLI's `--version` or sign-in check may take before it's taken as not working.
-pub const CHECK: Duration = Duration::from_secs(20);
+pub use crate::provider_process::CHECK;
 
 /// How long Claude Code may take to list its models.
 pub const MODELS_TIME: Duration = Duration::from_secs(60);
@@ -62,12 +61,6 @@ const CREDENTIALS: [&str; 3] = [
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_API_KEY",
 ];
-
-/// The most of a run's stderr kept for its error.
-const STDERR_KEPT: usize = 8 * 1024;
-
-/// How long a finished run may take to exit once its stdin closes, before it's ended.
-const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 static STORED_LOGIN: AtomicBool = AtomicBool::new(false);
 
@@ -134,34 +127,13 @@ pub fn candidates() -> Vec<PathBuf> {
 /// stopped after `time`) and what it printed.
 pub fn run_check(binary: &Path, args: &[&str], time: Duration) -> (Option<i32>, String) {
     let mut command = std::process::Command::new(binary);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
     for (key, value) in environment() {
         match value {
             Some(value) => command.env(key, value),
             None => command.env_remove(key),
         };
     }
-    let Ok(mut group) = crate::process::Group::spawn(command) else {
-        return (None, String::new());
-    };
-    let stdout = group.child().stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(mut pipe) = stdout {
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut out);
-        }
-        out
-    });
-    let status = group.wait_until(Instant::now() + time).ok().flatten();
-    if status.is_none() {
-        group.kill();
-    }
-    let out = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
-    (status.and_then(|status| status.code()), out)
+    crate::provider_process::check(command, args, time)
 }
 
 /// Whether `binary --version` runs and succeeds (blocking).
@@ -590,14 +562,10 @@ type Waiting = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
 pub struct Session {
     // Keep the private files until the child has finished reading them, including on slow starts.
     _files: Vec<tempfile::TempPath>,
-    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    process: Process,
     messages: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     waiting: Waiting,
-    child: Mutex<Option<Child>>,
-    pid: Option<u32>,
-    stderr: Arc<Mutex<String>>,
     next: AtomicU64,
-    closed: AtomicBool,
 }
 
 impl Session {
@@ -606,15 +574,7 @@ impl Session {
         let _ = std::fs::create_dir_all(&options.cwd);
         let mut command = tokio::process::Command::new(&options.binary);
         let (argv, files) = options.argv()?;
-        command
-            .args(argv)
-            .current_dir(&options.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
+        command.args(argv).current_dir(&options.cwd);
         for (key, value) in environment() {
             match value {
                 Some(value) => command.env(key, value),
@@ -624,52 +584,23 @@ impl Session {
         for (key, value) in &options.env {
             command.env(key, value);
         }
-        let mut child = command.spawn()?;
-        let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take()));
-        let stdout = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
+        let (process, stdout) = Process::spawn(command)?;
         let (sender, receiver) = mpsc::unbounded_channel();
         let waiting: Waiting = Arc::default();
-        let stderr = Arc::new(Mutex::new(String::new()));
-        let pid = child.id();
         if let Some(stdout) = stdout {
             tokio::spawn(read_messages(
                 stdout,
                 sender,
                 Arc::clone(&waiting),
-                Arc::clone(&stdin),
+                Arc::clone(&process.stdin),
             ));
-        }
-        if let Some(mut pipe) = stderr_pipe {
-            let kept = Arc::clone(&stderr);
-            tokio::spawn(async move {
-                let mut buffer = [0_u8; 4096];
-                while let Ok(read) = pipe.read(&mut buffer).await {
-                    if read == 0 {
-                        break;
-                    }
-                    let mut text = kept.lock();
-                    text.push_str(&String::from_utf8_lossy(buffer.get(..read).unwrap_or(&[])));
-                    if text.len() > STDERR_KEPT {
-                        let cut = text.len() - STDERR_KEPT;
-                        let at = (cut..text.len())
-                            .find(|at| text.is_char_boundary(*at))
-                            .unwrap_or(text.len());
-                        text.drain(..at);
-                    }
-                }
-            });
         }
         Ok(Arc::new(Self {
             _files: files,
-            stdin,
+            process,
             messages: tokio::sync::Mutex::new(receiver),
             waiting,
-            child: Mutex::new(Some(child)),
-            pid,
-            stderr,
             next: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
         }))
     }
 
@@ -677,7 +608,7 @@ impl Session {
     pub async fn write(&self, message: &Value) -> Result<(), String> {
         let mut line = message.to_string();
         line.push('\n');
-        let mut stdin = self.stdin.lock().await;
+        let mut stdin = self.process.stdin.lock().await;
         let pipe = stdin
             .as_mut()
             .ok_or_else(|| "Claude Code's input is closed".to_owned())?;
@@ -748,73 +679,29 @@ impl Session {
         self.messages.lock().await.recv().await
     }
 
-    /// No more messages from Edit: its stdin closed, so it ends once it's done.
     pub async fn end_input(&self) {
-        self.stdin.lock().await.take();
+        self.process.end_input().await;
     }
 
-    /// Ends it now, and everything it started (its process group).
     pub fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.kill_group();
-        if let Some(mut child) = self.child.lock().take() {
-            let _ = child.start_kill();
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
-        }
+        self.process.close();
     }
 
-    /// Its input closed and its own exit waited for (a few seconds), then ended.
     pub async fn finish(&self) {
-        self.end_input().await;
-        let child = self.child.lock().take();
-        if let Some(mut child) = child {
-            if tokio::time::timeout(EXIT_GRACE, child.wait())
-                .await
-                .is_err()
-            {
-                self.kill_group();
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-        }
-        self.closed.store(true, Ordering::Release);
-        // Whatever it started and left behind goes with it.
-        self.kill_group();
-    }
-
-    fn kill_group(&self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.pid.and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-            // SAFETY: kill only sends a signal; a negative pid names the group the child leads.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
+        self.process.finish().await;
     }
 
     /// The last of what it wrote to stderr, without its note that a model is newer than it is (it runs it all the same),
     /// which would otherwise stand in for the real reason a run ended.
     pub fn stderr(&self) -> String {
-        self.stderr
-            .lock()
+        self.process
+            .stderr()
             .lines()
             .filter(|line| !line.starts_with("[claude-code:unrecognized_model]"))
             .collect::<Vec<_>>()
             .join("\n")
             .trim()
             .to_owned()
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        if !self.closed.load(Ordering::Acquire) {
-            self.kill_group();
-        }
     }
 }
 

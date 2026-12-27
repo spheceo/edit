@@ -18,11 +18,11 @@ test("reports a new copy, leaving existing copies and moves alone", () => {
 
 test("the shared chat and job infrastructure stays independent of the workspaces", () => {
   const source = (path: string) => readFileSync(path, "utf8");
-  for (const file of ["chatFiles.ts", "chatQuotes.ts", "sentNow.ts", "chatScroll.ts"]) {
+  for (const file of ["chatFiles.ts", "chatQuotes.ts", "sentNow.ts", "chatScroll.ts", "teamApi.ts"]) {
     expect(source("apps/web/src/lib/" + file), file + " should receive workspace behaviour from the chat adapter")
       .not.toMatch(/from ["'][^"']*\/(?:ideas|thumbnails|script|components\/AgentPanel)\b/);
   }
-  for (const file of ["jobs.rs", "failure.rs", "run_lease.rs"]) {
+  for (const file of ["jobs.rs", "failure.rs", "run_lease.rs", "provider_process.rs"]) {
     expect(source("crates/edit-server/src/" + file), file + " should receive workspace behaviour from its caller")
       .not.toMatch(/crate::(?:ideas|thumbnails|script|agent)\b/);
   }

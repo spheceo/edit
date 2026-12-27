@@ -323,11 +323,18 @@ describe("a message as it's sent (Sphe, Nov 17: optimistic, never vanishing or d
 
   it("shows at once, says Sending… only when it takes a while, and is replaced in place by the server's copy, never twice", async () => {
     const { container, event, bubbles, send } = await open();
-    send("make it brighter");
-    expect(bubbles("make it brighter")).toBe(1);
-    expect(container.textContent).not.toContain("Sending…");
-    await act(async () => await new Promise((resolve) => setTimeout(resolve, 1100)));
-    expect(container.textContent).toContain("Sending…");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      send("make it brighter");
+      expect(bubbles("make it brighter")).toBe(1);
+      expect(container.textContent).not.toContain("Sending…");
+      act(() => void vi.advanceTimersByTime(999));
+      expect(container.textContent).not.toContain("Sending…");
+      act(() => void vi.advanceTimersByTime(1));
+      expect(container.textContent).toContain("Sending…");
+    } finally {
+      vi.useRealTimers();
+    }
     const [post] = posts;
     // The server's copy by its event, then the answer: the one message, in its place.
     event({ event: "entry", entry: { id: "user-1", kind: "user", text: "make it brighter", at: 3, updated: 3, send_id: post!.body.send_id } });

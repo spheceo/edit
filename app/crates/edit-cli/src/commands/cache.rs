@@ -375,7 +375,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             .join("cache")
             .to_string_lossy()
             .into_owned();
-        match client.api("GET", "/api/host/cache", None).await {
+        match client.get("/api/host/cache").await {
             Ok(view) => say(given.json, &view, &view_text(&view, now_ms(), width())),
             Err(error) if error.message.contains("isn't running") => say(given.json, &obj! { "dir" => dir.as_str(), "running" => false }, &format!("Edit isn't running here: edit start, then edit cache shows what the cache ({dir}) holds and why")),
             Err(error) => return Err(error),
@@ -438,9 +438,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     if let Some(bytes) = need_bytes {
         body.set("need_bytes", J::Num(bytes));
     }
-    let done = client
-        .api("POST", "/api/host/cache/clean", Some(&body))
-        .await?;
+    let done = client.post("/api/host/cache/clean", &body).await?;
     say(given.json, &done, &clean_text(&done, name.as_deref()));
     Ok(())
 }

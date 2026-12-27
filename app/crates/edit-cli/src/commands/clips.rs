@@ -222,7 +222,7 @@ pub fn media_table(rows: &[J], room: usize) -> String {
 async fn project_of(client: &Client, query: &str) -> Res<J> {
     let found = client.resolve_project(query).await?;
     Ok(client
-        .api("GET", &format!("/api/projects/{}", encode(&found.id)), None)
+        .get(&format!("/api/projects/{}", encode(&found.id)))
         .await?
         .get("project")
         .clone())
@@ -463,11 +463,7 @@ fn read_params(dir: &Path) -> J {
 async fn look(client: &Client, project: &str, name: &str) -> Res<String> {
     let body = obj! { "jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => obj! { "name" => "look_at_effect", "arguments" => obj! { "project_id" => project, "name" => name, "times" => J::Arr(vec![J::Num(0.0)]) } } };
     let answer = client
-        .api(
-            "POST",
-            &format!("/mcp?project={}", encode(project)),
-            Some(&body),
-        )
+        .post(&format!("/mcp?project={}", encode(project)), &body)
         .await?;
     let error = answer.get("error");
     if !error.is_null() {
@@ -608,10 +604,9 @@ async fn change(
         }
     };
     let queued = client
-        .api(
-            "POST",
+        .post(
             &format!("/api/projects/{}/effects/render", encode(project)),
-            Some(&obj! { "name" => name }),
+            &obj! { "name" => name },
         )
         .await?;
     let changed: Vec<String> = in_code

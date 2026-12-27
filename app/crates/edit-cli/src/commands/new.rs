@@ -139,11 +139,7 @@ pub fn needs_first_build(script: &J) -> bool {
 /// Reads the Trello card `link` through the server, as the New script dialog does.
 pub async fn read_trello_card(client: &Client, link: &str) -> Res<J> {
     client
-        .api(
-            "POST",
-            "/api/script/trello/card",
-            Some(&obj! { "link" => link }),
-        )
+        .post("/api/script/trello/card", &obj! { "link" => link })
         .await
 }
 
@@ -240,10 +236,9 @@ pub async fn start_script(
         [url] if !url.starts_with("REUSE ") && unlinked.is_empty() => {
             let kind = if drive_link(url) { "drive" } else { "youtube" };
             client
-                .api(
-                    "POST",
+                .post(
                     &format!("/api/script/scripts/{kind}"),
-                    Some(&common.spread(&obj! { "url" => url.as_str() })),
+                    &common.spread(&obj! { "url" => url.as_str() }),
                 )
                 .await?
         }
@@ -251,10 +246,9 @@ pub async fn start_script(
             if title.is_empty() {
                 // As New script does: the first video's own title when none was given (a best effort).
                 let checked = client
-                    .api(
-                        "POST",
+                    .post(
                         "/api/script/videos/check",
-                        Some(&obj! { "lines" => J::Arr(usable.iter().map(J::from).collect()) }),
+                        &obj! { "lines" => J::Arr(usable.iter().map(J::from).collect()) },
                     )
                     .await
                     .unwrap_or(J::Arr(Vec::new()));
@@ -272,7 +266,7 @@ pub async fn start_script(
             }
             let body = common.spread(&obj! { "title" => title.as_str(), "urls" => J::Arr(usable.iter().map(J::from).collect()), "case" => options.one_case, "unlinked" => J::Arr(unlinked) });
             client
-                .api("POST", "/api/script/scripts/compilation", Some(&body))
+                .post("/api/script/scripts/compilation", &body)
                 .await?
         }
     };
@@ -358,19 +352,17 @@ struct How<'a> {
 async fn first_steps(client: &Client, project: &str, how: &How<'_>) -> Res<()> {
     if how.hold {
         client
-            .api(
-                "POST",
+            .post(
                 &format!("/api/projects/{}/narration-hold", encode(project)),
-                Some(&obj! { "hold" => true }),
+                &obj! { "hold" => true },
             )
             .await?;
     }
     if how.start {
         client
-            .api(
-                "POST",
+            .post(
                 &format!("/api/projects/{}/first-prompt", encode(project)),
-                Some(&obj! { "text" => START }),
+                &obj! { "text" => START },
             )
             .await?;
     }
@@ -417,13 +409,12 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                 )));
             }
             let imported = client
-                .api(
-                    "POST",
+                .post(
                     &format!(
                         "/api/script/handoff/{}/import",
                         encode(found.get("id").text())
                     ),
-                    Some(&handoff_body(how)),
+                    &handoff_body(how),
                 )
                 .await?;
             let project = imported.get("project").text().to_owned();
@@ -441,7 +432,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
     }
     if card_id(url).is_some() {
         let card = read_trello_card(client, url).await?;
-        let listed = client.api("GET", "/api/host/scripts", None).await?;
+        let listed = client.get("/api/host/scripts").await?;
         let scripts = listed.get("scripts").arr();
         let existing = scripts
             .iter()
@@ -470,7 +461,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             let id = existing.get("id").text().to_owned();
             // A script already made from the card is the one script mode finishes; an unwritten one is never laid out as a mute edit (#135).
             let detail = client
-                .api("GET", &format!("/api/script/scripts/{}", encode(&id)), None)
+                .get(&format!("/api/script/scripts/{}", encode(&id)))
                 .await?;
             let footage = detail
                 .get("importStatus")
@@ -486,18 +477,16 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                     && !existing.get("building").is_true()
                 {
                     client
-                        .api(
-                            "POST",
+                        .post(
                             &format!("/api/script/scripts/{}/build", encode(&id)),
-                            Some(&obj! { "note" => "", "review" => true }),
+                            &obj! { "note" => "", "review" => true },
                         )
                         .await?;
                 }
                 client
-                    .api(
-                        "POST",
+                    .post(
                         &format!("/api/script/scripts/{}/auto-edit", encode(&id)),
-                        Some(&auto),
+                        &auto,
                     )
                     .await?;
                 return Ok(Made {
@@ -511,10 +500,9 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                 });
             }
             let imported = client
-                .api(
-                    "POST",
+                .post(
                     &format!("/api/script/handoff/{}/import", encode(&id)),
-                    Some(&handoff_body(how)),
+                    &handoff_body(how),
                 )
                 .await?;
             let project = imported.get("project").text().to_owned();
@@ -541,9 +529,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
         };
         if how.explicit {
             let remember = obj! { "board" => card.get("board").clone(), "boardName" => card.get("boardName").clone(), "list" => card.get("list").clone(), "listName" => card.get("listName").clone(), "channel" => key.as_str() };
-            let _ = client
-                .api("POST", "/api/script/trello/remember", Some(&remember))
-                .await;
+            let _ = client.post("/api/script/trello/remember", &remember).await;
         }
         let one_case = how
             .channels
@@ -565,10 +551,9 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
         .await?;
         let id = script.get("id").text().to_owned();
         client
-            .api(
-                "POST",
+            .post(
                 &format!("/api/script/scripts/{}/auto-edit", encode(&id)),
-                Some(&auto),
+                &auto,
             )
             .await?;
         let title = how
@@ -587,7 +572,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
         });
     }
     let preview = client
-        .api("POST", "/api/scripts/preview", Some(&obj! { "url" => url }))
+        .post("/api/scripts/preview", &obj! { "url" => url })
         .await?;
     let title = name
         .map(str::to_owned)
@@ -610,24 +595,22 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
     }
     // The team's own project, as Home's New project makes one (not a hidden test project).
     body.set("person", J::Bool(true));
-    let made = client.api("POST", "/api/projects", Some(&body)).await?;
+    let made = client.post("/api/projects", &body).await?;
     let project = made.get("project");
     let id = project.get("id").text().to_owned();
     let attach = async {
         if how.hold {
             client
-                .api(
-                    "POST",
+                .post(
                     &format!("/api/projects/{}/narration-hold", encode(&id)),
-                    Some(&obj! { "hold" => true }),
+                    &obj! { "hold" => true },
                 )
                 .await?;
         }
         client
-            .api(
-                "POST",
+            .post(
                 &format!("/api/projects/{}/script", encode(&id)),
-                Some(&obj! { "url" => url }),
+                &obj! { "url" => url },
             )
             .await
     };
@@ -642,10 +625,9 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
     }
     if how.start {
         client
-            .api(
-                "POST",
+            .post(
                 &format!("/api/projects/{}/first-prompt", encode(&id)),
-                Some(&obj! { "text" => START }),
+                &obj! { "text" => START },
             )
             .await?;
     }
@@ -699,7 +681,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         return Err(Fail::new("--name names one project: give it with one link (each of several is named from its script)"));
     }
     let channels = client
-        .api("GET", "/api/channels", None)
+        .get("/api/channels")
         .await?
         .get("channels")
         .arr()
@@ -710,7 +692,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         if let Some(asked) = &asked {
             channel = Some(channel_named(asked, &channels)?);
         } else {
-            let listed = client.api("GET", "/api/host/projects", None).await?;
+            let listed = client.get("/api/host/projects").await?;
             let picked = default_channel(&channels, listed.get("projects").arr());
             let needs = blank
                 || urls
@@ -744,7 +726,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         if let Some(one) = &channel {
             body.set("channel", one.get("key").clone());
         }
-        let answer = client.api("POST", "/api/projects", Some(&body)).await?;
+        let answer = client.post("/api/projects", &body).await?;
         let id = answer.get("project").get("id").text().to_owned();
         let made = Made {
             url: String::new(),
@@ -840,7 +822,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
                     obj! { "what" => "script", "script" => script.as_str(), "since" => since, "notify" => true }
                 }
             };
-            client.api("POST", "/api/watches", Some(&body)).await?;
+            client.post("/api/watches", &body).await?;
         }
         if !json && !made.is_empty() {
             let one = made.len() == 1;

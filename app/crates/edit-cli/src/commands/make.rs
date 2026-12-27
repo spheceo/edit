@@ -357,7 +357,7 @@ async fn stills(client: &Client, given: &Flags) -> Res<()> {
     };
     let found = client.resolve_project(project).await?;
     let live = client
-        .api("GET", &format!("/api/projects/{}", encode(&found.id)), None)
+        .get(&format!("/api/projects/{}", encode(&found.id)))
         .await?
         .get("project")
         .clone();
@@ -385,11 +385,7 @@ async fn stills(client: &Client, given: &Flags) -> Res<()> {
             ));
         }
         let effects = client
-            .api(
-                "GET",
-                &format!("/api/projects/{}/effects", encode(&found.id)),
-                None,
-            )
+            .get(&format!("/api/projects/{}/effects", encode(&found.id)))
             .await
             .map(|answer| answer.get("effects").arr().to_vec())
             .unwrap_or_default();
@@ -526,11 +522,7 @@ struct Edit {
 async fn edit_of(client: &Client, query: &str) -> Res<Edit> {
     let project = client.resolve_project(query).await?;
     let live = client
-        .api(
-            "GET",
-            &format!("/api/projects/{}", encode(&project.id)),
-            None,
-        )
+        .get(&format!("/api/projects/{}", encode(&project.id)))
         .await?;
     let settings = live.get("project").get("settings");
     let fps = settings.get("fps").num().unwrap_or(30.0).max(1.0)
@@ -648,10 +640,9 @@ async fn frames(client: &Client, given: &Flags) -> Res<()> {
         );
         let body = obj! { "frames" => J::Arr(batch.iter().map(|frame| J::from(*frame)).collect()), "dir" => shown(&dir), "prefix" => format!("{}-", edit.project.short) };
         let answer = client
-            .api(
-                "POST",
+            .post(
                 &format!("/api/projects/{}/frames", encode(&edit.project.id)),
-                Some(&body),
+                &body,
             )
             .await;
         bar.end();
@@ -699,10 +690,9 @@ async fn clip(client: &Client, given: &Flags) -> Res<()> {
     // On this machine only, as the Export dialog's in-to-out is: no cloud copy, no Drive.
     let body = obj! { "path" => shown(&dir.join(&name)), "keepLocal" => true, "options" => obj! { "range" => J::Arr(vec![J::from(start), J::from(end)]), "chapters" => J::Arr(Vec::new()) } };
     let asked = client
-        .api(
-            "POST",
+        .post(
             &format!("/api/projects/{}/export", encode(&edit.project.id)),
-            Some(&body),
+            &body,
         )
         .await?;
     if asked.get("cancelled").is_true() {

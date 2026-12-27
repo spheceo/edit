@@ -75,9 +75,7 @@ const NOT_SIGNED_IN: &str = "reading another computer's log needs Edit signed in
 
 async fn read_trace(client: &Client, route: &str, pairs: &[(&str, Option<String>)]) -> Res<J> {
     if running(client).await {
-        return client
-            .api("GET", &format!("{route}?{}", query(pairs)), None)
-            .await;
+        return client.get(&format!("{route}?{}", query(pairs))).await;
     }
     let options: std::collections::HashMap<_, _> = pairs
         .iter()

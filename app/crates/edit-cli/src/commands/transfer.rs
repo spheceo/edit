@@ -83,7 +83,7 @@ pub async fn upload(client: &Client, project: &str, path: &Path, place: bool) ->
         file.read_exact(&mut data).map_err(problem)?;
         return bytes(client, "POST", &finish, &data).await;
     }
-    let start = client.api("POST", &format!("{project}/uploads"), Some(&obj! { "size" => size })).await
+    let start = client.post(&format!("{project}/uploads"), &obj! { "size" => size }).await
         .map_err(|err| if matches!(err.status, Some(404 | 405)) {
             Fail::new("Update Edit on the selected computer to transfer large files or place them on the timeline.")
         } else { err })?;
@@ -122,7 +122,7 @@ pub async fn upload(client: &Client, project: &str, path: &Path, place: bool) ->
         let mut misses = 0;
         while answer.get("job").text() == key {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            answer = match client.api("GET", &endpoint, None).await {
+            answer = match client.get(&endpoint).await {
                 Ok(answer) => answer,
                 Err(error) if error.status.is_none_or(|status| status >= 500) && misses < 30 => {
                     misses += 1;

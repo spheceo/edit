@@ -320,11 +320,9 @@ async fn ask(client: &Client, name: &str, args: J, project: Option<&str>) -> Res
             .or_else(|| args.get("project_id").str())
             .ok_or_else(|| Fail::new(format!("{name} needs a project")))?;
         let path = format!("/api/projects/{}/tools/{name}", encode(id));
-        return client.api("POST", &path, Some(&args)).await;
+        return client.post(&path, &args).await;
     }
-    let answer = client
-        .api("POST", &mcp_path(project), Some(&rpc(name, args)))
-        .await?;
+    let answer = client.post(&mcp_path(project), &rpc(name, args)).await?;
     let error = answer.get("error");
     if !error.is_null() {
         return Err(Fail::new(

@@ -36,7 +36,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
 /// An MCP tool's text answer; its refusal said as it is (exit 1).
 async fn tool_text(client: &Client, name: &str, args: J, project: &str) -> Res<String> {
     let path = format!("/mcp?project={}", encode(project));
-    let answer = client.api("POST", &path, Some(&obj! { "jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => obj! { "name" => name, "arguments" => args } })).await?;
+    let answer = client.post(&path, &obj! { "jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => obj! { "name" => name, "arguments" => args } }).await?;
     let error = answer.get("error");
     if !error.is_null() {
         return Err(Fail::new(
@@ -102,7 +102,7 @@ async fn transcribe(client: &Client, given: &Flags) -> Res<()> {
     };
     let found = client.resolve_project(query).await?;
     let project = client
-        .api("GET", &format!("/api/projects/{}", encode(&found.id)), None)
+        .get(&format!("/api/projects/{}", encode(&found.id)))
         .await?;
     let audible: Vec<&J> = project
         .get("project")
@@ -138,7 +138,7 @@ async fn transcribe(client: &Client, given: &Flags) -> Res<()> {
 /// The channel `query` names: by key, title or handle exactly, else a part of only one.
 async fn channel_key(client: &Client, query: &str) -> Res<String> {
     let channels = client
-        .api("GET", "/api/channels", None)
+        .get("/api/channels")
         .await?
         .get("channels")
         .arr()
@@ -236,7 +236,7 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
     let channel = match given.get("channel") {
         Some(channel) => channel,
         None => {
-            let channels = client.api("GET", "/api/channels", None).await?;
+            let channels = client.get("/api/channels").await?;
             match channels.get("channels").arr() {
                 [one] => one.get("key").cell(),
                 _ => {
@@ -250,7 +250,7 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
     let key = channel_key(client, &channel).await?;
     let list_path = format!("/api/host/channels/{}/words", encode(&key));
     if !adding {
-        let list = client.api("GET", &list_path, None).await?;
+        let list = client.get(&list_path).await?;
         out(&if given.json {
             list.pretty()
         } else {
@@ -273,7 +273,7 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
     if given.has("starred") == given.has("muted") {
         return Err(Fail::new("say --starred or --muted"));
     }
-    let projects = client.api("GET", "/api/host/projects", None).await?;
+    let projects = client.get("/api/host/projects").await?;
     let Some(project) = projects
         .get("projects")
         .arr()
@@ -285,7 +285,7 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
             "{key} has no project on this machine to set the word through"
         )));
     };
-    let before = client.api("GET", &list_path, None).await?;
+    let before = client.get(&list_path).await?;
     let own: Vec<String> = before
         .get("channel_additions")
         .arr()

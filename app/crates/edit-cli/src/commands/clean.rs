@@ -869,9 +869,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     if asked.anywhere {
         start.set("anywhere", J::Bool(true));
     }
-    let started = client
-        .api("POST", &format!("{route}/start"), Some(&start))
-        .await?;
+    let started = client.post(&format!("{route}/start"), &start).await?;
     let ticket = started
         .get("ticket")
         .str()
@@ -953,7 +951,7 @@ pub fn removed_line(item: &J) -> String {
 async fn follow_clean(client: &Client, status: &str, key: &str, ticket: &str) -> Res<Vec<J>> {
     let mut away: Option<Instant> = None;
     loop {
-        let job = match client.api("GET", status, None).await {
+        let job = match client.get(status).await {
             Ok(job) => {
                 away = None;
                 job

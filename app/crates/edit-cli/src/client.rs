@@ -555,7 +555,7 @@ impl Client {
     }
 
     pub async fn choose_machine(&mut self, name: &str) -> Res<()> {
-        let directory = self.api("GET", "/api/devices", None).await?;
+        let directory = self.get("/api/devices").await?;
         self.machine = Some(crate::commands::devices::choose(&directory, name)?);
         Ok(())
     }
@@ -745,6 +745,16 @@ impl Client {
         Ok((true, pid, forced))
     }
 
+    /// Reads never start a server by default. A write always sends its JSON body,
+    /// including an empty object. Calls without a body use api explicitly.
+    pub async fn get(&self, path: &str) -> Res<J> {
+        self.api("GET", path, None).await
+    }
+
+    pub async fn post(&self, path: &str, body: &J) -> Res<J> {
+        self.api("POST", path, Some(body)).await
+    }
+
     /// A JSON call to the running server, waiting its turn on a busy one (up to ten minutes).
     pub async fn api(&self, method: &str, path: &str, body: Option<&J>) -> Res<J> {
         self.api_wait(method, path, body, CALL).await
@@ -883,11 +893,10 @@ impl Client {
     pub async fn resolve_script(&self, reference: &str) -> Res<J> {
         let id = crate::commands::devices::linked_id(reference, "scripts");
         let reference = id.as_deref().unwrap_or(reference);
-        self.api(
-            "GET",
-            &format!("/api/host/scripts/resolve?ref={}", encode(reference.trim())),
-            None,
-        )
+        self.get(&format!(
+            "/api/host/scripts/resolve?ref={}",
+            encode(reference.trim())
+        ))
         .await
     }
 
@@ -899,11 +908,10 @@ impl Client {
         }
         if is_review_link(query) {
             let found = self
-                .api(
-                    "GET",
-                    &format!("/api/host/review-project?link={}", encode(query.trim())),
-                    None,
-                )
+                .get(&format!(
+                    "/api/host/review-project?link={}",
+                    encode(query.trim())
+                ))
                 .await?;
             let id = found.get("id").text().to_owned();
             return Ok(Project {
@@ -912,7 +920,7 @@ impl Client {
                 id,
             });
         }
-        let listed = self.api("GET", "/api/host/projects", None).await?;
+        let listed = self.get("/api/host/projects").await?;
         let projects = listed.get("projects").arr();
         let ids: Vec<&str> = projects.iter().map(|one| one.get("id").text()).collect();
         let found = match_projects(query, &ids);
@@ -965,7 +973,7 @@ impl Client {
 
     /// The channels' titles by key; none when the server can't say.
     pub async fn channel_names(&self) -> Vec<(String, String)> {
-        match self.api("GET", "/api/channels", None).await {
+        match self.get("/api/channels").await {
             Ok(answer) => answer
                 .get("channels")
                 .arr()
@@ -983,7 +991,7 @@ impl Client {
 
     /// The keys Later holds done (`edit done`), for `edit projects` and `edit scripts` to show.
     pub async fn done_keys(&self) -> Vec<String> {
-        match self.api("GET", "/api/later", None).await {
+        match self.get("/api/later").await {
             Ok(answer) => answer
                 .get("entries")
                 .arr()

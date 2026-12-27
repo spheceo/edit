@@ -51,7 +51,7 @@ pub async fn report(client: &Client, args: &[String]) -> Res<()> {
         let found = client.resolve_project(&project).await?;
         body.set("work", J::from(format!("edit:{}", found.id).as_str()));
     }
-    let res = client.api("POST", "/api/report", Some(&body)).await?;
+    let res = client.post("/api/report", &body).await?;
     let words = if res.get("added_to_existing").is_true() {
         format!("Added to the open report: {}", res.get("issue").text())
     } else {
@@ -80,7 +80,7 @@ pub async fn export(client: &Client, args: &[String]) -> Res<()> {
             _ => obj! {},
         };
         let res = client
-            .api("POST", &format!("/api/projects/{path}/share"), Some(&body))
+            .post(&format!("/api/projects/{path}/share"), &body)
             .await?;
         let words = res.get("url").str().map_or_else(
             || format!("Sharing {} ({}) for review.", found.name, found.short),
@@ -98,11 +98,7 @@ pub async fn export(client: &Client, args: &[String]) -> Res<()> {
         return Ok(());
     }
     let res = client
-        .api(
-            "POST",
-            &format!("/api/projects/{path}/export"),
-            Some(&obj! {}),
-        )
+        .post(&format!("/api/projects/{path}/export"), &obj! {})
         .await?;
     let words = res.get("path").str().map_or_else(
         || format!("Exporting {} ({}).", found.name, found.short),
@@ -198,10 +194,9 @@ pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
     let attached = attach(client, &format!("/api/projects/{path}"), &pictures).await?;
     if given.has("hold-narration") {
         client
-            .api(
-                "POST",
+            .post(
                 &format!("/api/projects/{path}/narration-hold"),
-                Some(&obj! { "hold" => true }),
+                &obj! { "hold" => true },
             )
             .await?;
     }
@@ -221,7 +216,7 @@ pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
         turn.set("attachments", J::from(J::Arr(attached).compact()));
     }
     let res = client
-        .api("POST", &format!("/api/projects/{path}/agent"), Some(&turn))
+        .post(&format!("/api/projects/{path}/agent"), &turn)
         .await?;
     say(
         given.json,
@@ -297,10 +292,9 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
         body.set("force", J::Bool(true));
     }
     let done = client
-        .api(
-            "POST",
+        .post(
             &format!("/api/projects/{}/effects/render", encode(&found.id)),
-            Some(&body),
+            &body,
         )
         .await?;
     // Fonts an effect names that Edit couldn't fetch (#107): drawn in a stand-in, so said whatever else is.

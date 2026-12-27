@@ -28,11 +28,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let id = encode(&project.id);
     if what == "pull" && given.has("full") {
         let done = client
-            .api(
-                "POST",
-                &format!("/api/projects/{id}/exports/fetch"),
-                Some(&obj! {}),
-            )
+            .post(&format!("/api/projects/{id}/exports/fetch"), &obj! {})
             .await?;
         out(&if given.json {
             done.pretty()
@@ -43,11 +39,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     }
     if what == "pull" {
         let done = client
-            .api(
-                "POST",
-                &format!("/api/projects/{id}/review/pull"),
-                Some(&obj! {}),
-            )
+            .post(&format!("/api/projects/{id}/review/pull"), &obj! {})
             .await?;
         out(&if given.json {
             done.pretty()
@@ -61,7 +53,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         return Ok(());
     }
     let exports = client
-        .api("GET", &format!("/api/projects/{id}/exports"), None)
+        .get(&format!("/api/projects/{id}/exports"))
         .await
         .unwrap_or(J::Arr(Vec::new()));
     let newest = exports
@@ -82,10 +74,9 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     };
     let path = newest.get("path").text();
     let done = client
-        .api(
-            "POST",
+        .post(
             &format!("/api/projects/{id}/review/share"),
-            Some(&obj! { "path" => path }),
+            &obj! { "path" => path },
         )
         .await?;
     out(&if given.json {

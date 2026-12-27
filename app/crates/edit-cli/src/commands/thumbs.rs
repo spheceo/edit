@@ -196,7 +196,7 @@ async fn resolve(client: &Client, reference: &str, what: &str) -> Res<J> {
     let id = super::devices::linked_id(reference, what);
     let reference = id.as_deref().unwrap_or(reference);
     let rows = client
-        .api("GET", &format!("/api/{what}"), None)
+        .get(&format!("/api/{what}"))
         .await?
         .get(what)
         .arr()
@@ -230,7 +230,7 @@ async fn resolve(client: &Client, reference: &str, what: &str) -> Res<J> {
 /// The one channel `--channel` names, by key.
 async fn named_channel(client: &Client, named: &str) -> Res<String> {
     let list = client
-        .api("GET", "/api/channels", None)
+        .get("/api/channels")
         .await?
         .get("channels")
         .arr()
@@ -302,7 +302,7 @@ async fn thumb(client: &Client, given: &Flags) -> Res<()> {
         [] => show_thumb(client, given, &id).await,
         [save] if save == "save" => {
             let thumb = client
-                .api("GET", &format!("/api/thumbnails/{}", encode(&id)), None)
+                .get(&format!("/api/thumbnails/{}", encode(&id)))
                 .await?
                 .get("thumb")
                 .clone();
@@ -359,7 +359,7 @@ async fn make_thumb(client: &Client, given: &Flags, words: &[String]) -> Res<()>
     let mut channel: Option<String> = None;
     if let Some(of) = given.get("project") {
         let found = client.resolve_project(&of).await?;
-        let projects = client.api("GET", "/api/host/projects", None).await?;
+        let projects = client.get("/api/host/projects").await?;
         channel = projects
             .get("projects")
             .arr()
@@ -382,7 +382,7 @@ async fn make_thumb(client: &Client, given: &Flags, words: &[String]) -> Res<()>
         body.set("channel", J::from(channel));
     }
     let id = client
-        .api("POST", "/api/thumbnails", Some(&body))
+        .post("/api/thumbnails", &body)
         .await?
         .get("id")
         .cell();
@@ -508,15 +508,14 @@ async fn ask(client: &Client, given: &Flags, id: &str, text: &str, pictures: &[S
     }
     let asked = now_ms();
     client
-        .api(
-            "POST",
+        .post(
             &format!("/api/thumbnails/{at}/chat"),
-            Some(&obj! { "text" => text, "images" => J::Arr(images) }),
+            &obj! { "text" => text, "images" => J::Arr(images) },
         )
         .await?;
     let path = format!("/api/thumbnails/{at}");
     let thumb = follow(
-        || async { Ok(client.api("GET", &path, None).await?.get("thumb").clone()) },
+        || async { Ok(client.get(&path).await?.get("thumb").clone()) },
         asked,
     )
     .await?;
@@ -805,10 +804,9 @@ async fn idea(client: &Client, given: &Flags) -> Res<()> {
         _ => {
             let asked = now_ms();
             client
-                .api(
-                    "POST",
+                .post(
                     &format!("/api/ideas/{}/chat", encode(&id)),
-                    Some(&obj! { "text" => words.join(" ") }),
+                    &obj! { "text" => words.join(" ") },
                 )
                 .await?;
             if ended(client, given, &id, asked).await? {
@@ -843,7 +841,7 @@ async fn make_ideas(client: &Client, given: &Flags, words: &[String]) -> Res<()>
         body.set("channel", J::from(named_channel(client, &named).await?));
     }
     let asked = now_ms();
-    let made = client.api("POST", "/api/ideas", Some(&body)).await?;
+    let made = client.post("/api/ideas", &body).await?;
     let refused = made.get("refused").arr();
     for one in refused {
         let again = one
@@ -872,7 +870,7 @@ async fn make_ideas(client: &Client, given: &Flags, words: &[String]) -> Res<()>
 async fn ended(client: &Client, given: &Flags, id: &str, asked: f64) -> Res<bool> {
     let path = format!("/api/ideas/{}", encode(id));
     let idea = follow(
-        || async { Ok(client.api("GET", &path, None).await?.get("idea").clone()) },
+        || async { Ok(client.get(&path).await?.get("idea").clone()) },
         asked,
     )
     .await?;

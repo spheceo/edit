@@ -24,11 +24,7 @@ fn mark(key: &str, undo: bool) -> J {
 async fn script_done(client: &Client, script: &J, undo: bool, json: bool) -> Res<()> {
     let id = script.get("id").text();
     client
-        .api(
-            "POST",
-            "/api/later",
-            Some(&mark(&format!("script:{id}"), undo)),
-        )
+        .post("/api/later", &mark(&format!("script:{id}"), undo))
         .await?;
     let title = script.get("title").text();
     if json {
@@ -67,16 +63,9 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         }
     };
     let marked = client
-        .api(
-            "POST",
-            "/api/later",
-            Some(&mark(&format!("edit:{}", project.id), undo)),
-        )
+        .post("/api/later", &mark(&format!("edit:{}", project.id), undo))
         .await?;
-    let scripts = client
-        .api("GET", "/api/host/scripts", None)
-        .await
-        .unwrap_or(J::Null);
+    let scripts = client.get("/api/host/scripts").await.unwrap_or(J::Null);
     let script = scripts
         .get("scripts")
         .arr()
@@ -85,11 +74,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         .map(|one| one.get("id").cell());
     if let Some(script) = &script {
         let _ = client
-            .api(
-                "POST",
-                "/api/later",
-                Some(&mark(&format!("script:{script}"), undo)),
-            )
+            .post("/api/later", &mark(&format!("script:{script}"), undo))
             .await;
     }
     let moved = marked

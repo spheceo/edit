@@ -162,10 +162,9 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     }
     if let Some(list) = to {
         let moved = client
-            .api(
-                "POST",
+            .post(
                 "/api/script/trello/move",
-                Some(&obj! { "link" => link.as_str(), "list" => list }),
+                &obj! { "link" => link.as_str(), "list" => list },
             )
             .await?;
         let board = moved
@@ -187,9 +186,9 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     }
     let (card, scripts, projects, channels) = tokio::join!(
         read_trello_card(client, link),
-        client.api("GET", "/api/host/scripts", None),
-        client.api("GET", "/api/host/projects", None),
-        client.api("GET", "/api/channels", None)
+        client.get("/api/host/scripts"),
+        client.get("/api/host/projects"),
+        client.get("/api/channels")
     );
     let (card, scripts, projects, channels) = (card?, scripts?, projects?, channels?);
     let script = script_for_card(&card, scripts.get("scripts").arr());

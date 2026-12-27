@@ -676,7 +676,7 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
         if !refs.is_empty() {
             return Err(Fail::new(USAGE));
         }
-        let jobs = client.api("GET", "/api/host/jobs", None).await?;
+        let jobs = client.get("/api/host/jobs").await?;
         let keys: Vec<String> = jobs
             .get("jobs")
             .arr()
@@ -810,7 +810,7 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
                 J::from((now_ms() + limit.as_millis() as f64).floor()),
             );
         }
-        let watch = client.api("POST", "/api/watches", Some(&body)).await?;
+        let watch = client.post("/api/watches", &body).await?;
         let told = if watch.get("notify").is_true() {
             ": the desktop is told when it's done or fails"
         } else {
@@ -862,7 +862,7 @@ async fn watches(client: &Client, given: &Flags) -> Res<()> {
     if what.is_some() {
         return Err(Fail::new(WATCHES_USAGE));
     }
-    let answer = client.api("GET", "/api/watches", None).await?;
+    let answer = client.get("/api/watches").await?;
     let watches = answer.get("watches");
     if given.json {
         out(&watches.pretty());

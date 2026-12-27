@@ -48,7 +48,7 @@ pub async fn agents(client: &Client, args: &[String]) -> Res<()> {
     if !given.rest.is_empty() {
         return Err(Fail::new(AGENTS_USAGE));
     }
-    let here = client.api("GET", "/api/host/agents", None).await?;
+    let here = client.get("/api/host/agents").await?;
     if given.json {
         out(&obj! { "here" => here, "farm" => J::Arr(Vec::new()) }.pretty());
         return Ok(());
@@ -118,15 +118,11 @@ pub async fn models(client: &Client, args: &[String]) -> Res<()> {
         return Err(Fail::new(MODELS_USAGE));
     }
     let models = client
-        .api(
-            "GET",
-            if given.has("refresh") {
-                "/api/agent/models?refresh=true"
-            } else {
-                "/api/agent/models"
-            },
-            None,
-        )
+        .get(if given.has("refresh") {
+            "/api/agent/models?refresh=true"
+        } else {
+            "/api/agent/models"
+        })
         .await?;
     if given.json {
         out(&models.pretty());
@@ -284,10 +280,9 @@ async fn pause_or_resume(client: &Client, command: &str, given: &Flags) -> Res<(
     };
     let found = client.resolve_project(query).await?;
     let done = client
-        .api(
-            "POST",
+        .post(
             &format!("/api/projects/{}/agent/{command}", encode(&found.id)),
-            Some(&obj! {}),
+            &obj! {},
         )
         .await?;
     out(&if given.json {
@@ -319,10 +314,9 @@ async fn steer(client: &Client, given: &Flags) -> Res<()> {
     let found = client.resolve_project(query).await?;
     let at = format!("/api/projects/{}/agent", encode(&found.id));
     let sent = client
-        .api(
-            "POST",
+        .post(
             &at,
-            Some(&obj! { "text" => text, "send_id" => format!("steer-{}", random_uuid()) }),
+            &obj! { "text" => text, "send_id" => format!("steer-{}", random_uuid()) },
         )
         .await?;
     let queued = sent.get("queued");
@@ -339,10 +333,9 @@ async fn steer(client: &Client, given: &Flags) -> Res<()> {
         return Ok(());
     }
     client
-        .api(
-            "POST",
+        .post(
             &format!("{at}/queue/{}/steer", encode(queued.get("id").text())),
-            Some(&obj! {}),
+            &obj! {},
         )
         .await?;
     let value = obj! { "project" => found.id.as_str(), "steered" => true, "queued" => queued.get("id").clone() };
@@ -365,7 +358,7 @@ async fn queue(client: &Client, given: &Flags) -> Res<()> {
     };
     let found = client.resolve_project(query).await?;
     let at = format!("/api/projects/{}/agent", encode(&found.id));
-    let before = client.api("GET", &at, None).await?;
+    let before = client.get(&at).await?;
     let queued = before.get("queue").arr();
     let Some(drop) = given.get("drop") else {
         let value = obj! { "project" => found.id.as_str(), "running" => before.get("running").is_true(), "queue" => J::Arr(queued.to_vec()) };
@@ -397,17 +390,16 @@ async fn queue(client: &Client, given: &Flags) -> Res<()> {
     let mut dropped = 0usize;
     for item in dropping {
         let done = client
-            .api(
-                "POST",
+            .post(
                 &format!("{at}/queue/{}/cancel", encode(item.get("id").text())),
-                Some(&obj! {}),
+                &obj! {},
             )
             .await?;
         if done.get("cancelled").is_true() {
             dropped += 1;
         }
     }
-    let after = client.api("GET", &at, None).await?;
+    let after = client.get(&at).await?;
     let left = after.get("queue").arr();
     let value = obj! { "project" => found.id.as_str(), "dropped" => dropped, "queue" => J::Arr(left.to_vec()) };
     out(&if given.json {

@@ -161,15 +161,11 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     if what == Some("idle") {
         given.check(&["fresh"], USAGE)?;
         let report = client
-            .api(
-                "GET",
-                if given.has("fresh") {
-                    "/api/footage/idle?fresh=1"
-                } else {
-                    "/api/footage/idle"
-                },
-                None,
-            )
+            .get(if given.has("fresh") {
+                "/api/footage/idle?fresh=1"
+            } else {
+                "/api/footage/idle"
+            })
             .await?;
         say(given.json, &report, &idle_text(&report));
         return Ok(());
@@ -195,7 +191,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
 async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) -> Res<()> {
     let path = format!("/api/projects/{}/footage", encode(&project.id));
     if what == "where" {
-        let footage = client.api("GET", &format!("{path}/where"), None).await?;
+        let footage = client.get(&format!("{path}/where")).await?;
         say(
             given.json,
             &footage,
@@ -262,7 +258,7 @@ async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) 
             out(&format!("{}: {}", project.name, pull_words(&state)));
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let footage = client.api("GET", &format!("{path}/where"), None).await?;
+        let footage = client.get(&format!("{path}/where")).await?;
         let pulling = footage.get("pulling");
         state = if pulling.is_null() {
             state.clone().spread(&obj! { "finished" => true })
@@ -405,7 +401,7 @@ pub async fn hold(client: &Client, command: &str, args: &[String]) -> Res<()> {
     if !given.rest.is_empty() {
         return Err(Fail::new("usage: edit hold, or edit release <project>"));
     }
-    let answer = client.api("GET", "/api/cloud/held", None).await?;
+    let answer = client.get("/api/cloud/held").await?;
     let held = answer.get("held");
     let words = if held.arr().is_empty() {
         "This machine holds no cloud project".to_owned()

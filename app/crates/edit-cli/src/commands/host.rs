@@ -354,7 +354,7 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
 
 /// `edit status`'s per-project part (#40): a block for each project with something going on here.
 async fn in_flight(client: &Client) -> Res<(J, Vec<String>)> {
-    let answer = client.api("GET", "/api/host/inflight", None).await?;
+    let answer = client.get("/api/host/inflight").await?;
     let mut projects = Vec::new();
     let mut lines = Vec::new();
     for state in answer.get("projects").arr() {
@@ -506,7 +506,7 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
         }
         Found::Answering { health, .. } => health.busy,
     };
-    let now = client.api("GET", "/api/host/status", None).await?;
+    let now = client.get("/api/host/status").await?;
     let running = now.get("running").arr();
     let heavy = now.get("heavy");
     let mut lines = vec![
@@ -685,7 +685,7 @@ async fn host_mode(client: &Client, given: &Flags, what: Option<&str>) -> Res<()
             }
             // The service's server really stops (its window closes with it); a window's own server is left as it is.
             if client.health(Duration::from_secs(5)).await.is_some() {
-                let now = client.api("GET", "/api/host/status", None).await?;
+                let now = client.get("/api/host/status").await?;
                 if now.get("service").is_true() {
                     client.api("POST", "/api/host/stop", None).await?;
                     client.wait_for(true, Duration::from_secs(20)).await;
@@ -764,7 +764,7 @@ fn signed_in(client: &Client, given: &Flags, mut account: J, already: bool) -> R
 
 /// Signs in through the running Edit: its browser sign-in on this machine's screen, else a code for any browser.
 async fn login(client: &Client, given: &Flags) -> Res<()> {
-    let before = client.api("GET", "/api/account", None).await?;
+    let before = client.get("/api/account").await?;
     if before.get("signed_in").is_true() {
         return signed_in(client, given, before, true);
     }
@@ -772,14 +772,10 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
     let ssh = env("SSH_CONNECTION") || env("SSH_TTY");
     let screen = !ssh && (cfg!(target_os = "macos") || env("DISPLAY") || env("WAYLAND_DISPLAY"));
     // A device code works from any browser, so remote sign-in never depends on the loopback callback.
-    let asked = client
-        .api("POST", "/api/account/device", Some(&obj! {}))
-        .await;
+    let asked = client.post("/api/account/device", &obj! {}).await;
     let mut lines = Vec::new();
     if screen {
-        let signing = client
-            .api("POST", "/api/account/sign-in", Some(&obj! {}))
-            .await?;
+        let signing = client.post("/api/account/sign-in", &obj! {}).await?;
         lines.push(format!(
             "finish signing in in the browser that opened (or open {})",
             signing.get("url").text()
@@ -816,7 +812,7 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
     let until = Instant::now() + Duration::from_secs(30 * 60);
     while Instant::now() < until {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let now = client.api("GET", "/api/account", None).await?;
+        let now = client.get("/api/account").await?;
         if now.get("signed_in").is_true() {
             return signed_in(client, given, now, false);
         }
@@ -836,7 +832,7 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
 }
 
 async fn whoami(client: &Client, given: &Flags) -> Res<()> {
-    let account = client.api("GET", "/api/account", None).await?;
+    let account = client.get("/api/account").await?;
     if account.get("restoring").is_true() {
         say(given.json, &account, "Checking sign-in…");
         return Ok(());
@@ -860,7 +856,7 @@ async fn whoami(client: &Client, given: &Flags) -> Res<()> {
 /// Every channel this person is given (`/api/channels`); none when the server can't say.
 pub async fn channel_list(client: &Client) -> Vec<J> {
     client
-        .api("GET", "/api/channels", None)
+        .get("/api/channels")
         .await
         .map(|answer| answer.get("channels").arr().to_vec())
         .unwrap_or_default()
@@ -983,9 +979,7 @@ pub fn projects_table(projects: &[J], channels: &[(String, String)], room: usize
 }
 
 async fn projects(client: &Client, given: &Flags) -> Res<()> {
-    let answer = client
-        .api("GET", "/api/host/projects?machines=1", None)
-        .await?;
+    let answer = client.get("/api/host/projects?machines=1").await?;
     let channels = channel_list(client).await;
     let done = client.done_keys().await;
     let names: Vec<(String, String)> = channels
@@ -1017,24 +1011,22 @@ async fn projects(client: &Client, given: &Flags) -> Res<()> {
 async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
     let found = client.resolve_project(query).await?;
     let path = encode(&found.id);
-    let listed = client
-        .api("GET", "/api/host/projects?machines=1", None)
-        .await?;
+    let listed = client.get("/api/host/projects?machines=1").await?;
     let exports = client
-        .api("GET", &format!("/api/projects/{path}/exports"), None)
+        .get(&format!("/api/projects/{path}/exports"))
         .await
         .unwrap_or(J::Arr(Vec::new()));
     let review = client
-        .api("GET", &format!("/api/projects/{path}/review"), None)
+        .get(&format!("/api/projects/{path}/review"))
         .await
         .unwrap_or(J::Null);
-    let jobs = client.api("GET", "/api/host/jobs", None).await?;
+    let jobs = client.get("/api/host/jobs").await?;
     let state = client
-        .api("GET", &format!("/api/host/projects/{path}/state"), None)
+        .get(&format!("/api/host/projects/{path}/state"))
         .await
         .unwrap_or(J::Null);
     let narration = client
-        .api("GET", &format!("/api/host/projects/{path}/narration"), None)
+        .get(&format!("/api/host/projects/{path}/narration"))
         .await
         .unwrap_or(J::Null);
     let channels = client.channel_names().await;
@@ -1182,14 +1174,14 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
 /// Shows an Edit page (`/p/<id>`, `/channels/<key>`) in Edit's window: the open one, told to; else a window opened onto it.
 pub async fn open_page(client: &Client, page: &str) -> Res<()> {
     let shown = client
-        .api("POST", "/api/host/open", Some(&obj! { "path" => page }))
+        .post("/api/host/open", &obj! { "path" => page })
         .await?;
     if shown.get("shown").is_true() {
         return Ok(());
     }
     let url = format!("http://127.0.0.1:{}{page}", client.port);
     let command: Option<Vec<String>> = if cfg!(target_os = "macos") {
-        let now = client.api("GET", "/api/host/status", None).await?;
+        let now = client.get("/api/host/status").await?;
         Some(match now.get("bundle").str() {
             Some(bundle) => vec![
                 "/usr/bin/open".to_owned(),
@@ -1361,7 +1353,7 @@ pub fn jobs_table(jobs: &[J], room: usize, hidden: usize) -> String {
 }
 
 async fn jobs(client: &Client, given: &Flags, what: Option<&str>, key: Option<&str>) -> Res<()> {
-    let answer = client.api("GET", "/api/host/jobs", None).await?;
+    let answer = client.get("/api/host/jobs").await?;
     let jobs = answer.get("jobs").arr();
     if what == Some("cancel") {
         let Some(key) = key else {
@@ -1394,11 +1386,7 @@ async fn jobs(client: &Client, given: &Flags, what: Option<&str>, key: Option<&s
         }
         let chosen = matches.first().cloned().unwrap_or_default();
         let done = client
-            .api(
-                "POST",
-                "/api/host/jobs/cancel",
-                Some(&obj! { "key" => chosen }),
-            )
+            .post("/api/host/jobs/cancel", &obj! { "key" => chosen })
             .await?;
         let words = if done.get("ended").is_true() {
             format!("Already ended {}", done.get("cancelled").cell())

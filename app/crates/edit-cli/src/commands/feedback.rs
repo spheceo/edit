@@ -218,10 +218,9 @@ async fn mark_script_note(
         body.set("replace", J::Bool(true));
     }
     let answer = client
-        .api(
-            "POST",
+        .post(
             &format!("/api/host/scripts/{}/feedback", encode(script)),
-            Some(&body),
+            &body,
         )
         .await?;
     if given.json {
@@ -273,11 +272,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             }
             None => {
                 let found = client
-                    .api(
-                        "GET",
-                        &format!("/api/host/note-project?note={}", encode(note)),
-                        None,
-                    )
+                    .get(&format!("/api/host/note-project?note={}", encode(note)))
                     .await?;
                 if let Some(script) = found.get("script").str() {
                     let note = found.get("note").text();
@@ -327,14 +322,10 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     if let Ok(found) = client.resolve_script(first).await {
         if is_review_link(first) || found.get("editProject").is_null() {
             let answer = client
-                .api(
-                    "GET",
-                    &format!(
-                        "/api/host/scripts/{}/feedback",
-                        encode(found.get("id").text())
-                    ),
-                    None,
-                )
+                .get(&format!(
+                    "/api/host/scripts/{}/feedback",
+                    encode(found.get("id").text())
+                ))
                 .await?;
             let script = answer.get("script");
             let notes = answer.get("notes").arr();
@@ -371,11 +362,10 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     }
     let found = client.resolve_project(first).await?;
     let answer = client
-        .api(
-            "GET",
-            &format!("/api/host/projects/{}/feedback", encode(&found.id)),
-            None,
-        )
+        .get(&format!(
+            "/api/host/projects/{}/feedback",
+            encode(&found.id)
+        ))
         .await?;
     let notes = answer.get("notes").arr();
     if given.json {

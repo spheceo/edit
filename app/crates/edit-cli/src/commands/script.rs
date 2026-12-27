@@ -428,8 +428,8 @@ async fn channel_for_new(
     card_channel: Option<&str>,
 ) -> Res<J> {
     let (channels, projects) = tokio::join!(
-        client.api("GET", "/api/channels", None),
-        client.api("GET", "/api/host/projects", None)
+        client.get("/api/channels"),
+        client.get("/api/host/projects")
     );
     let channels = channels?.get("channels").arr().to_vec();
     let projects = projects?;
@@ -500,7 +500,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         } else {
             "/api/host/scripts"
         };
-        let (listed, done) = tokio::join!(client.api("GET", url, None), client.done_keys());
+        let (listed, done) = tokio::join!(client.get(url), client.done_keys());
         let listed = listed?;
         let rows: Vec<J> = listed
             .get("scripts")
@@ -543,11 +543,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             }
             let reference = super::devices::linked_id(&reference, "scripts").unwrap_or(reference);
             let pulled = client
-                .api(
-                    "POST",
-                    "/api/host/scripts/pull",
-                    Some(&obj! { "ref" => reference }),
-                )
+                .post("/api/host/scripts/pull", &obj! { "ref" => reference })
                 .await?;
             out(&if given.json {
                 pulled.pretty()
@@ -633,7 +629,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 found.get("short").text(),
                 found.get("title").text(),
             );
-            let started = client.api("POST", &format!("{}/build", script_path(id)), Some(&obj! { "note" => given.get("note").unwrap_or_default(), "review" => !given.has("no-review") })).await?;
+            let started = client.post(&format!("{}/build", script_path(id)), &obj! { "note" => given.get("note").unwrap_or_default(), "review" => !given.has("no-review") }).await?;
             if !given.has("wait") {
                 let value = obj! { "script" => id, "short" => short, "status" => started.clone() };
                 out(&if given.json {
@@ -659,15 +655,14 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 found.get("short").text(),
                 found.get("title").text(),
             );
-            let before = client.api("GET", &script_path(id), None).await?;
+            let before = client.get(&script_path(id)).await?;
             if needs_first_build(&before) {
                 return Err(Fail::new(format!("{title} ({short}) hasn't finished its first build. Run: edit script build {short}")));
             }
             let started = client
-                .api(
-                    "POST",
+                .post(
                     &format!("{}/revise", script_path(id)),
-                    Some(&obj! { "request" => words.join(" ") }),
+                    &obj! { "request" => words.join(" ") },
                 )
                 .await?;
             if !given.has("wait") {
@@ -681,7 +676,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             }
             follow(client, &given, id, title).await?;
             if !given.json {
-                if let Ok(after) = client.api("GET", &script_path(id), None).await {
+                if let Ok(after) = client.get(&script_path(id)).await {
                     if !after.get("proposals").arr().is_empty() {
                         out(&format!("\n{}", proposals_text(&after, short)));
                     }
@@ -702,7 +697,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 found.get("short").text(),
                 found.get("title").text(),
             );
-            let detail = client.api("GET", &script_path(id), None).await?;
+            let detail = client.get(&script_path(id)).await?;
             let pending = detail.get("proposals").arr();
             let Some((action, pids)) = rest.split_first() else {
                 let value = obj! { "script" => id, "revision" => detail.get("revision").clone(), "proposals" => J::Arr(pending.to_vec()) };
@@ -734,11 +729,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             };
             let body = obj! { "revision" => detail.get("revision").clone(), "proposals" => J::Arr(chosen.iter().map(J::from).collect()), "accept" => action == "accept" };
             let updated = client
-                .api(
-                    "POST",
-                    &format!("{}/proposals", script_path(id)),
-                    Some(&body),
-                )
+                .post(&format!("{}/proposals", script_path(id)), &body)
                 .await?;
             let left = updated.get("proposals").arr().len();
             let value = obj! { "script" => id, "action" => action.as_str(), "count" => chosen.len(), "revision" => updated.get("revision").clone(), "remaining" => left };
@@ -792,9 +783,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 found.get("short").text(),
                 found.get("title").text(),
             );
-            let versions = client
-                .api("GET", &format!("{}/versions", script_path(id)), None)
-                .await?;
+            let versions = client.get(&format!("{}/versions", script_path(id))).await?;
             out(&if given.json {
                 obj! { "script" => id, "versions" => versions }.pretty()
             } else {
@@ -832,10 +821,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 return Err(Fail::new(format!("{title} ({short}) has no version {version}. See them with: edit script versions {short}")));
             };
             let restored = client
-                .api(
-                    "POST",
+                .post(
                     &format!("{}/versions/{}/restore", script_path(id), encode(version)),
-                    Some(&obj! { "revision" => detail.get("revision").clone() }),
+                    &obj! { "revision" => detail.get("revision").clone() },
                 )
                 .await?;
             let clips = restored.get("clips").arr().len();
@@ -881,11 +869,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 }
                 "retry" => (
                     client
-                        .api(
-                            "POST",
-                            &format!("{path}/resume"),
-                            Some(&obj! { "kind" => "retry" }),
-                        )
+                        .post(&format!("{path}/resume"), &obj! { "kind" => "retry" })
                         .await?,
                     format!("importing again. See it with: edit script {short}"),
                 ),
@@ -926,11 +910,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 found.get("title").text(),
             );
             let started = client
-                .api(
-                    "POST",
-                    &format!("{}/share", script_path(id)),
-                    Some(&obj! {}),
-                )
+                .post(&format!("{}/share", script_path(id)), &obj! {})
                 .await?;
             let sharing = started.get("sharing");
             let sharing_now =
@@ -979,11 +959,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             let id = found.get("id").text();
             if given.has("outline") {
                 let outline = client
-                    .api(
-                        "GET",
-                        &format!("/api/host/scripts/{}/outline", encode(id)),
-                        None,
-                    )
+                    .get(&format!("/api/host/scripts/{}/outline", encode(id)))
                     .await?;
                 out(&if given.json {
                     outline.pretty()

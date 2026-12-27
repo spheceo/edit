@@ -301,7 +301,7 @@ async fn chat(client: &Client, given: &Flags) -> Res<()> {
             String::new()
         }
     );
-    let mut answer = client.api("GET", &path, None).await?;
+    let mut answer = client.get(&path).await?;
     let n = count.as_ref().and_then(|count| count.parse::<usize>().ok());
     if answer.has("messages") {
         let kept = last_of(answer.get("messages").arr(), last, n);
@@ -411,7 +411,7 @@ pub fn match_channel(query: &str, list: &[J]) -> Vec<J> {
 
 async fn channels(client: &Client) -> Res<Vec<J>> {
     Ok(client
-        .api("GET", "/api/channels", None)
+        .get("/api/channels")
         .await?
         .get("channels")
         .arr()
@@ -455,7 +455,7 @@ async fn channel_or_project(client: &Client, query: &str) -> Res<(String, Option
         return Ok((one.get("key").cell(), None));
     }
     if let Ok(project) = client.resolve_project(query).await {
-        let listed = client.api("GET", "/api/host/projects", None).await?;
+        let listed = client.get("/api/host/projects").await?;
         let channel = listed
             .get("projects")
             .arr()
@@ -787,7 +787,7 @@ async fn lessons(client: &Client, given: &Flags) -> Res<()> {
             .map(|project| format!("?project={}", encode(&project.id)))
             .unwrap_or_default()
     );
-    let taught = client.api("GET", &path, None).await?;
+    let taught = client.get(&path).await?;
     let Some(name) = given.rest.get(1) else {
         print(given, &taught, || {
             taught_text(
@@ -923,10 +923,9 @@ async fn check(client: &Client, given: &Flags) -> Res<()> {
     }
     let channel_check = |key: String| async move {
         let answer = client
-            .api(
-                "POST",
+            .post(
                 &format!("/api/host/lessons/{}/check", encode(&key)),
-                Some(&obj! {}),
+                &obj! {},
             )
             .await?;
         print(given, &answer, || check_text(&answer, width()));
@@ -956,10 +955,9 @@ async fn check(client: &Client, given: &Flags) -> Res<()> {
         obj! {}
     };
     let answer = client
-        .api(
-            "POST",
+        .post(
             &format!("/api/host/projects/{}/lessons/check", encode(&project.id)),
-            Some(&body),
+            &body,
         )
         .await?;
     print(given, &answer, || check_text(&answer, width()));
@@ -989,10 +987,9 @@ async fn add_lesson(client: &Client, given: &Flags) -> Res<()> {
         }
     }
     let answer = client
-        .api(
-            "POST",
+        .post(
             &format!("/api/host/lessons/{}", encode(channel.get("key").text())),
-            Some(&body),
+            &body,
         )
         .await?;
     print(given, &answer, || answer.get("said").cell());
@@ -1006,7 +1003,7 @@ const EXPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(1800);
 /// their effects and Edit's code as one zip for an agent outside Edit, in Downloads or where `-o` says.
 /// What was asked for on several videos and goes against a lesson, so somebody has to say which holds.
 async fn waiting(client: &Client, given: &Flags) -> Res<()> {
-    let answer = client.api("GET", "/api/host/lessons/waiting", None).await?;
+    let answer = client.get("/api/host/lessons/waiting").await?;
     print(given, &answer, || waiting_text(&answer));
     Ok(())
 }
@@ -1546,7 +1543,7 @@ async fn channel(client: &Client, given: &Flags) -> Res<()> {
         return Ok(());
     }
     let page = client
-        .api("GET", &format!("/api/channels/{}", encode(&key)), None)
+        .get(&format!("/api/channels/{}", encode(&key)))
         .await?;
     let names: Vec<(String, String)> = list
         .iter()
@@ -1820,7 +1817,7 @@ async fn channel_watermark(client: &Client, given: &Flags) -> Res<()> {
             {
                 Some(look) => look,
                 None => {
-                    let page = client.api("GET", &page_path, None).await?;
+                    let page = client.get(&page_path).await?;
                     let look = page.get("channel").get("watermarkLook").clone();
                     if look.is_null() {
                         obj! { "opacity" => HOUSE_LOOK.0, "size" => HOUSE_LOOK.1, "speed" => HOUSE_LOOK.2, "motion" => HOUSE_LOOK.3 }

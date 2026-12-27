@@ -200,7 +200,7 @@ pub async fn list(client: &Client, args: &[String]) -> Res<()> {
     if !given.rest.is_empty() {
         return Err(Fail::new(usage));
     }
-    let directory = client.api("GET", "/api/devices", None).await?;
+    let directory = client.get("/api/devices").await?;
     let rows = directory.get("devices").arr().iter().map(|one| {
         let local = one.get("machine") == directory.get("local");
         let status = if local { "here" } else { match one.get("online").bool() {

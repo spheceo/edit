@@ -78,10 +78,9 @@ pub async fn answer(client: &Client, args: &[String]) -> Res<()> {
     }
     let found = client.resolve_project(project).await?;
     let done = client
-        .api(
-            "POST",
+        .post(
             &format!("/api/host/projects/{}/answer", encode(&found.id)),
-            Some(&obj! { "question" => question.as_str(), "value" => value.join(" ") }),
+            &obj! { "question" => question.as_str(), "value" => value.join(" ") },
         )
         .await?;
     out(&if given.json {

@@ -1304,9 +1304,11 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
             );
             FirstBuild::WaitsForLessons
         }
-        // Footage on its way keeps it on the script (`start_build` kept it again), and an untaught channel's script
-        // with no note keeps why (`buildWaits`) and lets it go: neither is a failure to say in the chat.
-        Err(crate::script_agent::NotStarted::Waits(why)) => {
+        // An import waiting for footage already has its complete request on disk.
+        Err(
+            crate::script_agent::NotStarted::Saved(why)
+            | crate::script_agent::NotStarted::Waits(why),
+        ) => {
             if why == crate::script_agent::UNTAUGHT {
                 let_go();
             }

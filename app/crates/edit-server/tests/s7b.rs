@@ -1960,7 +1960,7 @@ async fn a_taught_channels_lessons_reach_the_build_and_the_revision_and_an_untau
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn queued_script_requests_keep_their_upload_and_clip_boundaries() {
+async fn queued_script_requests_keep_their_words_uploads_and_clip_boundaries() {
     let _turn = SERIAL.lock().await;
     if !python() {
         return;
@@ -1978,38 +1978,88 @@ async fn queued_script_requests_keep_their_upload_and_clip_boundaries() {
         let message = json!({"id": id, "text": "Use this here",
             "focus": {"selected": [clip], "pointed":true},
             "files": [{"name":"clip.mp4","kind":"video","size":12,"landed":{"upload":"up1","name":"clip.mp4"}}]});
-        let (status, added) = edit
-            .send(
-                Method::POST,
-                &queue,
-                Some(json!({"action":"add","message":message})),
-            )
-            .await;
-        assert_eq!(status, 200, "{added}");
-        let started = Instant::now();
-        loop {
-            let (status, now) = edit.send(Method::GET, &queue, None).await;
-            assert_eq!(status, 200, "{now}");
-            if let Some(reason) = now[0]["failure"].as_str() {
-                assert!(reason.starts_with(expected), "{now}");
-                assert_eq!(now[0]["files"], message["files"]);
-                assert_eq!(now[0]["focus"], message["focus"]);
-                break;
-            }
-            assert!(
-                started.elapsed() < PATIENCE,
-                "the refusal never appeared: {now}"
-            );
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        let (status, empty) = edit
-            .send(
-                Method::POST,
-                &queue,
-                Some(json!({"action":"cancel","id":id})),
-            )
-            .await;
-        assert_eq!((status, empty), (200, json!([])));
+        refused_follow_up(&edit, &queue, message, expected).await;
     }
+
+    // When a first draft was stopped, a follow-up needs a build. A reason for
+    // waiting is not a receipt for the words, and a previous build owns its note.
+    let mut first = footage_script(SCRIPT, "Interview");
+    first["channel"] = json!("bodycam");
+    first.as_object_mut().unwrap().remove("kind");
+    use_for_tests(&edit.app, Vec::new(), Vec::new(), false);
+    put_script(&edit.app, &first, false);
+    let follow_up =
+        |n: u8| json!({"id":format!("{n:024x}"), "text":"Start at the interview", "files":[]});
+    refused_follow_up(
+        &edit,
+        &queue,
+        follow_up(3),
+        edit_server::script_agent::UNREAD,
+    )
+    .await;
+    first["missing"] = json!([{"title":"Opening", "error":"timed out"}]);
+    let dir = put_script(&edit.app, &first, false);
+    let note = json!({"id":format!("{:024x}", 4), "text":"Keep the intro"});
+    let (status, added) = edit
+        .send(
+            Method::POST,
+            &queue,
+            Some(json!({"action":"add","message": note})),
+        )
+        .await;
+    assert_eq!(status, 200, "{added}");
+    refused_follow_up(
+        &edit,
+        &queue,
+        follow_up(5),
+        "The first build is still waiting",
+    )
+    .await;
+    assert_eq!(
+        read_json(&dir.join("script.json"))["firstBuild"],
+        json!({"note": "Keep the intro"})
+    );
     assert!(edit.prompts().is_empty());
+}
+
+async fn refused_follow_up(edit: &Edit, queue: &str, message: Value, expected: &str) {
+    let (status, added) = edit
+        .send(
+            Method::POST,
+            queue,
+            Some(json!({"action":"add","message":message})),
+        )
+        .await;
+    assert_eq!(status, 200, "{added}");
+    let started = Instant::now();
+    loop {
+        let (status, now) = edit.send(Method::GET, queue, None).await;
+        assert_eq!(status, 200, "{now}");
+        assert_ne!(
+            now,
+            json!([]),
+            "dropped a message without starting: {message}"
+        );
+        if let Some(reason) = now[0]["failure"].as_str() {
+            assert!(reason.starts_with(expected), "{now}");
+            assert_eq!(now[0]["id"], message["id"]);
+            assert_eq!(now[0]["text"], message["text"]);
+            assert_eq!(now[0]["files"], message["files"]);
+            assert_eq!(now[0]["focus"], message["focus"]);
+            break;
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the refusal never appeared: {now}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let (status, empty) = edit
+        .send(
+            Method::POST,
+            queue,
+            Some(json!({"action":"cancel","id":message["id"]})),
+        )
+        .await;
+    assert_eq!((status, empty), (200, json!([])));
 }

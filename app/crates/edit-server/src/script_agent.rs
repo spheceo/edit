@@ -133,23 +133,33 @@ fn script_of(app: &App, id: &str) -> Result<(PathBuf, PathBuf, Value), String> {
 /// starts. Never widen a targeted change if those clips have since gone away.
 pub(crate) async fn follow_up(app: &Arc<App>, id: &str, asked: &Message) -> Result<(), String> {
     let owner = app.accounts.who();
-    let loaded = script_of(app, id)?;
-    if store::written(&loaded.2)
-        || asked
-            .focus
-            .get("selected")
-            .and_then(Value::as_array)
-            .is_some_and(|ids| !ids.is_empty())
-    {
+    let mut loaded = script_of(app, id)?;
+    let targeted = asked
+        .focus
+        .get("selected")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| !ids.is_empty());
+    if !targeted && !store::written(&loaded.2) {
+        lanes::refresh(app).await;
+        if owner != app.accounts.who() {
+            return Err("Reopen the chat to continue.".into());
+        }
+        // A draft may have landed during the refresh.
+        loaded = script_of(app, id)?;
+    }
+    if targeted || store::written(&loaded.2) {
         return revise_loaded(app, id, asked, loaded).map(|_| ());
     }
-    lanes::refresh(app).await;
-    if owner != app.accounts.who() {
-        return Err("Reopen the chat to continue.".into());
+    if loaded
+        .2
+        .get("firstBuild")
+        .is_some_and(|kept| !kept.is_null())
+    {
+        return Err("The first build is still waiting. Retry after it starts.".into());
     }
-    match start_build(app, id, asked) {
-        Ok(_) | Err(NotStarted::Waits(_)) => Ok(()),
-        Err(NotStarted::Refused(error)) => Err(error),
+    match build_loaded(app, id, asked, loaded) {
+        Ok(_) | Err(NotStarted::Saved(_)) => Ok(()),
+        Err(why) => Err(why.message()),
     }
 }
 
@@ -177,7 +187,9 @@ pub fn needs_teaching(app: &App, script: &Value, note: &str) -> Option<&'static 
 /// Why a build didn't start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotStarted {
-    /// It waits, kept on the script (footage on its way: `firstBuild`; an untaught channel: `buildWaits`).
+    /// Footage is on its way. The full request is saved for automatic delivery.
+    Saved(String),
+    /// Only the reason is recorded. The caller must keep the original request.
     Waits(String),
     /// It can't, as said.
     Refused(String),
@@ -186,7 +198,7 @@ pub enum NotStarted {
 impl NotStarted {
     pub fn message(self) -> String {
         match self {
-            Self::Waits(line) | Self::Refused(line) => line,
+            Self::Saved(line) | Self::Waits(line) | Self::Refused(line) => line,
         }
     }
 }
@@ -216,11 +228,24 @@ fn brings(script: &Value, urls: &[String], asked: &Message) -> bool {
 
 /// Starts a build of script `id` (the note: what the person asked for), once nothing holds it: footage still on its
 /// way keeps it on the script to start by itself (script/missing.rs), and a channel's script taught nothing and told
-/// nothing waits (`needs_teaching`), each said as `NotStarted::Waits`. A note that brings a style to learn learns it
-/// first (script/style_learn.rs), then builds in it; a note that may ask for more footage starts
+/// nothing waits (`needs_teaching`), as `NotStarted::Saved` and `NotStarted::Waits` respectively.
+/// A note that brings a style to learn learns it first (script/style_learn.rs), then builds in it; a note that may ask for more footage starts
 /// the footage search, which builds after (script/finder.rs). Reads and writes the script's JSON.
 pub fn start_build(app: &Arc<App>, id: &str, asked: &Message) -> Result<Value, NotStarted> {
-    let (_, dir, script) = script_of(app, id).map_err(NotStarted::Refused)?;
+    build_loaded(
+        app,
+        id,
+        asked,
+        script_of(app, id).map_err(NotStarted::Refused)?,
+    )
+}
+
+fn build_loaded(
+    app: &Arc<App>,
+    id: &str,
+    asked: &Message,
+    (_, dir, script): (PathBuf, PathBuf, Value),
+) -> Result<Value, NotStarted> {
     let note = asked.text.as_str();
     if let Some(kind) = &asked.kind {
         can::require_kind(&script, kind, &app.store.signed.snapshot())
@@ -257,16 +282,18 @@ pub fn start_build(app: &Arc<App>, id: &str, asked: &Message) -> Result<Value, N
         if !asked.files.is_empty() {
             store::object(&mut kept).insert("files".to_owned(), json!(asked.files));
         }
-        let _ = app.script.update(
-            &dir,
-            |script| {
-                let fields = store::object(script);
-                fields.insert("firstBuild".to_owned(), kept);
-                fields.remove("buildWaits");
-            },
-            true,
-        );
-        return Err(NotStarted::Waits(crate::script::missing::line(&holding)));
+        app.script
+            .update(
+                &dir,
+                |script| {
+                    let fields = store::object(script);
+                    fields.insert("firstBuild".to_owned(), kept);
+                    fields.remove("buildWaits");
+                },
+                true,
+            )
+            .map_err(|error| NotStarted::Refused(error.message))?;
+        return Err(NotStarted::Saved(crate::script::missing::line(&holding)));
     }
     // Taught nothing and told nothing (or lessons unread): why, kept for whoever opens it, until a build starts.
     if let Some(why) = needs_teaching(app, &script, note) {

@@ -5,7 +5,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::ideas::types::{js_number, js_number_opt, whole, whole_opt};
+use crate::ideas::types::{js_number, js_number_opt};
+use crate::team_chat::whole;
 use crate::team_docs::{now, Doc};
 
 /// The canvas: YouTube's 1280×720.
@@ -164,64 +165,8 @@ pub struct Design {
     pub layers: Vec<Value>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThumbTurn {
-    pub role: String,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default, deserialize_with = "whole")]
-    pub at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "whole_opt",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub worked_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<String>>,
-}
-
-/// Claude's turn on a thumbnail, run on one Mac under its lease (run_lease.rs).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThumbRun {
-    pub state: String,
-    #[serde(default)]
-    pub holder: String,
-    #[serde(default)]
-    pub by: String,
-    #[serde(default, deserialize_with = "whole")]
-    pub started_at: i64,
-    #[serde(
-        default,
-        deserialize_with = "whole_opt",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub renewed_at: Option<i64>,
-    #[serde(
-        default,
-        deserialize_with = "whole_opt",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub ended_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace: Option<Vec<Value>>,
-}
+pub use crate::team_chat::Run as ThumbRun;
+pub type ThumbTurn = crate::team_chat::Turn<String>;
 
 /// A layout as it was before a change, and what the change was (undo's steps).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

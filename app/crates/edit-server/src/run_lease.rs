@@ -86,6 +86,11 @@ impl Ending {
 }
 
 impl Running {
+    pub(crate) fn cancel(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.stop.stop();
+    }
+
     pub(crate) fn failure(&self, area: &str, id: &str, error: String) -> Ending {
         if self.stop.stopped() {
             Ending {
@@ -102,8 +107,8 @@ impl Running {
 /// The local owner of each conversation stays registered until the first save
 /// finishes. A restart leaves its job resumable. A person pressing Stop ends it.
 pub struct Runs {
-    kind: &'static str,
-    area: &'static str,
+    pub(crate) kind: &'static str,
+    pub(crate) area: &'static str,
     active: Mutex<HashMap<String, Arc<Running>>>,
     restarting: AtomicBool,
     finished: tokio::sync::watch::Sender<()>,
@@ -143,8 +148,7 @@ impl Runs {
         let Some(running) = self.get(id) else {
             return false;
         };
-        running.stopped.store(true, Ordering::Release);
-        running.stop.stop();
+        running.cancel();
         true
     }
 
@@ -194,17 +198,19 @@ impl Runs {
 
     /// Keep the original holder, author and operation, even if someone else
     /// has signed in by the time Edit resumes the job.
-    fn record(job: &Job, ending: &Ending) -> Value {
-        let mut note = json!({
-            "state": ending.state, "text": ending.text, "endedAt": now(),
-            "holder": job.args.get("holder"), "by": job.args.get("by"),
-            "startedAt": job.args.get("startedAt"),
-        });
-        if let Some(what) = job.args.get("what") {
-            note["what"] = what.clone();
+    fn record(job: &Job, ending: &Ending) -> Map<String, Value> {
+        let mut note = Map::from_iter([
+            ("state".into(), json!(ending.state)),
+            ("text".into(), json!(ending.text)),
+            ("endedAt".into(), json!(now())),
+        ]);
+        for key in ["holder", "by", "startedAt", "what"] {
+            if let Some(value) = job.args.get(key) {
+                note.insert(key.into(), value.clone());
+            }
         }
         if let Some(error) = &ending.error {
-            note["error"] = json!(error);
+            note.insert("error".into(), json!(error));
         }
         note
     }
@@ -241,13 +247,13 @@ impl Runs {
         let mut note = Self::record(&job, ending);
         {
             let live = running.live.lock();
-            note["workedMs"] = json!(now() - live.started_at);
+            note.insert("workedMs".into(), json!(now() - live.started_at));
             let tools = live.tools();
             if !tools.is_empty() {
-                note["tools"] = json!(tools);
+                note.insert("tools".into(), json!(tools));
             }
         }
-        ended(app, &key, note);
+        ended(app, &key, Value::Object(note));
         running.ending.store(true, Ordering::Release);
         land(app, &key, save, self.area, 1).await;
         self.forget(id, running);
@@ -304,8 +310,8 @@ impl Runs {
                     ..Ending::stopped()
                 },
             );
-            note["interrupted"] = json!(true);
-            ended(app, &job.key, note);
+            note.insert("interrupted".into(), json!(true));
+            ended(app, &job.key, Value::Object(note));
         }
         tokio::spawn(land(app, &job.key, save, self.area, 1));
     }
@@ -565,6 +571,21 @@ mod tests {
         assert!(futures_util::poll!(&mut wait).is_pending());
         drop(second);
         assert!(futures_util::poll!(&mut wait).is_ready());
+    }
+
+    #[test]
+    fn an_old_lease_reply_cannot_cancel_the_current_turn() {
+        let runs = Runs::new("doc", "docs");
+        let first = runs.reserve("a", 1).unwrap();
+        let owner = runs.get("a").unwrap();
+        drop(first);
+        runs.reserve("a", 2).unwrap().hand_off();
+        owner.cancel();
+        runs.forget("a", &owner);
+        assert!(owner.stop.stopped());
+        let current = runs.get("a").unwrap();
+        assert_eq!(current.started_at, 2);
+        assert!(!current.stop.stopped());
     }
 
     #[test]

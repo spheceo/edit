@@ -18,18 +18,7 @@ pub fn workspace_name(workspace: &str) -> &'static str {
 /// The title niches the craft sorts a case into.
 pub const NICHES: [&str; 4] = ["murder", "child-related", "karen", "other"];
 
-/// A whole number from any JSON number (JavaScript writes times as numbers, sometimes with a fraction).
-pub fn whole<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
-    Ok(whole_of(&Value::deserialize(deserializer)?).unwrap_or(0))
-}
-
-pub fn whole_opt<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
-    Ok(whole_of(&Value::deserialize(deserializer)?))
-}
-
-fn whole_of(value: &Value) -> Option<i64> {
-    crate::team_docs::number(value)
-}
+pub use crate::team_chat::{whole, whole_opt};
 
 /// A number as JavaScript writes it: whole ones without a fraction.
 pub fn js_number<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
@@ -181,62 +170,8 @@ pub struct Base {
     pub image: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Turn {
-    pub role: String,
-    pub text: String,
-    #[serde(default, deserialize_with = "whole")]
-    pub at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<Value>>,
-    #[serde(
-        default,
-        deserialize_with = "whole_opt",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub worked_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<Image>>,
-}
-
-/// Claude's work on an idea: a repackaging or a chat turn, run on one Mac.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Run {
-    pub what: String,
-    pub state: String,
-    #[serde(default)]
-    pub holder: String,
-    #[serde(default)]
-    pub by: String,
-    #[serde(default, deserialize_with = "whole")]
-    pub started_at: i64,
-    #[serde(
-        default,
-        deserialize_with = "whole_opt",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub renewed_at: Option<i64>,
-    #[serde(
-        default,
-        deserialize_with = "whole_opt",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub ended_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said: Option<String>,
-}
+pub use crate::team_chat::Run;
+pub type Turn = crate::team_chat::Turn<Image>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

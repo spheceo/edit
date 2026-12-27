@@ -179,6 +179,7 @@ pub mod support;
 pub mod take_voice;
 pub mod teaching;
 pub mod teaching_read;
+mod team_chat;
 pub mod team_docs;
 pub mod team_feed;
 

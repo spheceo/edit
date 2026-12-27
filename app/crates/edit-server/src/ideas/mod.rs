@@ -124,11 +124,4 @@ pub fn workspaces_of(given: Option<&HashSet<String>>) -> Vec<String> {
         .collect()
 }
 
-/// Who's asking, as an idea names them.
-pub fn by(app: &App) -> String {
-    app.accounts
-        .creator()
-        .map(|creator| creator.name)
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "Edit".to_owned())
-}
+pub use crate::team_chat::by;

@@ -22,7 +22,7 @@ test("the shared chat and job infrastructure stays independent of the workspaces
     expect(source("apps/web/src/lib/" + file), file + " should receive workspace behaviour from the chat adapter")
       .not.toMatch(/from ["'][^"']*\/(?:ideas|thumbnails|script|components\/AgentPanel)\b/);
   }
-  for (const file of ["jobs.rs", "failure.rs", "run_lease.rs", "provider_process.rs", "chat_queue.rs"]) {
+  for (const file of ["jobs.rs", "failure.rs", "run_lease.rs", "provider_process.rs", "chat_queue.rs", "team_chat.rs"]) {
     expect(source("crates/edit-server/src/" + file), file + " should receive workspace behaviour from its caller")
       .not.toMatch(/crate::(?:ideas|thumbnails|script|agent)\b/);
   }

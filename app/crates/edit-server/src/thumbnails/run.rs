@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::design::{
     changed, comment_mut, comment_of, describe, describe_comments, design_of, make_version,
@@ -32,10 +32,11 @@ use crate::export_capacity::THIS_MACHINE;
 use crate::ideas::frames;
 use crate::ideas::sources::clock;
 use crate::ideas::types::{hex_token, short_id};
-use crate::jobs::{self, Job};
+use crate::jobs::Job;
 use crate::lanes;
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
-use crate::run_lease::{self, Ending, Running};
+use crate::run_lease::{Ending, Running};
+pub use crate::team_chat::stale;
 use crate::team_docs::{now, Failure};
 use crate::team_turn::{self, Question, Stop};
 use crate::{diag, App};
@@ -44,23 +45,6 @@ use crate::{diag, App};
 pub const AT_ONCE: usize = 2;
 /// Turns of the conversation that go back to Claude.
 const SENT_TURNS: usize = 14;
-/// Turns kept with the thumbnail.
-const KEPT_TURNS: usize = 80;
-/// A turn's lease is taken in the cloud when it answers, so two Macs never run on one thumbnail.
-const LEASE_SETTLE_MS: u64 = 15_000;
-
-/// A turn's state as a page shows it: going on a Mac that stopped renewing its lease, stopped (with why).
-pub fn stale(run: &ThumbRun) -> ThumbRun {
-    if run_lease::going(&run.state) && run_lease::lapsed(run.started_at, run.renewed_at, now()) {
-        ThumbRun {
-            state: "stopped".to_owned(),
-            error: Some(run_lease::stale_error(&run.holder)),
-            ..run.clone()
-        }
-    } else {
-        run.clone()
-    }
-}
 
 // ------------------------------------------------------------------------------------------------------ the tools
 
@@ -2322,10 +2306,26 @@ async fn place_pictures(app: &Arc<App>, id: &str, text: &str, roots: &[PathBuf])
 
 // ------------------------------------------------------------------------------------------------------ turns
 
-fn push_turn(thumb: &mut Thumbnail, turn: ThumbTurn) {
-    thumb.chat.push(turn);
-    let extra = thumb.chat.len().saturating_sub(KEPT_TURNS);
-    thumb.chat.drain(..extra);
+impl crate::team_chat::Conversation for Thumbnail {
+    type Picture = String;
+    type Name = String;
+    fn name_for_notice(&self) -> Self::Name {
+        self.title.clone()
+    }
+    fn permitted(&self, grants: Option<&HashSet<String>>) -> bool {
+        crate::ideas::may_idea(
+            self.workspace.as_deref().unwrap_or("interrogation"),
+            self.channel.as_deref(),
+            grants,
+        )
+    }
+    fn run(&mut self) -> &mut Option<ThumbRun> {
+        &mut self.run
+    }
+    const KEPT_TURNS: usize = 80;
+    fn chat(&mut self) -> &mut Vec<ThumbTurn> {
+        &mut self.chat
+    }
 }
 
 /// A turn of the conversation: answers once it's queued. `version`: the one the person is looking at as they send,
@@ -2346,102 +2346,33 @@ pub async fn chat(
             "Keep the message under 4,000 characters.".to_owned(),
         ));
     }
-    // Taken before the cloud is written, so a second message sent at once finds it taken.
-    let started_at = now();
-    let reserved = app.thumbnails.runs.reserve(id, started_at).ok_or_else(|| {
-        Failure::Said(
-            "Claude is already working on this thumbnail: wait for it, or stop it.".to_owned(),
-        )
-    })?;
-    let holder = app.machine.clone();
-    let by = crate::ideas::by(app);
-    let began = async {
-        // The last turn's ending first, if it hasn't landed: this one would take its place.
-        if !run_lease::land(
-            app,
-            &app.thumbnails.runs.key(id),
-            save_for(app, id, None),
-            "thumbnails",
-            1,
-        )
-        .await
-        {
-            return Err(Failure::Said(
-                "The last turn is still saving. Try again once it finishes.".to_owned(),
-            ));
-        }
-        let (me, who, said, given) = (holder.clone(), by.clone(), asked.clone(), images.clone());
-        app.thumbnails
-            .docs
-            .change(
-                id,
-                &by,
-                Arc::new(move |thumb: &mut Thumbnail| {
-                    if let Some(other) = &thumb.run {
-                        if run_lease::held_elsewhere(
-                            &other.state,
-                            &other.holder,
-                            other.started_at,
-                            other.renewed_at,
-                            &me,
-                            now(),
-                        ) {
-                            return Err(Failure::Said(format!(
-                                "Claude is working on this thumbnail on {}: wait for it there.",
-                                other.holder
-                            )));
-                        }
-                    }
+    let said = if asked.is_empty() {
+        "Here are pictures for the thumbnail.".to_owned()
+    } else {
+        asked.clone()
+    };
+    let given = images.clone();
+    let (holder, by) = app.thumbnails.docs.start_turn(
+        app, &app.thumbnails.runs, id, "", [("asked", json!(said)), ("images", json!(images))],
+        move |thumb| {
                     if let Some(version) = &version {
                         let known = thumb
                             .versions
                             .iter()
                             .flatten()
                             .any(|one| &one.id == version);
-                        if known && thumb.active_version.as_ref() != Some(version) {
+                        if thumb.active_version.as_ref() != Some(version) {
+                            if !known {
+                                return Err(Failure::Said(
+                                    "That thumbnail version is gone. Open the version you want and send the message again.".to_owned(),
+                                ));
+                            }
                             switch_version(thumb, version);
                         }
                     }
-                    thumb.run = Some(ThumbRun {
-                        state: "queued".to_owned(),
-                        holder: me.clone(),
-                        by: who.clone(),
-                        started_at,
-                        renewed_at: Some(started_at),
-                        step: Some("Waiting for a turn".to_owned()),
-                        ..ThumbRun::default()
-                    });
-                    push_turn(
-                        thumb,
-                        ThumbTurn {
-                            role: "you".to_owned(),
-                            text: said.clone(),
-                            at: now(),
-                            by: Some(who.clone()),
-                            images: (!given.is_empty()).then(|| given.clone()),
-                            ..ThumbTurn::default()
-                        },
-                    );
-                    Ok(true)
-                }),
-                Some(LEASE_SETTLE_MS),
-            )
-            .await
-    };
-    began.await?;
-    let said = if asked.is_empty() {
-        "Here are pictures for the thumbnail.".to_owned()
-    } else {
-        asked
-    };
-    let mut args = Map::new();
-    args.insert("holder".to_owned(), json!(holder));
-    args.insert("by".to_owned(), json!(by));
-    args.insert("startedAt".to_owned(), json!(started_at));
-    args.insert("asked".to_owned(), json!(said));
-    args.insert("images".to_owned(), json!(images));
-    app.jobs.begin("thumbnail", id, args, "", Some("queued"));
-    reserved.hand_off();
+            Ok((asked.clone(), given.clone()))
+        }
+    ).await?;
     tokio::spawn(work(
         Arc::clone(app),
         id.to_owned(),
@@ -2454,145 +2385,13 @@ pub async fn chat(
     Ok(())
 }
 
-fn save_for(
-    app: &Arc<App>,
-    id: &str,
-    named: Option<Arc<Mutex<Option<String>>>>,
-) -> run_lease::Save {
-    let weak = Arc::downgrade(app);
-    let id = id.to_owned();
-    Arc::new(move |ending: Value| {
-        let (weak, id, named) = (weak.clone(), id.clone(), named.clone());
-        Box::pin(async move {
-            let Some(app) = weak.upgrade() else {
-                return Err("Edit is stopping".to_owned());
-            };
-            save_ending(&app, &id, ending, named).await
-        })
-    })
-}
-
-fn text_of(value: &Value, field: &str) -> String {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned()
-}
-
-/// Saves a noted ending on its turn (false: the thumbnail's gone, or a newer turn took its place).
-async fn save_ending(
-    app: &Arc<App>,
-    id: &str,
-    ending: Value,
-    named: Option<Arc<Mutex<Option<String>>>>,
-) -> Result<bool, String> {
-    let saved = Arc::new(AtomicBool::new(false));
-    let noted = Arc::clone(&saved);
-    let by = text_of(&ending, "by");
-    let signed = app.store.signed.clone();
-    let changed = app
-        .thumbnails
-        .docs
-        .change(
-            id,
-            &by,
-            Arc::new(move |thumb: &mut Thumbnail| {
-                // Rechecked on every optimistic retry: channel grants or the
-                // document itself may have changed while the job was parked.
-                noted.store(false, Ordering::Release);
-                if !crate::ideas::may_idea(
-                    thumb.workspace.as_deref().unwrap_or("interrogation"),
-                    thumb.channel.as_deref(),
-                    signed.granted().as_deref(),
-                ) {
-                    return Ok(false);
-                }
-                let holder = text_of(&ending, "holder");
-                let state = text_of(&ending, "state");
-                let started_at = ending
-                    .get("startedAt")
-                    .and_then(crate::team_docs::number)
-                    .unwrap_or(0);
-                let ended_at = ending
-                    .get("endedAt")
-                    .and_then(crate::team_docs::number)
-                    .unwrap_or(0);
-                if let Some(run) = &thumb.run {
-                    if run.holder != holder || run.started_at != started_at {
-                        return Ok(false);
-                    }
-                    // Saved already: the turn that ended landed it just before Edit stopped.
-                    if run.ended_at == Some(ended_at) && run.state == state {
-                        noted.store(true, Ordering::Release);
-                        return Ok(false);
-                    }
-                    if !run_lease::going(&run.state) {
-                        return Ok(false);
-                    }
-                }
-                if let Some(named) = &named {
-                    *named.lock() = Some(thumb.title.clone());
-                }
-                let tools = ending
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .filter(|tools| !tools.is_empty())
-                    .cloned();
-                let error = ending
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .filter(|error| !error.is_empty())
-                    .map(str::to_owned);
-                thumb.run = Some(ThumbRun {
-                    state: state.clone(),
-                    holder: holder.clone(),
-                    by: text_of(&ending, "by"),
-                    started_at,
-                    ended_at: Some(ended_at),
-                    error,
-                    tools: tools.clone(),
-                    ..ThumbRun::default()
-                });
-                if ending.get("interrupted").and_then(Value::as_bool) != Some(true) {
-                    push_turn(
-                        thumb,
-                        ThumbTurn {
-                            role: "claude".to_owned(),
-                            text: text_of(&ending, "text"),
-                            at: ended_at,
-                            worked_ms: Some(
-                                ending
-                                    .get("workedMs")
-                                    .and_then(crate::team_docs::number)
-                                    .unwrap_or(0),
-                            ),
-                            tools,
-                            failed: (state == "failed" || state == "stopped").then_some(true),
-                            ..ThumbTurn::default()
-                        },
-                    );
-                }
-                noted.store(true, Ordering::Release);
-                Ok(true)
-            }),
-            None,
-        )
-        .await;
-    match changed {
-        Ok(_) => Ok(saved.load(Ordering::Acquire)),
-        Err(Failure::Missing(_)) => Ok(false),
-        Err(error) => Err(error.message()),
-    }
-}
-
 pub(super) async fn resume_run(app: Arc<App>, job: Job) {
     app.thumbnails
         .runs
         .resume(
             &app,
             &job,
-            save_for(&app, &job.project, None),
+            app.thumbnails.docs.save_for(&app, &job.project, None),
             carry_on(&app, &job),
         )
         .await;
@@ -2607,65 +2406,19 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
     ) else {
         return Ok(false);
     };
-    if crate::files::now_ms().saturating_sub(job.updated_ms) > jobs::TURN_RESUME_MS {
-        return Ok(false);
-    }
-    let args = Value::Object(job.args.clone());
-    let (holder, by) = (text_of(&args, "holder"), text_of(&args, "by"));
-    let started_at = args
-        .get("startedAt")
-        .and_then(crate::team_docs::number)
-        .unwrap_or(0);
     let images: Vec<String> = images
         .iter()
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    if !run_lease::can_resume(app, job, &holder, started_at) {
-        return Ok(false);
-    }
-    let Some(reserved) = app.thumbnails.runs.reserve(&id, started_at) else {
+    let Some((holder, by)) = app
+        .thumbnails
+        .docs
+        .reclaim(app, &app.thumbnails.runs, job)
+        .await?
+    else {
         return Ok(false);
     };
-    // The lease renewed as it's taken back, so the page shows it going, and another Mac never takes it meanwhile.
-    let ours = Arc::new(AtomicBool::new(false));
-    let noted = Arc::clone(&ours);
-    let me = holder.clone();
-    let signed = app.store.signed.clone();
-    app.thumbnails
-        .docs
-        .change(
-            &id,
-            &by,
-            Arc::new(move |thumb: &mut Thumbnail| match &mut thumb.run {
-                Some(run)
-                    if crate::ideas::may_idea(
-                        thumb.workspace.as_deref().unwrap_or("interrogation"),
-                        thumb.channel.as_deref(),
-                        signed.granted().as_deref(),
-                    ) && run.holder == me
-                        && run.started_at == started_at
-                        && run_lease::going(&run.state) =>
-                {
-                    noted.store(true, Ordering::Release);
-                    run.state = "queued".to_owned();
-                    run.renewed_at = Some(now());
-                    run.step = Some("Waiting for a turn".to_owned());
-                    Ok(true)
-                }
-                _ => {
-                    noted.store(false, Ordering::Release);
-                    Ok(false)
-                }
-            }),
-            Some(LEASE_SETTLE_MS),
-        )
-        .await
-        .map_err(|error| error.message())?;
-    if !ours.load(Ordering::Acquire) || !run_lease::can_resume(app, job, &holder, started_at) {
-        return Ok(false);
-    }
-    reserved.hand_off();
     diag::info(
         "thumbnails",
         &format!("{id}: carrying on the turn the restart cut short"),
@@ -2680,73 +2433,6 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
         true,
     ));
     Ok(true)
-}
-
-/// Renews this Mac's lease on a turn while it goes; stops the turn here if another Mac's reached the cloud first.
-fn renew_lease(
-    app: &Arc<App>,
-    id: &str,
-    holder: &str,
-    by: &str,
-    started_at: i64,
-) -> run_lease::Renewing {
-    let weak = Arc::downgrade(app);
-    let (id, holder, by) = (id.to_owned(), holder.to_owned(), by.to_owned());
-    run_lease::renewing(
-        app,
-        &app.thumbnails.runs.key(&id),
-        Arc::new(move || {
-            let (weak, id, holder, by) = (weak.clone(), id.clone(), holder.clone(), by.clone());
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Ok(());
-                };
-                let me = holder.clone();
-                let (now_thumb, _) = app
-                    .thumbnails
-                    .docs
-                    .change(
-                        &id,
-                        &by,
-                        Arc::new(move |thumb: &mut Thumbnail| match &mut thumb.run {
-                            Some(run)
-                                if run.holder == me
-                                    && run.started_at == started_at
-                                    && run_lease::going(&run.state) =>
-                            {
-                                run.renewed_at = Some(now());
-                                Ok(true)
-                            }
-                            _ => Ok(false),
-                        }),
-                        None,
-                    )
-                    .await
-                    .map_err(|error| error.message())?;
-                let ours = app
-                    .thumbnails
-                    .runs
-                    .get(&id)
-                    .is_some_and(|running| running.started_at == started_at);
-                if let Some(run) = &now_thumb.run {
-                    if ours
-                        && run_lease::held_elsewhere(
-                            &run.state,
-                            &run.holder,
-                            run.started_at,
-                            run.renewed_at,
-                            &holder,
-                            now(),
-                        )
-                    {
-                        app.thumbnails.runs.stop(&id);
-                    }
-                }
-                Ok(())
-            })
-        }),
-        "thumbnails",
-    )
 }
 
 /// What the turn is doing now, on the page and in the cloud.
@@ -2784,7 +2470,10 @@ async fn work(
     let Some(running) = app.thumbnails.runs.get(&id) else {
         return;
     };
-    let renewing = renew_lease(&app, &id, &holder, &by, running.started_at);
+    let renewing =
+        app.thumbnails
+            .docs
+            .renew(&app, &app.thumbnails.runs, &id, &holder, &by, &running);
     let folder = app
         .store
         .cache_dir()
@@ -2806,7 +2495,9 @@ async fn work(
             &id,
             &running,
             &ending,
-            save_for(&app, &id, Some(Arc::clone(&named))),
+            app.thumbnails
+                .docs
+                .save_for(&app, &id, Some(Arc::clone(&named))),
         )
         .await
     {

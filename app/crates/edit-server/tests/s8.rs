@@ -1894,6 +1894,18 @@ async fn queued_chat_runs_once_in_order_without_the_page_and_a_steer_can_jump_th
     let queue = format!("/api/chat-queue/thumbnail/{id}");
     let key = |n: u8| format!("{n:024x}");
     let add = |n, text: &str| json!({"action": "add", "message": {"id": key(n), "text": text}});
+    edit.post(
+        &queue,
+        json!({"action":"add", "message":{"id":key(5),"text":"wrong version","version":"gone"}}),
+    )
+    .await;
+    let failed = edit.until(&queue, |q| q[0]["failure"].is_string()).await;
+    assert!(failed[0]["failure"]
+        .as_str()
+        .unwrap()
+        .contains("version is gone"));
+    edit.post(&queue, json!({"action":"cancel","id":key(5)}))
+        .await;
     edit.post(&format!("{page}/chat"), json!({"text": "first"}))
         .await;
     edit.post(&queue, add(1, "last")).await;
@@ -1958,4 +1970,78 @@ async fn queued_picture_has_the_same_ownership_check_as_a_direct_idea_message() 
         edit.post(queue, json!({"action":"cancel","id":id})).await,
         json!([])
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_up_waits_for_the_other_mac_and_cannot_steer_it() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let made = edit
+        .post("/api/thumbnails", json!({"title":"Two Macs"}))
+        .await;
+    let id = made["id"].as_str().unwrap();
+    let queue = format!("/api/chat-queue/thumbnail/{id}");
+    let docs = &edit.app.thumbnails.docs;
+    docs.change(
+        id,
+        "Other",
+        Arc::new(|thumb| {
+            let now = edit_server::team_docs::now();
+            thumb.run = Some(edit_server::thumbnails::types::ThumbRun {
+                state: "running".into(),
+                holder: "Other Mac".into(),
+                by: "Other".into(),
+                started_at: now,
+                renewed_at: Some(now),
+                ..Default::default()
+            });
+            Ok(true)
+        }),
+        Some(5000),
+    )
+    .await
+    .unwrap();
+    let key = "1234567890abcdef12345678";
+    edit.post(
+        &queue,
+        json!({"action":"add","message":{"id":key,"text":"after the other Mac"}}),
+    )
+    .await;
+    let (status, error) = edit
+        .send(
+            reqwest::Method::POST,
+            &queue,
+            Some(json!({"action":"steer","id":key})),
+        )
+        .await;
+    assert_eq!(status, 400, "{error}");
+    assert!(error.to_string().contains("another Mac"));
+    let waiting = edit.get(&queue).await;
+    assert_eq!(waiting[0]["id"], key);
+    assert!(waiting[0]["failure"].is_null());
+    assert_eq!(waiting[0]["sending"], false);
+    docs.change(
+        id,
+        "Other",
+        Arc::new(|thumb| {
+            let run = thumb.run.as_mut().unwrap();
+            assert_eq!(run.holder, "Other Mac");
+            run.state = "done".into();
+            Ok(true)
+        }),
+        Some(5000),
+    )
+    .await
+    .unwrap();
+    let done = edit
+        .until(&format!("/api/thumbnails/{id}"), |p| {
+            p["thumb"]["chat"][0]["text"] == "after the other Mac" && ended(&p["thumb"]["run"])
+        })
+        .await;
+    assert_eq!(done["thumb"]["run"]["state"], "done");
+    assert_eq!(edit.get(&queue).await, json!([]));
 }

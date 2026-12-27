@@ -132,19 +132,15 @@ fn script_of(app: &App, id: &str) -> Result<(PathBuf, PathBuf, Value), String> {
 /// A follow-up during the first build is usually a revision by the time it
 /// starts. Never widen a targeted change if those clips have since gone away.
 pub(crate) async fn follow_up(app: &Arc<App>, id: &str, asked: &Message) -> Result<(), String> {
-    let (_, _, script) = script_of(app, id)?;
-    let selected = asked.focus.get("selected").and_then(Value::as_array);
-    let written = store::written(&script);
-    if selected.into_iter().flatten().any(|clip| {
-        !written
-            || !store::clips(&script)
-                .iter()
-                .any(|now| now.get("id") == Some(clip))
-    }) {
-        return Err("The selected clips changed. Edit the message and select them again.".into());
-    }
-    if written {
-        return start_revise(app, id, asked).map(|_| ());
+    let loaded = script_of(app, id)?;
+    if store::written(&loaded.2)
+        || asked
+            .focus
+            .get("selected")
+            .and_then(Value::as_array)
+            .is_some_and(|ids| !ids.is_empty())
+    {
+        return revise_loaded(app, id, asked, loaded).map(|_| ());
     }
     lanes::refresh(app).await;
     match start_build(app, id, asked) {
@@ -340,11 +336,29 @@ fn first_build_taken(app: &App, dir: &Path, script: &Value) {
 
 /// Starts a revision of script `id` as `asked`.
 pub fn start_revise(app: &Arc<App>, id: &str, asked: &Message) -> Result<Value, String> {
+    revise_loaded(app, id, asked, script_of(app, id)?)
+}
+
+fn revise_loaded(
+    app: &Arc<App>,
+    id: &str,
+    asked: &Message,
+    (data, dir, script): (PathBuf, PathBuf, Value),
+) -> Result<Value, String> {
     let request = asked.text.trim();
     if request.is_empty() {
         return Err("Say what to change.".to_owned());
     }
-    let (data, dir, script) = script_of(app, id)?;
+    let selected = asked.focus.get("selected").and_then(Value::as_array);
+    let written = store::written(&script);
+    if selected.into_iter().flatten().any(|clip| {
+        !written
+            || !store::clips(&script)
+                .iter()
+                .any(|now| now.get("id") == Some(clip))
+    }) {
+        return Err("The selected clips changed. Edit the message and select them again.".into());
+    }
     links::check_attached(&dir, &asked.files)?;
     // One that asks to learn a style from the videos, Docs or script it brings (a pasted script may run long).
     if learns(&script, request) {

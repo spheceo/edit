@@ -80,21 +80,38 @@ async fn request(
         path,
     });
     chat.check(&app).await?;
+    let steering = matches!(action, Some(Action::Steer { .. }));
+    if steering && chat.remote_turn(&app).await {
+        return Err(bad(
+            "This turn is running on another Mac. Stop it there, or leave your message queued.",
+        ));
+    }
     // Finish the command even when the client drops the response. A published
     // worker slot always has a matching task.
     tokio::spawn(async move {
-        let (messages, start, steer) = chat
+        // Capture the exact turn before the queue changes. A worker can start
+        // the steered message as soon as the write lands.
+        let stop = steering.then(|| chat.stop_current(&app));
+        let (messages, start) = chat
             .edit(&app, move |q, active| {
                 if !*active {
                     q.recover();
                 }
-                let steer = action.map(|a| q.apply(a)).transpose()?.unwrap_or(false);
+                if let Some(action) = action {
+                    q.apply(action)?;
+                }
                 let start = !*active && q.ready();
                 *active |= start;
-                Ok((q.pending.clone(), start, steer))
+                Ok((q.pending.clone(), start))
             })
             .await?;
-        let stopped = if steer { chat.stop(&app) } else { Ok(()) };
+        let stopped = match stop {
+            Some(stop) => tokio::task::spawn_blocking(stop)
+                .await
+                .map_err(|e| failed(e.to_string()))
+                .and_then(|r| r),
+            None => Ok(()),
+        };
         if start {
             tokio::spawn(chat.run(app));
         }
@@ -177,20 +194,43 @@ impl Chat {
         .map_err(|e| failed(e.to_string()))?
     }
 
-    fn stop(&self, app: &App) -> ApiResult<()> {
-        if !self.here(app) {
-            return Err(bad("Reopen the chat to continue."));
-        }
+    async fn remote_turn(&self, app: &App) -> bool {
         match self.lane {
-            Lane::Idea => {
-                app.ideas.runs.stop(&self.id);
-            }
+            Lane::Idea => app.ideas.docs.held_elsewhere(&self.id, &app.machine).await,
             Lane::Thumbnail => {
-                app.thumbnails.runs.stop(&self.id);
+                app.thumbnails
+                    .docs
+                    .held_elsewhere(&self.id, &app.machine)
+                    .await
             }
-            Lane::Script => app.script.jobs.stop(&self.id).map_err(bad)?,
+            Lane::Script => false,
         }
-        Ok(())
+    }
+
+    fn stop_current(
+        self: &Arc<Self>,
+        app: &Arc<App>,
+    ) -> impl FnOnce() -> ApiResult<()> + Send + 'static {
+        let (chat, app) = (self.clone(), app.clone());
+        let team = match self.lane {
+            Lane::Idea => app.ideas.runs.get(&self.id),
+            Lane::Thumbnail => app.thumbnails.runs.get(&self.id),
+            Lane::Script => None,
+        };
+        let script =
+            matches!(self.lane, Lane::Script).then(|| app.script.jobs.stop_current(&self.id));
+        move || {
+            if !chat.here(&app) {
+                return Err(bad("Reopen the chat to continue."));
+            }
+            if let Some(run) = team {
+                run.cancel();
+            }
+            if let Some(stop) = script {
+                stop().map_err(bad)?;
+            }
+            Ok(())
+        }
     }
 
     async fn send(&self, app: &Arc<App>, message: &Message) -> ApiResult<()> {
@@ -244,6 +284,20 @@ impl Chat {
                 Lane::Thumbnail => app.thumbnails.runs.finished(&self.id).await,
                 Lane::Script => app.script.jobs.finished(&self.id).await,
             }
+            // A teammate may hold the turn. Check the shared copy at its
+            // refresh cadence until it ends, its lease lapses or the queue closes.
+            while self.here(app) && self.remote_turn(app).await {
+                if !self
+                    .edit(app, |q, active| {
+                        *active = q.ready();
+                        Ok(*active)
+                    })
+                    .await?
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
             let here = self.here(app);
             let next = self
                 .edit(app, move |queue, active| {
@@ -265,5 +319,47 @@ impl Chat {
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn changing_accounts_hides_pending_messages_and_does_not_launch_them() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        app.accounts
+            .configure(|s| s.relay_token = Some("trial".into()));
+        let held = app.thumbnails.runs.reserve("doc", 1).unwrap();
+        let key = || (Lane::Thumbnail, "doc".to_owned());
+        let add = serde_json::from_value(json!({"action":"add","message":{
+            "id":"123456789012345678901234", "text":"A private request"
+        }}))
+        .unwrap();
+        let first = request(app.clone(), key(), Some(add)).await.unwrap();
+        assert_eq!(first.len(), 1);
+        app.accounts.configure(|s| s.relay_token = None);
+        app.accounts.signed_in_for_tests(&[], true);
+        assert!(request(app.clone(), key(), None).await.unwrap().is_empty());
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !app.chat_workers.0.lock().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let file = std::fs::read_dir(home.path().join("chat-queues"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let held: Queue =
+            serde_json::from_value(files::read_state(&file).unwrap().unwrap()).unwrap();
+        assert_eq!(held.pending, first.0);
+        assert!(held.ready());
     }
 }

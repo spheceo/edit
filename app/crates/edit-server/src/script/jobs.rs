@@ -381,6 +381,29 @@ impl Jobs {
         job.stop_now(id)
     }
 
+    /// Steering can finish saving its request after the job has changed.
+    /// Only stop the job that was running when the user chose to steer.
+    pub(crate) fn stop_current(
+        &self,
+        id: &str,
+    ) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+        let jobs = self.jobs.clone();
+        let target = jobs.lock().get(id).map(|j| j.stop.clone());
+        let id = id.to_owned();
+        move || {
+            let mut all = jobs.lock();
+            if let Some(job) = all.get_mut(&id).filter(|j| {
+                target
+                    .as_ref()
+                    .is_some_and(|flag| Arc::ptr_eq(flag, &j.stop))
+                    && j.status.get("running") == Some(&Value::Bool(true))
+            }) {
+                job.stop_now(&id)?;
+            }
+            Ok(())
+        }
+    }
+
     /// Wait for the current job to publish its final status before starting a queued build.
     pub(crate) async fn finished(&self, id: &str) {
         let ended = self.jobs.lock().get(id).map(|j| j.ended.clone());
@@ -629,6 +652,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn late_steer_only_stops_the_script_job_it_saw() {
+        let jobs = Jobs::behind();
+        let home = tempfile::tempdir().unwrap();
+        let start = || {
+            jobs.start(home.path(), "abcd", "Demo", Work::restore(), |_| async {
+                Ok(("done".to_owned(), 0.0))
+            })
+            .unwrap()
+        };
+        start();
+        let stop = jobs.stop_current("abcd");
+        jobs.finished("abcd").await;
+        start();
+        stop().unwrap();
+        assert!(!jobs
+            .jobs
+            .lock()
+            .get("abcd")
+            .unwrap()
+            .stop
+            .load(Ordering::Acquire));
+        jobs.finished("abcd").await;
+    }
 
     #[tokio::test]
     async fn recovery_is_private_and_stop_discards_it_before_the_task_ends() {

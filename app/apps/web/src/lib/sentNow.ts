@@ -21,7 +21,7 @@ import { create } from "zustand";
 import type { AgentEntry } from "./agent";
 import { landFiles, letGo, sentFiles, toLand, uploadedFile, type ChatFile, type Uploader } from "./chatFiles";
 import type { ChatQuote } from "./chatQuotes";
-import { parseQuoted, quotesForEdit } from "./chatQuotes";
+import { quotesForEdit, type QuoteFocus } from "./chatQuotes";
 
 /** No answer from Edit's server (not a refusal): the message goes again once it's back. */
 export class Unanswered extends Error {}
@@ -77,6 +77,7 @@ const NONE: Pending[] = [];
 
 /** Words sent back to a composer (Edit on a message that didn't go), taken by the composer showing that chat. */
 export interface Returned {
+  /** The whole message, with its quotes in the places the person put them. */
   words: string;
   files: ChatFile[];
   quotes: ChatQuote[];
@@ -93,8 +94,8 @@ export function returnToComposer(composer: string, given: Returned): void {
 }
 
 /** A confirmed removal returns the same words, quote chips and uploaded files in every chat. */
-export function restoreQueued(composer: string, text: string, attached: Parameters<typeof uploadedFile>[0][], selected?: string[]): void {
-  returnToComposer(composer, { words: parseQuoted(text).words, files: attached.map(uploadedFile), quotes: quotesForEdit(text, selected) });
+export function restoreQueued(composer: string, text: string, attached: Parameters<typeof uploadedFile>[0][], focus?: QuoteFocus): void {
+  returnToComposer(composer, { words: text, files: attached.map(uploadedFile), quotes: quotesForEdit(text, focus) });
 }
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -236,7 +237,7 @@ function takeOut(id: string): Pending | undefined {
 export function editSent(id: string): void {
   const one = takeOut(id);
   if (one === undefined) return;
-  returnToComposer(one.composer, { words: parseQuoted(one.text).words, files: one.files, quotes: one.quotes });
+  returnToComposer(one.composer, { words: one.text, files: one.files, quotes: one.quotes });
 }
 
 /** One the server took whose copy the chat, read again, still doesn't show: the server's chat is what's so. */

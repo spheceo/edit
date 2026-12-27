@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { addQuote, inlineQuote, takeQuotes, type ChatQuote } from "../lib/chatQuotes";
+import { restoreQueued } from "../lib/sentNow";
 import * as devices from "../lib/devices";
 import { ChatComposer, SentFiles, type SendResult } from "./ChatComposer";
 
@@ -148,12 +149,24 @@ describe("the chat's composer", () => {
       await answer;
     });
     expect(saved.at(-1)).toBe("make it  louder");
-    expect(box.textContent).toContain("make it  louder");
+    expect(box.textContent).toMatch(/make it .*louder/u);
     expect(box.querySelectorAll("[data-quote-id]")).toHaveLength(1);
     // Sent again, it's the same message.
     answer = undefined;
     enter(box);
     expect(sent[1]!.quotes.map((one) => one.text)).toEqual(["Cops Surprise Husband"]);
+    expect(sent[1]!.message).toBe(sent[0]!.message);
+  });
+
+  it("edits a queued instruction with both quotes in place, keeping the draft already being typed", () => {
+    const box = mount("My new draft");
+    const first = inlineQuote({ from: "title 2", text: "The arrest" });
+    const other = inlineQuote({ from: "title 3", text: "The chase" });
+    const message = "Replace " + first + " with " + other + " here";
+    act(() => restoreQueued(CHAT, message, []));
+    expect(box.querySelectorAll("[data-quote-id]")).toHaveLength(2);
+    enter(box);
+    expect(sent[0]!.message).toBe(message + "\nMy new draft");
   });
 
   it("copies a chip as its quote's words in quotation marks", () => {

@@ -337,7 +337,7 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
         composer,
         files,
         upload: adapter.files?.upload,
-        quotes: context?.focus?.selected.length ? quotesForEdit(context.text ?? text, context.focus.selected) : quotes,
+        quotes: context?.focus?.selected.length ? quotesForEdit(context.text ?? text, context.focus) : quotes,
         queues: () => true,
         resends: true,
         deliver: (id) => follow.add(id, text, files, context),

@@ -13,9 +13,9 @@
 import { machinePath } from "../lib/devices";
 import { AnimatePresence, motion } from "motion/react";
 import { AlertCircle, ArrowUp, Check, FileText, Film, Image as ImageIcon, Music, Plus, Square, X } from "lucide-react";
-import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
 
-import { inlineQuote, parseQuoted, quoteLabel, quotedMessage, removeQuote, restoreQuote, takeQuotes, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
+import { inlineQuote, parseQuoted, piecesOf, quoteLabel, quotedMessage, removeQuote, restoreQuote, takeQuotes, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
 import { CHIP, MARK } from "./Quotes";
 import { attachFiles, detachFile, restoreFiles, takeFiles, useFilesOf, type ChatFile, type FileKind, type Rules } from "../lib/chatFiles";
 import { useSettled } from "../lib/settled";
@@ -94,7 +94,7 @@ function chipOf(quote: ChatQuote, onRemove: () => void): HTMLElement {
   words.textContent = quote.text.replace(/\s+/gu, " ");
   const remove = document.createElement("button");
   remove.type = "button";
-  remove.ariaLabel = "Remove the quote";
+  remove.setAttribute("aria-label", "Remove the quote");
   remove.className = "-mr-0.5 hidden size-4 shrink-0 items-center justify-center rounded text-[#8fb0ff]/70 group-hover/chip:flex hover:text-white";
   remove.textContent = "\u00d7";
   remove.addEventListener("mousedown", (event) => event.preventDefault());
@@ -187,16 +187,33 @@ export function ChatComposer({
       live.current.mounted = false;
     };
   }, []);
+  const makeChip = useCallback((quote: ChatQuote) => chipOf(quote, () => {
+    dropped.current.delete(quote.id);
+    removeQuote(chat, quote.id);
+  }), [chat]);
   const putBack = (sentFrom: { chat: string; draft: string | undefined }, words: string, given: ChatFile[], said: ChatQuote[]) => {
     restoreFiles(sentFrom.chat, given);
     for (const quote of said) restoreQuote(sentFrom.chat, quote);
     if (words === "") return;
     const now = live.current;
-    if (now.mounted && now.chat === sentFrom.chat) {
-      now.setText(now.text.trim() === "" ? words : `${words}\n${now.text}`);
+    const box = input.current;
+    if (now.mounted && now.chat === sentFrom.chat && box) {
+      // Keep the order in "replace [A] with [B]", and any draft already in the box.
+      const available = [...said];
+      const nodes = piecesOf(words, true).map((piece) => {
+        if (piece.kind === "words") return piece.text;
+        const at = available.findIndex((one) => inlineQuote(one) === inlineQuote(piece));
+        return at < 0 ? inlineQuote(piece) : makeChip(available.splice(at, 1)[0]!);
+      });
+      if (box.childNodes.length) nodes.push("\n");
+      box.prepend(...nodes);
+      shown.current = read(box, []);
+      now.setText(shown.current);
+      setEmpty(false);
     } else if (sentFrom.draft !== undefined) {
       const kept = localStorage.getItem(sentFrom.draft) ?? "";
-      localStorage.setItem(sentFrom.draft, kept.trim() === "" ? words : `${words}\n${kept}`);
+      const plain = parseQuoted(words).words;
+      localStorage.setItem(sentFrom.draft, kept.trim() === "" ? plain : plain + "\n" + kept);
     }
   };
   const settle = (result: SendResult, words: string, given: ChatFile[], said: ChatQuote[]) => {
@@ -208,21 +225,6 @@ export function ChatComposer({
         () => putBack(from, words, given, said),
       );
   };
-  const settleNow = useRef(settle);
-  settleNow.current = settle;
-  // Edit on a message that didn't go, or on a queued one (sentNow.ts): its words, files and quotes back in the box.
-  const returned = useReturnedOf(chat);
-  useEffect(() => {
-    if (returned === undefined || returned.length === 0) return;
-    const given = takeReturned(chat);
-    putBack(
-      { chat, draft },
-      given.map((one) => one.words).filter((words) => words !== "").join("\n"),
-      given.flatMap((one) => one.files),
-      given.flatMap((one) => one.quotes),
-    );
-    input.current?.focus();
-  }, [returned, chat]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (draft === undefined) return;
     // The words alone: a chip's quote lives in the chat's quotes, not the draft.
@@ -257,11 +259,7 @@ export function ChatComposer({
         range.collapse(false);
       }
       for (const quote of fresh) {
-        // Taken out by its ×, it's gone for good: an undo doesn't bring it back.
-        const chip = chipOf(quote, () => {
-          dropped.current.delete(quote.id);
-          removeQuote(chat, quote.id);
-        });
+        const chip = makeChip(quote);
         const space = document.createTextNode("\u00a0");
         range.insertNode(space);
         range.insertNode(chip);
@@ -274,7 +272,21 @@ export function ChatComposer({
     }
     shown.current = read(box, quotes);
     setEmpty(shown.current === "" && quotes.length === 0);
-  }, [quotes, chat]);
+  }, [quotes, makeChip]);
+
+  // Edit on a message that didn't go, or on a queued one (sentNow.ts): its words, files and quotes back in the box.
+  const returned = useReturnedOf(chat);
+  useEffect(() => {
+    if (returned === undefined || returned.length === 0) return;
+    const given = takeReturned(chat);
+    putBack(
+      { chat, draft },
+      given.map((one) => one.words).filter((words) => words !== "").join("\n"),
+      given.flatMap((one) => one.files),
+      given.flatMap((one) => one.quotes),
+    );
+    input.current?.focus();
+  }, [returned, chat]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const attach = (given: File[] | DataTransfer) => {
     if (files === undefined) return;
@@ -292,7 +304,6 @@ export function ChatComposer({
     // The words with each quote where it was put (a quote whose chip is gone from the box goes in front, as before).
     const box = input.current;
     const placed = box === null ? "" : read(box, quotes, true).trim();
-    const typed = box === null ? "" : read(box, quotes).trim();
     const loose = quotes.filter((one) => box === null || box.querySelector(`[data-quote-id="${one.id}"]`) === null);
     const given = takeFiles(chat);
     const said = takeQuotes(chat);
@@ -303,7 +314,7 @@ export function ChatComposer({
     if (box !== null) box.replaceChildren();
     setEmpty(true);
     setText("");
-    settle(onSend(sent, given, said), typed, given, said);
+    settle(onSend(sent, given, said), placed, given, said);
   };
   const copyOut = (event: ClipboardEvent<HTMLDivElement>, cut: boolean) => {
     const selection = window.getSelection();

@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import type { ChatFile } from "./chatFiles";
-import type { ChatQuote } from "./chatQuotes";
+import type { ChatQuote, QuoteFocus } from "./chatQuotes";
 import { restoreQueued, Unanswered } from "./sentNow";
 import { call } from "./teamApi";
 
@@ -15,7 +15,7 @@ type Item = Context & {
   failure?: string;
   sending?: boolean;
 };
-type Context = { version?: string; focus?: { selected: string[] }; text?: string };
+type Context = { version?: string; focus?: QuoteFocus; text?: string };
 export interface FollowUps {
   lane: "idea" | "thumbnail" | "script";
   id: string;
@@ -104,7 +104,7 @@ export function useFollowUps(options: FollowUps | undefined, composer: string) {
       const item = items.find((one) => one.id === id);
       if (!item) return;
       await cancel(id);
-      restoreQueued(composer, item.text, item.files, item.focus?.selected);
+      restoreQueued(composer, item.text, item.files, item.focus);
     },
     add: async (id: string, text: string, files: ChatFile[], context?: Context) => {
       const message = { id, text, ...context, files: files.map(({ name, kind, size, landed }) => ({ name, kind, size, landed })) };

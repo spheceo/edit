@@ -333,6 +333,19 @@ describe("a queued request keeps its context", () => {
     if (text.includes("characters")) expect(messages(surface)[0]).toMatchObject({ request: expect.stringContaining("clip c0, characters 0–2") });
   });
 
+  it("drops only the removed narration when editing a queued request with other marked clips", async () => {
+    const surface = SURFACES["a script's chat"]!;
+    const text = "[Quoted from the marked clip: “0:05–0:12”] Cut this, keep [Quoted from narration 1 (clip c0, characters 0–2): “It”]";
+    waiting = [{ id: "mixed", text, files: [], focus: { selected: ["c1", "c0"], marked: { "0:05–0:12": ["c1"] }, pointed: true } }];
+    await open(surface);
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Queued messages"] [title="Edit"]')!.click());
+    await until(() => expect(box().querySelectorAll("[data-quote-id]")).toHaveLength(2));
+    await act(async () => box().querySelectorAll<HTMLButtonElement>('[aria-label="Remove the quote"]')[1]!.click());
+    await send(" the rest");
+    await until(() => expect(messages(surface)).toHaveLength(1));
+    expect(messages(surface)[0]).toMatchObject({ focus: { selected: ["c1"], pointed: true } });
+  });
+
   it("shows the result of a late upload to a reopened chat even when the first read was empty", async () => {
     const surface = SURFACES["an idea's chat"]!;
     waiting = [{ id: "first", text: "Earlier", files: [] }];

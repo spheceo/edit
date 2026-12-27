@@ -7,7 +7,7 @@ import { AgentChat, Empty, ResetAsk, type ChatTimes } from "../components/AgentP
 import { ChannelLogo } from "../components/Channels";
 import { ChatDock } from "../components/ChatDock";
 import { useUntaughtLane } from "../components/Untaught";
-import { addQuote, inlineQuote, parseQuoted, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
+import { addQuote, inlineQuote, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
 import { scriptEntries } from "./chat/editor-entries";
 import { bringScriptFootage, buildStatus, completeTranscription, correctWord, editProject, footageOnly, footageUploader, getChat, getResearch, getScript, importReuses, message, previewSrc, resetScript, resolveProposals, restoreVersion, resumeImport, retrySpeakers, saveClips, setHeading, startBuild, startEdit, startRevision, stopJob, uploadsOf } from "./api";
 import { toLand, type ChatFile } from "../lib/chatFiles";
@@ -535,7 +535,9 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
       playheadMs: Math.round(playhead.ms),
       ...(pointed.length > 0 ? { pointed: true } : {}),
     };
-    return { text: request, focus };
+    const groups = Object.fromEntries(quotes.flatMap((one) => one.clips ? [[one.text, one.clips]] : []));
+    if (chip) groups[chip.text] = marked;
+    return { text: request, focus, groups };
   };
   const revise = async (given: string, quotes: ChatQuote[] = [], files: ChatFile[] = [], marked: string[] = selected) => {
     const { text: request, focus } = revisionRequest(given, quotes, marked);
@@ -579,7 +581,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
         if (alive.current) handOver(id);
         if (await start()) return;
         handOver(id);
-        returnToComposer(chatKey, { words: parseQuoted(text).words, files, quotes });
+        returnToComposer(chatKey, { words: text, files, quotes });
       },
     });
     return true;
@@ -947,7 +949,8 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
                     capture: (text, quotes) => {
                       const request = revisionRequest(text, quotes);
                       if (selected.length > 0) setSelected([]);
-                      return request;
+                      const { text: message, focus, groups } = request;
+                      return { text: message, focus: Object.keys(groups).length > 0 ? { ...focus, marked: groups } : focus };
                     },
                     started: () => follow(Date.now()),
                   },

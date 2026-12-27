@@ -124,14 +124,18 @@ export function parseQuoted(message: string): { quotes: { from: string; text: st
   };
 }
 
+/** A marked range and a quoted narration are independently removable. */
+export type QuoteFocus = { selected: string[]; marked?: Record<string, string[]> };
+
 /** Keep locations out of the rendered label, but restore them when a queued
  * request goes back for editing. Only IDs captured at send time can be targeted. */
-export function quotesForEdit(message: string, selected: string[] = []): ChatQuote[] {
+export function quotesForEdit(message: string, { selected, marked }: QuoteFocus = { selected: [] }): ChatQuote[] {
   return piecesOf(message, true).flatMap((piece) => {
     if (piece.kind !== "quote") return [];
     const { from, text, where } = piece;
     const clip = where && selected.find((id) => where.startsWith("clip " + id + ","));
-    const clips = /^the marked clips?$/u.test(from) ? selected : undefined;
+    const group = marked?.[text];
+    const clips = /^the marked clips?$/u.test(from) ? (Array.isArray(group) ? group.filter((id) => selected.includes(id)) : selected) : undefined;
     return [{ id: ++next, from, text, where, clip, clips }];
   });
 }

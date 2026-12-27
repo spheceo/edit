@@ -441,7 +441,7 @@ impl App {
             scheduler: Arc::default(),
             playback: playback::Playback::default(),
             frames: render::Frames::new(store.cache_dir()),
-            waits: waits::Waits::default(),
+            waits: waits::Waits::new(weak.clone()),
             pace: Arc::default(),
             platform: platform::Platform::new(&home),
             api_token: config.token.then(|| config::api_token(&home)),
@@ -699,7 +699,6 @@ fn start_work(app: Arc<App>, config: &Config) {
     stalls::start(&app);
     outages::attach(&app);
     app.cloud.attach(&app);
-    waits::connect(&app);
     platform::wire_recovery(&app);
     waits::attach(&app);
     if config.sign_in_on_terminal {

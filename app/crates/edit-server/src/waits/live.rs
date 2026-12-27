@@ -2,7 +2,7 @@
 use super::*;
 use crate::{effects::render, reviews, script::store};
 
-pub(super) struct Live(pub(super) Weak<App>);
+pub(super) struct Live<'a>(pub(super) &'a App);
 
 /// Estimate from work observed in this attempt, excluding bytes recovered from
 /// disk. Concurrent part callbacks may arrive out of order.
@@ -134,16 +134,14 @@ fn import_outcome(state: &Value) -> Option<Outcome> {
     })
 }
 
-impl Others for Live {
-    fn script_title(&self, id: &str) -> Option<String> {
-        let app = self.0.upgrade()?;
+impl Live<'_> {
+    pub(super) fn script_title(&self, id: &str) -> Option<String> {
+        let app = self.0;
         string(&script(&store::data_dir(app.store.home()), id)?, "title")
     }
 
-    fn script(&self, spec: &Spec) -> Outcome {
-        let Some(app) = self.0.upgrade() else {
-            return Outcome::none("server stopped");
-        };
+    pub(super) fn script(&self, spec: &Spec) -> Outcome {
+        let app = self.0;
         let id = spec
             .script
             .as_deref()
@@ -225,16 +223,13 @@ impl Others for Live {
         ))
     }
 
-    fn import(&self, project: &str) -> Option<Outcome> {
-        let app = self.0.upgrade()?;
-        import_outcome(&crate::project_state::state_of(&app, project, &None, None)?)
+    pub(super) fn import(&self, project: &str) -> Option<Outcome> {
+        let app = self.0;
+        import_outcome(&crate::project_state::state_of(app, project, &None, None)?)
     }
 
-    fn notes(&self, spec: &Spec) -> Result<Notes, Outcome> {
-        let app = self
-            .0
-            .upgrade()
-            .ok_or_else(|| Outcome::none("server stopped"))?;
+    pub(super) fn notes(&self, spec: &Spec) -> Result<Notes, Outcome> {
+        let app = self.0;
         let (review, items) = if let Some(id) = &spec.script {
             let data = store::data_dir(app.store.home());
             let body = script(&data, id).ok_or_else(|| Outcome::none(format!("no script {id}")))?;
@@ -248,7 +243,7 @@ impl Others for Live {
             )
         } else {
             let id = spec.project.as_deref().unwrap_or_default();
-            let state = reviews::read(&app);
+            let state = reviews::read(app);
             (
                 state
                     .get("shared")
@@ -271,25 +266,25 @@ impl Others for Live {
         })
     }
 
-    fn shared(&self, project: &str) -> Option<Shared> {
-        let app = self.0.upgrade()?;
-        let state = reviews::read(&app);
+    pub(super) fn shared(&self, project: &str) -> Option<Shared> {
+        let app = self.0;
+        let state = reviews::read(app);
         Some(Shared {
             url: state
                 .get("shared")
                 .and_then(|all| all.get(project))
                 .and_then(|row| string(row, "url")),
-            newest: reviews::newest_version(&app, project).and_then(|v| v.get("n")?.as_u64()),
+            newest: reviews::newest_version(app, project).and_then(|v| v.get("n")?.as_u64()),
         })
     }
 
-    fn share_line(&self, project: &str) -> Option<String> {
-        let app = self.0.upgrade()?;
-        reviews::share_now(&app, project, None).0
+    pub(super) fn share_line(&self, project: &str) -> Option<String> {
+        let app = self.0;
+        reviews::share_now(app, project, None).0
     }
 
-    fn cloud_review(&self, project: &str) -> Result<Option<CloudReview>, String> {
-        let app = self.0.upgrade().ok_or("server stopped")?;
+    pub(super) fn cloud_review(&self, project: &str) -> Result<Option<CloudReview>, String> {
+        let app = self.0;
         if !app.cloud.enabled() {
             return Ok(None);
         }
@@ -313,8 +308,8 @@ impl Others for Live {
         }))
     }
 
-    fn upload(&self, project: &str) -> Option<Upload> {
-        let app = self.0.upgrade()?;
+    pub(super) fn upload(&self, project: &str) -> Option<Upload> {
+        let app = self.0;
         let jobs = app.jobs.list_kind("full");
         let mut result = Upload::default();
         let mut missing = HashSet::new();
@@ -349,75 +344,12 @@ impl Others for Live {
         (result.total > 0).then_some(result)
     }
 
-    fn render_states(&self, project: &str) -> Vec<RenderState> {
-        let Some(app) = self.0.upgrade() else {
-            return Vec::new();
-        };
-        app.effects
-            .needed(&app.store, project)
-            .into_iter()
-            .map(|one| {
-                let state = match one.current {
-                    Some(current) => app.effects.renders.state(project, &one.name, &current.key),
-                    None if !one.fresh => Some(
-                        "not made yet: made on another computer and never rendered there".into(),
-                    ),
-                    None => None,
-                };
-                RenderState {
-                    name: one.name,
-                    state,
-                    fresh: one.fresh,
-                    note: None,
-                }
-            })
-            .collect()
+    pub(super) fn rendering_projects(&self) -> Vec<String> {
+        self.0.effects.renders.busy_projects()
     }
 
-    fn rendering_projects(&self) -> Vec<String> {
-        self.0
-            .upgrade()
-            .map(|app| app.effects.renders.busy_projects())
-            .unwrap_or_default()
-    }
-
-    fn rendering_line(&self, project: &str, names: &[String]) -> Option<String> {
-        let app = self.0.upgrade()?;
-        let rows = render::under_way(&app);
-        let lines: Vec<_> = rows
-            .iter()
-            .filter(|row| {
-                row["project"] == project && names.iter().any(|name| name == row.text("effect"))
-            })
-            .map(|row| {
-                format!(
-                    "{} rendering, {} of {} frames",
-                    row.text("effect"),
-                    row["drawn"],
-                    row["frames"]
-                )
-            })
-            .collect();
-        (!lines.is_empty()).then(|| lines.join("; "))
-    }
-
-    fn ensure_rendering(&self, project: &str, effect: Option<&str>) -> Result<(), String> {
-        let app = self.0.upgrade().ok_or("server stopped")?;
-        let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
-        // Wait only for admission, so a refused cloud lease ends the wait with its reason.
-        runtime
-            .block_on(render::start_renders(
-                &app,
-                project,
-                effect,
-                render::Trigger::Manual { force: false },
-            ))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    fn graphics(&self, project: &str) -> Option<(String, Value)> {
-        let app = self.0.upgrade()?;
+    pub(super) fn graphics(&self, project: &str) -> Option<(String, Value)> {
+        let app = self.0;
         if !["export", "share"].iter().any(|kind| {
             app.jobs
                 .get(&key_of(kind, project, ""))
@@ -453,17 +385,15 @@ impl Others for Live {
         ))
     }
 
-    fn drawing(&self) -> Vec<String> {
+    pub(super) fn drawing(&self) -> Vec<String> {
         self.rendering_projects()
             .into_iter()
             .map(|id| format!("rendering effects for {id}"))
             .collect()
     }
 
-    fn running(&self) -> Vec<String> {
-        let Some(app) = self.0.upgrade() else {
-            return Vec::new();
-        };
+    pub(super) fn running(&self) -> Vec<String> {
+        let app = self.0;
         let mut running = Vec::new();
         if app.agent.has_running_turns(&app.jobs) {
             running.push("an agent turn".into())
@@ -489,6 +419,66 @@ impl Others for Live {
     }
 }
 
+impl RenderStatus for Live<'_> {
+    fn render_states(&self, project: &str) -> Vec<RenderState> {
+        let app = self.0;
+        app.effects
+            .needed(&app.store, project)
+            .into_iter()
+            .map(|one| {
+                let state = match one.current {
+                    Some(current) => app.effects.renders.state(project, &one.name, &current.key),
+                    None if !one.fresh => Some(
+                        "not made yet: made on another computer and never rendered there".into(),
+                    ),
+                    None => None,
+                };
+                RenderState {
+                    name: one.name,
+                    state,
+                    fresh: one.fresh,
+                    note: None,
+                }
+            })
+            .collect()
+    }
+
+    fn rendering_line(&self, project: &str, names: &[String]) -> Option<String> {
+        let app = self.0;
+        let rows = render::under_way(app);
+        let lines: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row["project"] == project && names.iter().any(|name| name == row.text("effect"))
+            })
+            .map(|row| {
+                format!(
+                    "{} rendering, {} of {} frames",
+                    row.text("effect"),
+                    row["drawn"],
+                    row["frames"]
+                )
+            })
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("; "))
+    }
+
+    fn ensure_rendering(&self, project: &str, effect: Option<&str>) -> Result<(), String> {
+        let app = self.0.waits.owner.upgrade().ok_or("server stopped")?;
+        let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
+        // Wait only for admission, so a refused cloud lease ends the wait with its reason.
+        runtime
+            .block_on(render::start_renders(
+                &app,
+                project,
+                effect,
+                render::Trigger::Manual { force: false },
+            ))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,7 +486,6 @@ mod tests {
     fn app() -> (tempfile::TempDir, Arc<App>) {
         let home = tempfile::tempdir().unwrap();
         let app = App::open(&crate::Config::new(home.path())).unwrap();
-        connect(&app);
         (home, app)
     }
 
@@ -512,10 +501,10 @@ mod tests {
         assert_eq!(pending.state, OutcomeState::Pending);
         assert!(pending.line.contains("rendering effects for p"));
         drop(preparation);
-        assert!(app.waits.others().drawing().is_empty());
+        assert!(Live(&app).drawing().is_empty());
 
         struct Refused;
-        impl Others for Refused {
+        impl RenderStatus for Refused {
             fn render_states(&self, _: &str) -> Vec<RenderState> {
                 vec![RenderState {
                     name: "Title".into(),
@@ -526,8 +515,7 @@ mod tests {
                 Err("project locked".into())
             }
         }
-        app.waits.use_others(Arc::new(Refused));
-        let result = render_project(&app, "p", None, true);
+        let result = render_project(&Refused, "p", None, true);
         assert_eq!(result.state, OutcomeState::Failed);
         assert_eq!(result.line, "project locked");
     }
@@ -600,7 +588,7 @@ mod tests {
 
     #[test]
     fn resumed_bytes_do_not_inflate_the_transfer_rate() {
-        let waits = Waits::default();
+        let waits = Waits::new(Weak::new());
         waits.note_upload_at("job", 500, 1_000, 1_000);
         waits.note_upload_at("job", 600, 1_000, 3_000);
         waits.note_upload_at("job", 550, 1_000, 3_001);

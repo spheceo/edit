@@ -13,7 +13,7 @@
 //!
 //! An agent's turn is read from the agent here (`turn_now`); with `send` (`edit do --wait`'s message id, #195) the
 //! turn waited on is that message's own, queued behind another or not.
-//! `connect` links waits to the same live state as the project, script and review routes.
+//! Waits read the same live state as the project, script and review routes from the moment the app opens.
 
 use crate::fields::{Fields as _, OptionalFields as _};
 mod live;
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::broadcast::error::RecvError;
@@ -217,82 +217,15 @@ pub struct Shared {
     pub newest: Option<u64>,
 }
 
-/// Keep the app alive only for a check, never through its own wait registry.
-pub fn connect(app: &Arc<App>) {
-    app.waits
-        .use_others(Arc::new(live::Live(Arc::downgrade(app))));
-}
-
-/// Live work observed by waits. Tests can supply just the pieces they exercise.
-pub trait Others: Send + Sync {
-    fn render_states(&self, _project: &str) -> Vec<RenderState> {
-        Vec::new()
-    }
-    /// Projects with an effect's render under way.
-    fn rendering_projects(&self) -> Vec<String> {
-        Vec::new()
-    }
+/// Rendering is the one wait that can start work. Keep the admission
+/// decision separate so even a refused render has a terminal outcome.
+trait RenderStatus {
+    fn render_states(&self, project: &str) -> Vec<RenderState>;
     fn rendering_line(&self, _project: &str, _names: &[String]) -> Option<String> {
         None
     }
-    /// Starts the waiting renders that aren't queued or running.
-    fn ensure_rendering(&self, _project: &str, _effect: Option<&str>) -> Result<(), String> {
-        Ok(())
-    }
-    /// Effects drawing now, in words (for `idle`).
-    fn drawing(&self) -> Vec<String> {
-        Vec::new()
-    }
-    /// What an export or share of the project still waits on of its graphics before it starts: its line and data.
-    fn graphics(&self, _project: &str) -> Option<(String, Value)> {
-        None
-    }
-    /// The review page's versions in the cloud. `Err`: it can't be told now.
-    fn cloud_review(&self, _project: &str) -> Result<Option<CloudReview>, String> {
-        Ok(None)
-    }
-    /// A share's own word for where it is.
-    fn share_line(&self, _project: &str) -> Option<String> {
-        None
-    }
-    fn shared(&self, _project: &str) -> Option<Shared> {
-        None
-    }
-    /// The project's full-quality file going up from here.
-    fn upload(&self, _project: &str) -> Option<Upload> {
-        None
-    }
-    /// The notes on a project's or script's review. `Err`: the outcome at once (no such script).
-    fn notes(&self, spec: &Spec) -> Result<Notes, Outcome> {
-        match &spec.script {
-            Some(script) => Err(Outcome::none(format!("no script {script}"))),
-            None => Ok(Notes::default()),
-        }
-    }
-    /// A script's import, build or share.
-    fn script(&self, spec: &Spec) -> Outcome {
-        let id = spec
-            .script
-            .as_deref()
-            .or(spec.project.as_deref())
-            .unwrap_or("");
-        Outcome::none(format!("no script {id} (edit scripts lists them)"))
-    }
-    fn script_title(&self, _script: &str) -> Option<String> {
-        None
-    }
-    /// A project's import as `edit new --wait` waits on it (`None`: none known here).
-    fn import(&self, _project: &str) -> Option<Outcome> {
-        None
-    }
-    /// Other work running here, in words (for `idle`).
-    fn running(&self) -> Vec<String> {
-        Vec::new()
-    }
+    fn ensure_rendering(&self, project: &str, effect: Option<&str>) -> Result<(), String>;
 }
-
-struct Nothing;
-impl Others for Nothing {}
 
 /// What timing tests change.
 pub struct Timing {
@@ -316,7 +249,8 @@ impl Default for Timing {
 
 /// The waits' side of an Edit (`App.waits`).
 pub struct Waits {
-    others: RwLock<Arc<dyn Others>>,
+    // Only starting a render needs to pass ownership to a background task.
+    owner: Weak<App>,
     /// When this run started: a table row running from before it is its resumer's (`idle`).
     started_ms: u64,
     versions_seen: Mutex<HashMap<String, (u64, CloudReview)>>,
@@ -327,10 +261,10 @@ pub struct Waits {
     pub timing: Timing,
 }
 
-impl Default for Waits {
-    fn default() -> Self {
+impl Waits {
+    pub(crate) fn new(owner: Weak<App>) -> Self {
         Self {
-            others: RwLock::new(Arc::new(Nothing)),
+            owner,
             started_ms: now_ms(),
             versions_seen: Mutex::new(HashMap::new()),
             uploads: Mutex::default(),
@@ -400,26 +334,19 @@ pub fn effect_names(names: &[String]) -> String {
     )
 }
 
-impl Waits {
-    /// What the other areas tell from now on.
-    pub fn use_others(&self, others: Arc<dyn Others>) {
-        *self.others.write() = others;
-    }
-
-    pub fn others(&self) -> Arc<dyn Others> {
-        Arc::clone(&self.others.read())
-    }
-
+impl live::Live<'_> {
     /// A review's versions as the cloud has them, read at most once in 15 s per project.
     fn cloud_versions(&self, project: &str) -> Result<CloudReview, String> {
         let now = now_ms();
-        if let Some((at, seen)) = self.versions_seen.lock().get(project) {
+        if let Some((at, seen)) = self.0.waits.versions_seen.lock().get(project) {
             if now.saturating_sub(*at) < VERSIONS_FOR_MS {
                 return Ok(seen.clone());
             }
         }
-        let seen = self.others().cloud_review(project)?.unwrap_or_default();
-        self.versions_seen
+        let seen = self.cloud_review(project)?.unwrap_or_default();
+        self.0
+            .waits
+            .versions_seen
             .lock()
             .insert(project.to_owned(), (now, seen.clone()));
         Ok(seen)
@@ -635,7 +562,7 @@ pub fn check_feedback(app: &App, spec: &Spec, now: u64) -> Outcome {
         0.0
     });
     let idle = idle_ms.max(0.0) as u64;
-    let notes = match app.waits.others().notes(spec) {
+    let notes = match live::Live(app).notes(spec) {
         Ok(notes) => notes,
         Err(outcome) => return outcome,
     };
@@ -740,9 +667,13 @@ fn failed_render(state: Option<&str>) -> bool {
 }
 
 /// One project's effect renders (`render`): all of them, or one by name.
-fn render_project(app: &App, project: &str, effect: Option<&str>, start: bool) -> Outcome {
-    let others = app.waits.others();
-    let all = others.render_states(project);
+fn render_project(
+    status: &dyn RenderStatus,
+    project: &str,
+    effect: Option<&str>,
+    start: bool,
+) -> Outcome {
+    let all = status.render_states(project);
     let mine: Vec<&RenderState> = all
         .iter()
         .filter(|one| effect.is_none_or(|effect| one.name == effect))
@@ -771,7 +702,7 @@ fn render_project(app: &App, project: &str, effect: Option<&str>, start: bool) -
             .collect();
         if !active.is_empty() {
             let active_names = names(&active);
-            let line = others
+            let line = status
                 .rendering_line(project, &active_names)
                 .unwrap_or_else(|| format!("{} rendering again", effect_names(&active_names)));
             return Outcome::pending(line).with(json!({ "count": active.len() }));
@@ -802,12 +733,12 @@ fn render_project(app: &App, project: &str, effect: Option<&str>, start: bool) -
     let waiting: Vec<&RenderState> = mine.iter().copied().filter(|one| !one.fresh).collect();
     // Starts any waiting render that isn't queued or running, so a wait never sits idle (#53).
     if start && waiting.iter().any(|one| one.state.is_none()) {
-        if let Err(why) = others.ensure_rendering(project, effect) {
+        if let Err(why) = status.ensure_rendering(project, effect) {
             return Outcome::failed(why);
         }
     }
     let waiting_names = names(&waiting);
-    let line = others
+    let line = status
         .rendering_line(project, &waiting_names)
         .unwrap_or_else(|| format!("{} waiting to render", effect_names(&waiting_names)));
     Outcome::pending(line).with(json!({ "count": waiting.len() }))
@@ -818,7 +749,7 @@ const RENDER_SCAN_RECENT_MS: u64 = 3 * 86_400_000;
 
 /// Every project's effect renders (`renders`): done only when none is stale or under way.
 fn renders_everywhere(app: &App, now: u64) -> Outcome {
-    let active: Vec<String> = app.waits.others().rendering_projects();
+    let active: Vec<String> = live::Live(app).rendering_projects();
     let mut rows: Vec<(String, String)> = app
         .store
         .visible()
@@ -837,7 +768,7 @@ fn renders_everywhere(app: &App, now: u64) -> Outcome {
     let mut failed = Vec::new();
     let mut effects = 0;
     for (id, name) in &rows {
-        let outcome = render_project(app, id, None, false);
+        let outcome = render_project(&live::Live(app), id, None, false);
         match outcome.state {
             OutcomeState::Failed => failed.push(format!("{name}: {}", outcome.line)),
             OutcomeState::Pending => {
@@ -906,7 +837,7 @@ pub fn running_now(app: &App) -> Vec<String> {
         1 => said.push("a share".to_owned()),
         many => said.push(format!("{many} shares")),
     }
-    said.extend(app.waits.others().running());
+    said.extend(live::Live(app).running());
     // What the table holds as running, written by this run (one from before a restart is its resumer's to start).
     for job in &table {
         if job.state != State::Running || job.updated_ms < app.waits.started_ms {
@@ -968,7 +899,7 @@ fn check_export(app: &App, spec: &Spec, project: &str) -> Outcome {
         .is_some_and(|row| row.state == "queued" || row.state == "running");
     // One held for its graphics' renders before it starts isn't on the export line yet.
     if !going {
-        if let Some((line, data)) = app.waits.others().graphics(project) {
+        if let Some((line, data)) = live::Live(app).graphics(project) {
             let mut data = match data {
                 Value::Object(map) => map,
                 _ => Map::new(),
@@ -1001,20 +932,20 @@ fn check_export(app: &App, spec: &Spec, project: &str) -> Outcome {
 }
 
 fn check_review(app: &App, spec: &Spec, project: &str) -> Outcome {
-    let others = app.waits.others();
+    let status = live::Live(app);
     let job = app.jobs.get(&key_of("share", project, ""));
     if let Some(stop) = stalled_since(app, job.as_ref(), "the share", spec.since) {
         return stop;
     }
     if let Some(job) = job.as_ref().filter(|job| job.live()) {
-        let line = others
+        let line = status
             .share_line(project)
             .or_else(|| job.step.clone())
             .unwrap_or_else(|| "sharing".to_owned());
         // Before its export: the graphics it waits on (#73).
         let before_export = job.args.contains_key("export") && !job.args.contains_key("path");
         let graphics = (before_export && !app.exports.busy(project))
-            .then(|| others.graphics(project))
+            .then(|| status.graphics(project))
             .flatten();
         return match graphics {
             None => Outcome::pending(line),
@@ -1024,7 +955,7 @@ fn check_review(app: &App, spec: &Spec, project: &str) -> Outcome {
     if let Some(job) = job.as_ref().filter(|job| {
         job.state == State::Done && job.updated_ms >= spec.since.saturating_sub(RECENT_MS)
     }) {
-        let shared = others.shared(project).unwrap_or_default();
+        let shared = status.shared(project).unwrap_or_default();
         let published = job.args.get("published");
         let flag = |name: &str| published.and_then(|one| one.get(name)) == Some(&Value::Bool(true));
         let version = published
@@ -1047,7 +978,7 @@ fn check_review(app: &App, spec: &Spec, project: &str) -> Outcome {
 }
 
 fn check_full(app: &App, spec: &Spec, project: &str) -> Result<Outcome, String> {
-    let others = app.waits.others();
+    let status = live::Live(app);
     let recent = spec.since.saturating_sub(RECENT_MS);
     let share = app.jobs.get(&key_of("share", project, ""));
     if let Some(stop) = stalled_since(app, share.as_ref(), "the share", spec.since) {
@@ -1057,7 +988,7 @@ fn check_full(app: &App, spec: &Spec, project: &str) -> Result<Outcome, String> 
         .as_ref()
         .filter(|job| job.live() && job.state != State::Waiting)
     {
-        let line = others
+        let line = status
             .share_line(project)
             .or_else(|| share.step.clone())
             .unwrap_or_else(|| "sharing".to_owned());
@@ -1097,7 +1028,7 @@ fn check_full(app: &App, spec: &Spec, project: &str) -> Result<Outcome, String> 
         }
     }
     if full.as_ref().is_some_and(Job::live) {
-        let moving = others.upload(project).filter(|upload| upload.total > 0);
+        let moving = status.upload(project).filter(|upload| upload.total > 0);
         return Ok(match moving {
             Some(upload) => Outcome::pending(format!(
                 "the full-quality file going up: {} of {} ({}%){}",
@@ -1121,7 +1052,7 @@ fn check_full(app: &App, spec: &Spec, project: &str) -> Result<Outcome, String> 
         app.waits.versions_seen.lock().remove(project);
     }
     // The review page's own word, wherever the share ran: its newest version's file named, or why it isn't.
-    let review = app.waits.cloud_versions(project)?;
+    let review = status.cloud_versions(project)?;
     let newest = review
         .versions
         .iter()
@@ -1359,13 +1290,13 @@ fn check_job(app: &App, spec: &Spec) -> Outcome {
 /// Where what's waited on stands now. Reads files: off the async workers. `Err`: it can't be told now.
 pub fn check(app: &App, spec: &Spec) -> Result<Outcome, String> {
     let project = spec.project.as_deref().unwrap_or("");
-    let others = app.waits.others();
+    let status = live::Live(app);
     Ok(match spec.what.as_str() {
-        "render" => render_project(app, project, spec.effect.as_deref(), true),
+        "render" => render_project(&status, project, spec.effect.as_deref(), true),
         "renders" => match &spec.project {
             None => renders_everywhere(app, now_ms()),
             Some(project) => {
-                let outcome = render_project(app, project, None, true);
+                let outcome = render_project(&status, project, None, true);
                 if outcome.state == OutcomeState::Done
                     && outcome.line == "no effects on the timeline to render"
                 {
@@ -1397,10 +1328,10 @@ pub fn check(app: &App, spec: &Spec) -> Result<Outcome, String> {
             }
         }
         "notes" | "feedback" => check_feedback(app, spec, now_ms()),
-        "script" => others.script(spec),
+        "script" => status.script(spec),
         "import" => match app.store.get(project) {
             None => Outcome::none("it isn't on this machine"),
-            Some(live) => others.import(project).unwrap_or_else(|| {
+            Some(live) => status.import(project).unwrap_or_else(|| {
                 if live
                     .project
                     .script
@@ -1417,7 +1348,7 @@ pub fn check(app: &App, spec: &Spec) -> Result<Outcome, String> {
         "job" => check_job(app, spec),
         "idle" => {
             let mut running = running_now(app);
-            running.extend(others.drawing());
+            running.extend(status.drawing());
             if running.is_empty() {
                 Outcome::done("nothing running on this machine")
             } else {
@@ -1638,8 +1569,7 @@ pub fn watch_title(app: &App, spec: &Spec) -> String {
                 .map_or_else(|| project.clone(), |live| live.project.name.clone()),
         ),
         (None, Some(script)) => Some(
-            app.waits
-                .others()
+            live::Live(app)
                 .script_title(script)
                 .unwrap_or_else(|| script.clone()),
         ),

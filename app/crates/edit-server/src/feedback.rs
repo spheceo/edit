@@ -34,6 +34,7 @@ use crate::jobs::{Job, Resume, Resumers};
 use crate::mcp::registry::{text, Answer, Caller, ToolCall};
 use crate::mcp::stable_stringify;
 use crate::mcp::tools::project::js_number;
+use crate::review_notes::{all as notes_in, from_app, is_root, Replies};
 use crate::{diag, reviews, App};
 
 #[allow(clippy::expect_used)]
@@ -554,14 +555,6 @@ pub fn on_screen(project: &Project, frame: i64) -> Vec<String> {
 
 // ── The review's notes ──
 
-fn notes_in(state: &Value) -> Vec<&Value> {
-    state
-        .get("notes")
-        .and_then(Value::as_object)
-        .map(|notes| notes.values().collect())
-        .unwrap_or_default()
-}
-
 fn shared_of(state: &Value, project: &str) -> Option<Value> {
     state
         .get("shared")?
@@ -572,14 +565,6 @@ fn shared_of(state: &Value, project: &str) -> Option<Value> {
 
 fn note_project(note: &Value) -> &str {
     str_of(note, "project").unwrap_or_default()
-}
-
-fn is_root(note: &Value) -> bool {
-    note.get("parentId").is_none_or(Value::is_null)
-}
-
-fn from_app(note: &Value) -> bool {
-    note.get("fromApp") == Some(&Value::Bool(true))
 }
 
 fn number(note: &Value, name: &str) -> f64 {
@@ -724,7 +709,6 @@ pub fn mark_carried(app: &Arc<App>, project: &str, version: i64, taken: u64) {
 pub async fn resolve_carried(app: &App, project: Option<&str>) -> Result<(), String> {
     let state = reviews::read(app);
     let due: Vec<Value> = notes_in(&state)
-        .into_iter()
         .filter(|note| project.is_none_or(|project| note_project(note) == project))
         .filter(|note| {
             note.get("pending")
@@ -880,7 +864,6 @@ pub async fn unfixed(app: &App, project: &str, given: &str, reason: &str) -> Res
 fn open_notes(app: &App, project: &str) -> (Vec<Value>, Vec<Value>) {
     let state = reviews::read(app);
     let mut open: Vec<Value> = notes_in(&state)
-        .into_iter()
         .filter(|note| {
             note_project(note) == project
                 && is_root(note)
@@ -906,7 +889,6 @@ fn open_notes(app: &App, project: &str) -> (Vec<Value>, Vec<Value>) {
 
 fn replies_of(app: &App, project: &str) -> Vec<Value> {
     notes_in(&reviews::read(app))
-        .into_iter()
         .filter(|note| note_project(note) == project && !is_root(note))
         .cloned()
         .collect()
@@ -1041,17 +1023,12 @@ pub fn fix_message(
     cli: bool,
 ) -> String {
     let fps = project.fps();
+    let threads = Replies::new(replies.iter().filter(|reply| !from_app(reply)));
     let lines: Vec<String> = notes
         .iter()
         .map(|note| {
             let id = str_of(note, "id").unwrap_or_default();
-            let mut under: Vec<&Value> = replies
-                .iter()
-                .filter(|reply| str_of(reply, "parentId") == Some(id) && !from_app(reply))
-                .collect();
-            under.sort_by(|a, b| number(a, "createdAt").total_cmp(&number(b, "createdAt")));
-            let under: String = under
-                .iter()
+            let under: String = threads.under(id)
                 .map(|reply| {
                     format!(
                         "\n    {} replied: {}",
@@ -2110,10 +2087,8 @@ pub async fn done_feedback(app: &Arc<App>, project: &str) -> Result<String, Stri
         }
     }
     let state = reviews::read(app);
-    let all = notes_in(&state);
-    let mut roots: Vec<&Value> = all
-        .iter()
-        .copied()
+    let threads = Replies::new(notes_in(&state).filter(|note| note_project(note) == project));
+    let mut roots: Vec<&Value> = notes_in(&state)
         .filter(|note| {
             note_project(note) == project
                 && is_root(note)
@@ -2136,14 +2111,8 @@ pub async fn done_feedback(app: &Arc<App>, project: &str) -> Result<String, Stri
                 note.get("version").and_then(Value::as_i64).unwrap_or(1)
             ),
         };
-        let mut replies: Vec<&Value> = all
-            .iter()
-            .copied()
-            .filter(|reply| str_of(reply, "parentId") == Some(id))
-            .collect();
-        replies.sort_by(|a, b| number(a, "createdAt").total_cmp(&number(b, "createdAt")));
-        let thread: String = replies
-            .iter()
+        let thread: String = threads
+            .under(id)
             .map(|reply| {
                 format!(
                     "\n  - {}: {}",

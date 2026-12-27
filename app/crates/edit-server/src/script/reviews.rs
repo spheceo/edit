@@ -411,10 +411,9 @@ fn known_path(data: &Path) -> PathBuf {
 }
 
 fn load(data: &Path) -> Map<String, Value> {
-    let mut known = std::fs::read_to_string(known_path(data))
+    let mut known = std::fs::read(known_path(data))
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
+        .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
         .unwrap_or_default();
     for field in ["notes", "links", "tried", "attempts", "approved", "owed"] {
         if !known.get(field).is_some_and(Value::is_object) {
@@ -533,39 +532,47 @@ pub fn approval_of(value: &Value) -> Option<Value> {
     }))
 }
 
-/// A script's notes, oldest first, with their replies.
-pub fn notes_of(data: &Path, id: &str) -> Vec<Value> {
-    let known = load(data);
-    let links = known.get("links").cloned().unwrap_or_else(|| json!({}));
+/// The script's notes and approval come from the same read. Older reviews
+/// identify the script only through the link kept on this Mac.
+pub(super) struct Sheet {
+    pub notes: Vec<Value>,
+    pub approved: Value,
+}
+
+fn selected(known: &Map<String, Value>, id: &str) -> Vec<Value> {
     let mut notes: Vec<Value> = known
         .get("notes")
         .and_then(Value::as_object)
-        .map(|notes| notes.values().cloned().collect())
-        .unwrap_or_default();
-    notes.retain(|note| {
-        let script = note
-            .get("scriptId")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| {
-                links
-                    .get(store::text(note, "reviewId"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
-        script.as_deref() == Some(id)
-    });
+        .into_iter()
+        .flat_map(|notes| notes.values())
+        .filter(|note| {
+            note.get("scriptId").and_then(Value::as_str).or_else(|| {
+                known
+                    .get("links")?
+                    .get(store::text(note, "reviewId"))?
+                    .as_str()
+            }) == Some(id)
+        })
+        .cloned()
+        .collect();
     notes.sort_by_key(|note| note.get("createdAt").and_then(Value::as_i64).unwrap_or(0));
     notes
 }
 
-/// The script's approved version, if any.
-pub fn approval(data: &Path, id: &str) -> Value {
-    load(data)
-        .get("approved")
-        .and_then(|all| all.get(id))
-        .cloned()
-        .unwrap_or(Value::Null)
+pub(super) fn sheet(data: &Path, id: &str) -> Sheet {
+    let known = load(data);
+    Sheet {
+        notes: selected(&known, id),
+        approved: known
+            .get("approved")
+            .and_then(|all| all.get(id))
+            .cloned()
+            .unwrap_or(Value::Null),
+    }
+}
+
+pub fn notes_of(data: &Path, id: &str) -> Vec<Value> {
+    selected(&load(data), id)
 }
 
 /// Every script's link, read from the scripts themselves: for a review shared on another Mac.
@@ -766,10 +773,11 @@ pub async fn review_state(app: &App, data: &Path, id: &str) -> Result<Value, Str
     poll_lately(app, data).await;
     let dir = store::script_dir(data, id).map_err(|error| error.message)?;
     let script = store::read(&dir).map_err(|error| error.message)?;
+    let page = sheet(data, id);
     Ok(json!({
-        "notes": notes_of(data, id),
+        "notes": page.notes,
         "blocks": blocks::blocks_of(&script),
-        "approved": approval(data, id),
+        "approved": page.approved,
     }))
 }
 
@@ -996,10 +1004,6 @@ pub async fn check(
 
 // ---------------------------------------------------------------- fixing (script/fixing.rs, turn_tools.rs)
 
-pub fn is_root(note: &Value) -> bool {
-    note.get("parentId").is_none_or(Value::is_null)
-}
-
 pub fn is_open(note: &Value) -> bool {
     store::text(note, "status") != "done"
 }
@@ -1008,29 +1012,8 @@ pub fn is_suggestion(note: &Value) -> bool {
     store::text(note, "intent") == "suggestion" || note.get("replacement").is_some()
 }
 
-/// The ids of a script's open notes.
-pub fn open_notes(data: &Path, id: &str) -> Vec<String> {
-    notes_of(data, id)
-        .iter()
-        .filter(|note| is_root(note) && is_open(note))
-        .map(|note| store::text(note, "id").to_owned())
-        .collect()
-}
-
 pub fn note(data: &Path, id: &str) -> Option<Value> {
     load(data).get("notes")?.get(id).cloned()
-}
-
-/// The replies under a note, oldest first.
-pub fn replies(data: &Path, id: &str) -> Vec<Value> {
-    let mut found: Vec<Value> = load(data)
-        .get("notes")
-        .and_then(Value::as_object)
-        .map(|notes| notes.values().cloned().collect())
-        .unwrap_or_default();
-    found.retain(|one| store::text(one, "parentId") == id);
-    found.sort_by_key(|one| one.get("createdAt").and_then(Value::as_i64).unwrap_or(0));
-    found
 }
 
 /// Takes notes to fix: the ids this computer got (not replies, done, or under another run's claim).
@@ -1066,7 +1049,9 @@ pub async fn release(app: &App, notes: &[String]) -> Result<(), String> {
     .map(|_| ())
 }
 
-pub fn mark_tried(data: &Path, notes: &[String]) {
+/// The grant can take time. Return a fresh copy of the full conversation
+/// from the same read that records the attempts, independent of note count.
+pub(super) fn mark_tried(data: &Path, script: &str, notes: &[String]) -> Vec<Value> {
     change(data, |known| {
         for id in notes {
             let tries = field(known, "attempts")
@@ -1076,7 +1061,8 @@ pub fn mark_tried(data: &Path, notes: &[String]) {
             field(known, "attempts").insert(id.clone(), json!(tries + 1));
             field(known, "tried").insert(id.clone(), json!(now_ms()));
         }
-    });
+        selected(known, script)
+    })
 }
 
 /// How a note ended, as the review keeps it.
@@ -1813,5 +1799,43 @@ mod tests {
         ];
         let (progress, _) = overall(&steps);
         assert_eq!(progress, json!(0.25));
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+    use crate::review_notes::Replies;
+
+    #[test]
+    fn a_claim_reads_the_latest_thread_once_and_stays_in_its_script() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        change(data, |known| {
+            known.insert("approved".into(), json!({"other":{"version": 7}}));
+            known.insert("links".into(), json!({"review":"story"}));
+            known.insert(
+                "notes".into(),
+                json!({
+                    "a":{"id":"a","scriptId":"story","createdAt":1},
+                    "other":{"scriptId":"other","reviewId":"review","parentId":"a","createdAt":2},
+                    "r":{"reviewId":"review","parentId":"a","createdAt":3,"text":"first"}
+                }),
+            );
+        });
+        let page = sheet(data, "story");
+        assert_eq!(page.notes.len(), 2);
+        assert!(page.approved.is_null());
+        change(data, |known| {
+            field(known, "notes").insert(
+                "late".into(),
+                json!({"reviewId":"review","parentId":"a","createdAt":4,"text":"late"}),
+            );
+        });
+        let fresh = mark_tried(data, "story", &["a".into()]);
+        let replies = Replies::new(&fresh);
+        let texts: Vec<_> = replies.under("a").map(|r| store::text(r, "text")).collect();
+        assert_eq!(texts, ["first", "late"]);
+        assert_eq!(load(data).get("attempts"), Some(&json!({"a":1})));
     }
 }

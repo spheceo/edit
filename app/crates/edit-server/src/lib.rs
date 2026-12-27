@@ -150,6 +150,7 @@ pub mod research;
 pub mod research_cloud;
 pub mod research_web;
 pub mod retry_after_update;
+mod review_notes;
 pub mod reviews;
 pub mod routes;
 pub mod run_lease;

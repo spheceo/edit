@@ -171,7 +171,7 @@ fn take_in(thumb: &mut Thumbnail, given: &Value) -> bool {
         return false;
     };
     let before = (review.clone(), thumb.comments.clone());
-    let theirs = |note: &&Value| note.get("fromApp") != Some(&Value::Bool(true));
+    let theirs = |note: &&Value| !crate::review_notes::from_app(note);
     let at = |note: &Value| number(note, "createdAt") as i64;
     for note in all.iter().filter(theirs) {
         let (Some(id), None) = (text_of(note, "noteId"), text_of(note, "parentId")) else {

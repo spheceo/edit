@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::blocks::{blocks_of, length};
 use super::reviews::{self, Mark};
 use super::store;
+use crate::review_notes::{from_app, Replies};
 use crate::{diag, App};
 
 /// What the agent said of one note it was given (`said` is for the reviewer).
@@ -130,11 +131,11 @@ fn place_name(block: &Value) -> String {
     }
 }
 
-fn thread(data: &Path, note: &Value, mark: &str, quoted: bool) -> String {
-    reviews::replies(data, store::text(note, "id"))
-        .iter()
+fn thread(threads: &Replies<'_>, note: &Value, mark: &str, quoted: bool) -> String {
+    threads
+        .under(store::text(note, "id"))
         .map(|reply| {
-            let ours = reply.get("fromApp") == Some(&json!(true));
+            let ours = from_app(reply);
             let who = match (ours, quoted) {
                 (true, true) => "Edit (an earlier fix)",
                 (true, false) => "Edit",
@@ -156,7 +157,7 @@ fn many(count: usize) -> String {
 
 /// What pull_feedback hands the agent: each note with its id, who left it, where it is, what its kind lets the agent
 /// change, and the thread under it.
-pub fn brief(data: &Path, script: &Value, notes: &[Value]) -> String {
+pub(super) fn brief(threads: &Replies<'_>, script: &Value, notes: &[Value]) -> String {
     let blocks = blocks_of(script);
     let said: Vec<String> = notes
         .iter()
@@ -186,7 +187,7 @@ pub fn brief(data: &Path, script: &Value, notes: &[Value]) -> String {
                 rules if rules.is_empty() => rules,
                 rules => format!("\n{rules}"),
             };
-            let replies = match thread(data, note, "- ", true) {
+            let replies = match thread(threads, note, "- ", true) {
                 replies if replies.is_empty() => replies,
                 replies => format!("\nReplies under it, oldest first:{replies}"),
             };
@@ -202,7 +203,7 @@ pub fn brief(data: &Path, script: &Value, notes: &[Value]) -> String {
 }
 
 /// The review's notes already fixed, each with who left it, where, its words, what was done, and the thread.
-pub fn done_brief(data: &Path, script: &Value, notes: &[Value]) -> String {
+pub(super) fn done_brief(threads: &Replies<'_>, script: &Value, notes: &[Value]) -> String {
     let blocks = blocks_of(script);
     let said: Vec<String> = notes
         .iter()
@@ -228,7 +229,7 @@ pub fn done_brief(data: &Path, script: &Value, notes: &[Value]) -> String {
                 store::text(note, "id"),
                 store::text(note, "author"),
                 store::text(note, "text").trim(),
-                thread(data, note, "  - ", false)
+                thread(threads, note, "  - ", false)
             )
         })
         .collect();
@@ -566,7 +567,7 @@ mod tests {
     #[test]
     fn a_brief_says_where_each_note_is_and_what_it_lets_change() {
         let note = json!({ "id": "n1", "author": "JJ", "text": "Say deputy", "intent": "wording", "replacement": "deputy", "anchor": { "blockId": "cutin-two", "start": 4, "end": 11, "quote": "officer" } });
-        let said = brief(Path::new("/nonexistent"), &script("The officer"), &[note]);
+        let said = brief(&Replies::default(), &script("The officer"), &[note]);
         assert!(said
             .contains("[n1] JJ, on a cut-in's narration (cutin-two), on the words \"officer\"."));
         assert!(said.contains("change narration only"));

@@ -19,6 +19,7 @@ use super::{fixing, reviews, store, styles};
 use crate::lanes::{self, Place};
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
 use crate::other_projects::{self, Asker};
+use crate::review_notes::{from_app, is_root, Replies};
 use crate::web_tools::{count, sheet_of};
 use crate::{diag, research, App};
 
@@ -472,10 +473,8 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
             &format!("{id}: reading the review's notes before pulling them: {error}"),
         );
     }
-    if let Some(version) = reviews::approval(data, id)
-        .get("version")
-        .and_then(Value::as_i64)
-    {
+    let page = reviews::sheet(data, id);
+    if let Some(version) = page.approved.get("version").and_then(Value::as_i64) {
         return Ok(format!("v{version} of the script was approved, so its notes aren't fixed. Say so: the producer can take the approval back from Share."));
     }
     let had: HashSet<String> = session
@@ -484,9 +483,13 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
         .iter()
         .map(|note| store::text(note, "id").to_owned())
         .collect();
-    let open: Vec<String> = reviews::open_notes(data, id)
-        .into_iter()
-        .filter(|one| !had.contains(one))
+    let open: Vec<String> = page
+        .notes
+        .iter()
+        .filter(|note| is_root(note) && reviews::is_open(note))
+        .map(|note| store::text(note, "id"))
+        .filter(|one| !had.contains(*one))
+        .map(str::to_owned)
         .collect();
     if open.is_empty() {
         return Ok(if had.is_empty() {
@@ -499,7 +502,6 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
         });
     }
     let taken = reviews::claim(app, &open).await?;
-    reviews::mark_tried(data, &taken);
     if taken.is_empty() {
         let (what, it) = if open.len() == 1 {
             ("note is", "it")
@@ -509,17 +511,20 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
         return Ok(format!("The review's {} open {what} being fixed by another run just now: leave {it} to it, and say so.", open.len()));
     }
     session.touched.store(true, Ordering::Relaxed);
-    let mut notes: Vec<Value> = taken
+    let fresh = reviews::mark_tried(data, id, &taken);
+    let taken: HashSet<_> = taken.iter().map(String::as_str).collect();
+    let notes: Vec<_> = fresh
         .iter()
-        .filter_map(|one| reviews::note(data, one))
+        .filter(|one| is_root(one) && taken.contains(store::text(one, "id")))
+        .cloned()
         .collect();
-    notes.sort_by_key(|note| note.get("createdAt").and_then(Value::as_i64).unwrap_or(0));
-    session.pulled.lock().extend(notes.iter().cloned());
+    let brief = fixing::brief(&Replies::new(&fresh), &script, &notes);
     diag::info(
         "script",
         &format!("{id}: the chat's agent pulled {} review notes", notes.len()),
     );
-    Ok(fixing::brief(data, &script, &notes))
+    session.pulled.lock().extend(notes);
+    Ok(brief)
 }
 
 /// The review's notes already fixed, each with what was done for it: read back, taking nothing.
@@ -538,16 +543,14 @@ async fn done_feedback(app: &App, session: &Session) -> Result<String, String> {
             &format!("{id}: reading the review's notes back: {error}"),
         );
     }
-    let notes: Vec<Value> = reviews::notes_of(data, id)
-        .into_iter()
-        .filter(|note| {
-            reviews::is_root(note)
-                && !reviews::is_open(note)
-                && note.get("fromApp") != Some(&json!(true))
-        })
+    let fresh = reviews::notes_of(data, id);
+    let notes: Vec<_> = fresh
+        .iter()
+        .filter(|note| is_root(note) && !reviews::is_open(note) && !from_app(note))
+        .cloned()
         .collect();
     if notes.is_empty() {
         return Ok("No notes on this script's review have been fixed yet.".to_owned());
     }
-    Ok(fixing::done_brief(data, &script, &notes))
+    Ok(fixing::done_brief(&Replies::new(&fresh), &script, &notes))
 }

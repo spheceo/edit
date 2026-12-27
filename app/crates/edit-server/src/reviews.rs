@@ -52,6 +52,7 @@ use crate::exports::{self, ExportRecord, Extra};
 use crate::files::{now_ms, write_atomic};
 use crate::in_language::{in_language, language_name, path_in};
 use crate::jobs::{self, Job, Resume, Resumers, Settled, State};
+use crate::review_notes::{all as notes_of, is_root};
 use crate::App;
 
 const FILE: &str = "reviews.json";
@@ -394,18 +395,10 @@ pub fn on_latest(state: &Value, project: &str) -> usize {
         .filter(|note| {
             text_of(note, "project") == Some(project)
                 && note.get("version").and_then(Value::as_i64) == Some(latest)
-                && note.get("parentId").is_none_or(Value::is_null)
+                && is_root(note)
                 && note.get("fromApp") != Some(&Value::Bool(true))
         })
         .count()
-}
-
-fn notes_of(state: &Value) -> impl Iterator<Item = &Value> {
-    state
-        .get("notes")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|notes| notes.values())
 }
 
 /// What the project's next share makes: the version, and whether it replaces the latest (no comment on it).
@@ -428,10 +421,7 @@ pub fn next_share(app: &App, project: &str) -> (i64, bool) {
 pub fn open_counts(app: &App) -> HashMap<String, u64> {
     let mut out: HashMap<String, u64> = HashMap::new();
     for note in notes_of(&read(app)) {
-        if text_of(note, "status") == Some("open")
-            && note.get("parentId").is_none_or(Value::is_null)
-            && note.get("fix").is_none()
-        {
+        if text_of(note, "status") == Some("open") && is_root(note) && note.get("fix").is_none() {
             if let Some(project) = text_of(note, "project") {
                 *out.entry(project.to_owned()).or_default() += 1;
             }
@@ -4022,8 +4012,9 @@ pub fn heard(
         };
         note.insert("createdAt".to_owned(), time("createdAt"));
         note.insert("updatedAt".to_owned(), time("updatedAt"));
-        let top = note.get("parentId").is_none_or(Value::is_null);
-        notes.insert(id.to_owned(), Value::Object(note));
+        let note = Value::Object(note);
+        let top = is_root(&note);
+        notes.insert(id.to_owned(), note);
         if top
             && status == "open"
             && (was.is_none() || reopened)
@@ -4286,7 +4277,7 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
                 id.is_some_and(|id| known.get("notes").and_then(|notes| notes.get(id)).is_none())
                     && one.get("fromApp") != Some(&Value::Bool(true))
                     && one.get("deleted") != Some(&Value::Bool(true))
-                    && one.get("parentId").is_none_or(Value::is_null)
+                    && is_root(one)
                     && text_of(one, "status") == Some("open")
             })
             .cloned()

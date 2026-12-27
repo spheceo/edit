@@ -7,6 +7,8 @@
 //! tool list (`registry`), the `edit_project` prompt, and the preamble every tool call shares (which project it
 //! works on, add-on gating, media swapped for what replaced it, pictures kept as files, long tools run once). The
 //! tools themselves are `tools`; the per-token servers of script mode, Ideas and Thumbnails are `scoped`.
+//! Tool arguments are owned by their call. Update old media ids in place, and keep each image once,
+//! at the tool that drew it, even when its answer is part of a batch.
 //!
 //! Guest-driven turns are limited by review_guard, and the files Edit's agents name by path by path_guard. Footage
 //! looks bring a cloud-only project here through the same read-only fetch as the editor before they start drawing.
@@ -574,7 +576,7 @@ pub fn target_project(
 /// `value` with each id of media dropped for another that took its place (`Media::replaced`), and which were swapped.
 pub fn with_successors(
     project: &edit_core::Project,
-    value: &Value,
+    mut value: Value,
 ) -> (Value, Vec<(String, String)>) {
     let mut taking: HashMap<&str, &str> = HashMap::new();
     for media in &project.media {
@@ -583,7 +585,7 @@ pub fn with_successors(
         }
     }
     if taking.is_empty() {
-        return (value.clone(), Vec::new());
+        return (value, Vec::new());
     }
     let here: std::collections::HashSet<&str> = project
         .media
@@ -594,48 +596,35 @@ pub fn with_successors(
         .collect();
     let mut swapped: Vec<(String, String)> = Vec::new();
     fn walk(
-        one: &Value,
+        one: &mut Value,
         taking: &HashMap<&str, &str>,
         here: &std::collections::HashSet<&str>,
         swapped: &mut Vec<(String, String)>,
-    ) -> Value {
+    ) {
         match one {
-            Value::String(id) => {
-                let now = if here.contains(id.as_str()) {
-                    None
-                } else {
-                    taking.get(id.as_str())
-                };
-                match now {
-                    Some(now) => {
-                        if !swapped.iter().any(|(old, _)| old == id) {
-                            swapped.push((id.clone(), (*now).to_owned()));
-                        }
-                        Value::String((*now).to_owned())
+            Value::String(id) if !here.contains(id.as_str()) => {
+                if let Some(now) = taking.get(id.as_str()) {
+                    let old = std::mem::replace(id, (*now).to_owned());
+                    if !swapped.iter().any(|(one, _)| *one == old) {
+                        swapped.push((old, id.clone()));
                     }
-                    None => one.clone(),
                 }
             }
-            Value::Array(list) => Value::Array(
-                list.iter()
-                    .map(|item| walk(item, taking, here, swapped))
-                    .collect(),
-            ),
-            Value::Object(fields) => Value::Object(
-                fields
-                    .iter()
-                    .map(|(key, item)| (key.clone(), walk(item, taking, here, swapped)))
-                    .collect(),
-            ),
-            other => other.clone(),
+            Value::Array(list) => {
+                for item in list {
+                    walk(item, taking, here, swapped);
+                }
+            }
+            Value::Object(fields) => {
+                for item in fields.values_mut() {
+                    walk(item, taking, here, swapped);
+                }
+            }
+            _ => {}
         }
     }
-    let walked = walk(value, &taking, &here, &mut swapped);
-    if swapped.is_empty() {
-        (value.clone(), Vec::new())
-    } else {
-        (walked, swapped)
-    }
+    walk(&mut value, &taking, &here, &mut swapped);
+    (value, swapped)
 }
 
 /// Runs tool `name`: the shared preamble (which project), then its handler.
@@ -711,8 +700,8 @@ pub async fn call(
     }
     // An id of media since replaced: the media that took its place, said.
     let (given, swapped) = match &live {
-        Some(live) => with_successors(&live.project, &args),
-        None => (args.clone(), Vec::new()),
+        Some(live) => with_successors(&live.project, args),
+        None => (args, Vec::new()),
     };
     let swap_note = swapped
         .iter()
@@ -732,11 +721,18 @@ pub async fn call(
     app.platform
         .cleaner
         .worked_on(&project, crate::files::now_ms());
+    let key = LONG.contains(&name).then(|| {
+        let mut keyed = given.clone();
+        if let Some(fields) = keyed.as_object_mut() {
+            fields.insert("project_id".to_owned(), Value::Null);
+        }
+        format!("{project}|{name}|{}", stable_stringify(&keyed))
+    });
     let call = ToolCall {
         app: Arc::clone(app),
         tool: name.to_owned(),
         caller,
-        args: given.clone(),
+        args: given,
         project: project.clone(),
         scope,
     };
@@ -752,7 +748,10 @@ pub async fn call(
         let note = swap_note;
         match answer {
             Ok(content) => {
-                let mut content = if look {
+                let mut content = if tool == "batch" {
+                    // Each nested call already kept its pictures under its own project.
+                    content
+                } else if look {
                     // Keeping the picture for the person has its own bound after the look.
                     const KEEP_PICTURES: Duration = Duration::from_secs(5);
                     tokio::time::timeout(
@@ -778,15 +777,10 @@ pub async fn call(
             Err(other) => Err(other),
         }
     };
-    if !LONG.contains(&name) {
-        return work.await;
+    match key {
+        Some(key) => once(app, key, name, Box::pin(work)).await,
+        None => work.await,
     }
-    let mut keyed = given;
-    if let Some(fields) = keyed.as_object_mut() {
-        fields.insert("project_id".to_owned(), Value::Null);
-    }
-    let key = format!("{project}|{name}|{}", stable_stringify(&keyed));
-    once(app, key, name, Box::pin(work)).await
 }
 
 /// A tool's handler, a panic in it said as a bug (guard.ts `crashed`).
@@ -854,17 +848,14 @@ fn with_picture_files(
                         .and_then(|()| crate::files::write_atomic(&out, data))
                 };
                 match kept {
-                    Ok(()) => vec![
-                        one.clone(),
-                        Content::Text(format!("(file: {})", out.display())),
-                    ],
+                    Ok(()) => vec![one, Content::Text(format!("(file: {})", out.display()))],
                     Err(error) => {
                         crate::diag::warn("agent", &format!("a picture for the chat: {error}"));
-                        vec![one.clone()]
+                        vec![one]
                     }
                 }
             }
-            Content::Text(_) => vec![one.clone()],
+            Content::Text(_) => vec![one],
         })
         .collect()
 }
@@ -1012,4 +1003,29 @@ pub fn compare_keys(a: &str, b: &str) -> std::cmp::Ordering {
 pub fn stable_pretty(value: &Value) -> String {
     let sorted: Value = serde_json::from_str(&stable_stringify(value)).unwrap_or(Value::Null);
     serde_json::to_string_pretty(&sorted).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn replaced_media_are_rewritten_once_and_current_ids_are_left_alone() {
+        let mut project = edit_core::Project::new("p".into(), "Test".into(), Default::default());
+        let track = project.tracks.first().unwrap().id.clone();
+        project.media.push(
+            serde_json::from_value(json!({
+                "id": "new", "name": "shot", "path":"video.mp4", "kind":"video", "duration":1.0,
+                "replaced":["old", track]
+            }))
+            .unwrap(),
+        );
+        let args = json!({"media":"old", "nested":[{"id":"old"}, track, "other"]});
+        let (changed, swaps) = with_successors(&project, args);
+        assert_eq!(
+            changed,
+            json!({"media":"new", "nested":[{"id":"new"}, track, "other"]})
+        );
+        assert_eq!(swaps, [("old".to_owned(), "new".to_owned())]);
+    }
 }

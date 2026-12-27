@@ -1,16 +1,15 @@
 //! `batch` (edit_tools.ts `runBatch`): tool calls one after another in one call, "$N" in an argument the id of the clip
 //! call N added. A run of calls that only look (`SIDE_BY_SIDE`) with no "$N" in them goes three at a time; a slow tool
 //! (`SLOW`) is refused inside a batch. One refused call stops the rest unless `keep_going`, and fails the batch with
-//! its whole answer kept and summed up at the end (#109).
+//! its whole answer kept and summed up at the end (#109). A free slot starts the next independent call
+//! immediately. Results go back in request order, with the images and files the individual tools kept.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value};
 
 use crate::mcp::registry::{Answer, Content, Failure, ToolCall};
-use crate::App;
 
 /// Tools that can't go in a batch: they take long, or run batches themselves.
 const SLOW: [&str; 14] = [
@@ -118,43 +117,37 @@ pub fn resolve_refs(value: &Value, added: &[Option<String>]) -> Result<Value, St
     })
 }
 
-fn spec_of(calls: &[Value], index: usize) -> Map<String, Value> {
-    calls
+fn tool_of(calls: &[Value], index: usize) -> &str {
+    let name = calls
         .get(index)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn tool_of(calls: &[Value], index: usize) -> String {
-    let name = spec_of(calls, index)
-        .get("tool")
+        .and_then(|call| call.get("tool"))
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    name.strip_prefix("mcp__edit__")
-        .map_or(name.clone(), str::to_owned)
+        .unwrap_or("");
+    name.strip_prefix("mcp__edit__").unwrap_or(name)
 }
 
 async fn run_one(
-    app: Arc<App>,
     call: &ToolCall,
-    name: String,
-    args: Option<Value>,
-    refs: Vec<Option<String>>,
+    name: &str,
+    args: Option<&Value>,
+    refs: &[Option<String>],
 ) -> Outcome {
-    if SLOW.contains(&name.as_str()) {
+    if SLOW.contains(&name) {
         return Err(format!("{name} can't run in a batch; call it on its own"));
     }
-    let given = args.unwrap_or_else(|| Value::Object(Map::new()));
-    let resolved = resolve_refs(&given, &refs)?;
-    let args = match resolved {
-        Value::Object(_) => resolved,
+    let args = match args.map(|value| resolve_refs(value, refs)).transpose()? {
+        Some(value @ Value::Object(_)) => value,
         _ => Value::Object(Map::new()),
     };
-    crate::mcp::call(&app, &name, args, call.scope.clone(), call.caller.clone())
-        .await
-        .map_err(|failure| failure.message())
+    crate::mcp::call(
+        &call.app,
+        name,
+        args,
+        call.scope.clone(),
+        call.caller.clone(),
+    )
+    .await
+    .map_err(|failure| failure.message())
 }
 
 fn texts(content: &[Content]) -> Vec<String> {
@@ -168,7 +161,7 @@ fn texts(content: &[Content]) -> Vec<String> {
 }
 
 pub async fn batch(call: ToolCall) -> Answer {
-    let Some(calls) = call.args.get("calls").and_then(Value::as_array).cloned() else {
+    let Some(calls) = call.args.get("calls").and_then(Value::as_array) else {
         return Err("calls must be a list".into());
     };
     let keep_going = call.flag("keep_going").unwrap_or(false);
@@ -176,14 +169,14 @@ pub async fn batch(call: ToolCall) -> Answer {
     let mut content: Vec<Content> = Vec::new();
     let mut failures = 0usize;
     let mut ran: BTreeSet<usize> = BTreeSet::new();
+    let args = |index: usize| calls.get(index).and_then(|call| call.get("args"));
     let independent = |index: usize| {
-        SIDE_BY_SIDE.contains(&tool_of(&calls, index).as_str())
-            && !spec_of(&calls, index).get("args").is_some_and(has_refs)
+        SIDE_BY_SIDE.contains(&tool_of(calls, index)) && !args(index).is_some_and(has_refs)
     };
     let mut ready: VecDeque<(usize, Outcome)> = VecDeque::new();
     let mut index = 0;
     while index < calls.len() {
-        let name = tool_of(&calls, index);
+        let name = tool_of(calls, index);
         let result = if let Some((_, waiting)) = ready.pop_front() {
             waiting
         } else if independent(index) {
@@ -192,34 +185,20 @@ pub async fn batch(call: ToolCall) -> Answer {
             while end < calls.len() && independent(end) {
                 end += 1;
             }
-            let snapshot = added.clone();
-            let results: Vec<Outcome> = stream::iter((index..end).map(|at| {
-                run_one(
-                    Arc::clone(&call.app),
-                    &call,
-                    tool_of(&calls, at),
-                    spec_of(&calls, at).get("args").cloned(),
-                    snapshot.clone(),
-                )
+            let mut results = stream::iter((index..end).map(|at| {
+                let response = run_one(&call, tool_of(calls, at), args(at), &added);
+                async move { (at, response.await) }
             }))
-            .buffered(3)
-            .collect()
+            .buffer_unordered(3)
+            .collect::<Vec<_>>()
             .await;
-            for (offset, outcome) in results.into_iter().enumerate() {
-                ready.push_back((index + offset, outcome));
-            }
+            results.sort_unstable_by_key(|(at, _)| *at);
+            ready.extend(results);
             ready
                 .pop_front()
                 .map_or_else(|| Err("lost".to_owned()), |(_, outcome)| outcome)
         } else {
-            run_one(
-                Arc::clone(&call.app),
-                &call,
-                name.clone(),
-                spec_of(&calls, index).get("args").cloned(),
-                added.clone(),
-            )
-            .await
+            run_one(&call, name, args(index), &added).await
         };
         let label = format!("[{}] {name}: ", index + 1);
         ran.insert(index);
@@ -249,7 +228,7 @@ pub async fn batch(call: ToolCall) -> Answer {
                         content.push(Content::Text(format!(
                             "[{}] {}: {said}",
                             at + 1,
-                            tool_of(&calls, at)
+                            tool_of(calls, at)
                         )));
                         index = at + 1;
                     }

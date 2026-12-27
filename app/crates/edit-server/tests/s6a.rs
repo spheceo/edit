@@ -992,6 +992,31 @@ async fn render_frame_still_frame_export_and_wait() {
     assert!(image["mimeType"].as_str().unwrap().starts_with("image/"));
     assert!(image["data"].as_str().unwrap().len() > 100);
 
+    // Nested looks keep one file per picture, and report in the order asked.
+    let batch = ok(
+        &client,
+        &id,
+        "batch",
+        json!({"calls": [
+            {"tool":"render_frame","args":{"frame":10}},
+            {"tool":"mcp__edit__render_frame","args":{"frame":1}}
+        ]}),
+    )
+    .await;
+    let paths = batch
+        .lines()
+        .filter_map(|line| line.split_once("(file: "))
+        .collect::<Vec<_>>();
+    assert_eq!(paths.len(), 2, "{batch}");
+    for (at, (label, file)) in paths.iter().enumerate() {
+        assert!(
+            label.starts_with(&format!("[{}] render_frame: ", at + 1)),
+            "{batch}"
+        );
+        let path = std::path::Path::new(file.strip_suffix(')').unwrap());
+        assert!(path.is_file(), "{batch}");
+    }
+
     // Into the temporary home's exports (the default is this machine's own export folder).
     let into = home.path().join("exports").join("Rendered.mp4");
     let started = ok(&client, &id, "export", json!({ "path": into })).await;

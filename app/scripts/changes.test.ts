@@ -8,6 +8,17 @@ test("counts inline and separate tests apart from production", () => {
   expect(lines("src/x.test.tsx", "it('passes', check);").tests).toBe(1);
 });
 
+test("Rust fixture bodies, platform-specific tests and test-only fields stay out of production", () => {
+  const module = [
+    "#[cfg(all(unix, test))]", "mod fixtures {", '    const FAKE: &str = r#"',
+    "echo hello;", "}", '"#;', "    fn launch() {}", "}", "fn start() {}",
+  ].join("\n");
+  expect(lines("src/lib.rs", module).code).toEqual(["fn start() {}"]);
+  const fields = "struct Driver {\n    #[cfg(test)]\n    fake: bool,\n    real: bool,\n}";
+  expect(lines("src/lib.rs", fields).code).toEqual(["struct Driver {", "real: bool,", "}"]);
+  expect(lines("src/lib.rs", "#[cfg(not(test))]\nfn run() {}").tests).toBe(0);
+});
+
 test("reports a new copy, leaving existing copies and moves alone", () => {
   const block = Array.from({ length: 12 }, (_, i) => "applySharedRule(" + i + ");").join("\n");
   const original = () => block;

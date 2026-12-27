@@ -18,15 +18,32 @@ export function lines(path: string, text: string) {
   const code: string[] = [];
   let tests = 0;
   let indent = -1;
+  let literal: { end: string; indent: number } | undefined;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line || line.startsWith("//") || line.startsWith("/*") || line.startsWith("* ")) continue;
     // Rustfmt puts a module or function's closing brace at its attribute's indent.
-    const at = raw.indexOf(line);
-    if (indent < 0 && path.endsWith(".rs") && /^#\[(cfg\(test\)|(?:\w+::)?test(?:\(.*\))?)\]/.test(line)) indent = at;
+    const at = literal?.indent ?? raw.indexOf(line);
+    if (indent < 0 && path.endsWith(".rs") && line.startsWith("#[")) {
+      const all = /^#\[cfg\(all\(([^()]*)\)\)\]/.exec(line);
+      if (/^#\[(cfg\(test\)|(?:\w+::)?test(?:\(.*\))?)\]/.test(line) ||
+          all?.[1].split(",").some(flag => flag.trim() === "test")) indent = at;
+    }
     if (suite || indent >= 0) tests++;
     else code.push(line);
-    if (at === indent && (/^}/.test(line) || /[;}]$/.test(line))) indent = -1;
+    if (indent < 0) continue;
+    // Embedded scripts can contain unindented braces and semicolons.
+    if (literal) {
+      if (!line.includes(literal.end)) continue;
+      literal = undefined;
+    } else {
+      const start = /(?:^|\W)b?r(#+)"/.exec(line);
+      if (start && !line.slice(start.index + start[0].length).includes('"' + start[1])) {
+        literal = { end: '"' + start[1], indent: at };
+        continue;
+      }
+    }
+    if (at === indent && (/^}/.test(line) || /[;,}]$/.test(line))) indent = -1;
   }
   return { code, tests };
 }

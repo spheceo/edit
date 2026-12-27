@@ -103,10 +103,6 @@ pub fn routes() -> Router<Arc<App>> {
         )
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.string(key)
-}
-
 fn at_of(value: &Value) -> u64 {
     value.number("at").map_or(0, |at| at.max(0.0) as u64)
 }
@@ -155,7 +151,7 @@ pub fn entries_of(text: &str) -> Result<Vec<Value>, String> {
             entry.insert("id".to_owned(), one["id"].clone());
             entry.insert("kind".to_owned(), one["kind"].clone());
             entry.insert("text".to_owned(), json!(text_of_entry(one)));
-            entry.insert("at".to_owned(), json!(one.number("at").unwrap_or(0.0)));
+            entry.insert("at".to_owned(), json!(one.number_or_zero("at")));
             for key in ["tool", "status", "detail", "result", "by"] {
                 if let Some(value) = one.get(key).filter(|value| value.is_string()) {
                     entry.insert(key.to_owned(), value.clone());
@@ -167,12 +163,12 @@ pub fn entries_of(text: &str) -> Result<Vec<Value>, String> {
 }
 
 fn text_of_entry(entry: &Value) -> &str {
-    text(entry, "text").unwrap_or("")
+    entry.string("text").unwrap_or("")
 }
 
 /// Whether a person's message is Edit's own (a background event's turn, an automatic line).
 fn edits(entry: &Value) -> bool {
-    text(entry, "by") == Some("edit") || text_of_entry(entry).starts_with("(Edit, automatically)")
+    entry.string("by") == Some("edit") || text_of_entry(entry).starts_with("(Edit, automatically)")
 }
 
 /// The conversation's messages since `since`, oldest first: the person's alone with `user`.
@@ -182,7 +178,7 @@ pub fn messages(entries: &[Value], user: bool, since: u64) -> Vec<Value> {
         .filter(|one| at_of(one) >= since && !text_of_entry(one).trim().is_empty())
         .filter_map(|one| {
             let said = text_of_entry(one).trim();
-            match text(one, "kind") {
+            match one.string("kind") {
                 Some("user") => {
                     let who = if edits(one) { "edit" } else { "person" };
                     (!user || who == "person")
@@ -202,7 +198,7 @@ pub fn talk(entries: &[Value], since: u64) -> Vec<Value> {
     let mut out = Vec::new();
     let mut tools = 0;
     for one in entries.iter().filter(|one| at_of(one) >= since) {
-        let kind = text(one, "kind").unwrap_or("");
+        let kind = one.string("kind").unwrap_or("");
         if kind == "tool" {
             tools += 1;
         } else if (kind == "user" || kind == "assistant") && !text_of_entry(one).trim().is_empty() {
@@ -244,7 +240,7 @@ fn names(value: Option<&Value>) -> Vec<String> {
         .flatten()
         .filter_map(|one| match one {
             Value::String(name) => Some(name.clone()),
-            other => text(other, "name").map(str::to_owned),
+            other => other.owned_string("name"),
         })
         .collect()
 }
@@ -255,7 +251,7 @@ pub fn described(tool: &str, args: &Value) -> (String, String, Option<String>) {
         let parts: Vec<String> = given.into_iter().filter_map(words).collect();
         (!parts.is_empty()).then(|| parts.join(" | "))
     };
-    let scope = if text(args, "for") == Some("channel") {
+    let scope = if args.string("for") == Some("channel") {
         " (this channel only)"
     } else {
         ""
@@ -378,7 +374,7 @@ pub fn described(tool: &str, args: &Value) -> (String, String, Option<String>) {
             let repeats = args
                 .items("repeats")
                 .iter()
-                .filter_map(|one| text(one, "name"));
+                .filter_map(|one| one.string("name"));
             named.extend(repeats.map(str::to_owned));
             if named.is_empty() {
                 (
@@ -429,12 +425,12 @@ pub fn teaching_calls(entries: &[Value], since: u64) -> Vec<Value> {
     };
     let mut out = Vec::new();
     for one in entries {
-        if text(one, "kind") != Some("tool") || at_of(one) < since {
+        if one.string("kind") != Some("tool") || at_of(one) < since {
             continue;
         }
-        let tool = bare(text(one, "tool").unwrap_or(""));
-        let status = text(one, "status").unwrap_or("done");
-        let result = text(one, "result");
+        let tool = bare(one.string("tool").unwrap_or(""));
+        let status = one.string("status").unwrap_or("done");
+        let result = one.string("result");
         let call =
             |tool: &str, status: &str, args: Value, result: Option<String>, in_batch: bool| {
                 let (name, what, quote) = described(tool, &args);
@@ -456,7 +452,7 @@ pub fn teaching_calls(entries: &[Value], since: u64) -> Vec<Value> {
             out.push(call(
                 tool,
                 status,
-                parsed(text(one, "detail")),
+                parsed(one.string("detail")),
                 result.map(str::to_owned).or(failed_text),
                 false,
             ));
@@ -465,9 +461,9 @@ pub fn teaching_calls(entries: &[Value], since: u64) -> Vec<Value> {
         if tool != "batch" {
             continue;
         }
-        let calls = parsed(text(one, "detail")).items("calls").to_vec();
+        let calls = parsed(one.string("detail")).items("calls").to_vec();
         for (at, inner) in calls.iter().enumerate() {
-            let name = bare(text(inner, "tool").unwrap_or(""));
+            let name = bare(inner.string("tool").unwrap_or(""));
             if !TEACHING_TOOLS.contains(&name) {
                 continue;
             }
@@ -509,7 +505,7 @@ async fn project_row(app: &Arc<App>, id: &str) -> ApiResult<Value> {
         if let Some(row) = listed
             .items("projects")
             .iter()
-            .find(|row| text(row, "id") == Some(id))
+            .find(|row| row.string("id") == Some(id))
         {
             let channel = row
                 .get("summary")
@@ -643,7 +639,7 @@ pub async fn read_chat(
             .iter()
             .map(|one| {
                 one.number("updated")
-                    .unwrap_or_else(|| one.number("at").unwrap_or(0.0))
+                    .unwrap_or_else(|| one.number_or_zero("at"))
             })
             .fold(0.0, f64::max);
         if found
@@ -653,7 +649,7 @@ pub async fn read_chat(
             return Ok((project, "here", (held_at > 0.0).then_some(held_at), entries));
         }
     }
-    let name = text(&project, "name").unwrap_or(id).to_owned();
+    let name = project.string("name").unwrap_or(id).to_owned();
     let Some((kept, from)) = found else {
         if project.get("here") == Some(&Value::Bool(true)) {
             if or_empty {
@@ -668,7 +664,7 @@ pub async fn read_chat(
         } else {
             " (this machine isn't signed in, so the cloud's copy wasn't asked for: edit login)"
         };
-        let where_it_is = match text(&project, "locked_by") {
+        let where_it_is = match project.string("locked_by") {
             Some(machine) => format!("it's on {machine}, which is editing it"),
             None => "it's only on the machine that made it".to_owned(),
         };
@@ -739,15 +735,16 @@ fn scope_of(item: &Item, channel: &str, group: Option<&str>) -> Option<(&'static
 pub async fn taught_to(app: &Arc<App>, channel_key: &str) -> ApiResult<Value> {
     let channel = crate::channels::read(app, channel_key).await?;
     let _ = crate::channels::list(app, true).await;
-    let key = text(&channel, "key").unwrap_or(channel_key).to_owned();
+    let key = channel.string("key").unwrap_or(channel_key).to_owned();
     let group_value = app.channels.group_of(&key);
-    let group_key = text(&channel, "group")
+    let group_key = channel
+        .string("group")
         .filter(|group| !group.is_empty())
         .map(str::to_owned)
         .or_else(|| {
             group_value
                 .as_ref()
-                .and_then(|group| text(group, "key"))
+                .and_then(|group| group.string("key"))
                 .map(str::to_owned)
         });
     let lists = tokio::join!(
@@ -834,7 +831,7 @@ pub async fn taught_to(app: &Arc<App>, channel_key: &str) -> ApiResult<Value> {
         let lane = |one: &Value| {
             LANES
                 .iter()
-                .position(|lane| Some(*lane) == text(one, "lane"))
+                .position(|lane| Some(*lane) == one.string("lane"))
                 .unwrap_or(0)
         };
         let archived = |one: &Value| one.get("archived") == Some(&Value::Bool(true));
@@ -842,9 +839,9 @@ pub async fn taught_to(app: &Arc<App>, channel_key: &str) -> ApiResult<Value> {
             .cmp(&lane(a))
             .then(archived(a).cmp(&archived(b)))
             .then_with(|| {
-                text(a, "name")
+                a.string("name")
                     .unwrap_or("")
-                    .cmp(text(b, "name").unwrap_or(""))
+                    .cmp(b.string("name").unwrap_or(""))
             })
     };
     lessons.sort_by(order);
@@ -854,8 +851,8 @@ pub async fn taught_to(app: &Arc<App>, channel_key: &str) -> ApiResult<Value> {
     let title_of = |one: &str| {
         known
             .iter()
-            .find(|channel| text(channel, "key") == Some(one))
-            .and_then(|channel| text(channel, "title"))
+            .find(|channel| channel.string("key") == Some(one))
+            .and_then(|channel| channel.string("title"))
             .unwrap_or(one)
             .to_owned()
     };
@@ -864,7 +861,7 @@ pub async fn taught_to(app: &Arc<App>, channel_key: &str) -> ApiResult<Value> {
             .channels
             .known_groups()
             .into_iter()
-            .find(|group| text(group, "key") == Some(group_key.as_str()))
+            .find(|group| group.string("key") == Some(group_key.as_str()))
             .or(group_value.clone())
             .and_then(|group| group.get("channels").cloned())
             .and_then(|channels| channels.as_array().cloned())
@@ -929,7 +926,7 @@ pub fn draft_items(draft: &Draft, entries: &[Value]) -> Vec<Value> {
         let mut question = Value::Null;
         if *asked {
             let marked = calls.iter().rfind(|call| {
-                text(call, "tool") == Some("draft_teaching")
+                call.string("tool") == Some("draft_teaching")
                     && names(call.get("args").and_then(|args| args.get("asked"))).contains(name)
             });
             if let Some(marked) = marked {
@@ -940,11 +937,11 @@ pub fn draft_items(draft: &Draft, entries: &[Value]) -> Vec<Value> {
                 let mut answer: Option<&Value> = None;
                 let mut next: Option<&Value> = None;
                 for one in entries.get(from..).unwrap_or_default() {
-                    if text(one, "kind") == Some("user") && !edits(one) {
+                    if one.string("kind") == Some("user") && !edits(one) {
                         next = Some(one);
                         break;
                     }
-                    if text(one, "kind") == Some("assistant")
+                    if one.string("kind") == Some("assistant")
                         && !text_of_entry(one).trim().is_empty()
                     {
                         answer = Some(one);
@@ -1124,7 +1121,7 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
         .into_iter()
         .flat_map(|notes| notes.values())
     {
-        if text(note, "project") != Some(id)
+        if note.string("project") != Some(id)
             || note.get("parentId").is_some_and(|parent| !parent.is_null())
             || note.get("fromApp") == Some(&Value::Bool(true))
         {
@@ -1139,11 +1136,11 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
         if created < since && fixed < since {
             continue;
         }
-        let how = if let Some(summary) = note.get("fix").and_then(|fix| text(fix, "summary")) {
+        let how = if let Some(summary) = note.get("fix").and_then(|fix| fix.string("summary")) {
             format!("done: \"{}\"", cut(summary, 400))
-        } else if let Some(unfixed) = text(note, "unfixed") {
+        } else if let Some(unfixed) = note.string("unfixed") {
             format!("left open: {}", cut(unfixed, 200))
-        } else if text(note, "status") == Some("done") {
+        } else if note.string("status") == Some("done") {
             "done on the review".to_owned()
         } else {
             "open".to_owned()
@@ -1153,8 +1150,8 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
             format!(
                 "- [{}] on the review, {}: \"{}\" — {how}",
                 day(created),
-                text(note, "author").unwrap_or(""),
-                cut(text(note, "text").unwrap_or("").trim(), MESSAGE_MOST)
+                note.string("author").unwrap_or(""),
+                cut(note.string("text").unwrap_or("").trim(), MESSAGE_MOST)
             ),
         ));
     }
@@ -1167,18 +1164,18 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
                     if at < since && updated < since {
                         continue;
                     }
-                    let fix = note.get("fix").and_then(|fix| text(fix, "summary"));
-                    let how = match (text(&note, "status"), fix) {
+                    let fix = note.get("fix").and_then(|fix| fix.string("summary"));
+                    let how = match (note.string("status"), fix) {
                         (Some("done"), Some(summary)) => format!("done: \"{}\"", cut(summary, 400)),
                         (Some("left"), _) => format!(
                             "left open: {}",
-                            cut(text(&note, "reason").unwrap_or(""), 200)
+                            cut(note.string("reason").unwrap_or(""), 200)
                         ),
                         _ => "open".to_owned(),
                     };
                     let by = note
                         .get("by")
-                        .and_then(|by| text(by, "name"))
+                        .and_then(|by| by.string("name"))
                         .unwrap_or("the team")
                         .to_owned();
                     lines.push((
@@ -1186,7 +1183,7 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
                         format!(
                             "- [{}] in Edit, {by}: \"{}\" — {how}",
                             day(at),
-                            cut(text(&note, "text").unwrap_or("").trim(), MESSAGE_MOST)
+                            cut(note.string("text").unwrap_or("").trim(), MESSAGE_MOST)
                         ),
                     ));
                 }
@@ -1250,7 +1247,7 @@ pub fn check_prompt(
     let mut said: Vec<String> = Vec::new();
     let mut last_answer: Option<&Value> = None;
     for one in entries {
-        let kind = text(one, "kind");
+        let kind = one.string("kind");
         if kind == Some("assistant") && !text_of_entry(one).trim().is_empty() {
             last_answer = Some(one);
         }
@@ -1294,8 +1291,8 @@ pub fn check_prompt(
     let calls: Vec<String> = teaching_calls(entries, since)
         .iter()
         .map(|call| {
-            let refused = if text(call, "status") == Some("failed") {
-                text(call, "result")
+            let refused = if call.string("status") == Some("failed") {
+                call.string("result")
                     .map(|result| format!(" — refused: {}", cut(result, 300)))
                     .unwrap_or_default()
             } else {
@@ -1304,15 +1301,15 @@ pub fn check_prompt(
             format!(
                 "- [{}] {} {} ({}{}): {}{refused}",
                 day(at_of(call)),
-                text(call, "tool").unwrap_or(""),
-                text(call, "name").unwrap_or(""),
-                text(call, "status").unwrap_or(""),
+                call.string("tool").unwrap_or(""),
+                call.string("name").unwrap_or(""),
+                call.string("status").unwrap_or(""),
                 if call.get("in_batch") == Some(&Value::Bool(true)) {
                     ", in a batch"
                 } else {
                     ""
                 },
-                cut(text(call, "what").unwrap_or(""), 300)
+                cut(call.string("what").unwrap_or(""), 300)
             )
         })
         .collect();
@@ -1325,78 +1322,82 @@ pub fn check_prompt(
         .items("lessons")
         .iter()
         .filter(|one| {
-            text(one, "lane") == Some("edit") && one.get("archived") == Some(&Value::Bool(true))
+            one.string("lane") == Some("edit") && one.get("archived") == Some(&Value::Bool(true))
         })
-        .filter_map(|one| text(one, "name"))
+        .filter_map(|one| one.string("name"))
         .collect();
     let pieces: Vec<String> = taught
         .items("effects")
         .iter()
-        .filter(|one| text(one, "lane") == Some("edit"))
+        .filter(|one| one.string("lane") == Some("edit"))
         .map(|one| {
             format!(
                 "- {} {}{}: {}",
-                text(one, "kind").unwrap_or(""),
-                text(one, "name").unwrap_or(""),
+                one.string("kind").unwrap_or(""),
+                one.string("name").unwrap_or(""),
                 if one.get("archived") == Some(&Value::Bool(true)) {
                     " (PUT AWAY)"
                 } else {
                     ""
                 },
-                text(one, "note").unwrap_or("")
+                one.string("note").unwrap_or("")
             )
         })
         .collect();
     let lesson_lines: Vec<String> = lessons
         .iter()
         .map(|one| {
-            let note = text(one, "note")
+            let note = one
+                .string("note")
                 .filter(|note| !note.is_empty())
                 .map(|note| format!(", read when: {note}"))
                 .unwrap_or_default();
-            let group = if text(one, "scope") == Some("group") {
+            let group = if one.string("scope") == Some("group") {
                 ", the group's"
             } else {
                 ""
             };
-            let reason = text(one, "reason")
+            let reason = one
+                .string("reason")
                 .filter(|reason| !reason.trim().is_empty())
                 .map_or("not recorded".to_owned(), |reason| cut(reason, 600));
             format!(
                 "--- {} ({}{note}{group})\n{}\n(kept from the person's words: {reason})",
-                text(one, "name").unwrap_or(""),
-                text(one, "kind").unwrap_or(""),
-                cut(text(one, "text").unwrap_or(""), LESSON_MOST)
+                one.string("name").unwrap_or(""),
+                one.string("kind").unwrap_or(""),
+                cut(one.string("text").unwrap_or(""), LESSON_MOST)
             )
         })
         .collect();
     let draft_lines: Vec<String> = draft
         .iter()
         .map(|one| {
-            let what = if text(one, "type") == Some("lesson") {
-                text(one, "text")
+            let what = if one.string("type") == Some("lesson") {
+                one.string("text")
             } else {
-                text(one, "note")
+                one.string("note")
             };
             let asked = match one.get("question").filter(|question| !question.is_null()) {
                 Some(question) => format!(
                     " — asked {}: \"{}\"; the person's next message: {}",
                     day(at_of(question)),
-                    cut(text(question, "text").unwrap_or(""), 300),
-                    text(question, "answer").map_or("none yet".to_owned(), |answer| format!(
-                        "\"{}\"",
-                        cut(answer, 300)
-                    ))
+                    cut(question.string("text").unwrap_or(""), 300),
+                    question
+                        .string("answer")
+                        .map_or("none yet".to_owned(), |answer| format!(
+                            "\"{}\"",
+                            cut(answer, 300)
+                        ))
                 ),
                 None if one.get("asked") == Some(&Value::Bool(true)) => " — asked".to_owned(),
                 None => " — not asked yet".to_owned(),
             };
             format!(
                 "- {} {}: {} (said: {}){asked}",
-                text(one, "type").unwrap_or(""),
-                text(one, "name").unwrap_or(""),
+                one.string("type").unwrap_or(""),
+                one.string("name").unwrap_or(""),
                 what.unwrap_or(""),
-                text(one, "said").unwrap_or("")
+                one.string("said").unwrap_or("")
             )
         })
         .collect();
@@ -1453,7 +1454,7 @@ pub fn check_prompt(
 
 /// An edit lesson in use: not put away, shadowed or dormant, with words.
 fn active_edit(lesson: &Value) -> bool {
-    text(lesson, "lane") == Some("edit")
+    lesson.string("lane") == Some("edit")
         && lesson.get("archived") != Some(&Value::Bool(true))
         && lesson.get("shadowed") != Some(&Value::Bool(true))
         && lesson.get("dormant") != Some(&Value::Bool(true))
@@ -1466,17 +1467,19 @@ pub fn kept_findings(answer: &Value, lessons: &[&Value]) -> Vec<Value> {
         .items("findings")
         .iter()
         .filter_map(|one| {
-            let status = text(one, "status").filter(|status| STATUSES.contains(status))?;
+            let status = one
+                .string("status")
+                .filter(|status| STATUSES.contains(status))?;
             let instruction = words(one.get("instruction"))?;
             let named = words(one.get("lesson"));
             let lesson = lessons.iter().find(|each| {
                 named
                     .as_deref()
-                    .is_some_and(|named| text(each, "name") == Some(named))
+                    .is_some_and(|named| each.string("name") == Some(named))
             });
             let line = match (lesson, words(one.get("line"))) {
                 (Some(lesson), Some(line))
-                    if crate::teaching::quotes(text(lesson, "text").unwrap_or(""), &line) =>
+                    if crate::teaching::quotes(lesson.string("text").unwrap_or(""), &line) =>
                 {
                     line
                 }
@@ -1486,7 +1489,7 @@ pub fn kept_findings(answer: &Value, lessons: &[&Value]) -> Vec<Value> {
                 "status": status,
                 "instruction": instruction,
                 "said": words(one.get("said")).unwrap_or_default(),
-                "lesson": lesson.and_then(|lesson| text(lesson, "name")).unwrap_or(""),
+                "lesson": lesson.and_then(|lesson| lesson.string("name")).unwrap_or(""),
                 "line": line,
                 "why": words(one.get("why")).unwrap_or_default(),
             }))
@@ -1511,12 +1514,12 @@ pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
     let pieces: Vec<&Value> = taught
         .items("effects")
         .iter()
-        .filter(|one| text(one, "lane") == Some("edit"))
+        .filter(|one| one.string("lane") == Some("edit"))
         .collect();
     let mut out: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for lesson in taught.items("lessons") {
-        let Some(body) = text(lesson, "text").filter(|_| active_edit(lesson)) else {
+        let Some(body) = lesson.string("text").filter(|_| active_edit(lesson)) else {
             continue;
         };
         let mut named: Vec<String> = Vec::new();
@@ -1552,7 +1555,7 @@ pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
         }
         let lower = body.to_lowercase();
         for piece in &pieces {
-            let name = text(piece, "name").unwrap_or("");
+            let name = piece.string("name").unwrap_or("");
             if name.is_empty() {
                 continue;
             }
@@ -1571,11 +1574,11 @@ pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
                 }
             }
         }
-        let lesson_name = text(lesson, "name").unwrap_or("");
+        let lesson_name = lesson.string("name").unwrap_or("");
         for name in named {
             let found: Vec<&&Value> = pieces
                 .iter()
-                .filter(|one| text(one, "name") == Some(name.as_str()))
+                .filter(|one| one.string("name") == Some(name.as_str()))
                 .collect();
             let usable = found.iter().any(|one| {
                 one.get("archived") != Some(&Value::Bool(true))
@@ -1596,7 +1599,7 @@ pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
                 .iter()
                 .any(|one| one.get("archived") == Some(&Value::Bool(true)));
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let changed = lesson.number("changed_ms").unwrap_or(0.0).max(0.0) as u64;
+            let changed = lesson.number_or_zero("changed_ms").max(0.0) as u64;
             out.push(json!({
                 "status": "clashes",
                 "instruction": line,
@@ -1730,9 +1733,10 @@ async fn project_check_route(Target(app, id): Target, request: Request) -> Reply
         .filter(|since| *since > 0.0)
         .map_or(0, |since| since as u64);
     let (project, from, _, entries) = read_chat(&app, &id, true).await?;
-    let project_id = text(&project, "id").unwrap_or(&id).to_owned();
-    let name = text(&project, "name").unwrap_or(&id).to_owned();
-    let Some(channel) = text(&project, "channel")
+    let project_id = project.string("id").unwrap_or(&id).to_owned();
+    let name = project.string("name").unwrap_or(&id).to_owned();
+    let Some(channel) = project
+        .string("channel")
         .filter(|channel| !channel.is_empty())
         .map(str::to_owned)
     else {
@@ -1772,7 +1776,7 @@ async fn project_check_route(Target(app, id): Target, request: Request) -> Reply
     let lessons: Vec<&Value> = taught
         .items("lessons")
         .iter()
-        .filter(|one| text(one, "lane") == Some("edit"))
+        .filter(|one| one.string("lane") == Some("edit"))
         .collect();
     let model: Vec<Value> = kept_findings(&answer, &lessons)
         .into_iter()
@@ -1805,11 +1809,12 @@ async fn channel_check_route(Target(app, channel): Target) -> Reply {
 
 async fn add_lesson_route(Target(app, channel): Target, request: Request) -> Reply {
     let given = loose(request).await;
-    let lesson = text(&given, "text").unwrap_or("").trim().to_owned();
+    let lesson = given.string("text").unwrap_or("").trim().to_owned();
     if lesson.is_empty() {
         return Err(bad("text is required: the lesson"));
     }
-    let explicit = text(&given, "name")
+    let explicit = given
+        .string("name")
         .map(str::trim)
         .filter(|name| !name.is_empty());
     let name = match explicit {
@@ -1819,7 +1824,7 @@ async fn add_lesson_route(Target(app, channel): Target, request: Request) -> Rep
     if explicit.is_none() {
         let taught = taught_to(&app, &channel).await?;
         let taken = taught.items("lessons").iter().any(|one| {
-            text(one, "name") == Some(name.as_str())
+            one.string("name") == Some(name.as_str())
                 && one.get("archived") != Some(&Value::Bool(true))
         });
         if taken {
@@ -1828,14 +1833,16 @@ async fn add_lesson_route(Target(app, channel): Target, request: Request) -> Rep
             )));
         }
     }
-    let reason = text(&given, "reason")
+    let reason = given
+        .string("reason")
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
         .unwrap_or(&lesson)
         .to_owned();
     let mut args = json!({ "skill": name, "text": lesson, "reason": reason });
     if let Some(fields) = args.as_object_mut() {
-        if let Some(note) = text(&given, "note")
+        if let Some(note) = given
+            .string("note")
             .map(str::trim)
             .filter(|note| !note.is_empty())
         {

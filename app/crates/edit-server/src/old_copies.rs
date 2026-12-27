@@ -135,8 +135,8 @@ fn fold_scripts(app: &App) -> usize {
     // Newest first. Even if two originals have the same title, only
     // the newest receives a version, as in the former script store.
     for row in app.script.lists.list(&data) {
-        let id = store::text(&row, "id").to_owned();
-        let title = store::text(&row, "title").to_owned();
+        let id = row.text("id").to_owned();
+        let title = row.text("title").to_owned();
         if !store::id_ok(&id) {
             continue;
         }
@@ -163,7 +163,7 @@ fn fold_scripts(app: &App) -> usize {
         let Ok(copy) = store::read(&dir) else {
             continue;
         };
-        if store::text(&copy, "title") != title || store::text(&copy, "id") != id {
+        if copy.text("title") != title || copy.text("id") != id {
             continue;
         }
         let Some(original) = titles.get(&name) else {
@@ -196,7 +196,7 @@ fn fold_scripts(app: &App) -> usize {
         let Ok(body) = store::read(&target) else {
             continue;
         };
-        if store::text(&body, "title") != name || store::text(&body, "id") != original.as_str() {
+        if body.text("title") != name || body.text("id") != original.as_str() {
             continue;
         }
         let kept = data.join("kept").join(format!("{id}-conflict"));
@@ -207,9 +207,9 @@ fn fold_scripts(app: &App) -> usize {
         let line = format!("A conflicted copy from {}, kept here", day(at));
         // A failed deletion should not create the same version on every restart.
         let saved = versions::list(&target).iter().any(|entry| {
-            store::text(entry, "author") == "kept"
-                && store::text(entry, "summary") == line
-                && versions::read(&target, store::text(entry, "id"))
+            entry.text("author") == "kept"
+                && entry.text("summary") == line
+                && versions::read(&target, entry.text("id"))
                     .is_ok_and(|v| v == versions::snapshot_of(&copy))
         });
         if !saved && !versions::keep_overtaken(&target, &copy, &line) {
@@ -447,16 +447,13 @@ mod tests {
         assert_eq!(fold(&app).await, 0);
         assert!(cloud::being_deleted(&data).contains(copy));
         assert!(!dir(copy).exists());
-        assert_eq!(
-            store::text(&store::read(&dir(orphan)).unwrap(), "title"),
-            "Other"
-        );
+        assert_eq!(store::read(&dir(orphan)).unwrap().text("title"), "Other");
         let versions = versions::list(&dir(original));
         assert_eq!(versions.len(), 1);
         let row = versions.first().unwrap();
-        assert_eq!(store::text(row, "author"), "kept");
-        let body = versions::read(&dir(original), store::text(row, "id")).unwrap();
-        assert_eq!(store::text(&body, "heading"), copy);
+        assert_eq!(row.text("author"), "kept");
+        let body = versions::read(&dir(original), row.text("id")).unwrap();
+        assert_eq!(body.text("heading"), copy);
         assert!(data
             .join("kept")
             .join(format!("{copy}-conflict/script.json"))

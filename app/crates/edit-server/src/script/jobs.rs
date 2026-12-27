@@ -310,7 +310,7 @@ impl Jobs {
                     .unsigned("startedAt")
                     .is_none_or(|at| at > listed.started_ms)
                 || (status.get("running") != Some(&Value::Bool(true))
-                    && store::text(&status, "error") != INTERRUPTED)
+                    && status.text("error") != INTERRUPTED)
             {
                 return;
             }

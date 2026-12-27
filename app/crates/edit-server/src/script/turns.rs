@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::finder::clock;
-use super::tidy::{self, num, part_at, Word};
+use super::tidy::{self, part_at, Word};
 use super::{research, store};
 use crate::ask_claude::{self, Question, OPUS};
 use crate::files::{now_ms, write_atomic};
@@ -100,10 +100,6 @@ fn window_schema() -> Value {
         "spellings": some(20, object(json!({ "heard": text, "written": text }))),
         "named": some(10, object(json!({ "id": text, "name": text }))),
     }))
-}
-
-fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value.items(field)
 }
 
 fn kept_at(
@@ -331,8 +327,8 @@ fn exact_lines(words: &[Word], spans: &[[f64; 2]], voices: &Voices) -> Vec<Line>
 fn place_exact(script: &mut Value, lines: &[Line], start: usize, answer: &Value) {
     let mut known = script.object("speakers").cloned().unwrap_or_default();
     let mut aliases = HashMap::new();
-    for person in list(answer, "newPeople") {
-        let alias = store::text(person, "id");
+    for person in answer.items("newPeople") {
+        let alias = person.text("id");
         if alias.is_empty() || known.contains_key(alias) {
             continue;
         }
@@ -366,7 +362,7 @@ fn place_exact(script: &mut Value, lines: &[Line], start: usize, answer: &Value)
     let Some(words) = script.get_mut("words").and_then(Value::as_array_mut) else {
         return;
     };
-    for given in list(answer, "lines") {
+    for given in answer.items("lines") {
         let Some(line) = given
             .unsigned("n")
             .and_then(|n| usize::try_from(n).ok())
@@ -375,7 +371,7 @@ fn place_exact(script: &mut Value, lines: &[Line], start: usize, answer: &Value)
         else {
             continue;
         };
-        let person = store::text(given, "person");
+        let person = given.text("person");
         let id = aliases.get(person).map_or(person, String::as_str);
         if !known.contains_key(id) {
             continue;
@@ -509,12 +505,12 @@ fn sample(words: &[Word], lines: &[Line]) -> Vec<String> {
 fn recordings(script: &Value) -> Vec<Value> {
     let parts = store::parts(script);
     if parts.len() < 2 {
-        return vec![json!({ "recording": 1, "title": store::text(script, "title") })];
+        return vec![json!({ "recording": 1, "title": script.text("title") })];
     }
-    let labels = list(script, "labels");
+    let labels = script.items("labels");
     let hearing = labels
         .iter()
-        .filter(|label| store::text(label, "role") == "hearing")
+        .filter(|label| label.text("role") == "hearing")
         .count();
     parts
         .iter()
@@ -523,7 +519,7 @@ fn recordings(script: &Value) -> Vec<Value> {
             let brief = labels
                 .get(index)
                 .map(|label| super::plan::describe(label, hearing));
-            json!({ "recording": index + 1, "title": store::text(part, "title"), "brief": brief })
+            json!({ "recording": index + 1, "title": part.text("title"), "brief": brief })
         })
         .collect()
 }
@@ -569,7 +565,7 @@ async fn read(
         return Err("There are no words to give to anyone.".to_owned());
     }
     let recordings = recordings(script);
-    let title = store::text(script, "title").to_owned();
+    let title = script.text("title").to_owned();
     let mut report = Report {
         lines: all.len(),
         ..Report::default()
@@ -600,8 +596,8 @@ async fn read(
     let (cast, was_kept) = ask(app, &kept, cast_schema(), prompt.to_string()).await?;
     report.cached += usize::from(was_kept);
     let mut people: Vec<Person> = Vec::new();
-    for person in list(&cast, "people") {
-        let id = store::text(person, "id").trim();
+    for person in cast.items("people") {
+        let id = person.text("id").trim();
         if id.is_empty() || people.iter().any(|one| one.id == id) {
             continue;
         }
@@ -629,7 +625,7 @@ async fn read(
                 "title": title,
                 "caseNames": names,
                 "recording": recordings.get(group),
-                "cast": list(&cast, "people"),
+                "cast": cast.items("people"),
                 "task": LINES_TASK,
                 "lines": mine.iter().enumerate().map(|(k, line)| shown(&words, line, from + k)).collect::<Vec<_>>(),
             });
@@ -676,8 +672,8 @@ async fn read(
             .filter(|after| after.0 < end)
             .map_or(end, |after| after.0 + (end - after.0) / 2);
         // A person the cast left unnamed, named in these lines as theirs: the first window to name them.
-        for one in list(answer, "named") {
-            let id = store::text(one, "id");
+        for one in answer.items("named") {
+            let id = one.text("id");
             if let Some(person) = people
                 .iter_mut()
                 .find(|person| person.id == id && person.name.is_none())
@@ -687,7 +683,7 @@ async fn read(
         }
         // This window's new people, as the cast's ids.
         let mut renamed: HashMap<String, String> = HashMap::new();
-        for person in list(answer, "newPeople") {
+        for person in answer.items("newPeople") {
             let Some(id) = person.string("id") else {
                 continue;
             };
@@ -697,7 +693,7 @@ async fn read(
             renamed.insert(id.to_owned(), joined);
         }
         let resolve = |given: &Value| {
-            let id = store::text(given, "person");
+            let id = given.text("person");
             renamed.get(id).cloned().or_else(|| {
                 people
                     .iter()
@@ -709,25 +705,24 @@ async fn read(
             let n = usize::try_from(given.unsigned("n")?).ok()?;
             (n >= from && n < to).then_some(n)
         };
-        for given in list(answer, "lines") {
+        for given in answer.items("lines") {
             if let Some(slot) = line_of(given).and_then(|n| person_of.get_mut(n)) {
                 *slot = resolve(given);
             }
         }
-        for given in list(answer, "splits") {
+        for given in answer.items("splits") {
             let Some((n, person)) = line_of(given).zip(resolve(given)) else {
                 continue;
             };
             let Some(line) = all.get(n) else { continue };
             let own = words.get(line.first..=line.last).unwrap_or_default();
-            if let Some((at, slot)) = find(own, store::text(given, "words")).zip(splits.get_mut(n))
-            {
+            if let Some((at, slot)) = find(own, given.text("words")).zip(splits.get_mut(n)) {
                 slot.push((line.first + at, person));
             }
         }
-        for given in list(answer, "spellings") {
-            let heard = store::text(given, "heard").trim().to_lowercase();
-            let written = store::text(given, "written").trim();
+        for given in answer.items("spellings") {
+            let heard = given.text("heard").trim().to_lowercase();
+            let written = given.text("written").trim();
             let one = |word: &str| !word.is_empty() && word.chars().all(name_letter);
             if one(&heard) && one(written) && heard != written.to_lowercase() {
                 spellings.insert(heard, written.to_owned());
@@ -751,7 +746,7 @@ async fn read(
             if let Some((_, person)) = own.iter().rev().find(|(from, _)| *from <= index) {
                 current = Some(person.clone());
             }
-            let respelt = respell(store::text(word, "text"), &spellings);
+            let respelt = respell(word.text("text"), &spellings);
             let fields = store::object(word);
             match &current {
                 Some(id) => {
@@ -788,7 +783,8 @@ async fn read(
         labels.insert(person.id.clone(), json!(label));
     }
     report.people = labels.len();
-    let suspects: Vec<String> = list(&cast, "suspects")
+    let suspects: Vec<String> = cast
+        .items("suspects")
         .iter()
         .map(|one| label(Some(one)))
         .filter(|name| name.chars().count() > 1)
@@ -807,15 +803,10 @@ async fn read(
 /// The case's notes for the turns: the research's articles, briefly.
 fn notes_of(dir: &Path) -> String {
     let found = research::shown(dir);
-    let all: Vec<String> = list(&found, "articles")
+    let all: Vec<String> = found
+        .items("articles")
         .iter()
-        .map(|one| {
-            format!(
-                "{}: {}",
-                store::text(one, "title"),
-                cut(store::text(one, "summary"), 1_500)
-            )
-        })
+        .map(|one| format!("{}: {}", one.text("title"), cut(one.text("summary"), 1_500)))
         .collect();
     all.join("\n\n")
 }
@@ -831,7 +822,8 @@ fn unfinished(report: &Report) -> Option<String> {
 
 /// Sets the script's note on who says each line, in place of any from before.
 fn note(script: &mut Value, said: Option<String>) {
-    let mut notes: Vec<Value> = list(script, "notes")
+    let mut notes: Vec<Value> = script
+        .items("notes")
         .iter()
         .filter(|one| {
             let one = one.as_str().unwrap_or_default();
@@ -861,7 +853,7 @@ pub async fn read_turns(
     script: &mut Value,
     step: &(dyn Fn(usize, usize) + Sync),
 ) {
-    let name = super::cloud::named(store::text(script, "id"), store::text(script, "title"));
+    let name = super::cloud::named(script.text("id"), script.text("title"));
     let held = || {
         let now = now_ms();
         app.agent.limit.until_for(OPUS, now).map(|until| {
@@ -928,8 +920,8 @@ pub async fn read_new(app: &App, dir: &Path, script: &mut Value, prior: usize) {
         .iter()
         .skip(prior)
         .map(|word| {
-            let recording = part_at(store::parts(&saved), num(word, "startMs")) + 1;
-            store::text(word, "speaker")
+            let recording = part_at(store::parts(&saved), word.number_or_zero("startMs")) + 1;
+            word.text("speaker")
                 .split_once(':')
                 .map_or_else(|| recording.to_string(), |(tag, _)| tag.to_owned())
         })
@@ -1005,7 +997,7 @@ pub async fn fix_spills(
         .flatten()
         .filter_map(|(id, name)| Some((id.clone(), name.as_str()?.to_owned())))
         .collect();
-    let title = store::text(script, "title").to_owned();
+    let title = script.text("title").to_owned();
     let kept = dir.join("spills");
     let (words, names, title, kept) = (&words, &names, &title, &kept);
     // At most six of the runs' questions are out at once, whoever asks (crate::turns).
@@ -1084,7 +1076,7 @@ mod tests {
         assert_eq!(
             store::words(&script)
                 .iter()
-                .map(|w| store::text(w, "speaker"))
+                .map(|w| w.text("speaker"))
                 .collect::<Vec<_>>(),
             ["p1", "p4", "p4", "p1"]
         );

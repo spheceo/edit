@@ -23,7 +23,7 @@ use super::audit::{self, Format};
 use super::blocks::{edit_note, note_anchor, stamp as clock};
 use super::jobs::Job;
 use super::plan::{self, intro_range, word_at, CUT_IN_MS};
-use super::tidy::{self, num, part_at, Clip, Word};
+use super::tidy::{self, part_at, Clip, Word};
 use super::turn_tools::{self, TOOLS_NOTE};
 use super::{edits, fixing, ready, store};
 use crate::lanes::{self, Place, Teach};
@@ -80,7 +80,7 @@ pub struct Ask<'a> {
 
 /// A channel's script with the turn's tools keeps lessons with remember; otherwise its one answer carries one.
 pub fn system_prompt(app: &App, script: &Value, tools: bool) -> String {
-    let channel = store::text(script, "channel");
+    let channel = script.text("channel");
     let teach = if tools && !channel.is_empty() {
         Teach::Tools
     } else {
@@ -96,10 +96,10 @@ pub fn system_prompt(app: &App, script: &Value, tools: bool) -> String {
     } else {
         String::new()
     };
-    let style = Some(store::text(script, "style")).filter(|style| !style.is_empty());
+    let style = Some(script.text("style")).filter(|style| !style.is_empty());
     format!(
         "{HEAD}\n{EDGES}\n{REVISE_EDITS}{note}{rule}\nProject title: {}{}",
-        store::text(script, "title"),
+        script.text("title"),
         lanes::section(app, Some(channel), "script", teach, style)
     )
 }
@@ -202,7 +202,8 @@ pub fn opens_split(clips: &[Value], format: &Format) -> bool {
     };
     let later: Vec<&Value> = runs.iter().skip(2).flatten().copied().collect();
     second.iter().all(|clip| {
-        audit::replayed_ms(clip, &later) * 2.0 >= num(clip, "endMs") - num(clip, "startMs")
+        audit::replayed_ms(clip, &later) * 2.0
+            >= clip.number_or_zero("endMs") - clip.number_or_zero("startMs")
     })
 }
 
@@ -252,14 +253,10 @@ fn said(words: &[Word], from: usize, to: usize) -> String {
         .join(" ")
 }
 
-fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value.items(field)
-}
-
 /// " on "its words"", for a note anchored on some.
 fn on_words(note: &Value) -> String {
     note.get("anchor").map_or_else(String::new, |anchor| {
-        format!(" on \"{}\"", store::text(anchor, "quote"))
+        format!(" on \"{}\"", anchor.text("quote"))
     })
 }
 
@@ -277,7 +274,7 @@ pub fn current(script: &Value, format: &Format, shown: Words) -> String {
     };
     let length: f64 = clips
         .iter()
-        .map(|clip| num(clip, "endMs") - num(clip, "startMs"))
+        .map(|clip| clip.number_or_zero("endMs") - clip.number_or_zero("startMs"))
         .sum();
     let mut lines = vec![format!(
         "CURRENT SCRIPT (the timeline in order; {} long, {} cut-ins, {} Letter pages)",
@@ -288,11 +285,11 @@ pub fn current(script: &Value, format: &Format, shown: Words) -> String {
     let mut cue = 0;
     for (index, clip) in clips.iter().enumerate() {
         let label = format!("i{}", index + 1);
-        let notes = list(clip, "notes");
+        let notes = clip.items("notes");
         if store::is_cut_in(clip) {
             let purpose = purpose_label(roles.get(cue));
             cue += 1;
-            let narration = match store::text(clip, "narration").trim() {
+            let narration = match clip.text("narration").trim() {
                 "" => "(nothing written)".to_owned(),
                 narration => format!("\"{narration}\""),
             };
@@ -302,24 +299,25 @@ pub fn current(script: &Value, format: &Format, shown: Words) -> String {
                     "   note {}, the producer's comment{}: {}",
                     at + 1,
                     on_words(note),
-                    store::text(note, "text")
+                    note.text("text")
                 ));
             }
-            let proposal = list(script, "proposals")
+            let proposal = script
+                .items("proposals")
                 .iter()
-                .find(|one| store::text(one, "cutIn") == store::text(clip, "id"));
+                .find(|one| one.text("cutIn") == clip.text("id"));
             if let Some(proposal) = proposal {
                 lines.push(format!(
                     "   pending proposal: \"{}\"",
-                    store::text(proposal, "after")
+                    proposal.text("after")
                 ));
-                for (at, note) in list(proposal, "notes").iter().enumerate() {
-                    lines.push(format!("   note {}, waiting with the proposal (on the cut-in once it's accepted){}: {}", notes.len() + at + 1, on_words(note), store::text(note, "text")));
+                for (at, note) in proposal.items("notes").iter().enumerate() {
+                    lines.push(format!("   note {}, waiting with the proposal (on the cut-in once it's accepted){}: {}", notes.len() + at + 1, on_words(note), note.text("text")));
                 }
             }
             continue;
         }
-        let (start, end) = (num(clip, "startMs"), num(clip, "endMs"));
+        let (start, end) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
         let recording = if parts.len() > 1 {
             let at = part_at(parts, start);
             if parts
@@ -362,13 +360,10 @@ pub fn current(script: &Value, format: &Format, shown: Words) -> String {
                 "   note {}, the producer's comment for the editor{}: \"{}\"",
                 at + 1,
                 on_words(note),
-                store::text(note, "text").trim()
+                note.text("text").trim()
             ));
         }
-        for issue in issues
-            .iter()
-            .filter(|issue| issue.id == store::text(clip, "id"))
-        {
+        for issue in issues.iter().filter(|issue| issue.id == clip.text("id")) {
             lines.push(format!(
                 "   edge review: {} {}",
                 if issue.end { "end" } else { "start" },
@@ -380,7 +375,8 @@ pub fn current(script: &Value, format: &Format, shown: Words) -> String {
 }
 
 fn selected(focus: &Value) -> Vec<&str> {
-    list(focus, "selected")
+    focus
+        .items("selected")
         .iter()
         .filter_map(Value::as_str)
         .collect()
@@ -397,13 +393,14 @@ pub fn seen(script: &Value, focus: &Value) -> String {
     if let Some(playhead) = focus.number("playheadMs") {
         let mut cursor = 0.0;
         for (index, clip) in clips.iter().enumerate() {
-            let length = num(clip, "endMs") - num(clip, "startMs");
+            let length = clip.number_or_zero("endMs") - clip.number_or_zero("startMs");
             if playhead < cursor + length || index + 1 == clips.len() {
                 let name = format!("i{}", index + 1);
                 lines.push(if store::is_cut_in(clip) {
                     format!("Playhead: on {name} (a cut-in).")
                 } else {
-                    let at = num(clip, "startMs") + (playhead - cursor).max(0.0).min(length);
+                    let at =
+                        clip.number_or_zero("startMs") + (playhead - cursor).max(0.0).min(length);
                     format!("Playhead: in {name} at footage [{}].", clock(at))
                 });
                 break;
@@ -413,7 +410,7 @@ pub fn seen(script: &Value, focus: &Value) -> String {
     }
     let picked: Vec<String> = selected(focus)
         .into_iter()
-        .filter_map(|id| clips.iter().position(|clip| store::text(clip, "id") == id))
+        .filter_map(|id| clips.iter().position(|clip| clip.text("id") == id))
         .map(|at| format!("i{}", at + 1))
         .collect();
     if !picked.is_empty() {
@@ -423,7 +420,7 @@ pub fn seen(script: &Value, focus: &Value) -> String {
             format!("Selected in the timeline: {}.", picked.join(", "))
         });
     }
-    if let [from, to] = list(focus, "picked") {
+    if let [from, to] = focus.items("picked") {
         let (from, to) = (from.as_f64().unwrap_or(0.0), to.as_f64().unwrap_or(0.0));
         let words = tidy::words_of(script);
         let within = |word: &Word| word.start >= from && word.end <= to;
@@ -448,18 +445,14 @@ fn uuid() -> String {
     crate::transcribe::uuid()
 }
 
-fn given<'a>(edit: &'a Value, key: &str) -> Option<&'a str> {
-    edit.string(key)
-}
-
 /// A footage time an edit gives; a blank one (a model filling every field) is none.
 fn time<'a>(edit: &'a Value, key: &str) -> Option<&'a str> {
-    given(edit, key).filter(|text| !text.trim().is_empty())
+    edit.string(key).filter(|text| !text.trim().is_empty())
 }
 
 /// The narration an edit gives, as it will be read aloud.
 fn narration(edit: &Value) -> Result<String, String> {
-    let text = given(edit, "narration").unwrap_or_default().trim();
+    let text = edit.string("narration").unwrap_or_default().trim();
     if text.is_empty() {
         return Err("Give the paragraph's narration.".to_owned());
     }
@@ -511,15 +504,11 @@ fn narration_of(clip: &Clip) -> &str {
 impl<'a> Work<'a> {
     fn new(script: &Value, peaks: &'a [f32], pointed: &[&str]) -> Self {
         let clips = tidy::clips_of(store::clips(script));
-        let pending = list(script, "proposals")
+        let pending = script
+            .items("proposals")
             .iter()
-            .filter(|one| !list(one, "notes").is_empty())
-            .map(|one| {
-                (
-                    store::text(one, "cutIn").to_owned(),
-                    list(one, "notes").to_vec(),
-                )
-            })
+            .filter(|one| !one.items("notes").is_empty())
+            .map(|one| (one.text("cutIn").to_owned(), one.items("notes").to_vec()))
             .collect();
         Self {
             script: script.clone(),
@@ -552,7 +541,7 @@ impl<'a> Work<'a> {
 
     /// The item an edit names, as it is now.
     fn item(&self, edit: &Value) -> Result<(usize, Clip), String> {
-        let name = given(edit, "id").unwrap_or_default();
+        let name = edit.string("id").unwrap_or_default();
         let at = self.at(name)?;
         let clip = self.clips.get(at).cloned();
         Ok((
@@ -568,14 +557,14 @@ impl<'a> Work<'a> {
     }
 
     fn word(&self, edit: &Value, key: &str) -> Result<(usize, Word), String> {
-        let id = given(edit, key);
+        let id = edit.string(key);
         word_at(self.words.len(), id)
             .and_then(|at| Some((at, self.words.get(at)?.clone())))
             .ok_or_else(|| format!("{} is not a transcript word ID.", id.unwrap_or("(missing)")))
     }
 
     fn duration(&self) -> f64 {
-        num(&self.script, "durationMs")
+        self.script.number_or_zero("durationMs")
     }
 
     /// A footage moment as CURRENT SCRIPT shows them ("0:29", "1:02:03", "29.5"), in ms, inside the footage.
@@ -612,7 +601,7 @@ impl<'a> Work<'a> {
 
     /// Where an `afterId` puts a new item: after it, first for "start", last when absent.
     fn place(&self, edit: &Value) -> Result<usize, String> {
-        match given(edit, "afterId").unwrap_or_default().trim() {
+        match edit.string("afterId").unwrap_or_default().trim() {
             "" | "end" => Ok(self.clips.len()),
             "start" => Ok(0),
             name => Ok(self.at(name)? + 1),
@@ -634,10 +623,12 @@ impl<'a> Work<'a> {
             .iter()
             .find(|(id, _)| id == clip.id())
             .map(|(_, text)| text.as_str());
-        let proposed = list(&self.script, "proposals")
+        let proposed = self
+            .script
+            .items("proposals")
             .iter()
-            .find(|one| store::text(one, "cutIn") == clip.id())
-            .map(|one| store::text(one, "after"));
+            .find(|one| one.text("cutIn") == clip.id())
+            .map(|one| one.text("after"));
         let reading = |text: &str| self.anchored(clip, Some(text), on, None);
         written
             .and_then(reading)
@@ -672,7 +663,7 @@ impl<'a> Work<'a> {
         if clip.cut_in {
             return Err("Only a footage clip can be trimmed.".to_owned());
         }
-        let start_edge = match given(edit, "edge") {
+        let start_edge = match edit.string("edge") {
             Some("in") => true,
             Some("out") => false,
             _ => return Err("Say which edge to trim: in or out.".to_owned()),
@@ -776,7 +767,7 @@ impl<'a> Work<'a> {
 
     /// The items an edit's `ids` name, by their own ids.
     fn named(&self, edit: &Value, what: &str) -> Result<HashSet<String>, String> {
-        let names: Vec<&str> = list(edit, "ids").iter().filter_map(Value::as_str).collect();
+        let names: Vec<&str> = edit.items("ids").iter().filter_map(Value::as_str).collect();
         if names.is_empty() {
             return Err(format!("Name the items to {what}."));
         }
@@ -791,9 +782,9 @@ impl<'a> Work<'a> {
 
     fn shift(&mut self, edit: &Value) -> Result<(), String> {
         let moving = self.named(edit, "move")?;
-        let after = given(edit, "afterId");
+        let after = edit.string("afterId");
         let target = after
-            .or_else(|| given(edit, "beforeId"))
+            .or_else(|| edit.string("beforeId"))
             .ok_or("Say where to move them: afterId or beforeId.")?;
         let at = self.at(target)?;
         let target = self.clips.get(at).map_or("", Clip::id).to_owned();
@@ -823,7 +814,7 @@ impl<'a> Work<'a> {
             words: &self.words,
             peaks: self.peaks,
             parts: store::parts(&self.script),
-            duration: num(&self.script, "durationMs"),
+            duration: self.script.number_or_zero("durationMs"),
             compilation: self.format.compilation,
             relaxed: self.format.kind == "courtroom",
         };
@@ -854,7 +845,7 @@ impl<'a> Work<'a> {
 
     fn correct(&mut self, edit: &Value) -> Result<(), String> {
         let (at, word) = self.word(edit, "wordId")?;
-        let spelled = given(edit, "text").unwrap_or_default().trim();
+        let spelled = edit.string("text").unwrap_or_default().trim();
         if spelled.is_empty()
             || spelled.chars().count() > 200
             || spelled.chars().any(char::is_whitespace)
@@ -899,7 +890,7 @@ impl<'a> Work<'a> {
     }
 
     fn apply(&mut self, edit: &Value) -> Result<(), String> {
-        match given(edit, "op").unwrap_or_default() {
+        match edit.string("op").unwrap_or_default() {
             "trim" => self.trim(edit)?,
             "remove_words" => {
                 let (a, first) = self.word(edit, "firstWordId")?;
@@ -961,8 +952,8 @@ impl<'a> Work<'a> {
             }
             "note" => {
                 let (index, mut clip) = self.item(edit)?;
-                let body = edit_note(given(edit, "text").unwrap_or_default())?;
-                let on = given(edit, "on").unwrap_or_default().trim();
+                let body = edit_note(edit.string("text").unwrap_or_default())?;
+                let on = edit.string("on").unwrap_or_default().trim();
                 let id = uuid();
                 let mut note = json!({ "id": id, "text": body, "at": crate::files::now_ms() });
                 if !on.is_empty() {
@@ -1038,7 +1029,7 @@ impl<'a> Work<'a> {
         let mut clips = std::mem::take(&mut self.clips);
         let quote = |note: &Value| {
             note.get("anchor")
-                .map(|anchor| store::text(anchor, "quote").to_owned())
+                .map(|anchor| anchor.text("quote").to_owned())
         };
         let moved = |clip: &Clip, narration: Option<&str>, note: &Value| -> Option<Value> {
             let near = note
@@ -1050,9 +1041,9 @@ impl<'a> Work<'a> {
             store::object(&mut note).insert("anchor".to_owned(), anchor);
             Some(note)
         };
-        let added = |note: &Value| self.added_notes.contains(store::text(note, "id"));
+        let added = |note: &Value| self.added_notes.contains(note.text("id"));
         let unplaced = |clip: &Clip, note: &Value| {
-            format!("The note \"{}\" is on \"{}\", which {}'s narration doesn't have as these edits leave it: put it on words the narration keeps.", store::text(note, "text"), quote(note).unwrap_or_default(), self.names.get(clip.id()).map_or("its cut-in", String::as_str))
+            format!("The note \"{}\" is on \"{}\", which {}'s narration doesn't have as these edits leave it: put it on words the narration keeps.", note.text("text"), quote(note).unwrap_or_default(), self.names.get(clip.id()).map_or("its cut-in", String::as_str))
         };
         // Those of `notes` whose words `narration` has, each on them; one just added that it hasn't is refused.
         let keeping = |clip: &Clip, narration: Option<&str>, notes: Vec<Value>| {
@@ -1069,8 +1060,8 @@ impl<'a> Work<'a> {
         for clip in clips.iter_mut().filter(|clip| clip.cut_in) {
             let after = proposals
                 .iter()
-                .find(|one| store::text(one, "cutIn") == clip.id())
-                .map(|one| store::text(one, "after"));
+                .find(|one| one.text("cutIn") == clip.id())
+                .map(|one| one.text("after"));
             let mut kept = Vec::new();
             let notes = notes_in(clip);
             let had = !notes.is_empty();
@@ -1091,11 +1082,11 @@ impl<'a> Work<'a> {
         }
         // A proposal these edits leave stale (a direct write): its notes on words the cut-in has now come onto it.
         for proposal in &proposals {
-            let id = store::text(proposal, "cutIn");
+            let id = proposal.text("cutIn");
             let Some(clip) = clips.iter_mut().find(|clip| clip.id() == id) else {
                 continue;
             };
-            if narration_of(clip).trim() == store::text(proposal, "before").trim() {
+            if narration_of(clip).trim() == proposal.text("before").trim() {
                 continue;
             }
             let come = keeping(clip, None, waiting.remove(id).unwrap_or_default())?;
@@ -1107,8 +1098,8 @@ impl<'a> Work<'a> {
         }
         let mut out = Vec::new();
         for mut proposal in proposals {
-            let id = store::text(&proposal, "cutIn").to_owned();
-            let after = store::text(&proposal, "after").to_owned();
+            let id = proposal.text("cutIn").to_owned();
+            let after = proposal.text("after").to_owned();
             let notes = match clips.iter().find(|clip| clip.id() == id) {
                 Some(clip) => keeping(clip, Some(&after), waiting.remove(&id).unwrap_or_default())?,
                 None => Vec::new(),
@@ -1163,7 +1154,7 @@ pub fn apply(
             format!(
                 "Edit {} ({}): {error}",
                 index + 1,
-                given(edit, "op").unwrap_or("?")
+                edit.string("op").unwrap_or("?")
             )
         })?;
     }
@@ -1179,7 +1170,7 @@ pub fn apply(
         }
     }
     // One on an empty or new cut-in is written straight in; one that changes narration saved before this turn waits.
-    let mut proposals = list(script, "proposals").to_vec();
+    let mut proposals = script.items("proposals").to_vec();
     for (id, text) in work.writes.clone() {
         let Some(clip) = work.clips.iter_mut().find(|clip| clip.id() == id) else {
             continue;
@@ -1191,7 +1182,7 @@ pub fn apply(
         if saved.is_empty() || direct {
             clip.body.insert("narration".to_owned(), json!(text));
         } else if saved != text {
-            proposals.retain(|one| store::text(one, "cutIn") != id);
+            proposals.retain(|one| one.text("cutIn") != id);
             proposals.push(json!({ "id": uuid(), "cutIn": id, "before": saved, "after": text, "at": crate::files::now_ms() }));
         }
     }
@@ -1224,9 +1215,9 @@ fn keeps_length(script: &Value, format: &Format, done: &Applied) -> Result<(), S
     let [least, most] = plan::COMPILATION_PAGES;
     let mut clips = done.clips.clone();
     for proposal in &done.proposals {
-        let id = store::text(proposal, "cutIn");
-        if let Some(clip) = clips.iter_mut().find(|clip| store::text(clip, "id") == id) {
-            let after = json!(store::text(proposal, "after"));
+        let id = proposal.text("cutIn");
+        if let Some(clip) = clips.iter_mut().find(|clip| clip.text("id") == id) {
+            let after = json!(proposal.text("after"));
             store::object(clip).insert("narration".to_owned(), after);
         }
     }
@@ -1261,7 +1252,7 @@ pub async fn revise(
         return Err("Keep the request under 12,000 characters.".to_owned());
     }
     let format = audit::format_of(script);
-    if !store::text(script, "channel").is_empty() {
+    if !script.text("channel").is_empty() {
         lanes::refresh(app).await;
     }
     let system = system_prompt(app, script, ask.tools.is_some());
@@ -1345,7 +1336,7 @@ fn carried_out(
     ask: &Ask<'_>,
     plan: &Value,
 ) -> Result<Revised, String> {
-    let answer = plan::clip_text(store::text(plan, "answer"), 4_000);
+    let answer = plan::clip_text(plan.text("answer"), 4_000);
     let or = |fallback: &str| {
         if answer.is_empty() {
             fallback.to_owned()
@@ -1359,7 +1350,7 @@ fn carried_out(
         return Ok(Revised {
             clips: store::clips(script).to_vec(),
             corrections: corrections_of(script),
-            proposals: list(script, "proposals").to_vec(),
+            proposals: script.items("proposals").to_vec(),
             answer: or("Start the script over? Confirm it below."),
             cost: 0.0,
             start_over: true,
@@ -1377,7 +1368,7 @@ fn carried_out(
     let direct = ask.direct || ask.tools.is_some_and(|(_, session)| session.pulled_any());
     let done = apply(
         script,
-        list(plan, "edits"),
+        plan.items("edits"),
         ask.peaks,
         direct,
         scope.as_ref(),
@@ -1420,9 +1411,9 @@ pub async fn keep_lesson(app: &Arc<App>, script: &Value, lesson: Option<&Value>)
     let Some(lesson) = lesson else {
         return String::new();
     };
-    let title = store::text(script, "title");
-    let channel = store::text(script, "channel");
-    let Some(place) = Place::of(Some(channel), "script", store::text(script, "id")) else {
+    let title = script.text("title");
+    let channel = script.text("channel");
+    let Some(place) = Place::of(Some(channel), "script", script.text("id")) else {
         // A script without a channel has nowhere to keep a lesson, and the reply says so.
         diag::info!(
             "script",
@@ -1431,8 +1422,8 @@ pub async fn keep_lesson(app: &Arc<App>, script: &Value, lesson: Option<&Value>)
         return "\n\nThis script isn't a channel's, so nothing is kept from it for later scripts."
             .to_owned();
     };
-    let words = store::text(lesson, "lesson").trim();
-    let named = match store::text(lesson, "name").trim() {
+    let words = lesson.text("lesson").trim();
+    let named = match lesson.text("name").trim() {
         "" => words
             .split_whitespace()
             .take(5)
@@ -1440,12 +1431,12 @@ pub async fn keep_lesson(app: &Arc<App>, script: &Value, lesson: Option<&Value>)
             .join(" "),
         name => name.to_owned(),
     };
-    let quote = match store::text(lesson, "quote").trim() {
+    let quote = match lesson.text("quote").trim() {
         "" => "said in a revision",
         quote => quote,
     };
     let mut args = json!({ "skill": slug(&named), "text": words, "reason": quote });
-    if store::text(lesson, "for") == "channel" {
+    if lesson.text("for") == "channel" {
         store::object(&mut args).insert("for".to_owned(), json!("channel"));
     }
     match lanes::remember(app, &place, &args).await {

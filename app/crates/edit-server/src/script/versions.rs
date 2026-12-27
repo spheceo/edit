@@ -302,7 +302,7 @@ pub fn carry_kept(dir: &Path, kept: &[Value]) {
     }
     versions.extend(back);
     versions.sort_by(|a, b| {
-        let at = |one: &Value| one.number("at").unwrap_or(0.0);
+        let at = |one: &Value| one.number_or_zero("at");
         at(a).total_cmp(&at(b))
     });
     let _ = write_atomic(

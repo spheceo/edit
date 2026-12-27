@@ -133,12 +133,7 @@ pub fn shared(dir: &Path) -> HashMap<String, String> {
             entries
                 .iter()
                 .filter(|entry| !store::truthy(entry.get("pending")))
-                .filter_map(|entry| {
-                    Some((
-                        entry.string("file")?.to_owned(),
-                        entry.string("key")?.to_owned(),
-                    ))
-                })
+                .filter_map(|entry| Some((entry.owned_string("file")?, entry.owned_string("key")?)))
                 .collect()
         })
         .unwrap_or_default()
@@ -179,9 +174,9 @@ fn weigh(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<Weighe
         Some(row) => row,
         None => store::read(&dir).map_err(|error| error.message)?,
     };
-    let updated = row.number("updatedAt").unwrap_or(0.0) as u64;
+    let updated = row.number_or_zero("updatedAt") as u64;
     let mut out = Weighed {
-        title: store::text(&row, "title").to_owned(),
+        title: row.text("title").to_owned(),
         updated,
         in_edit: shared(&dir),
         ..Weighed::default()
@@ -211,7 +206,7 @@ fn weigh(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<Weighe
         Some(IN_USE.to_owned())
     } else if archive::archived(data, id) {
         Some("archived: its footage is the archive's to move".to_owned())
-    } else if store::text(&row, "status") != "ready" {
+    } else if row.text("status") != "ready" {
         Some("not imported yet: kept until it is (edit script retry tries again, edit script delete lets it go)".to_owned())
     } else if now.saturating_sub(updated) < idle {
         Some(recent.to_owned())
@@ -414,7 +409,7 @@ pub fn clean(
             let changed = one["changed"].as_u64().unwrap_or(0);
             let let_go = one["done"] == true
                 || older_than_ms.is_some_and(|ms| now.saturating_sub(changed) >= ms);
-            (!let_go, changed, store::text(one, "id").to_owned())
+            (!let_go, changed, one.text("id").to_owned())
         })
         .collect();
     order.sort();
@@ -489,7 +484,7 @@ async fn from_drive(
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
     let one = listed.array("recordings")?.get(index)?;
-    let drive_id = store::text(one, "id").to_owned();
+    let drive_id = one.text("id").to_owned();
     if drive_id.is_empty() {
         return None;
     }
@@ -575,7 +570,7 @@ pub(crate) async fn remake_preview(app: &Arc<App>, data: &Path, id: &str) -> Res
     if proxy.is_file() {
         return Ok(());
     }
-    let original = in_folder(&dir, id, store::text(&script, "originalPath"))
+    let original = in_folder(&dir, id, script.text("originalPath"))
         .and_then(|name| cloud::inside(&dir, &name))
         .filter(|p| {
             p.is_file()
@@ -600,7 +595,7 @@ pub(crate) async fn remake_preview(app: &Arc<App>, data: &Path, id: &str) -> Res
         let got = media::streams(&partial).await?;
         if !got.video || differs(got.duration_ms, duration) {
             return Err(not_the_same(
-                store::text(&script, "title"),
+                script.text("title"),
                 got.duration_ms,
                 duration,
             ));
@@ -631,11 +626,11 @@ pub async fn recordings(
         crate::blocking(move || (store::read(&dir), archive::away(&dir))).await?
     };
     let script = script.map_err(|error| error.message)?;
-    let title = store::text(&script, "title").to_owned();
+    let title = script.text("title").to_owned();
     let mut missing = Vec::new();
     // The recording itself, as the import kept it (its path as the Mac that imported it wrote it).
-    let original = in_folder(&dir, id, store::text(&script, "originalPath"))
-        .filter(|name| name != "proxy.mp4");
+    let original =
+        in_folder(&dir, id, script.text("originalPath")).filter(|name| name != "proxy.mp4");
     // With it a joined case's recordings, and any other footage the cloud names, or did before an archive took it.
     let mut wanted: Vec<String> = app
         .script
@@ -882,7 +877,7 @@ pub async fn come_back(
     diag::info!(
         "script",
         "{}: the preview made again, {} of its {count} recording{} fetched and {} black",
-        cloud::named(id, store::text(&script, "title")),
+        cloud::named(id, script.text("title")),
         came.len(),
         if count == 1 { "" } else { "s" },
         gone.len()
@@ -913,7 +908,7 @@ async fn planned(
 
 /// The recording of a script made of one, on this Mac: a file its person imported, or the import's own copy.
 fn own_recording(dir: &Path, id: &str, script: &Value) -> Option<PathBuf> {
-    let written = store::text(script, "originalPath");
+    let written = script.text("originalPath");
     [
         in_folder(dir, id, written).map(|name| dir.join(name)),
         Some(PathBuf::from(written)).filter(|path| path.is_absolute()),
@@ -1055,13 +1050,13 @@ fn take_links(script: &mut Value, given: &[(String, String)]) {
         return;
     }
     let whole = store::parts(script).is_empty();
-    if whole && store::text(script, "sourceKind") == "youtube" {
+    if whole && script.text("sourceKind") == "youtube" {
         if let Some((_, url)) = given.iter().find(|(slot, _)| slot == "0") {
             store::object(script).insert("sourceUrl".to_owned(), serde_json::json!(url));
         }
         return;
     }
-    let title = store::text(script, "title").to_owned();
+    let title = script.text("title").to_owned();
     let duration = script
         .get("durationMs")
         .cloned()
@@ -1076,7 +1071,7 @@ fn take_links(script: &mut Value, given: &[(String, String)]) {
     };
     let mut took = false;
     for part in &mut parts {
-        let start = part.number("startMs").unwrap_or(0.0);
+        let start = part.number_or_zero("startMs");
         let Some((_, url)) = given.iter().find(|(slot, _)| *slot == archive::slot(start)) else {
             continue;
         };
@@ -1217,7 +1212,7 @@ fn left_out(kept: Option<&Value>, script: &Value) -> HashSet<String> {
             .iter()
             .map(|one| match one {
                 Value::String(id) => id.clone(),
-                _ => store::text(one, "id").to_owned(),
+                _ => one.text("id").to_owned(),
             })
             .filter(|id| !id.is_empty()),
     );
@@ -1243,13 +1238,13 @@ pub fn stretches(script: &Value, dir: &Path) -> Result<Vec<Stretch>, String> {
 
 /// `stretches`, each told on its own, whether or not it can be fetched again.
 fn plans_of(script: &Value, dir: &Path) -> Vec<Plan> {
-    let kind = store::text(script, "sourceKind");
+    let kind = script.text("sourceKind");
     let manifest = read_json(&dir.join("drive").join("manifest.json"));
     let videos = read_json(&dir.join("compilation").join("videos.json"));
     // The script's own recording, when a part names none (the first, before reused cases were added): its one video.
     let own = || -> Option<String> {
         match kind {
-            "youtube" => Some(store::text(script, "sourceUrl").to_owned()),
+            "youtube" => Some(script.text("sourceUrl").to_owned()),
             "compilation" => {
                 let out = left_out(videos.as_ref(), script);
                 let left: Vec<&Value> = listed(videos.as_ref(), "videos")
@@ -1259,7 +1254,7 @@ fn plans_of(script: &Value, dir: &Path) -> Vec<Plan> {
                     .map(|(_, one)| one)
                     .collect();
                 match left.as_slice() {
-                    [one] => Some(store::text(one, "url").to_owned()),
+                    [one] => Some(one.text("url").to_owned()),
                     _ => None,
                 }
             }
@@ -1277,7 +1272,7 @@ fn plans_of(script: &Value, dir: &Path) -> Vec<Plan> {
                 let left: Vec<&Value> = listed(manifest.as_ref(), "recordings")
                     .iter()
                     .filter(|one| {
-                        let id = store::text(one, "id");
+                        let id = one.text("id");
                         !out.contains(id)
                             && chosen.as_ref().is_none_or(|chosen| chosen.contains(id))
                     })
@@ -1285,7 +1280,7 @@ fn plans_of(script: &Value, dir: &Path) -> Vec<Plan> {
                 match left.as_slice() {
                     [one] => Some(format!(
                         "https://drive.google.com/file/d/{}/view",
-                        store::text(one, "id")
+                        one.text("id")
                     )),
                     _ => None,
                 }
@@ -1293,26 +1288,26 @@ fn plans_of(script: &Value, dir: &Path) -> Vec<Plan> {
             _ => None,
         }
     };
-    let title = store::text(script, "title");
+    let title = script.text("title");
     let parts = store::parts(script);
     let found: Vec<(String, Option<String>, f64, f64)> = if parts.is_empty() {
-        let duration = script.number("durationMs").unwrap_or(0.0);
+        let duration = script.number_or_zero("durationMs");
         vec![(title.to_owned(), own(), 0.0, duration)]
     } else {
         parts
             .iter()
             .enumerate()
             .map(|(at, part)| {
-                let named = match store::text(part, "title") {
+                let named = match part.text("title") {
                     "" => title.to_owned(),
                     named => named.to_owned(),
                 };
-                let url = match store::text(part, "url") {
+                let url = match part.text("url") {
                     "" if at == 0 => own(),
                     "" => None,
                     url => Some(url.to_owned()),
                 };
-                let number = |field: &str| part.number(field).unwrap_or(0.0);
+                let number = |field: &str| part.number_or_zero(field);
                 (named, url, number("startMs"), number("durationMs"))
             })
             .collect()
@@ -1365,7 +1360,7 @@ fn origin_of(
     // The copy a compilation's import kept of it (`compilation/NN.mp4`, NN its place in the list).
     let here = listed(videos, "videos")
         .iter()
-        .position(|one| store::text(one, "url").trim() == url)
+        .position(|one| one.text("url").trim() == url)
         .map(|at| format!("compilation/{at:02}.mp4"));
     if folder {
         return Some(Origin::Folder { id: file, here });
@@ -1374,11 +1369,11 @@ fn origin_of(
         if let Some((at, one)) = listed(manifest, "recordings")
             .iter()
             .enumerate()
-            .find(|(_, one)| store::text(one, "id") == file)
+            .find(|(_, one)| one.text("id") == file)
         {
             return Some(Origin::Case(format!(
                 "drive/{at:02}.{}",
-                super::imports::extension(store::text(one, "name"))
+                super::imports::extension(one.text("name"))
             )));
         }
     }
@@ -1405,10 +1400,8 @@ fn kept_copy(dir: &Path, origin: &Origin) -> (Option<PathBuf>, Vec<String>) {
                 .and_then(|value| value.as_array().cloned())
                 .unwrap_or_default()
                 .iter()
-                .filter(|one| {
-                    store::text(one, "source") == source && !store::truthy(one.get("pending"))
-                })
-                .map(|one| store::text(one, "key").to_owned())
+                .filter(|one| one.text("source") == source && !store::truthy(one.get("pending")))
+                .map(|one| one.text("key").to_owned())
                 .filter(|key| !key.is_empty())
                 .collect();
             (
@@ -1426,7 +1419,7 @@ fn kept_copy(dir: &Path, origin: &Origin) -> (Option<PathBuf>, Vec<String>) {
                 .and_then(|value| value.as_array().cloned())
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|one| store::text(one, "source") == source)
+                .filter(|one| one.text("source") == source)
                 .collect();
             let copies = dir.join(".originals").join(format!("youtube-{video}"));
             let here = entries
@@ -1443,7 +1436,7 @@ fn kept_copy(dir: &Path, origin: &Origin) -> (Option<PathBuf>, Vec<String>) {
                 .find(usable);
             let keys = entries
                 .iter()
-                .map(|one| store::text(one, "key").to_owned())
+                .map(|one| one.text("key").to_owned())
                 .filter(|key| !key.is_empty())
                 .collect();
             (here, keys)
@@ -1609,7 +1602,7 @@ async fn rebuild(
     diag::info!(
         "script",
         "{}: the preview made again from {count} recording{}",
-        cloud::named(id, store::text(script, "title")),
+        cloud::named(id, script.text("title")),
         if count == 1 { "" } else { "s" }
     );
     Ok(())
@@ -1662,7 +1655,7 @@ async fn from_link(
     };
     let url = listed(Some(&videos), "videos")
         .get(at)
-        .map(|one| store::text(one, "url").trim().to_owned())
+        .map(|one| one.text("url").trim().to_owned())
         .filter(|url| !url.is_empty())?;
     let origin = match origin_of("compilation", &url, None, Some(&videos))? {
         // The copy it names is this very file, which isn't here.
@@ -1724,8 +1717,8 @@ async fn again_from_link(
 
 /// The YouTube link a script's recording came from.
 fn youtube_link(script: &Value) -> Option<String> {
-    let url = store::text(script, "sourceUrl");
-    (store::text(script, "sourceKind") == "youtube" && sources::video_id(url).is_some())
+    let url = script.text("sourceUrl");
+    (script.text("sourceKind") == "youtube" && sources::video_id(url).is_some())
         .then(|| url.to_owned())
 }
 

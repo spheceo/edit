@@ -167,7 +167,7 @@ impl Word {
 
     fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
-            text: value.string("text")?.to_owned(),
+            text: value.owned_string("text")?,
             start: value.number("start")?,
             end: value.number("end")?,
             speaker: value.owned_string("speaker"),
@@ -215,7 +215,7 @@ impl Transcript {
                         Some(SoundEvent {
                             start: event.number("start")?,
                             end: event.number("end")?,
-                            label: event.string("label")?.to_owned(),
+                            label: event.owned_string("label")?,
                         })
                     })
                     .collect()
@@ -1414,7 +1414,7 @@ async fn job_hearing(
     let job = match kept {
         Some(job)
             if job.string("tag") == Some(tag.as_str())
-                && now.saturating_sub(job.number("at").unwrap_or(0.0) as u64) < JOB_KEPT_MS =>
+                && now.saturating_sub(job.number_or_zero("at") as u64) < JOB_KEPT_MS =>
         {
             diag::info!(
                 "media",

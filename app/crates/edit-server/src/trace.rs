@@ -496,7 +496,7 @@ impl Span {
     pub fn add(&self, name: &str, by: f64) -> &Self {
         let mut state = self.0.state.lock();
         let attrs = state.attrs.get_or_insert_with(Map::new);
-        let was = attrs.number(name).unwrap_or(0.0);
+        let was = attrs.number_or_zero(name);
         let now = was + by;
         attrs.insert(
             name.to_owned(),

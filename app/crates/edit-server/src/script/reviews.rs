@@ -173,24 +173,22 @@ fn overall(steps: &[Value]) -> (Value, Value) {
     let counts = |one: &Value| one.get("total").is_some() && one.get("skipped").is_none();
     let moves = steps
         .iter()
-        .any(|one| matches!(store::text(one, "kind"), "footage" | "fetch") && counts(one));
+        .any(|one| matches!(one.text("kind"), "footage" | "fetch") && counts(one));
     if !moves {
         return (Value::Null, Value::Null);
     }
-    let num = |one: &Value, field: &str| one.number(field).unwrap_or(0.0);
+    let num = |one: &Value, field: &str| one.number_or_zero(field);
     let counted: Vec<&Value> = steps.iter().filter(|one| counts(one)).collect();
     let total: f64 = counted.iter().map(|one| num(one, "total")).sum();
     let done: f64 = counted
         .iter()
-        .map(|one| match store::text(one, "state") {
+        .map(|one| match one.text("state") {
             "done" => num(one, "total"),
             "current" => num(one, "done"),
             _ => 0.0,
         })
         .sum();
-    let current = steps
-        .iter()
-        .position(|one| store::text(one, "state") == "current");
+    let current = steps.iter().position(|one| one.text("state") == "current");
     let after = current.map_or(0, |at| {
         steps.iter().skip(at + 1).filter(|one| counts(one)).count()
     });
@@ -223,7 +221,7 @@ impl Reviews {
         }
         let failed = self.failed.lock().get(id).cloned();
         if let Some(failed) = &failed {
-            if store::text(failed, "why") == "refused" {
+            if failed.text("why") == "refused" {
                 let data = self.waiting_preview.lock().get(id).cloned();
                 let up = data.is_some_and(|data| {
                     sync.file_key(&data, id, "proxy.mp4")
@@ -530,12 +528,9 @@ fn selected(known: &Map<String, Value>, id: &str) -> Vec<Value> {
         .into_iter()
         .flat_map(|notes| notes.values())
         .filter(|note| {
-            note.string("scriptId").or_else(|| {
-                known
-                    .get("links")?
-                    .get(store::text(note, "reviewId"))?
-                    .as_str()
-            }) == Some(id)
+            note.string("scriptId")
+                .or_else(|| known.get("links")?.get(note.text("reviewId"))?.as_str())
+                == Some(id)
         })
         .cloned()
         .collect();
@@ -654,7 +649,7 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
             .collect();
         let gone: Vec<String> = field(known, "notes")
             .iter()
-            .filter(|(_, note)| !alive.contains(store::text(note, "reviewId")))
+            .filter(|(_, note)| !alive.contains(note.text("reviewId")))
             .map(|(id, _)| id.clone())
             .collect();
         for id in &gone {
@@ -680,8 +675,7 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
         return Ok(moved);
     }
     let scan = notes.iter().any(|one| {
-        one.get("scriptId").is_none_or(Value::is_null)
-            && links.get(store::text(one, "reviewId")).is_none()
+        one.get("scriptId").is_none_or(Value::is_null) && links.get(one.text("reviewId")).is_none()
     });
     let scanned = if scan { scan_links(data) } else { Map::new() };
     let changed = try_change(data, |known| {
@@ -689,11 +683,11 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
         let links = known.get("links").cloned().unwrap_or_else(|| json!({}));
         let mut changed = false;
         for given in notes {
-            let id = store::text(&given, "id").to_owned();
+            let id = given.text("id").to_owned();
             if given.get("deleted") == Some(&json!(true)) {
                 let all = field(known, "notes");
                 let before = all.len();
-                all.retain(|kept_id, kept| *kept_id != id && store::text(kept, "parentId") != id);
+                all.retain(|kept_id, kept| *kept_id != id && kept.text("parentId") != id);
                 changed |= all.len() != before;
                 field(known, "tried").remove(&id);
                 continue;
@@ -703,7 +697,7 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
                 .get("scriptId")
                 .filter(|one| !one.is_null())
                 .cloned()
-                .or_else(|| links.get(store::text(&one, "reviewId")).cloned())
+                .or_else(|| links.get(one.text("reviewId")).cloned())
                 .unwrap_or(Value::Null);
             let fields = store::object(&mut one);
             fields.insert("scriptId".to_owned(), script);
@@ -777,7 +771,7 @@ pub async fn approve(app: &App, data: &Path, id: &str) -> Result<Value, String> 
     diag::info!(
         "script",
         "{}: v{} approved",
-        cloud::named(id, store::text(&script, "title")),
+        cloud::named(id, script.text("title")),
         found.value_or_null("version")
     );
     let kept = found.clone();
@@ -836,8 +830,8 @@ pub fn shared_anchor(
     revision: i64,
     anchor: &Value,
 ) -> Result<Value, String> {
-    let block = store::text(anchor, "blockId").to_owned();
-    let quote = store::text(anchor, "quote").to_owned();
+    let block = anchor.text("blockId").to_owned();
+    let quote = anchor.text("quote").to_owned();
     let start = anchor.unsigned("start").unwrap_or(0) as usize;
     let end = anchor.unsigned("end").unwrap_or(0) as usize;
     let version = link.signed("version").unwrap_or(0);
@@ -893,8 +887,7 @@ pub async fn add_note(
         .cloned()
         .ok_or("Share the script for review first: notes live on its review page.")?;
     let version = link.signed("version").unwrap_or(1);
-    let mut args =
-        json!({"reviewId": store::text(&link, "reviewId"), "version": version, "text": text});
+    let mut args = json!({"reviewId": link.text("reviewId"), "version": version, "text": text});
     if let Some(anchor) = details.get("anchor").filter(|one| one.is_object()) {
         shared_text_from_cloud(app, &dir, id, version).await;
         let revision = script.signed("revision").unwrap_or(0);
@@ -974,11 +967,11 @@ pub async fn check(
 // ---------------------------------------------------------------- fixing (script/fixing.rs, turn_tools.rs)
 
 pub fn is_open(note: &Value) -> bool {
-    store::text(note, "status") != "done"
+    note.text("status") != "done"
 }
 
 pub fn is_suggestion(note: &Value) -> bool {
-    store::text(note, "intent") == "suggestion" || note.get("replacement").is_some()
+    note.text("intent") == "suggestion" || note.get("replacement").is_some()
 }
 
 pub fn note(data: &Path, id: &str) -> Option<Value> {
@@ -1149,7 +1142,7 @@ pub async fn delete_note(app: &App, data: &Path, note: &str) -> Result<(), Strin
 
 /// What the review page shows: refused when the import isn't done or there's nothing yet.
 fn shareable(script: &Value) -> Result<Vec<Value>, Stopped> {
-    if store::text(script, "status") != "ready" {
+    if script.text("status") != "ready" {
         return Err(Stopped::Refused(
             "Share a script once its import has finished.".to_owned(),
         ));
@@ -1224,7 +1217,7 @@ async fn preview_up(
                 diag::info!(
                     "script",
                     "{}: its preview isn't in the cloud yet ({where_now}); the share waits for it",
-                    cloud::named(id, store::text(script, "title"))
+                    cloud::named(id, script.text("title"))
                 );
             }
             said.clone_from(&where_now);
@@ -1304,12 +1297,7 @@ async fn meta_of(
         let words: Map<String, Value> = found
             .iter()
             .filter(|block| block.array("words").is_some_and(|all| !all.is_empty()))
-            .map(|block| {
-                (
-                    store::text(block, "id").to_owned(),
-                    block.value_or_null("words"),
-                )
-            })
+            .map(|block| (block.text("id").to_owned(), block.value_or_null("words")))
             .collect();
         let key = format!(
             "{SCRIPT_KEYS}reviews/{id}/{}/words.json",
@@ -1349,7 +1337,7 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     let dir = store::script_dir(data, id).map_err(|error| Stopped::Failed(error.message))?;
     let script = store::read(&dir).map_err(|error| Stopped::Failed(error.message))?;
     if let Some(running) = reviews.sharing.lock().get_mut(id) {
-        let title = store::text(&script, "title").trim();
+        let title = script.text("title").trim();
         running.name = Some(if title.is_empty() {
             "Script".to_owned()
         } else {
@@ -1396,7 +1384,7 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     let meta = meta_of(app, data, id, &script, &found, true).await?;
     reviews.halt(id)?;
     reviews.begin(id, "publish");
-    let title = store::text(&script, "title").to_owned();
+    let title = script.text("title").to_owned();
     let value = call(
         app,
         "mutation",
@@ -1611,10 +1599,10 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
     diag::info!(
         "script",
         "{}: made v1 on the same link ({} blocks), removing v{} at {}",
-        cloud::named(id, store::text(&script, "title")),
+        cloud::named(id, script.text("title")),
         found.len(),
         removed.join(", v"),
-        store::text(&link, "url")
+        link.text("url")
     );
     let revision = script.get("revision").cloned().unwrap_or(json!(1));
     let now = app
@@ -1695,18 +1683,17 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
             )
             .map_err(|error| error.message)?;
         let _ = std::fs::remove_file(dir.join(SHARED_TEXT));
-        let review = store::text(&link, "reviewId").to_owned();
+        let review = link.text("reviewId").to_owned();
         change(data, |known| {
             let links = known.get("links").cloned().unwrap_or_else(|| json!({}));
             let gone: Vec<String> = field(known, "notes")
                 .iter()
                 .filter(|(_, kept)| {
-                    store::text(kept, "reviewId") == review
-                        || kept.string("scriptId").or_else(|| {
-                            links
-                                .get(store::text(kept, "reviewId"))
-                                .and_then(Value::as_str)
-                        }) == Some(id)
+                    kept.text("reviewId") == review
+                        || kept
+                            .string("scriptId")
+                            .or_else(|| links.get(kept.text("reviewId")).and_then(Value::as_str))
+                            == Some(id)
                 })
                 .map(|(note, _)| note.clone())
                 .collect();
@@ -1722,8 +1709,8 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
         diag::info!(
             "script",
             "{}: review link deleted ({}; {deleted} files deleted)",
-            cloud::named(id, store::text(&now, "title")),
-            store::text(&link, "url")
+            cloud::named(id, now.text("title")),
+            link.text("url")
         );
         Ok(now)
     }
@@ -1815,7 +1802,7 @@ mod note_tests {
         });
         let fresh = mark_tried(data, "story", &["a".into()]).unwrap();
         let replies = Replies::new(&fresh);
-        let texts: Vec<_> = replies.under("a").map(|r| store::text(r, "text")).collect();
+        let texts: Vec<_> = replies.under("a").map(|r| r.text("text")).collect();
         assert_eq!(texts, ["first", "late"]);
         assert_eq!(load(data).get("attempts"), Some(&json!({"a":1})));
     }

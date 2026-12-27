@@ -86,10 +86,6 @@ fn pct(fraction: f64) -> String {
     format!("{}%", (fraction.clamp(0.0, 1.0) * 100.0).round())
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.string(key)
-}
-
 fn one_space(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -201,7 +197,7 @@ pub fn questions_of(app: &App, project: &Project) -> Vec<Value> {
     let job = app.project_scripts.get(&project.id);
     let state = job
         .as_ref()
-        .and_then(|job| text(job, "state"))
+        .and_then(|job| job.string("state"))
         .unwrap_or("");
     let mut out = Vec::new();
     if state == "waiting" {
@@ -211,13 +207,14 @@ pub fn questions_of(app: &App, project: &Project) -> Vec<Value> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|file| text(file, "state") == Some("failed"))
+            .filter(|file| file.string("state") == Some("failed"))
         {
-            let id = text(file, "file").unwrap_or_default();
-            let name = text(file, "name")
-                .map(str::to_owned)
+            let id = file.string("file").unwrap_or_default();
+            let name = file
+                .owned_string("name")
                 .unwrap_or_else(|| footage_label(project, id));
-            let error = text(file, "error")
+            let error = file
+                .string("error")
                 .filter(|error| !error.is_empty())
                 .map(|error| {
                     format!(
@@ -249,7 +246,7 @@ pub fn questions_of(app: &App, project: &Project) -> Vec<Value> {
     if state == "failed" && !app.project_scripts.working(&project.id) {
         let error = job
             .as_ref()
-            .and_then(|job| text(job, "error"))
+            .and_then(|job| job.string("error"))
             .unwrap_or("it failed");
         out.push(json!({
             "id": "import",
@@ -266,20 +263,20 @@ fn import_of(app: &App, project: &Project) -> Value {
     let Some(job) = app.project_scripts.get(&project.id) else {
         return Value::Null;
     };
-    let state = text(&job, "state").unwrap_or("").to_owned();
+    let state = job.string("state").unwrap_or("").to_owned();
     let files = job.items("files").to_vec();
     let done = files
         .iter()
-        .filter(|file| text(file, "state") == Some("done"))
+        .filter(|file| file.string("state") == Some("done"))
         .count();
     let fetching: Vec<&Value> = files
         .iter()
-        .filter(|file| matches!(text(file, "state"), Some("downloading" | "cutting")))
+        .filter(|file| matches!(file.string("state"), Some("downloading" | "cutting")))
         .collect();
-    let number = |file: &Value, key: &str| file.number(key).unwrap_or(0.0);
+    let number = |file: &Value, key: &str| file.number_or_zero(key);
     let bytes: f64 = fetching.iter().map(|file| number(file, "bytes")).sum();
     let of: f64 = fetching.iter().map(|file| number(file, "total")).sum();
-    let error = text(&job, "error");
+    let error = job.string("error");
     let line = match state.as_str() {
         "done" => "imported".to_owned(),
         "downloading" => format!(
@@ -294,7 +291,7 @@ fn import_of(app: &App, project: &Project) -> Value {
         "waiting"
             if files
                 .iter()
-                .any(|file| text(file, "state") == Some("failed")) =>
+                .any(|file| file.string("state") == Some("failed")) =>
         {
             "waiting for an answer (edit answer)".to_owned()
         }
@@ -313,7 +310,7 @@ async fn holders_now(app: &Arc<App>) -> Holders {
     if listed.get("on") != Some(&Value::Bool(true)) {
         return None;
     }
-    if let Some(error) = text(&listed, "error") {
+    if let Some(error) = listed.string("error") {
         diag::warn!("host", "reading the cloud's locks: {error}");
         return None;
     }
@@ -322,9 +319,9 @@ async fn holders_now(app: &Arc<App>) -> Holders {
         rows.iter()
             .filter_map(|row| {
                 Some((
-                    text(row, "id")?.to_owned(),
+                    row.owned_string("id")?,
                     (
-                        text(row, "holder").map(str::to_owned),
+                        row.owned_string("holder"),
                         row.get("here") == Some(&Value::Bool(true)),
                     ),
                 ))
@@ -372,7 +369,7 @@ fn renders_of(app: &App, id: &str, progress: &[Value]) -> Value {
         .filter(|row| row["what"] == "render")
         .collect();
     let rendering = running.first().map(|now| {
-        let name = text(now, "name").unwrap_or("");
+        let name = now.string("name").unwrap_or("");
         let (drawn, frames) = (
             now.unsigned("done").unwrap_or(0),
             now.unsigned("total").unwrap_or(0),
@@ -382,7 +379,7 @@ fn renders_of(app: &App, id: &str, progress: &[Value]) -> Value {
         } else {
             String::new()
         };
-        let holding = match text(now, "state") {
+        let holding = match now.string("state") {
             Some(why) if why != "drawing" => format!(" ({why})"),
             _ => String::new(),
         };
@@ -487,7 +484,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
     let job = app.project_scripts.get(id);
     let job_state = job
         .as_ref()
-        .and_then(|job| text(job, "state"))
+        .and_then(|job| job.string("state"))
         .unwrap_or("");
     let mut waiting: Vec<String> = Vec::new();
     if job_state == "waiting" {
@@ -498,9 +495,9 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
             .is_some_and(|files| {
                 files
                     .iter()
-                    .any(|file| text(file, "state") == Some("failed"))
+                    .any(|file| file.string("state") == Some("failed"))
             });
-        if let Some(error) = job.as_ref().and_then(|job| text(job, "error")) {
+        if let Some(error) = job.as_ref().and_then(|job| job.string("error")) {
             if !failed && !error.is_empty() {
                 waiting.push(error.to_owned());
             }
@@ -510,16 +507,15 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
         waiting.push(format!("its first message waits for an agent slot: {why}"));
     }
     let exporting = crate::export_steps::export_now(app, id).and_then(|row| {
-        let state = text(&row, "state")?.to_owned();
+        let state = row.owned_string("state")?;
         if state != "queued" && state != "running" {
             return None;
         }
-        let progress = row.number("progress").unwrap_or(0.0);
+        let progress = row.number_or_zero("progress");
         let line = if state == "queued" {
-            text(&row, "waiting").unwrap_or("queued").to_owned()
+            row.string("waiting").unwrap_or("queued").to_owned()
         } else {
-            text(&row, "phase")
-                .map(str::to_owned)
+            row.owned_string("phase")
                 .unwrap_or_else(|| format!("exporting {}", pct(progress)))
         };
         Some(json!({ "state": state, "progress": progress, "line": line }))
@@ -589,7 +585,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
 /// A project's share in a line, while one goes (reviews.rs `view`'s `sharing`).
 async fn share_of(app: &Arc<App>, id: &str) -> Option<String> {
     let view = crate::reviews::view(app, id).await;
-    text(&view, "sharing")
+    view.string("sharing")
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
 }
@@ -608,7 +604,7 @@ async fn state_now(app: &Arc<App>, id: &str, holders: Holders) -> ApiResult<Opti
 pub fn in_flight(state: &Value) -> bool {
     let import = state.get("import").filter(|import| !import.is_null());
     let agent = state.get("agent");
-    import.is_some_and(|import| text(import, "state") != Some("done"))
+    import.is_some_and(|import| import.string("state") != Some("done"))
         || state
             .array("questions")
             .is_some_and(|questions| !questions.is_empty())
@@ -686,7 +682,8 @@ pub async fn in_flight_all(app: &Arc<App>) -> ApiResult<Vec<Value>> {
     }
     out.sort_by_key(|state| {
         std::cmp::Reverse(
-            text(state, "id")
+            state
+                .string("id")
                 .and_then(|id| changed.get(id))
                 .copied()
                 .unwrap_or(0),
@@ -719,7 +716,7 @@ pub async fn answer(app: &Arc<App>, id: &str, question: &str, value: &str) -> Ap
     let wanted = question.trim().to_lowercase();
     let Some(found) = asked
         .iter()
-        .find(|one| text(one, "id") == Some(wanted.as_str()))
+        .find(|one| one.string("id") == Some(wanted.as_str()))
     else {
         return Err(bad(if asked.is_empty() {
             "Nothing is asked of this project now.".to_owned()
@@ -728,7 +725,7 @@ pub async fn answer(app: &Arc<App>, id: &str, question: &str, value: &str) -> Ap
                 "No question {question} here: {}.",
                 asked
                     .iter()
-                    .filter_map(|one| text(one, "id"))
+                    .filter_map(|one| one.string("id"))
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -739,14 +736,14 @@ pub async fn answer(app: &Arc<App>, id: &str, question: &str, value: &str) -> Ap
         .await
         .map_err(|why| ApiError::new(StatusCode::LOCKED, why))?;
     let lower = said.to_lowercase();
-    if text(found, "kind") == Some("import") {
+    if found.string("kind") == Some("import") {
         if !matches!(lower.as_str(), "retry" | "again" | "yes") {
             return Err(bad("Answer retry to start the import again."));
         }
         crate::project_script::start(app, id, false);
         return Ok("the import starts again".to_owned());
     }
-    let file = text(found, "file").unwrap_or_default().to_owned();
+    let file = found.string("file").unwrap_or_default().to_owned();
     if matches!(lower.as_str(), "skip" | "keep" | "black" | "without" | "no") {
         let (worker, project, named) = (Arc::clone(app), id.to_owned(), file.clone());
         blocking(move || crate::project_script::skip_footage(&worker, &project, &named))
@@ -800,21 +797,21 @@ pub fn note_project(app: &App, given: &str) -> ApiResult<Value> {
         .unwrap_or_default();
     let exact: Vec<&&Value> = notes
         .iter()
-        .filter(|note| text(note, "id") == Some(id.as_str()))
+        .filter(|note| note.string("id") == Some(id.as_str()))
         .collect();
     let starting: Vec<&&Value> = if !exact.is_empty() {
         exact
     } else if id.chars().count() >= 6 {
         notes
             .iter()
-            .filter(|note| text(note, "id").is_some_and(|one| one.starts_with(&id)))
+            .filter(|note| note.string("id").is_some_and(|one| one.starts_with(&id)))
             .collect()
     } else {
         Vec::new()
     };
     let mut projects: Vec<&str> = Vec::new();
     for note in &starting {
-        if let Some(project) = text(note, "project") {
+        if let Some(project) = note.string("project") {
             if !projects.contains(&project) {
                 projects.push(project);
             }
@@ -824,7 +821,7 @@ pub fn note_project(app: &App, given: &str) -> ApiResult<Value> {
         [one] => Ok(json!({
             "id": one,
             "note": match starting.as_slice() {
-                [only] => text(only, "id").unwrap_or(&id).to_owned(),
+                [only] => only.string("id").unwrap_or(&id).to_owned(),
                 _ => id,
             },
         })),
@@ -850,7 +847,7 @@ fn script_note_named(app: &App, id: &str) -> ApiResult<Option<(String, String)>>
         [] => Ok(None),
         [one] => Ok(known
             .iter()
-            .find(|(_, note)| text(note, "id") == Some(one.as_str()))
+            .find(|(_, note)| note.string("id") == Some(one.as_str()))
             .and_then(|(script, _)| script.clone())
             .map(|script| (script, one.clone()))),
         many => Err(bad(format!(
@@ -865,7 +862,7 @@ fn named_notes<'a>(notes: impl Iterator<Item = &'a Value>, id: &str) -> Vec<Stri
     let roots: Vec<&str> = notes
         .filter(|note| note.get("parentId").is_none_or(Value::is_null))
         .filter(|note| note.get("deleted") != Some(&Value::Bool(true)))
-        .filter_map(|note| text(note, "id"))
+        .filter_map(|note| note.string("id"))
         .collect();
     if roots.contains(&id) {
         return vec![id.to_owned()];
@@ -899,7 +896,7 @@ pub async fn review_project(app: &Arc<App>, link: &str) -> ApiResult<Value> {
     let state = crate::reviews::read(app);
     if let Some(shared) = state.object("shared") {
         for (id, one) in shared {
-            if text(one, "url").and_then(review_code).as_deref() == Some(code.as_str()) {
+            if one.string("url").and_then(review_code).as_deref() == Some(code.as_str()) {
                 return Ok(json!({ "id": id, "name": name_of(id, id) }));
             }
         }
@@ -907,10 +904,10 @@ pub async fn review_project(app: &Arc<App>, link: &str) -> ApiResult<Value> {
     if app.relay.cloud_enabled() {
         if let Ok(rows) = app.cloud.query("reviews:open", &json!({})).await {
             let found = rows.as_array().into_iter().flatten().find(|row| {
-                text(row, "url").and_then(review_code).as_deref() == Some(code.as_str())
+                row.string("url").and_then(review_code).as_deref() == Some(code.as_str())
             });
-            if let Some(source) = found.and_then(|row| text(row, "sourceId")) {
-                let title = found.and_then(|row| text(row, "title")).unwrap_or(source);
+            if let Some(source) = found.and_then(|row| row.string("sourceId")) {
+                let title = found.and_then(|row| row.string("title")).unwrap_or(source);
                 return Ok(json!({ "id": source, "name": name_of(source, title) }));
             }
         }
@@ -921,7 +918,7 @@ pub async fn review_project(app: &Arc<App>, link: &str) -> ApiResult<Value> {
         }
         return Err(not_found(format!(
             "a script (\"{}\"), no edit yet: edit new {link} starts one",
-            text(&script, "title").unwrap_or("")
+            script.string("title").unwrap_or("")
         )));
     }
     Err(not_found(
@@ -986,9 +983,9 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
         .filter(|note| note.get("reply_to").is_none_or(Value::is_null))
         .map(|note| {
             let frame = note.number("frame");
-            let status = text(note, "status").unwrap_or("open");
+            let status = note.string("status").unwrap_or("open");
             let fix = note.get("fix").filter(|fix| !fix.is_null());
-            let unfixed = text(note, "unfixed");
+            let unfixed = note.string("unfixed");
             let shown = if status != "open" {
                 status.to_owned()
             } else if fix.is_some() {
@@ -998,19 +995,19 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
             } else {
                 "open".to_owned()
             };
-            let id = text(note, "id").unwrap_or_default();
+            let id = note.string("id").unwrap_or_default();
             json!({
                 "id": id,
                 "on": "review",
                 "at": frame.map(|frame| round_tenth(frame / fps)),
                 "clip": clip_at(frame),
-                "author": text(note, "author").unwrap_or(""),
-                "text": text(note, "text").unwrap_or(""),
+                "author": note.string("author").unwrap_or(""),
+                "text": note.string("text").unwrap_or(""),
                 "status": shown,
                 "replies": notes
                     .iter()
-                    .filter(|reply| text(reply, "reply_to") == Some(id))
-                    .map(|reply| json!({ "author": text(reply, "author").unwrap_or(""), "text": text(reply, "text").unwrap_or("") }))
+                    .filter(|reply| reply.string("reply_to") == Some(id))
+                    .map(|reply| json!({ "author": reply.string("author").unwrap_or(""), "text": reply.string("text").unwrap_or("") }))
                     .collect::<Vec<_>>(),
                 "fix": fix.and_then(|fix| fix.get("summary")).cloned().unwrap_or(Value::Null),
                 "earlier": earlier_of(&state, id),
@@ -1022,9 +1019,9 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
             Ok(rows) => {
                 for note in rows {
                     let now = note.number("now");
-                    let key = format!("{APP_PREFIX}{}", text(&note, "id").unwrap_or_default());
-                    let status = match text(&note, "status").unwrap_or("") {
-                        "left" => format!("left open: {}", text(&note, "reason").unwrap_or("")),
+                    let key = format!("{APP_PREFIX}{}", note.string("id").unwrap_or_default());
+                    let status = match note.string("status").unwrap_or("") {
+                        "left" => format!("left open: {}", note.string("reason").unwrap_or("")),
                         "sent" => "with the agent".to_owned(),
                         "queued" => "open".to_owned(),
                         other => other.to_owned(),
@@ -1034,8 +1031,8 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
                         "on": "app",
                         "at": now.map(|frame| round_tenth(frame / fps)),
                         "clip": clip_at(now),
-                        "author": note.get("by").and_then(|by| text(by, "name")).unwrap_or(""),
-                        "text": text(&note, "text").unwrap_or(""),
+                        "author": note.get("by").and_then(|by| by.string("name")).unwrap_or(""),
+                        "text": note.string("text").unwrap_or(""),
                         "status": status,
                         "replies": [],
                         "fix": note.get("fix").and_then(|fix| fix.get("summary")).cloned().unwrap_or(Value::Null),
@@ -1066,12 +1063,12 @@ async fn feedback_route(Target(app, id): Target) -> Reply {
 
 /// One of this machine's scripts as the CLI lists it.
 fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
-    let id = text(script, "id")?.to_owned();
+    let id = script.owned_string("id")?;
     let dir = script_store::script_dir(data, &id).ok()?;
-    let title = text(script, "title").unwrap_or("").to_owned();
+    let title = script.string("title").unwrap_or("").to_owned();
     let linked = script
         .get("edit")
-        .and_then(|edit| text(edit, "project"))
+        .and_then(|edit| edit.string("project"))
         .map(str::to_owned)
         .or_else(|| crate::script_handoff::project_for(app, &id));
     let edit_project = linked.map(|project| {
@@ -1100,11 +1097,11 @@ fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
         })
         .unwrap_or(Value::Null);
     // Its footage still coming in: how far it is, and what it waits for.
-    let importing = (text(script, "status") != Some("ready"))
+    let importing = (script.string("status") != Some("ready"))
         .then(|| {
             crate::script::imports::progress(app)
                 .into_iter()
-                .find(|one| text(one, "id") == Some(id.as_str()))
+                .find(|one| one.string("id") == Some(id.as_str()))
         })
         .flatten()
         .map(|one| {
@@ -1127,7 +1124,7 @@ fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
         "sharing": sharing,
         "importing": importing,
         "editProject": edit_project,
-        "updatedAt": script.number("updatedAt").unwrap_or(0.0),
+        "updatedAt": script.number_or_zero("updatedAt"),
         "here": true,
         "holder": null,
     }))
@@ -1135,16 +1132,17 @@ fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
 
 /// One of the cloud's scripts not on this machine as the CLI lists it (#196).
 fn cloud_row(raw: &Value) -> Option<Value> {
-    let id = text(raw, "scriptId")?.to_owned();
+    let id = raw.owned_string("scriptId")?;
     let empty = Map::new();
     let summary = raw.object("summary").unwrap_or(&empty);
     let from_summary = |key: &str| summary.get(key).cloned().filter(|one| !one.is_null());
     let holder = raw
         .get("lock")
-        .and_then(|lock| text(lock, "holder"))
+        .and_then(|lock| lock.string("holder"))
         .filter(|holder| !holder.trim().is_empty())
-        .or_else(|| text(raw, "updatedBy").filter(|by| !by.trim().is_empty()));
-    let title = text(raw, "title")
+        .or_else(|| raw.string("updatedBy").filter(|by| !by.trim().is_empty()));
+    let title = raw
+        .string("title")
         .filter(|title| !title.is_empty())
         .map(str::to_owned)
         .or_else(|| summary.owned_string("title"))
@@ -1205,16 +1203,16 @@ pub async fn list_scripts(app: &Arc<App>, cloud: bool) -> ApiResult<Vec<Value>> 
     if cloud {
         let here: HashSet<String> = rows
             .iter()
-            .filter_map(|row| text(row, "id").map(str::to_owned))
+            .filter_map(|row| row.owned_string("id"))
             .collect();
         for raw in cloud_scripts(app).await.unwrap_or_default() {
-            if text(&raw, "scriptId").is_some_and(|id| !here.contains(id)) {
+            if raw.string("scriptId").is_some_and(|id| !here.contains(id)) {
                 rows.extend(cloud_row(&raw));
             }
         }
     }
     rows.sort_by(|a, b| {
-        let at = |row: &Value| row.number("updatedAt").unwrap_or(0.0);
+        let at = |row: &Value| row.number_or_zero("updatedAt");
         at(b).total_cmp(&at(a))
     });
     Ok(rows)
@@ -1225,8 +1223,8 @@ fn names_of(rows: &[&Value]) -> String {
         .map(|row| {
             format!(
                 "{} ({})",
-                text(row, "short").unwrap_or(""),
-                text(row, "title").unwrap_or("")
+                row.string("short").unwrap_or(""),
+                row.string("title").unwrap_or("")
             )
         })
         .collect::<Vec<_>>()
@@ -1242,12 +1240,12 @@ pub fn pick_script<'a>(rows: &'a [Value], query: &str) -> ApiResult<Option<&'a V
     }
     if let Some(code) = review_code(query) {
         return Ok(rows.iter().find(|row| {
-            text(row, "reviewToken") == Some(code.as_str())
-                || text(row, "reviewUrl").and_then(review_code).as_deref() == Some(code.as_str())
+            row.string("reviewToken") == Some(code.as_str())
+                || row.string("reviewUrl").and_then(review_code).as_deref() == Some(code.as_str())
         }));
     }
     let low = query.to_lowercase();
-    let lowered = |row: &Value, key: &str| text(row, key).unwrap_or("").to_lowercase();
+    let lowered = |row: &Value, key: &str| row.string(key).unwrap_or("").to_lowercase();
     let refuse = |found: &[&Value]| {
         bad(format!(
             "\"{query}\" matches {} scripts: {}",
@@ -1302,8 +1300,8 @@ async fn script_in_cloud(app: &App, query: &str) -> Option<String> {
         };
         return rows
             .iter()
-            .find(|row| text(row, "url").and_then(review_code).as_deref() == Some(code.as_str()))
-            .and_then(|row| text(row, "sourceId"))
+            .find(|row| row.string("url").and_then(review_code).as_deref() == Some(code.as_str()))
+            .and_then(|row| row.string("sourceId"))
             .map(str::to_owned);
     }
     let rows: Vec<(String, String)> = cloud_scripts(app)
@@ -1311,8 +1309,8 @@ async fn script_in_cloud(app: &App, query: &str) -> Option<String> {
         .iter()
         .filter_map(|row| {
             Some((
-                text(row, "scriptId")?.to_owned(),
-                text(row, "title").unwrap_or("").to_owned(),
+                row.owned_string("scriptId")?,
+                row.string("title").unwrap_or("").to_owned(),
             ))
         })
         .collect();
@@ -1370,7 +1368,7 @@ pub async fn resolve_script(app: &Arc<App>, query: &str) -> ApiResult<Option<Val
     Ok(list_scripts(app, false)
         .await?
         .into_iter()
-        .find(|row| text(row, "id") == Some(id.as_str())))
+        .find(|row| row.string("id") == Some(id.as_str())))
 }
 
 async fn scripts_route(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
@@ -1383,7 +1381,7 @@ async fn script_pull_route(State(app): State<Arc<App>>, request: Request) -> Rep
         .await
         .unwrap_or_default();
     let given: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let reference = text(&given, "ref").unwrap_or("").trim().to_owned();
+    let reference = given.string("ref").unwrap_or("").trim().to_owned();
     if reference.is_empty() {
         return Err(bad(
             "ref (a script id, short id, title, or review link) is required",
@@ -1420,12 +1418,15 @@ pub fn purposes(script: &Value) -> Vec<String> {
             footage = true;
         }
     }
-    let taught = text(script, "channel").is_some_and(|channel| !channel.is_empty());
-    let kind = text(script, "kind").unwrap_or("interrogation");
+    let taught = script
+        .string("channel")
+        .is_some_and(|channel| !channel.is_empty());
+    let kind = script.string("kind").unwrap_or("interrogation");
     let kind = if taught { "interrogation" } else { kind };
     let compilation = script.get("compilation") == Some(&Value::Bool(true));
-    let when =
-        text(script, "title").is_some_and(|title| title.trim().to_lowercase().starts_with("when "));
+    let when = script
+        .string("title")
+        .is_some_and(|title| title.trim().to_lowercase().starts_with("when "));
     let foia = kind == "foia" && !compilation;
     let courtroom = kind == "courtroom" && !compilation;
     let opening = opening_of(clips, foia || taught);
@@ -1498,7 +1499,7 @@ fn opening_of(clips: &[Value], applies: bool) -> bool {
     if runs.len() < 3 || runs.get(1).is_none_or(Vec::is_empty) {
         return false;
     }
-    let ms = |clip: &Value, key: &str| clip.number(key).unwrap_or(0.0);
+    let ms = |clip: &Value, key: &str| clip.number_or_zero(key);
     let later: Vec<&Value> = runs.iter().skip(2).flatten().copied().collect();
     runs.get(1).into_iter().flatten().all(|clip| {
         let (start, end) = (ms(clip, "startMs"), ms(clip, "endMs"));
@@ -1521,7 +1522,7 @@ fn opening_of(clips: &[Value], applies: bool) -> bool {
 pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
     let dir = script_store::script_dir(data, id)?;
     let script = script_store::read(&dir)?;
-    let title = text(&script, "title").unwrap_or("");
+    let title = script.string("title").unwrap_or("");
     let notes_of = |clip: &Value| -> Vec<Value> {
         clip.items("notes")
             .iter()
@@ -1532,13 +1533,13 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
     let parts = script_store::parts(&script);
     let words = script_store::words(&script);
     let corrections = script.object("corrections");
-    let ms = |value: &Value, key: &str| value.number(key).unwrap_or(0.0);
+    let ms = |value: &Value, key: &str| value.number_or_zero(key);
     let shown_word = |word: &Value| -> String {
-        let id = text(word, "id").unwrap_or("");
+        let id = word.string("id").unwrap_or("");
         corrections
             .and_then(|corrections| corrections.get(id))
             .and_then(Value::as_str)
-            .or_else(|| text(word, "text"))
+            .or_else(|| word.string("text"))
             .unwrap_or("")
             .to_owned()
     };
@@ -1561,7 +1562,7 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
                     "id": id,
                     "kind": "cut-in",
                     "role": role,
-                    "narration": text(clip, "narration").unwrap_or("").trim(),
+                    "narration": clip.string("narration").unwrap_or("").trim(),
                 });
                 if let Some(proposal) = proposals
                     .iter()
@@ -1646,8 +1647,8 @@ fn known_script_notes(data: &Path) -> Vec<(Option<String>, Value)> {
         .into_iter()
         .flat_map(Map::values)
         .map(|note| {
-            let script = text(note, "scriptId").or_else(|| {
-                text(note, "reviewId")
+            let script = note.string("scriptId").or_else(|| {
+                note.string("reviewId")
                     .and_then(|review| links.and_then(|links| links.get(review)))
                     .and_then(Value::as_str)
             });
@@ -1664,7 +1665,7 @@ fn script_notes(data: &Path, id: &str) -> Vec<Value> {
         .map(|(_, note)| note)
         .collect();
     notes.sort_by(|a, b| {
-        let at = |note: &Value| note.number("createdAt").unwrap_or(0.0);
+        let at = |note: &Value| note.number_or_zero("createdAt");
         at(a).total_cmp(&at(b))
     });
     notes
@@ -1675,7 +1676,7 @@ pub async fn script_feedback(app: &Arc<App>, reference: &str) -> ApiResult<Value
     let row = resolve_script(app, reference)
         .await?
         .ok_or_else(|| not_found("no such script"))?;
-    let id = text(&row, "id").unwrap_or_default().to_owned();
+    let id = row.string("id").unwrap_or_default().to_owned();
     let data = script_store::data_dir(app.store.home());
     let all = blocking(move || script_notes(&data, &id)).await?;
     let deleted = |note: &Value| note.get("deleted") == Some(&Value::Bool(true));
@@ -1734,10 +1735,10 @@ async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResul
     let row = resolve_script(app, reference)
         .await?
         .ok_or_else(|| not_found("no such script"))?;
-    let id = text(&row, "id").unwrap_or_default().to_owned();
+    let id = row.string("id").unwrap_or_default().to_owned();
     let data = script_store::data_dir(app.store.home());
     app.script.check_for(app, &data, &id)?;
-    let field = |name: &str| text(given, name).unwrap_or("").trim().to_owned();
+    let field = |name: &str| given.string(name).unwrap_or("").trim().to_owned();
     let (action, words, wanted) = (field("action"), field("words"), field("note"));
     if !matches!(action.as_str(), "done" | "unfixed" | "answer") {
         return Err(bad("action is done, unfixed or answer"));
@@ -1768,7 +1769,7 @@ async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResul
     };
     let note = notes
         .iter()
-        .find(|note| text(note, "id") == Some(note_id.as_str()))
+        .find(|note| note.string("id") == Some(note_id.as_str()))
         .cloned()
         .unwrap_or(Value::Null);
     if !reviews::is_open(&note) && given.get("replace") != Some(&Value::Bool(true)) {
@@ -1776,7 +1777,7 @@ async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResul
             StatusCode::CONFLICT,
             format!(
                 "That note is done already: \"{}\" (--replace marks it again).",
-                text(&note, "fixSummary").unwrap_or("")
+                note.string("fixSummary").unwrap_or("")
             ),
         ));
     }
@@ -1792,7 +1793,7 @@ async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResul
         version: fixed_in(&script),
         ranges: Vec::new(),
         summary: words,
-        outcome: (text(&note, "intent") == Some("suggestion")).then_some(if action == "done" {
+        outcome: (note.string("intent") == Some("suggestion")).then_some(if action == "done" {
             "accepted"
         } else {
             "rejected"
@@ -1856,7 +1857,7 @@ mod tests {
         let id = |query: &str| {
             pick_script(&rows, query)
                 .unwrap()
-                .and_then(|row| text(row, "id"))
+                .and_then(|row| row.string("id"))
                 .map(str::to_owned)
         };
         assert_eq!(

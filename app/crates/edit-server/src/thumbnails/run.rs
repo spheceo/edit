@@ -862,10 +862,6 @@ async fn marked(app: &Arc<App>, working: &Working, thumb: &Thumbnail) -> Result<
     Ok(path)
 }
 
-fn text_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.string(key)
-}
-
 fn shown(value: Option<&Value>) -> String {
     match value {
         None => "undefined".to_owned(),
@@ -939,7 +935,7 @@ async fn call(
                 .join("\n"))
         }
         "model_options" => {
-            let Some(model) = text_arg(args, "model") else {
+            let Some(model) = args.string("model") else {
                 return Err("model is an OpenArt model id.".to_owned());
             };
             let edits = args.boolean("edits") == Some(true);
@@ -962,7 +958,7 @@ async fn call(
         }
         "picture_prompt" => {
             let thumb = get(app, &working.id).await?;
-            let wanted = text_arg(args, "image").unwrap_or("");
+            let wanted = args.string("image").unwrap_or("");
             let Some(image) = thumb.image(wanted) else {
                 return Err(format!(
                     "There's no image {}: give one of the thumbnail's image ids.",
@@ -1009,7 +1005,7 @@ async fn call(
             Ok(format!("Started {name}: a copy of how it stands, now showing; the one before is kept as it was.\n{}\nRead the drawing: {path}", describe(&design)))
         }
         "switch_version" => {
-            let Some(wanted) = text_arg(args, "version").map(str::to_owned) else {
+            let Some(wanted) = args.owned_string("version") else {
                 return Err("version is a version's name (V1, V2…).".to_owned());
             };
             let made = slot::<(String, Design)>();
@@ -1034,7 +1030,7 @@ async fn call(
             ))
         }
         "remove_version" => {
-            let Some(wanted) = text_arg(args, "version").map(str::to_owned) else {
+            let Some(wanted) = args.owned_string("version") else {
                 return Err("version is a version's name (V1, V2…).".to_owned());
             };
             let made = slot::<(super::design::Removed, Design)>();
@@ -1074,7 +1070,7 @@ async fn call(
             ))
         }
         "take_final" => {
-            let Some(wanted) = text_arg(args, "version").map(str::to_owned) else {
+            let Some(wanted) = args.owned_string("version") else {
                 return Err("version is a version's name (V1, V2…).".to_owned());
             };
             let made = slot::<String>();
@@ -1177,7 +1173,7 @@ async fn call(
             let thumb = get(app, &working.id).await?;
             let grid = args.boolean("grid") == Some(true);
             let pins = args.boolean("comments") == Some(true);
-            if let Some(wanted) = text_arg(args, "version").filter(|one| !one.trim().is_empty()) {
+            if let Some(wanted) = args.string("version").filter(|one| !one.trim().is_empty()) {
                 let Some(version) = thumb.version_named(wanted) else {
                     return Err(format!(
                         "There's no version {wanted}: {}.",
@@ -1285,7 +1281,7 @@ async fn call(
                 }
             }
             let area = if let Some(comment) =
-                text_arg(args, "comment").filter(|one| !one.trim().is_empty())
+                args.string("comment").filter(|one| !one.trim().is_empty())
             {
                 let found = comment_of(&thumb, Some(&json!(comment)))?;
                 around(found.x, found.y)
@@ -1399,7 +1395,7 @@ async fn call(
         }
         "reply_to_comment" | "settle_comment" => {
             let replying = name == "reply_to_comment";
-            let words: String = match (text_arg(args, "text"), text_arg(args, "note")) {
+            let words: String = match (args.string("text"), args.string("note")) {
                 (Some(text), _) => text.trim().chars().take(2000).collect(),
                 (None, Some(note)) => note.trim().chars().take(400).collect(),
                 _ => String::new(),
@@ -1532,7 +1528,8 @@ async fn call(
             let key = cloud::put(app, &working.id, bytes, "image/png", "png").await?;
             let image = ThumbImage {
                 id: short_id(),
-                name: text_arg(args, "name")
+                name: args
+                    .string("name")
                     .map(str::trim)
                     .filter(|one| !one.is_empty())
                     .map_or_else(
@@ -1561,7 +1558,8 @@ async fn call(
             ))
         }
         "rename" => {
-            let title: String = text_arg(args, "title")
+            let title: String = args
+                .string("title")
                 .map(str::trim)
                 .unwrap_or("")
                 .chars()
@@ -1583,7 +1581,8 @@ async fn call(
 }
 
 async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
-    let prompt = text_arg(args, "prompt")
+    let prompt = args
+        .string("prompt")
         .map(str::trim)
         .unwrap_or("")
         .to_owned();
@@ -1626,7 +1625,8 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
             name: image.name.clone(),
         });
     }
-    let model = match text_arg(args, "model")
+    let model = match args
+        .string("model")
         .map(str::trim)
         .filter(|one| !one.is_empty())
     {
@@ -1650,7 +1650,8 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
         )?
         .ok_or("OpenArt has no image model the team's account can use now.")?,
     };
-    let aspect = text_arg(args, "aspect_ratio")
+    let aspect = args
+        .string("aspect_ratio")
         .map(str::trim)
         .filter(|one| !one.is_empty())
         .unwrap_or("16:9")
@@ -1687,7 +1688,8 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
         size::size_of(&made.bytes).map_or((WIDTH, HEIGHT), |(w, h)| (f64::from(w), f64::from(h)));
     let image = ThumbImage {
         id: short_id(),
-        name: text_arg(args, "name")
+        name: args
+            .string("name")
             .map(str::trim)
             .filter(|one| !one.is_empty())
             .map_or_else(
@@ -1862,7 +1864,7 @@ fn subject_cutout(
 
 async fn cut_out(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
     let thumb = get(app, &working.id).await?;
-    let wanted = text_arg(args, "image").unwrap_or("");
+    let wanted = args.string("image").unwrap_or("");
     let Some(source) = thumb.image(wanted).cloned() else {
         return Err(format!(
             "There's no image {}: give one of the thumbnail's image ids.",
@@ -1891,7 +1893,8 @@ async fn cut_out(app: &Arc<App>, working: &Working, args: &Value) -> Result<Stri
     let key = cloud::put(app, &working.id, bytes, "image/png", "png").await?;
     let image = ThumbImage {
         id: short_id(),
-        name: text_arg(args, "name")
+        name: args
+            .string("name")
             .map(str::trim)
             .filter(|one| !one.is_empty())
             .map_or_else(

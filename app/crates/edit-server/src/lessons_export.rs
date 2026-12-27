@@ -91,10 +91,6 @@ async fn export_route(State(app): State<Arc<App>>, request: Request) -> Reply {
     Ok(Json(export(&app, keys).await?).into_response())
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.text(key)
-}
-
 /// A name as a folder's: lower-case letters and digits joined by hyphens.
 fn slug(name: &str) -> String {
     let mut out = String::new();
@@ -142,12 +138,12 @@ struct Channel {
 
 /// Where an effect's or a sound's files are in the zip. A group's are kept once, under its first channel's name.
 fn library_path(effect: &Value, owner: &str) -> String {
-    let kind = if text(effect, "kind") == "sound" {
+    let kind = if effect.text("kind") == "sound" {
         "sounds"
     } else {
         "effects"
     };
-    format!("library/{kind}/{owner}/{}", text(effect, "name"))
+    format!("library/{kind}/{owner}/{}", effect.text("name"))
 }
 
 fn quoted(words: &str) -> String {
@@ -168,7 +164,7 @@ fn skill(
 ) -> Option<BTreeMap<String, String>> {
     let of_lane = |all: &[Value]| -> Vec<Value> {
         all.iter()
-            .filter(|one| text(one, "lane") == lane)
+            .filter(|one| one.text("lane") == lane)
             .cloned()
             .collect()
     };
@@ -196,7 +192,7 @@ fn skill(
     }
     let title = &channel.title;
     let alone = |one: &Value| {
-        if channel.group.is_some() && text(one, "scope") == "channel" {
+        if channel.group.is_some() && one.text("scope") == "channel" {
             " (this channel's own: it wins over the group's)"
         } else {
             ""
@@ -205,11 +201,7 @@ fn skill(
     let mut files = BTreeMap::new();
     let (mut always, mut first, mut when) = (Vec::new(), Vec::new(), Vec::new());
     for one in &lessons {
-        let (name, body, note) = (
-            text(one, "name"),
-            text(one, "text").trim(),
-            text(one, "note"),
-        );
+        let (name, body, note) = (one.text("name"), one.text("text").trim(), one.text("note"));
         if name == styles::DEFAULT {
             always.push(format!(
                 "- Written in the style `{body}` unless the person names another.{}",
@@ -274,19 +266,19 @@ fn skill(
         let rows: Vec<String> = effects
             .iter()
             .map(|one| {
-                let place = homes.get(text(one, "key")).map_or_else(
+                let place = homes.get(one.text("key")).map_or_else(
                     || "not here (its files are gone from Edit's cloud)".to_owned(),
                     |place| format!("`{place}/`"),
                 );
-                let about = [text(one, "note"), text(one, "brief")]
+                let about = [one.text("note"), one.text("brief")]
                     .into_iter()
                     .filter(|words| !words.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
                 format!(
                     "- **{}** ({}), {place}: {about}",
-                    text(one, "name"),
-                    text(one, "kind")
+                    one.text("name"),
+                    one.text("kind")
                 )
             })
             .collect();
@@ -320,20 +312,20 @@ fn skill(
     }
     let reasons: Vec<String> = lessons
         .iter()
-        .filter(|one| !text(one, "reason").trim().is_empty())
+        .filter(|one| !one.text("reason").trim().is_empty())
         .map(|one| {
-            let who = text(one, "changed_by");
-            let at = one.number("changed_ms").unwrap_or(0.0);
+            let who = one.text("changed_by");
+            let at = one.number_or_zero("changed_ms");
             format!(
                 "## {} ({}{})\n\n{}",
-                text(one, "name"),
+                one.text("name"),
                 if who.is_empty() {
                     String::new()
                 } else {
                     format!("{who}, ")
                 },
                 day(at.max(0.0) as u64),
-                quoted(text(one, "reason"))
+                quoted(one.text("reason"))
             )
         })
         .collect();
@@ -553,8 +545,8 @@ async fn export(app: &Arc<App>, keys: Option<Vec<String>>) -> ApiResult<Value> {
     for key in &keys {
         let taught = teaching_read::taught_to(app, key).await?;
         let page = crate::channels::read(app, key).await?;
-        let key = text(&page, "key").to_owned();
-        if channels.iter().any(|one| text(&one.page, "key") == key) {
+        let key = page.text("key").to_owned();
+        if channels.iter().any(|one| one.page.text("key") == key) {
             continue;
         }
         let title = crate::channels::title_of(&page).to_owned();
@@ -565,7 +557,7 @@ async fn export(app: &Arc<App>, keys: Option<Vec<String>>) -> ApiResult<Value> {
         let (lessons, effects) = (in_use(&taught, "lessons"), in_use(&taught, "effects"));
         for one in &effects {
             homes
-                .entry(text(one, "key").to_owned())
+                .entry(one.text("key").to_owned())
                 .or_insert_with(|| library_path(one, &name));
         }
         let addons = crate::addons::names_on(&key);
@@ -591,11 +583,11 @@ async fn export(app: &Arc<App>, keys: Option<Vec<String>>) -> ApiResult<Value> {
     }
     let wanted = channels
         .iter()
-        .map(|one| text(&one.page, "key").to_owned())
+        .map(|one| one.page.text("key").to_owned())
         .collect();
     let mut asked = asked_before::for_channels(app, &wanted).await?;
     for one in &mut channels {
-        one.asked = asked.remove(text(&one.page, "key")).unwrap_or_default();
+        one.asked = asked.remove(one.page.text("key")).unwrap_or_default();
     }
 
     let cache = app.store.cache_dir();
@@ -675,7 +667,7 @@ async fn export(app: &Arc<App>, keys: Option<Vec<String>>) -> ApiResult<Value> {
         "name": saved.file_name().map(|name| name.to_string_lossy().into_owned()),
         "bytes": bytes,
         "channels": channels.iter().map(|one| one.title.clone()).collect::<Vec<_>>(),
-        "lessons": channels.iter().flat_map(|one| &one.lessons).map(|one| text(one, "key")).collect::<HashSet<_>>().len(),
+        "lessons": channels.iter().flat_map(|one| &one.lessons).map(|one| one.text("key")).collect::<HashSet<_>>().len(),
         "effects": homes.len(),
         "asked": channels.iter().map(|one| one.asked.len()).sum::<usize>(),
         "missing": missing,

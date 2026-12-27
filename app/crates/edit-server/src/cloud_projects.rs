@@ -306,7 +306,7 @@ fn read_saved(value: &Value) -> Option<Saved> {
     };
     let attempt = fields.get("attempt").and_then(|attempt| {
         let base = attempt.unsigned("base")?;
-        let hash = attempt.string("hash")?.to_owned();
+        let hash = attempt.owned_string("hash")?;
         let earlier = attempt
             .array("earlier")
             .map(|earlier| {
@@ -959,10 +959,6 @@ fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
 }
 
-fn field_str(value: &Value, name: &str) -> Option<String> {
-    value.owned_string(name)
-}
-
 /// A body read from the cloud, and the export keys it names.
 #[derive(Clone, Debug)]
 pub struct CloudBody {
@@ -1559,13 +1555,17 @@ pub async fn remote_acquire(
     )
     .await?;
     if answer.get("acquired") == Some(&Value::Bool(true)) {
-        let token = field_str(&answer, "token").filter(|token| !token.is_empty());
+        let token = answer
+            .owned_string("token")
+            .filter(|token| !token.is_empty());
         return token
             .map(Acquired::Got)
             .ok_or_else(|| ConvexFailure::relay("acquireLock gave no token", None));
     }
     Ok(Acquired::HeldBy(
-        field_str(&answer, "heldBy").unwrap_or_else(|| "Someone".to_owned()),
+        answer
+            .owned_string("heldBy")
+            .unwrap_or_else(|| "Someone".to_owned()),
     ))
 }
 
@@ -1585,7 +1585,9 @@ async fn remote_renew(app: &App, id: &str, token: &str) -> Result<Renewed, Conve
     let live = answer
         .unsigned("until")
         .is_some_and(|until| until > now_ms());
-    Ok(Renewed::Lost(field_str(&answer, "heldBy").filter(|_| live)))
+    Ok(Renewed::Lost(
+        answer.owned_string("heldBy").filter(|_| live),
+    ))
 }
 
 async fn remote_release(
@@ -1620,11 +1622,11 @@ pub async fn remote_get(app: &App, id: &str) -> Result<Option<Meta>, ConvexFailu
     }
     Ok(Some(Meta {
         rev: answer.unsigned("rev").unwrap_or(0),
-        body_url: field_str(&answer, "bodyUrl").unwrap_or_default(),
+        body_url: answer.owned_string("bodyUrl").unwrap_or_default(),
         holder: answer.get("lock").and_then(live_holder),
         created_by: answer.get("createdBy").and_then(creator_of),
         summary: answer.value_or_null("summary"),
-        updated_by: field_str(&answer, "updatedBy"),
+        updated_by: answer.owned_string("updatedBy"),
     }))
 }
 
@@ -1694,7 +1696,7 @@ async fn remote_push(
     let answer = storage(app, Some(body), url, slow).await?;
     let storage_id = serde_json::from_slice::<Value>(&answer)
         .ok()
-        .and_then(|value| field_str(&value, "storageId"))
+        .and_then(|value| value.owned_string("storageId"))
         .ok_or_else(|| ConvexFailure::relay("the upload gave no storage id", None))?;
     let mut args = json!({
         "baseRev": base,
@@ -3006,7 +3008,7 @@ pub async fn list(app: &Arc<App>) -> Value {
             )
         })
         .map(|item| {
-            let id = field_str(item, "projectId").unwrap_or_default();
+            let id = item.owned_string("projectId").unwrap_or_default();
             let holder_now = item.get("lock").and_then(live_holder);
             let updated_by = item.value_or_null("updatedBy");
             json!({
@@ -3050,8 +3052,8 @@ pub async fn listed(app: &Arc<App>) -> Result<Option<Vec<(String, String, u64)>>
             .iter()
             .filter_map(|item| {
                 Some((
-                    field_str(item, "projectId")?,
-                    field_str(item, "name")?,
+                    item.owned_string("projectId")?,
+                    item.owned_string("name")?,
                     item.unsigned("rev").unwrap_or(0),
                 ))
             })

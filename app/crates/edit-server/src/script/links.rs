@@ -74,8 +74,8 @@ pub fn key_of(url: &str) -> Option<String> {
 
 /// What one of the script's recordings is known by: the upload it came as, else its link.
 fn part_key(part: &Value) -> Option<String> {
-    match store::text(part, "upload") {
-        "" => key_of(store::text(part, "url")),
+    match part.text("upload") {
+        "" => key_of(part.text("url")),
         upload => Some(format!("upload:{upload}")),
     }
 }
@@ -83,7 +83,7 @@ fn part_key(part: &Value) -> Option<String> {
 /// What a script has already, each by its key: its recordings' links and uploads, and its own link.
 pub fn keys_in(script: &Value) -> HashSet<String> {
     let mut keys: HashSet<String> = store::parts(script).iter().filter_map(part_key).collect();
-    for url in store::text(script, "sourceUrl").split('\n') {
+    for url in script.text("sourceUrl").split('\n') {
         if let Some(key) = key_of(url) {
             keys.insert(key);
         }
@@ -357,7 +357,7 @@ pub async fn add_footage(
                 Some(url) => format!("the footage from {url}"),
                 None => "the file attached to this message".to_owned(),
             };
-            let title = store::text(part, "title");
+            let title = part.text("title");
             Some(format!("{unit} {} (\"{title}\") is {from}", at + 1))
         })
         .collect();
@@ -588,7 +588,7 @@ async fn share_original(
         .query("edit:getMedia", &json!({ "source": source }))
         .await
         .map_err(|failure| failure.message())?;
-    let key = match store::text(&record, "originalKey") {
+    let key = match record.text("originalKey") {
         "" => streamed::original_key(&source, name),
         key => key.to_owned(),
     };
@@ -733,7 +733,7 @@ fn next_word(words: &[Value]) -> usize {
     words
         .iter()
         .filter_map(|word| {
-            store::text(word, "id")
+            word.text("id")
                 .strip_prefix('w')
                 .and_then(|digits| digits.parse::<usize>().ok())
         })
@@ -773,8 +773,8 @@ pub async fn add_videos(
             let (at, part) = place_of(&script, &piece.key)?;
             let added = Added {
                 number: at + 1,
-                title: store::text(part, "title").to_owned(),
-                duration_ms: part.number("durationMs").unwrap_or(0.0),
+                title: part.text("title").to_owned(),
+                duration_ms: part.number_or_zero("durationMs"),
             };
             Some((piece.url.clone()?, added))
         })
@@ -978,8 +978,8 @@ async fn join_on(
     let first = store::parts(&before).len().max(1);
     let mut parts: Vec<Value> = store::parts(&before).to_vec();
     if parts.is_empty() {
-        let mut part = json!({"title": store::text(&before, "title"), "startMs": 0, "durationMs": base_ms, "audio": false});
-        let own = store::text(&before, "sourceUrl");
+        let mut part = json!({"title": before.text("title"), "startMs": 0, "durationMs": base_ms, "audio": false});
+        let own = before.text("sourceUrl");
         if !own.is_empty() && !own.contains('\n') {
             store::object(&mut part).insert("url".to_owned(), json!(own));
         }

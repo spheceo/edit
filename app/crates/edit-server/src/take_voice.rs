@@ -75,7 +75,7 @@ pub fn channel_voice(app: &App, project: &Project) -> Option<(String, String)> {
         return None;
     }
     Some((
-        narration.string("id")?.to_owned(),
+        narration.owned_string("id")?,
         narration.text("name").to_owned(),
     ))
 }

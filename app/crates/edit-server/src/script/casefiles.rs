@@ -2,6 +2,7 @@
 //! as images. Keep facts, never the downloaded files. Repeated imports
 //! resume after the last document evaluated.
 use super::store;
+use crate::fields::Fields as _;
 use crate::{
     ask_claude::{self, Question},
     drive_import,
@@ -45,7 +46,7 @@ async fn report(
     .with_schema(schema)
     .with_images(vec![pdf]);
     let mut found = ask_claude::ask_json(app, q).await?;
-    if store::text(&found, "summary").is_empty() {
+    if found.text("summary").is_empty() {
         return Err("No readable report.".into());
     }
     let fields = store::object(&mut found);
@@ -58,10 +59,10 @@ async fn report(
 }
 
 pub(super) async fn read(app: &App, dir: &Path, script: &Value, stop: &AtomicBool) {
-    if store::text(script, "sourceKind") != "drive" {
+    if script.text("sourceKind") != "drive" {
         return;
     }
-    let Ok((true, folder)) = super::imports::drive_of(store::text(script, "sourceUrl")) else {
+    let Ok((true, folder)) = super::imports::drive_of(script.text("sourceUrl")) else {
         return;
     };
     let path = dir.join("documents.json");

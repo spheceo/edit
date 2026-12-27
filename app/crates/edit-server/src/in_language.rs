@@ -186,10 +186,10 @@ pub fn in_language(project: &Project, code: &str) -> Project {
                     }
                     _ => {}
                 }
-                let shift = entry.number("shift").unwrap_or(0.0);
+                let shift = entry.number_or_zero("shift");
                 if shift != 0.0 {
                     if let Some(Value::Object(transform)) = clip.get_mut("transform") {
-                        let x = transform.number("x").unwrap_or(0.0);
+                        let x = transform.number_or_zero("x");
                         transform.insert("x".to_owned(), Value::from(x + shift));
                     }
                     if let Some(Value::Array(keys)) =

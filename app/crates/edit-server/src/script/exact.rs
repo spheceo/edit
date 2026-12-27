@@ -1,7 +1,6 @@
 //! Re-hear only the selected stretches of a rough script in one Scribe
 //! request. Clock conversion uses actual sample counts, not requested lengths.
 //! Keep saved word and clip IDs so corrections and notes remain attached.
-use super::tidy::num;
 use super::{scripting, store, tidy, turns};
 use crate::fields::Fields as _;
 use crate::{transcribe, App};
@@ -16,18 +15,18 @@ fn stretches(script: &Value) -> Vec<[f64; 2]> {
     let parts = store::parts(script);
     let mut ranges = Vec::new();
     for clip in store::clips(script).iter().filter(|c| !store::is_cut_in(c)) {
-        let (a, b) = (num(clip, "startMs"), num(clip, "endMs"));
+        let (a, b) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
         let mut add = |lo: f64, hi: f64| {
             if a < hi && b > lo {
                 ranges.push([(a - 3000.).max(lo), (b + 3000.).min(hi)]);
             }
         };
         if parts.is_empty() {
-            add(0., num(script, "durationMs"));
+            add(0., script.number_or_zero("durationMs"));
         }
         for part in parts {
-            let lo = num(part, "startMs");
-            add(lo, lo + num(part, "durationMs"));
+            let lo = part.number_or_zero("startMs");
+            add(lo, lo + part.number_or_zero("durationMs"));
         }
     }
     ranges.sort_by(|[a, _], [b, _]| a.total_cmp(b));
@@ -77,7 +76,7 @@ fn retime(
     }
     let own = rough
         .iter()
-        .map(|w| transcribe::normal(store::text(w, "text")))
+        .map(|w| transcribe::normal(w.text("text")))
         .collect::<Vec<_>>();
     let new = heard
         .iter()
@@ -121,7 +120,7 @@ fn retime(
                 continue;
             };
             let at = (h.start * 1000.).round().max(lo);
-            anchors.push((a, num(word, "startMs"), at));
+            anchors.push((a, word.number_or_zero("startMs"), at));
             if let Some(heard) = h.speaker.as_ref() {
                 if let Some(voice) = word.string("speaker") {
                     *votes
@@ -130,7 +129,7 @@ fn retime(
                         .entry(voice.into())
                         .or_default() += 1;
                 }
-                voices.insert(store::text(word, "id").to_owned(), heard.clone());
+                voices.insert(word.text("id").to_owned(), heard.clone());
                 spoken.push((a, heard));
             }
             let fields = store::object(word);
@@ -166,13 +165,13 @@ fn retime(
         if let Some(voice) = prior
             .or(next)
             .and_then(|(index, _, _)| rough.get(index))
-            .and_then(|anchor| voices.get(store::text(anchor, "id")))
+            .and_then(|anchor| voices.get(anchor.text("id")))
             .cloned()
         {
-            voices.insert(store::text(word, "id").to_owned(), voice);
+            voices.insert(word.text("id").to_owned(), voice);
         }
-        let old = num(word, "startMs");
-        let length = (num(word, "endMs") - old).max(1.);
+        let old = word.number_or_zero("startMs");
+        let length = (word.number_or_zero("endMs") - old).max(1.);
         let at = match (prior, next) {
             (Some((_, a, x)), Some((_, b, y))) if b > a => {
                 x + ((old - a).max(0.) / (b - a) * (y - x).max(0.)).floor()
@@ -186,15 +185,18 @@ fn retime(
     }
     let mut start = lo;
     for word in &mut words {
-        start = start.max(num(word, "startMs")).min(hi - 1.);
+        start = start.max(word.number_or_zero("startMs")).min(hi - 1.);
         store::object(word).insert("startMs".into(), json!(start));
     }
     words.extend(extra);
-    words.sort_by(|a, b| num(a, "startMs").total_cmp(&num(b, "startMs")));
+    words.sort_by(|a, b| {
+        a.number_or_zero("startMs")
+            .total_cmp(&b.number_or_zero("startMs"))
+    });
     let mut next = hi;
     for word in words.iter_mut().rev() {
-        let at = num(word, "startMs");
-        let end = num(word, "endMs").min(next).max(at + 1.);
+        let at = word.number_or_zero("startMs");
+        let end = word.number_or_zero("endMs").min(next).max(at + 1.);
         store::object(word).insert("endMs".into(), json!(end));
         next = at;
     }
@@ -260,7 +262,7 @@ impl<'a> Mapping<'a> {
 
     fn replan(&self, mut plan: Value) -> Option<Value> {
         for item in plan.get_mut("items")?.as_array_mut()? {
-            if store::text(item, "kind") != "clip" {
+            if item.text("kind") != "clip" {
                 continue;
             }
             let pos = |key: &str| super::plan::word_at(self.old.len(), item.get(key)?.as_str());
@@ -288,14 +290,14 @@ fn plan_of(script: &Value) -> Option<Value> {
     for c in store::clips(script) {
         if store::is_cut_in(c) {
             close(&mut open, &mut items);
-            let mut item = json!({"kind":"cut-in","narration":store::text(c,"narration")});
+            let mut item = json!({"kind":"cut-in","narration":c.text("narration")});
             if let Some(link) = c.get("reuse") {
                 store::object(&mut item).insert("reuseLink".into(), link.clone());
             }
             items.push(item);
             continue;
         }
-        let (start, end) = (num(c, "startMs"), num(c, "endMs"));
+        let (start, end) = (c.number_or_zero("startMs"), c.number_or_zero("endMs"));
         let first = words.partition_point(|w| w.start < start);
         let stop = words.partition_point(|w| w.start < end);
         let last = first + words.get(first..stop)?.iter().rposition(|w| w.end <= end)?;
@@ -432,23 +434,23 @@ pub(super) async fn resume_cut(
 
 fn said(before: &Value, after: &Value, spans: &[[f64; 2]]) -> String {
     let heard = spans.iter().map(|[a, b]| b - a).sum::<f64>();
-    let duration = num(before, "durationMs");
+    let duration = before.number_or_zero("durationMs");
     let original: std::collections::HashMap<_, _> = store::words(before)
         .iter()
-        .map(|word| (store::text(word, "id"), word))
+        .map(|word| (word.text("id"), word))
         .collect();
     let (mut retimed, mut respelled, mut added, mut relabelled) = (0, 0, 0, 0);
     for word in store::words(after) {
-        let Some(old) = original.get(store::text(word, "id")) else {
+        let Some(old) = original.get(word.text("id")) else {
             added += 1;
             continue;
         };
-        if num(old, "startMs") != num(word, "startMs") || num(old, "endMs") != num(word, "endMs") {
+        if old.number_or_zero("startMs") != word.number_or_zero("startMs")
+            || old.number_or_zero("endMs") != word.number_or_zero("endMs")
+        {
             retimed += 1
         }
-        if transcribe::normal(store::text(old, "text"))
-            != transcribe::normal(store::text(word, "text"))
-        {
+        if transcribe::normal(old.text("text")) != transcribe::normal(word.text("text")) {
             respelled += 1
         }
         if old.get("speaker") != word.get("speaker") {
@@ -513,8 +515,8 @@ fn apply(
     let mut cursor = 0.;
     for (&[lo, hi], &length) in spans.iter().zip(lengths) {
         let end = cursor + length;
-        let first = raw.partition_point(|w| num(w, "startMs") < lo);
-        let last = raw.partition_point(|w| num(w, "startMs") < hi);
+        let first = raw.partition_point(|w| w.number_or_zero("startMs") < lo);
+        let last = raw.partition_point(|w| w.number_or_zero("startMs") < hi);
         updated.extend_from_slice(raw.get(previous..first).unwrap_or_default());
         let words = heard
             .words
@@ -576,12 +578,14 @@ fn apply(
             };
             if let (Some(x), Some(y)) = (words.get(a), words.get(b)) {
                 (clip.start, clip.end) =
-                    tidy::breathe(&words, x.start, y.end, num(&script, "durationMs"));
+                    tidy::breathe(&words, x.start, y.end, script.number_or_zero("durationMs"));
                 if let Some(first) = parts.get(tidy::part_at(parts, x.start)) {
-                    clip.start = clip.start.max(num(first, "startMs"));
+                    clip.start = clip.start.max(first.number_or_zero("startMs"));
                 }
                 if let Some(last) = parts.get(tidy::part_at(parts, y.start)) {
-                    clip.end = clip.end.min(num(last, "startMs") + num(last, "durationMs"));
+                    clip.end = clip
+                        .end
+                        .min(last.number_or_zero("startMs") + last.number_or_zero("durationMs"));
                 }
                 tidy::retime_notes(&original, clip, &old, &words);
             }
@@ -778,7 +782,7 @@ async fn run(
     let source = if source.is_file() {
         source.to_string_lossy().into_owned()
     } else if let Some(url) =
-        super::cloud::preview_url(app, &super::data_of(app), store::text(&script, "id")).await
+        super::cloud::preview_url(app, &super::data_of(app), script.text("id")).await
     {
         url
     } else if let Some(job) = job {
@@ -837,9 +841,11 @@ async fn run(
         );
     }
     turns::fix_spills(app, dir, &mut changed, Some(&spans)).await;
-    let clips =
-        super::edits::check_clips(store::clips(&changed).to_vec(), num(&changed, "durationMs"))
-            .map_err(|e| e.message)?;
+    let clips = super::edits::check_clips(
+        store::clips(&changed).to_vec(),
+        changed.number_or_zero("durationMs"),
+    )
+    .map_err(|e| e.message)?;
     let mut exact = changed.items("exact").to_vec();
     let kept = changed.array("exactKeyterms");
     let shared = terms
@@ -866,7 +872,7 @@ async fn run(
     if let Some(job) = job {
         job.check()?;
     }
-    if (job.is_none() && app.script.working(store::text(&fresh, "id")))
+    if (job.is_none() && app.script.working(fresh.text("id")))
         || fresh.get("revision") != revision.as_ref()
         || stamp(&fresh) != signature
     {
@@ -933,15 +939,15 @@ fn retime_keeps_ids_and_restores_a_dropped_word() {
         .collect::<Vec<_>>();
     let fixed = retime(&rough, &heard, 0., 1000., &mut Default::default()).unwrap();
     assert_eq!(
-        fixed
-            .iter()
-            .map(|w| store::text(w, "text"))
-            .collect::<Vec<_>>(),
+        fixed.iter().map(|w| w.text("text")).collect::<Vec<_>>(),
         ["I", "was", "there"]
     );
-    assert_eq!(fixed.first().map(|w| store::text(w, "id")), Some("a"));
-    assert_eq!(fixed.last().map(|w| store::text(w, "id")), Some("b"));
-    assert_eq!(fixed.last().map(|w| num(w, "startMs")), Some(750.));
+    assert_eq!(fixed.first().map(|w| w.text("id")), Some("a"));
+    assert_eq!(fixed.last().map(|w| w.text("id")), Some("b"));
+    assert_eq!(
+        fixed.last().map(|w| w.number_or_zero("startMs")),
+        Some(750.)
+    );
 }
 
 #[test]
@@ -1043,7 +1049,7 @@ fn silent_pieces_are_checked_only_on_the_new_footage() {
     assert_eq!(
         store::clips(&changed)
             .iter()
-            .map(|clip| store::text(clip, "id"))
+            .map(|clip| clip.text("id"))
             .collect::<Vec<_>>(),
         ["loud", "card", "untouched"]
     );
@@ -1089,7 +1095,7 @@ fn joined_stretches_use_their_measured_lengths_and_discard_separator_words() {
     assert_eq!(
         store::words(&changed)
             .iter()
-            .map(|w| [num(w, "startMs"), num(w, "endMs")])
+            .map(|w| [w.number_or_zero("startMs"), w.number_or_zero("endMs")])
             .collect::<Vec<_>>(),
         [
             [10200., 10600.],
@@ -1160,8 +1166,11 @@ fn caption_only_word_is_interpolated_with_its_neighbours_voice() {
         .collect::<Vec<_>>();
     let mut voices = turns::Voices::new();
     let fixed = retime(&rough, &heard, 0., 4000., &mut voices).unwrap();
-    assert_eq!(fixed.get(1).map(|w| num(w, "startMs")), Some(2500.));
-    assert_eq!(fixed.get(1).map(|w| num(w, "endMs")), Some(3000.));
+    assert_eq!(
+        fixed.get(1).map(|w| w.number_or_zero("startMs")),
+        Some(2500.)
+    );
+    assert_eq!(fixed.get(1).map(|w| w.number_or_zero("endMs")), Some(3000.));
     assert_eq!(voices.get("b").map(String::as_str), Some("A"));
     let report = said(
         &json!({"words":rough,"durationMs":8000}),

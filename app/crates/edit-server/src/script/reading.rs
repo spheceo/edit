@@ -2,6 +2,7 @@
 //! when it needs one, a text file, or any public web page. What a build's note points at, a style's references and a
 //! reused case's script are read here.
 
+use crate::fields::Fields as _;
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -193,12 +194,11 @@ async fn drive_file(app: &App, id: &str, doc: bool) -> Result<(String, String), 
     .ok_or(NOT_SHARED)?;
     let about: Value =
         serde_json::from_str(&words_in(about).await?).map_err(|_| NOT_SHARED.to_owned())?;
-    let name = match super::store::text(&about, "name") {
+    let name = match about.text("name") {
         "" => "Drive file",
         name => name,
     };
-    let doc =
-        doc || super::store::text(&about, "mimeType") == "application/vnd.google-apps.document";
+    let doc = doc || about.text("mimeType") == "application/vnd.google-apps.document";
     let path = if doc {
         format!("drive/v3/files/{encoded}/export?mimeType=text/html")
     } else {

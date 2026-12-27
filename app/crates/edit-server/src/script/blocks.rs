@@ -15,10 +15,6 @@ pub const WORDS_PER_MINUTE: usize = 150;
 /// Words of context either side of a footage clip.
 const CONTEXT_WORDS: usize = 25;
 
-fn num(value: &Value, field: &str) -> f64 {
-    value.number(field).unwrap_or(0.0)
-}
-
 pub(crate) fn units(text: &str) -> usize {
     text.encode_utf16().count()
 }
@@ -78,30 +74,32 @@ enum Side {
 
 /// A word as the script prints it: its correction, else what was heard.
 pub(crate) fn word_text<'a>(script: &'a Value, word: &'a Value) -> &'a str {
-    let id = store::text(word, "id");
+    let id = word.text("id");
     script
         .get("corrections")
         .and_then(|all| all.get(id))
         .and_then(Value::as_str)
-        .unwrap_or_else(|| store::text(word, "text"))
+        .unwrap_or_else(|| word.text("text"))
 }
 
 /// A footage clip's words as its block shows them: each word's index.
 fn word_indexes(script: &Value, clip: &Value, side: Side) -> Vec<usize> {
     let words = store::words(script);
-    let (from, to) = (num(clip, "startMs"), num(clip, "endMs"));
+    let (from, to) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
     match side {
         Side::Text => words
             .iter()
             .enumerate()
-            .filter(|(_, word)| num(word, "startMs") < to && num(word, "endMs") > from)
+            .filter(|(_, word)| {
+                word.number_or_zero("startMs") < to && word.number_or_zero("endMs") > from
+            })
             .map(|(at, _)| at)
             .collect(),
         Side::Before => {
             let all: Vec<usize> = words
                 .iter()
                 .enumerate()
-                .filter(|(_, word)| num(word, "endMs") <= from)
+                .filter(|(_, word)| word.number_or_zero("endMs") <= from)
                 .map(|(at, _)| at)
                 .collect();
             all.iter()
@@ -112,7 +110,7 @@ fn word_indexes(script: &Value, clip: &Value, side: Side) -> Vec<usize> {
         Side::After => words
             .iter()
             .enumerate()
-            .filter(|(_, word)| num(word, "startMs") >= to)
+            .filter(|(_, word)| word.number_or_zero("startMs") >= to)
             .map(|(at, _)| at)
             .take(CONTEXT_WORDS)
             .collect(),
@@ -145,7 +143,7 @@ pub(crate) fn note_anchor(
     near: Option<usize>,
 ) -> Option<Value> {
     let said = if store::is_cut_in(clip) {
-        store::text(clip, "narration").to_owned()
+        clip.text("narration").to_owned()
     } else {
         spoken(script, &word_indexes(script, clip, Side::Text))
     };
@@ -186,12 +184,14 @@ pub fn range(start: f64, end: f64, parts: &[Value]) -> String {
     let part = (parts.len() > 1).then(|| {
         parts
             .iter()
-            .position(|one| start < num(one, "startMs") + num(one, "durationMs"))
+            .position(|one| {
+                start < one.number_or_zero("startMs") + one.number_or_zero("durationMs")
+            })
             .and_then(|at| parts.get(at))
             .or_else(|| parts.last())
     });
     let part = part.flatten();
-    let offset = part.map_or(0.0, |one| num(one, "startMs"));
+    let offset = part.map_or(0.0, |one| one.number_or_zero("startMs"));
     let audio = if part.is_some_and(|one| one.get("audio") == Some(&json!(true))) {
         "Audio "
     } else {
@@ -218,12 +218,12 @@ pub fn blocks_of(script: &Value) -> Vec<Value> {
                     note_anchor(
                         script,
                         clip,
-                        store::text(anchor, "quote"),
+                        anchor.text("quote"),
                         anchor.unsigned("start")
                             .map(|at| at as usize),
                     )
                 });
-                for line in edit_lines([store::text(note, "text")]) {
+                for line in edit_lines([note.text("text")]) {
                     if let Some(on) = &on {
                         let mut mark = json!({"note": edit_notes.len()});
                         if let (Some(fields), Some(on)) = (mark.as_object_mut(), on.as_object()) {
@@ -240,14 +240,14 @@ pub fn blocks_of(script: &Value) -> Vec<Value> {
             if !marks.is_empty() {
                 notes.insert("editMarks".to_owned(), json!(marks));
             }
-            let id = store::text(clip, "id");
+            let id = clip.text("id");
             let mut block = if store::is_cut_in(clip) {
-                let text = store::text(clip, "narration");
+                let text = clip.text("narration");
                 let read = read_ms(text);
                 json!({"id": id, "kind": "narration", "text": text, "readMs": read, "durationMs": read})
             } else {
                 let inside = word_indexes(script, clip, Side::Text);
-                let (start, end) = (num(clip, "startMs"), num(clip, "endMs"));
+                let (start, end) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
                 let mut block = json!({
                     "id": id,
                     "kind": "footage",
@@ -292,10 +292,10 @@ pub fn case_count(parts: &[Value]) -> usize {
 /// script runs as long as it was taught).
 pub fn target_ms(script: &Value) -> Option<[f64; 3]> {
     let minutes = |low: f64, aim: f64, high: f64| [low * 60_000.0, aim * 60_000.0, high * 60_000.0];
-    if !store::text(script, "channel").is_empty() {
+    if !script.text("channel").is_empty() {
         return None;
     }
-    let kind = match store::text(script, "kind") {
+    let kind = match script.text("kind") {
         "" => "interrogation",
         kind => kind,
     };
@@ -317,25 +317,20 @@ pub fn outline(script: &Value, blocks: &[Value]) -> Vec<Value> {
     let clips = store::clips(script);
     let mut out: Vec<Value> = Vec::new();
     if let Some(first) = clips.first() {
-        out.push(mark(
-            store::text(first, "id"),
-            "Opening".to_owned(),
-            "section",
-        ));
+        out.push(mark(first.text("id"), "Opening".to_owned(), "section"));
     }
     let parts = store::parts(script);
-    let has = |out: &[Value], id: &str| out.iter().any(|kept| store::text(kept, "blockId") == id);
+    let has = |out: &[Value], id: &str| out.iter().any(|kept| kept.text("blockId") == id);
     if parts.len() > 1 {
         let compilation = script.get("compilation") == Some(&json!(true));
-        let combined = store::text(script, "kind") == "courtroom"
-            && !compilation
-            && store::text(script, "channel").is_empty();
+        let combined =
+            script.text("kind") == "courtroom" && !compilation && script.text("channel").is_empty();
         let opening = if combined {
             clips.iter().position(store::is_cut_in)
         } else {
             clips.iter().position(|clip| {
                 store::is_cut_in(clip)
-                    && !matches!(store::text(clip, "narrationRole"), "intro" | "conclusion")
+                    && !matches!(clip.text("narrationRole"), "intro" | "conclusion")
             })
         };
         let body: &[Value] = match opening {
@@ -344,7 +339,8 @@ pub fn outline(script: &Value, blocks: &[Value]) -> Vec<Value> {
         };
         let part_at = |ms: f64| {
             parts.iter().position(|part| {
-                ms >= num(part, "startMs") && ms < num(part, "startMs") + num(part, "durationMs")
+                ms >= part.number_or_zero("startMs")
+                    && ms < part.number_or_zero("startMs") + part.number_or_zero("durationMs")
             })
         };
         if compilation {
@@ -359,7 +355,7 @@ pub fn outline(script: &Value, blocks: &[Value]) -> Vec<Value> {
                     continue;
                 }
                 previous_cut_in = false;
-                let Some(index) = part_at(num(clip, "startMs")) else {
+                let Some(index) = part_at(clip.number_or_zero("startMs")) else {
                     continue;
                 };
                 if seen.contains(&index) {
@@ -369,7 +365,7 @@ pub fn outline(script: &Value, blocks: &[Value]) -> Vec<Value> {
                 let Some(part) = parts.get(index) else {
                     continue;
                 };
-                let title = store::text(part, "title");
+                let title = part.text("title");
                 let (named, kind) = if part.get("reuse").is_some() {
                     (format!("Reused: {title}"), "case")
                 } else if expect_new {
@@ -382,7 +378,7 @@ pub fn outline(script: &Value, blocks: &[Value]) -> Vec<Value> {
                         "recording",
                     )
                 };
-                let id = store::text(clip, "id");
+                let id = clip.text("id");
                 if !has(&out, id) {
                     out.push(mark(id, named, kind));
                 }
@@ -390,23 +386,23 @@ pub fn outline(script: &Value, blocks: &[Value]) -> Vec<Value> {
         } else {
             for (index, part) in parts.iter().enumerate() {
                 let (start, end) = (
-                    num(part, "startMs"),
-                    num(part, "startMs") + num(part, "durationMs"),
+                    part.number_or_zero("startMs"),
+                    part.number_or_zero("startMs") + part.number_or_zero("durationMs"),
                 );
                 let Some(clip) = body.iter().find(|one| {
                     !store::is_cut_in(one)
-                        && num(one, "startMs") >= start
-                        && num(one, "startMs") < end
+                        && one.number_or_zero("startMs") >= start
+                        && one.number_or_zero("startMs") < end
                 }) else {
                     continue;
                 };
-                let title = store::text(part, "title");
+                let title = part.text("title");
                 let (named, kind) = if part.get("reuse").is_some() {
                     (format!("Reused: {title}"), "case")
                 } else {
                     (format!("Recording {}: {title}", index + 1), "recording")
                 };
-                let id = store::text(clip, "id");
+                let id = clip.text("id");
                 if !has(&out, id) {
                     out.push(mark(id, named, kind));
                 }
@@ -416,21 +412,17 @@ pub fn outline(script: &Value, blocks: &[Value]) -> Vec<Value> {
     if let Some(ending) = clips
         .iter()
         .rev()
-        .find(|clip| store::text(clip, "narrationRole") == "conclusion")
+        .find(|clip| clip.text("narrationRole") == "conclusion")
     {
-        out.push(mark(
-            store::text(ending, "id"),
-            "Ending".to_owned(),
-            "section",
-        ));
+        out.push(mark(ending.text("id"), "Ending".to_owned(), "section"));
     }
     let order = |id: &str| {
         blocks
             .iter()
-            .position(|block| store::text(block, "id") == id)
+            .position(|block| block.text("id") == id)
             .unwrap_or(usize::MAX)
     };
-    out.sort_by_key(|one| order(store::text(one, "blockId")));
+    out.sort_by_key(|one| order(one.text("blockId")));
     out
 }
 
@@ -438,12 +430,7 @@ pub fn outline(script: &Value, blocks: &[Value]) -> Vec<Value> {
 pub fn texts(blocks: &[Value]) -> Map<String, Value> {
     blocks
         .iter()
-        .map(|block| {
-            (
-                store::text(block, "id").to_owned(),
-                json!(store::text(block, "text")),
-            )
-        })
+        .map(|block| (block.text("id").to_owned(), json!(block.text("text"))))
         .collect()
 }
 

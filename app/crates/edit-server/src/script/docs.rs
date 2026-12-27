@@ -159,7 +159,7 @@ pub async fn export_doc(
 ) -> Result<Value, String> {
     let dir = store::script_dir(data, id).map_err(|error| error.message)?;
     let script = store::read(&dir).map_err(|error| error.message)?;
-    let title = store::text(&script, "title").to_owned();
+    let title = script.text("title").to_owned();
     let docx = base64::engine::general_purpose::STANDARD
         .decode(docx.trim())
         .unwrap_or_default();
@@ -214,13 +214,10 @@ pub async fn export_doc(
                 "{}: {} Google Doc made in {seconds} s: {}",
                 cloud::named(id, &title),
                 if draft { "draft" } else { "full" },
-                store::text(&doc, "url")
+                doc.text("url")
             );
             if !draft {
-                let (doc_id, url) = (
-                    store::text(&doc, "id").to_owned(),
-                    store::text(&doc, "url").to_owned(),
-                );
+                let (doc_id, url) = (doc.text("id").to_owned(), doc.text("url").to_owned());
                 mode
                     .update(
                         &dir,
@@ -271,8 +268,8 @@ pub async fn list_docs(app: &App, id: &str) -> Result<Value, String> {
         .items("files")
         .iter()
         .map(|file| doc_file(
-            store::text(file, "id"),
-            store::text(file, "name"),
+            file.text("id"),
+            file.text("name"),
             file.pointer(&format!("/appProperties/{KIND_PROPERTY}"))
                 .and_then(Value::as_str)
                 == Some("draft"),
@@ -295,8 +292,8 @@ pub async fn doc_comments(
             let listed = list_docs(app, id).await?;
             let live = listed
                 .as_array()
-                .and_then(|all| all.iter().find(|one| store::text(one, "state") == "live"))
-                .map(|one| store::text(one, "id").to_owned());
+                .and_then(|all| all.iter().find(|one| one.text("state") == "live"))
+                .map(|one| one.text("id").to_owned());
             let kept = || {
                 store::script_dir(data, id)
                     .ok()
@@ -352,7 +349,7 @@ pub async fn doc_comments(
         }
         let found = google(app, Method::GET, &path, None).await?;
         comments.extend(found.items("comments").to_vec());
-        page = store::text(&found, "nextPageToken").to_owned();
+        page = found.text("nextPageToken").to_owned();
         if page.is_empty() || comments.len() >= 2000 {
             break;
         }

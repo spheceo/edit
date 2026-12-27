@@ -188,19 +188,21 @@ impl Reviews {
         if current == "cancelling" {
             return;
         }
-        match text_of(event, "state") {
+        match event.string("state") {
             Some("queued") => {
-                *current = text_of(event, "waiting")
+                *current = event
+                    .string("waiting")
                     .filter(|s| !s.is_empty())
                     .unwrap_or("queued for export")
                     .to_owned()
             }
             Some("running") => {
-                *current = text_of(event, "phase")
+                *current = event
+                    .string("phase")
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| {
-                        let percent = event.number("progress").unwrap_or(0.) * 100.;
+                        let percent = event.number_or_zero("progress") * 100.;
                         format!("exporting {}%", percent.round())
                     })
             }
@@ -314,7 +316,7 @@ pub const SHARED: &str = "Shared for review";
 /// `project`'s review link, once it's been shared.
 pub fn link_of(app: &App, project: &str) -> Option<String> {
     let state = read(app);
-    let link = text_of(shared_of(&state, project)?, "url")?;
+    let link = shared_of(&state, project)?.string("url")?;
     (!link.is_empty()).then(|| link.to_owned())
 }
 
@@ -330,10 +332,6 @@ fn n_of(version: &Value) -> i64 {
     version.signed("n").unwrap_or(0)
 }
 
-fn text_of<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    value.string(name)
-}
-
 /// The newest version shared of the project.
 pub fn newest_version(app: &App, project: &str) -> Option<Value> {
     versions_of(shared_of(&read(app), project))
@@ -343,8 +341,9 @@ pub fn newest_version(app: &App, project: &str) -> Option<Value> {
 
 /// The edit a version's video is of.
 fn edit_of(version: &Value) -> String {
-    text_of(version, "made")
-        .or_else(|| text_of(version, "timeline"))
+    version
+        .string("made")
+        .or_else(|| version.string("timeline"))
         .unwrap_or_default()
         .to_owned()
 }
@@ -365,7 +364,7 @@ pub fn on_latest(state: &Value, project: &str) -> usize {
         .unwrap_or(0);
     notes_of(state)
         .filter(|note| {
-            text_of(note, "project") == Some(project)
+            note.string("project") == Some(project)
                 && note.signed("version") == Some(latest)
                 && is_root(note)
                 && note.get("fromApp") != Some(&Value::Bool(true))
@@ -381,7 +380,10 @@ pub fn next_share(app: &App, project: &str) -> (i64, bool) {
     // An approved cut stays approved. Another project's upload also lives
     // under that project's storage prefix, so never overwrite it in place.
     let replace = versions.iter().any(|one| {
-        n_of(one) == latest && text_of(one, "exportProject").is_none_or(|owner| owner == project)
+        n_of(one) == latest
+            && one
+                .string("exportProject")
+                .is_none_or(|owner| owner == project)
     }) && shared_of(&state, project)
         .and_then(|v| v.get("approved"))
         .is_none_or(Value::is_null)
@@ -393,8 +395,8 @@ pub fn next_share(app: &App, project: &str) -> (i64, bool) {
 pub fn open_counts(app: &App) -> HashMap<String, u64> {
     let mut out: HashMap<String, u64> = HashMap::new();
     for note in notes_of(&read(app)) {
-        if text_of(note, "status") == Some("open") && is_root(note) && note.get("fix").is_none() {
-            if let Some(project) = text_of(note, "project") {
+        if note.string("status") == Some("open") && is_root(note) && note.get("fix").is_none() {
+            if let Some(project) = note.string("project") {
                 *out.entry(project.to_owned()).or_default() += 1;
             }
         }
@@ -603,10 +605,10 @@ pub async fn view(app: &Arc<App>, id: &str) -> Value {
     let state = read(app);
     let shared = shared_of(&state, id);
     let mut notes: Vec<&Value> = notes_of(&state)
-        .filter(|note| text_of(note, "project") == Some(id))
+        .filter(|note| note.string("project") == Some(id))
         .collect();
     notes.sort_by(|a, b| {
-        let at = |note: &Value| note.number("ms").unwrap_or(0.0);
+        let at = |note: &Value| note.number_or_zero("ms");
         at(a).total_cmp(&at(b))
     });
     let edit_now = live
@@ -665,7 +667,7 @@ pub async fn view(app: &Arc<App>, id: &str) -> Value {
                 "author": note.value_or_null("author"),
                 "text": note.value_or_null("text"),
                 "status": note.value_or_null("status"),
-                "resolved": text_of(note, "status") == Some("done"),
+                "resolved": note.string("status") == Some("done"),
                 "reply_to": note.value_or_null("parentId"),
                 "from_app": note.get("fromApp") == Some(&Value::Bool(true)),
                 "frame": frame,
@@ -1425,7 +1427,7 @@ fn export_asked(
     asked.insert("loudness".to_owned(), json!(REVIEW_LOUDNESS));
     let mut options = exports::options_of(Some(&Value::Object(asked)))?;
     options.range.get_or_insert([0, edit.duration()]);
-    Ok((options, text_of(&export, "watermark").map(str::to_owned)))
+    Ok((options, export.owned_string("watermark")))
 }
 
 /// How the project's next share exports it, as the Share button asks (ShareDialog.tsx): the settings it was last shared
@@ -1819,14 +1821,14 @@ async fn export_end(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ended::Silent,
                 };
                 let Ok(value) = serde_json::from_str::<Value>(&event.text) else { continue };
-                if text_of(&value, "type") != Some("export") || text_of(&value, "id") != Some(project) {
+                if value.string("type") != Some("export") || value.string("id") != Some(project) {
                     continue;
                 }
                 app.reviews.export_status(project,&value);
-                match text_of(&value, "state") {
+                match value.string("state") {
                     Some("running") => app.jobs.beat(&share_key(project)),
                     Some("done") => {
-                        if let Some(path) = text_of(&value, "path") {
+                        if let Some(path) = value.string("path") {
                             return Ended::File(path.to_owned());
                         }
                     }
@@ -1834,7 +1836,7 @@ async fn export_end(
                     Some("failed") => {
                         return Ended::Failed(format!(
                             "{EXPORT_FAILED}{}",
-                            text_of(&value, "error").unwrap_or("see the log")
+                            value.string("error").unwrap_or("see the log")
                         ))
                     }
                     _ => {}
@@ -1873,7 +1875,7 @@ fn folders_of(
     share: &str,
 ) -> (String, String, String) {
     let timeline = latest
-        .and_then(|latest| text_of(latest, "timeline"))
+        .and_then(|latest| latest.string("timeline"))
         .unwrap_or(made_of)
         .to_owned();
     let prefix = format!("edit/reviews/{project}/{timeline}");
@@ -2063,7 +2065,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let args = args_of(app, project)?;
     if let Some(published) = args.get("published") {
         return Ok(Published {
-            url: text_of(published, "url").unwrap_or_default().to_owned(),
+            url: published.string("url").unwrap_or_default().to_owned(),
             version: published.signed("version").unwrap_or(0),
             replaced: published.get("replaced") == Some(&Value::Bool(true)),
             unchanged: published.get("unchanged") == Some(&Value::Bool(true)),
@@ -2073,7 +2075,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let Some(live) = app.store.get(project) else {
         return Err("no such project".to_owned());
     };
-    let path = text_of(&Value::Object(args.clone()), "path").map(str::to_owned);
+    let path = args.owned_string("path");
     let listed = app.exports.list(&home, project);
     let languages = languages_in(&args);
     let own = languages.first().cloned().unwrap_or_default();
@@ -2356,7 +2358,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 .and_then(|shared| shared.get_mut(project));
             let url = shared
                 .as_ref()
-                .and_then(|shared| text_of(shared, "url"))
+                .and_then(|shared| shared.string("url"))
                 .unwrap_or_default()
                 .to_owned();
             if let Some(version) = shared
@@ -2433,8 +2435,8 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 (described + publishing.elapsed()).as_secs_f64(),
             );
             let (Some(review_id), Some(url), Some(version)) = (
-                text_of(&answer, "reviewId"),
-                text_of(&answer, "url"),
+                answer.string("reviewId"),
+                answer.string("url"),
                 answer.signed("version"),
             ) else {
                 return Err("the cloud didn't say which review it published to".to_owned());
@@ -2452,7 +2454,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         };
         let was = shared.get(&source);
         let mut versions: Vec<Value> = match was {
-            Some(was) if text_of(was, "reviewId") == Some(review_id.as_str()) => {
+            Some(was) if was.string("reviewId") == Some(review_id.as_str()) => {
                 versions_of(Some(was))
             }
             _ => Vec::new(),
@@ -2470,7 +2472,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         }));
         let mut entry = json!({ "reviewId": review_id, "url": url, "versions": versions });
         if let Some(approved) = was.and_then(|was| was.get("approved")).filter(|_| {
-            unchanged && was.and_then(|was| text_of(was, "reviewId")) == Some(review_id.as_str())
+            unchanged && was.and_then(|was| was.string("reviewId")) == Some(review_id.as_str())
         }) {
             put(&mut entry, "approved", approved.clone());
         }
@@ -2676,8 +2678,8 @@ async fn published_before(app: &App, project: &str, id: &str) -> Option<(String,
                 == Some(id)
     })?;
     Some((
-        text_of(&review, "reviewId")?.to_owned(),
-        text_of(&review, "url")?.to_owned(),
+        review.owned_string("reviewId")?,
+        review.owned_string("url")?,
         n_of(found),
     ))
 }
@@ -2854,8 +2856,7 @@ async fn language_up(
     // A note can turn a replacement into a new version during a retry.
     // Its files must be uploaded under that version's own prefix.
     let video_key = format!("{prefix}/{code}/video.mp4");
-    if let Some(entry) =
-        kept("translated").filter(|v| text_of(v, "key") == Some(video_key.as_str()))
+    if let Some(entry) = kept("translated").filter(|v| v.string("key") == Some(video_key.as_str()))
     {
         return Ok((path, entry));
     }
@@ -3053,7 +3054,7 @@ fn stream_of<'a>(probe: &'a Value, kind: &str) -> Option<&'a Value> {
     probe
         .array("streams")?
         .iter()
-        .find(|one| text_of(one, "codec_type") == Some(kind))
+        .find(|one| one.string("codec_type") == Some(kind))
 }
 
 /// `path`'s lengths (none when it can't be read).
@@ -3746,14 +3747,16 @@ fn with_language_full(
     let entry = list
         .iter_mut()
         .find(|one| {
-            text_of(one, "code").is_some_and(|own| own.eq_ignore_ascii_case(code))
+            one.string("code")
+                .is_some_and(|own| own.eq_ignore_ascii_case(code))
                 && one.get("original") != Some(&Value::Bool(true))
-                && text_of(one, "key")
+                && one
+                    .string("key")
                     .and_then(|own| own.rsplit_once('/'))
                     .is_some_and(|(dir, _)| dir == folder)
         })
         .ok_or(())?;
-    if text_of(entry, "fullKey") == Some(key) {
+    if entry.string("fullKey") == Some(key) {
         return Ok(None);
     }
     put(entry, "fullKey", json!(key));
@@ -3869,8 +3872,8 @@ pub fn heard(
         if !one.is_object() || one.get("fromApp") == Some(&Value::Bool(true)) {
             continue;
         }
-        let id = text_of(one, "noteId").or_else(|| text_of(one, "id"));
-        let (Some(id), Some(project)) = (id, text_of(one, "sourceId")) else {
+        let id = one.string("noteId").or_else(|| one.string("id"));
+        let (Some(id), Some(project)) = (id, one.string("sourceId")) else {
             continue;
         };
         if one.get("deleted") == Some(&Value::Bool(true)) {
@@ -3878,16 +3881,16 @@ pub fn heard(
             continue;
         }
         let anchor = one.get("anchor").cloned().unwrap_or_else(|| json!({}));
-        let timed = text_of(&anchor, "kind") == Some("time");
+        let timed = anchor.string("kind") == Some("time");
         let was = notes.get(id).cloned();
-        let status = if text_of(one, "status") == Some("done") {
+        let status = if one.string("status") == Some("done") {
             "done"
         } else {
             "open"
         };
         let reopened = was
             .as_ref()
-            .is_some_and(|was| text_of(was, "status") == Some("done"))
+            .is_some_and(|was| was.string("status") == Some("done"))
             && status == "open";
         let mut note = match (&was, reopened) {
             (Some(Value::Object(was)), false) => was.clone(),
@@ -3910,7 +3913,7 @@ pub fn heard(
             })
             .or_else(|| {
                 was.as_ref()
-                    .and_then(|was| text_of(was, "reviewId"))
+                    .and_then(|was| was.string("reviewId"))
                     .map(str::to_owned)
             })
             .unwrap_or_default();
@@ -3974,7 +3977,7 @@ pub fn heard(
         if one.get("general") == Some(&Value::Bool(true)) {
             asks.insert("general".to_owned(), json!(true));
         }
-        if let Some(language) = text_of(one, "language").filter(|code| !code.is_empty()) {
+        if let Some(language) = one.string("language").filter(|code| !code.is_empty()) {
             asks.insert("language".to_owned(), json!(language));
         }
         note.insert("asks".to_owned(), Value::Object(asks));
@@ -4008,7 +4011,7 @@ fn forget(app: &App, project: &str) {
             shared.remove(project);
         }
         if let Some(notes) = state.get_mut("notes").and_then(Value::as_object_mut) {
-            notes.retain(|_, note| text_of(note, "project") != Some(project));
+            notes.retain(|_, note| note.string("project") != Some(project));
         }
     });
     if !share_going(app, project) {
@@ -4023,11 +4026,11 @@ pub fn clear_others(app: &App, project: &str, kept: i64) -> Vec<String> {
     let keep = versions
         .iter()
         .find(|one| n_of(one) == kept)
-        .and_then(|one| text_of(one, "path"))
+        .and_then(|one| one.string("path"))
         .map(str::to_owned);
     let mut deleted = Vec::new();
     for one in &versions {
-        let path = text_of(one, "path").unwrap_or_default();
+        let path = one.string("path").unwrap_or_default();
         if n_of(one) == kept || Some(path) == keep.as_deref() || path.is_empty() {
             continue;
         }
@@ -4116,12 +4119,12 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
     if rows.len() < 1000 {
         let alive: HashSet<&str> = rows
             .iter()
-            .filter_map(|row| text_of(row, "reviewId"))
+            .filter_map(|row| row.string("reviewId"))
             .collect();
         for (project, was) in before.object("shared").into_iter().flatten() {
-            let review = text_of(was, "reviewId").unwrap_or_default();
+            let review = was.string("reviewId").unwrap_or_default();
             let still = shared_of(&read(app), project)
-                .and_then(|now| text_of(now, "reviewId"))
+                .and_then(|now| now.string("reviewId"))
                 .map(str::to_owned);
             if alive.contains(review)
                 || share_going(app, project)
@@ -4137,7 +4140,7 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
             crate::diag::info!(
                 "review",
                 "{project}: its review link was deleted elsewhere ({}); forgotten here",
-                text_of(was, "url").unwrap_or_default()
+                was.string("url").unwrap_or_default()
             );
             let app = Arc::clone(app);
             let project = project.clone();
@@ -4150,7 +4153,7 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
         }
     }
     for row in rows {
-        let Some(project) = text_of(row, "sourceId") else {
+        let Some(project) = row.string("sourceId") else {
             continue;
         };
         let Some(was) = shared_of(&read(app), project).cloned() else {
@@ -4226,12 +4229,12 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
             .items("notes")
             .iter()
             .filter(|one| {
-                let id = text_of(one, "noteId");
+                let id = one.string("noteId");
                 id.is_some_and(|id| known.get("notes").and_then(|notes| notes.get(id)).is_none())
                     && one.get("fromApp") != Some(&Value::Bool(true))
                     && one.get("deleted") != Some(&Value::Bool(true))
                     && is_root(one)
-                    && text_of(one, "status") == Some("open")
+                    && one.string("status") == Some("open")
             })
             .cloned()
             .collect();
@@ -4241,7 +4244,7 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
         update(app, |state| heard(state, &missed, &projects));
         let mut who: Vec<String> = Vec::new();
         for one in &missed {
-            let author = text_of(one, "author").unwrap_or("someone").to_owned();
+            let author = one.string("author").unwrap_or("someone").to_owned();
             if !who.contains(&author) {
                 who.push(author);
             }
@@ -4250,14 +4253,14 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
             .store
             .get(project)
             .map(|live| live.project.name.clone())
-            .or_else(|| text_of(&review, "title").map(str::to_owned))
+            .or_else(|| review.owned_string("title"))
             .unwrap_or_else(|| project.clone());
         let message = format!(
             "{} open note{} from {} on “{title}” weren't heard until now: they're in, and the agent picks them up ({})",
             missed.len(),
             if missed.len() == 1 { "" } else { "s" },
             who.join(", "),
-            text_of(shared, "url").unwrap_or_default()
+            shared.string("url").unwrap_or_default()
         );
         crate::diag::error("review", &message);
         app.store.events.emit_value(&json!({ "type": "review-missed", "project": project, "notes": missed.len(), "message": message }));
@@ -4513,8 +4516,7 @@ async fn rescue_exports(
     // A different computer's legacy records use the original basename.
     // Never overwrite an existing archive at that address.
     for version in versions_of(shared) {
-        let (Some(path), Some(timeline)) =
-            (text_of(&version, "path"), text_of(&version, "timeline"))
+        let (Some(path), Some(timeline)) = (version.string("path"), version.string("timeline"))
         else {
             continue;
         };
@@ -4610,7 +4612,7 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
         crate::diag::info!(
             "review",
             "{name}: review link deleted ({}, {}; {files} files deleted)",
-            text_of(&shared, "url").unwrap_or_default(),
+            shared.string("url").unwrap_or_default(),
             if removed {
                 format!("{} versions, {} notes and replies", count("versions"), count("notes"))
             } else {
@@ -4637,9 +4639,9 @@ pub async fn pull_review_file(app: &Arc<App>, project: &str) -> Result<Value, St
     let n = n_of(&newest);
     let key = format!(
         "edit/reviews/{project}/{}/video.mp4",
-        text_of(&newest, "timeline").unwrap_or_default()
+        newest.string("timeline").unwrap_or_default()
     );
-    let path = text_of(&newest, "path").unwrap_or_default();
+    let path = newest.string("path").unwrap_or_default();
     let exported = Path::new(path);
     crate::drives::require(exported).await?;
     let folder = exported
@@ -4725,8 +4727,8 @@ pub async fn review_target(app: &App, input: &str) -> Result<String, String> {
     };
     for (project, shared) in read(app).object("shared").into_iter().flatten() {
         if matches(
-            text_of(shared, "url").unwrap_or_default(),
-            text_of(shared, "reviewId"),
+            shared.string("url").unwrap_or_default(),
+            shared.string("reviewId"),
         ) {
             return Ok(project.clone());
         }
@@ -4735,10 +4737,10 @@ pub async fn review_target(app: &App, input: &str) -> Result<String, String> {
         if let Ok(rows) = app.cloud.query("reviews:open", &json!({})).await {
             for row in rows.as_array().into_iter().flatten() {
                 if matches(
-                    text_of(row, "url").unwrap_or_default(),
-                    text_of(row, "reviewId"),
+                    row.string("url").unwrap_or_default(),
+                    row.string("reviewId"),
                 ) {
-                    if let Some(source) = text_of(row, "sourceId") {
+                    if let Some(source) = row.string("sourceId") {
                         return Ok(source.to_owned());
                     }
                 }

@@ -138,10 +138,6 @@ pub trait Conversation: Doc {
 
 type Notice<T> = Arc<Mutex<Option<<T as Conversation>::Name>>>;
 
-pub(crate) fn text_of(value: &Value, field: &str) -> String {
-    value.text(field).to_owned()
-}
-
 impl<S: Spec> TeamDocs<S>
 where
     S::Doc: Conversation,
@@ -397,7 +393,7 @@ where
     ) -> Result<bool, String> {
         let saved = Arc::new(AtomicBool::new(false));
         let noted = Arc::clone(&saved);
-        let by = text_of(&ending, "by");
+        let by = ending.text("by").to_owned();
         let signed = app.store.signed.clone();
         let changed = self
             .change(
@@ -408,8 +404,8 @@ where
                     if !doc.permitted(signed.granted().as_deref()) {
                         return Ok(false);
                     }
-                    let holder = text_of(&ending, "holder");
-                    let state = text_of(&ending, "state");
+                    let holder = ending.text("holder").to_owned();
+                    let state = ending.text("state").to_owned();
                     let time = |key: &str| ending.get(key).and_then(number).unwrap_or(0);
                     let (started_at, ended_at) = (time("startedAt"), time("endedAt"));
                     if let Some(run) = doc.run() {
@@ -432,10 +428,10 @@ where
                         .filter(|tools| !tools.is_empty())
                         .cloned();
                     *doc.run() = Some(Run {
-                        what: text_of(&ending, "what"),
+                        what: ending.text("what").to_owned(),
                         state: state.clone(),
                         holder,
-                        by: text_of(&ending, "by"),
+                        by: ending.text("by").to_owned(),
                         started_at,
                         ended_at: Some(ended_at),
                         error: ending
@@ -448,7 +444,7 @@ where
                     if ending.boolean("interrupted") != Some(true) {
                         doc.append(Turn {
                             role: "claude".to_owned(),
-                            text: text_of(&ending, "text"),
+                            text: ending.text("text").to_owned(),
                             at: ended_at,
                             worked_ms: Some(time("workedMs")),
                             tools,

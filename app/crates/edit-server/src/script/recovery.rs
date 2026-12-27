@@ -115,8 +115,7 @@ impl Task {
                 }
                 job.check()?;
                 if !chat::read(dir).last().is_some_and(|last| {
-                    store::text(last, "role") == "editor"
-                        && store::text(last, "text").starts_with(&report)
+                    last.text("role") == "editor" && last.text("text").starts_with(&report)
                 }) {
                     job.say(dir, &report, Some(cost), false);
                 }
@@ -222,7 +221,7 @@ impl Kept {
         self.at <= now
             && now - self.at <= MAX_AGE
             && self.attempts <= 2
-            && store::text(script, "status") == "ready"
+            && script.text("status") == "ready"
             && !store::truthy(script.get("stoppedAt"))
             && self.signature == signature(script)
     }
@@ -244,7 +243,7 @@ fn launch(app: &Arc<App>, id: &str, script: &Value, saved: Kept) -> Result<Value
     app.script.jobs.start_with_recovery(
         &data,
         id,
-        store::text(script, "title"),
+        script.text("title"),
         work,
         Some(json!(saved)),
         move |job| async move {
@@ -389,7 +388,7 @@ pub(super) fn legacy(app: &Arc<App>, listed: crate::jobs::Job) -> Result<(), Str
             let status: Value = serde_json::from_slice(&raw).map_err(|_| CHANGED)?;
             if status.get("resume").is_some()
                 || (status.get("running") != Some(&Value::Bool(true))
-                    && store::text(&status, "error") != super::jobs::INTERRUPTED)
+                    && status.text("error") != super::jobs::INTERRUPTED)
                 || status
                     .unsigned("startedAt")
                     .is_none_or(|at| at > listed.started_ms)
@@ -412,7 +411,7 @@ pub(super) fn legacy(app: &Arc<App>, listed: crate::jobs::Job) -> Result<(), Str
     let task = match from_bun(work, kept, &script) {
         Ok(task) => task,
         Err(error) => {
-            let why = if store::text(work, "kind") == "review" {
+            let why = if work.text("kind") == "review" {
                 "The interrupted review could not be applied automatically. Check the open review notes and ask to apply the remaining feedback.".to_owned()
             } else {
                 format!("{error} Review the saved script, then start the work again.")
@@ -437,12 +436,9 @@ pub(super) fn legacy(app: &Arc<App>, listed: crate::jobs::Job) -> Result<(), Str
 }
 
 fn from_bun(work: &Value, kept: &Value, script: &Value) -> Result<Task, String> {
-    let kind = store::text(work, "kind");
+    let kind = work.text("kind");
     let build = work.boolean("build").unwrap_or(false);
-    let mut asked = Message::new(store::text(
-        work,
-        if kind == "build" { "note" } else { "request" },
-    ));
+    let mut asked = Message::new(work.text(if kind == "build" { "note" } else { "request" }));
     let files = |key: &str| -> Result<Vec<String>, String> {
         work.get(key)
             .map(|v| serde_json::from_value(v.clone()).map_err(|_| CHANGED.to_owned()))
@@ -631,7 +627,7 @@ async fn old_review_is_held_for_manual_recovery_without_disclosing_the_note_ids(
     assert!(legacy(&app, row).is_err());
     let status = app.script.jobs.status(&data, id).unwrap();
     assert_eq!(status.get("running"), Some(&Value::Bool(false)));
-    assert!(store::text(&status, "error").contains("remaining feedback"));
+    assert!(status.text("error").contains("remaining feedback"));
     assert!(!status.to_string().contains("private-note"));
     assert!(std::fs::read_to_string(dir.join("build.json"))
         .unwrap()

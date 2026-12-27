@@ -87,17 +87,13 @@ pub fn own_place_of(key: &str) -> Option<String> {
         .then(|| place.to_owned())
 }
 
-fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    value.string(name)
-}
-
 /// A channel's key.
 pub fn key_of(channel: &Value) -> &str {
-    text(channel, "key").unwrap_or_default()
+    channel.string("key").unwrap_or_default()
 }
 
 pub fn title_of(channel: &Value) -> &str {
-    text(channel, "title").unwrap_or_default()
+    channel.string("title").unwrap_or_default()
 }
 
 pub fn archived_of(channel: &Value) -> bool {
@@ -111,11 +107,11 @@ pub fn masked(channel: &Value) -> bool {
 /// The style a channel's edits are made in: the one set on its page, else its narration's (the editor's recording
 /// an interrogation, a voice bodycam).
 pub fn style_of(channel: &Value) -> Style {
-    let set = text(channel, "style").and_then(creation_style);
+    let set = channel.string("style").and_then(creation_style);
     set.unwrap_or_else(|| {
         let recorded = channel
             .get("narration")
-            .and_then(|narration| text(narration, "kind"))
+            .and_then(|narration| narration.string("kind"))
             == Some("recorded");
         if recorded {
             Style::Interrogation
@@ -200,7 +196,8 @@ impl Channels {
                 if key.is_empty() {
                     continue;
                 }
-                let group = text(channel, "group")
+                let group = channel
+                    .string("group")
                     .filter(|group| !group.is_empty())
                     .map(str::to_owned)
                     .or_else(|| {
@@ -233,7 +230,7 @@ impl Channels {
             .known
             .iter()
             .find(|one| key_of(one) == channel)
-            .and_then(|one| text(one, "group"))
+            .and_then(|one| one.string("group"))
             .filter(|group| !group.is_empty())
             .map(str::to_owned);
         let key = named.or_else(|| {
@@ -507,8 +504,8 @@ pub async fn voice_of(app: &App, project: &edit_core::Project) -> Option<String>
         match app.channels.channel_of(Some(channel)) {
             Some(known) => {
                 let narration = known.get("narration");
-                if narration.and_then(|narration| text(narration, "kind")) == Some("voice") {
-                    if let Some(voice) = narration.and_then(|narration| text(narration, "id")) {
+                if narration.and_then(|narration| narration.string("kind")) == Some("voice") {
+                    if let Some(voice) = narration.and_then(|narration| narration.string("id")) {
                         return Some(voice.to_owned());
                     }
                 }
@@ -694,12 +691,16 @@ pub async fn taught_of(app: &App, channel: &str) -> ApiResult<Value> {
         .map(|lane| ((*lane).to_owned(), Value::Array(Vec::new())))
         .collect();
     for item in [skills?, templates?, sounds?].into_iter().flat_map(as_list) {
-        let kind = text(&item, "kind").unwrap_or_default();
-        if kind == "skill" && text(&item, "name").is_some_and(|name| name.starts_with(ADDON_PREFIX))
+        let kind = item.string("kind").unwrap_or_default();
+        if kind == "skill"
+            && item
+                .string("name")
+                .is_some_and(|name| name.starts_with(ADDON_PREFIX))
         {
             continue;
         }
-        let place = text(&item, "key")
+        let place = item
+            .string("key")
             .and_then(own_place_of)
             .unwrap_or_default();
         let Some((owner, lane)) = lane_of(&place) else {
@@ -725,8 +726,8 @@ pub fn used_voices(given: &[Value]) -> Vec<Value> {
         .collect();
     for channel in given {
         let narration = channel.get("narration");
-        if narration.and_then(|narration| text(narration, "kind")) == Some("voice") {
-            if let Some(voice) = narration.and_then(|narration| text(narration, "id")) {
+        if narration.and_then(|narration| narration.string("kind")) == Some("voice") {
+            if let Some(voice) = narration.and_then(|narration| narration.string("id")) {
                 used.push(json!({ "voice": voice, "label": title_of(channel), "channel": key_of(channel) }));
             }
         }
@@ -835,15 +836,18 @@ pub fn trello_of(given: &Value) -> ApiResult<Value> {
 
 /// Who narrates, as the page sends it.
 pub fn narration_of(given: &Value) -> ApiResult<Value> {
-    match text(given, "kind") {
+    match given.string("kind") {
         Some("recorded") => Ok(json!({ "kind": "recorded" })),
         Some("voice") => {
-            let id = text(given, "id").map(str::trim).filter(|id| !id.is_empty());
+            let id = given
+                .string("id")
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
             match id {
                 Some(id) => Ok(json!({
                     "kind": "voice",
                     "id": id,
-                    "name": text(given, "name").unwrap_or(id),
+                    "name": given.string("name").unwrap_or(id),
                 })),
                 None => Err(bad(
                     "narration is {kind: \"voice\", id, name} or {kind: \"recorded\"}",
@@ -1024,7 +1028,7 @@ pub(crate) async fn linked_channel(
     match app.cloud.query(path, &args).await {
         Ok(row) => Ok(row
             .get("summary")
-            .and_then(|summary| text(summary, "channel"))
+            .and_then(|summary| summary.string("channel"))
             .map(str::to_owned)),
         Err(failure) if matches!(failure.status, Some(403 | 404)) => Ok(None),
         Err(failure) => Err(convex_asked(&failure)),

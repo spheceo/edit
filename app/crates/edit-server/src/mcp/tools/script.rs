@@ -53,10 +53,6 @@ fn published_of(article: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn field<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.text(key)
-}
-
 // ---------------------------------------------------------------------------------------------------- research
 
 async fn add_article(call: ToolCall) -> Answer {
@@ -67,8 +63,8 @@ async fn add_article(call: ToolCall) -> Answer {
             .await?;
     Ok(text(format!(
         "saved \"{}\" ({}{}) to the project's articles, and added {photos} of its photos to the review",
-        field(&article, "title"),
-        field(&article, "outlet"),
+        article.text("title"),
+        article.text("outlet"),
         published_of(&article)
     )))
 }
@@ -81,22 +77,22 @@ async fn case_articles(call: ToolCall) -> Answer {
     if let Some(wanted) = call.string("id") {
         let article = articles
             .iter()
-            .find(|own| field(own, "id") == wanted)
+            .find(|own| own.text("id") == wanted)
             .ok_or_else(|| format!("no article {wanted}"))?;
         return Ok(text(format!(
             "{} ({}{})\n{}\n\n{}",
-            field(article, "title"),
-            field(article, "outlet"),
+            article.text("title"),
+            article.text("outlet"),
             published_of(article),
-            field(article, "url"),
-            field(article, "text")
+            article.text("url"),
+            article.text("text")
         )));
     }
     if let Some(find) = call.string("find").filter(|find| !find.trim().is_empty()) {
         let needle = find.to_ascii_lowercase();
         let mut found = Vec::new();
         for article in &articles {
-            let body = field(article, "text");
+            let body = article.text("text");
             let chars: Vec<char> = body.chars().collect();
             let lower: Vec<char> = body.to_ascii_lowercase().chars().collect();
             let wanted: Vec<char> = needle.chars().collect();
@@ -115,8 +111,8 @@ async fn case_articles(call: ToolCall) -> Answer {
                     .unwrap_or_default();
                 found.push(format!(
                     "[{} · {}] …{shown}…",
-                    field(article, "outlet"),
-                    field(article, "id")
+                    article.text("outlet"),
+                    article.text("id")
                 ));
                 from = end.max(at + wanted.len());
             }
@@ -133,11 +129,11 @@ async fn case_articles(call: ToolCall) -> Answer {
             .map(|article| {
                 format!(
                     "{} · {} ({}{})\n   {}",
-                    field(article, "id"),
-                    field(article, "title"),
-                    field(article, "outlet"),
+                    article.text("id"),
+                    article.text("title"),
+                    article.text("outlet"),
                     published_of(article),
-                    field(article, "summary")
+                    article.text("summary")
                 )
             })
             .collect::<Vec<_>>()
@@ -159,7 +155,7 @@ async fn look_at_found(call: ToolCall) -> Answer {
     let count = clamp(call.int("count"), 24, 1, 36);
     let waiting: Vec<Value> = crate::research::items(call.app.store.home(), &call.project)
         .into_iter()
-        .filter(|item| field(item, "status") == "new")
+        .filter(|item| item.text("status") == "new")
         .collect();
     let total = waiting.len();
     let shown: Vec<&Value> = waiting.iter().skip(offset).take(count).collect();
@@ -176,7 +172,7 @@ async fn look_at_found(call: ToolCall) -> Answer {
             let tag = if words.is_empty() {
                 ""
             } else if crate::research_web::names_case(
-                &format!("{} {}", field(item, "title"), field(item, "page")),
+                &format!("{} {}", item.text("title"), item.text("page")),
                 &words,
             )
             .is_some()
@@ -188,9 +184,9 @@ async fn look_at_found(call: ToolCall) -> Answer {
             format!(
                 "{} {} — {} ({}){tag}",
                 offset + index + 1,
-                field(item, "id"),
-                field(item, "title"),
-                field(item, "page")
+                item.text("id"),
+                item.text("title"),
+                item.text("page")
             )
         })
         .collect::<Vec<_>>()
@@ -227,13 +223,13 @@ async fn use_found(call: ToolCall) -> Answer {
     let home = call.app.store.home().to_path_buf();
     let candidate = crate::research::items(&home, &call.project)
         .into_iter()
-        .find(|own| field(own, "id") == found);
+        .find(|own| own.text("id") == found);
     if let Some(candidate) = candidate
-        .filter(|one| field(one, "status") != "kept" && call.flag("not_a_person") != Some(true))
+        .filter(|one| one.text("status") != "kept" && call.flag("not_a_person") != Some(true))
     {
         let urls: Vec<String> = crate::research::articles(&home, &call.project)
             .iter()
-            .map(|article| field(article, "url").to_owned())
+            .map(|article| article.text("url").to_owned())
             .collect();
         if let Some((false, why)) = crate::research_web::tied_to_case(
             &candidate,
@@ -244,7 +240,7 @@ async fn use_found(call: ToolCall) -> Answer {
         {
             return Err(format!(
                 "kept nothing: {found} isn't tied to this case: {why} ({}). A picture is this case's only when its page is about it; choose another (look_at_found), or collect_images naming the case's people; a place or a thing, never a person, is kept with not_a_person: true (labelled \"Illustrative image\" unless its page is about this case)",
-                field(&candidate, "page")
+                candidate.text("page")
             )
             .into());
         }
@@ -257,7 +253,7 @@ async fn use_found(call: ToolCall) -> Answer {
         .ok_or("it was kept but isn't in the media bin")?;
     Ok(text(format!(
         "kept {found}: media {media} ({})",
-        field(&item, "title")
+        item.text("title")
     )))
 }
 
@@ -581,8 +577,8 @@ async fn insert_compilation_case(call: ToolCall) -> Answer {
             id: request.clone(),
             at,
             number,
-            title: call.string("title").map(str::to_owned),
-            intro: call.string("intro").map(str::to_owned),
+            title: call.owned_string("title"),
+            intro: call.owned_string("intro"),
             before: call
                 .int("before_block")
                 .and_then(|before| usize::try_from(before).ok()),

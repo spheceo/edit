@@ -3,6 +3,7 @@
 //! never sees the picture, only the words, so a case whose news nobody matched has its verified date from here.
 //! Reading it helps the script and never holds it up: given up on after a minute, and a failure leaves no stamp.
 
+use crate::fields::Fields as _;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -13,7 +14,6 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::store;
-use super::tidy::num;
 use crate::camera_clock::{civil_from_days, days_from_civil};
 use crate::diag;
 
@@ -142,7 +142,7 @@ pub fn spoken(date: &str) -> String {
 /// The seconds looked at in each recording.
 #[allow(clippy::cast_possible_truncation)]
 fn looks(script: &Value) -> Vec<Vec<i64>> {
-    let whole = [json!({ "startMs": 0, "durationMs": num(script, "durationMs") })];
+    let whole = [json!({ "startMs": 0, "durationMs": script.number_or_zero("durationMs") })];
     let parts = match store::parts(script) {
         [] => whole.as_slice(),
         parts => parts,
@@ -152,8 +152,8 @@ fn looks(script: &Value) -> Vec<Vec<i64>> {
         .map(|part| {
             LOOK_AT
                 .iter()
-                .filter(|second| *second * 1_000.0 < num(part, "durationMs"))
-                .map(|second| (num(part, "startMs") / 1_000.0 + second).round() as i64)
+                .filter(|second| *second * 1_000.0 < part.number_or_zero("durationMs"))
+                .map(|second| (part.number_or_zero("startMs") / 1_000.0 + second).round() as i64)
                 .collect()
         })
         .collect()
@@ -211,7 +211,7 @@ pub async fn stamps_of(script: &Value, footage: &Path) -> Vec<Value> {
             diag::warn!(
                 "script",
                 "{}: the footage's date stamp couldn't be read: {error}",
-                store::text(script, "title")
+                script.text("title")
             );
             Vec::new()
         }
@@ -222,10 +222,10 @@ pub async fn stamps_of(script: &Value, footage: &Path) -> Vec<Value> {
 /// The stamps for the writer's evidence: said once when every recording shows the same day.
 pub fn text(stamps: &[Value], recordings: usize, unit: &str) -> Option<String> {
     let first = stamps.first()?;
-    let date = |one: &Value| spoken(store::text(one, "date"));
+    let date = |one: &Value| spoken(one.text("date"));
     let one_day = stamps
         .iter()
-        .all(|one| store::text(one, "date") == store::text(first, "date"));
+        .all(|one| one.text("date") == first.text("date"));
     let said = if one_day {
         let where_ = if recordings > 1 {
             if stamps.len() == recordings {
@@ -239,7 +239,7 @@ pub fn text(stamps: &[Value], recordings: usize, unit: &str) -> Option<String> {
         format!(
             "{} (the picture shows \"{}\"{where_})",
             date(first),
-            store::text(first, "shown")
+            first.text("shown")
         )
     } else {
         stamps
@@ -249,7 +249,7 @@ pub fn text(stamps: &[Value], recordings: usize, unit: &str) -> Option<String> {
                     "{unit} {}: {} (shows \"{}\")",
                     one.get("recording").unwrap_or(&Value::Null),
                     date(one),
-                    store::text(one, "shown")
+                    one.text("shown")
                 )
             })
             .collect::<Vec<_>>()

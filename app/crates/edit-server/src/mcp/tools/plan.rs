@@ -387,7 +387,7 @@ pub(super) fn sound_of(project: &Project, fields: &Map<String, Value>) -> Option
     })?;
     let picture_link = picture.link.as_deref()?;
     let start = fields.signed("start").unwrap_or(picture.start);
-    let from = fields.number("source_in").unwrap_or(0.0);
+    let from = fields.number_or_zero("source_in");
     let media = fields.string("media");
     project
         .clips

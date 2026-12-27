@@ -41,8 +41,8 @@ pub struct Clip {
 impl Clip {
     pub fn of(value: &Value) -> Self {
         Self {
-            start: num(value, "startMs"),
-            end: num(value, "endMs"),
+            start: value.number_or_zero("startMs"),
+            end: value.number_or_zero("endMs"),
             cut_in: store::is_cut_in(value),
             body: value.as_object().cloned().unwrap_or_default(),
         }
@@ -94,10 +94,6 @@ fn new_id() -> String {
     crate::transcribe::uuid()
 }
 
-pub(crate) fn num(value: &Value, field: &str) -> f64 {
-    value.number(field).unwrap_or(0.0)
-}
-
 /// A time as the script keeps it: whole milliseconds written whole.
 #[allow(clippy::cast_possible_truncation)]
 pub fn whole(ms: f64) -> Value {
@@ -114,8 +110,8 @@ pub fn words_of(script: &Value) -> Vec<Word> {
     store::words(script)
         .iter()
         .map(|word| {
-            let id = store::text(word, "id");
-            let text = store::text(word, "text");
+            let id = word.text("id");
+            let text = word.text("text");
             Word {
                 id: id.to_owned(),
                 text: text.to_owned(),
@@ -124,8 +120,8 @@ pub fn words_of(script: &Value) -> Vec<Word> {
                     .and_then(Value::as_str)
                     .unwrap_or(text)
                     .to_owned(),
-                start: num(word, "startMs"),
-                end: num(word, "endMs"),
+                start: word.number_or_zero("startMs"),
+                end: word.number_or_zero("endMs"),
                 speaker: word.owned_string("speaker"),
             }
         })
@@ -165,13 +161,13 @@ fn spans_of(words: &[Word], start: f64, end: f64) -> Vec<(usize, usize)> {
 /// occurrence of its words nearest them (any case); None when unanchored or gone.
 fn located(anchor: Option<&Value>, text: &[u16]) -> Option<(usize, usize, String)> {
     let anchor = anchor?;
-    let quote = store::text(anchor, "quote");
+    let quote = anchor.text("quote");
     if quote.is_empty() {
         return None;
     }
     let needle: Vec<u16> = quote.encode_utf16().collect();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let start = num(anchor, "start").max(0.0) as usize;
+    let start = anchor.number_or_zero("start").max(0.0) as usize;
     let found = |hay: &[u16], needle: &[u16]| -> Option<usize> {
         if needle.is_empty() || hay.len() < needle.len() {
             return None;
@@ -241,9 +237,7 @@ pub(super) fn retime_notes(source: &Clip, clip: &mut Clip, old: &[Word], new: &[
             continue;
         };
         let moved = (|| {
-            let quote = store::text(anchor, "quote")
-                .encode_utf16()
-                .collect::<Vec<_>>();
+            let quote = anchor.text("quote").encode_utf16().collect::<Vec<_>>();
             if quote.is_empty() {
                 return None;
             }
@@ -349,8 +343,8 @@ fn join_notes(last: &mut Clip, clip: &Clip, words: &[Word]) {
         if let Some(anchor) = note.get_mut("anchor").filter(|one| one.is_object()) {
             #[allow(clippy::cast_precision_loss)]
             let (start, end) = (
-                num(anchor, "start") + shift as f64,
-                num(anchor, "end") + shift as f64,
+                anchor.number_or_zero("start") + shift as f64,
+                anchor.number_or_zero("end") + shift as f64,
             );
             let fields = store::object(anchor);
             fields.insert("start".to_owned(), whole(start));
@@ -727,7 +721,7 @@ pub fn polish(clips: &[Clip], words: &[Word], duration: f64) -> (Vec<Clip>, usiz
 pub fn part_at(parts: &[Value], ms: f64) -> usize {
     parts
         .iter()
-        .position(|part| ms < num(part, "startMs") + num(part, "durationMs"))
+        .position(|part| ms < part.number_or_zero("startMs") + part.number_or_zero("durationMs"))
         .unwrap_or(parts.len().saturating_sub(1))
 }
 
@@ -1009,10 +1003,10 @@ pub fn fit_to_parts(clips: &[Clip], parts: &[Value], words: &[Word]) -> Vec<Clip
             let spans: Vec<(f64, f64)> = parts
                 .iter()
                 .map(|part| {
-                    let from = num(part, "startMs");
+                    let from = part.number_or_zero("startMs");
                     (
                         clip.start.max(from),
-                        clip.end.min(from + num(part, "durationMs")),
+                        clip.end.min(from + part.number_or_zero("durationMs")),
                     )
                 })
                 .filter(|(start, end)| *end >= start + 100.0)

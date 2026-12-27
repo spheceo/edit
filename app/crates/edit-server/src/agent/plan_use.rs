@@ -36,12 +36,7 @@ fn reading(meter: &Value, at: u64) -> Reading {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|row| {
-            Some((
-                row.string("display_name")?.to_owned(),
-                row.number("percent")?,
-            ))
-        })
+        .filter_map(|row| Some((row.owned_string("display_name")?, row.number("percent")?)))
         .collect();
     let pct = |k: &str| meter.get(k)?.get("utilization")?.as_f64();
     let resets = |k: &str| meter.get(k)?.get("resets_at")?.as_str().map(str::to_owned);

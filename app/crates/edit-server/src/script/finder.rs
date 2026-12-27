@@ -384,7 +384,7 @@ fn ytdlp_hits(found: &[Value]) -> Vec<Hit> {
         .filter_map(|one| {
             let seconds = one.number("duration")?;
             Some(Hit {
-                id: one.string("id")?.to_owned(),
+                id: one.owned_string("id")?,
                 title: one.text("title").chars().take(180).collect(),
                 channel: one.text("channel").to_owned(),
                 duration_ms: (seconds * 1000.0).trunc(),
@@ -556,7 +556,7 @@ fn case_names(dir: &Path, script: &Value) -> Vec<String> {
     names.extend(
         store::parts(script)
             .iter()
-            .map(|part| store::text(part, "title").to_owned())
+            .map(|part| part.text("title").to_owned())
             .filter(|title| !title.trim().is_empty()),
     );
     names.truncate(100);
@@ -566,12 +566,12 @@ fn case_names(dir: &Path, script: &Value) -> Vec<String> {
 /// The case as the planner and each reader see it: its title, names, research and the footage it has.
 pub fn case_of(script: &Value, names: &[String], research: Option<&Value>) -> String {
     let parts = store::parts(script);
-    let duration = |value: &Value| value.number("durationMs").unwrap_or(0.0);
+    let duration = |value: &Value| value.number_or_zero("durationMs");
     let footage: Vec<String> = if parts.is_empty() {
-        let own = store::text(script, "sourceUrl");
+        let own = script.text("sourceUrl");
         vec![format!(
             "Recording 1: \"{}\" ({}){}",
-            store::text(script, "title"),
+            script.text("title"),
             clock(duration(script)),
             if own.is_empty() {
                 String::new()
@@ -584,11 +584,11 @@ pub fn case_of(script: &Value, names: &[String], research: Option<&Value>) -> St
             .iter()
             .enumerate()
             .map(|(at, part)| {
-                let url = store::text(part, "url");
+                let url = part.text("url");
                 format!(
                     "Recording {}: \"{}\" ({}){}",
                     at + 1,
-                    store::text(part, "title"),
+                    part.text("title"),
                     clock(duration(part)),
                     if url.is_empty() {
                         String::new()
@@ -605,16 +605,17 @@ pub fn case_of(script: &Value, names: &[String], research: Option<&Value>) -> St
         .flatten()
         .take(6)
         .map(|article| {
-            let published = store::text(article, "published");
+            let published = article.text("published");
             format!(
                 "- {}{}: {}",
-                store::text(article, "title"),
+                article.text("title"),
                 if published.is_empty() {
                     String::new()
                 } else {
                     format!(" ({published})")
                 },
-                store::text(article, "summary")
+                article
+                    .text("summary")
                     .chars()
                     .take(400)
                     .collect::<String>()
@@ -622,7 +623,7 @@ pub fn case_of(script: &Value, names: &[String], research: Option<&Value>) -> St
         })
         .collect();
     [
-        format!("Case: {}", store::text(script, "title")),
+        format!("Case: {}", script.text("title")),
         if names.is_empty() {
             String::new()
         } else {
@@ -712,10 +713,6 @@ async fn ask(app: &App, job: &Job, question: Question) -> Result<Value, String> 
     }
 }
 
-fn text_field(value: &Value, field: &str) -> String {
-    value.text(field).trim().to_owned()
-}
-
 async fn plan_for(
     app: &App,
     job: &Job,
@@ -771,7 +768,7 @@ async fn plan_for(
         find: answer.get("find") == Some(&json!(true)) && !queries.is_empty(),
         count: asked.clamp(1, MOST_ADDS),
         queries,
-        looking: text_field(&answer, "looking"),
+        looking: answer.text("looking").trim().to_owned(),
         place: answer.get("place") == Some(&json!(true)),
     })
 }
@@ -947,16 +944,16 @@ async fn read_one(
             (to > from && from <= hit.duration_ms).then(|| Moment {
                 from_ms: from,
                 to_ms: to.min(hit.duration_ms),
-                what: text_field(one, "what"),
+                what: one.text("what").trim().to_owned(),
             })
         })
         .collect();
     Ok(Reading {
         verdict,
-        label: text_field(&answer, "label"),
-        why: text_field(&answer, "why"),
+        label: answer.text("label").trim().to_owned(),
+        why: answer.text("why").trim().to_owned(),
         moments,
-        same_as: text_field(&answer, "sameAs"),
+        same_as: answer.text("sameAs").trim().to_owned(),
     })
 }
 
@@ -990,7 +987,7 @@ async fn search(
     }
     let mut names = case_names(dir, script);
     let case = case_of(script, &names, None);
-    names.push(store::text(script, "title").to_owned());
+    names.push(script.text("title").to_owned());
     let candidates = rank(&results, &links::keys_in(script), &names, MAX_READ);
     job.stage(&format!("Checking {} videos", candidates.len()));
     let done = AtomicU64::new(0);
@@ -1150,7 +1147,7 @@ pub fn start(app: &Arc<App>, id: &str, asked: &Message, build: bool) -> Result<V
     }
     keep(&dir, &hunting_of(asked, build));
     let title = store::read(&dir)
-        .map(|script| store::text(&script, "title").to_owned())
+        .map(|script| script.text("title").to_owned())
         .unwrap_or_default();
     let mut args = Map::new();
     args.insert("title".to_owned(), json!(title));
@@ -1184,7 +1181,7 @@ pub async fn find_within(
             ..hunting_of(asked, build)
         },
     );
-    let title = store::read(dir).map(|script| store::text(&script, "title").to_owned());
+    let title = store::read(dir).map(|script| script.text("title").to_owned());
     let mut args = Map::new();
     args.insert("title".to_owned(), json!(title.unwrap_or_default()));
     app.jobs.begin(KIND, id, args, "", Some("reading the ask"));
@@ -1387,7 +1384,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
         let found = crate::spawn_blocking(move || {
             let title = store::read(&looked)
                 .ok()
-                .map(|script| store::text(&script, "title").to_owned());
+                .map(|script| script.text("title").to_owned());
             (kept(&looked).is_some(), title)
         })
         .await

@@ -177,7 +177,7 @@ async fn every_project(app: &Arc<App>) -> Vec<(String, String, f64)> {
         let (Some(id), Some(name)) = (item.string("id"), item.string("name")) else {
             continue;
         };
-        let at = item.number("updated_ms").unwrap_or(0.0) as u64;
+        let at = item.number_or_zero("updated_ms") as u64;
         let number = |name: &str| item.get("summary")?.get(name)?.as_f64();
         let seconds = length(number("durationFrames"), number("fps"));
         rows.entry(id.to_owned())

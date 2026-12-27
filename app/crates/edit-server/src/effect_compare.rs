@@ -186,7 +186,7 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
     };
     let mut rest = String::new();
     let times = if call.flag("every_frame") {
-        let start = call.number("start").unwrap_or(0.).max(0.);
+        let start = call.number("start").unwrap_or(0.0).max(0.);
         let end = call
             .number("end")
             .filter(|t| *t > start)

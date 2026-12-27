@@ -52,12 +52,8 @@ fn signed(value: f64, places: usize) -> String {
     }
 }
 
-fn string<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
-    args.string(name)
-}
-
 fn filled<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
-    string(args, name).filter(|value| !value.trim().is_empty())
+    args.string(name).filter(|value| !value.trim().is_empty())
 }
 
 fn project_of(app: &App, id: &str) -> Result<Arc<edit_core::Project>, String> {
@@ -967,7 +963,8 @@ pub async fn library_tool(call: Call) -> Answer {
     project_of(app, project)?;
     cloud_on(app)?;
     let kind = kind_arg(args.get("kind"))?;
-    let words: Vec<String> = string(args, "query")
+    let words: Vec<String> = args
+        .string("query")
         .map(|query| {
             query
                 .to_lowercase()
@@ -998,7 +995,7 @@ pub async fn library_tool(call: Call) -> Answer {
         words.iter().all(|word| said.contains(word.as_str()))
     })
     .collect();
-    let query = string(args, "query").unwrap_or_default();
+    let query = args.string("query").unwrap_or_default();
     if kind == "font" {
         let kept = refresh_cloud_fonts(app).await;
         if listed.is_empty() {
@@ -1125,7 +1122,7 @@ async fn read_one(call: &Call, kind: &str, name: &str, here: &[String]) -> Answe
     let into = scratch.path().join("item");
     let version = listed.as_ref().ok_or("Missing library version")?;
     let files = version.files.as_ref().ok_or("Missing library files")?;
-    if kind == "template" && string(&call.args, "detail") != Some("source") {
+    if kind == "template" && call.args.string("detail") != Some("source") {
         let inputs = files
             .iter()
             .filter(|f| edit_effect_spec::INPUTS.contains(&f.path.as_str()))
@@ -1464,7 +1461,7 @@ pub async fn use_from_library(call: Call) -> Answer {
         let shapes: Vec<String> = footage
             .iter()
             .map(|(path, one)| {
-                let seconds = one.number("seconds").unwrap_or(0.0);
+                let seconds = one.number_or_zero("seconds");
                 let size = match (one.number("width"), one.number("height")) {
                     (Some(width), Some(height)) => format!(" {width}x{height}"),
                     _ => String::new(),
@@ -1534,7 +1531,7 @@ fn line(args: &Value, field: &str, most: usize) -> Result<String, String> {
 }
 
 fn reason_of(args: &Value) -> Option<String> {
-    string(args, "reason")
+    args.string("reason")
         .filter(|reason| !reason.is_empty())
         .map(str::to_owned)
 }
@@ -1569,7 +1566,7 @@ fn template_publication(
             format!("{name} already exists here (latest version {expected}). Use another name with as, or base_version {expected} only to deliberately publish the next version of this design.")
         });
     }
-    let intentional_variation = string(args, "for") == Some("channel")
+    let intentional_variation = args.string("for") == Some("channel")
         && args.get("allow_override") == Some(&Value::Bool(true));
     if own.is_none_or(|item| item.archived) && !intentional_variation {
         if let Some(item) = named.filter(|item| !item.archived).find(|item| {
@@ -1703,7 +1700,7 @@ pub async fn save_to_library(call: Call) -> Answer {
         }));
     }
     if kind == "sound" {
-        if let Some(media_id) = string(args, "media_id") {
+        if let Some(media_id) = args.string("media_id") {
             return save_audio(app, project, args, media_id).await;
         }
     }
@@ -1913,7 +1910,7 @@ pub async fn archive_in_library(call: Call) -> Answer {
     }
     teacher_only(app, "Putting it away")?;
     let name = library_name(args.get("name"), "name")?;
-    let is_skill = string(args, "kind") == Some("skill");
+    let is_skill = args.string("kind") == Some("skill");
     if is_skill && name == library::GLOBAL {
         return Err("the global skill stays: it's Edit's own".to_owned());
     }
@@ -1994,7 +1991,7 @@ pub async fn remember_edit_lesson(
     if let Some(reserved) = skills::reserved_name(&skill) {
         return Err(reserved);
     }
-    let given_text = string(&args, "text").map(str::to_owned);
+    let given_text = args.owned_string("text");
     let changing = args.get("change").is_some_and(|one| !one.is_null());
     let intro_given = args.get("intro_sounds").is_some_and(|one| !one.is_null());
     if !changing
@@ -2015,7 +2012,7 @@ pub async fn remember_edit_lesson(
     {
         return Err("note is at most 160 characters: when to read it".to_owned());
     }
-    let queued = string(&args, "queued_source").map(str::to_owned);
+    let queued = args.owned_string("queued_source");
     let dry = args.get("dry_run") == Some(&Value::Bool(true));
     if !skills::known(app) && queued.is_none() {
         skills::refresh(app).await;

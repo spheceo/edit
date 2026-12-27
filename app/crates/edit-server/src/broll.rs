@@ -187,7 +187,7 @@ fn caption_lines(track: &Value) -> Vec<Value> {
                         .filter_map(|seg| seg.string("utf8"))
                         .collect();
                     let said = said.trim();
-                    let at = event.number("tStartMs").unwrap_or(0.0) / 1000.0;
+                    let at = event.number_or_zero("tStartMs") / 1000.0;
                     (!said.is_empty()).then(|| json!({ "at": at, "text": said }))
                 })
                 .collect()
@@ -369,7 +369,7 @@ pub async fn read_broll_source(call: ToolCall) -> Answer {
         )
         .await?;
     }
-    let from = call.number("start").unwrap_or(0.0);
+    let from = call.number_or_zero("start");
     let until = call.number("end").unwrap_or(f64::INFINITY);
     let words: Vec<String> = call
         .string("phrase")
@@ -387,7 +387,7 @@ pub async fn read_broll_source(call: ToolCall) -> Answer {
             lines
                 .iter()
                 .filter(|line| {
-                    let at = line.number("at").unwrap_or(0.0);
+                    let at = line.number_or_zero("at");
                     let said = line.text("text").to_lowercase();
                     at >= from
                         && at <= until
@@ -673,7 +673,7 @@ pub async fn record_broll_observations(call: ToolCall) -> Answer {
 }
 
 pub async fn capture_evidence(call: ToolCall) -> Answer {
-    let Some(url) = call.string("url").map(str::to_owned) else {
+    let Some(url) = call.owned_string("url") else {
         return Err("url is required".into());
     };
     let (app, project) = (&call.app, call.project.as_str());

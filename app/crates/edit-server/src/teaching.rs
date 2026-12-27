@@ -495,10 +495,6 @@ pub fn quotes(text: &str, line: &str) -> bool {
     true
 }
 
-fn field(one: &Value, name: &str) -> String {
-    one.text(name).trim().to_owned()
-}
-
 /// The lessons taught already that `text`, kept as `name` for `reason`, contradicts, and where it reaches past the
 /// person's words. None when it couldn't be checked (no model now): the lesson is kept, and the agent says it wasn't.
 pub async fn review(
@@ -583,13 +579,14 @@ pub async fn review(
         .iter()
         .filter_map(|one| {
             let skill = one.string("skill")?;
-            let line = field(one, "line");
+            let line = one.text("line").trim().to_owned();
             (by_name.contains_key(skill) && !line.is_empty()).then(|| Problem {
                 kind: "conflict".to_owned(),
                 skill: skill.to_owned(),
                 line,
-                why: field(one, "why"),
-                subject: Some(field(one, "subject")).filter(|subject| !subject.is_empty()),
+                why: one.text("why").trim().to_owned(),
+                subject: Some(one.text("subject").trim().to_owned())
+                    .filter(|subject| !subject.is_empty()),
             })
         })
         .collect();
@@ -625,7 +622,10 @@ pub async fn review(
             if kind != "broader-than-reason" && kind != "override-beyond-reason" {
                 return None;
             }
-            let (skill, line) = (field(one, "skill"), field(one, "line"));
+            let (skill, line) = (
+                one.text("skill").trim().to_owned(),
+                one.text("line").trim().to_owned(),
+            );
             if skill.is_empty() || line.is_empty() {
                 return None;
             }
@@ -638,8 +638,9 @@ pub async fn review(
                 kind: kind.to_owned(),
                 skill,
                 line,
-                why: field(one, "why"),
-                subject: Some(field(one, "subject")).filter(|subject| !subject.is_empty()),
+                why: one.text("why").trim().to_owned(),
+                subject: Some(one.text("subject").trim().to_owned())
+                    .filter(|subject| !subject.is_empty()),
             })
         })
         .collect();

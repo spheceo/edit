@@ -26,13 +26,9 @@ pub fn has(id: &str, given: Option<&HashSet<String>>) -> bool {
     given.is_none_or(|given| given.contains(id))
 }
 
-fn text<'a>(script: &'a Value, field: &str) -> Option<&'a str> {
-    script.string(field)
-}
-
 /// The kind of work a script (or its row) is.
 pub fn work_of(script: &Value) -> &'static str {
-    let kind = text(script, "kind").unwrap_or("interrogation");
+    let kind = script.string("kind").unwrap_or("interrogation");
     if script.boolean("compilation") == Some(true) {
         return match kind {
             "courtroom" => COURTROOM_COMPILATION,
@@ -49,14 +45,14 @@ pub fn work_of(script: &Value) -> &'static str {
 
 /// A channel's script: who was given the channel may see and write it.
 pub fn is_channel_script(script: &Value) -> bool {
-    on_channel(text(script, "channel"))
+    on_channel(script.string("channel"))
 }
 
 /// May see and write this script.
 pub fn sees(script: &Value, who: &SignedIn) -> bool {
     if is_channel_script(script) {
         who.channel_allows(
-            text(script, "channel"),
+            script.string("channel"),
             "script",
             script.pointer("/createdBy/sub").and_then(Value::as_str),
         )

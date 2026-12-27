@@ -79,15 +79,11 @@ async fn info(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Info, String> {
     let json: Value = serde_json::from_str(&asked.stdout)
         .map_err(|error| format!("yt-dlp's details: {error}"))?;
     Ok(Info {
-        duration: json.number("duration").unwrap_or(0.0),
+        duration: json.number_or_zero("duration"),
         formats: json.items("formats").to_vec(),
         way: asked.way,
         proxy: asked.proxy,
     })
-}
-
-fn num(value: &Value, field: &str) -> f64 {
-    value.number(field).unwrap_or(0.0)
 }
 
 /// The video's storyboard and its picture stream, from yt-dlp's formats.
@@ -99,19 +95,21 @@ pub fn video_of(id: &str, info: Info) -> Video {
             one.string("format_id")
                 .is_some_and(|format| format.starts_with("sb"))
                 && one.array("fragments").is_some_and(|list| !list.is_empty())
-                && num(one, "width") > 0.0
+                && one.number_or_zero("width") > 0.0
         })
         .collect();
     boards.sort_by(|a, b| {
-        num(b, "width")
-            .partial_cmp(&num(a, "width"))
+        b.number_or_zero("width")
+            .partial_cmp(&a.number_or_zero("width"))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let board = boards.first();
     let mut sheets = Vec::new();
     let mut every = 0.0;
     if let Some(board) = board {
-        let per = (num(board, "rows").max(1.0) * num(board, "columns").max(1.0)).max(1.0);
+        let per = (board.number_or_zero("rows").max(1.0)
+            * board.number_or_zero("columns").max(1.0))
+        .max(1.0);
         let fragments = board.items("fragments").to_vec();
         let full = fragments
             .first()
@@ -145,20 +143,20 @@ pub fn video_of(id: &str, info: Info) -> Video {
                 && one
                     .string("vcodec")
                     .is_some_and(|codec| codec.starts_with("avc1"))
-                && num(one, "height") <= 1080.0
+                && one.number_or_zero("height") <= 1080.0
         })
         .collect();
     streams.sort_by(|a, b| {
-        num(b, "height")
-            .partial_cmp(&num(a, "height"))
+        b.number_or_zero("height")
+            .partial_cmp(&a.number_or_zero("height"))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     Video {
         id: id.to_owned(),
         duration: info.duration,
         every,
-        columns: board.map_or(0, |one| num(one, "columns") as u64),
-        rows: board.map_or(0, |one| num(one, "rows") as u64),
+        columns: board.map_or(0, |one| one.number_or_zero("columns") as u64),
+        rows: board.map_or(0, |one| one.number_or_zero("rows") as u64),
         sheets,
         stream: streams
             .first()

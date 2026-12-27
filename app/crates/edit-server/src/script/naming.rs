@@ -91,22 +91,15 @@ fn plain(text: &str) -> String {
     joined.chars().take(48).collect()
 }
 
-fn strings<'a>(value: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
-    value.items(field).iter()
-}
-
 /// Labels by speaker id, unique (a second "Officer" is "Officer 2"), and the suspects named.
 fn read(answer: &Value, known: &BTreeMap<&str, usize>) -> (Vec<(String, String)>, Vec<String>) {
     let mut labels: Vec<(String, String)> = Vec::new();
-    for speaker in strings(answer, "speakers") {
-        let id = store::text(speaker, "id");
+    for speaker in answer.items("speakers").iter() {
+        let id = speaker.text("id");
         if !known.contains_key(id) || labels.iter().any(|(had, _)| had == id) {
             continue;
         }
-        let (name, role) = (
-            plain(store::text(speaker, "name")),
-            plain(store::text(speaker, "role")),
-        );
+        let (name, role) = (plain(speaker.text("name")), plain(speaker.text("role")));
         let base = match (name.is_empty(), role.is_empty()) {
             (false, false) => format!("{name} ({role})"),
             (false, true) => name,
@@ -123,7 +116,7 @@ fn read(answer: &Value, known: &BTreeMap<&str, usize>) -> (Vec<(String, String)>
         labels.push((id.to_owned(), label));
     }
     let mut suspects: Vec<String> = Vec::new();
-    for one in strings(answer, "suspects").filter_map(Value::as_str) {
+    for one in answer.items("suspects").iter().filter_map(Value::as_str) {
         let one = plain(one);
         if one.chars().count() > 1 && !suspects.contains(&one) {
             suspects.push(one);
@@ -144,7 +137,7 @@ pub async fn name_voices(
     let groups: Vec<(&str, Vec<&Word>)> = if parts.len() > 1 {
         let mut groups: Vec<(&str, Vec<&Word>)> = parts
             .iter()
-            .map(|part| (store::text(part, "title"), Vec::new()))
+            .map(|part| (part.text("title"), Vec::new()))
             .collect();
         for word in &words {
             if let Some((_, own)) = groups.get_mut(part_at(parts, word.start)) {
@@ -153,7 +146,7 @@ pub async fn name_voices(
         }
         groups
     } else {
-        vec![(store::text(script, "title"), words.iter().collect())]
+        vec![(script.text("title"), words.iter().collect())]
     };
     let mut suspects: Vec<String> = Vec::new();
     for (title, words) in groups {

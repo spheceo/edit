@@ -116,11 +116,10 @@ async fn settle_one(app: &Arc<App>, id: &str) {
         return;
     }
     // Not written yet (still importing, or the build failed and waits for a retry): kept queued.
-    if store::text(&script, "status") != "ready" || script.get("builtAt").is_none_or(Value::is_null)
-    {
+    if script.text("status") != "ready" || script.get("builtAt").is_none_or(Value::is_null) {
         return;
     }
-    let title = store::text(&script, "title").to_owned();
+    let title = script.text("title").to_owned();
     let hold = queued.get("hold") == Some(&Value::Bool(true));
     let prompt = (queued.get("start") == Some(&Value::Bool(true))).then(|| {
         queued

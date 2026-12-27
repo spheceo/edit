@@ -261,7 +261,7 @@ fn run(
         "{}: {} words in {:.1} s",
         file.display(),
         transcript.words.len(),
-        heard.number("ms").unwrap_or(0.0) / 1000.0
+        heard.number_or_zero("ms") / 1000.0
     );
     Ok(transcript)
 }

@@ -1521,7 +1521,7 @@ async fn doc_signed_in(app: &App, id: &str) -> Option<(String, String)> {
     )
     .await?;
     let about: Value = serde_json::from_slice(&about.bytes().await.ok()?).ok()?;
-    let name = super::store::text(&about, "name").to_owned();
+    let name = about.text("name").to_owned();
     let export = google(
         app,
         &format!("drive/v3/files/{encoded}/export?mimeType=text/html"),
@@ -1869,10 +1869,6 @@ fn strings_of(items: &[Value]) -> Vec<String> {
         .collect()
 }
 
-fn array_of<'a>(card: &'a Value, key: &str) -> &'a [Value] {
-    card.items(key)
-}
-
 fn numbered(case: &str) -> bool {
     !case.is_empty() && case.bytes().all(|byte| byte.is_ascii_digit())
 }
@@ -1884,7 +1880,7 @@ fn case_number(case: &str) -> u64 {
 /// A Trello card's sources: its description's, then its attachments', checklists' and comments' (not thumbnails).
 pub fn card_sources(card: &Value) -> Vec<Source> {
     let description = source_lines(card.text("desc"));
-    let labels = array_of(card, "attachmentLabels");
+    let labels = card.items("attachmentLabels");
     let excluded: HashSet<String> = labels
         .iter()
         .filter_map(Value::as_str)
@@ -1894,7 +1890,7 @@ pub fn card_sources(card: &Value) -> Vec<Source> {
         .collect();
     let labeled: Vec<String> = labels
         .iter()
-        .chain(array_of(card, "attachments"))
+        .chain(card.items("attachments"))
         .flat_map(|item| match item {
             Value::String(text) if is(&REFERENCE_LABEL, text) || excluded.contains(text) => {
                 Vec::new()
@@ -1910,8 +1906,8 @@ pub fn card_sources(card: &Value) -> Vec<Source> {
             other => strings_of(std::slice::from_ref(other)),
         })
         .collect();
-    let mut rest: Vec<Value> = array_of(card, "checklists").to_vec();
-    rest.extend(array_of(card, "comments").iter().cloned());
+    let mut rest: Vec<Value> = card.items("checklists").to_vec();
+    rest.extend(card.items("comments").iter().cloned());
     let mut extra_lines = labeled;
     extra_lines.extend(strings_of(&rest));
     let mut out = description;
@@ -2021,7 +2017,7 @@ async fn look_up(app: &App, url: &str) -> Result<(String, String, u64), String> 
         })
         .cloned();
     let Some((row, source)) = row.and_then(|row| {
-        let source = row.string("sourceId")?.to_owned();
+        let source = row.owned_string("sourceId")?;
         Some((row, source))
     }) else {
         return Err("That review link isn't one of Edit's videos: only a video shared for review from Edit can be put in whole.".to_owned());

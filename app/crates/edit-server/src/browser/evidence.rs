@@ -359,7 +359,10 @@ fn in_chrome(
         if let Some(error) = drawn.string("error") {
             return Err(error.to_owned());
         }
-        let (width, height) = (number(&drawn, "width"), number(&drawn, "height"));
+        let (width, height) = (
+            drawn.number_or_zero("width"),
+            drawn.number_or_zero("height"),
+        );
         let found = rects(drawn.get("lines"));
         let column = column_of(drawn.get("column"));
         let clip = match column {
@@ -382,7 +385,7 @@ fn in_chrome(
         return Ok(Capture {
             path: path.to_string_lossy().into_owned(),
             url: url.to_owned(),
-            title: format!("{name}, page {}", number(&drawn, "page")),
+            title: format!("{name}, page {}", drawn.number_or_zero("page")),
             width: clip.width,
             height: clip.height,
             lines: (!found.is_empty()).then(|| lines_in(&found, clip)),
@@ -499,10 +502,6 @@ fn headless_free(agent: &str) -> String {
         .skip_while(|char| char.is_ascii_digit() || *char == '.')
         .collect();
     format!("{before}Chrome/{major}.0.0.0{tail}")
-}
-
-fn number(value: &Value, key: &str) -> f64 {
-    value.number(key).unwrap_or(0.0)
 }
 
 fn rect_of(value: &Value) -> Option<Rect> {

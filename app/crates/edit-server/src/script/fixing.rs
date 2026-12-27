@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::blocks::{blocks_of, length};
 use super::reviews::{self, Mark};
-use super::store;
+
 use crate::review_notes::{from_app, Replies};
 use crate::{diag, App};
 
@@ -50,12 +50,12 @@ pub fn feedback_of(plan: &Value) -> Vec<Feedback> {
         .filter_map(|one| {
             Some(Feedback {
                 id: one.string("id")?.trim().to_owned(),
-                outcome: match store::text(one, "outcome") {
+                outcome: match one.text("outcome") {
                     "changed" => Outcome::Changed,
                     "answered" => Outcome::Answered,
                     _ => Outcome::Open,
                 },
-                said: one.string("said")?.to_owned(),
+                said: one.owned_string("said")?,
             })
         })
         .collect()
@@ -69,7 +69,7 @@ fn anchor_block(note: &Value) -> Option<&str> {
 
 fn quote(note: &Value) -> &str {
     note.get("anchor")
-        .map_or("", |anchor| store::text(anchor, "quote").trim())
+        .map_or("", |anchor| anchor.text("quote").trim())
 }
 
 /// What a suggestion puts in ("" deletes), else the composer's suggested words.
@@ -77,12 +77,13 @@ fn wanted(note: &Value) -> Option<&str> {
     if let Some(given) = note.string("replacement") {
         return Some(given);
     }
-    Some(store::text(note, "suggestion").trim()).filter(|given| !given.is_empty())
+    Some(note.text("suggestion").trim()).filter(|given| !given.is_empty())
 }
 
 /// What a note's intent lets the agent change, said to it.
 fn rules(note: &Value) -> String {
-    let intent: String = store::text(note, "intent")
+    let intent: String = note
+        .text("intent")
         .to_lowercase()
         .chars()
         .filter(|char| !matches!(char, '_' | '-' | ' ' | '/'))
@@ -112,7 +113,7 @@ fn rules(note: &Value) -> String {
             format!("\nThe reviewer suggests these exact words in place of the anchored ones: \"{wanted}\". Use them as written, adjusting only what grammar around them needs.")
         });
     }
-    if store::text(note, "scope") == "everywhere" {
+    if note.text("scope") == "everywhere" {
         out.push_str("\nThe reviewer asks for this everywhere: carry it out wherever the same thing occurs in the script, not only where the note is anchored.");
     }
     out.trim().to_owned()
@@ -120,10 +121,10 @@ fn rules(note: &Value) -> String {
 
 /// A block as the reviewer knows it.
 fn place_name(block: &Value) -> String {
-    if store::text(block, "kind") != "footage" {
+    if block.text("kind") != "footage" {
         return "a cut-in's narration".to_owned();
     }
-    match store::text(block, "label") {
+    match block.text("label") {
         "" => "a footage clip".to_owned(),
         label => format!("the footage clip at {label}"),
     }
@@ -131,15 +132,15 @@ fn place_name(block: &Value) -> String {
 
 fn thread(threads: &Replies<'_>, note: &Value, mark: &str, quoted: bool) -> String {
     threads
-        .under(store::text(note, "id"))
+        .under(note.text("id"))
         .map(|reply| {
             let ours = from_app(reply);
             let who = match (ours, quoted) {
                 (true, true) => "Edit (an earlier fix)",
                 (true, false) => "Edit",
-                (false, _) => store::text(reply, "author"),
+                (false, _) => reply.text("author"),
             };
-            let text = store::text(reply, "text").trim();
+            let text = reply.text("text").trim();
             if quoted {
                 format!("\n{mark}{who}: \"{text}\"")
             } else {
@@ -163,15 +164,15 @@ pub(super) fn brief(threads: &Replies<'_>, script: &Value, notes: &[Value]) -> S
             let quote = quote(note);
             let place = blocks
                 .iter()
-                .find(|block| Some(store::text(block, "id")) == anchor_block(note))
-                .map(|block| format!("{} ({})", place_name(block), store::text(block, "id")));
+                .find(|block| Some(block.text("id")) == anchor_block(note))
+                .map(|block| format!("{} ({})", place_name(block), block.text("id")));
             let on = match (place, quote.is_empty()) {
                 (Some(place), false) => format!("on {place}, on the words \"{quote}\""),
                 (Some(place), true) => format!("on {place}"),
                 (None, false) => format!("on the words \"{quote}\", which are no longer in the script"),
                 (None, true) => "on the whole script".to_owned(),
             };
-            let fixed = store::text(note, "fixSummary");
+            let fixed = note.text("fixSummary");
             let again = note.get("notFixedAt").is_some()
                 || note.get("doneInVersion").is_some_and(|one| !one.is_null())
                 || !fixed.is_empty();
@@ -191,9 +192,9 @@ pub(super) fn brief(threads: &Replies<'_>, script: &Value, notes: &[Value]) -> S
             };
             format!(
                 "[{}] {}, {on}.{rules}\n<<<NOTE\n{}\nNOTE>>>{replies}{again}",
-                store::text(note, "id"),
-                store::text(note, "author"),
-                store::text(note, "text").trim()
+                note.text("id"),
+                note.text("author"),
+                note.text("text").trim()
             )
         })
         .collect();
@@ -208,7 +209,7 @@ pub(super) fn done_brief(threads: &Replies<'_>, script: &Value, notes: &[Value])
         .map(|note| {
             let place = blocks
                 .iter()
-                .find(|block| Some(store::text(block, "id")) == anchor_block(note))
+                .find(|block| Some(block.text("id")) == anchor_block(note))
                 .map_or_else(String::new, |block| format!(" ({})", place_name(block)));
             let on = match quote(note) {
                 "" => "on the whole script".to_owned(),
@@ -217,15 +218,15 @@ pub(super) fn done_brief(threads: &Replies<'_>, script: &Value, notes: &[Value])
             let version = note
                 .signed("doneInVersion")
                 .map_or_else(String::new, |n| format!(", done in v{n}"));
-            let done = match store::text(note, "fixSummary") {
+            let done = match note.text("fixSummary") {
                 "" => String::new(),
                 done => format!("\n  Done: {done}"),
             };
             format!(
                 "[{}] {}, {on}{version}:\n  {}{done}{}",
-                store::text(note, "id"),
-                store::text(note, "author"),
-                store::text(note, "text").trim(),
+                note.text("id"),
+                note.text("author"),
+                note.text("text").trim(),
                 thread(threads, note, "  - ", false)
             )
         })
@@ -331,15 +332,15 @@ fn range(block: &str, start: usize, end: usize) -> Value {
 /// block taken out by an empty range at the next block kept, and notes for the editor added.
 fn ranges_of(before: &Value, after: &Value) -> Vec<Value> {
     let (old, next) = (blocks_of(before), blocks_of(after));
-    let find = |id: &str| old.iter().find(|one| store::text(one, "id") == id);
+    let find = |id: &str| old.iter().find(|one| one.text("id") == id);
     let mut out = Vec::new();
     for block in &next {
-        let (id, text) = (store::text(block, "id"), store::text(block, "text"));
+        let (id, text) = (block.text("id"), block.text("text"));
         let whole = range(id, 0, length(text));
         match find(id) {
             None => out.push(whole),
-            Some(was) if store::text(was, "text") != text => out.extend(
-                word_ranges(store::text(was, "text"), text)
+            Some(was) if was.text("text") != text => out.extend(
+                word_ranges(was.text("text"), text)
                     .into_iter()
                     .map(|(start, end)| range(id, start, end)),
             ),
@@ -348,20 +349,20 @@ fn ranges_of(before: &Value, after: &Value) -> Vec<Value> {
             Some(_) => {}
         }
     }
-    let kept: HashSet<&str> = next.iter().map(|one| store::text(one, "id")).collect();
+    let kept: HashSet<&str> = next.iter().map(|one| one.text("id")).collect();
     for (index, gone) in old.iter().enumerate() {
-        if kept.contains(store::text(gone, "id")) {
+        if kept.contains(gone.text("id")) {
             continue;
         }
         let at = old
             .iter()
             .skip(index + 1)
             .chain(next.last())
-            .map(|later| store::text(later, "id"))
+            .map(|later| later.text("id"))
             .find(|id| kept.contains(id));
         let marked = |id: &str| {
             out.iter()
-                .any(|one| store::text(one, "blockId") == id && one.get("start") == Some(&json!(0)))
+                .any(|one| one.text("blockId") == id && one.get("start") == Some(&json!(0)))
         };
         if let Some(id) = at.filter(|id| !marked(id)) {
             out.push(range(id, 0, 0));
@@ -374,7 +375,7 @@ fn ranges_of(before: &Value, after: &Value) -> Vec<Value> {
 fn readable(text: &str, before: &Value, after: &Value) -> String {
     let mut names: HashMap<String, String> = HashMap::new();
     for block in blocks_of(after).iter().chain(&blocks_of(before)) {
-        let id = store::text(block, "id");
+        let id = block.text("id");
         // Short ids ("c1") could be words; Script mode's own are longer.
         if id.len() >= 6 {
             names
@@ -442,7 +443,7 @@ pub async fn settle(
         + 1;
     let all = ranges_of(before, after);
     let changed = differs(before, after);
-    let word = |note: &Value| given.iter().find(|one| one.id == store::text(note, "id"));
+    let word = |note: &Value| given.iter().find(|one| one.id == note.text("id"));
     let theirs: HashSet<&str> = pulled
         .iter()
         .filter(|note| changed && word(note).is_some_and(|one| one.outcome == Outcome::Changed))
@@ -450,7 +451,7 @@ pub async fn settle(
         .collect();
     let mut open = 0;
     for note in pulled {
-        let id = store::text(note, "id");
+        let id = note.text("id");
         let one = word(note);
         let said = one
             .filter(|one| !one.said.trim().is_empty())
@@ -464,12 +465,12 @@ pub async fn settle(
                 let block = anchor_block(note);
                 let own: Vec<Value> = all
                     .iter()
-                    .filter(|one| Some(store::text(one, "blockId")) == block)
+                    .filter(|one| Some(one.text("blockId")) == block)
                     .cloned()
                     .collect();
                 let ranges = if own.is_empty() {
                     all.iter()
-                        .filter(|one| !theirs.contains(store::text(one, "blockId")))
+                        .filter(|one| !theirs.contains(one.text("blockId")))
                         .cloned()
                         .collect()
                 } else {

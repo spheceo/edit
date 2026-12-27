@@ -95,7 +95,7 @@ pub fn last_chunks(folder: &Path) -> Option<LastChunks> {
         .iter()
         .filter_map(|one| {
             Some((
-                one.string("key")?.to_owned(),
+                one.owned_string("key")?,
                 one.signed("at")?,
                 one.signed("frames")?,
             ))
@@ -122,13 +122,13 @@ pub struct ChunkPlan {
 pub fn read_plan(folder: &Path) -> Option<ChunkPlan> {
     let text = std::fs::read_to_string(folder.join("plan-v1.json")).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
-    let extension = value.string("extension")?.to_owned();
+    let extension = value.owned_string("extension")?;
     let chunks: Vec<(String, i64, i64)> = value
         .array("chunks")?
         .iter()
         .filter_map(|one| {
             Some((
-                one.string("key")?.to_owned(),
+                one.owned_string("key")?,
                 one.signed("start")?,
                 one.signed("end")?,
             ))

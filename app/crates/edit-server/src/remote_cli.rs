@@ -214,23 +214,19 @@ async fn devices(signed: &Signed) -> Result<Vec<Value>, String> {
     Ok(value.items("devices").to_vec())
 }
 
-fn field<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.text(key)
-}
-
 /// The one computer `name` means: its machine id, its name, or a unique part of its name or email.
 pub fn find_device<'a>(all: &'a [Value], name: &str) -> Result<&'a Value, String> {
     let wanted = name.to_lowercase();
     let exact: Vec<&Value> = all
         .iter()
-        .filter(|one| field(one, "machine") == name || slug(field(one, "name")) == slug(name))
+        .filter(|one| one.text("machine") == name || slug(one.text("name")) == slug(name))
         .collect();
     let found: Vec<&Value> = if exact.is_empty() {
         all.iter()
             .filter(|one| {
-                field(one, "name").to_lowercase().contains(&wanted)
-                    || field(one, "email").to_lowercase().contains(&wanted)
-                    || field(one, "machine").starts_with(name)
+                one.text("name").to_lowercase().contains(&wanted)
+                    || one.text("email").to_lowercase().contains(&wanted)
+                    || one.text("machine").starts_with(name)
             })
             .collect()
     } else {
@@ -244,7 +240,7 @@ pub fn find_device<'a>(all: &'a [Value], name: &str) -> Result<&'a Value, String
                 "none".to_owned()
             } else {
                 all.iter()
-                    .map(|one| field(one, "name"))
+                    .map(|one| one.text("name"))
                     .collect::<Vec<_>>()
                     .join(", ")
             }
@@ -253,12 +249,12 @@ pub fn find_device<'a>(all: &'a [Value], name: &str) -> Result<&'a Value, String
             "\"{name}\" matches several computers: {}",
             many.iter()
                 .map(|one| {
-                    let email = field(one, "email");
+                    let email = one.text("email");
                     format!(
                         "{} ({})",
-                        field(one, "name"),
+                        one.text("name"),
                         if email.is_empty() {
-                            field(one, "machine")
+                            one.text("machine")
                         } else {
                             email
                         }
@@ -278,10 +274,10 @@ async fn find(signed: &Signed, name: Option<&String>) -> Result<Value, String> {
 
 /// Why a computer can't be reached (the relay's devices.ts `Reach`), or None when it can.
 fn shut(device: &Value) -> Option<&'static str> {
-    if !field(device, "hostname").is_empty() {
+    if !device.text("hostname").is_empty() {
         return None;
     }
-    Some(match field(device, "support") {
+    Some(match device.text("support") {
         "old" => "its Edit is from before it could check who may reach it, and has to update first",
         "unknown" => "the accounts site couldn't say whether its owner allows it; try again",
         _ => "its owner doesn't let admins access their computers",
@@ -297,14 +293,14 @@ async fn tunnel(
     body: Option<String>,
 ) -> Result<String, String> {
     if let Some(why) = shut(device) {
-        return Err(format!("{} can't be reached: {why}", field(device, "name")));
+        return Err(format!("{} can't be reached: {why}", device.text("name")));
     }
     let route = if route.starts_with('/') {
         route.to_owned()
     } else {
         format!("/{route}")
     };
-    let url = format!("https://{}{route}", field(device, "hostname"));
+    let url = format!("https://{}{route}", device.text("hostname"));
     let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
         .map_err(|error| error.to_string())?;
     let mut request = signed.http.request(method, &url).bearer_auth(&signed.token);
@@ -322,7 +318,7 @@ async fn tunnel(
     if !(200..300).contains(&status) {
         return Err(format!(
             "{} ({url}) answered {status}: {text}",
-            field(device, "name")
+            device.text("name")
         ));
     }
     Ok(text)
@@ -488,18 +484,18 @@ async fn run(asked: Asked) -> Result<(), String> {
             for one in list? {
                 let report = reports
                     .iter()
-                    .find(|report| slug(&report.mac) == slug(field(&one, "name")));
+                    .find(|report| slug(&report.mac) == slug(one.text("name")));
                 let state = match one.boolean("online") {
                     Some(true) => "online ",
                     Some(false) => "offline",
                     None => "unknown",
                 };
-                let email = field(&one, "email");
+                let email = one.text("email");
                 println!(
                     "{:<28} {state}  {:<10} {}{}{}",
-                    field(&one, "name"),
+                    one.text("name"),
                     one.string("build").unwrap_or("-"),
-                    shut(&one).unwrap_or(field(&one, "hostname")),
+                    shut(&one).unwrap_or(one.text("hostname")),
                     if email.is_empty() {
                         String::new()
                     } else {
@@ -546,7 +542,7 @@ async fn run(asked: Asked) -> Result<(), String> {
         "diagnostics" => {
             let device = find(&signed, rest.first()).await?;
             let text = tunnel(&signed, &device, "GET", "/remote/diagnostics", None).await?;
-            let kept = out.join(format!("{}-{}.txt", slug(field(&device, "name")), now_ms()));
+            let kept = out.join(format!("{}-{}.txt", slug(device.text("name")), now_ms()));
             let _ = std::fs::write(&kept, &text);
             println!("{text}");
             eprintln!("remote: kept in {}", kept.display());
@@ -804,15 +800,14 @@ mod tests {
             json!({ "machine": "m-1", "name": "JJ's MacBook Pro", "hostname": "edit-m1.example.com", "email": "jj@example.com" }),
             json!({ "machine": "m-2", "name": "Kenobi", "hostname": "edit-m2.example.com", "email": "k@example.com" }),
         ];
+        assert_eq!(find_device(&all, "kenobi").unwrap().text("machine"), "m-2");
         assert_eq!(
-            field(find_device(&all, "kenobi").unwrap(), "machine"),
-            "m-2"
-        );
-        assert_eq!(
-            field(find_device(&all, "jj-s-macbook-pro").unwrap(), "machine"),
+            find_device(&all, "jj-s-macbook-pro")
+                .unwrap()
+                .text("machine"),
             "m-1"
         );
-        assert_eq!(field(find_device(&all, "jj@").unwrap(), "machine"), "m-1");
+        assert_eq!(find_device(&all, "jj@").unwrap().text("machine"), "m-1");
         assert!(find_device(&all, "example")
             .unwrap_err()
             .contains("several computers"));

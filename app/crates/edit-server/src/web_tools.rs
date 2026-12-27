@@ -164,10 +164,6 @@ pub(crate) fn count(args: &Value, name: &str, fallback: usize, least: usize, mos
     })
 }
 
-fn field<'a>(value: &'a Value, name: &str) -> &'a str {
-    value.text(name)
-}
-
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -209,9 +205,9 @@ async fn search_youtube(app: &App, args: &Value) -> Result<String, String> {
         format!(
             "{}. {} · {} · {length}{views}\n   {}",
             index + 1,
-            field(video, "title"),
-            field(video, "channel"),
-            field(video, "url")
+            video.text("title"),
+            video.text("channel"),
+            video.text("url")
         )
     })))
 }
@@ -314,8 +310,8 @@ async fn card(app: &App, id: &str) -> Option<(String, String)> {
     );
     let bytes = sources::picture_bytes(app, &link).await.ok()?;
     let card: Value = serde_json::from_slice(&bytes).ok()?;
-    let title = field(&card, "title");
-    (!title.is_empty()).then(|| (title.to_owned(), field(&card, "author_name").to_owned()))
+    let title = card.text("title");
+    (!title.is_empty()).then(|| (title.to_owned(), card.text("author_name").to_owned()))
 }
 
 async fn read_video(app: &App, id: &str, args: &Value) -> Result<Vec<Content>, String> {
@@ -378,13 +374,13 @@ fn video_text(source: &Value, phrase: &str) -> String {
     let all = source.items("lines");
     let lines: Vec<String> = all
         .iter()
-        .map(|line| (line, field(line, "text")))
+        .map(|line| (line, line.text("text")))
         .filter(|(_, text)| {
             let text = text.to_lowercase();
             wanted.is_empty() || wanted.iter().any(|word| text.contains(word))
         })
         .map(|(line, text)| {
-            let at = line.number("at").unwrap_or(0.0);
+            let at = line.number_or_zero("at");
             format!("[{}] {}\n", sources::clock(at), one_line(text))
         })
         .collect();
@@ -397,8 +393,8 @@ fn video_text(source: &Value, phrase: &str) -> String {
         shown += 1;
     }
     let mut facts = vec![
-        field(source, "title").to_owned(),
-        field(source, "channel").to_owned(),
+        source.text("title").to_owned(),
+        source.text("channel").to_owned(),
     ];
     if let Some(views) = source.number("views") {
         facts.push(format!("{} views", compact(views)));
@@ -406,12 +402,13 @@ fn video_text(source: &Value, phrase: &str) -> String {
     if let Some(length) = source.number("duration") {
         facts.push(sources::clock(length));
     }
-    let date = field(source, "date");
+    let date = source.text("date");
     if let (Some(year), Some(month), Some(day)) = (date.get(..4), date.get(4..6), date.get(6..8)) {
         facts.push(format!("uploaded {year}-{month}-{day}"));
     }
-    let mut out = format!("{}\n{}", facts.join(" · "), field(source, "url"));
-    let description: String = field(source, "description")
+    let mut out = format!("{}\n{}", facts.join(" · "), source.text("url"));
+    let description: String = source
+        .text("description")
         .trim()
         .chars()
         .take(1_500)
@@ -427,8 +424,8 @@ fn video_text(source: &Value, phrase: &str) -> String {
             let likes = one
                 .unsigned("likes")
                 .map_or_else(String::new, |likes| format!(" ({likes} likes)"));
-            let text: String = one_line(field(one, "text")).chars().take(500).collect();
-            format!("- {}{likes}: {text}", field(one, "author"))
+            let text: String = one_line(one.text("text")).chars().take(500).collect();
+            format!("- {}{likes}: {text}", one.text("author"))
         })
         .collect();
     if !comments.is_empty() {
@@ -483,7 +480,7 @@ fn video_line(video: &Value, now_ms: f64) -> String {
             format!("{}:{:02}", seconds / 60, seconds % 60)
         });
     }
-    let at = crate::remote_cli::iso_ms(field(video, "publishedAt"));
+    let at = crate::remote_cli::iso_ms(video.text("publishedAt"));
     if at.is_finite() && at > 0.0 {
         let days = ((now_ms - at) / 86_400_000.0).round().max(0.0);
         said.push(if days < 14.0 {
@@ -498,9 +495,9 @@ fn video_line(video: &Value, now_ms: f64) -> String {
     }
     format!(
         "\"{}\" ({}) https://youtu.be/{}",
-        field(video, "title"),
+        video.text("title"),
         said.join(" · "),
-        field(video, "id")
+        video.text("id")
     )
 }
 
@@ -515,8 +512,8 @@ fn channel_named(app: &App, own: Option<&str>, asked: Option<&str>) -> Result<St
             .channels
             .channel_of(Some(own))
             .ok_or("This channel isn't among the ones this account sees now (put away, or no longer given), so its videos can't be read: say so to the person; read another channel's with channel.")?;
-        let title = field(&mine, "title");
-        return match field(&mine, "youtubeId") {
+        let title = mine.text("title");
+        return match mine.text("youtubeId") {
             "" if channels::masked(&mine) => Err(format!("{title}'s own videos aren't shown to this account. Read another channel's with channel.")),
             "" => Err(format!("{title} isn't on YouTube yet: it has no videos of its own. Read another channel's with channel.")),
             id => Ok(id.to_owned()),
@@ -525,18 +522,18 @@ fn channel_named(app: &App, own: Option<&str>, asked: Option<&str>) -> Result<St
     let plain = words.trim_start_matches('@').to_lowercase();
     let ours = app.channels.known().into_iter().find(|one| {
         channels::key_of(one) == plain
-            || field(one, "handle").to_lowercase() == plain
-            || field(one, "title").to_lowercase() == plain
+            || one.text("handle").to_lowercase() == plain
+            || one.text("title").to_lowercase() == plain
     });
     match &ours {
-        Some(ours) => match field(ours, "youtubeId") {
+        Some(ours) => match ours.text("youtubeId") {
             "" if channels::masked(ours) => Err(format!(
                 "{}'s videos aren't shown to this account.",
-                field(ours, "title")
+                ours.text("title")
             )),
             "" => Err(format!(
                 "{} isn't on YouTube yet: it has no videos to read.",
-                field(ours, "title")
+                ours.text("title")
             )),
             id => Ok(id.to_owned()),
         },
@@ -599,12 +596,12 @@ fn from_page(page: &Value, order: &str, most: usize) -> Value {
     let mut videos: Vec<Value> = page
         .items("entries")
         .iter()
-        .filter(|one| !field(one, "id").is_empty())
+        .filter(|one| !one.text("id").is_empty())
         .map(|one| {
             let seconds = one.number("duration");
             json!({
-                "id": field(one, "id"),
-                "title": field(one, "title"),
+                "id": one.text("id"),
+                "title": one.text("title"),
                 "views": one.get("view_count"),
                 "seconds": seconds.map(|seconds| seconds.max(0.0).round() as u64),
             })
@@ -615,7 +612,7 @@ fn from_page(page: &Value, order: &str, most: usize) -> Value {
         videos.sort_by_key(|one| std::cmp::Reverse(views(one)));
     }
     videos.truncate(most);
-    json!({ "channel": { "title": field(page, "channel") }, "videos": videos, "listed": true })
+    json!({ "channel": { "title": page.text("channel") }, "videos": videos, "listed": true })
 }
 
 async fn channel_videos(
@@ -623,7 +620,7 @@ async fn channel_videos(
     own: Option<&str>,
     args: &Value,
 ) -> Result<Vec<Content>, String> {
-    let order = if field(args, "order") == "recent" {
+    let order = if args.text("order") == "recent" {
         "recent"
     } else {
         "top"
@@ -654,7 +651,7 @@ async fn channel_videos(
     }
     #[allow(clippy::cast_precision_loss)]
     let now = crate::files::now_ms() as f64;
-    let ids: Vec<&str> = videos.iter().map(|video| field(video, "id")).collect();
+    let ids: Vec<&str> = videos.iter().map(|video| video.text("id")).collect();
     // The ones whose thumbnail came are on the sheet, numbered as it numbers them; the rest follow.
     let shown = ids.get(..ids.len().min(SHEET_MOST)).unwrap_or_default();
     let pictures = futures_util::future::join_all(shown.iter().map(|id| thumbnail(app, id))).await;

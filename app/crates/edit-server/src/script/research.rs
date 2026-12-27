@@ -96,7 +96,7 @@ fn excerpt(script: &Value, from: f64, to: f64, chars: usize) -> String {
     let mut text = String::new();
     let mut speaker: Option<Value> = None;
     for word in store::words(script) {
-        let at = word.number("startMs").unwrap_or(0.0);
+        let at = word.number_or_zero("startMs");
         if at < from || at >= to {
             continue;
         }
@@ -111,7 +111,7 @@ fn excerpt(script: &Value, from: f64, to: f64, chars: usize) -> String {
             speaker = Some(who);
         }
         text.push(' ');
-        text.push_str(store::text(word, "text"));
+        text.push_str(word.text("text"));
         if text.len() > chars {
             break;
         }
@@ -215,10 +215,7 @@ async fn find_case(
     .await?;
     let mut articles: Vec<Value> = Vec::new();
     for item in chosen.items("articles") {
-        let Some(page) = pages
-            .iter()
-            .find(|page| page.url == store::text(item, "url"))
-        else {
+        let Some(page) = pages.iter().find(|page| page.url == item.text("url")) else {
             continue;
         };
         let facts: Vec<String> = item
@@ -233,7 +230,7 @@ async fn find_case(
             "outlet": page.outlet,
             "published": page.published,
             "url": page.url,
-            "summary": store::text(item, "summary").chars().take(800).collect::<String>(),
+            "summary": item.text("summary").chars().take(800).collect::<String>(),
             "facts": facts,
         });
         if let Some(video) = video {
@@ -248,7 +245,7 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
     if store::words(script).is_empty() {
         return Err("There's no transcript to research from.".to_owned());
     }
-    let title = store::text(script, "title");
+    let title = script.text("title");
     let cases: Vec<(usize, &Value)> = store::parts(script)
         .iter()
         .enumerate()
@@ -286,11 +283,11 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
     let mut queries: Vec<String> = Vec::new();
     let mut problem: Option<String> = None;
     for (index, part) in cases {
-        let from = part.number("startMs").unwrap_or(0.0);
-        let to = from + part.number("durationMs").unwrap_or(0.0);
+        let from = part.number_or_zero("startMs");
+        let to = from + part.number_or_zero("durationMs");
         let named = format!(
             "{} (Video {} of the compilation \"{title}\")",
-            store::text(part, "title"),
+            part.text("title"),
             index + 1
         );
         match find_case(
@@ -339,13 +336,14 @@ const REPORTED: &str = "not searched: the case folder's incident report gives th
 /// for, none when the case folder's incident report gives the facts, else None (it's still to search).
 pub fn kept_for_build(dir: &Path) -> Option<Value> {
     let searched = |found: &Value| {
-        !list(found, "queries").is_empty()
-            || list(found, "articles")
+        !found.items("queries").is_empty()
+            || found
+                .items("articles")
                 .iter()
-                .any(|article| store::text(article, "outlet") != BRIEF)
+                .any(|article| article.text("outlet") != BRIEF)
     };
     let usable =
-        |found: &Value| !list(found, "articles").is_empty() || found.get("problem").is_none();
+        |found: &Value| !found.items("articles").is_empty() || found.get("problem").is_none();
     if let Some(kept) = load(dir).filter(|kept| usable(kept) && searched(kept)) {
         return Some(kept);
     }
@@ -353,19 +351,16 @@ pub fn kept_for_build(dir: &Path) -> Option<Value> {
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .is_some_and(|found| {
-            list(&found, "read")
+            found
+                .items("read")
                 .iter()
                 .any(|one| one.get("incidentReport") == Some(&json!(true)))
         });
     reported.then(|| json!({"articles": [], "queries": [], "at": now_ms(), "problem": REPORTED}))
 }
 
-fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value.items(field)
-}
-
 fn add(research: &mut Value, articles: Vec<Value>) {
-    let mut all = list(research, "articles").to_vec();
+    let mut all = research.items("articles").to_vec();
     all.extend(articles);
     store::object(research).insert("articles".to_owned(), json!(all));
 }
@@ -458,17 +453,18 @@ pub async fn with_note_projects(
 /// The build report's line on its research: the news reports counted, and the producer's references said by name, never
 /// counted as reports.
 pub fn line(found: &Value) -> String {
-    let (references, news): (Vec<&Value>, Vec<&Value>) = list(found, "articles")
+    let (references, news): (Vec<&Value>, Vec<&Value>) = found
+        .items("articles")
         .iter()
-        .partition(|article| store::text(article, "title").starts_with(REFERENCE));
+        .partition(|article| article.text("title").starts_with(REFERENCE));
     let said = if news.is_empty() {
-        let problem = match store::text(found, "problem") {
+        let problem = match found.text("problem") {
             "" => "nothing found.",
             problem => problem,
         };
         format!("Research: {problem}")
     } else {
-        let outlets: Vec<&str> = news.iter().map(|one| store::text(one, "outlet")).collect();
+        let outlets: Vec<&str> = news.iter().map(|one| one.text("outlet")).collect();
         format!(
             "Research: {} {} ({}).",
             news.len(),
@@ -482,9 +478,9 @@ pub fn line(found: &Value) -> String {
     let named: Vec<String> = references
         .iter()
         .map(|one| {
-            let title = store::text(one, "title");
+            let title = one.text("title");
             if title.ends_with(" (not read)") {
-                format!("{} (couldn't be read)", store::text(one, "url"))
+                format!("{} (couldn't be read)", one.text("url"))
             } else {
                 title
                     .strip_prefix(REFERENCE)
@@ -520,7 +516,7 @@ pub async fn again(app: &App, data: &Path, id: &str) -> Result<Value, String> {
         .and_then(|kept| kept.array("articles").cloned())
         .unwrap_or_default()
         .into_iter()
-        .filter(|article| store::text(article, "outlet") == BRIEF)
+        .filter(|article| article.text("outlet") == BRIEF)
         .collect();
     if !given.is_empty() {
         let fields = store::object(&mut research);

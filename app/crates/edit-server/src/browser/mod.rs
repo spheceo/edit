@@ -486,14 +486,14 @@ pub fn load(
         },
     )?;
     Ok(Loaded {
-        duration: done.number("duration").unwrap_or(0.0),
+        duration: done.number_or_zero("duration"),
         typing: done
             .get("typing")
             .and_then(|typing| serde_json::from_value(typing.clone()).ok())
             .unwrap_or_default(),
         seek: done.boolean("seek").unwrap_or(false),
         ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        longest: done.number("longest").unwrap_or(0.0),
+        longest: done.number_or_zero("longest"),
     })
 }
 
@@ -580,8 +580,8 @@ pub fn settle(page: &Page, poll: &str, waits: Waits, said: &Settling<'_>) -> Res
                 return Ok(done.clone());
             }
             let blocked = now.duration_since(asked) > Duration::from_secs(1);
-            let unheard = state.number("unheard").unwrap_or(0.0) > 0.0;
-            let quiet = state.number("quiet").unwrap_or(0.0).max(0.0);
+            let unheard = state.number_or_zero("unheard") > 0.0;
+            let quiet = state.number_or_zero("quiet").max(0.0);
             let last = if blocked || unheard {
                 now
             } else {

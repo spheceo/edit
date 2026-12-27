@@ -623,7 +623,7 @@ fn marked_of(answer: &Value, count: usize) -> Result<Marked, String> {
                 (from <= to).then(|| Stretch {
                     from,
                     to,
-                    what: match store::text(one, "what").trim() {
+                    what: match one.text("what").trim() {
                         "" => "the channel's own".to_owned(),
                         what => what.to_owned(),
                     },
@@ -636,14 +636,14 @@ fn marked_of(answer: &Value, count: usize) -> Result<Marked, String> {
         return Err("Claude found no narration in that video: is it a narrated video?".to_owned());
     }
     Ok(Marked {
-        narrator: match store::text(answer, "narrator").trim() {
+        narrator: match answer.text("narrator").trim() {
             "" => "the narrator".to_owned(),
             narrator => narrator.to_owned(),
         },
         voices: list("voices")
             .iter()
             .filter_map(|one| {
-                let voice = one.string("voice")?.to_owned();
+                let voice = one.owned_string("voice")?;
                 Some((voice, one.string("who")?.trim().to_owned()))
             })
             .collect(),
@@ -713,7 +713,7 @@ async fn details_of(app: &App, id: &str) -> Result<Details, youtube::Unanswered>
     let or = |fields: &[&str], fallback: &str| {
         fields
             .iter()
-            .map(|field| store::text(&info, field).trim())
+            .map(|field| info.text(field).trim())
             .find(|one| !one.is_empty())
             .unwrap_or(fallback)
             .to_owned()
@@ -721,16 +721,16 @@ async fn details_of(app: &App, id: &str) -> Result<Details, youtube::Unanswered>
     Ok(Details {
         title: or(&["title"], id),
         channel: or(&["channel", "uploader"], "a YouTube channel"),
-        seconds: info.number("duration").unwrap_or(0.0),
+        seconds: info.number_or_zero("duration"),
         chapters: info
             .items("chapters")
             .iter()
             .filter_map(|one| {
                 let at = one.number("start_time")?;
-                Some((at, one.string("title")?.to_owned()))
+                Some((at, one.owned_string("title")?))
             })
             .collect(),
-        description: store::text(&info, "description").to_owned(),
+        description: info.text("description").to_owned(),
     })
 }
 
@@ -843,10 +843,10 @@ async fn read_video(
     let kept: Option<Value> = std::fs::read(&kept_at)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    if let Some(kept) = kept.filter(|one| !store::text(one, "text").is_empty()) {
+    if let Some(kept) = kept.filter(|one| !one.text("text").is_empty()) {
         let read = Read {
-            about: store::text(&kept, "about").to_owned(),
-            text: store::text(&kept, "text").to_owned(),
+            about: kept.text("about").to_owned(),
+            text: kept.text("text").to_owned(),
         };
         return Ok((read, 0.0));
     }
@@ -999,7 +999,7 @@ async fn expanded(
                     continue;
                 }
             };
-        let number = |video: &Value, field: &str| video.number(field).unwrap_or(0.0);
+        let number = |video: &Value, field: &str| video.number_or_zero(field);
         let mut long: Vec<&Value> = found
             .items("videos")
             .iter()
@@ -1014,7 +1014,7 @@ async fn expanded(
             ));
         }
         for video in long.into_iter().take(CHANNEL_VIDEOS) {
-            let one = Reference::Video(store::text(video, "id").to_owned());
+            let one = Reference::Video(video.text("id").to_owned());
             if !out.contains(&one) {
                 out.push(one);
             }
@@ -1284,7 +1284,7 @@ async fn learn_now(
     request: &str,
     building: bool,
 ) -> Result<Option<Learned>, String> {
-    let channel = store::text(script, "channel");
+    let channel = script.text("channel");
     if channel.is_empty() {
         return Err(
             "A style is kept with a channel's scripts, and this script isn't a channel's."
@@ -1341,9 +1341,9 @@ async fn learn_now(
         format!("THE PRODUCER'S MESSAGE\n{words}"),
         format!(
             "THIS SCRIPT: \"{}\"{}{}.",
-            store::text(script, "title"),
+            script.text("title"),
             if building { ", built next" } else { "" },
-            match store::text(script, "style") {
+            match script.text("style") {
                 "" => String::new(),
                 style => format!(", written in the {} style", plain_name(style)),
             }
@@ -1382,9 +1382,10 @@ async fn learn_now(
     }
     job.check()?;
     let yes = |field: &str| plan.get(field) == Some(&json!(true));
-    let title: String = store::text(&plan, "name").trim().chars().take(60).collect();
+    let title: String = plan.text("name").trim().chars().take(60).collect();
     let name = styles::name_for(&title);
-    let guide: String = store::text(&plan, "guide")
+    let guide: String = plan
+        .text("guide")
         .trim()
         .chars()
         .take(styles::GUIDE_MOST)
@@ -1466,7 +1467,7 @@ async fn learn_now(
     }
     let is_default = lanes::default_style(app, channel).as_deref() == Some(name.as_str());
     let mut said = vec![
-        store::text(&plan, "reply").trim().to_owned(),
+        plan.text("reply").trim().to_owned(),
         kept_line(
             &title,
             channel_title.unwrap_or("this channel"),
@@ -1475,7 +1476,7 @@ async fn learn_now(
             use_here,
         ),
     ];
-    let sample = store::text(&plan, "sample").trim();
+    let sample = plan.text("sample").trim();
     if !sample.is_empty() {
         let sample = sample.strip_prefix('"').unwrap_or(sample);
         let sample = sample.strip_suffix('"').unwrap_or(sample);
@@ -1486,7 +1487,7 @@ async fn learn_now(
     diag::info!(
         "script",
         "{}: learned the {name} style from {} reference(s){}{}",
-        store::text(script, "title"),
+        script.text("title"),
         reads.len(),
         if is_default { " (the default)" } else { "" },
         if use_here { ", used here" } else { "" }
@@ -1494,7 +1495,7 @@ async fn learn_now(
     Ok(Some(Learned {
         title,
         said: said.join("\n\n"),
-        also: store::text(&plan, "also").trim().to_owned(),
+        also: plan.text("also").trim().to_owned(),
         cost: ask_cost + read_cost + learn_cost,
     }))
 }

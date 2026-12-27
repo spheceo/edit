@@ -94,14 +94,6 @@ pub fn project_for(app: &App, id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.text(key)
-}
-
-fn number(value: &Value, key: &str) -> f64 {
-    value.number(key).unwrap_or(0.0)
-}
-
 /// A script clip's comments as its edit keeps them, each with the words it's on.
 pub fn comments_of(clip: &Value) -> Vec<ScriptComment> {
     clip.array("notes")
@@ -110,7 +102,7 @@ pub fn comments_of(clip: &Value) -> Vec<ScriptComment> {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, note)| {
-                    let said = text(note, "text").trim();
+                    let said = note.text("text").trim();
                     if said.is_empty() {
                         return None;
                     }
@@ -120,7 +112,7 @@ pub fn comments_of(clip: &Value) -> Vec<ScriptComment> {
                         .map(str::trim)
                         .filter(|on| !on.is_empty())
                         .map(str::to_owned);
-                    let id = Some(text(note, "id"))
+                    let id = Some(note.text("id"))
                         .filter(|id| !id.is_empty())
                         .map_or_else(|| format!("note-{}", index + 1), str::to_owned);
                     Some(ScriptComment {
@@ -162,14 +154,14 @@ fn recordings(given: &Value) -> Result<Vec<Recording>, String> {
     let parts: Vec<&Value> = given
         .items("parts")
         .iter()
-        .filter(|part| number(part, "durationMs") > 0.0)
+        .filter(|part| part.number_or_zero("durationMs") > 0.0)
         .collect();
     if parts.is_empty() {
-        let url = text(given, "sourceUrl");
+        let url = given.text("sourceUrl");
         let file = preview::footage_file(url).ok_or_else(|| {
             format!(
                 "its footage ({}) is only on the computer that imported it: import it in script mode from Drive or YouTube to hand it over",
-                Some(text(given, "sourceKind")).filter(|kind| !kind.is_empty()).unwrap_or("a file")
+                Some(given.text("sourceKind")).filter(|kind| !kind.is_empty()).unwrap_or("a file")
             )
         })?;
         return Ok(vec![Recording {
@@ -182,7 +174,7 @@ fn recordings(given: &Value) -> Result<Vec<Recording>, String> {
     }
     let mut out = Vec::new();
     for part in parts {
-        let title = text(part, "title");
+        let title = part.text("title");
         let shared = part.string("mediaSource");
         let original = part.string("originalKey");
         if let Some(shared) = shared {
@@ -196,15 +188,15 @@ fn recordings(given: &Value) -> Result<Vec<Recording>, String> {
                 return Err(format!("\"{title}\" has an invalid shared folder master"));
             }
         }
-        let url = text(part, "url");
+        let url = part.text("url");
         let file = shared
             .map(str::to_owned)
             .or_else(|| preview::footage_file(url))
             .ok_or_else(|| format!("\"{title}\" has no Drive or YouTube link: import it in script mode from Drive or YouTube to hand it over"))?;
-        let start = number(part, "startMs");
+        let start = part.number_or_zero("startMs");
         out.push(Recording {
             start,
-            end: start + number(part, "durationMs"),
+            end: start + part.number_or_zero("durationMs"),
             url: url.to_owned(),
             file,
             original: shared.and(original).map(str::to_owned),
@@ -220,12 +212,12 @@ fn reuse_of<'a>(given: &'a Value, url: &str) -> Option<&'a Value> {
     given
         .array("reuses")?
         .iter()
-        .find(|one| text(one, "url") == url)
+        .find(|one| one.text("url") == url)
 }
 
 /// The Doc a reused case's script is in, when it comes over as a script and not as its finished video.
 fn case_doc(reuse: Option<&Value>, url: &str) -> Option<String> {
-    let script = reuse.map(|one| text(one, "script")).unwrap_or_default();
+    let script = reuse.map(|one| one.text("script")).unwrap_or_default();
     match preview::doc_id(url) {
         Some(own) => Some(preview::doc_id(script).unwrap_or(own)),
         None if preview::footage_file(url).is_none() => preview::doc_id(script),
@@ -238,8 +230,8 @@ fn case_doc(reuse: Option<&Value>, url: &str) -> Option<String> {
 async fn read_cases(app: &App, given: &Value) -> Result<Cases, String> {
     let mut cases = Cases::new();
     for reuse in given.items("reuses") {
-        let url = text(reuse, "url");
-        if !text(reuse, "scriptText").is_empty() {
+        let url = reuse.text("url");
+        if !reuse.text("scriptText").is_empty() {
             continue;
         }
         let Some(doc) = case_doc(Some(reuse), url) else {
@@ -267,7 +259,7 @@ fn append_reuse(
     let reuse = reuse_of(given, url);
     if case_doc(reuse, url).is_some() {
         let kept = reuse.map_or(("", ""), |one| {
-            (text(one, "scriptText"), text(one, "scriptTitle"))
+            (one.text("scriptText"), one.text("scriptTitle"))
         });
         let parsed = match cases.get(url) {
             Some(read) => Some(read.clone()),
@@ -282,7 +274,7 @@ fn append_reuse(
                     .any(|block| matches!(block, ScriptBlock::Footage { .. }))
             })
             .ok_or("The reused case has no complete linked script text. Finish syncing it in script mode; the narration summary cannot rebuild it.")?;
-        let script = match reuse.map(|one| text(one, "script")).unwrap_or_default() {
+        let script = match reuse.map(|one| one.text("script")).unwrap_or_default() {
             "" => url,
             script => script,
         };
@@ -317,10 +309,10 @@ pub(crate) fn to_parsed(given: &Value, cases: &Cases) -> Result<Parsed, String> 
     let mut reused: Vec<String> = Vec::new();
     for clip in given.items("clips") {
         let comments = comments_of(clip);
-        let origin = Some(text(clip, "id").to_owned()).filter(|id| !id.is_empty());
-        if text(clip, "kind") == "cut-in" {
-            let narration = text(clip, "narration").trim();
-            let reuse = text(clip, "reuse");
+        let origin = Some(clip.text("id").to_owned()).filter(|id| !id.is_empty());
+        if clip.text("kind") == "cut-in" {
+            let narration = clip.text("narration").trim();
+            let reuse = clip.text("reuse");
             if !narration.is_empty() && !(!reuse.is_empty() && narration == "REUSE") {
                 blocks.push(ScriptBlock::Narration {
                     text: narration.to_owned(),
@@ -340,8 +332,8 @@ pub(crate) fn to_parsed(given: &Value, cases: &Cases) -> Result<Parsed, String> 
         // One range of each recording the clip plays over; its comments go with the first.
         let mut first = true;
         for one in &files {
-            let from = number(clip, "startMs").max(one.start);
-            let to = number(clip, "endMs").min(one.end);
+            let from = clip.number_or_zero("startMs").max(one.start);
+            let to = clip.number_or_zero("endMs").min(one.end);
             if to - from < 100.0 {
                 continue;
             }
@@ -371,7 +363,7 @@ pub(crate) fn to_parsed(given: &Value, cases: &Cases) -> Result<Parsed, String> 
     let unplaced = given
         .items("reuses")
         .iter()
-        .any(|reuse| !reused.iter().any(|url| url == text(reuse, "url")));
+        .any(|reuse| !reused.iter().any(|url| url == reuse.text("url")));
     if unplaced {
         return Err("A reused case has no transition on the script's timeline. Build the compilation in script mode before importing it.".to_owned());
     }
@@ -384,7 +376,7 @@ pub(crate) fn to_parsed(given: &Value, cases: &Cases) -> Result<Parsed, String> 
         );
     }
     Ok(Parsed {
-        title: text(given, "title").to_owned(),
+        title: given.text("title").to_owned(),
         blocks,
         ..Parsed::default()
     })
@@ -404,35 +396,35 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
     let mut out: Vec<Value> = rows
         .iter()
         .filter(|row| row.get("deletedAt").is_none_or(Value::is_null))
-        .filter(|row| !gone.contains(text(row, "scriptId")))
-        .filter(|row| !text(row, "scriptId").is_empty())
+        .filter(|row| !gone.contains(row.text("scriptId")))
+        .filter(|row| !row.text("scriptId").is_empty())
         .map(|row| {
-            let id = text(row, "scriptId");
+            let id = row.text("scriptId");
             let summary = row.get("summary").cloned().unwrap_or_else(|| json!({}));
-            let kind = text(&summary, "kind");
+            let kind = summary.text("kind");
             let style = if kind.is_empty() {
                 Value::Null
             } else {
                 json!(crate::kinds::style_name(style_of(kind)))
             };
             let built_at = summary.get("builtAt").filter(|at| at.is_number()).cloned();
-            let written = number(&summary, "cutInCount") > 0.0 || built_at.is_some();
+            let written = summary.number_or_zero("cutInCount") > 0.0 || built_at.is_some();
             let handoff = row.get("handoff").filter(|mark| mark.get("at").is_some_and(Value::is_number)).map(|mark| {
                 json!({
                     "at": mark.get("at"),
                     "by": mark.get("by").filter(|by| by.is_string()),
-                    "changed": number(row, "rev") > number(mark, "rev"),
+                    "changed": row.number_or_zero("rev") > mark.number_or_zero("rev"),
                 })
             });
             let mut entry = json!({
                 "id": id,
-                "title": Some(text(row, "title")).filter(|title| !title.is_empty()).unwrap_or("Untitled"),
-                "rev": number(row, "rev"),
-                "updatedAt": number(row, "updatedAt"),
+                "title": Some(row.text("title")).filter(|title| !title.is_empty()).unwrap_or("Untitled"),
+                "rev": row.number_or_zero("rev"),
+                "updatedAt": row.number_or_zero("updatedAt"),
                 "updatedBy": row.get("updatedBy").filter(|by| by.is_string()),
                 "createdBy": row.get("createdBy").filter(|by| by.get("sub").is_some_and(Value::is_string)),
-                "clips": number(&summary, "clipCount"),
-                "durationMs": number(&summary, "durationMs"),
+                "clips": summary.number_or_zero("clipCount"),
+                "durationMs": summary.number_or_zero("durationMs"),
                 "built": written,
                 "style": style,
                 "compilation": summary.get("compilation") == Some(&Value::Bool(true)),
@@ -446,8 +438,8 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
                     fields.insert("builtAt".to_owned(), built_at);
                 }
                 for key in ["note", "channel"] {
-                    if !text(&summary, key).is_empty() {
-                        fields.insert(key.to_owned(), json!(text(&summary, key)));
+                    if !summary.text(key).is_empty() {
+                        fields.insert(key.to_owned(), json!(summary.text(key)));
                     }
                 }
             }
@@ -458,7 +450,7 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
         entry
             .pointer("/handoff/at")
             .and_then(Value::as_f64)
-            .unwrap_or_else(|| number(entry, "updatedAt"))
+            .unwrap_or_else(|| entry.number_or_zero("updatedAt"))
     };
     out.sort_by(|a, b| {
         b.get("handoff")
@@ -541,13 +533,26 @@ fn carry_names(app: &App, script: &str, project: &str) {
     if !path.exists() {
         use sha2::{Digest, Sha256};
         let research = crate::script::research::shown(&dir);
-        let articles:Vec<Value>=research.items("articles").iter().filter_map(|a|{
-            let url=a.string("url")?;
-            let id=format!("{:x}",Sha256::digest(url.as_bytes())).chars().take(16).collect::<String>();
-            let summary=text(a,"summary");
-            let body=std::iter::once(summary).chain(a.items("facts").iter().filter_map(Value::as_str)).collect::<Vec<_>>().join("\n");
-            Some(json!({"id":id,"url":url,"title":text(a,"title"),"outlet":text(a,"outlet"),"summary":summary,"published":a.string("published"),"text":body}))
-        }).collect();
+        let articles: Vec<Value> = research
+            .items("articles")
+            .iter()
+            .filter_map(|a| {
+                let url = a.string("url")?;
+                let id = format!("{:x}", Sha256::digest(url.as_bytes()))
+                    .chars()
+                    .take(16)
+                    .collect::<String>();
+                let summary = a.text("summary");
+                let body = std::iter::once(summary)
+                    .chain(a.items("facts").iter().filter_map(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(json!({
+                    "id":id, "url":url, "title":a.text("title"), "outlet":a.text("outlet"),
+                    "summary":summary, "published":a.string("published"), "text":body
+                }))
+            })
+            .collect();
         if !articles.is_empty() {
             if let Err(e) = std::fs::create_dir_all(app.store.home().join("research").join(project))
                 .and_then(|()| write_atomic(&path, json!(articles).to_string().as_bytes()))
@@ -574,14 +579,14 @@ fn carry_names(app: &App, script: &str, project: &str) {
 // a downloadable Drive file. Name it by content and start a resumable
 // upload. The importing computer can cut immediately using edit-shared.
 async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<(), String> {
-    if text(script, "sourceKind") != "compilation" {
+    if script.text("sourceKind") != "compilation" {
         return Ok(());
     }
     let Some(parts) = script.get_mut("parts").and_then(Value::as_array_mut) else {
         return Ok(());
     };
     for part in parts {
-        let url = text(part, "url").to_owned();
+        let url = part.text("url").to_owned();
         if part.get("mediaSource").is_some()
             || !matches!(crate::script::imports::drive_of(&url), Ok((true, _)))
         {
@@ -591,7 +596,7 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let index=manifest.array("videos").and_then(|rows|rows.iter().position(|v|text(v,"url")==url)).ok_or("Start the edit on the computer that imported the Drive folder. Its joined recording is missing here.")?;
+        let index=manifest.array("videos").and_then(|rows|rows.iter().position(|v|v.text("url")==url)).ok_or("Start the edit on the computer that imported the Drive folder. Its joined recording is missing here.")?;
         let file = dir.join("compilation").join(format!("{index:02}.mp4"));
         let meta = tokio::fs::symlink_metadata(&file).await.map_err(|_| {
             "The Drive folder's master is missing. Start the edit on the computer that imported it."
@@ -603,7 +608,7 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
         let hex =
             crate::blocking(move || crate::cloud_media::sha256_file(&hashing, &path)).await??;
         let source = format!("sha256:{hex}");
-        let name = format!("{}.mp4", text(part, "title"));
+        let name = format!("{}.mp4", part.text("title"));
         let record = crate::cloud_media::get_record(app, &source).await?;
         let key = record
             .as_ref()
@@ -630,7 +635,7 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
                     file: file.to_string_lossy().into_owned(),
                     source: source.clone(),
                     size: meta.len(),
-                    duration: number(part, "durationMs") / 1000.,
+                    duration: part.number_or_zero("durationMs") / 1000.,
                     original_key: key.clone(),
                     upload_original: true,
                     proxy: None,
@@ -707,7 +712,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     };
     let style = match &channel {
         Some(channel) => crate::channels::style_of(channel),
-        None => style_of(text(&given, "kind")),
+        None => style_of(given.text("kind")),
     };
     if let Some(channel) = &channel {
         if !crate::channels::token_carries(app, &[crate::channels::key_of(channel).to_owned()])
@@ -740,7 +745,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     }
     let parsed = to_parsed(&given, &read_cases(app, &given).await?)?;
     let count = parsed.blocks.len();
-    let title = text(&given, "title").to_owned();
+    let title = given.text("title").to_owned();
     let compilation = asked.boolean("compilation");
     let hold = asked.get("hold") == Some(&Value::Bool(true));
     // Kept with the project before its import starts, so an edit is never made without the message that starts it.

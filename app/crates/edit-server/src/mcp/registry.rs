@@ -131,6 +131,12 @@ pub struct ToolCall {
     pub scope: Option<String>,
 }
 
+impl crate::fields::Fields for ToolCall {
+    fn field(&self, key: &str) -> Option<&Value> {
+        self.args.get(key)
+    }
+}
+
 impl ToolCall {
     pub fn arg(&self, name: &str) -> Option<&Value> {
         self.args.get(name).filter(|value| !value.is_null())

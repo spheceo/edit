@@ -178,8 +178,8 @@ fn read_cuts(value: &Value) -> Vec<Cut> {
         .filter_map(|cut| {
             Some(Cut {
                 line: usize::try_from(cut.unsigned("line")?).ok()?,
-                first: cut.string("first")?.to_owned(),
-                second: cut.string("second")?.to_owned(),
+                first: cut.owned_string("first")?,
+                second: cut.owned_string("second")?,
             })
         })
         .collect()

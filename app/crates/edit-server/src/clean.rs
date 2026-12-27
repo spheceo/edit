@@ -161,12 +161,8 @@ fn obj(value: Value) -> Map<String, Value> {
     }
 }
 
-fn arr<'a>(map: &'a Map<String, Value>, key: &str) -> &'a [Value] {
-    map.items(key)
-}
-
 fn strings(map: &Map<String, Value>, key: &str) -> Vec<String> {
-    arr(map, key)
+    map.items(key)
         .iter()
         .filter_map(|one| one.as_str().map(str::to_owned))
         .collect()
@@ -264,7 +260,8 @@ pub fn selector_choices(detections: &[Det]) -> Vec<String> {
 }
 
 fn overrides(options: &Options) -> Vec<(String, String)> {
-    arr(options, "overrides")
+    options
+        .items("overrides")
         .iter()
         .filter_map(|pair| {
             let pair = pair.as_array()?;
@@ -284,7 +281,8 @@ struct RangeOverride {
 }
 
 fn range_overrides(options: &Options) -> Vec<RangeOverride> {
-    arr(options, "range_overrides")
+    options
+        .items("range_overrides")
         .iter()
         .filter_map(|range| {
             Some(RangeOverride {
@@ -307,7 +305,8 @@ struct Region {
 }
 
 fn regions(options: &Options) -> Vec<(Region, Value)> {
-    arr(options, "custom_regions")
+    options
+        .items("custom_regions")
         .iter()
         .map(|one| {
             let region = Region {
@@ -469,15 +468,15 @@ pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
             );
             out.insert(
                 "overrides".to_owned(),
-                joined(arr(prev, "overrides"), arr(next, "overrides")),
+                joined(prev.items("overrides"), next.items("overrides")),
             );
             out.insert(
                 "range_overrides".to_owned(),
-                joined(arr(prev, "range_overrides"), arr(next, "ranges")),
+                joined(prev.items("range_overrides"), next.items("ranges")),
             );
             out.insert(
                 "custom_regions".to_owned(),
-                joined(arr(prev, "custom_regions"), arr(next, "add")),
+                joined(prev.items("custom_regions"), next.items("add")),
             );
             let mut smooth = prev.object("smooth").cloned().unwrap_or_default();
             if let Some(more) = next.object("smooth") {
@@ -540,8 +539,8 @@ pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
         }
     }
     let prior = prev.filter(|_| !reset);
-    let mut guides = prior.map_or_else(Vec::new, |p| arr(p, "guides").to_vec());
-    for guide in arr(next, "guides") {
+    let mut guides = prior.map_or_else(Vec::new, |p| p.items("guides").to_vec());
+    for guide in next.items("guides") {
         if !guides.contains(guide) {
             guides.push(guide.clone());
         }
@@ -1726,7 +1725,7 @@ pub fn looked_for(app: &App, project: &str, media: &Media) -> Vec<Looked> {
             });
         }
     }
-    for (at, guide) in arr(settings, "guides").iter().enumerate() {
+    for (at, guide) in settings.items("guides").iter().enumerate() {
         if let Ok(guide) = engine::overlays::Guide::deserialize(guide) {
             out.push(Looked {
                 name: format!("your guide {}", at + 1),
@@ -2042,7 +2041,7 @@ pub fn unshown(
     }
     if left.is_empty()
         && kept_regions.len() == count
-        && arr(options, "guides").is_empty()
+        && options.items("guides").is_empty()
         && !arg_true(options, "remove_timestamp")
     {
         return options.clone();
@@ -2084,9 +2083,10 @@ pub fn unshown(
 /// A guide retained from a previous cut may now be off screen. Check only
 /// what this call explicitly requested, before skipping an empty selection.
 fn require_visible_requests(given: &Args, visible: &Options) -> Result<(), String> {
-    if arr(given, "guides")
+    if given
+        .items("guides")
         .iter()
-        .any(|g| !arr(visible, "guides").contains(g))
+        .any(|g| !visible.items("guides").contains(g))
         || arg_true(given, "removeTimestamp") && !arg_true(visible, "remove_timestamp")
     {
         return Err("The requested overlay is outside the visible edit. Choose a visible region and source time.".into());
@@ -2095,8 +2095,8 @@ fn require_visible_requests(given: &Args, visible: &Options) -> Result<(), Strin
 }
 
 fn has_requests(options: &Options) -> bool {
-    !arr(options, "custom_regions").is_empty()
-        || !arr(options, "guides").is_empty()
+    !options.items("custom_regions").is_empty()
+        || !options.items("guides").is_empty()
         || arg_true(options, "remove_timestamp")
 }
 
@@ -3087,7 +3087,7 @@ fn options_of(plan: &Map<String, Value>, id: &str) -> Options {
 /// A queued job carries unverified guides across restarts. Only successful
 /// repairs can make those guides or an opt-in clock request persistent.
 fn remember_selection(app: &App, src: &str, id: &str, merged: &Options, given: &Args) {
-    if !arr(given, "guides").is_empty() || arg_true(given, "removeTimestamp") {
+    if !given.items("guides").is_empty() || arg_true(given, "removeTimestamp") {
         return;
     }
     let scan = app.cleans.scan(state_path(app, src));
@@ -3107,7 +3107,7 @@ fn forget_unmatched(settings: &mut Options, asked: &Options, unmatched: &[usize]
     }
     let missed: Vec<Value> = unmatched
         .iter()
-        .filter_map(|one| arr(asked, "guides").get(one.checked_sub(1)?).cloned())
+        .filter_map(|one| asked.items("guides").get(one.checked_sub(1)?).cloned())
         .collect();
     if let Some(guides) = settings.get_mut("guides").and_then(Value::as_array_mut) {
         guides.retain(|guide| !missed.contains(guide));
@@ -3115,7 +3115,7 @@ fn forget_unmatched(settings: &mut Options, asked: &Options, unmatched: &[usize]
 }
 
 fn guide_name(guide: &Value) -> String {
-    let time = |key: &str| guide.number(key).unwrap_or(0.0);
+    let time = |key: &str| guide.number_or_zero(key);
     format!(
         "the {} guide at {}–{} s",
         guide.string("kind").unwrap_or("mark"),
@@ -3132,7 +3132,7 @@ fn unmatched_notes(asked: &Options, unmatched: &[usize]) -> Vec<String> {
             let Some(at) = one.checked_sub(1) else {
                 return Some("NOT REMOVED: the camera clock. Its ticking digits couldn't be told apart, so it's as it was.".to_owned());
             };
-            let guide = arr(asked, "guides").get(at)?;
+            let guide = asked.items("guides").get(at)?;
             Some(format!(
                 "NOT REMOVED: {}, {}. Nothing there matched, or it covers the camera's own text. The other guides were applied. This one wasn't saved: check it with preview_overlays on that stretch, then give only its corrected guide.",
                 guide_name(guide),
@@ -3169,7 +3169,7 @@ fn times(all: impl IntoIterator<Item = [f64; 2]>) -> String {
 fn found_notes(asked: &Options, found: &engine::Found, gone: bool) -> Vec<String> {
     let name = |id: &str| {
         let number = id.strip_prefix("guide ").and_then(|n| n.parse().ok());
-        let guide = number.and_then(|n: usize| arr(asked, "guides").get(n.checked_sub(1)?));
+        let guide = number.and_then(|n: usize| asked.items("guides").get(n.checked_sub(1)?));
         guide.map_or_else(|| id.to_owned(), guide_name)
     };
     let seconds = |all: &engine::Times| {
@@ -3187,7 +3187,7 @@ fn found_notes(asked: &Options, found: &engine::Found, gone: bool) -> Vec<String
         ));
     }
     if found.left.is_empty() && gone {
-        let boxes = if arr(asked, "add").is_empty() {
+        let boxes = if asked.items("add").is_empty() {
             ""
         } else {
             " Only the hand-drawn boxes aren't checked: look at those."
@@ -3220,10 +3220,10 @@ fn unsure_notes(
             b.3 as f64 / h,
         ]
     };
-    let guides = arr(asked, "guides");
+    let guides = asked.items("guides");
     let guided = |one: &engine::Unsure| {
         guides.iter().any(|guide| {
-            let at = |key: &str| guide.number(key).unwrap_or(0.0);
+            let at = |key: &str| guide.number_or_zero(key);
             let bounds = guide.array("bounds");
             let [l, t, r, b] = place(one.bbox);
             at("start") < one.end
@@ -3572,7 +3572,7 @@ pub fn clean_project_media(
             // The job itself already carries the request across restarts.
             // Keeping the last mark or clearing a guide or clock can be the sole change. Build
             // from the original even if no automatic mark remains in this cut.
-            let restore = (!arr(&given, "keep").is_empty()
+            let restore = (!given.items("keep").is_empty()
                 || merged.get("remove_timestamp") == Some(&Value::Bool(false))
                 || arg_true(&given, "reset"))
                 && now
@@ -4157,7 +4157,9 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
     }
     let carried = Carried {
         plan: job.args.object("plan").cloned().unwrap_or_default(),
-        items: arr(&job.args, "items")
+        items: job
+            .args
+            .items("items")
             .iter()
             .filter_map(|one| Item::deserialize(one).ok())
             .collect(),
@@ -4173,7 +4175,7 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
             .unwrap_or_default(),
         again: strings(&job.args, "again"),
     };
-    let queued = arr(&job.args, "queue").to_vec();
+    let queued = job.args.items("queue").to_vec();
     let ended = ended_of(Some(job));
     let app = Arc::clone(app);
     let (project, key) = (job.project.clone(), job.key.clone());
@@ -4499,7 +4501,7 @@ mod tests {
         state.projects.insert("a".into(), merged);
         let restored: CleanState = serde_json::from_value(json!(state)).unwrap();
         let again = merge_options(restored.settings("a"), &next);
-        assert_eq!(arr(&again, "guides").len(), 1);
+        assert_eq!(again.items("guides").len(), 1);
         assert!(arg_true(&again, "remove_timestamp"));
         let other = merge_options(restored.settings("b"), &Args::new());
         assert!(!has_requests(&other));
@@ -4508,7 +4510,7 @@ mod tests {
         assert!(!has_requests(&reset));
         let kept = merge_options(Some(&again), &obj(json!({"removeTimestamp":false})));
         assert!(!arg_true(&kept, "remove_timestamp"));
-        assert_eq!(arr(&kept, "guides").len(), 1);
+        assert_eq!(kept.items("guides").len(), 1);
     }
 
     #[test]
@@ -4548,7 +4550,7 @@ mod tests {
         ]}));
         let mut notes = Vec::new();
         let run = unshown(&asked, &[], &views, (1920., 1080.), &mut notes);
-        assert_eq!(arr(&run, "guides").len(), 1);
+        assert_eq!(run.items("guides").len(), 1);
         assert_eq!(run["guides"][0]["start"], 11.);
         assert_eq!(notes.len(), 1);
     }

@@ -90,7 +90,7 @@ pub fn read(dir: &Path, slug: &str) -> Option<Font> {
     }
     let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
     let given: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let family = given.string("family")?.to_owned();
+    let family = given.owned_string("family")?;
     if family.contains(['<', '>', '"', '\\', '\n', '\r']) {
         return None;
     }
@@ -98,7 +98,7 @@ pub fn read(dir: &Path, slug: &str) -> Option<Font> {
         .array("faces")?
         .iter()
         .filter_map(|face| {
-            let file = face.string("file")?.to_owned();
+            let file = face.owned_string("file")?;
             if !project::filename(&file)
                 || !std::fs::symlink_metadata(dir.join(&file)).is_ok_and(|meta| meta.is_file())
             {

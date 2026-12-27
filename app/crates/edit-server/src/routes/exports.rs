@@ -545,8 +545,8 @@ pub(super) fn exports_here(app: &App) -> Vec<Value> {
             if !meta.is_file() || !seen.insert(path.to_owned()) {
                 continue;
             }
-            let finished = record.number("finished_ms").unwrap_or(0.0);
-            let frames = record.number("frames").unwrap_or(0.0);
+            let finished = record.number_or_zero("finished_ms");
+            let frames = record.number_or_zero("frames");
             let channel = live
                 .as_ref()
                 .and_then(|live| live.project.channel.clone())
@@ -672,7 +672,7 @@ fn stored_exports(app: &App) -> Vec<Stored> {
             );
             continue;
         }
-        let at = |record: &Value| record.number("finished_ms").unwrap_or(0.0);
+        let at = |record: &Value| record.number_or_zero("finished_ms");
         let newest = own
             .iter()
             .max_by(|a, b| at(a).total_cmp(&at(b)))

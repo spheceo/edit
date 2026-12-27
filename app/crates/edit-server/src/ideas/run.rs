@@ -33,7 +33,6 @@ use crate::lanes::{self, Teaching};
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
 use crate::run_lease::{Ending, Running};
 pub use crate::team_chat::stale;
-use crate::team_chat::text_of;
 use crate::team_docs::{now, Failure};
 use crate::team_turn::{self, Question, Stop};
 use crate::{diag, App};
@@ -1694,10 +1693,10 @@ async fn turn(
             .map_err(|error| error.message())?;
         if let Some(hit) = ids.iter().find_map(|one| found.get(one)) {
             let duplicate = Duplicate {
-                card_id: text_of(hit, "cardId"),
-                name: text_of(hit, "name"),
-                url: text_of(hit, "url"),
-                list: text_of(hit, "list"),
+                card_id: hit.text("cardId").to_owned(),
+                name: hit.text("name").to_owned(),
+                url: hit.text("url").to_owned(),
+                list: hit.text("list").to_owned(),
             };
             let said = format!(
                 "It's already on the board as “{}” ({}). Improve it, or leave it.",

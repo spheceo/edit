@@ -213,7 +213,7 @@ pub fn progress(app: &App) -> Vec<Value> {
     for job in app.jobs.list_kind(KIND) {
         // A ready script's first build waiting for the channel's lessons isn't an import (`wait_for_lessons`).
         if job.state != State::Waiting
-            || out.iter().any(|one| store::text(one, "id") == job.project)
+            || out.iter().any(|one| one.text("id") == job.project)
             || job.why.as_deref() == Some(crate::script_agent::UNREAD)
         {
             continue;
@@ -515,7 +515,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
         } else {
             fields.remove("kind");
         }
-    } else if store::text(&script, "sourceKind") == "compilation" && compilation != Some(true) {
+    } else if script.text("sourceKind") == "compilation" && compilation != Some(true) {
         let asked = body.string("kind");
         if asked.is_some_and(|kind| kind != "courtroom") {
             return Err(bad(
@@ -537,7 +537,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
         can::require_kind(&script, &kind, &who).map_err(bad)?;
         store::object(&mut script).insert("kind".to_owned(), json!(kind));
     }
-    let id = store::text(&script, "id").to_owned();
+    let id = script.text("id").to_owned();
     let data = super::data_of(app);
     let dir = store::script_dir(&data, &id)?;
     std::fs::create_dir_all(&dir).map_err(|error| bad(error.to_string()))?;
@@ -560,7 +560,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     diag::info!(
         "script",
         "{}: importing from {}",
-        super::cloud::named(&id, store::text(&script, "title")),
+        super::cloud::named(&id, script.text("title")),
         from_words(&script)
     );
     if !admit(app, &id)? {
@@ -583,8 +583,8 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
 }
 
 fn from_words(script: &Value) -> String {
-    let url = store::text(script, "sourceUrl");
-    match store::text(script, "sourceKind") {
+    let url = script.text("sourceUrl");
+    match script.text("sourceKind") {
         "compilation" => format!("{} videos", url.split('\n').count()),
         "file" => format!("the file {url}"),
         kind => format!("{kind} {}", url.split('\n').next().unwrap_or("")),
@@ -671,7 +671,7 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
         diag::info!(
             "script",
             "{}: {} duplicate link{} dropped: {}",
-            super::cloud::named(store::text(&made_script, "id"), &title),
+            super::cloud::named(made_script.text("id"), &title),
             lines.dropped.len(),
             if lines.dropped.len() == 1 { "" } else { "s" },
             lines
@@ -744,7 +744,7 @@ fn hold(app: &Arc<App>, id: &str) {
             );
             store::read(&dir).ok()
         })
-        .map(|script| store::text(&script, "title").to_owned())
+        .map(|script| script.text("title").to_owned())
         .unwrap_or_default();
     app.script.imports.follow(id, &title, true);
     let key = key_of(id);
@@ -789,8 +789,7 @@ fn next(app: &Arc<App>) {
             .ok()
             .and_then(|dir| store::read(&dir).ok())
             .is_some_and(|script| {
-                store::text(&script, "status") == "processing"
-                    && !store::truthy(script.get("stoppedAt"))
+                script.text("status") == "processing" && !store::truthy(script.get("stoppedAt"))
             });
         if goes {
             diag::info!(
@@ -814,7 +813,7 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
     let title = dir
         .as_ref()
         .and_then(|dir| store::read(dir).ok())
-        .map(|script| store::text(&script, "title").to_owned())
+        .map(|script| script.text("title").to_owned())
         .unwrap_or_default();
     app.script.imports.follow(id, &title, false);
     let mut args = Map::new();
@@ -967,8 +966,8 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
 }
 
 fn tell_import(app: &App, script: &Value, title: &str, detail: &str) {
-    let id = store::text(script, "id");
-    let name = store::text(script, "title");
+    let id = script.text("id");
+    let name = script.text("title");
     let name = if name.is_empty() {
         "Untitled script"
     } else {
@@ -1001,7 +1000,7 @@ pub fn stop(app: &App, data: &Path, id: &str, why: &str) -> ApiResult<Value> {
     let script = store::read(&dir).ok();
     let status = script
         .as_ref()
-        .map(|script| store::text(script, "status").to_owned())
+        .map(|script| script.text("status").to_owned())
         .unwrap_or_default();
     let import = in_flight || row.is_some() || status == "processing";
     if import {
@@ -1017,9 +1016,7 @@ pub fn stop(app: &App, data: &Path, id: &str, why: &str) -> ApiResult<Value> {
             "{}: stopped ({why}){}{}",
             super::cloud::named(
                 id,
-                script
-                    .as_ref()
-                    .map_or("", |script| store::text(script, "title"))
+                script.as_ref().map_or("", |script| script.text("title"))
             ),
             if import { ": its import" } else { "" },
             if claude { ": Claude's work on it" } else { "" },
@@ -1031,7 +1028,7 @@ pub fn stop(app: &App, data: &Path, id: &str, why: &str) -> ApiResult<Value> {
 /// The script says it was stopped: not importing any more, no first build, retried only by the person.
 fn mark_stopped(app: &App, dir: &Path) {
     let change = |script: &mut Value| {
-        let importing = matches!(store::text(script, "status"), "processing" | "needs_choice");
+        let importing = matches!(script.text("status"), "processing" | "needs_choice");
         let fields = store::object(script);
         if importing {
             fields.insert("status".to_owned(), json!("error"));
@@ -1106,10 +1103,10 @@ pub fn carry_on(app: &Arc<App>, id: &str) -> Result<(), String> {
     let data = super::data_of(app);
     let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
     let script = store::read(&dir).map_err(|_| "the script is gone".to_owned())?;
-    if store::truthy(script.get("stoppedAt")) && store::text(&script, "status") != "processing" {
+    if store::truthy(script.get("stoppedAt")) && script.text("status") != "processing" {
         return Err("it was stopped".to_owned());
     }
-    if store::text(&script, "status") != "processing" {
+    if script.text("status") != "processing" {
         return Err("it isn't importing".to_owned());
     }
     if app.script.imports.importing(id) {
@@ -1153,10 +1150,10 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
     let Some(kept) = script.get("firstBuild").filter(|kept| !kept.is_null()) else {
         return FirstBuild::No;
     };
-    if store::text(&script, "status") != "ready" || store::truthy(script.get("stoppedAt")) {
+    if script.text("status") != "ready" || store::truthy(script.get("stoppedAt")) {
         return FirstBuild::No;
     }
-    let name = super::cloud::named(id, store::text(&script, "title"));
+    let name = super::cloud::named(id, script.text("title"));
     if let Err(error) = app.script.locks.may_write(id, &app.script.timing()) {
         diag::warn!(
             "script",
@@ -1165,7 +1162,7 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
         );
         return FirstBuild::No;
     }
-    let note = store::text(kept, "note").to_owned();
+    let note = kept.text("note").to_owned();
     let let_go = || {
         let _ = app.script.update(
             &dir,
@@ -1199,7 +1196,7 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
     let missing: Vec<String> = script
         .items("missing")
         .iter()
-        .map(|one| store::text(one, "title").to_owned())
+        .map(|one| one.text("title").to_owned())
         .collect();
     if !missing.is_empty() {
         diag::info!(
@@ -1227,7 +1224,7 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
         }
         // Lessons not read yet: kept, and tried again by itself.
         Err(crate::script_agent::NotStarted::Waits(why)) if why == crate::script_agent::UNREAD => {
-            wait_for_lessons(app, id, store::text(&script, "title"));
+            wait_for_lessons(app, id, script.text("title"));
             diag::info!(
                 "script",
                 "{name}: its import is ready; its build waits: {why}"
@@ -1298,8 +1295,7 @@ pub fn adopt_cut(app: &Arc<App>, data: &Path) {
         let Ok(script) = store::read(&dir) else {
             continue;
         };
-        if store::text(&script, "status") != "processing" || store::truthy(script.get("stoppedAt"))
-        {
+        if script.text("status") != "processing" || store::truthy(script.get("stoppedAt")) {
             continue;
         }
         if app.jobs.get(&key_of(&id)).is_some_and(|job| job.live()) {
@@ -1324,7 +1320,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
         return Err(bad("This import is already running."));
     }
     let mut script = store::read(&dir)?;
-    let status = store::text(&script, "status").to_owned();
+    let status = script.text("status").to_owned();
     let missing: Vec<Value> = script.items("missing").to_vec();
     if kind == "retry_missing" || kind == "skip_missing" {
         if missing.is_empty() {
@@ -1335,10 +1331,10 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
             let left = skip_missing(&dir, &script, which)?;
             let gone = missing
                 .iter()
-                .find(|one| store::text(one, "id") == which)
+                .find(|one| one.text("id") == which)
                 .cloned()
                 .unwrap_or_default();
-            let title = store::text(&gone, "title");
+            let title = gone.text("title");
             let saved = app.script.update(
                 &dir,
                 |script| {
@@ -1396,7 +1392,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
                 true,
             );
         }
-        "no_transcript" if store::text(&decision, "kind") == "no_speech" => {
+        "no_transcript" if decision.text("kind") == "no_speech" => {
             store::object(&mut script).insert("noSpeech".to_owned(), json!(true));
         }
         "replace" => {
@@ -1430,10 +1426,10 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
 /// A recording that didn't come in, gone without: left out of the case for good.
 pub(super) fn skip_missing(dir: &Path, script: &Value, which: &str) -> ApiResult<Vec<Value>> {
     let missing: Vec<Value> = script.items("missing").to_vec();
-    if !missing.iter().any(|one| store::text(one, "id") == which) {
+    if !missing.iter().any(|one| one.text("id") == which) {
         return Err(bad("That recording isn't missing from this script."));
     }
-    let (file, field) = match store::text(script, "sourceKind") {
+    let (file, field) = match script.text("sourceKind") {
         "compilation" => (dir.join("compilation").join("videos.json"), "skipped"),
         _ => (dir.join("drive").join("manifest.json"), "skipped"),
     };
@@ -1446,7 +1442,7 @@ pub(super) fn skip_missing(dir: &Path, script: &Value, which: &str) -> ApiResult
     }
     Ok(missing
         .into_iter()
-        .filter(|one| store::text(one, "id") != which)
+        .filter(|one| one.text("id") != which)
         .collect())
 }
 
@@ -1466,7 +1462,7 @@ fn replace_source(
         return Err("Give a YouTube or Google Drive link to the video.".to_owned());
     };
     let note = |script: &mut Value, text: String| super::missing::add_note(script, &text);
-    if store::text(script, "sourceKind") == "compilation" {
+    if script.text("sourceKind") == "compilation" {
         let path = dir.join("compilation").join("videos.json");
         let mut videos = read_json(&path)
             .ok_or_else(|| "That video isn't one of this compilation's.".to_owned())?;
@@ -1479,8 +1475,8 @@ fn replace_source(
                 .and_then(Value::as_array_mut)
                 .and_then(|all| all.get_mut(index))
                 .ok_or_else(|| "That video isn't one of this compilation's.".to_owned())?;
-            let named = match store::text(video, "title") {
-                "" => store::text(video, "url").to_owned(),
+            let named = match video.text("title") {
+                "" => video.text("url").to_owned(),
                 title => title.to_owned(),
             };
             let fields = store::object(video);
@@ -1505,11 +1501,11 @@ fn replace_source(
         note(script, format!("{before} replaced by {url}"));
         return Ok(());
     }
-    let own = store::text(script, "sourceKind");
+    let own = script.text("sourceKind");
     if own != "youtube" && own != "drive" {
         return Err("Only a video link can be replaced.".to_owned());
     }
-    let before = store::text(script, "sourceUrl").to_owned();
+    let before = script.text("sourceUrl").to_owned();
     note(script, format!("{before} replaced by {url}"));
     let fields = store::object(script);
     fields.insert("sourceKind".to_owned(), json!(kind));
@@ -1615,7 +1611,7 @@ pub async fn check_videos(app: &App, given: &[String]) -> Vec<Value> {
             .filter(|one| after(one) == index)
         {
             wanted.push((
-                store::text(reuse, "url").to_owned(),
+                reuse.text("url").to_owned(),
                 true,
                 reuse.owned_string("earlier"),
             ));
@@ -1625,7 +1621,7 @@ pub async fn check_videos(app: &App, given: &[String]) -> Vec<Value> {
     }
     for reuse in lines.reuses.iter().skip(next_reuse) {
         wanted.push((
-            store::text(reuse, "url").to_owned(),
+            reuse.text("url").to_owned(),
             true,
             reuse.owned_string("earlier"),
         ));
@@ -1738,10 +1734,10 @@ async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<V
     let manifest = match read_json(&path) {
         Some(kept) => kept,
         None => {
-            let (title, recordings) = drive_recordings(app, store::text(script, "sourceUrl"))
+            let (title, recordings) = drive_recordings(app, script.text("sourceUrl"))
                 .await
                 .map_err(Failure::new)?;
-            if store::text(script, "title") == DRIVE_DEFAULT && !title.is_empty() {
+            if script.text("title") == DRIVE_DEFAULT && !title.is_empty() {
                 store::object(script).insert("title".to_owned(), json!(title));
             }
             let manifest = json!({
@@ -1765,16 +1761,13 @@ async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<V
         .items("recordings")
         .iter()
         .enumerate()
-        .filter(|(_, one)| !skipped.iter().any(|id| id == store::text(one, "id")))
+        .filter(|(_, one)| !skipped.iter().any(|id| id == one.text("id")))
         .map(|(index, one)| Item {
             index,
-            from: format!("drive:{}", store::text(one, "id")),
-            title: stem(store::text(one, "name")),
-            url: format!(
-                "https://drive.google.com/file/d/{}/view",
-                store::text(one, "id")
-            ),
-            ext: extension(store::text(one, "name")),
+            from: format!("drive:{}", one.text("id")),
+            title: stem(one.text("name")),
+            url: format!("https://drive.google.com/file/d/{}/view", one.text("id")),
+            ext: extension(one.text("name")),
             source: None,
             size: one.unsigned("size"),
         })
@@ -1873,7 +1866,7 @@ fn kept_piece(dir: &Path, item: &Item) -> Option<Fetched> {
     }
     let kept = read_json(&piece.with_extension("json"))?;
     // Another recording took its place in the list since.
-    if store::text(&kept, "from") != item.from {
+    if kept.text("from") != item.from {
         return None;
     }
     let flag = |name: &str| kept.get(name) == Some(&json!(true));
@@ -1934,7 +1927,8 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
         Some(kept) => kept,
         None => {
             let mut listed: Vec<Value> = Vec::new();
-            for (url, source) in store::text(script, "sourceUrl")
+            for (url, source) in script
+                .text("sourceUrl")
                 .split('\n')
                 .map(str::trim)
                 .filter(|one| !one.is_empty())
@@ -1984,7 +1978,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
             let Some(row) = rows.get_mut(index) else {
                 continue;
             };
-            let url = store::text(row, "url").to_owned();
+            let url = row.text("url").to_owned();
             if skipped.contains(&index.to_string()) || !matches!(drive_of(&url), Ok((true, _))) {
                 continue;
             }
@@ -2009,8 +2003,8 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
         if skipped.contains(&index.to_string()) {
             continue;
         }
-        let url = store::text(video, "url").to_owned();
-        let title = match store::text(video, "title") {
+        let url = video.text("url").to_owned();
+        let title = match video.text("title") {
             "" => url.clone(),
             title => title.to_owned(),
         };
@@ -2109,7 +2103,7 @@ pub(crate) async fn fetch_missing(
     which: &[String],
     job: &super::jobs::Job,
 ) -> Vec<(String, Result<(), String>)> {
-    let kind = store::text(script, "sourceKind").to_owned();
+    let kind = script.text("sourceKind").to_owned();
     let mut copy = script.clone();
     let items = match kind.as_str() {
         "drive" => drive_items(app, dir, &mut copy).await,
@@ -2194,11 +2188,11 @@ async fn pipeline(
 ) -> Result<Outcome, Failure> {
     let mut script = store::read(dir).map_err(|error| Failure::of(Kind::Person, error.message))?;
     say(app, id, "Reading the footage", 5);
-    let kind = store::text(&script, "sourceKind").to_owned();
+    let kind = script.text("sourceKind").to_owned();
     let mut fetched: Vec<Fetched> = match kind.as_str() {
         "youtube" => {
-            let url = store::text(&script, "sourceUrl").to_owned();
-            if store::text(&script, "title") == YOUTUBE_DEFAULT {
+            let url = script.text("sourceUrl").to_owned();
+            if script.text("title") == YOUTUBE_DEFAULT {
                 if let Ok(title) = super::sources::title(app, &url).await {
                     store::object(&mut script).insert("title".to_owned(), json!(title));
                     save(app, dir, &script)?;
@@ -2229,7 +2223,7 @@ async fn pipeline(
                 item: Item {
                     index: 0,
                     from: url.clone(),
-                    title: store::text(&script, "title").to_owned(),
+                    title: script.text("title").to_owned(),
                     url,
                     ext: "mp4".to_owned(),
                     source: None,
@@ -2266,7 +2260,7 @@ async fn pipeline(
                 diag::info!(
                     "script",
                     "{}: this disk can't hold its {count} recordings at once, so each is let go once its preview is made",
-                    super::cloud::named(id, store::text(&script, "title"))
+                    super::cloud::named(id, script.text("title"))
                 );
             }
             say(
@@ -2314,7 +2308,7 @@ async fn pipeline(
                 diag::warn!(
                     "script",
                     "{}: the disk filled while its footage came down: {error}",
-                    super::cloud::named(id, store::text(&script, "title"))
+                    super::cloud::named(id, script.text("title"))
                 );
                 let left: Vec<(u64, u64)> = results
                     .iter()
@@ -2332,7 +2326,7 @@ async fn pipeline(
                         diag::error!(
                             "script",
                             "{}: {} didn't come through: {error}",
-                            super::cloud::named(id, store::text(&script, "title")),
+                            super::cloud::named(id, script.text("title")),
                             item.title
                         );
                         let which = if kind == "drive" {
@@ -2350,13 +2344,7 @@ async fn pipeline(
             let one_case = kind == "compilation" && script.get("compilation") != Some(&json!(true));
             let first_error = missing
                 .first()
-                .map(|one| {
-                    format!(
-                        "{}: {}",
-                        store::text(one, "title"),
-                        store::text(one, "error")
-                    )
-                })
+                .map(|one| format!("{}: {}", one.text("title"), one.text("error")))
                 .unwrap_or_default();
             if came.is_empty() {
                 // A completed Drive download stays in the case folder. Reading the
@@ -2365,7 +2353,7 @@ async fn pipeline(
                 let unreadable = kind == "drive"
                     && !missing.is_empty()
                     && missing.iter().all(|item| {
-                        let why = store::text(item, "error").to_ascii_lowercase();
+                        let why = item.text("error").to_ascii_lowercase();
                         why.contains("invalid data found when processing input")
                             || why.contains("moov atom not found")
                             || why == "no length, picture or sound could be read from it"
@@ -2389,7 +2377,7 @@ async fn pipeline(
             came
         }
         "file" => {
-            let path = PathBuf::from(store::text(&script, "originalPath"));
+            let path = PathBuf::from(script.text("originalPath"));
             if !path.is_file() {
                 return Err(Failure::of(
                     Kind::Person,
@@ -2406,7 +2394,7 @@ async fn pipeline(
                 item: Item {
                     index: 0,
                     from: String::new(),
-                    title: store::text(&script, "title").to_owned(),
+                    title: script.text("title").to_owned(),
                     url: String::new(),
                     ext: extension(&path.to_string_lossy()),
                     source: None,
@@ -2576,8 +2564,8 @@ async fn pipeline(
                 .map(|(at, (part, piece))| {
                     (
                         piece.clone(),
-                        part.number("startMs").unwrap_or(0.0),
-                        part.number("durationMs").unwrap_or(0.0),
+                        part.number_or_zero("startMs"),
+                        part.number_or_zero("durationMs"),
                         format!("part-{:02}", at + 1),
                     )
                 })
@@ -2652,7 +2640,7 @@ async fn pipeline(
             })
             .unwrap_or_default()
     };
-    let title = store::text(&script, "title").to_owned();
+    let title = script.text("title").to_owned();
     let missing = script.get("missing").cloned();
     let count = words.len();
     if count > 0 {
@@ -2769,7 +2757,7 @@ async fn read_reuses(app: &App, dir: &Path, script: &mut Value) -> Result<(), Fa
 
 /// Saves what the import learned so far (a title, the recordings missing).
 fn save(app: &App, dir: &Path, script: &Value) -> Result<(), Failure> {
-    let title = store::text(script, "title").to_owned();
+    let title = script.text("title").to_owned();
     app.script
         .update(
             dir,
@@ -2791,7 +2779,7 @@ fn pause(
     summary: &str,
     reason: &str,
 ) -> Result<Outcome, Failure> {
-    let title = store::text(&script, "title").to_owned();
+    let title = script.text("title").to_owned();
     app.script
         .update(
             dir,

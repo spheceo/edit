@@ -6,6 +6,7 @@
 //!
 //! A cloud preview downloads behind the stream if there is space. Concurrent asks share that download.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -108,7 +109,7 @@ async fn stream(app: &App, data: &Path, id: &str) -> Result<Option<Value>, Strin
         app.port()
     );
     if let Some(known) = STREAMED.lock().get(&kept.key) {
-        if store::text(known, "path") == url {
+        if known.text("path") == url {
             return Ok(Some(known.clone()));
         }
     }

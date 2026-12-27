@@ -126,7 +126,7 @@ fn placed(project: Option<&Project>, note: Value) -> Value {
     let Value::Object(mut note) = note else {
         return note;
     };
-    let frame = note.number("frame").unwrap_or(0.0) as i64;
+    let frame = note.number_or_zero("frame") as i64;
     let end = note.number("endFrame").map(|end| end as i64);
     let now = project.map_or(frame, |project| {
         frame_now(

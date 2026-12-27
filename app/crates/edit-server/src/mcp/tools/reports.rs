@@ -30,7 +30,7 @@ pub async fn read_render_log(call: ToolCall) -> Answer {
         .map(str::trim)
         .filter(|one| !one.is_empty())
         .map(str::to_owned);
-    let since_said = call.string("since").map(str::to_owned);
+    let since_said = call.owned_string("since");
     let since = match &since_said {
         Some(said) => Some(
             log_read::duration(said)

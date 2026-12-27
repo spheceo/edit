@@ -165,9 +165,9 @@ fn has_words(app: &App, channel: &str, lane: &str) -> bool {
 fn name_of(app: &App, channel: &str) -> String {
     app.channels.channel_of(Some(channel)).map_or_else(
         || channel.to_owned(),
-        |found| match field(&found, "handle") {
-            "" => field(&found, "title").to_owned(),
-            handle => format!("{} (@{handle})", field(&found, "title")),
+        |found| match found.text("handle") {
+            "" => found.text("title").to_owned(),
+            handle => format!("{} (@{handle})", found.text("title")),
         },
     )
 }
@@ -990,10 +990,10 @@ pub fn style_asked_from(app: &App, mine: &str, note: &str) -> Option<Value> {
         .filter(|one| channels::key_of(one) != mine && !channels::archived_of(one))
         .collect();
     // The longest title first, so a channel whose title holds another's is the one meant.
-    others.sort_by_key(|one| std::cmp::Reverse(field(one, "title").len()));
+    others.sort_by_key(|one| std::cmp::Reverse(one.text("title").len()));
     others.into_iter().find(|one| {
-        let title = straight(field(one, "title").trim());
-        let handle = field(one, "handle").to_lowercase();
+        let title = straight(one.text("title").trim());
+        let handle = one.text("handle").to_lowercase();
         let says = |pattern: String| Regex::new(&pattern).is_ok_and(|one| one.is_match(&words));
         (!title.is_empty()
             && says(format!(
@@ -1056,25 +1056,21 @@ async fn style_of(app: &App, channel: &str, lane: &str) -> Result<Vec<Item>, Str
     Ok(out)
 }
 
-fn field<'a>(channel: &'a Value, name: &str) -> &'a str {
-    channel.text(name)
-}
-
 /// The channel the words name: its key, its @handle or its title.
 fn named<'a>(all: &'a [Value], given: &str) -> Result<&'a Value, String> {
     let words = given.trim().trim_start_matches('@').to_lowercase();
     all.iter()
         .find(|one| {
-            field(one, "key") == words
-                || field(one, "handle").to_lowercase() == words
-                || field(one, "title").to_lowercase() == words
+            one.text("key") == words
+                || one.text("handle").to_lowercase() == words
+                || one.text("title").to_lowercase() == words
         })
         .or_else(|| {
             all.iter()
-                .find(|one| field(one, "title").to_lowercase().contains(&words))
+                .find(|one| one.text("title").to_lowercase().contains(&words))
         })
         .ok_or_else(|| {
-            let titles: Vec<&str> = all.iter().map(|one| field(one, "title")).collect();
+            let titles: Vec<&str> = all.iter().map(|one| one.text("title")).collect();
             format!(
                 "no channel \"{given}\": the channels are {}",
                 if titles.is_empty() {
@@ -1106,7 +1102,7 @@ pub async fn other_channels(
         .await
         .map_err(|error| error.message)?
         .into_iter()
-        .filter(|one| field(one, "key") != mine)
+        .filter(|one| one.text("key") != mine)
         .collect();
     let asked = args
         .string("channel")
@@ -1118,12 +1114,12 @@ pub async fn other_channels(
         }
         let mut lines = Vec::new();
         for one in &others {
-            let count = shown(&style_of(app, field(one, "key"), lane).await?).len();
-            let handle = field(one, "handle");
+            let count = shown(&style_of(app, one.text("key"), lane).await?).len();
+            let handle = one.text("handle");
             let words = lane_words(one, lane);
             lines.push(format!(
                 "- {}{}: {}{}",
-                field(one, "title"),
+                one.text("title"),
                 if handle.is_empty() {
                     String::new()
                 } else {
@@ -1154,8 +1150,8 @@ pub async fn other_channels(
         )));
     };
     let from = named(&others, asked)?;
-    let title = field(from, "title").to_owned();
-    let style = style_of(app, field(from, "key"), lane).await?;
+    let title = from.text("title").to_owned();
+    let style = style_of(app, from.text("key"), lane).await?;
     let Some(bring) = args.get("bring").filter(|one| !one.is_null()) else {
         let listed = shown(&style);
         if listed.is_empty() {
@@ -1365,11 +1361,11 @@ mod tests {
             serde_json::json!({ "key": "di", "title": "Daily Interrogation" }),
         ];
         assert_eq!(
-            named(&channels, "@FemaleFelons").map(|one| field(one, "key")),
+            named(&channels, "@FemaleFelons").map(|one| one.text("key")),
             Ok("ff")
         );
         assert_eq!(
-            named(&channels, "interrogation").map(|one| field(one, "key")),
+            named(&channels, "interrogation").map(|one| one.text("key")),
             Ok("di")
         );
         assert!(named(&channels, "nobody").is_err_and(

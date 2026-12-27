@@ -167,7 +167,7 @@ pub async fn add_clip(call: ToolCall) -> Answer {
                 .number("speed")
                 .filter(|speed| *speed > 0.0)
                 .unwrap_or(1.0);
-            let from = fields.number("source_in").unwrap_or(0.0);
+            let from = fields.number_or_zero("source_in");
             let frames = media
                 .filter(|media| media.kind != MediaKind::Image && media.duration > from)
                 .map_or(0, |media| {
@@ -311,7 +311,7 @@ fn capped_note(capped: Option<&crate::sharpness::ZoomCap>) -> String {
 
 /// One clip patched (a JSON merge patch; `{"track": "new"}` gives it a track of its own).
 pub async fn update_clip(call: ToolCall) -> Answer {
-    let Some(clip_id) = call.string("clip_id").map(str::to_owned) else {
+    let Some(clip_id) = call.owned_string("clip_id") else {
         return Err("clip_id is required".into());
     };
     let patch = call.args.value_or_null("patch");
@@ -471,7 +471,7 @@ fn merges(project: &Project, picked: &HashSet<String>, patch: &Value) -> Option<
 
 /// Clips picked by ids, label, person, track or a span, patched alike (updateClips).
 pub async fn update_clips(call: ToolCall) -> Answer {
-    let role = call.string("role").map(str::to_owned);
+    let role = call.owned_string("role");
     if let Some(role) = &role {
         if !PERSON_ROLES.contains(&role.as_str()) {
             return Err(format!("role is one of {}", PERSON_ROLES.join(", ")).into());
@@ -498,9 +498,9 @@ pub async fn update_clips(call: ToolCall) -> Answer {
         None => None,
         Some(value) => Some(strings(Some(value), "")?),
     };
-    let label = call.string("label").map(str::to_owned);
-    let track = call.string("track").map(str::to_owned);
-    let who = call.string("person").map(str::to_owned);
+    let label = call.owned_string("label");
+    let track = call.owned_string("track");
+    let who = call.owned_string("person");
     if ids.is_none() && label.is_none() && track.is_none() && who.is_none() {
         return Err("pick the clips: clip_ids, label, person or track".into());
     }
@@ -737,7 +737,7 @@ pub async fn delete_clips(call: ToolCall) -> Answer {
 /// The empty stretch at `at`, or every one in the edit, closed (closeGapsTool).
 pub async fn close_gaps_tool(call: ToolCall) -> Answer {
     let at = call.number("at");
-    let track = call.string("track").map(str::to_owned);
+    let track = call.owned_string("track");
     let (_, (said, frames, fps)) = save(&call, |project| {
         let fps = project.fps();
         #[allow(clippy::cast_precision_loss)]
@@ -795,10 +795,10 @@ pub async fn close_gaps_tool(call: ToolCall) -> Answer {
 
 /// A clip's keyframes for one parameter (none: its keyframes for it cleared).
 pub async fn set_keyframes(call: ToolCall) -> Answer {
-    let Some(clip_id) = call.string("clip_id").map(str::to_owned) else {
+    let Some(clip_id) = call.owned_string("clip_id") else {
         return Err("clip_id is required".into());
     };
-    let Some(param) = call.string("param").map(str::to_owned) else {
+    let Some(param) = call.owned_string("param") else {
         return Err("param is required".into());
     };
     let mut keys: Vec<Keyframe> = common::keyframes_from(call.args.get("keyframes"))?;
@@ -985,7 +985,7 @@ pub async fn remove_media(call: ToolCall) -> Answer {
 
 /// A frame of footage (or a region of it) saved as image media.
 pub async fn still_frame(call: ToolCall) -> Answer {
-    let Some(media_id) = call.string("media_id").map(str::to_owned) else {
+    let Some(media_id) = call.owned_string("media_id") else {
         return Err("media_id is required".into());
     };
     let Some(time) = call.number("time") else {

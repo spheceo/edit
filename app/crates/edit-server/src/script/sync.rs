@@ -1,11 +1,7 @@
 //! A script and the project made from it follow each other by clip origin.
 //! Keep the comparison point for both clocks. A re-cut replacing most of
 //! either side disconnects the link instead of wiping the other side.
-use super::{
-    store,
-    tidy::{num, whole},
-    versions,
-};
+use super::{store, tidy::whole, versions};
 use crate::fields::Fields as _;
 use crate::{script_handoff, script_layout, App};
 use edit_core::{Clip, ClipContent, Project, ScriptBlock, TrackKind};
@@ -41,7 +37,7 @@ fn comments(p: &mut Project, script: &Value) -> bool {
     };
     let mut changed = false;
     for clip in store::clips(script) {
-        let id = store::text(clip, "id");
+        let id = clip.text("id");
         let Some(home) = body
             .blocks
             .iter()
@@ -102,7 +98,7 @@ pub(crate) fn catch_up_comments(app: &App, project: &str) {
     let Some(link) = script.get("edit") else {
         return;
     };
-    if link.get("outOfStep").is_some() || store::text(link, "project") != project {
+    if link.get("outOfStep").is_some() || link.text("project") != project {
         return;
     }
     if !comments(&mut (*live.project).clone(), &script) {
@@ -239,14 +235,14 @@ fn side(p: &Project, id: &str) -> Option<Value> {
 
 fn clip_state(c: &Value) -> Value {
     let narr = store::is_cut_in(c);
-    json!({"id":c.get("id"),"cutIn":narr,"startMs":c.get("startMs"),"endMs":c.get("endMs"),"narration":narr.then(||store::text(c,"narration").trim())})
+    json!({"id":c.get("id"),"cutIn":narr,"startMs":c.get("startMs"),"endMs":c.get("endMs"),"narration":narr.then(||c.text("narration").trim())})
 }
 fn baseline(id: &str, script: &Value, p: Option<&Project>) -> Value {
     let clips = store::clips(script)
         .iter()
         .map(|c| {
             let mut state = clip_state(c);
-            if let Some(edit) = p.and_then(|p| side(p, store::text(c, "id"))) {
+            if let Some(edit) = p.and_then(|p| side(p, c.text("id"))) {
                 store::object(&mut state).insert("edit".into(), edit);
             }
             state
@@ -291,10 +287,9 @@ pub(crate) fn link(app: &App, id: &str, project: &str, given: &Value) {
 
 fn unchanged(c: &Value, kept: &Value) -> bool {
     store::is_cut_in(c) == store::truthy(kept.get("cutIn"))
-        && num(c, "startMs") == num(kept, "startMs")
-        && num(c, "endMs") == num(kept, "endMs")
-        && (!store::is_cut_in(c)
-            || store::text(c, "narration").trim() == store::text(kept, "narration"))
+        && c.number_or_zero("startMs") == kept.number_or_zero("startMs")
+        && c.number_or_zero("endMs") == kept.number_or_zero("endMs")
+        && (!store::is_cut_in(c) || c.text("narration").trim() == kept.text("narration"))
 }
 
 // Never replay a trim after the project write succeeded but the script's
@@ -315,7 +310,7 @@ fn from_edit(p: &Project, script: &Value, link: &Value) -> Result<Vec<Value>, St
     let expected = store::clips(link)
         .iter()
         .filter(|old| clips.iter().any(|c| c.get("id") == old.get("id")))
-        .map(|old| (store::text(old, "id"), store::truthy(old.get("cutIn"))));
+        .map(|old| (old.text("id"), store::truthy(old.get("cutIn"))));
     let actual = clips
         .iter()
         .filter(|c| {
@@ -323,22 +318,24 @@ fn from_edit(p: &Project, script: &Value, link: &Value) -> Result<Vec<Value>, St
                 .iter()
                 .any(|old| old.get("id") == c.get("id"))
         })
-        .map(|c| (store::text(c, "id"), store::is_cut_in(c)));
+        .map(|c| (c.text("id"), store::is_cut_in(c)));
     if !expected.eq(actual) {
         return Err("The script reordered or replaced blocks. The edit keeps its cut.".into());
     }
     let mut gone = HashSet::new();
     let words = std::sync::OnceLock::new();
     for kept in store::clips(link) {
-        let id = store::text(kept, "id");
+        let id = kept.text("id");
         let Some(prior) = kept.get("edit") else {
             continue;
         };
-        let Some(c) = clips.iter_mut().find(|c| store::text(c, "id") == id) else {
+        let Some(c) = clips.iter_mut().find(|c| c.text("id") == id) else {
             if side(p, id).is_some_and(|now| {
                 now.get("text") != prior.get("text")
-                    || (num(&now, "head") - num(prior, "head")).abs() >= 0.5 / p.fps()
-                    || (num(&now, "tail") - num(prior, "tail")).abs() >= 0.5 / p.fps()
+                    || (now.number_or_zero("head") - prior.number_or_zero("head")).abs()
+                        >= 0.5 / p.fps()
+                    || (now.number_or_zero("tail") - prior.number_or_zero("tail")).abs()
+                        >= 0.5 / p.fps()
             }) {
                 return Err("A clip removed from the script was edited on the timeline. Both cuts were kept.".into());
             }
@@ -361,7 +358,7 @@ fn from_edit(p: &Project, script: &Value, link: &Value) -> Result<Vec<Value>, St
                         let Some(anchor) = note.get("anchor") else {
                             continue;
                         };
-                        let quote = store::text(anchor, "quote");
+                        let quote = anchor.text("quote");
                         let near = anchor
                             .unsigned("start")
                             .and_then(|n| usize::try_from(n).ok())
@@ -376,13 +373,13 @@ fn from_edit(p: &Project, script: &Value, link: &Value) -> Result<Vec<Value>, St
                 }
             }
         } else {
-            let delta = |name| (num(&now, name) - num(prior, name)) * 1000.;
+            let delta = |name| (now.number_or_zero(name) - prior.number_or_zero(name)) * 1000.;
             let (head, tail) = (delta("head"), delta("tail"));
             if head.abs().max(tail.abs()) >= 500. / p.fps() {
                 ensure_unchanged(c, kept)?;
                 let old = super::tidy::Clip::of(c);
-                let a = (num(c, "startMs") + head).round().max(0.);
-                let b = (num(c, "endMs") + tail).round().max(a + 100.);
+                let a = (c.number_or_zero("startMs") + head).round().max(0.);
+                let b = (c.number_or_zero("endMs") + tail).round().max(a + 100.);
                 store::object(c).insert("startMs".into(), whole(a));
                 store::object(c).insert("endMs".into(), whole(b));
                 if c.get("notes").is_some() {
@@ -396,13 +393,13 @@ fn from_edit(p: &Project, script: &Value, link: &Value) -> Result<Vec<Value>, St
     }
     let before = clips.len();
     let cards = clips.iter().filter(|c| store::is_cut_in(c)).count();
-    clips.retain(|c| !gone.contains(store::text(c, "id")));
+    clips.retain(|c| !gone.contains(c.text("id")));
     if (before >= 4 && clips.len() * 2 < before)
         || (cards >= 3 && !clips.iter().any(store::is_cut_in))
     {
         return Err(format!("The edit no longer holds most of its script ({} of {before} clips gone). The script keeps its cut.",before-clips.len()));
     }
-    super::edits::check_clips(clips, num(script, "durationMs")).map_err(|e| e.message)
+    super::edits::check_clips(clips, script.number_or_zero("durationMs")).map_err(|e| e.message)
 }
 
 fn span(p: &Project, id: &str) -> Option<(i64, i64)> {
@@ -501,7 +498,7 @@ fn trim(p: &mut Project, id: &str, head: bool, seconds: f64) -> Result<(), Strin
 }
 
 fn add(p: &mut Project, script: &Value, clip: &Value, after: Option<&str>) -> Result<(), String> {
-    let id = store::text(clip, "id");
+    let id = clip.text("id");
     let at = match after {
         Some(prev) => {
             span(p, prev)
@@ -511,8 +508,8 @@ fn add(p: &mut Project, script: &Value, clip: &Value, after: Option<&str>) -> Re
         None => 0,
     };
     if store::is_cut_in(clip) {
-        let text = store::text(clip, "narration").trim();
-        if !store::text(clip, "reuse").is_empty() {
+        let text = clip.text("narration").trim();
+        if !clip.text("reuse").is_empty() {
             return Err("A new reused case needs a new edit.".into());
         }
         let card_id = script_layout::add_cut_in(p, text, at)?;
@@ -602,8 +599,8 @@ fn from_script(p: &mut Project, script: &Value, link: &Value) -> Result<Narratio
     let now = store::clips(script);
     let mut gone = Vec::new();
     for old in store::clips(link) {
-        let id = store::text(old, "id");
-        if !now.iter().any(|c| store::text(c, "id") == id) {
+        let id = old.text("id");
+        if !now.iter().any(|c| c.text("id") == id) {
             gone.push((span(p, id), id));
         }
     }
@@ -618,11 +615,8 @@ fn from_script(p: &mut Project, script: &Value, link: &Value) -> Result<Narratio
     }
     let mut after = None;
     for c in now {
-        let id = store::text(c, "id");
-        let Some(old) = store::clips(link)
-            .iter()
-            .find(|one| store::text(one, "id") == id)
-        else {
+        let id = c.text("id");
+        let Some(old) = store::clips(link).iter().find(|one| one.text("id") == id) else {
             add(p, script, c, after)?;
             if store::is_cut_in(c) {
                 if let Some(card) = blocks(p)
@@ -638,8 +632,8 @@ fn from_script(p: &mut Project, script: &Value, link: &Value) -> Result<Narratio
         };
         after = Some(id);
         if store::is_cut_in(c) {
-            let words = store::text(c, "narration").trim();
-            if words == store::text(old, "narration") {
+            let words = c.text("narration").trim();
+            if words == old.text("narration") {
                 continue;
             }
             let Some(ScriptBlock::Narration {
@@ -671,8 +665,8 @@ fn from_script(p: &mut Project, script: &Value, link: &Value) -> Result<Narratio
                 }
             }
         } else {
-            let head = (num(c, "startMs") - num(old, "startMs")) / 1000.;
-            let tail = (num(c, "endMs") - num(old, "endMs")) / 1000.;
+            let head = (c.number_or_zero("startMs") - old.number_or_zero("startMs")) / 1000.;
+            let tail = (c.number_or_zero("endMs") - old.number_or_zero("endMs")) / 1000.;
             if head == 0. && tail == 0. {
                 continue;
             }
@@ -734,10 +728,10 @@ fn reconcile(app: &App, id: &str) -> Result<Option<Narration>, String> {
     else {
         return Ok(Some(speech));
     };
-    let project = store::text(link, "project");
+    let project = link.text("project");
     if !crate::store::valid_id(project)
         || app.store.unavailable(project).is_some()
-        || store::text(&script, "status") != "ready"
+        || script.text("status") != "ready"
     {
         return Ok(Some(speech));
     }
@@ -750,8 +744,11 @@ fn reconcile(app: &App, id: &str) -> Result<Option<Narration>, String> {
     if script_id(&live.project) != Some(id) {
         return Ok(Some(speech));
     }
-    super::edits::check_clips(store::clips(&script).to_vec(), num(&script, "durationMs"))
-        .map_err(|e| e.message)?;
+    super::edits::check_clips(
+        store::clips(&script).to_vec(),
+        script.number_or_zero("durationMs"),
+    )
+    .map_err(|e| e.message)?;
     let mut project_rev = live.rev;
     let mut next = script.clone();
     let mut agreed = link.clone();
@@ -881,8 +878,7 @@ fn adopt(app: &App, project: &str, id: &str) -> Result<(), String> {
     let Ok(script) = app.script.read_for(app, &data, id) else {
         return Ok(());
     };
-    if script.get("edit").is_some_and(|v| !v.is_null()) || store::text(&script, "status") != "ready"
-    {
+    if script.get("edit").is_some_and(|v| !v.is_null()) || script.text("status") != "ready" {
         return Ok(());
     }
     let Some(live) = app.store.get(project) else {
@@ -976,7 +972,7 @@ impl Narration {
         let script = app.script.read_for(app, &super::data_of(app), id).ok()?;
         let link = script.get("edit")?;
         if script.get("revision") != self.revision.as_ref()
-            || store::text(link, "project") != self.project
+            || link.text("project") != self.project
             || link.get("outOfStep").is_some()
             || changed(&script, link)
         {

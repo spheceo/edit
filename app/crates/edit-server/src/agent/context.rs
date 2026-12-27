@@ -50,7 +50,7 @@ fn line(project: &Project, clip: &edit_core::Clip, fps: f64) -> String {
             .string("media")
             .and_then(|id| project.media.iter().find(|one| one.id == id))
         {
-            let source_in = value.number("source_in").unwrap_or(0.0);
+            let source_in = value.number_or_zero("source_in");
             let speed = value.number("speed").unwrap_or(1.0);
             let faster = if (speed - 1.0).abs() > f64::EPSILON {
                 format!(", {speed}×")

@@ -200,8 +200,8 @@ struct Pending {
 impl Pending {
     fn read(value: &Value) -> Option<Self> {
         Some(Self {
-            text: value.string("text")?.to_owned(),
-            user: value.string("user")?.to_owned(),
+            text: value.owned_string("text")?,
+            user: value.owned_string("user")?,
             model: value.owned_string("model"),
             effort: value.owned_string("effort"),
             continued: value.boolean("continued").unwrap_or(false),

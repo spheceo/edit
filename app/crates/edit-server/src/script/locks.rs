@@ -462,7 +462,7 @@ async fn renew(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
         });
         return Ok(());
     }
-    let until = answer.number("until").unwrap_or(0.0);
+    let until = answer.number_or_zero("until");
     let by = answer
         .string("heldBy")
         .filter(|_| until > crate::files::now_ms() as f64)

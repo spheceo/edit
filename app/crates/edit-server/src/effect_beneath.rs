@@ -109,7 +109,7 @@ fn pure_blur(clip: &Value) -> bool {
     let Some(blur) = clip.get("blur").filter(|blur| blur.is_object()) else {
         return false;
     };
-    if blur.number("radius").unwrap_or(0.0) <= 0.0 {
+    if blur.number_or_zero("radius") <= 0.0 {
         return false;
     }
     if ["shake", "glitch"]
@@ -188,7 +188,7 @@ fn clips_read<'a>(
                 return true;
             }
             let blur = json.get("blur").unwrap_or(&Value::Null);
-            let number = |key: &str| blur.number(key).unwrap_or(0.0);
+            let number = |key: &str| blur.number_or_zero(key);
             let (width, height) = (number("width"), number("height"));
             if width == 0.0 || height == 0.0 {
                 return true;

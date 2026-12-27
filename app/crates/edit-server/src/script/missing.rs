@@ -35,7 +35,7 @@ fn listed(script: &Value) -> Vec<Value> {
 }
 
 fn kind_of(one: &Value) -> Kind {
-    failure::kind_of(&Failure::new(store::text(one, "error")))
+    failure::kind_of(&Failure::new(one.text("error")))
 }
 
 fn tries(one: &Value) -> u64 {
@@ -75,7 +75,7 @@ pub fn holding(script: &Value) -> Vec<Value> {
 pub fn line(holding: &[Value]) -> String {
     let titles: Vec<&str> = holding
         .iter()
-        .map(|one| match store::text(one, "title") {
+        .map(|one| match one.text("title") {
             "" => "a recording",
             title => title,
         })
@@ -116,7 +116,7 @@ pub fn add_note(script: &mut Value, said: &str) {
 pub fn for_writer(script: &Value) -> String {
     let missing: Vec<String> = listed(script)
         .iter()
-        .map(|one| store::text(one, "title").to_owned())
+        .map(|one| one.text("title").to_owned())
         .collect();
     let noted = |head: &str, tail: &str| -> Vec<String> {
         script
@@ -176,9 +176,9 @@ pub fn with_missing(said: &str, script: &Value) -> String {
 pub fn carried(before: &[Value], now: Vec<Value>, at: u64) -> Vec<Value> {
     now.into_iter()
         .map(|mut one| {
-            let id = store::text(&one, "id").to_owned();
-            let error = store::text(&one, "error").to_owned();
-            let prior = before.iter().find(|was| store::text(was, "id") == id);
+            let id = one.text("id").to_owned();
+            let error = one.text("error").to_owned();
+            let prior = before.iter().find(|was| was.text("id") == id);
             let tried = prior.map_or(0, tries);
             let next = prior
                 .map(next_at)
@@ -205,7 +205,7 @@ pub fn schedule(app: &App, id: &str, script: &Value) {
     };
     if app.jobs.get(&key).is_none_or(|job| !job.live()) {
         let mut args = Map::new();
-        args.insert("title".to_owned(), json!(store::text(script, "title")));
+        args.insert("title".to_owned(), json!(script.text("title")));
         app.jobs
             .begin(KIND, id, args, "", Some("trying again by itself"));
     }
@@ -249,7 +249,7 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| Resume::Gone("the script is gone".to_owned()))?;
-    if store::truthy(script.get("stoppedAt")) || store::text(&script, "status") != "ready" {
+    if store::truthy(script.get("stoppedAt")) || script.text("status") != "ready" {
         return Err(Resume::Gone("its import isn't ready".to_owned()));
     }
 
@@ -279,8 +279,8 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
     if store::written(&script) {
         app.script.update(&dir,|kept|{
             for one in &hold{
-                let _=super::imports::skip_missing(&dir,kept,store::text(one,"id"));
-                add_note(kept,&format!("{} didn't come in before the script was written: add it from the footage list.",store::text(one,"title")));
+                let _=super::imports::skip_missing(&dir,kept,one.text("id"));
+                add_note(kept,&format!("{} didn't come in before the script was written: add it from the footage list.",one.text("title")));
             }
             store::object(kept).remove("missing");
         },true).map_err(|e|Resume::Gone(e.message))?;
@@ -289,9 +289,9 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
     let due: Vec<String> = hold
         .iter()
         .filter(|one| next_at(one) <= now)
-        .map(|one| store::text(one, "id").to_owned())
+        .map(|one| one.text("id").to_owned())
         .collect();
-    let name = super::cloud::named(id, store::text(&script, "title"));
+    let name = super::cloud::named(id, script.text("title"));
     let tried = if due.is_empty() {
         Vec::new()
     } else {
@@ -308,7 +308,7 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
             .start(
                 &data,
                 id,
-                store::text(&script, "title"),
+                script.text("title"),
                 work,
                 move |job| async move {
                     let results =
@@ -351,7 +351,7 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
                     .get_mut("missing")
                     .and_then(Value::as_array_mut)
                 {
-                    list.retain(|one| !arrived.iter().any(|id| id == store::text(one, "id")));
+                    list.retain(|one| !arrived.iter().any(|id| id == one.text("id")));
                     if list.is_empty() {
                         store::object(script).remove("missing");
                     }
@@ -362,7 +362,7 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
                     .into_iter()
                     .flatten()
                 {
-                    let id = store::text(one, "id").to_owned();
+                    let id = one.text("id").to_owned();
                     let Some((_, error)) = failed.iter().find(|(which, _)| *which == id) else {
                         continue;
                     };
@@ -410,7 +410,7 @@ mod tests {
             {"id": "2", "title": "Day 3", "error": "Not enough room on this Mac: 4 GB more is needed"},
         ]});
         let hold = holding(&script);
-        let ids: Vec<&str> = hold.iter().map(|one| store::text(one, "id")).collect();
+        let ids: Vec<&str> = hold.iter().map(|one| one.text("id")).collect();
         assert!(ids.contains(&"0") && !ids.contains(&"1"), "{ids:?}");
         assert_eq!(
             line(&hold[..1]),

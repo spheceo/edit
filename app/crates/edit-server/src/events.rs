@@ -542,7 +542,7 @@ impl Bridge {
                 let now = format!("{state}:{waiting}");
                 let was = self.last_export.insert(id.clone(), now.clone());
                 if state == "running" {
-                    let share = event.number("progress").unwrap_or(0.0);
+                    let share = event.number_or_zero("progress");
                     if !was.is_some_and(|was| was.starts_with("running")) {
                         feed.publish_about("export", "exporting", Some(&id), Severity::Info, None);
                     }

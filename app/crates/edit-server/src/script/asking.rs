@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::jobs::{Job, STOPPED};
-use super::store;
 use crate::agent::plan;
 use crate::files::now_ms;
 use crate::mcp::scoped::Server;
@@ -107,7 +106,7 @@ pub struct Overthought {
 impl Overthought {
     /// Whether `message` is the limit met by a reply that said nothing but its thinking.
     pub fn hear(&mut self, message: &Value) -> bool {
-        match store::text(message, "type") {
+        match message.text("type") {
             "assistant" => {
                 let id = message.pointer("/message/id").and_then(Value::as_str);
                 if id.is_none() || id != self.reply.as_deref() {
@@ -120,7 +119,7 @@ impl Overthought {
                     .map_or(&[][..], Vec::as_slice);
                 self.said |= blocks
                     .iter()
-                    .any(|block| !store::text(block, "type").ends_with("thinking"));
+                    .any(|block| !block.text("type").ends_with("thinking"));
                 false
             }
             "user" => {
@@ -131,7 +130,7 @@ impl Overthought {
                     .is_some_and(|blocks| {
                         blocks
                             .iter()
-                            .any(|block| store::text(block, "text").starts_with(OUTPUT_LIMIT_HIT))
+                            .any(|block| block.text("text").starts_with(OUTPUT_LIMIT_HIT))
                     });
                 let met = synthetic && limit && self.reply.is_some() && !self.said;
                 self.reply = None;
@@ -144,7 +143,7 @@ impl Overthought {
 
 /// Why a reply stopped, for the log.
 pub fn why_stopped(result: &Value) -> String {
-    let field = |key: &str| match store::text(result, key) {
+    let field = |key: &str| match result.text(key) {
         "" => "?",
         said => said,
     };
@@ -160,7 +159,7 @@ pub fn why_stopped(result: &Value) -> String {
 
 /// What a result means when it carries no answer: cut off, out of turns, refused.
 pub fn stopped_short(result: &Value) -> Option<&'static str> {
-    match (store::text(result, "stop_reason"), store::text(result, "subtype")) {
+    match (result.text("stop_reason"), result.text("subtype")) {
         ("max_tokens", _) => Some(CUT_OFF),
         (_, "error_max_turns") => Some("Claude used all its turns before the plan was finished. Build again; nothing was changed."),
         ("refusal", _) => Some("Claude declined to write this. Nothing was changed."),
@@ -318,7 +317,7 @@ struct Calls {
 
 impl Calls {
     fn hear(&mut self, message: &Value) {
-        if store::text(message, "type") != "assistant" {
+        if message.text("type") != "assistant" {
             return;
         }
         if let Some(id) = message.pointer("/message/id").and_then(Value::as_str) {
@@ -328,9 +327,10 @@ impl Calls {
             .pointer("/message/content")
             .and_then(Value::as_array)
         {
-            for block in blocks.iter().filter(|block| {
-                matches!(store::text(block, "type"), "tool_use" | "server_tool_use")
-            }) {
+            for block in blocks
+                .iter()
+                .filter(|block| matches!(block.text("type"), "tool_use" | "server_tool_use"))
+            {
                 if let Some(id) = block.string("id") {
                     self.tools.insert(id.to_owned());
                 }
@@ -506,7 +506,7 @@ async fn ask_now(
     }
     diag::info!("script", "{stage}: answered in {seconds:.3} s ({metrics})");
     Ok(Answer {
-        text: store::text(&result, "result").to_owned(),
+        text: result.text("result").to_owned(),
         structured: result
             .get("structured_output")
             .filter(|one| one.is_object())

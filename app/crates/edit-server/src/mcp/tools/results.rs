@@ -169,14 +169,14 @@ fn percents(area: Rect) -> String {
 
 pub async fn find_leftover_text(call: ToolCall) -> Answer {
     let project = live(&call.app, &call.project)?.project;
-    let from = call.number("start").unwrap_or(0.0).max(0.0);
+    let from = call.number_or_zero("start").max(0.0);
     #[allow(clippy::cast_precision_loss)]
     let whole = project.duration() as f64 / project.fps();
     let to = call.number("end").unwrap_or(whole).min(whole);
     if to <= from {
         return Err("end has to be after start, inside the edit".into());
     }
-    let wanted = call.string("media_id").map(str::to_owned);
+    let wanted = call.owned_string("media_id");
     if let Some(wanted) = &wanted {
         if project.media(wanted).is_none() {
             return Err(format!("no media {wanted}").into());

@@ -150,10 +150,6 @@ const PACE_FILLER: [&str; 17] = [
 const BLOCK_MOST_MS: f64 = 200_000.0;
 const BLOCK_LEAST_MS: f64 = 45_000.0;
 
-fn num(value: &Value, field: &str) -> f64 {
-    value.number(field).unwrap_or(0.0)
-}
-
 fn not_people(word: &str) -> bool {
     NOT_PEOPLE.contains(&word) || NOT_PEOPLE_MORE.contains(&word)
 }
@@ -389,9 +385,9 @@ fn court_scripts(channel: &str) -> bool {
 }
 
 pub(crate) fn format_of(script: &Value) -> Format {
-    let channel = store::text(script, "channel");
+    let channel = script.text("channel");
     let taught = !channel.is_empty();
-    let kind = match store::text(script, "kind") {
+    let kind = match script.text("kind") {
         "" => "interrogation",
         kind => kind,
     };
@@ -403,16 +399,16 @@ pub(crate) fn format_of(script: &Value) -> Format {
             kind.to_owned()
         },
         compilation: script.get("compilation") == Some(&json!(true)),
-        when: when_style(store::text(script, "title")),
+        when: when_style(script.text("title")),
         taught,
     }
 }
 
 pub(crate) fn courtroom_now(script: &Value) -> bool {
-    if store::text(script, "kind") != "courtroom" {
+    if script.text("kind") != "courtroom" {
         return false;
     }
-    let channel = store::text(script, "channel");
+    let channel = script.text("channel");
     channel.is_empty() || court_scripts(channel)
 }
 
@@ -485,15 +481,20 @@ pub(crate) fn purposes(clips: &[Value], format: &Format, two_split: bool) -> Vec
 pub(crate) fn part_at(parts: &[Value], ms: f64) -> usize {
     parts
         .iter()
-        .position(|part| ms < num(part, "startMs") + num(part, "durationMs"))
+        .position(|part| ms < part.number_or_zero("startMs") + part.number_or_zero("durationMs"))
         .unwrap_or(parts.len().saturating_sub(1))
 }
 
 pub(crate) fn replayed_ms(clip: &Value, later: &[&Value]) -> f64 {
-    let (from, to) = (num(clip, "startMs"), num(clip, "endMs"));
+    let (from, to) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
     let mut spans: Vec<(f64, f64)> = later
         .iter()
-        .map(|other| (num(other, "startMs").max(from), num(other, "endMs").min(to)))
+        .map(|other| {
+            (
+                other.number_or_zero("startMs").max(from),
+                other.number_or_zero("endMs").min(to),
+            )
+        })
         .filter(|(start, end)| end > start)
         .collect();
     spans.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
@@ -519,7 +520,7 @@ pub(crate) fn text_flags(
         .enumerate()
         .map(|(at, clip)| {
             (
-                store::text(clip, "narration").trim().to_owned(),
+                clip.text("narration").trim().to_owned(),
                 roles.get(at).copied().unwrap_or(""),
             )
         })
@@ -746,11 +747,13 @@ pub(crate) fn text_flags(
 }
 
 fn said_in(script: &Value, clip: &Value) -> Vec<String> {
-    let (from, to) = (num(clip, "startMs"), num(clip, "endMs"));
+    let (from, to) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
     store::words(script)
         .iter()
-        .filter(|word| num(word, "startMs") >= from - 50.0 && num(word, "startMs") < to)
-        .map(|word| store::text(word, "text").to_owned())
+        .filter(|word| {
+            word.number_or_zero("startMs") >= from - 50.0 && word.number_or_zero("startMs") < to
+        })
+        .map(|word| word.text("text").to_owned())
         .collect()
 }
 
@@ -765,8 +768,9 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
     let sound_only = |clip: &Value| {
         parts.iter().any(|part| {
             part.get("audio") == Some(&json!(true))
-                && num(clip, "startMs") >= num(part, "startMs")
-                && num(clip, "startMs") < num(part, "startMs") + num(part, "durationMs")
+                && clip.number_or_zero("startMs") >= part.number_or_zero("startMs")
+                && clip.number_or_zero("startMs")
+                    < part.number_or_zero("startMs") + part.number_or_zero("durationMs")
         })
     };
     if let Some(first) = footage.first().filter(|first| sound_only(first)) {
@@ -775,7 +779,7 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
     let mut blocks: Vec<(f64, f64)> = Vec::new();
     let (mut run, mut played) = ((0.0, 0.0), 0.0);
     for clip in clips {
-        let length = (num(clip, "endMs") - num(clip, "startMs")).max(0.0);
+        let length = (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0);
         if store::is_cut_in(clip) {
             blocks.push(run);
             played += 3000.0;
@@ -798,7 +802,7 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
     }
     let total: f64 = footage
         .iter()
-        .map(|clip| (num(clip, "endMs") - num(clip, "startMs")).max(0.0))
+        .map(|clip| (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0))
         .sum();
     if single && total >= 600_000.0 {
         let short: Vec<String> = body
@@ -843,7 +847,7 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
         .map(|clip| {
             CHILD
                 .as_ref()
-                .map_or(0, |re| re.find_iter(store::text(clip, "narration")).count())
+                .map_or(0, |re| re.find_iter(clip.text("narration")).count())
         })
         .sum::<usize>();
     if child > 0 {
@@ -883,17 +887,18 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
     let range = |clip: &Value| {
         format!(
             "({}-{})",
-            clock(num(clip, "startMs")),
-            clock(num(clip, "endMs"))
+            clock(clip.number_or_zero("startMs")),
+            clock(clip.number_or_zero("endMs"))
         )
     };
-    let length = |clip: &Value| (num(clip, "endMs") - num(clip, "startMs")).max(0.0);
+    let length =
+        |clip: &Value| (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0);
     let words_in = |clip: &Value| -> Vec<&Value> {
         store::words(script)
             .iter()
             .filter(|word| {
-                num(word, "startMs") >= num(clip, "startMs")
-                    && num(word, "endMs") <= num(clip, "endMs")
+                word.number_or_zero("startMs") >= clip.number_or_zero("startMs")
+                    && word.number_or_zero("endMs") <= clip.number_or_zero("endMs")
             })
             .collect()
     };
@@ -908,7 +913,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
             let longest = inside
                 .windows(2)
                 .map(|pair| match pair {
-                    [a, b] => num(b, "startMs") - num(a, "endMs"),
+                    [a, b] => b.number_or_zero("startMs") - a.number_or_zero("endMs"),
                     _ => 0.0,
                 })
                 .fold(0.0, f64::max);
@@ -961,8 +966,9 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
             continue;
         }
         if let Some(before) = last {
-            if part_at(parts, num(before, "startMs")) == part_at(parts, num(clip, "startMs"))
-                && num(clip, "startMs") + 2_000.0 < num(before, "startMs")
+            if part_at(parts, before.number_or_zero("startMs"))
+                == part_at(parts, clip.number_or_zero("startMs"))
+                && clip.number_or_zero("startMs") + 2_000.0 < before.number_or_zero("startMs")
             {
                 back.push(format!("{} after {}", range(clip), range(before)));
             }
@@ -981,7 +987,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
             if purpose != "transition" && purpose != "case-opening" {
                 return None;
             }
-            let text = store::text(clip, "narration").trim();
+            let text = clip.text("narration").trim();
             if text.is_empty() {
                 return None;
             }
@@ -1008,7 +1014,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
     }
     let reused = |clip: &Value| {
         parts
-            .get(part_at(parts, num(clip, "startMs")))
+            .get(part_at(parts, clip.number_or_zero("startMs")))
             .is_some_and(|part| part.get("reuse").is_some())
     };
     let intros: Vec<&Value> = clips
@@ -1034,7 +1040,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
             words_in(clip)
                 .iter()
                 .map(|word| {
-                    store::text(word, "text")
+                    word.text("text")
                         .to_lowercase()
                         .trim_matches(|char: char| !(char.is_alphanumeric() || char == '\''))
                         .to_owned()
@@ -1219,12 +1225,12 @@ fn line_count(text: &str, px: f64, bold: bool) -> usize {
 
 /// The script's title line, as its Doc heads it.
 pub fn heading(script: &Value) -> String {
-    let own = store::text(script, "heading").trim();
+    let own = script.text("heading").trim();
     if !own.is_empty() {
         return own.to_owned();
     }
-    let series = if store::text(script, "channel").is_empty() {
-        match store::text(script, "kind") {
+    let series = if script.text("channel").is_empty() {
+        match script.text("kind") {
             "foia" => "FOIA ",
             "courtroom" => "COURT ",
             _ => "INTERRO ",
@@ -1240,7 +1246,7 @@ pub fn heading(script: &Value) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    let title = store::text(script, "title");
+    let title = script.text("title");
     if script.get("compilation") == Some(&json!(true)) || suspects.is_empty() {
         format!("{series}{title}")
     } else {
@@ -1257,35 +1263,37 @@ fn asset_count(script: &Value) -> usize {
     let urls: Vec<&str> = parts
         .iter()
         .filter(|part| part.get("reuse").is_none())
-        .map(|part| store::text(part, "url"))
+        .map(|part| part.text("url"))
         .filter(|url| link(url))
         .collect();
     if script.get("compilation") == Some(&json!(true)) {
         return urls.len();
     }
-    if store::text(script, "sourceKind") == "compilation" && parts.len() > 1 {
+    if script.text("sourceKind") == "compilation" && parts.len() > 1 {
         let mut unique = urls.clone();
         unique.sort_unstable();
         unique.dedup();
         return unique.len();
     }
-    usize::from(link(store::text(script, "sourceUrl")))
+    usize::from(link(script.text("sourceUrl")))
 }
 
 fn clip_range(clip: &Value, script: &Value) -> String {
     let parts = store::parts(script);
     let part = (parts.len() > 1)
-        .then(|| get(parts, part_at(parts, num(clip, "startMs"))))
+        .then(|| get(parts, part_at(parts, clip.number_or_zero("startMs"))))
         .flatten();
-    let offset = part.as_ref().map_or(0.0, |part| num(part, "startMs"));
+    let offset = part
+        .as_ref()
+        .map_or(0.0, |part| part.number_or_zero("startMs"));
     let audio = part
         .as_ref()
         .is_some_and(|part| part.get("audio") == Some(&json!(true)));
     format!(
         "{}{}–{}",
         if audio { "Audio " } else { "" },
-        clock((num(clip, "startMs") - offset).max(0.0)),
-        clock((num(clip, "endMs") - offset).max(0.0))
+        clock((clip.number_or_zero("startMs") - offset).max(0.0)),
+        clock((clip.number_or_zero("endMs") - offset).max(0.0))
     )
 }
 
@@ -1321,7 +1329,7 @@ pub fn page_count(script: &Value) -> u64 {
     if !footage.is_empty() {
         blocks.push((footage, None));
     }
-    let hidden = !when_style(store::text(script, "title"));
+    let hidden = !when_style(script.text("title"));
     let starts: Vec<usize> = if script.get("compilation") == Some(&json!(true)) {
         blocks
             .iter()
@@ -1333,8 +1341,7 @@ pub fn page_count(script: &Value) -> u64 {
         Vec::new()
     };
     let running = courtroom_now(script) && script.get("compilation") != Some(&json!(true));
-    let narration_lines =
-        |cue: &Value| line_count(store::text(cue, "narration"), TEXT, false) as f64;
+    let narration_lines = |cue: &Value| line_count(cue.text("narration"), TEXT, false) as f64;
     for (index, (own, cue)) in blocks.iter().enumerate() {
         let divider = starts
             .iter()
@@ -1411,22 +1418,22 @@ pub fn with_mute_notes(script: &mut Value) -> usize {
     };
     let said: Vec<(f64, String)> = store::words(script)
         .iter()
-        .filter(|word| muted.is_match(store::text(word, "text")))
-        .map(|word| (num(word, "startMs"), store::text(word, "text").to_owned()))
+        .filter(|word| muted.is_match(word.text("text")))
+        .map(|word| (word.number_or_zero("startMs"), word.text("text").to_owned()))
         .collect();
     let Some(clips) = script.get_mut("clips").and_then(Value::as_array_mut) else {
         return 0;
     };
     let mut added = 0;
     for clip in clips.iter_mut().filter(|clip| !store::is_cut_in(clip)) {
-        let (start, end) = (num(clip, "startMs"), num(clip, "endMs"));
+        let (start, end) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
         let words: Vec<&(f64, String)> = said
             .iter()
             .filter(|(at, _)| *at >= start - 50.0 && *at < end)
             .collect();
         let mut notes = clip.items("notes").to_vec();
         let asked = notes.iter().any(|note| {
-            store::text(note, "text")
+            note.text("text")
                 .to_lowercase()
                 .split(|char: char| !char.is_alphanumeric() && char != '_')
                 .any(|word| word == "mute")

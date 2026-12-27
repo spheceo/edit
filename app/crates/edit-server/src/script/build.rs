@@ -32,7 +32,7 @@ use super::names;
 use super::plan::{self, Compiled, Refusal, Source};
 use super::ready;
 use super::store;
-use super::tidy::{self, num};
+use super::tidy;
 use crate::files::now_ms;
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
 use crate::{diag, App};
@@ -186,10 +186,6 @@ struct Draft {
     state: Arc<Mutex<State>>,
 }
 
-fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value.items(field)
-}
-
 fn word_count(text: &str) -> usize {
     text.split_whitespace().count()
 }
@@ -228,7 +224,7 @@ impl Draft {
     fn run(&self, state: &mut State, name: &str, args: &Value) -> Result<String, String> {
         match name {
             "add_section" => {
-                let at = match store::text(args, "after") {
+                let at = match args.text("after") {
                     "" => state.items.len(),
                     "start" => 0,
                     after => position(state, after)? + 1,
@@ -237,8 +233,8 @@ impl Draft {
                 Ok(self.insert(state, at, items))
             }
             "replace_items" => {
-                let from = position(state, store::text(args, "from"))?;
-                let to = position(state, store::text(args, "to"))?;
+                let from = position(state, args.text("from"))?;
+                let to = position(state, args.text("to"))?;
                 if to < from {
                     return Err(
                         "`from` comes after `to`: name the first item, then the last.".to_owned(),
@@ -259,7 +255,7 @@ impl Draft {
                 }
             }
             "remove_items" => {
-                let ids: Vec<&str> = list(args, "ids").iter().filter_map(Value::as_str).collect();
+                let ids: Vec<&str> = args.items("ids").iter().filter_map(Value::as_str).collect();
                 for id in &ids {
                     position(state, id)?;
                 }
@@ -280,7 +276,7 @@ impl Draft {
             "review_plan" => Ok(self.review(state, false).0),
             "finish" => {
                 let blockers = ready::blockers_in(args, &self.shared.script)?;
-                self.finish(state, store::text(args, "report"), blockers)
+                self.finish(state, args.text("report"), blockers)
             }
             "set_outline" => self.set_outline(state, args),
             "finish_section" => {
@@ -290,7 +286,7 @@ impl Draft {
                             .to_owned(),
                     );
                 }
-                state.section_note = Some(store::text(args, "note").trim().to_owned());
+                state.section_note = Some(args.text("note").trim().to_owned());
                 Ok("Section saved. End your turn now.".to_owned())
             }
             _ => Err(format!("Script mode has no tool called {name}.")),
@@ -298,7 +294,7 @@ impl Draft {
     }
 
     fn set_outline(&self, state: &mut State, args: &Value) -> Result<String, String> {
-        let given = list(args, "sections");
+        let given = args.items("sections");
         if given.is_empty() {
             return Err("Give at least one section.".to_owned());
         }
@@ -307,24 +303,21 @@ impl Draft {
         }
         let mut sections = Vec::new();
         for (index, one) in given.iter().enumerate() {
-            let (title, plan) = (
-                store::text(one, "title").trim(),
-                store::text(one, "plan").trim(),
-            );
+            let (title, plan) = (one.text("title").trim(), one.text("plan").trim());
             if title.is_empty() || plan.is_empty() {
                 return Err(format!("Section {} needs a title and a plan.", index + 1));
             }
             sections.push(Section {
                 title: title.to_owned(),
                 plan: plan.to_owned(),
-                seconds: num(one, "footageSeconds").max(0.0) as u64,
+                seconds: one.number_or_zero("footageSeconds").max(0.0) as u64,
             });
         }
         let opening = opening_of(args)?;
         if self.shared.format.foia() && opening.is_none() {
             return Err("Give the FOIA script's opening: one-run or two-split.".to_owned());
         }
-        let report = store::text(args, "report").trim().to_owned();
+        let report = args.text("report").trim().to_owned();
         if report.is_empty() {
             return Err("Give your report for the producer.".to_owned());
         }
@@ -342,7 +335,7 @@ impl Draft {
 
     /// The items a call brings, each checked where it will sit.
     fn checked(&self, state: &State, at: usize, args: &Value) -> Result<Vec<Value>, String> {
-        let items = list(args, "items");
+        let items = args.items("items");
         if items.is_empty() {
             return Err("Give at least one item.".to_owned());
         }
@@ -359,7 +352,7 @@ impl Draft {
                 .items
                 .iter()
                 .take(at)
-                .any(|(_, item)| store::text(item, "kind") == "cut-in");
+                .any(|(_, item)| item.text("kind") == "cut-in");
         let source = Source {
             script: &self.shared.script,
             words: &self.shared.words,
@@ -395,9 +388,9 @@ impl Draft {
 
     /// An item as the agent reads it back.
     fn line(&self, id: &str, item: &Value) -> String {
-        if store::text(item, "kind") == "cut-in" {
-            let narration = store::text(item, "narration").trim();
-            let reuse = match store::text(item, "reuseLink") {
+        if item.text("kind") == "cut-in" {
+            let narration = item.text("narration").trim();
+            let reuse = match item.text("reuseLink") {
                 "" => String::new(),
                 link => format!(" (reused case {link})"),
             };
@@ -469,10 +462,10 @@ impl Draft {
         }
         state.name_variants.clear();
         for (_, item) in &mut state.items {
-            if store::text(item, "narration").trim().is_empty() {
+            if item.text("narration").trim().is_empty() {
                 continue;
             }
-            let one = names::one_spelling(store::text(item, "narration"), &self.shared.names);
+            let one = names::one_spelling(item.text("narration"), &self.shared.names);
             store::object(item).insert("narration".to_owned(), json!(one.text));
             for (found, all) in [
                 (one.fixed, &mut state.name_fixes),
@@ -517,11 +510,11 @@ impl Draft {
             done.clips.iter().partition(|clip| store::is_cut_in(clip));
         let length: f64 = footage
             .iter()
-            .map(|clip| (num(clip, "endMs") - num(clip, "startMs")).max(0.0))
+            .map(|clip| (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0))
             .sum();
         let words: usize = cut_ins
             .iter()
-            .map(|clip| word_count(store::text(clip, "narration")))
+            .map(|clip| word_count(clip.text("narration")))
             .sum();
         let mut cut = shared.script.clone();
         store::object(&mut cut).insert("clips".to_owned(), json!(done.clips));
@@ -676,7 +669,7 @@ const OPENING: &str = "Give opening as one-run or two-split.";
 
 /// The opening a call gives, None when it gives none.
 fn opening_of(args: &Value) -> Result<Option<String>, String> {
-    match store::text(args, "opening") {
+    match args.text("opening") {
         "" => Ok(None),
         one @ ("one-run" | "two-split") => Ok(Some(one.to_owned())),
         _ => Err(OPENING.to_owned()),
@@ -758,7 +751,7 @@ fn tool(name: &str, description: &str, properties: &Value, required: &[&str]) ->
 
 impl scoped::Session for Draft {
     fn channel(&self) -> Option<String> {
-        let channel = store::text(&self.shared.script, "channel");
+        let channel = self.shared.script.text("channel");
         (!channel.is_empty()).then(|| channel.to_owned())
     }
 
@@ -767,7 +760,7 @@ impl scoped::Session for Draft {
         if name != crate::kanban::READ {
             return Err("Cards aren't changed while the script is being written. Say so in the report: the producer can ask for it in the script's chat.".to_owned());
         }
-        let card = store::text(&self.shared.script, "trello");
+        let card = self.shared.script.text("trello");
         Ok((!card.is_empty()).then(|| card.to_owned()))
     }
 
@@ -1069,7 +1062,7 @@ struct Progress {
 fn progress_in(path: &Path, key: &str) -> Option<Progress> {
     let kept: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let at = kept.unsigned("at")?;
-    if store::text(&kept, "key") != key || now_ms().saturating_sub(at) >= PROGRESS_MS {
+    if kept.text("key") != key || now_ms().saturating_sub(at) >= PROGRESS_MS {
         return None;
     }
     let outline = kept.get("outline")?;
@@ -1077,26 +1070,26 @@ fn progress_in(path: &Path, key: &str) -> Option<Progress> {
         .array("sections")?
         .iter()
         .map(|one| Section {
-            title: store::text(one, "title").to_owned(),
-            plan: store::text(one, "plan").to_owned(),
-            seconds: num(one, "footageSeconds") as u64,
+            title: one.text("title").to_owned(),
+            plan: one.text("plan").to_owned(),
+            seconds: one.number_or_zero("footageSeconds") as u64,
         })
         .collect();
     let written = kept.array("sections").map(|all| {
         all.iter()
             .map(|one| {
                 let note = one.owned_string("note");
-                (list(one, "items").to_vec(), note)
+                (one.items("items").to_vec(), note)
             })
             .collect::<Vec<_>>()
     });
     Some(Progress {
-        cost: num(&kept, "cost"),
+        cost: kept.number_or_zero("cost"),
         sections: written.filter(|all| all.len() == sections.len()),
         outline: Outline {
             sections,
             opening: outline.owned_string("opening"),
-            report: store::text(outline, "report").to_owned(),
+            report: outline.text("report").to_owned(),
         },
     })
 }

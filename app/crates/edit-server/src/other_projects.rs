@@ -102,8 +102,8 @@ fn all(app: &App, tests: bool) -> Vec<Other> {
         if can::sees(&script, &who) {
             out.push(Other {
                 kind: "script",
-                title: store::text(&script, "title").to_owned(),
-                channel: Some(store::text(&script, "channel"))
+                title: script.text("title").to_owned(),
+                channel: Some(script.text("channel"))
                     .filter(|one| !one.is_empty())
                     .map(str::to_owned),
                 updated: script.unsigned("updatedAt").unwrap_or_default(),
@@ -283,10 +283,10 @@ fn edit_chat(app: &App, id: &str) -> Vec<Exchange> {
     // Whether the last message is theirs: an answer to one of Edit's is no answer to theirs.
     let mut open = false;
     for item in &entries {
-        let said = store::text(item, "text");
-        match store::text(item, "kind") {
+        let said = item.text("text");
+        match item.text("kind") {
             "user" => {
-                open = store::text(item, "by") != "edit"
+                open = item.text("by") != "edit"
                     && !said.starts_with("(Edit, automatically)")
                     && !said.trim().is_empty();
                 if open {
@@ -317,8 +317,8 @@ fn script_chat(dir: &std::path::Path) -> Vec<Exchange> {
     let mut out: Vec<Exchange> = Vec::new();
     let mut open = false;
     for turn in chat::read(dir) {
-        let said = store::text(&turn, "text").trim().to_owned();
-        if store::text(&turn, "role") == "producer" {
+        let said = turn.text("text").trim().to_owned();
+        if turn.text("role") == "producer" {
             // Edit's own on the producer's side (a review's fix, the build's fresh eyes): never what the person asked.
             let own = said == chat::REVIEW_FIX || said == chat::FRESH_EYES;
             open = !said.is_empty() && !own;
@@ -548,10 +548,7 @@ pub fn answer(app: &App, args: &Value, own: &str, asker: Asker) -> Result<String
         .into_iter()
         .filter(|one| available(one, own, review, channel.as_deref()))
         .collect();
-    let (id, name) = (
-        store::text(args, "id").trim(),
-        store::text(args, "name").trim(),
-    );
+    let (id, name) = (args.text("id").trim(), args.text("name").trim());
     if !id.is_empty() {
         // Only a team turn may name a hidden test project by id.
         let found = others

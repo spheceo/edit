@@ -47,14 +47,10 @@ fn read_kept(app: &App) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn text<'a>(status: &'a Value, name: &str) -> &'a str {
-    status.text(name)
-}
-
 /// How this computer's Edit stands with updates, for a bot: read from what's known, nothing asked for.
 pub fn standing(app: &App) -> Value {
     let status = update::snapshot(app);
-    let latest = text(&status, "latest");
+    let latest = status.text("latest");
     let enabled = status.get("enabled") == Some(&Value::Bool(true));
     json!({
         "enabled": enabled,
@@ -70,7 +66,7 @@ pub async fn ask(app: &Arc<App>, pause: bool) -> Result<Value, String> {
     let status = update::refreshed(app)
         .await
         .map_err(|error| format!("couldn't look for an update just now: {error}"))?;
-    let latest = text(&status, "latest").to_owned();
+    let latest = status.text("latest").to_owned();
     let no = |now: String| Ok(json!({ "updating": false, "build": current_build(), "now": now }));
     if status.get("enabled") != Some(&Value::Bool(true)) {
         return no("This Edit runs from its source, so it doesn't update itself.".to_owned());
@@ -135,7 +131,7 @@ fn hold(app: &Arc<App>) {
             if update::restarting() {
                 return;
             }
-            match text(&update::snapshot(&app), "phase") {
+            match update::snapshot(&app).text("phase") {
                 "downloading" => continue,
                 "restarting" => {}
                 // It didn't go in: nothing was paused yet, and it's tried again once idle.

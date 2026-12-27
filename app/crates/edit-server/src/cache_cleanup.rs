@@ -1172,7 +1172,7 @@ fn script_candidate(dir: &Path, relative: &str, now: u64) -> Option<(String, Opt
         if row.get("pending").is_some_and(|pending| pending != false) {
             return None;
         }
-        return Some((row.string("key")?.to_owned(), None));
+        return Some((row.owned_string("key")?, None));
     }
     read_rows(&dir.join(".originals/held.json"))
         .into_iter()
@@ -1184,7 +1184,7 @@ fn script_candidate(dir: &Path, relative: &str, now: u64) -> Option<(String, Opt
                 && row.boolean("piece") == Some(true)
                 && used.is_none_or(|at| now.saturating_sub(at) > 3_600_000)
             {
-                Some((row.string("key")?.to_owned(), used))
+                Some((row.owned_string("key")?, used))
             } else {
                 None
             }

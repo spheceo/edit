@@ -141,10 +141,6 @@ fn workspace_in(given: Option<&Value>) -> ApiResult<String> {
     }
 }
 
-fn string_of<'a>(body: &'a Value, field: &str) -> Option<&'a str> {
-    body.string(field)
-}
-
 fn new_id() -> String {
     format!(
         "i{}-{}",
@@ -368,7 +364,7 @@ async fn home(State(app): State<Arc<App>>) -> Reply {
 async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
-    let channel = match string_of(&body, "channel").filter(|key| !key.is_empty()) {
+    let channel = match body.string("channel").filter(|key| !key.is_empty()) {
         Some(key) => Some(channels::active_channel(&app, key).await?),
         None => None,
     };
@@ -376,7 +372,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     // A channel's idea: the channel given is all it takes, kept in a workspace of theirs when they have one. Any
     // other: a workspace they work on.
     let unnamed = matches!(body.get("workspace"), None | Some(Value::Null))
-        || string_of(&body, "workspace") == Some("");
+        || body.string("workspace") == Some("");
     let workspace = if channel.is_some() && unnamed {
         workspaces_of(given.as_deref())
             .first()
@@ -394,20 +390,21 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
         }
         _ => guard_workspace(&app, &workspace)?,
     }
-    let links = links_in(string_of(&body, "links").unwrap_or(""));
+    let links = links_in(body.string("links").unwrap_or(""));
     if links.is_empty() {
         return Err(bad("Paste a YouTube video or an article's link."));
     }
     if links.len() > 20 {
         return Err(bad("Twenty links at most at once."));
     }
-    let steer: String = string_of(&body, "steer")
+    let steer: String = body
+        .string("steer")
         .unwrap_or("")
         .trim()
         .chars()
         .take(600)
         .collect();
-    let (footage, refused_footage) = footage_in(string_of(&body, "footage").unwrap_or(""));
+    let (footage, refused_footage) = footage_in(body.string("footage").unwrap_or(""));
     if let Some(first) = refused_footage.first() {
         return Err(bad(format!(
             "The footage is YouTube or Google Drive links: {first} isn't one."
@@ -512,7 +509,8 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
 async fn from_card(State(app): State<Arc<App>>, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
-    let Some(card) = string_of(&body, "card")
+    let Some(card) = body
+        .string("card")
         .map(str::trim)
         .filter(|card| !card.is_empty())
     else {
@@ -1179,7 +1177,7 @@ async fn repackage(Target(app, id): Target, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let body = read_json(request).await.unwrap_or_else(|_| json!({}));
     let who = by(&app);
-    if let Some(steer) = string_of(&body, "steer") {
+    if let Some(steer) = body.string("steer") {
         let steer: String = steer.trim().chars().take(600).collect();
         app.ideas
             .docs
@@ -1270,7 +1268,7 @@ async fn chat(Target(app, id): Target, request: Request) -> Reply {
     send_chat(
         &app,
         &id,
-        string_of(&body, "text").unwrap_or(""),
+        body.string("text").unwrap_or(""),
         body.get("images"),
     )
     .await?;
@@ -1332,7 +1330,7 @@ async fn comments(Target(app, id): Target) -> Reply {
 async fn send(Target(app, id): Target, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let body = read_json(request).await?;
-    let Some(lane) = string_of(&body, "lane").map(str::to_owned) else {
+    let Some(lane) = body.owned_string("lane") else {
         return Err(bad("Choose the lane it goes to."));
     };
     let who = by(&app);

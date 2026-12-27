@@ -83,10 +83,6 @@ pub struct AskedBefore {
     kept: Mutex<HashMap<Vec<String>, Read>>,
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.text(key)
-}
-
 /// What was drafted and never kept on each of the channels' videos, newest first.
 pub(crate) async fn for_channels(
     app: &Arc<App>,
@@ -111,12 +107,12 @@ pub(crate) async fn for_channels(
         .items("projects")
         .iter()
         .filter_map(|row| {
-            let id = text(row, "id").to_owned();
+            let id = row.text("id").to_owned();
             let channel = row.pointer("/summary/channel").and_then(Value::as_str)?;
             let drafted = there.contains(&format!("edit/drafts/{id}.json"))
                 || crate::teaching::draft_path(app.store.home(), &id).is_file();
             (channels.contains(channel) && drafted)
-                .then(|| (id, channel.to_owned(), text(row, "name").to_owned()))
+                .then(|| (id, channel.to_owned(), row.text("name").to_owned()))
         })
         .collect();
     let read: Vec<(String, Vec<Asked>)> = stream::iter(videos)
@@ -476,7 +472,7 @@ async fn waiting_route(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
     let titles: HashMap<String, String> = crate::channels::list(&app, false)
         .await?
         .iter()
-        .map(|one| (text(one, "key").to_owned(), text(one, "title").to_owned()))
+        .map(|one| (one.text("key").to_owned(), one.text("title").to_owned()))
         .collect();
     let asks = for_channels(&app, &titles.keys().cloned().collect()).await?;
     let mut waiting: Vec<(u64, Value)> = asks

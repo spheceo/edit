@@ -82,7 +82,7 @@ pub fn borders(media: &Media) -> Option<Borders> {
 
 fn load(file: &Path) -> Option<Borders> {
     let given: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-    let side = |name: &str| given.number(name).unwrap_or(0.0);
+    let side = |name: &str| given.number_or_zero(name);
     Some(Borders {
         left: side("left"),
         right: side("right"),

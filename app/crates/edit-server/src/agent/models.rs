@@ -454,9 +454,9 @@ impl Used {
             .into_iter()
             .filter_map(|row| {
                 Some(TurnUse {
-                    chat: row.string("chat")?.to_owned(),
+                    chat: row.owned_string("chat")?,
                     project: row.text("project").to_owned(),
-                    model: row.string("model")?.to_owned(),
+                    model: row.owned_string("model")?,
                     effort: row.owned_string("effort"),
                     spent_usd: row.number("spent_usd"),
                     started: row.unsigned("started").unwrap_or(0),

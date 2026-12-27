@@ -346,7 +346,7 @@ async fn dense_sheets(call: &ToolCall, found: &Live, every: f64) -> Answer {
     let fps = found.project.fps();
     #[allow(clippy::cast_precision_loss)]
     let length = found.project.duration() as f64 / fps;
-    let start = call.number("start").unwrap_or(0.0).max(0.0);
+    let start = call.number_or_zero("start").max(0.0);
     let end = call.number("end").unwrap_or(length).min(length.max(start));
     let (times, next) = dense_times(start, end, every);
     let frames: Vec<i64> = times.iter().map(|time| floor(time * fps)).collect();
@@ -731,7 +731,7 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
 }
 
 async fn look_at_ready(call: &ToolCall, media: Media, label: String) -> Answer {
-    let start = call.number("start").unwrap_or(0.0).max(0.0);
+    let start = call.number_or_zero("start").max(0.0);
     let long = if media.kind == MediaKind::Image {
         0.0
     } else {

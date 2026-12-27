@@ -1590,7 +1590,7 @@ pub fn cleaned_info(media: &Media) -> Option<Cleaned> {
         .find(|marker| marker.name == MUSIC_REMOVED)?
         .note;
     let parsed: Value = serde_json::from_str(note).ok()?;
-    let of = parsed.string("of")?.to_owned();
+    let of = parsed.owned_string("of")?;
     let stretches = parsed
         .array("stretches")?
         .iter()

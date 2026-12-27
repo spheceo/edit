@@ -3,6 +3,7 @@
 //! the page reads it with the job's status while it runs (`shown`), and the chat keeps the tools and how long it
 //! worked with the answer (`worked`).
 
+use crate::fields::Fields as _;
 use serde_json::{json, Map, Value};
 
 use super::store;
@@ -95,7 +96,7 @@ impl Turn {
             .trace
             .iter_mut()
             .flat_map(|(_, calls)| calls)
-            .find(|call| store::text(call, "id") == id);
+            .find(|call| call.text("id") == id);
         if let Some(call) = known {
             let fields = store::object(call);
             fields.insert(
@@ -125,7 +126,7 @@ impl Turn {
                 .into_iter()
                 .flatten()
         };
-        match store::text(message, "type") {
+        match message.text("type") {
             "stream_event" if message.get("parent_tool_use_id").is_none_or(Value::is_null) => {
                 let event = message.get("event").unwrap_or(&Value::Null);
                 let kind = event
@@ -149,19 +150,18 @@ impl Turn {
                 // happened. Without it (redacted), what the stream sent is kept, ahead of this reply's words.
                 let streamed = std::mem::take(&mut self.thinking);
                 self.thinking_on = false;
-                let carried =
-                    blocks().any(|block| !store::text(block, "thinking").trim().is_empty());
+                let carried = blocks().any(|block| !block.text("thinking").trim().is_empty());
                 if !carried {
                     self.keep_thought(&streamed);
                 }
                 for block in blocks() {
-                    match store::text(block, "type") {
-                        "thinking" => self.keep_thought(store::text(block, "thinking")),
-                        "text" => self.said(store::text(block, "text")),
+                    match block.text("type") {
+                        "thinking" => self.keep_thought(block.text("thinking")),
+                        "text" => self.said(block.text("text")),
                         "tool_use" => {
-                            let name = store::text(block, "name");
+                            let name = block.text("name");
                             self.tool(
-                                store::text(block, "id"),
+                                block.text("id"),
                                 name.strip_prefix("mcp__script__").unwrap_or(name),
                                 block.get("input").and_then(input_detail),
                             );
@@ -171,11 +171,11 @@ impl Turn {
                 }
             }
             "user" => {
-                for block in blocks().filter(|one| store::text(one, "type") == "tool_result") {
+                for block in blocks().filter(|one| one.text("type") == "tool_result") {
                     let said =
                         crate::claude::result_text(block.get("content").unwrap_or(&Value::Null));
                     let failed = block.get("is_error") == Some(&json!(true));
-                    self.settled(store::text(block, "tool_use_id"), failed, &said);
+                    self.settled(block.text("tool_use_id"), failed, &said);
                 }
             }
             _ => {}
@@ -234,7 +234,7 @@ impl Turn {
             .cloned()
             .collect();
         for call in &mut calls {
-            if store::text(call, "state") == "running" {
+            if call.text("state") == "running" {
                 let state = if failed { "error" } else { "done" };
                 store::object(call).insert("state".to_owned(), json!(state));
             }
@@ -276,7 +276,7 @@ mod tests {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|part| store::text(part, "kind"))
+            .map(|part| part.text("kind"))
             .collect();
         assert_eq!(kinds, ["thinking", "text", "tools", "thinking"]);
         assert_eq!(

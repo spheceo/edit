@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use super::asking::{self, Turn};
 use super::finder::clock;
 use super::jobs::{Job, Outcome};
-use super::tidy::{self, num, Word};
+use super::tidy::{self, Word};
 use super::{chat, links, reading, scripting, store, trello, versions, work};
 use crate::{diag, App};
 
@@ -35,12 +35,8 @@ const MOST_PARTS: usize = 40;
 /// A numbered line of a reused case's transcript is at most this many words.
 const LINE_WORDS: usize = 25;
 
-fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value.items(field)
-}
-
 fn title_of(reuse: &Value) -> String {
-    match store::text(reuse, "title").trim() {
+    match reuse.text("title").trim() {
         "" => "The reused case".to_owned(),
         title => title.to_owned(),
     }
@@ -303,13 +299,13 @@ async fn script_on_card(app: &App, link: &str) -> Result<String, String> {
     .await
     .map_err(|(status, value)| trello::refusal(status, &value))?;
     let listed = |field: &str| {
-        list(&card, field)
+        card.items(field)
             .iter()
             .filter_map(|one| one.as_str().map(str::to_owned))
             .collect::<Vec<_>>()
     };
     let mut all = listed("attachments");
-    all.push(store::text(&card, "desc").to_owned());
+    all.push(card.text("desc").to_owned());
     all.extend(listed("comments"));
     all.extend(listed("checklists"));
     all.iter()
@@ -317,7 +313,7 @@ async fn script_on_card(app: &App, link: &str) -> Result<String, String> {
         .map(|url| trello::unwrap_redirect(&url))
         .find(|url| trello::is_doc(url))
         .ok_or_else(|| {
-            let name = match store::text(&card, "name").trim() {
+            let name = match card.text("name").trim() {
                 "" => "The earlier card",
                 name => name,
             };
@@ -399,15 +395,15 @@ fn case_sections(text: &str) -> Vec<String> {
 /// What an import reads of a compilation's reused cases, once each: its title, and its earlier script when it has one.
 /// True when any was read. A Doc that can't be read fails the import; an earlier card's script that can't is left out.
 pub async fn read_all(app: &App, script: &mut Value) -> Result<bool, String> {
-    let name = super::cloud::named(store::text(script, "id"), store::text(script, "title"));
-    let mut reuses = list(script, "reuses").to_vec();
+    let name = super::cloud::named(script.text("id"), script.text("title"));
+    let mut reuses = script.items("reuses").to_vec();
     let mut read = false;
     for one in &mut reuses {
-        let url = store::text(one, "url").to_owned();
-        let earlier = Some(store::text(one, "earlier").to_owned()).filter(|text| !text.is_empty());
+        let url = one.text("url").to_owned();
+        let earlier = Some(one.text("earlier").to_owned()).filter(|text| !text.is_empty());
         let doc = trello::is_doc(&url);
         let has_text = one.get("scriptText").is_some_and(Value::is_string);
-        if !store::text(one, "title").is_empty() && (has_text || (!doc && earlier.is_none())) {
+        if !one.text("title").is_empty() && (has_text || (!doc && earlier.is_none())) {
             continue;
         }
         read = true;
@@ -480,21 +476,19 @@ pub async fn read_all(app: &App, script: &mut Value) -> Result<bool, String> {
 
 /// The reused cases among `given` (all not in yet, for none) this compilation can bring in now.
 pub(super) fn wanted(script: &Value, given: &[String]) -> Result<Vec<Value>, String> {
-    if !store::truthy(script.get("compilation"))
-        || store::text(script, "sourceKind") != "compilation"
-    {
+    if !store::truthy(script.get("compilation")) || script.text("sourceKind") != "compilation" {
         return Err("Only a compilation has reused cases.".to_owned());
     }
-    if store::text(script, "status") != "ready" {
+    if script.text("status") != "ready" {
         return Err("Wait for the footage to finish importing.".to_owned());
     }
     if store::words(script).is_empty() {
         return Err("Transcribe the compilation before bringing in its reused cases.".to_owned());
     }
-    let reuses = list(script, "reuses");
+    let reuses = script.items("reuses");
     let all: Vec<String> = reuses
         .iter()
-        .map(|one| store::text(one, "url").to_owned())
+        .map(|one| one.text("url").to_owned())
         .collect();
     let given = if given.is_empty() { &all } else { given };
     let parts = store::parts(script);
@@ -502,9 +496,9 @@ pub(super) fn wanted(script: &Value, given: &[String]) -> Result<Vec<Value>, Str
     for url in given {
         let reuse = reuses
             .iter()
-            .find(|known| store::text(known, "url") == url)
+            .find(|known| known.text("url") == url)
             .ok_or("That is not one of this script's reused cases.")?;
-        let here = parts.iter().any(|part| store::text(part, "reuse") == url);
+        let here = parts.iter().any(|part| part.text("reuse") == url);
         if !here && !out.contains(reuse) {
             out.push(reuse.clone());
         }
@@ -520,11 +514,11 @@ pub(super) fn wanted(script: &Value, given: &[String]) -> Result<Vec<Value>, Str
 
 /// Where a reused case's video is: its own link, or the footage its script's Doc lists.
 fn footage_of(reuse: &Value) -> Result<String, String> {
-    let url = store::text(reuse, "url");
+    let url = reuse.text("url");
     if !trello::is_doc(url) {
         return Ok(url.to_owned());
     }
-    match store::text(reuse, "footage") {
+    match reuse.text("footage") {
         "" => Err(format!(
             "{}'s Doc lists no YouTube or Drive footage to bring in.",
             title_of(reuse)
@@ -565,13 +559,13 @@ async fn bring_in(app: &Arc<App>, job: &Job, id: &str, dir: &Path, chosen: &[Val
     for reuse in chosen {
         if store::parts(&before)
             .iter()
-            .any(|part| store::text(part, "reuse") == store::text(reuse, "url"))
+            .any(|part| part.text("reuse") == reuse.text("url"))
         {
             continue;
         }
         match footage_of(reuse) {
             Ok(footage) => cases.push(links::Reused {
-                url: store::text(reuse, "url").to_owned(),
+                url: reuse.text("url").to_owned(),
                 footage,
                 title: title_of(reuse),
             }),
@@ -585,7 +579,7 @@ async fn bring_in(app: &Arc<App>, job: &Job, id: &str, dir: &Path, chosen: &[Val
         .filter(|reuse| {
             store::parts(&now)
                 .iter()
-                .any(|part| store::text(part, "reuse") == store::text(reuse, "url"))
+                .any(|part| part.text("reuse") == reuse.text("url"))
         })
         .map(|reuse| format!("\"{}\"", title_of(reuse)))
         .collect();
@@ -692,8 +686,8 @@ async fn pick_missing(app: &Arc<App>, job: &Job, dir: &Path) -> Result<Picked, S
                 diag::warn!(
                     "script",
                     "{}: moments of reused case {} weren't picked: {error}",
-                    store::text(&script, "title"),
-                    store::text(part, "title")
+                    script.text("title"),
+                    part.text("title")
                 );
                 done.failed.get_or_insert(error);
             }
@@ -742,8 +736,8 @@ async fn pick_missing(app: &Arc<App>, job: &Job, dir: &Path) -> Result<Picked, S
 
 /// A reused case's words as short numbered lines: a speaker's turn, cut every `LINE_WORDS` words.
 fn lines<'a>(words: &'a [Word], part: &Value) -> Vec<Vec<&'a Word>> {
-    let start = num(part, "startMs");
-    let end = start + num(part, "durationMs");
+    let start = part.number_or_zero("startMs");
+    let end = start + part.number_or_zero("durationMs");
     let mut out: Vec<Vec<&Word>> = Vec::new();
     for word in words
         .iter()
@@ -793,16 +787,16 @@ async fn pick(
         let said: Vec<&str> = line.iter().map(|word| word.said.as_str()).collect();
         text.push(format!(
             "L{at} [{}] {name}: {}",
-            clock(first.start - num(part, "startMs")),
+            clock(first.start - part.number_or_zero("startMs")),
             said.join(" ")
         ));
     }
     let turn = Turn {
         model: crate::ask_claude::OPUS.to_owned(),
-        system: PICK_SYSTEM.replace("{title}", store::text(script, "title")),
+        system: PICK_SYSTEM.replace("{title}", script.text("title")),
         prompt: format!(
             "Reused case: {}\n\nTranscript, one numbered line per speaker turn (times are this video's own):\n{}",
-            store::text(part, "title"),
+            part.text("title"),
             text.join("\n")
         ),
         schema: Some(pick_schema()),
@@ -813,7 +807,8 @@ async fn pick(
         .await
         .map_err(|trouble| trouble.said)?;
     let plan = asking::plan_of(&answer).ok_or("Claude did not answer in the expected shape.")?;
-    let moments = list(&plan, "moments")
+    let moments = plan
+        .items("moments")
         .iter()
         .filter_map(|moment| placed(&numbered, moment))
         .take(8)
@@ -849,7 +844,7 @@ fn placed(numbered: &[Vec<&Word>], moment: &Value) -> Option<Value> {
         .flatten()
         .copied()
         .collect();
-    let quote = store::text(moment, "quote").trim();
+    let quote = moment.text("quote").trim();
     let wanted = plain(quote);
     let heard: Vec<String> = words
         .iter()
@@ -869,10 +864,7 @@ fn placed(numbered: &[Vec<&Word>], moment: &Value) -> Option<Value> {
     out.insert("startMs".to_owned(), tidy::whole(a.start));
     out.insert("endMs".to_owned(), tidy::whole(b.end));
     out.insert("quote".to_owned(), json!(cut(quote, 300)));
-    out.insert(
-        "why".to_owned(),
-        json!(cut(store::text(moment, "why"), 200)),
-    );
+    out.insert("why".to_owned(), json!(cut(moment.text("why"), 200)));
     Some(Value::Object(out))
 }
 
@@ -978,7 +970,7 @@ mod tests {
         let urls = |script: &Value, given: &[String]| {
             wanted(script, given).map(|all| {
                 all.iter()
-                    .map(|one| store::text(one, "url").to_owned())
+                    .map(|one| one.text("url").to_owned())
                     .collect::<Vec<_>>()
             })
         };

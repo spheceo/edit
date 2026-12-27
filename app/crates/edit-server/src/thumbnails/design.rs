@@ -50,22 +50,6 @@ fn color(value: Option<&Value>, fallback: &str, what: &str) -> Result<String, St
     }
 }
 
-fn obj<'a>(value: &'a Value, key: &str) -> Option<&'a Obj> {
-    value.object(key)
-}
-
-fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.string(key)
-}
-
-fn float(value: &Value, key: &str) -> Option<f64> {
-    value.number(key)
-}
-
-fn flag(value: &Value, key: &str) -> Option<bool> {
-    value.boolean(key)
-}
-
 fn put(out: &mut Obj, key: &str, value: Value) {
     out.insert(key.to_owned(), value);
 }
@@ -140,7 +124,7 @@ fn shadow_of(given: Option<&Value>, before: Option<&Obj>) -> Result<Option<Obj>,
         "color",
         json!(color(
             given.get("color"),
-            text(&base_value, "color").unwrap_or("#000000"),
+            base_value.string("color").unwrap_or("#000000"),
             "shadow.color"
         )?),
     );
@@ -151,7 +135,7 @@ fn shadow_of(given: Option<&Value>, before: Option<&Obj>) -> Result<Option<Obj>,
         ("spread", 0.0, 100.0),
         ("size", 0.0, 250.0),
     ] {
-        let fallback = float(&base_value, key).unwrap_or(0.0);
+        let fallback = base_value.number_or_zero(key);
         put(
             &mut out,
             key,
@@ -192,7 +176,7 @@ fn box_of(given: Option<&Value>, before: Option<&Obj>) -> Result<Option<Obj>, St
         "color",
         json!(color(
             given.get("color"),
-            text(&base_value, "color").unwrap_or("#000000"),
+            base_value.string("color").unwrap_or("#000000"),
             "box.color"
         )?),
     );
@@ -202,7 +186,7 @@ fn box_of(given: Option<&Value>, before: Option<&Obj>) -> Result<Option<Obj>, St
         ("padY", 200.0),
         ("radius", 200.0),
     ] {
-        let fallback = float(&base_value, key).unwrap_or(0.0);
+        let fallback = base_value.number_or_zero(key);
         put(
             &mut out,
             key,
@@ -329,7 +313,7 @@ fn mask_of(given: Option<&Value>, was: Option<&Obj>) -> Result<Option<Obj>, Stri
 }
 
 fn kind_of(layer: &Value) -> &str {
-    text(layer, "kind").unwrap_or("")
+    layer.string("kind").unwrap_or("")
 }
 
 /// One layer as given, over what it was (`before`, for a change): checked, its leftovers the defaults. `sources`
@@ -342,7 +326,8 @@ pub fn layer_of(
     if !given.is_object() {
         return Err("A layer is an object.".to_owned());
     }
-    let kind = text(given, "kind")
+    let kind = given
+        .string("kind")
         .or_else(|| before.map(kind_of))
         .unwrap_or("")
         .to_owned();
@@ -353,7 +338,7 @@ pub fn layer_of(
         if kind_of(before) != kind {
             return Err(format!(
                 "Layer {} is {}: remove it and add another instead.",
-                text(before, "id").unwrap_or(""),
+                before.string("id").unwrap_or(""),
                 if kind_of(before) == "image" {
                     "a picture"
                 } else {
@@ -362,38 +347,43 @@ pub fn layer_of(
             ));
         }
     }
-    let id = text(given, "id")
+    let id = given
+        .string("id")
         .filter(|id| crate::team_docs::matches(crate::re!(r"^[\w-]{1,40}$"), id))
         .map(str::to_owned)
-        .or_else(|| before.and_then(|one| text(one, "id")).map(str::to_owned))
+        .or_else(|| before.and_then(|one| one.string("id")).map(str::to_owned))
         .unwrap_or_else(short_id);
-    let name = text(given, "name")
+    let name = given
+        .string("name")
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(|name| name.chars().take(60).collect::<String>())
-        .or_else(|| before.and_then(|one| text(one, "name")).map(str::to_owned));
+        .or_else(|| before.and_then(|one| one.string("name")).map(str::to_owned));
     let opacity = number(
         given.get("opacity"),
         before
-            .and_then(|one| float(one, "opacity"))
+            .and_then(|one| one.number("opacity"))
             .unwrap_or(100.0),
         0.0,
         100.0,
         "opacity",
     )?;
-    let hidden = flag(given, "hidden").or_else(|| before.and_then(|one| flag(one, "hidden")));
+    let hidden = given
+        .boolean("hidden")
+        .or_else(|| before.and_then(|one| one.boolean("hidden")));
     let was = |key: &str| before.and_then(|one| one.get(key));
     let was_f =
-        |key: &str, fallback: f64| before.and_then(|one| float(one, key)).unwrap_or(fallback);
+        |key: &str, fallback: f64| before.and_then(|one| one.number(key)).unwrap_or(fallback);
     let mut layer = Obj::new();
     put(&mut layer, "id", json!(id));
     put(&mut layer, "kind", json!(kind));
     if kind == "image" {
-        let source = text(given, "source")
+        let source = given
+            .string("source")
             .map(|one| one.trim().to_owned())
             .or_else(|| {
                 before
-                    .and_then(|one| text(one, "source"))
+                    .and_then(|one| one.string("source"))
                     .map(str::to_owned)
             })
             .unwrap_or_default();
@@ -404,8 +394,8 @@ pub fn layer_of(
             return Err(format!("There's no picture {source}: use one of the thumbnail's images (by id) or a library overlay (asset:<id>)."));
         }
         let asset = asset_of(&source).map(str::to_owned);
-        let fit = text(given, "fit")
-            .map(str::to_owned)
+        let fit = given
+            .owned_string("fit")
             .or_else(|| {
                 given
                     .get("fit")
@@ -502,7 +492,11 @@ pub fn layer_of(
         if focus_y != 0.5 {
             put(&mut layer, "focusY", num(focus_y));
         }
-        if flag(given, "flip").or_else(|| before.and_then(|one| flag(one, "flip"))) == Some(true) {
+        if given
+            .boolean("flip")
+            .or_else(|| before.and_then(|one| one.boolean("flip")))
+            == Some(true)
+        {
             put(&mut layer, "flip", json!(true));
         }
         let rotation = number(
@@ -517,7 +511,7 @@ pub fn layer_of(
         }
         let adjust = adjust_of(
             given.get("adjust"),
-            before.and_then(|one| obj(one, "adjust")),
+            before.and_then(|one| one.object("adjust")),
         )?;
         if let Some(adjust) =
             adjust.filter(|adjust| adjust.values().any(|one| one.as_f64() != Some(0.0)))
@@ -536,18 +530,18 @@ pub fn layer_of(
         );
         if let Some(shadow) = shadow_of(
             given.get("shadow"),
-            before.and_then(|one| obj(one, "shadow")),
+            before.and_then(|one| one.object("shadow")),
         )? {
             put(&mut layer, "shadow", Value::Object(shadow));
         }
-        if let Some(mask) = mask_of(given.get("mask"), before.and_then(|one| obj(one, "mask")))? {
+        if let Some(mask) = mask_of(given.get("mask"), before.and_then(|one| one.object("mask")))? {
             put(&mut layer, "mask", Value::Object(mask));
         }
         return Ok(Value::Object(layer));
     }
-    let words = text(given, "text")
-        .map(str::to_owned)
-        .or_else(|| before.and_then(|one| text(one, "text")).map(str::to_owned))
+    let words = given
+        .owned_string("text")
+        .or_else(|| before.and_then(|one| one.string("text")).map(str::to_owned))
         .unwrap_or_default();
     if words.trim().is_empty() {
         return Err("A text layer needs its text.".to_owned());
@@ -555,8 +549,8 @@ pub fn layer_of(
     if words.encode_utf16().count() > 300 {
         return Err("A thumbnail's text is at most 300 characters.".to_owned());
     }
-    let align = text(given, "align")
-        .map(str::to_owned)
+    let align = given
+        .owned_string("align")
         .or_else(|| {
             given
                 .get("align")
@@ -568,13 +562,14 @@ pub fn layer_of(
     if !["left", "center", "right"].contains(&align.as_str()) {
         return Err("align is \"left\", \"center\" or \"right\".".to_owned());
     }
-    let boxed = box_of(given.get("box"), before.and_then(|one| obj(one, "box")))?;
+    let boxed = box_of(given.get("box"), before.and_then(|one| one.object("box")))?;
     // A box is the black-box caption (Avant Garde). No box is white and red (Arabic-font-2013).
-    let font = text(given, "font")
+    let font = given
+        .string("font")
         .map(str::trim)
         .filter(|font| !font.is_empty())
         .map(|font| font.chars().take(60).collect::<String>())
-        .or_else(|| before.and_then(|one| text(one, "font")).map(str::to_owned))
+        .or_else(|| before.and_then(|one| one.string("font")).map(str::to_owned))
         .unwrap_or_else(|| {
             if boxed.is_some() {
                 BLACK_BOX_FONT
@@ -653,7 +648,7 @@ pub fn layer_of(
         )?),
     );
     let before_color = before
-        .and_then(|one| text(one, "color"))
+        .and_then(|one| one.string("color"))
         .unwrap_or("#ffffff")
         .to_owned();
     put(
@@ -674,15 +669,15 @@ pub fn layer_of(
         )?),
     );
     // Lower case unless asked otherwise. An older layer's `uppercase` still means capitals.
-    let casing = match text(given, "casing") {
+    let casing = match given.string("casing") {
         Some(casing @ ("lower" | "upper" | "keep")) => casing.to_owned(),
-        _ => match flag(given, "uppercase") {
+        _ => match given.boolean("uppercase") {
             Some(upper) => if upper { "upper" } else { "lower" }.to_owned(),
             None => before
-                .and_then(|one| text(one, "casing"))
+                .and_then(|one| one.string("casing"))
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
-                    if before.and_then(|one| flag(one, "uppercase")) == Some(true) {
+                    if before.and_then(|one| one.boolean("uppercase")) == Some(true) {
                         "upper".to_owned()
                     } else {
                         "lower".to_owned()
@@ -693,7 +688,11 @@ pub fn layer_of(
     if casing == "upper" || casing == "keep" {
         put(&mut layer, "casing", json!(casing));
     }
-    if flag(given, "italic").or_else(|| before.and_then(|one| flag(one, "italic"))) == Some(true) {
+    if given
+        .boolean("italic")
+        .or_else(|| before.and_then(|one| one.boolean("italic")))
+        == Some(true)
+    {
         put(&mut layer, "italic", json!(true));
     }
     let rotation = number(
@@ -714,14 +713,14 @@ pub fn layer_of(
     if has_box {
         if let Some(stroke) = stroke_of(
             given.get("stroke"),
-            before.and_then(|one| obj(one, "stroke")),
+            before.and_then(|one| one.object("stroke")),
         )? {
             put(&mut layer, "stroke", Value::Object(stroke));
         }
     }
     let mut shadow = shadow_of(
         given.get("shadow"),
-        before.and_then(|one| obj(one, "shadow")),
+        before.and_then(|one| one.object("shadow")),
     )?;
     let turned_off = matches!(given.get("shadow"), Some(Value::Null | Value::Bool(false)));
     if shadow.is_none() && before.is_none() && !has_box && !turned_off {
@@ -738,11 +737,12 @@ pub fn layer_of(
 }
 
 fn rounded(layer: &Value, key: &str) -> i64 {
-    float(layer, key).unwrap_or(0.0).round() as i64
+    layer.number_or_zero(key).round() as i64
 }
 
 fn words_key(layer: &Value) -> String {
-    text(layer, "text")
+    layer
+        .string("text")
         .unwrap_or("")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -754,26 +754,26 @@ fn words_key(layer: &Value) -> String {
 /// the same box, the same words in the same place) is never a change, it's a duplicate the next edit trips over.
 pub fn check_stacked(layers: &[Value]) -> Result<(), String> {
     for (at, one) in layers.iter().enumerate() {
-        if flag(one, "hidden") == Some(true) {
+        if one.boolean("hidden") == Some(true) {
             continue;
         }
         for other in layers.iter().skip(at + 1) {
-            if flag(other, "hidden") == Some(true) || kind_of(other) != kind_of(one) {
+            if other.boolean("hidden") == Some(true) || kind_of(other) != kind_of(one) {
                 continue;
             }
-            let id = text(one, "id").unwrap_or("");
+            let id = one.string("id").unwrap_or("");
             let same_place = rounded(one, "x") == rounded(other, "x")
                 && rounded(one, "y") == rounded(other, "y");
             if kind_of(one) == "image"
-                && text(one, "source") == text(other, "source")
+                && one.string("source") == other.string("source")
                 && same_place
                 && rounded(one, "width") == rounded(other, "width")
                 && rounded(one, "height") == rounded(other, "height")
             {
-                return Err(format!("\"{}\" stacks the same picture in the same place as layer {id}: change that layer instead (its adjustments live on it), or remove it first.", text(other, "name").unwrap_or("")));
+                return Err(format!("\"{}\" stacks the same picture in the same place as layer {id}: change that layer instead (its adjustments live on it), or remove it first.", other.string("name").unwrap_or("")));
             }
             if kind_of(one) == "text" && words_key(one) == words_key(other) && same_place {
-                return Err(format!("\"{}\" is already a caption in that place (layer {id}): change that layer's words, colour or style instead of adding another on top.", text(other, "text").unwrap_or("")));
+                return Err(format!("\"{}\" is already a caption in that place (layer {id}): change that layer's words, colour or style instead of adding another on top.", other.string("text").unwrap_or("")));
             }
         }
     }
@@ -799,15 +799,15 @@ pub fn design_of(
     let by_id: HashMap<&str, &Value> = before
         .layers
         .iter()
-        .filter_map(|one| text(one, "id").map(|id| (id, one)))
+        .filter_map(|one| one.string("id").map(|id| (id, one)))
         .collect();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for one in layers {
-        let was = text(one, "id").and_then(|id| by_id.get(id).copied());
-        let kept = was.filter(|was| text(one, "kind").unwrap_or(kind_of(was)) == kind_of(was));
+        let was = one.string("id").and_then(|id| by_id.get(id).copied());
+        let kept = was.filter(|was| one.string("kind").unwrap_or(kind_of(was)) == kind_of(was));
         let mut layer = layer_of(one, kept, sources)?;
-        let id = text(&layer, "id").unwrap_or("").to_owned();
+        let id = layer.string("id").unwrap_or("").to_owned();
         let id = if seen.contains(&id) {
             let fresh = short_id();
             if let Some(object) = layer.as_object_mut() {
@@ -835,7 +835,7 @@ fn put_quality(layer: &mut Obj, quality: f64) {
 /// change_layers on a design: changes in place, layers added on top, some removed, a new order.
 pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Result<Design, String> {
     let ids = |layers: &[Value]| {
-        let listed: Vec<&str> = layers.iter().filter_map(|one| text(one, "id")).collect();
+        let listed: Vec<&str> = layers.iter().filter_map(|one| one.string("id")).collect();
         if listed.is_empty() {
             "no layers yet".to_owned()
         } else {
@@ -870,15 +870,15 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
         })
         .unwrap_or_default();
     for id in &removed {
-        if !layers.iter().any(|one| text(one, "id") == Some(id)) {
+        if !layers.iter().any(|one| one.string("id") == Some(id)) {
             return Err(format!("There's no layer {id} to remove."));
         }
     }
-    layers.retain(|one| !removed.iter().any(|id| text(one, "id") == Some(id)));
+    layers.retain(|one| !removed.iter().any(|id| one.string("id") == Some(id)));
     for one in args.items("add") {
         let mut layer = layer_of(one, None, sources)?;
-        let id = text(&layer, "id").unwrap_or("").to_owned();
-        if layers.iter().any(|other| text(other, "id") == Some(&id)) {
+        let id = layer.string("id").unwrap_or("").to_owned();
+        if layers.iter().any(|other| other.string("id") == Some(&id)) {
             if let Some(object) = layer.as_object_mut() {
                 put(object, "id", json!(short_id()));
             }
@@ -890,7 +890,7 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
         if order.len() != layers.len()
             || layers
                 .iter()
-                .any(|one| !order.contains(&text(one, "id").unwrap_or("")))
+                .any(|one| !order.contains(&one.string("id").unwrap_or("")))
         {
             return Err(format!(
                 "order names every layer once, bottom first: {}.",
@@ -899,7 +899,7 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
         }
         let mut sorted = Vec::new();
         for id in order {
-            if let Some(found) = layers.iter().find(|one| text(one, "id") == Some(id)) {
+            if let Some(found) = layers.iter().find(|one| one.string("id") == Some(id)) {
                 sorted.push(found.clone());
             }
         }
@@ -935,22 +935,22 @@ pub fn describe(design: &Design) -> String {
         .iter()
         .enumerate()
         .map(|(index, layer)| {
-            let opacity = float(layer, "opacity").unwrap_or(100.0);
+            let opacity = layer.number("opacity").unwrap_or(100.0);
             let at = format!(
                 "{}. {} \"{}\"{}{}",
                 index + 1,
-                text(layer, "id").unwrap_or(""),
-                text(layer, "name").unwrap_or(""),
-                if flag(layer, "hidden") == Some(true) { " (hidden)" } else { "" },
+                layer.string("id").unwrap_or(""),
+                layer.string("name").unwrap_or(""),
+                if layer.boolean("hidden") == Some(true) { " (hidden)" } else { "" },
                 if opacity < 100.0 { format!(" at {}%", js_text(&num(opacity))) } else { String::new() }
             );
-            let f = |key: &str| float(layer, key).unwrap_or(0.0);
+            let f = |key: &str| layer.number_or_zero(key);
             if kind_of(layer) == "image" {
                 let mut extra = Vec::new();
                 if let Some(zoom) = layer.get("zoom").filter(|one| one.as_f64().is_some_and(|zoom| zoom != 0.0)) {
                     extra.push(format!("zoom {}", js_text(zoom)));
                 }
-                if let Some(adjust) = obj(layer, "adjust") {
+                if let Some(adjust) = layer.object("adjust") {
                     let kept: Map<String, Value> = adjust
                         .iter()
                         .filter(|(_, value)| value.as_f64() != Some(0.0))
@@ -965,7 +965,7 @@ pub fn describe(design: &Design) -> String {
                     extra.push("shadow".to_owned());
                 }
                 if let Some(mask) = layer.get("mask").filter(|one| one.is_object()) {
-                    let m = |key: &str| float(mask, key).unwrap_or(0.0);
+                    let m = |key: &str| mask.number_or_zero(key);
                     extra.push(format!(
                         "only an oval {},{} {}×{} feathered {}px",
                         whole(m("x")),
@@ -977,8 +977,8 @@ pub fn describe(design: &Design) -> String {
                 }
                 return format!(
                     "{at}: picture {}, {}, box {},{} {}×{}{}",
-                    text(layer, "source").unwrap_or(""),
-                    text(layer, "fit").unwrap_or(""),
+                    layer.string("source").unwrap_or(""),
+                    layer.string("fit").unwrap_or(""),
                     whole(f("x")),
                     whole(f("y")),
                     whole(f("width")),
@@ -986,9 +986,9 @@ pub fn describe(design: &Design) -> String {
                     if extra.is_empty() { String::new() } else { format!(", {}", extra.join(", ")) }
                 );
             }
-            let casing = match text(layer, "casing") {
+            let casing = match layer.string("casing") {
                 Some("upper") => ", capitals",
-                None if flag(layer, "uppercase") == Some(true) => ", capitals",
+                None if layer.boolean("uppercase") == Some(true) => ", capitals",
                 Some("keep") => ", as written",
                 _ => "",
             };
@@ -1016,11 +1016,11 @@ pub fn describe(design: &Design) -> String {
                 .unwrap_or_default();
             format!(
                 "{at}: text “{}”, {} {} {}px {}{casing}, centred at {},{} (wraps at {}){boxed}{stroke}{shadow}",
-                text(layer, "text").unwrap_or(""),
-                text(layer, "font").unwrap_or(""),
+                layer.string("text").unwrap_or(""),
+                layer.string("font").unwrap_or(""),
                 js_text(layer.get("weight").unwrap_or(&Value::Null)),
                 js_text(layer.get("size").unwrap_or(&Value::Null)),
-                text(layer, "color").unwrap_or(""),
+                layer.string("color").unwrap_or(""),
                 whole(f("x")),
                 whole(f("y")),
                 whole(f("width")),
@@ -1063,33 +1063,33 @@ pub fn label_of(before: &Design, after: &Design) -> String {
         if kind_of(layer) == "text" {
             let words = crate::team_docs::replaced(
                 crate::re!(r#"^["“”']+|["“”']+$"#),
-                text(layer, "text").unwrap_or(""),
+                layer.string("text").unwrap_or(""),
                 "",
             );
             format!("“{}”", words.chars().take(24).collect::<String>())
         } else {
-            text(layer, "name").unwrap_or("").to_owned()
+            layer.string("name").unwrap_or("").to_owned()
         }
     };
     let find = |layers: &[Value], id: &str| {
         layers
             .iter()
-            .find(|one| text(one, "id") == Some(id))
+            .find(|one| one.string("id") == Some(id))
             .cloned()
     };
     let mut parts = Vec::new();
     for one in &after.layers {
-        if find(&before.layers, text(one, "id").unwrap_or("")).is_none() {
+        if find(&before.layers, one.string("id").unwrap_or("")).is_none() {
             parts.push(format!("added {}", name(one)));
         }
     }
     for one in &before.layers {
-        if find(&after.layers, text(one, "id").unwrap_or("")).is_none() {
+        if find(&after.layers, one.string("id").unwrap_or("")).is_none() {
             parts.push(format!("removed {}", name(one)));
         }
     }
     for one in &after.layers {
-        if let Some(was) = find(&before.layers, text(one, "id").unwrap_or("")) {
+        if let Some(was) = find(&before.layers, one.string("id").unwrap_or("")) {
             if canonical(&was) != canonical(one) {
                 parts.push(format!("changed {}", name(one)));
             }

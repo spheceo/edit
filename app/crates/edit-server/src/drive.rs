@@ -210,7 +210,7 @@ impl Session {
     fn of(value: Option<&Value>) -> Option<Self> {
         let value = value?;
         Some(Self {
-            uri: value.string("uri")?.to_owned(),
+            uri: value.owned_string("uri")?,
             size: value.unsigned("size")?,
             // Bun's fs.statSync.mtimeMs includes fractional milliseconds.
             mtime_ms: value

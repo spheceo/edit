@@ -79,10 +79,7 @@ fn fill_missing(script: &Value, recovered: Vec<Value>) -> Vec<Value> {
     };
     let start = |w: &Value| w["startMs"].as_f64().unwrap_or_default();
     let end = |w: &Value| w["endMs"].as_f64().unwrap_or_default();
-    let normalized: Vec<_> = recovered
-        .iter()
-        .map(|w| normal(store::text(w, "text")))
-        .collect();
+    let normalized: Vec<_> = recovered.iter().map(|w| normal(w.text("text"))).collect();
     let mut used = vec![false; recovered.len()];
     let mut floor = 0;
     let mut first = 0;
@@ -95,8 +92,8 @@ fn fill_missing(script: &Value, recovered: Vec<Value>) -> Vec<Value> {
             first += 1;
         }
         let variants = [
-            tokens(store::text(&script["corrections"], store::text(old, "id"))),
-            tokens(store::text(old, "text")),
+            tokens(script["corrections"].text(old.text("id"))),
+            tokens(old.text("text")),
         ];
         let best = recovered
             .iter()
@@ -189,7 +186,7 @@ pub(super) async fn complete_now(
     dir: &Path,
 ) -> Result<(String, f64), String> {
     let script = store::read(dir).map_err(|error| error.message)?;
-    if store::text(&script, "status") != "ready" {
+    if script.text("status") != "ready" {
         return Err("Finish or retry the import before completing its transcription.".to_owned());
     }
     if store::truthy(script.get("noSpeech")) {
@@ -211,8 +208,8 @@ pub(super) async fn complete_now(
     for index in 0..parts.len().max(1) {
         job.check()?;
         let part = parts.get(index).unwrap_or(&script);
-        let offset = super::tidy::num(part, "startMs");
-        let length = super::tidy::num(part, "durationMs");
+        let offset = part.number_or_zero("startMs");
+        let length = part.number_or_zero("durationMs");
         if length <= 0. {
             return Err("A recording has no length.".into());
         }
@@ -223,9 +220,9 @@ pub(super) async fn complete_now(
         };
         let folder = dir.join("transcript").join(&key);
         let url = if parts.is_empty() {
-            store::text(&script, "sourceUrl")
+            script.text("sourceUrl")
         } else {
-            store::text(part, "url")
+            part.text("url")
         };
         let source = super::sources::video_id(url)
             .map(|id| format!("youtube:{id}"))
@@ -274,7 +271,7 @@ pub(super) async fn complete_now(
                     store::words(&script)
                         .iter()
                         .filter(|word| {
-                            super::tidy::part_at(parts, super::tidy::num(word, "startMs")) == index
+                            super::tidy::part_at(parts, word.number_or_zero("startMs")) == index
                         })
                         .cloned(),
                 );
@@ -334,7 +331,7 @@ pub(super) async fn complete_now(
                 .ok_or("Scribe's transcript couldn't be read.")?
         };
         let mut recovered = words_from(&heard.words, offset, words.len());
-        recovered.retain(|word| super::tidy::num(word, "startMs") < offset + length);
+        recovered.retain(|word| word.number_or_zero("startMs") < offset + length);
         if !parts.is_empty() {
             for word in &mut recovered {
                 if let Some(speaker) = word.string("speaker").map(|s| format!("{}:{s}", index + 1))
@@ -345,7 +342,7 @@ pub(super) async fn complete_now(
         }
         let saved = store::words(&script)
             .iter()
-            .filter(|word| super::tidy::part_at(parts, super::tidy::num(word, "startMs")) == index)
+            .filter(|word| super::tidy::part_at(parts, word.number_or_zero("startMs")) == index)
             .collect::<Vec<_>>();
         let local = json!({"words":saved,"corrections":script.get("corrections")});
         words.extend(crate::blocking(move || fill_missing(&local, recovered)).await?);
@@ -448,7 +445,7 @@ pub(super) async fn speakers_now(
         })
         || store::words(&script)
             .iter()
-            .all(|w| store::text(w, "speaker").is_empty())
+            .all(|w| w.text("speaker").is_empty())
     {
         let result = super::scripting::or_stopped(
             &job,
@@ -465,9 +462,9 @@ pub(super) async fn speakers_now(
         let words: Vec<crate::transcribe::Word> = store::words(&script)
             .iter()
             .map(|word| crate::transcribe::Word {
-                text: store::text(word, "text").to_owned(),
-                start: word.number("startMs").unwrap_or(0.0) / 1000.0,
-                end: word.number("endMs").unwrap_or(0.0) / 1000.0,
+                text: word.text("text").to_owned(),
+                start: word.number_or_zero("startMs") / 1000.0,
+                end: word.number_or_zero("endMs") / 1000.0,
                 speaker: word.owned_string("speaker"),
                 confidence: None,
             })
@@ -618,7 +615,7 @@ mod recovery_tests {
         assert_eq!(filled.len(), 4);
         assert_eq!(filled[0], old["words"][0]);
         assert_eq!(filled[1]["text"], "is");
-        assert!(store::text(&filled[1], "id").starts_with("w-"));
+        assert!(filled[1].text("id").starts_with("w-"));
         assert_eq!(filled[2], old["words"][1]);
         assert_eq!(filled[3], old["words"][2]);
     }

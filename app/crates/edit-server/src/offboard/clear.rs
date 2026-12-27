@@ -283,10 +283,6 @@ fn names(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn str_of<'a>(value: &'a Value, field: &str) -> &'a str {
-    value.text(field)
-}
-
 /// `<file>.<pid>-<n>.tmp`, what a write cut short leaves beside `file`.
 fn is_scrap(name: &str) -> bool {
     name.strip_suffix(".tmp")
@@ -323,14 +319,14 @@ fn uploads(home: &Path) -> Option<Vec<Upload>> {
         None => Vec::new(),
     };
     for row in rows {
-        if str_of(&row, "kind") != "upload" || str_of(&row, "state") == "done" {
+        if row.text("kind") != "upload" || row.text("state") == "done" {
             continue;
         }
         let args = row.value_or_null("args");
         let given = |fields: [&str; 2]| -> Vec<String> {
             fields
                 .iter()
-                .map(|field| str_of(&args, field).to_owned())
+                .map(|field| args.text(field).to_owned())
                 .filter(|text| !text.is_empty())
                 .collect()
         };
@@ -348,7 +344,7 @@ fn uploads(home: &Path) -> Option<Vec<Upload>> {
             continue;
         }
         let journal = read(&folder.join(&name)).ok()?.unwrap_or(Value::Null);
-        let key = str_of(&journal, "key");
+        let key = journal.text("key");
         if key.is_empty() {
             return None;
         }
@@ -387,7 +383,7 @@ fn media_of(path: &Path) -> Option<Vec<Media>> {
                 let cloud = one.get("cloud");
                 let of = |field: &str| text(cloud.and_then(|cloud| cloud.get(field)));
                 Media {
-                    path: str_of(one, "path").to_owned(),
+                    path: one.text("path").to_owned(),
                     original: of("original").filter(|key| crate::cloud::valid_key(key)),
                     proxy: of("proxy").filter(|key| crate::cloud::valid_key(key)),
                     source: of("source").unwrap_or_default(),
@@ -956,7 +952,7 @@ impl Clearing {
             && one.unsigned("ino") == Some(meta.ino())
             && same("mtimeMs", meta.mtime(), meta.mtime_nsec())
             && same("ctimeMs", meta.ctime(), meta.ctime_nsec()))
-        .then(|| str_of(one, "hex").to_lowercase())
+        .then(|| one.text("hex").to_lowercase())
     }
 
     #[cfg(not(unix))]
@@ -1221,11 +1217,7 @@ impl Clearing {
         };
         let trying = ledger.get("attempts").and_then(|all| all.get(id)).is_some();
         let body = dir.join("script.json");
-        if trying
-            || !self.uploads_known
-            || !is_file(&body)
-            || known.number("rev").unwrap_or(0.0) < 1.0
-        {
+        if trying || !self.uploads_known || !is_file(&body) || known.number_or_zero("rev") < 1.0 {
             return false;
         }
         let Ok(bytes) = std::fs::read(&body) else {
@@ -1234,19 +1226,19 @@ impl Clearing {
         let Ok(script) = serde_json::from_slice::<Value>(&bytes) else {
             return false;
         };
-        if hex(&Sha256::digest(&bytes)) != str_of(known, "body")
-            || str_of(&script, "status") == "processing"
+        if hex(&Sha256::digest(&bytes)) != known.text("body")
+            || script.text("status") == "processing"
         {
             return false;
         }
-        let files = script_cloud::local_files(dir, str_of(&script, "originalPath"));
+        let files = script_cloud::local_files(dir, script.text("originalPath"));
         let sent = files.iter().all(|(name, file)| {
             known
                 .get("files")
                 .and_then(|all| all.get(name))
                 .is_some_and(|had| {
                     let number = |field: &str| had.number(field);
-                    let key = str_of(had, "key");
+                    let key = had.text("key");
                     !key.is_empty()
                         && !self.uploading.contains(key)
                         && number("size") == Some(file.size as f64)
@@ -1264,10 +1256,10 @@ impl Clearing {
                     ["landed", "up"]
                         .iter()
                         .all(|field| row.get(field) == Some(&Value::Bool(true)))
-                        && !str_of(row, "key").is_empty()
-                        && !self.uploading.contains(str_of(row, "key"))
+                        && !row.text("key").is_empty()
+                        && !self.uploading.contains(row.text("key"))
                 })
-                .map(|row| str_of(row, "path").to_owned())
+                .map(|row| row.text("path").to_owned())
                 .collect(),
             _ => HashSet::new(),
         };
@@ -1401,21 +1393,21 @@ impl Clearing {
         if let Ok(Some(Value::Object(mut all))) = read(&list) {
             let mut claims: HashMap<String, usize> = HashMap::new();
             for row in all.values().filter_map(Value::as_array).flatten() {
-                *claims.entry(str_of(row, "path").to_owned()).or_default() += 1;
+                *claims.entry(row.text("path").to_owned()).or_default() += 1;
             }
             for (id, rows) in &mut all {
                 let Some(rows) = rows.as_array_mut() else {
                     continue;
                 };
                 if self.kept.contains(id) {
-                    theirs.extend(rows.iter().map(|row| str_of(row, "path").to_owned()));
+                    theirs.extend(rows.iter().map(|row| row.text("path").to_owned()));
                     continue;
                 }
                 rows.retain(|row| self.careful || self.export_stays(row, &claims));
                 if self.careful {
                     for row in rows.iter() {
                         if self.edits_export(row) {
-                            let named = str_of(row, "path");
+                            let named = row.text("path");
                             let at = self
                                 .here(named)
                                 .first()
@@ -1463,7 +1455,7 @@ impl Clearing {
 
     /// Deletes a listed export that's Edit's own; whether its row stays (it couldn't be, or its drive isn't there).
     fn export_stays(&mut self, row: &Value, claims: &HashMap<String, usize>) -> bool {
-        let named = str_of(row, "path");
+        let named = row.text("path");
         let path = Path::new(named);
         if row.get("managed").is_some() && crate::drives::require_blocking(path).is_err() {
             self.waiting = true;

@@ -226,17 +226,13 @@ async fn list(State(app): State<Arc<App>>) -> Response {
                 .into_iter()
                 .filter(|row| can::sees(row, &who))
                 .map(|mut row| {
-                    let id = store::text(&row, "id").to_owned();
+                    let id = row.text("id").to_owned();
                     let building = app.script.jobs.running(&id);
-                    let written = row.number("cutInCount").unwrap_or(0.0) > 0.0
+                    let written = row.number_or_zero("cutInCount") > 0.0
                         || row.get("builtAt").is_some_and(|at| !at.is_null());
                     let failed = row.get("runFailed").is_some_and(|failed| !failed.is_null());
-                    let status = store::writing_status(
-                        store::text(&row, "status"),
-                        written,
-                        building,
-                        failed,
-                    );
+                    let status =
+                        store::writing_status(row.text("status"), written, building, failed);
                     let share = app.script.share_state(&id);
                     let refusal = app.script.sync.refused(&id);
                     let fields = store::object(&mut row);
@@ -327,7 +323,7 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
     let Ok(dir) = store::script_dir(&data, &id) else {
         return refused(not_found("Unknown script."));
     };
-    let has_channel = !store::text(&script, "channel").is_empty();
+    let has_channel = !script.text("channel").is_empty();
     if has_channel
         || store::read_test(&dir).0
         || archive::archived(&data, &id)
@@ -415,7 +411,7 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
             Err(response) => return *response,
         }
     };
-    let now = store::text(&current, "channel");
+    let now = current.text("channel");
     if !now.is_empty() {
         if now != key {
             return conflict("This script already has a channel. Open it again.");
@@ -810,7 +806,7 @@ async fn progress(State(app): State<Arc<App>>) -> Response {
         run(&app, |app, data| {
             Ok(json!(script::imports::progress(app)
                 .into_iter()
-                .filter(|one| app.script.sees(app, data, store::text(one, "id")))
+                .filter(|one| app.script.sees(app, data, one.text("id")))
                 .collect::<Vec<_>>()))
         })
         .await,
@@ -856,7 +852,7 @@ fn titles(app: &App, data: &std::path::Path) -> Vec<String> {
         .list(data)
         .iter()
         .filter(|row| can::sees(row, &who))
-        .map(|row| store::text(row, "title").trim().to_lowercase())
+        .map(|row| row.text("title").trim().to_lowercase())
         .collect()
 }
 

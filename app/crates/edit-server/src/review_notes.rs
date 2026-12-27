@@ -92,7 +92,7 @@ impl<'a> Replies<'a> {
                 result.0.entry(parent).or_default().push(note);
             }
         }
-        let at = |note: &Value| note.number("createdAt").unwrap_or(0.);
+        let at = |note: &Value| note.number_or_zero("createdAt");
         for thread in result.0.values_mut() {
             thread.sort_by(|a, b| at(a).total_cmp(&at(b)));
         }

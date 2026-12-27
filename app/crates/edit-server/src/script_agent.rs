@@ -93,7 +93,7 @@ pub async fn build_route(Target(app, id): Target, bytes: Bytes) -> Response {
         kind: given.owned_string("kind"),
         review: given.get("review") != Some(&json!(false)),
         files: files_of(&given),
-        ..Message::new(store::text(&given, "note"))
+        ..Message::new(given.text("note"))
     };
     // What the channel was taught, read fresh: a channel's script taught nothing and told nothing waits.
     lanes::refresh(&app).await;
@@ -107,7 +107,7 @@ async fn revise_route(Target(app, id): Target, bytes: Bytes) -> Response {
     let asked = Message {
         focus: given.value_or_null("focus"),
         files: files_of(&given),
-        ..Message::new(store::text(&given, "request").trim())
+        ..Message::new(given.text("request").trim())
     };
     answered(start_revise(&app, &id, &asked))
 }
@@ -165,7 +165,7 @@ pub const UNREAD: &str = "This channel's lessons couldn't be read just now. Try 
 /// it waits for the person to say what to write (a note does), and with its lessons unread it waits for them. Reads
 /// what's taught as last read (`lanes::refresh` before it, by the caller).
 pub fn needs_teaching(app: &App, script: &Value, note: &str) -> Option<&'static str> {
-    let channel = store::text(script, "channel");
+    let channel = script.text("channel");
     if channel.is_empty() {
         return None;
     }
@@ -210,7 +210,7 @@ fn clear_waits(app: &App, dir: &Path, script: &Value) {
 
 /// Whether a message to this script may ask to learn a style from what it brings (script/style_learn.rs).
 fn learns(script: &Value, text: &str) -> bool {
-    !store::text(script, "channel").is_empty() && style_learn::may_ask(text)
+    !script.text("channel").is_empty() && style_learn::may_ask(text)
 }
 
 /// Whether a message brings footage to add first (script/links.rs): a link, or an attached file.
@@ -243,11 +243,11 @@ fn build_loaded(
         can::require_kind(&script, kind, &app.store.signed.snapshot())
             .map_err(NotStarted::Refused)?;
     }
-    if store::text(&script, "status") != "ready" {
+    if script.text("status") != "ready" {
         let detail = crate::script::imports::progress(app)
             .into_iter()
-            .find(|one| store::text(one, "id") == id)
-            .map(|one| store::text(&one, "detail").to_owned())
+            .find(|one| one.text("id") == id)
+            .map(|one| one.text("detail").to_owned())
             .filter(|detail| !detail.is_empty());
         return Err(NotStarted::Refused(match detail {
             Some(detail) => format!(
@@ -349,7 +349,7 @@ fn first_build_taken(app: &App, dir: &Path, script: &Value) {
         diag::warn!(
             "script",
             "{}: its build started, but it couldn't be taken off the script: {}",
-            store::text(script, "title"),
+            script.text("title"),
             error.message
         );
     }
@@ -441,9 +441,9 @@ fn clips_hash(script: &Value) -> String {
 fn can_continue(kept: &Value, script: &Value, now: u64) -> bool {
     let at = kept.unsigned("at");
     let revision = kept.unsigned("revision");
-    store::text(kept, "kind") == "revise"
-        && !store::text(kept, "request").trim().is_empty()
-        && store::text(kept, "request").chars().count() <= 8_000
+    kept.text("kind") == "revise"
+        && !kept.text("request").trim().is_empty()
+        && kept.text("request").chars().count() <= 8_000
         && at.is_some_and(|at| at <= now && now - at <= 6 * 3_600_000)
         && kept.unsigned("attempts")
             .is_some_and(|n| n <= 2) // jobs.rs IN_A_ROW
@@ -451,8 +451,8 @@ fn can_continue(kept: &Value, script: &Value, now: u64) -> bool {
         && revision == script.unsigned("revision")
         && kept.string("channel")
             == script.string("channel")
-        && store::text(kept, "clipsHash") == clips_hash(script)
-        && store::text(script, "status") == "ready"
+        && kept.text("clipsHash") == clips_hash(script)
+        && script.text("status") == "ready"
         && !store::truthy(script.get("stoppedAt"))
         && store::written(script)
 }
@@ -465,8 +465,8 @@ fn run_revision(
     script: &Value,
     kept: Value,
 ) -> Result<Value, String> {
-    let title = store::text(script, "title");
-    let request = store::text(&kept, "request").to_owned();
+    let title = script.text("title");
+    let request = kept.text("request").to_owned();
     let resumed = kept.unsigned("attempts").is_some_and(|n| n > 0);
     let revision = Revision {
         request: request.clone(),

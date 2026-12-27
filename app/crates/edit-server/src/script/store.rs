@@ -158,12 +158,12 @@ const UNSTACKED_MS: f64 = 120.0;
 pub fn unstack(script: &mut Value) {
     let starts: Vec<f64> = parts(script)
         .iter()
-        .filter_map(|part| number(part, "startMs"))
+        .filter_map(|part| part.number("startMs"))
         .collect();
     let Some(words) = script.get_mut("words").and_then(Value::as_array_mut) else {
         return;
     };
-    let start = |words: &[Value], at: usize| words.get(at).and_then(|word| number(word, "startMs"));
+    let start = |words: &[Value], at: usize| words.get(at).and_then(|word| word.number("startMs"));
     let mut first = 0;
     while let Some(on) = start(words, first) {
         let mut last = first;
@@ -184,7 +184,7 @@ pub fn unstack(script: &mut Value) {
         let slight = (from..=others).all(|at| {
             words
                 .get(at)
-                .and_then(|word| number(word, "endMs"))
+                .and_then(|word| word.number("endMs"))
                 .is_some_and(|end| end <= on + 1.0)
         });
         let count = others + 1 - from;
@@ -202,7 +202,7 @@ pub fn unstack(script: &mut Value) {
         }
         let begin = on - each * count as f64;
         if let Some(before) = from.checked_sub(1).and_then(|at| words.get_mut(at)) {
-            if number(before, "endMs").is_some_and(|end| end > begin) {
+            if before.number("endMs").is_some_and(|end| end > begin) {
                 object(before).insert("endMs".to_owned(), super::tidy::whole(begin));
             }
         }
@@ -232,7 +232,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 
 /// The links of a joined script's recordings, in play order; `None` when they no longer line up with its parts.
 pub fn part_links(dir: &Path, script: &Value) -> Option<Vec<String>> {
-    let links: Vec<String> = match text(script, "sourceKind") {
+    let links: Vec<String> = match script.text("sourceKind") {
         "compilation" => {
             let videos = read_json(&dir.join("compilation").join("videos.json"))?;
             let skipped = strings(videos.get("skipped"));
@@ -244,7 +244,7 @@ pub fn part_links(dir: &Path, script: &Value) -> Option<Vec<String>> {
                 .filter(|(index, _)| {
                     !skipped.contains(&index.to_string()) && !missing.contains(&index.to_string())
                 })
-                .map(|(_, video)| text(video, "url").to_owned())
+                .map(|(_, video)| video.text("url").to_owned())
                 .collect()
         }
         "drive" => {
@@ -259,7 +259,7 @@ pub fn part_links(dir: &Path, script: &Value) -> Option<Vec<String>> {
                 .array("recordings")?
                 .iter()
                 .filter(|recording| {
-                    let id = text(recording, "id").to_owned();
+                    let id = recording.text("id").to_owned();
                     chosen.as_ref().is_none_or(|chosen| chosen.contains(&id))
                         && !skipped.contains(&id)
                         && !missing.contains(&id)
@@ -267,7 +267,7 @@ pub fn part_links(dir: &Path, script: &Value) -> Option<Vec<String>> {
                 .map(|recording| {
                     format!(
                         "https://drive.google.com/file/d/{}/view",
-                        text(recording, "id")
+                        recording.text("id")
                     )
                 })
                 .collect()
@@ -288,15 +288,6 @@ pub fn object(value: &mut Value) -> &mut Map<String, Value> {
         // Made an object just above.
         _ => unreachable!(),
     }
-}
-
-/// A field's text ("" when it isn't text).
-pub fn text<'a>(value: &'a Value, field: &str) -> &'a str {
-    value.text(field)
-}
-
-fn number(value: &Value, field: &str) -> Option<f64> {
-    value.number(field)
 }
 
 /// Whether a JSON value is "truthy" as JavaScript reads it.
@@ -331,7 +322,7 @@ pub fn is_cut_in(clip: &Value) -> bool {
 pub fn written(script: &Value) -> bool {
     clips(script).iter().any(is_cut_in)
         || script.get("builtAt").is_some_and(|one| !one.is_null())
-        || !import_layout(clips(script), number(script, "durationMs"))
+        || !import_layout(clips(script), script.number("durationMs"))
 }
 
 /// Whether `clips` are only the footage as its import lays it out: no cut-in, and the clips together covering
@@ -348,9 +339,7 @@ pub fn import_layout(clips: &[Value], duration_ms: Option<f64>) -> bool {
     };
     let covered: f64 = clips
         .iter()
-        .map(|clip| {
-            (number(clip, "endMs").unwrap_or(0.0) - number(clip, "startMs").unwrap_or(0.0)).max(0.0)
-        })
+        .map(|clip| (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0))
         .sum();
     covered >= 0.95 * duration
 }
@@ -375,7 +364,7 @@ pub fn writing_status(
 }
 
 pub fn writing_state(script: &Value, building: bool, failed: bool) -> String {
-    writing_status(text(script, "status"), written(script), building, failed)
+    writing_status(script.text("status"), written(script), building, failed)
 }
 
 /// The body as saved: no `proxyPath`, `archive` or `speakerCheck` (they're this Mac's, worked out on reading).
@@ -401,7 +390,7 @@ pub fn run_failed(dir: &Path) -> Option<Value> {
     let last = turns
         .iter()
         .rev()
-        .find(|turn| text(turn, "role") == "editor")?;
+        .find(|turn| turn.text("role") == "editor")?;
     (last.boolean("failed") == Some(true))
         .then(|| json!({"at": last.value_or_null("at"), "error": last.value_or_null("text")}))
 }
@@ -478,8 +467,7 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     if let Some(readiness) = super::ready::of(script) {
         row.insert("readiness".to_owned(), readiness);
     }
-    if text(script, "status") == "error"
-        && text(script, "stuckOn") == crate::config::current_build()
+    if script.text("status") == "error" && script.text("stuckOn") == crate::config::current_build()
     {
         row.insert("retryHelps".to_owned(), json!(false));
     }
@@ -498,7 +486,7 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
         row.insert("docExportedAt".to_owned(), at.clone());
     }
     let behind = export.is_some_and(|one| {
-        number(one, "revision").unwrap_or(f64::NAN) < number(script, "revision").unwrap_or(f64::NAN)
+        one.number("revision").unwrap_or(f64::NAN) < script.number("revision").unwrap_or(f64::NAN)
     });
     row.insert("docBehind".to_owned(), json!(behind));
     row.insert(
@@ -758,7 +746,7 @@ impl Lists {
             self.save_index(data, &names);
         }
         rows.sort_by(|a, b| {
-            let at = |row: &Value| number(row, "updatedAt").unwrap_or(0.0);
+            let at = |row: &Value| row.number_or_zero("updatedAt");
             at(b).total_cmp(&at(a))
         });
         rows
@@ -789,7 +777,7 @@ pub fn originals(data: &Path) -> HashSet<String> {
     ids(data)
         .iter()
         .filter_map(|id| read(&scripts_root(data).join(id)).ok())
-        .map(|script| text(&script, "originalPath").to_owned())
+        .map(|script| script.text("originalPath").to_owned())
         .filter(|path| !path.is_empty())
         .collect()
 }

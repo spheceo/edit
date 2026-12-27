@@ -343,7 +343,7 @@ pub fn place_sound(
 }
 
 pub async fn add_from_library(call: ToolCall) -> Answer {
-    let Some(sound_id) = call.string("id").map(str::to_owned) else {
+    let Some(sound_id) = call.owned_string("id") else {
         return Err("id is required".into());
     };
     let project = live(&call.app, &call.project)?.project;
@@ -354,7 +354,7 @@ pub async fn add_from_library(call: ToolCall) -> Answer {
             .await?;
     let seconds = call.number("seconds").filter(|seconds| *seconds > 0.0);
     let lead = call.number("lead").filter(|lead| *lead >= 0.0);
-    let fade_out = call.number("fade_out").unwrap_or(0.0).max(0.0);
+    let fade_out = call.number_or_zero("fade_out").max(0.0);
     let loudness = call.number("loudness");
     let under = call.number("under_speech");
     let (gain, level) = if loudness.is_some() || under.is_some() {
@@ -374,7 +374,7 @@ pub async fn add_from_library(call: ToolCall) -> Answer {
         Ok((db,format!("{prefix}; it measures {measured:.1} LUFS, so volume {db:+.1} dB puts it at {:.1} LUFS",measured+db)))
       }).await?
     } else {
-        (call.number("volume_db").unwrap_or(0.), String::new())
+        (call.number_or_zero("volume_db"), String::new())
     };
     #[allow(clippy::cast_possible_truncation)]
     let placing = Placing {
@@ -446,7 +446,7 @@ pub(super) fn sound_path(app: &App, file: &str) -> Result<PathBuf, String> {
 }
 
 pub async fn add_sound_effect(call: ToolCall) -> Answer {
-    let Some(name) = call.string("sound").map(str::to_owned) else {
+    let Some(name) = call.owned_string("sound") else {
         return Err("sound is required".into());
     };
     let Some((_, file, hit)) = SOUNDS.iter().find(|(own, _, _)| *own == name).copied() else {
@@ -463,7 +463,7 @@ pub async fn add_sound_effect(call: ToolCall) -> Answer {
     let project = live(&call.app, &call.project)?.project;
     let times = sound_times(&project, &call.args)?;
     #[allow(clippy::cast_possible_truncation)]
-    let volume_db = call.number("volume_db").unwrap_or(0.0) as f32;
+    let volume_db = call.number_or_zero("volume_db") as f32;
     let tool = call.clone();
     let media_id = blocking(move || {
         let path = sound_path(&tool.app, file)?;
@@ -606,7 +606,7 @@ pub async fn voice_polish(call: ToolCall) -> Answer {
 pub async fn measure_audio(call: ToolCall) -> Answer {
     let project = live(&call.app, &call.project)?.project;
     let fps = project.fps();
-    let start = round(call.number("start").unwrap_or(0.0) * fps);
+    let start = round(call.number_or_zero("start") * fps);
     let end = call
         .number("end")
         .map_or_else(|| project.duration(), |end| round(end * fps));
@@ -733,7 +733,7 @@ pub async fn measure_audio(call: ToolCall) -> Answer {
 
 pub async fn media_masks(call: ToolCall) -> Answer {
     let project = live(&call.app, &call.project)?.project;
-    let Some(id) = call.string("media_id").map(str::to_owned) else {
+    let Some(id) = call.owned_string("media_id") else {
         return Err("media_id is required".into());
     };
     let Some(media) = project.media(&id) else {

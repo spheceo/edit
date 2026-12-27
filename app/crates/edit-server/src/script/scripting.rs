@@ -68,7 +68,7 @@ impl Message {
 
 /// The script's footage here: its original, else its preview.
 pub fn footage_path(dir: &Path, script: &Value) -> PathBuf {
-    let original = PathBuf::from(store::text(script, "originalPath"));
+    let original = PathBuf::from(script.text("originalPath"));
     if original.is_file() {
         original
     } else {
@@ -79,7 +79,7 @@ pub fn footage_path(dir: &Path, script: &Value) -> PathBuf {
 /// The footage's 20 ms peaks, kept beside the script once read; none when there's no footage here to read.
 pub async fn peaks_of(dir: &Path, script: &Value, job: &Job) -> Result<Vec<f32>, String> {
     // Kept from before footage was added (or another was put in its place), they're read again.
-    let duration = script.number("durationMs").unwrap_or(0.0);
+    let duration = script.number_or_zero("durationMs");
     let covers = |kept: &Vec<f32>| {
         #[allow(clippy::cast_precision_loss)]
         let length = kept.len() as f64 * tidy::PEAK_MS;
@@ -107,7 +107,7 @@ async fn stamps_of(app: &App, data: &Path, dir: &Path, script: &Value) -> Vec<Va
     if footage.is_file() {
         return stamp::stamps_of(script, &footage).await;
     }
-    match super::cloud::preview_url(app, data, store::text(script, "id")).await {
+    match super::cloud::preview_url(app, data, script.text("id")).await {
         Some(url) => stamp::stamps_of(script, Path::new(&url)).await,
         None => Vec::new(),
     }
@@ -179,21 +179,21 @@ fn save(
 /// A build note that names one of the channel's script styles ("…in the Dr Insanity style") writes the script in it from
 /// now on.
 fn style_named(app: &App, dir: &Path, script: Value, note: &str) -> Result<Value, String> {
-    let channel = store::text(&script, "channel");
+    let channel = script.text("channel");
     if channel.is_empty() || note.trim().is_empty() {
         return Ok(script);
     }
     let Some(named) = styles::named_in(&lanes::lessons_of(app, channel, "script"), note) else {
         return Ok(script);
     };
-    if named.name == store::text(&script, "style") {
+    if named.name == script.text("style") {
         return Ok(script);
     }
     diag::info!(
         "script",
         "{} style asked for in the note: {} is written in it",
         named.title,
-        store::text(&script, "title")
+        script.text("title")
     );
     app.script
         .update(
@@ -244,7 +244,7 @@ async fn bring_asked(
     note: &str,
     job: &Job,
 ) -> Result<Brought, String> {
-    let channel = store::text(script, "channel");
+    let channel = script.text("channel");
     if channel.is_empty() || note.trim().is_empty() {
         return Ok(Brought::default());
     }
@@ -257,7 +257,7 @@ async fn bring_asked(
     } else {
         format!("{title}'s")
     };
-    let script_title = store::text(script, "title");
+    let script_title = script.text("title");
     job.stage(&format!("Bringing in {theirs} script style"));
     let args = json!({ "channel": channels::key_of(&from), "bring": "all" });
     let outcome = lanes::other_channels(app, channel, "script", &args).await;
@@ -335,7 +335,7 @@ async fn named_voices(app: &App, dir: &Path, script: Value, job: &Job) -> Result
             diag::warn!(
                 "script",
                 "{}: the speakers weren't named: {error}",
-                store::text(&script, "title")
+                script.text("title")
             );
             Ok(script)
         }
@@ -351,7 +351,7 @@ async fn evidence_of(
     note: &str,
     job: &Job,
 ) -> Result<Value, String> {
-    let (id, title) = (store::text(script, "id"), store::text(script, "title"));
+    let (id, title) = (script.text("id"), script.text("title"));
     or_stopped(job, super::casefiles::read(app, dir, script, &job.flag())).await?;
     let found = match research::kept_for_build(dir) {
         Some(found) => research::with_documents(dir, found),
@@ -393,10 +393,7 @@ async fn build_once(
     let brought = bring_asked(app, &read(dir)?, note, job).await?;
     let mut script = style_named(app, dir, read(dir)?, note)?;
     let kind = asked.kind.as_deref().unwrap_or_default();
-    if !kind.is_empty()
-        && kind != store::text(&script, "kind")
-        && !super::can::is_channel_script(&script)
-    {
+    if !kind.is_empty() && kind != script.text("kind") && !super::can::is_channel_script(&script) {
         script = app
             .script
             .update(
@@ -441,7 +438,7 @@ async fn build_once(
         .map_err(|error| failed(job, dir, error, None))?;
     job.check()?;
     let now = read(dir)?;
-    let duration = now.number("durationMs").unwrap_or(0.0);
+    let duration = now.number_or_zero("durationMs");
     let clips = edits::check_clips(built.clips, duration)
         .map_err(|error| failed(job, dir, error.message, Some(built.cost)))?;
     job.stage("Saving");
@@ -596,12 +593,12 @@ async fn final_read(
     job.check()?;
     job.stage("Reading it with fresh eyes");
     let built = read(dir)?;
-    let taught = !store::text(&built, "channel").is_empty();
+    let taught = !built.text("channel").is_empty();
     if resumed && store::written(&built) {
         chat::asked(dir, chat::FRESH_EYES, true, &[]);
     }
     let mut fresh = Revision {
-        request: fresh_eyes_request(store::text(&built, "kind") == "courtroom", taught),
+        request: fresh_eyes_request(built.text("kind") == "courtroom", taught),
         focus: Value::Null,
         said: (!resumed).then(|| chat::FRESH_EYES.to_owned()),
         own: true,
@@ -612,7 +609,7 @@ async fn final_read(
         diag::warn!(
             "script",
             "{}: the fresh read didn't finish, so it's read once more: {error}",
-            store::text(&built, "title")
+            built.text("title")
         );
         job.stage("Reading it with fresh eyes again");
         fresh.said = None;
@@ -628,7 +625,7 @@ async fn final_read(
             diag::warn!(
                 "script",
                 "{}: the fresh read didn't finish: {error}",
-                store::text(&built, "title")
+                built.text("title")
             );
             settle(app, job, id, dir, report, cost, Some(error)).await
         }
@@ -651,11 +648,11 @@ async fn settle(
     if !store::written(&built) {
         return Ok((report, cost));
     }
-    let title = store::text(&built, "title").to_owned();
+    let title = built.text("title").to_owned();
     let of = |script: &Value, kind: &str| {
         ready::standing(script)
             .iter()
-            .any(|one| store::text(one, "type") == kind)
+            .any(|one| one.text("type") == kind)
     };
     super::recovery::checkpoint(job, &read(dir)?, None);
     if of(&read(dir)?, "missing_transcript") {
@@ -669,7 +666,7 @@ async fn settle(
     let left: Vec<String> = ready::gaps(&read(dir)?)
         .iter()
         .filter(|gap| ready::fillable(gap))
-        .map(|gap| format!("- {}", store::text(gap, "reason")))
+        .map(|gap| format!("- {}", gap.text("reason")))
         .collect();
     if !left.is_empty() {
         job.stage("Writing in what was left out");
@@ -708,7 +705,7 @@ async fn settle(
         .map_err(|error| error.message)?;
     let open: Vec<String> = ready::standing(&script)
         .iter()
-        .map(|one| store::text(one, "reason").to_owned())
+        .map(|one| one.text("reason").to_owned())
         .collect();
     if !open.is_empty() {
         let said = format!("Not ready to edit yet: {}", open.join(" "));
@@ -766,7 +763,7 @@ pub(crate) async fn revise(
     let held: Vec<String> = session
         .unsettled()
         .iter()
-        .map(|note| store::text(note, "id").to_owned())
+        .map(|note| note.text("id").to_owned())
         .collect();
     if !held.is_empty() {
         if let Err(error) = reviews::release(app, &held).await {
@@ -823,7 +820,7 @@ async fn turn(
     if now.get("revision") != script.get("revision") {
         return Err(failed(job, dir, CHANGED.to_owned(), Some(cost)));
     }
-    let duration = now.number("durationMs").unwrap_or(0.0);
+    let duration = now.number_or_zero("durationMs");
     let clips = edits::check_clips(done.clips, duration).map_err(|error| {
         let said = format!(
             "Claude's edits left the timeline unusable ({}), so nothing was applied. Ask again.",
@@ -867,7 +864,7 @@ async fn turn(
     };
     let answer = format!("{}{noted}{open}", done.answer);
     if store::truthy(after.get("rough")) || store::truthy(after.get("captions")) {
-        super::exact::after_revision(app, store::text(&after, "id"), dir);
+        super::exact::after_revision(app, after.text("id"), dir);
     }
     job.say(dir, &answer, Some(cost), false);
     // Pending wording proposals with the command that accepts them, in the job's report only, which the CLI prints.
@@ -877,7 +874,7 @@ async fn turn(
             "\n\n{many} wording change{} pending as proposal{} (not applied yet): run `edit script proposals {} accept` (or accept them in Edit).",
             if many == 1 { " is" } else { "s are" },
             if many == 1 { "" } else { "s" },
-            crate::routes::short_id(store::text(script, "id"))
+            crate::routes::short_id(script.text("id"))
         ),
     };
     Ok((format!("{answer}{pending}"), cost))
@@ -930,7 +927,7 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
         return false;
     };
     if script.get("clips") != saved.get("clips")
-        || store::text(&script, "status") != "ready"
+        || script.text("status") != "ready"
         || store::truthy(script.get("stoppedAt"))
     {
         return false;
@@ -950,7 +947,7 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
     let started = app.script.jobs.start(
         data,
         id,
-        store::text(&script, "title"),
+        script.text("title"),
         work,
         move |job| async move {
             job.stage("Continuing the interrupted build");

@@ -101,7 +101,7 @@ pub async fn send_ready(app: &Arc<App>) {
     let mut order: Vec<(String, String, u64)> = waiting
         .into_iter()
         .filter_map(|(project, given)| {
-            let text = given.string("text")?.to_owned();
+            let text = given.owned_string("text")?;
             Some((project, text, given.unsigned("at").unwrap_or(0)))
         })
         .collect();

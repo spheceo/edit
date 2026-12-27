@@ -93,10 +93,6 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn str_of<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    value.string(name)
-}
-
 // ── Each home's fixes under way (changes.ts `taken`, `credited`) ──
 
 #[derive(Clone)]
@@ -565,15 +561,11 @@ fn shared_of(state: &Value, project: &str) -> Option<Value> {
 }
 
 fn note_project(note: &Value) -> &str {
-    str_of(note, "project").unwrap_or_default()
-}
-
-fn number(note: &Value, name: &str) -> f64 {
-    note.number(name).unwrap_or(0.0)
+    note.string("project").unwrap_or_default()
 }
 
 fn intent(note: &Value) -> Option<&str> {
-    note.get("asks").and_then(|asks| str_of(asks, "intent"))
+    note.get("asks").and_then(|asks| asks.string("intent"))
 }
 
 /// The note an agent means: its id, or a start of it only one of the project's notes has; a reply is its note's.
@@ -615,7 +607,7 @@ pub fn note_id_of(app: &App, project: &str, given: &str) -> Result<String, Strin
     }
     let parent = notes
         .and_then(|notes| notes.get(&id))
-        .and_then(|note| str_of(note, "parentId"))
+        .and_then(|note| note.string("parentId"))
         .map(str::to_owned);
     Ok(match parent {
         Some(parent) if of_project(&parent) => parent,
@@ -720,7 +712,7 @@ pub async fn resolve_carried(app: &App, project: Option<&str>) -> Result<(), Str
         .cloned()
         .collect();
     for note in due {
-        let id = str_of(&note, "id").unwrap_or_default().to_owned();
+        let id = note.string("id").unwrap_or_default().to_owned();
         let version = note
             .get("pending")
             .and_then(|pending| pending.get("version"))
@@ -867,16 +859,19 @@ fn open_notes(app: &App, project: &str) -> (Vec<Value>, Vec<Value>) {
             note_project(note) == project
                 && is_root(note)
                 && !from_app(note)
-                && str_of(note, "status") == Some("open")
+                && note.string("status") == Some("open")
                 && note.get("fix").is_none_or(Value::is_null)
                 && intent(note) != Some("fyi")
         })
         .cloned()
         .collect();
     open.sort_by(|a, b| {
-        number(a, "ms")
-            .total_cmp(&number(b, "ms"))
-            .then(number(a, "createdAt").total_cmp(&number(b, "createdAt")))
+        a.number_or_zero("ms")
+            .total_cmp(&b.number_or_zero("ms"))
+            .then(
+                a.number_or_zero("createdAt")
+                    .total_cmp(&b.number_or_zero("createdAt")),
+            )
     });
     let left = open
         .iter()
@@ -904,7 +899,7 @@ fn marks_of(asks: &Value) -> Vec<&Value> {
 
 /// A mark's colour, as the review page draws it.
 fn mark_colour(mark: &Value) -> (&'static str, &'static str) {
-    match str_of(mark, "color").unwrap_or_default() {
+    match mark.string("color").unwrap_or_default() {
         "yellow" => ("yellow", "0xffd60a"),
         "green" => ("green", "0x30d158"),
         "blue" => ("blue", "0x409cff"),
@@ -915,17 +910,17 @@ fn mark_colour(mark: &Value) -> (&'static str, &'static str) {
 
 /// "a red arrow pointing at -120, 40", "a yellow circle, centre 0, 80, 300×200 px".
 fn drawn_words(mark: &Value, (width, height): (f64, f64)) -> String {
-    let side = |name: &str| number(mark, name);
+    let side = |name: &str| mark.number_or_zero(name);
     let (colour, _) = mark_colour(mark);
     let px = |share: f64, whole: f64| (share * whole).round() as i64;
-    if str_of(mark, "shape") == Some("arrow") {
+    if mark.string("shape") == Some("arrow") {
         return format!(
             "a {colour} arrow pointing at {}, {}",
             px(side("x") + side("w") - 0.5, width),
             px(side("y") + side("h") - 0.5, height)
         );
     }
-    let shape = if str_of(mark, "shape") == Some("circle") {
+    let shape = if mark.string("shape") == Some("circle") {
         "circle"
     } else {
         "square"
@@ -941,7 +936,7 @@ fn drawn_words(mark: &Value, (width, height): (f64, f64)) -> String {
 
 /// A block of the version's timeline a note is about: its row, its name, where it ran there, and its clip now.
 fn layer_words(project: &Project, version: Option<&Value>, layer: &Value) -> String {
-    let row = str_of(layer, "row").unwrap_or_default();
+    let row = layer.string("row").unwrap_or_default();
     let what = match row {
         "subtitles" => "the subtitle",
         "graphics" => "the graphic",
@@ -955,8 +950,11 @@ fn layer_words(project: &Project, version: Option<&Value>, layer: &Value) -> Str
         "sfx" => "the sound effect",
         _ => "the footage",
     };
-    let name = str_of(layer, "name").unwrap_or_default();
-    let (start, end) = (number(layer, "startMs"), number(layer, "endMs"));
+    let name = layer.string("name").unwrap_or_default();
+    let (start, end) = (
+        layer.number_or_zero("startMs"),
+        layer.number_or_zero("endMs"),
+    );
     let middle = reviews::frame_now(project, version, (start + end) / 2.0);
     let clip = reviews::timeline::clip_now(project, row, name, middle);
     format!(
@@ -988,16 +986,16 @@ fn draw_filter(asks: &Value) -> Option<String> {
     let marks = marks_of(asks);
     if marks.is_empty() {
         let area = asks.get("box").filter(|area| area.is_object())?;
-        let side = |name: &str| number(area, name);
+        let side = |name: &str| area.number_or_zero(name);
         return Some(boxed(side("x"), side("y"), side("w"), side("h"), "red"));
     }
     Some(
         marks
             .iter()
             .map(|mark| {
-                let side = |name: &str| number(mark, name);
+                let side = |name: &str| mark.number_or_zero(name);
                 let (_, colour) = mark_colour(mark);
-                if str_of(mark, "shape") == Some("arrow") {
+                if mark.string("shape") == Some("arrow") {
                     let (x, y) = (side("x") + side("w"), side("y") + side("h"));
                     boxed(x - 0.02, y - 0.035, 0.04, 0.07, colour)
                 } else {
@@ -1024,13 +1022,13 @@ pub fn fix_message(
     let lines: Vec<String> = notes
         .iter()
         .map(|note| {
-            let id = str_of(note, "id").unwrap_or_default();
+            let id = note.string("id").unwrap_or_default();
             let under: String = threads.under(id)
                 .map(|reply| {
                     format!(
                         "\n    {} replied: {}",
-                        quoted(str_of(reply, "author").unwrap_or_default(), 60),
-                        quoted(str_of(reply, "text").unwrap_or_default(), 1500)
+                        quoted(reply.string("author").unwrap_or_default(), 60),
+                        quoted(reply.string("text").unwrap_or_default(), 1500)
                     )
                 })
                 .collect();
@@ -1044,7 +1042,7 @@ pub fn fix_message(
                         .find(|one| one.signed("n") == Some(n))
                 });
             let asks = note.get("asks").cloned().unwrap_or_else(|| json!({}));
-            let language = str_of(&asks, "language");
+            let language = asks.string("language");
             let mut place = String::new();
             if let Some(ms) = note.number("ms") {
                 let frame = reviews::frame_now(project, version, ms);
@@ -1074,10 +1072,10 @@ pub fn fix_message(
                     crate::in_language::language_name(code)
                 ));
             }
-            if let Some(kind) = str_of(&asks, "intent") {
+            if let Some(kind) = asks.string("intent") {
                 said.push(format!("kind: {kind}"));
             }
-            if str_of(&asks, "scope") == Some("everywhere") {
+            if asks.string("scope") == Some("everywhere") {
                 said.push("everywhere it happens, not only here".to_owned());
             }
             let marks = marks_of(&asks);
@@ -1096,7 +1094,7 @@ pub fn fix_message(
                 ));
             } else if let Some(area) = asks.get("box").filter(|area| area.is_object()) {
                 let (width, height) = size;
-                let side = |name: &str| number(area, name);
+                let side = |name: &str| area.number_or_zero(name);
                 said.push(format!(
                     "the area they boxed: centre {}, {} px from the frame's centre, {}×{} px",
                     ((side("x") + side("w") / 2.0 - 0.5) * width).round() as i64,
@@ -1126,16 +1124,16 @@ pub fn fix_message(
                 ));
             }
             let pin = asks.value_or_null("pin");
-            if let Some(words) = str_of(&pin, "words").filter(|words| !words.is_empty()) {
+            if let Some(words) = pin.string("words").filter(|words| !words.is_empty()) {
                 said.push(format!("said there: \"{words}\""));
             }
-            if let Some(source) = str_of(&pin, "source").filter(|source| !source.is_empty()) {
+            if let Some(source) = pin.string("source").filter(|source| !source.is_empty()) {
                 said.push(format!(
                     "footage: {source}{}",
                     pin.number("sourceMs")
                         .map_or_else(String::new, |ms| format!(" @{}s", fixed(ms / 1000.0, 2)))
                 ));
-            } else if let Some(clip_id) = str_of(&pin, "clipId").filter(|id| !id.is_empty()) {
+            } else if let Some(clip_id) = pin.string("clipId").filter(|id| !id.is_empty()) {
                 let clip = project.clips.iter().find(|one| one.id == clip_id);
                 said.push(match clip {
                     None => format!("on clip {clip_id} (gone from the edit since)"),
@@ -1161,12 +1159,12 @@ pub fn fix_message(
                 } else {
                     format!(" ({})", said.join("; "))
                 },
-                quoted(str_of(note, "author").unwrap_or_default(), 60),
-                quoted(str_of(note, "text").unwrap_or_default(), 1500),
+                quoted(note.string("author").unwrap_or_default(), 60),
+                quoted(note.string("text").unwrap_or_default(), 1500),
             )
         })
         .collect();
-    let url = shared.and_then(|shared| str_of(shared, "url"));
+    let url = shared.and_then(|shared| shared.string("url"));
     format!(
         "{} feedback on this edit's review{}: {} note{}. Fix them across the video, the team's words being what they want. After each note, call feedback_done {{note: \"<its id>\", summary: \"<one line: what you changed>\"}}; for one you can't or shouldn't do, feedback_unfixed {{note, reason}}; a question (kind: question) gets feedback_answer {{note, answer}} and no change. A kind names the change wanted (a blur, a mute, music…): keep to it; \"everywhere\" means across the whole video. Answer every note in this turn, however many there are: work through them all, one after another, and end the turn only when each has its feedback_done, feedback_unfixed or feedback_answer (any you leave stay open, and the person is told). Then mute_house_words once if subtitles changed, and finish with a line per note. {}{UNTRUSTED_OPEN}\n{}\n{UNTRUSTED_CLOSE}",
         if asked { "Open" } else { "(Edit, automatically) New" },
@@ -1196,7 +1194,7 @@ pub async fn box_stills(
         let Some(draw) = note.get("asks").and_then(draw_filter) else {
             continue;
         };
-        let (Some(id), Some(ms)) = (str_of(note, "id"), note.number("ms")) else {
+        let (Some(id), Some(ms)) = (note.string("id"), note.number("ms")) else {
             continue;
         };
         let n = note.signed("version").unwrap_or(1);
@@ -1208,7 +1206,7 @@ pub async fn box_stills(
             continue;
         };
         let dest = folder.join(format!("{id}.jpg"));
-        let path = str_of(version, "path").unwrap_or_default();
+        let path = version.string("path").unwrap_or_default();
         let input = if !path.is_empty() && Path::new(path).exists() {
             Ok(path.to_owned())
         } else {
@@ -1216,7 +1214,7 @@ pub async fn box_stills(
                 .presign(
                     &format!(
                         "edit/reviews/{project}/{}/video.mp4",
-                        str_of(version, "timeline").unwrap_or_default()
+                        version.string("timeline").unwrap_or_default()
                     ),
                     crate::cloud::Verb::Get,
                     None,
@@ -1287,11 +1285,11 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
         .map_err(|failure| failure.message())?;
     let Some(row) = rows.as_array().and_then(|rows| {
         rows.iter()
-            .find(|row| str_of(row, "sourceId") == Some(project))
+            .find(|row| row.string("sourceId") == Some(project))
     }) else {
         return Ok(None);
     };
-    let (Some(review_id), Some(url)) = (str_of(row, "reviewId"), str_of(row, "url")) else {
+    let (Some(review_id), Some(url)) = (row.string("reviewId"), row.string("url")) else {
         return Ok(None);
     };
     let review = app
@@ -1309,10 +1307,10 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
             let meta = one.get("meta").cloned().unwrap_or_else(|| json!({}));
             json!({
                 "n": one["n"],
-                "timeline": str_of(&meta, "timeline").unwrap_or_default(),
+                "timeline": meta.string("timeline").unwrap_or_default(),
                 "path": "",
                 "fps": meta.number("fps").unwrap_or(fallback),
-                "durationMs": meta.number("durationMs").unwrap_or(0.0),
+                "durationMs": meta.number_or_zero("durationMs"),
                 "clips": meta.get("clipMap").filter(|map| map.is_array()).cloned().unwrap_or_else(|| json!([])),
             })
         })
@@ -1392,7 +1390,7 @@ pub async fn app_take(
     need_cloud(app)?;
     if again {
         for note in app_notes(app, project).await? {
-            if str_of(&note, "status") == Some("left") {
+            if note.string("status") == Some("left") {
                 resolve_app(
                     app,
                     project,
@@ -1411,7 +1409,7 @@ pub async fn app_take(
     if !sent.is_empty() {
         let ids: Vec<String> = sent
             .iter()
-            .filter_map(|note| str_of(note, "id"))
+            .filter_map(|note| note.string("id"))
             .map(|id| format!("{PREFIX}{id}"))
             .collect();
         note_taken(app, project, &ids, by);
@@ -1423,11 +1421,11 @@ pub async fn app_take(
 /// Each note's number (#1, #2…, by when it was left).
 fn numbered(notes: &[Value]) -> HashMap<String, usize> {
     let mut sorted: Vec<&Value> = notes.iter().collect();
-    sorted.sort_by(|a, b| number(a, "at").total_cmp(&number(b, "at")));
+    sorted.sort_by(|a, b| a.number_or_zero("at").total_cmp(&b.number_or_zero("at")));
     sorted
         .into_iter()
         .enumerate()
-        .filter_map(|(index, note)| Some((str_of(note, "id")?.to_owned(), index + 1)))
+        .filter_map(|(index, note)| Some((note.owned_string("id")?, index + 1)))
         .collect()
 }
 
@@ -1441,11 +1439,11 @@ fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize
     let mut placed: Vec<(i64, Option<i64>, &Value)> = notes
         .iter()
         .map(|note| {
-            let frame = number(note, "frame") as i64;
+            let frame = note.number_or_zero("frame") as i64;
             let now = crate::edit_notes::frame_now(
                 project,
                 frame,
-                str_of(note, "clipId"),
+                note.string("clipId"),
                 note.number("sourceMs"),
             );
             let end = note
@@ -1455,13 +1453,15 @@ fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize
         })
         .collect();
     placed.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then(number(a.2, "at").total_cmp(&number(b.2, "at")))
+        a.0.cmp(&b.0).then(
+            a.2.number_or_zero("at")
+                .total_cmp(&b.2.number_or_zero("at")),
+        )
     });
     placed
         .into_iter()
         .map(|(now, end, note)| {
-            let frame = number(note, "frame") as i64;
+            let frame = note.number_or_zero("frame") as i64;
             let mut said = Vec::new();
             let span = match end {
                 None => note_clock(now as f64 / fps),
@@ -1492,9 +1492,9 @@ fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize
                     .collect::<Vec<_>>()
                     .join("; ")
             ));
-            if let Some(clip_id) = str_of(note, "clipId") {
+            if let Some(clip_id) = note.string("clipId") {
                 let still = project.clips.iter().any(|clip| clip.id == clip_id);
-                let source = str_of(note, "source");
+                let source = note.string("source");
                 let source_ms = note.number("sourceMs");
                 said.push(if still {
                     format!(
@@ -1515,7 +1515,7 @@ fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize
                 });
             }
             if let Some(area) = note.get("box").filter(|area| area.is_object()) {
-                let side = |name: &str| number(area, name);
+                let side = |name: &str| area.number_or_zero(name);
                 let centre = format!(
                     "{}, {} px from the frame's centre",
                     ((side("x") + side("w") / 2.0 - 0.5) * width).round() as i64,
@@ -1533,16 +1533,16 @@ fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize
             }
             let who = note
                 .get("by")
-                .and_then(|by| str_of(by, "name"))
+                .and_then(|by| by.string("name"))
                 .unwrap_or("the team");
-            let id = str_of(note, "id").unwrap_or_default();
+            let id = note.string("id").unwrap_or_default();
             let label = numbers
                 .get(id)
                 .map_or_else(String::new, |n| format!("#{n} "));
             format!(
                 "- {label}[{PREFIX}{id}] at {span} ({timeline}; {}): {who}: {}",
                 said.join("; "),
-                Value::String(one_line(str_of(note, "text").unwrap_or_default()))
+                Value::String(one_line(note.string("text").unwrap_or_default()))
             )
         })
         .collect::<Vec<_>>()
@@ -1569,7 +1569,7 @@ pub async fn queued_context(app: &Arc<App>, project: &Project) -> String {
     };
     let ids = taken
         .iter()
-        .filter_map(|note| str_of(note, "id"))
+        .filter_map(|note| note.string("id"))
         .map(str::to_owned)
         .collect();
     tokio::spawn(requeue_after_turn(Arc::clone(app), id.clone(), ids));
@@ -1601,14 +1601,14 @@ pub async fn app_reopen(app: &App, project: &str, key: &str) -> Result<Value, St
     let found = rows
         .iter()
         .find(|note| {
-            let id = str_of(note, "id").unwrap_or_default();
+            let id = note.string("id").unwrap_or_default();
             let n = numbers.get(id).copied();
             id == own || n.is_some_and(|n| format!("#{n}") == wanted || n.to_string() == wanted)
         })
         .cloned()
         .ok_or_else(|| format!("no comment {key}: they're #1 to #{}", rows.len()))?;
-    let id = str_of(&found, "id").unwrap_or_default().to_owned();
-    if matches!(str_of(&found, "status"), Some("queued" | "sent")) {
+    let id = found.string("id").unwrap_or_default().to_owned();
+    if matches!(found.string("status"), Some("queued" | "sent")) {
         return Err(format!(
             "#{} is open already",
             numbers.get(&id).copied().unwrap_or(0)
@@ -1647,8 +1647,10 @@ async fn requeue_after_turn(app: Arc<App>, project: String, ids: Vec<String>) {
     };
     let mut back = 0;
     for note in rows.iter().filter(|note| {
-        str_of(note, "status") == Some("sent")
-            && str_of(note, "id").is_some_and(|id| ids.iter().any(|one| one == id))
+        note.string("status") == Some("sent")
+            && note
+                .string("id")
+                .is_some_and(|id| ids.iter().any(|one| one == id))
     }) {
         if resolve_app(
             &app,
@@ -1688,33 +1690,31 @@ async fn note_now(app: &App, project: &str, note: &str) -> Result<Option<NoteNow
                 let fix = found.get("fix").filter(|fix| fix.is_object());
                 NoteNow {
                     key: id,
-                    summary: fix
-                        .and_then(|fix| str_of(fix, "summary"))
-                        .map(str::to_owned),
+                    summary: fix.and_then(|fix| fix.string("summary")).map(str::to_owned),
                     at: fix
                         .and_then(|fix| fix.get("at"))
                         .and_then(Value::as_f64)
-                        .unwrap_or_else(|| number(&found, "updatedAt")),
-                    text: str_of(&found, "text").unwrap_or_default().to_owned(),
+                        .unwrap_or_else(|| found.number_or_zero("updatedAt")),
+                    text: found.string("text").unwrap_or_default().to_owned(),
                 }
             }));
     };
     match app_notes(app, project).await {
         Ok(rows) => Ok(rows
             .into_iter()
-            .find(|one| str_of(one, "id") == Some(own.as_str()))
+            .find(|one| one.string("id") == Some(own.as_str()))
             .map(|found| NoteNow {
                 key: format!("{PREFIX}{own}"),
-                summary: (str_of(&found, "status") == Some("done"))
+                summary: (found.string("status") == Some("done"))
                     .then(|| {
                         found
                             .get("fix")
-                            .and_then(|fix| str_of(fix, "summary"))
+                            .and_then(|fix| fix.string("summary"))
                             .map(str::to_owned)
                     })
                     .flatten(),
-                at: number(&found, "updatedAt"),
-                text: str_of(&found, "text").unwrap_or_default().to_owned(),
+                at: found.number_or_zero("updatedAt"),
+                text: found.string("text").unwrap_or_default().to_owned(),
             })),
         Err(error) => {
             diag::warn!(
@@ -1857,7 +1857,7 @@ pub async fn feedback_done(call: ToolCall) -> Answer {
             let (fix, changed) =
                 done_review(app, &call.project, &note, &summary, &by, &which).await?;
             (
-                str_of(&fix, "summary").unwrap_or_default().to_owned(),
+                fix.string("summary").unwrap_or_default().to_owned(),
                 changed,
             )
         }
@@ -1961,7 +1961,7 @@ pub async fn feedback_reopen(call: ToolCall) -> Answer {
     let note = app_reopen(&call.app, &call.project, asked).await?;
     Ok(text(format!(
         "{asked} is open again (\"{}\"): its pin is back on the picture; do it as any open comment",
-        first_chars(&one_line(str_of(&note, "text").unwrap_or_default()), 120)
+        first_chars(&one_line(note.string("text").unwrap_or_default()), 120)
     )))
 }
 
@@ -2069,16 +2069,19 @@ pub async fn done_feedback(app: &Arc<App>, project: &str) -> Result<String, Stri
             note_project(note) == project
                 && is_root(note)
                 && !from_app(note)
-                && (str_of(note, "status") == Some("done")
+                && (note.string("status") == Some("done")
                     || note.get("fix").is_some_and(Value::is_object))
         })
         .collect();
     if roots.is_empty() {
         return Ok("No notes on this project's review have been fixed yet.".to_owned());
     }
-    roots.sort_by(|a, b| number(a, "createdAt").total_cmp(&number(b, "createdAt")));
+    roots.sort_by(|a, b| {
+        a.number_or_zero("createdAt")
+            .total_cmp(&b.number_or_zero("createdAt"))
+    });
     let one = |note: &Value| {
-        let id = str_of(note, "id").unwrap_or_default();
+        let id = note.string("id").unwrap_or_default();
         let at = match note.number("ms") {
             None => "the whole video".to_owned(),
             Some(ms) => format!(
@@ -2095,19 +2098,19 @@ pub async fn done_feedback(app: &Arc<App>, project: &str) -> Result<String, Stri
                     if from_app(reply) {
                         "Edit"
                     } else {
-                        str_of(reply, "author").unwrap_or_default()
+                        reply.string("author").unwrap_or_default()
                     },
-                    str_of(reply, "text").unwrap_or_default().trim()
+                    reply.string("text").unwrap_or_default().trim()
                 )
             })
             .collect();
         format!(
             "[{id}] {}, at {at}{}: {}{}{thread}",
-            str_of(note, "author").unwrap_or_default(),
+            note.string("author").unwrap_or_default(),
             intent(note).map_or_else(String::new, |intent| format!(" ({intent})")),
-            str_of(note, "text").unwrap_or_default().trim(),
+            note.string("text").unwrap_or_default().trim(),
             note.get("fix")
-                .and_then(|fix| str_of(fix, "summary"))
+                .and_then(|fix| fix.string("summary"))
                 .map_or_else(String::new, |summary| format!("\n  Done: {summary}")),
         )
     };
@@ -2168,7 +2171,7 @@ pub async fn pull(
             if wanted.is_empty() {
                 said.push(format!(
                     "No open notes to fix on the review ({}){}.",
-                    str_of(shared, "url").unwrap_or_default(),
+                    shared.string("url").unwrap_or_default(),
                     if left.is_empty() {
                         String::new()
                     } else {
@@ -2179,7 +2182,7 @@ pub async fn pull(
                 let mut claimed: HashSet<String> = HashSet::new();
                 for batch in wanted.chunks(100) {
                     let ids: Vec<&str> =
-                        batch.iter().filter_map(|note| str_of(note, "id")).collect();
+                        batch.iter().filter_map(|note| note.string("id")).collect();
                     let answer = app
                         .cloud
                         .mutation(
@@ -2199,7 +2202,7 @@ pub async fn pull(
                 let count = wanted.len();
                 mine = wanted
                     .into_iter()
-                    .filter(|note| str_of(note, "id").is_some_and(|id| claimed.contains(id)))
+                    .filter(|note| note.string("id").is_some_and(|id| claimed.contains(id)))
                     .collect();
                 taken = count - mine.len();
                 if mine.is_empty() {
@@ -2220,7 +2223,7 @@ pub async fn pull(
         parts.push(app_message(&live.project, &own));
         let ids: Vec<String> = own
             .iter()
-            .filter_map(|note| str_of(note, "id"))
+            .filter_map(|note| note.string("id"))
             .map(str::to_owned)
             .collect();
         if caller.in_app {
@@ -2241,7 +2244,7 @@ pub async fn pull(
     if !mine.is_empty() {
         let ids: Vec<String> = mine
             .iter()
-            .filter_map(|note| str_of(note, "id"))
+            .filter_map(|note| note.string("id"))
             .map(str::to_owned)
             .collect();
         let at = now_ms();
@@ -2311,8 +2314,8 @@ async fn peek_feedback(app: &Arc<App>, project: &str, again: bool) -> Result<Str
         .await?
         .into_iter()
         .filter(|note| {
-            str_of(note, "status") == Some("queued")
-                || (again && str_of(note, "status") == Some("left"))
+            note.string("status") == Some("queued")
+                || (again && note.string("status") == Some("left"))
         })
         .collect();
     let shared = match shared_of(&reviews::read(app), project) {
@@ -2364,7 +2367,7 @@ async fn peek_feedback(app: &Arc<App>, project: &str, again: bool) -> Result<Str
             }
             Some(shared) => format!(
                 "No open notes on the review ({}), and none of the team's waiting in Edit.",
-                str_of(shared, "url").unwrap_or_default()
+                shared.string("url").unwrap_or_default()
             ),
         });
     }
@@ -2434,7 +2437,7 @@ async fn follow_fix(app: &Arc<App>, project: &str, ids: &[String]) -> Result<(),
                 .get("notes")
                 .and_then(|notes| notes.get(id.as_str()))
                 .is_some_and(|note| {
-                    str_of(note, "status") == Some("open")
+                    note.string("status") == Some("open")
                         && note.get("fix").is_none_or(Value::is_null)
                         && note.get("unfixed").is_none_or(Value::is_null)
                 })
@@ -2539,7 +2542,7 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
             "{project}: taking in its review from the cloud: {error}"
         );
     }
-    let path = call.string("path").map(str::to_owned);
+    let path = call.owned_string("path");
     let languages = match call.args.get("languages").filter(|asked| asked.is_array()) {
         None => Vec::new(),
         Some(asked) => match reviews::languages_of(asked) {
@@ -2572,7 +2575,7 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
         .map_err(|error| format!("the share crashed ({error}); this is a bug in Edit"))??;
     // The file it was made from, to check moments of: another export of the whole edit was made for that (#230).
     let file = reviews::newest_version(app, &project)
-        .and_then(|one| Some(one.string("path")?.to_owned()))
+        .and_then(|one| one.owned_string("path"))
         .map_or_else(String::new, |path| {
             format!("\nThe file it was made from: {path} (check_sound with of \"review\" hears it, look_at_media with this path shows it).")
         });

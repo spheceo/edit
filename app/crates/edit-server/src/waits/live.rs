@@ -1,10 +1,6 @@
 //! The same local sources the dialogs read. CLI and watch checks run on blocking workers.
 use super::*;
-use crate::{
-    effects::render,
-    reviews,
-    script::{store, store::text},
-};
+use crate::{effects::render, reviews, script::store};
 
 pub(super) struct Live(pub(super) Weak<App>);
 
@@ -93,12 +89,12 @@ fn string(value: &Value, field: &str) -> Option<String> {
 fn note(row: &Value) -> Note {
     let created_at = row["createdAt"].as_u64().unwrap_or_default();
     Note {
-        id: text(row, "id").into(),
+        id: row.text("id").into(),
         parent_id: string(row, "parentId"),
-        status: text(row, "status").into(),
+        status: row.text("status").into(),
         from_app: row["fromApp"] == true,
-        author: text(row, "author").into(),
-        text: text(row, "text").into(),
+        author: row.text("author").into(),
+        text: row.text("text").into(),
         created_at,
         updated_at: row["updatedAt"]
             .as_u64()
@@ -115,18 +111,18 @@ fn import_outcome(state: &Value) -> Option<Outcome> {
         return Some(
             Outcome::failed(format!(
                 "it asks: {} (edit answer {} {} <{}>)",
-                text(q, "asks"),
-                text(state, "short"),
-                text(q, "id"),
-                text(q, "answers")
+                q.text("asks"),
+                state.text("short"),
+                q.text("id"),
+                q.text("answers")
             ))
             .with(json!({"questions":state["questions"]})),
         );
     }
     let job = state.get("import").filter(|job| job.is_object())?;
     let total = job["total"].as_u64().unwrap_or_default();
-    let line = text(job, "line");
-    Some(match text(job, "state") {
+    let line = job.text("line");
+    Some(match job.text("state") {
         "done" => Outcome::done(format!(
             "imported: {total} file{} in and laid out",
             if total == 1 { "" } else { "s" }
@@ -157,7 +153,7 @@ impl Others for Live {
         let Some(body) = script(&data, id) else {
             return Outcome::none(format!("no script {id} (edit scripts lists them)"));
         };
-        let title = text(&body, "title");
+        let title = body.text("title");
         if app.script.importing(id) {
             let stage = string(&body, "stage")
                 .filter(|s| !s.is_empty())
@@ -200,16 +196,16 @@ impl Others for Live {
         };
         let failure = share.get("shareFailed").unwrap_or(&Value::Null);
         if recent(&failure["at"]) {
-            return Outcome::failed(format!("share failed: {}", text(failure, "error")));
+            return Outcome::failed(format!("share failed: {}", failure.text("error")));
         }
         let review = body.get("review").unwrap_or(&Value::Null);
         if job.get("finishedAt").is_some_and(recent) {
-            let error = text(&job, "error");
+            let error = job.text("error");
             if !error.is_empty() {
                 return Outcome::failed(error);
             }
             let proposals = body.array("proposals").map_or(0, Vec::len);
-            let mut line = one_line(text(&job, "report"));
+            let mut line = one_line(job.text("report"));
             if line.is_empty() {
                 line = format!("{title} done");
                 if proposals > 0 {
@@ -222,7 +218,7 @@ impl Others for Live {
             return Outcome::done(line).with(json!({"report":job.get("report"),"proposals":proposals,"revision":body.get("revision"),"url":review["url"],"version":review["version"]}));
         }
         if recent(&review["sharedAt"]) {
-            return Outcome::done(format!("{} v{}",text(review,"url"),review["version"])).with(json!({"url":review["url"],"version":review["version"],"revision":body.get("revision")}));
+            return Outcome::done(format!("{} v{}",review.text("url"),review["version"])).with(json!({"url":review["url"],"version":review["version"],"revision":body.get("revision")}));
         }
         Outcome::none(format!(
             "no build, revision, or share of {title} is running or just ended"
@@ -391,12 +387,12 @@ impl Others for Live {
         let lines: Vec<_> = rows
             .iter()
             .filter(|row| {
-                row["project"] == project && names.iter().any(|name| name == text(row, "effect"))
+                row["project"] == project && names.iter().any(|name| name == row.text("effect"))
             })
             .map(|row| {
                 format!(
                     "{} rendering, {} of {} frames",
-                    text(row, "effect"),
+                    row.text("effect"),
                     row["drawn"],
                     row["frames"]
                 )

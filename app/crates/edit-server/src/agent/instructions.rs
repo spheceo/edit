@@ -40,10 +40,6 @@ pub fn rate_text(settings: &edit_core::Settings) -> String {
     super::chat::js_number(rate).to_string()
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.text(key)
-}
-
 /// "A & B", "A, B & C".
 fn joined(names: &[String]) -> String {
     match names {
@@ -55,14 +51,14 @@ fn joined(names: &[String]) -> String {
 
 /// How a channel is named to its agent.
 pub(crate) fn channel_name(channel: &Value) -> String {
-    let title = text(channel, "title");
+    let title = channel.text("title");
     if channel.boolean("masked") == Some(true) {
         return format!("{title}, on YouTube");
     }
     if channel.get("youtubeId").is_none_or(Value::is_null) {
         return format!("{title} (a new channel, not on YouTube yet)");
     }
-    let handle = text(channel, "handle");
+    let handle = channel.text("handle");
     if handle.is_empty() {
         format!("{title}, on YouTube")
     } else {
@@ -74,10 +70,10 @@ pub(crate) fn channel_name(channel: &Value) -> String {
 fn group_of(app: &App, key: &str, channel: Option<&Value>) -> Option<Value> {
     let groups = app.channels.known_groups();
     let named = channel
-        .map(|one| text(one, "group"))
+        .map(|one| one.text("group"))
         .filter(|one| !one.is_empty());
     groups.into_iter().find(|group| {
-        let mine = named == Some(text(group, "key"));
+        let mine = named == Some(group.text("key"));
         let listed = group
             .array("channels")
             .is_some_and(|list| list.iter().any(|one| one.as_str() == Some(key)));
@@ -94,13 +90,13 @@ fn channel_text(app: &App, project: &Project, key: &str) -> String {
     let style = found
         .as_ref()
         .and_then(|one| one.get("lanes"))
-        .map(|lanes| text(lanes, "edit").trim().to_owned())
+        .map(|lanes| lanes.text("edit").trim().to_owned())
         .unwrap_or_default();
     let group = group_of(app, key, found.as_ref());
     let shared = group
         .as_ref()
         .and_then(|one| one.get("lanes"))
-        .map(|lanes| text(lanes, "edit").trim().to_owned())
+        .map(|lanes| lanes.text("edit").trim().to_owned())
         .unwrap_or_default();
     let narration = found
         .as_ref()
@@ -108,13 +104,13 @@ fn channel_text(app: &App, project: &Project, key: &str) -> String {
         .filter(|one| !one.is_null());
     let reads = match narration {
         None => String::new(),
-        Some(narration) if text(narration, "kind") == "recorded" => {
+        Some(narration) if narration.text("kind") == "recorded" => {
             " Its scripts are narrated by the editor's own recording.".to_owned()
         }
         Some(narration) => format!(
             " Its scripts are narrated by the voice {} (voice id {}).",
-            text(narration, "name"),
-            text(narration, "id")
+            narration.text("name"),
+            narration.text("id")
         ),
     };
     let usual = found
@@ -159,7 +155,7 @@ fn channel_text(app: &App, project: &Project, key: &str) -> String {
                     } else {
                         ""
                     };
-                    format!("{}{compilations}", text(&one, "title"))
+                    format!("{}{compilations}", one.text("title"))
                 })
                 .collect();
             let mine = usual == Some(true);

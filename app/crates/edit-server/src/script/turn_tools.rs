@@ -60,14 +60,10 @@ impl Session {
         Self {
             app: Arc::downgrade(app),
             data: data.to_path_buf(),
-            id: store::text(script, "id").to_owned(),
-            title: store::text(script, "title").to_owned(),
-            card: Some(store::text(script, "trello").to_owned()).filter(|link| !link.is_empty()),
-            place: Place::of(
-                Some(store::text(script, "channel")),
-                "script",
-                store::text(script, "id"),
-            ),
+            id: script.text("id").to_owned(),
+            title: script.text("title").to_owned(),
+            card: Some(script.text("trello").to_owned()).filter(|link| !link.is_empty()),
+            place: Place::of(Some(script.text("channel")), "script", script.text("id")),
             pulled: Mutex::new(Vec::new()),
             settled: AtomicBool::new(false),
             read: Mutex::new(None),
@@ -342,7 +338,7 @@ async fn pictures(
             .into_iter()
             .flatten()
         {
-            if kept.len() < most && seen.lock().insert(store::text(&item, "image").to_owned()) {
+            if kept.len() < most && seen.lock().insert(item.text("image").to_owned()) {
                 kept.push(item);
             }
         }
@@ -412,9 +408,9 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<V
                 index + 1,
                 size(item, "width"),
                 size(item, "height"),
-                store::text(item, "query"),
-                store::text(item, "image"),
-                store::text(item, "page")
+                item.text("query"),
+                item.text("image"),
+                item.text("page")
             )
         })
         .collect();
@@ -435,7 +431,7 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<V
         .iter()
         .map(|item| {
             (
-                store::text(item, "file").to_owned(),
+                item.text("file").to_owned(),
                 size(item, "width"),
                 size(item, "height"),
             )
@@ -479,13 +475,13 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
         .pulled
         .lock()
         .iter()
-        .map(|note| store::text(note, "id").to_owned())
+        .map(|note| note.text("id").to_owned())
         .collect();
     let open: Vec<String> = page
         .notes
         .iter()
         .filter(|note| is_root(note) && reviews::is_open(note))
-        .map(|note| store::text(note, "id"))
+        .map(|note| note.text("id"))
         .filter(|one| !had.contains(*one))
         .map(str::to_owned)
         .collect();
@@ -493,7 +489,7 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
         return Ok(if had.is_empty() {
             format!(
                 "No notes are open on the review ({}). Say so.",
-                store::text(review, "url")
+                review.text("url")
             )
         } else {
             "No other notes are open: you have them all.".to_owned()
@@ -519,7 +515,7 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
     let taken: HashSet<_> = taken.iter().map(String::as_str).collect();
     let notes: Vec<_> = fresh
         .iter()
-        .filter(|one| is_root(one) && taken.contains(store::text(one, "id")))
+        .filter(|one| is_root(one) && taken.contains(one.text("id")))
         .cloned()
         .collect();
     let brief = fixing::brief(&Replies::new(&fresh), &script, &notes);

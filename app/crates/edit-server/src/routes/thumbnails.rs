@@ -110,10 +110,6 @@ fn gateway(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_GATEWAY, message)
 }
 
-fn string_of<'a>(body: &'a Value, field: &str) -> Option<&'a str> {
-    body.string(field)
-}
-
 /// `String(value)` as the page's own words would show it.
 fn shown(value: Option<&Value>) -> String {
     match value {
@@ -200,7 +196,7 @@ async fn list(State(app): State<Arc<App>>) -> Reply {
 async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await.unwrap_or_else(|_| json!({}));
-    let channel = match string_of(&body, "channel").filter(|key| !key.is_empty()) {
+    let channel = match body.string("channel").filter(|key| !key.is_empty()) {
         Some(key) => Some(channels::active_channel(&app, key).await?),
         None => None,
     };
@@ -213,7 +209,8 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     }
     let who = by(&app);
     // A new one starts under a placeholder title ("Thumbnail 1", the next free number) until the person names it.
-    let mut title = string_of(&body, "title")
+    let mut title = body
+        .string("title")
         .map(|title| trimmed(title, 120))
         .unwrap_or_default();
     if title.is_empty() {
@@ -239,7 +236,8 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
         }
         title = format!("Thumbnail {next}");
     }
-    let brief = string_of(&body, "brief")
+    let brief = body
+        .string("brief")
         .map(|brief| trimmed(brief, GUIDE_MOST))
         .unwrap_or_default();
     let mut thumb = fresh(&new_id("t"), &who, &title, &brief);
@@ -407,8 +405,8 @@ async fn patch(Target(app, id): Target, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
     let (title, brief) = (
-        string_of(&body, "title").map(|title| trimmed(title, 120)),
-        string_of(&body, "brief").map(|brief| trimmed(brief, GUIDE_MOST)),
+        body.string("title").map(|title| trimmed(title, 120)),
+        body.string("brief").map(|brief| trimmed(brief, GUIDE_MOST)),
     );
     let (thumb, rev) = change(&app, &id, move |thumb| {
         if let Some(title) = &title {
@@ -440,9 +438,9 @@ async fn chat(Target(app, id): Target, request: Request) -> Reply {
     send_chat(
         &app,
         &id,
-        string_of(&body, "text").unwrap_or(""),
+        body.string("text").unwrap_or(""),
         body.get("images"),
-        string_of(&body, "version").map(str::to_owned),
+        body.owned_string("version"),
     )
     .await?;
     Ok(Json(json!({ "ok": true })).into_response())
@@ -493,8 +491,8 @@ async fn add_comment_route(Target(app, id): Target, request: Request) -> Reply {
         crate::thumbnails::design::js_number_of(body.get(field).unwrap_or(&Value::Null))
     };
     let (x, y) = (number("x"), number("y"));
-    let text = string_of(&body, "text").unwrap_or("").to_owned();
-    let version = string_of(&body, "version").map(str::to_owned);
+    let text = body.string("text").unwrap_or("").to_owned();
+    let version = body.owned_string("version");
     let (thumb, rev) = change(&app, &id, move |thumb| {
         add_comment(thumb, x, y, &text, &who, version.as_deref()).map(|_| true)
     })

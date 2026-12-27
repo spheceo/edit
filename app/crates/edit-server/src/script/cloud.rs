@@ -30,7 +30,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use super::store::{self, text};
+use super::store;
 use super::{archive, locks, storage, versions};
 use crate::cloud::SCRIPT_KEYS;
 use crate::cloud_blocks::{Sign, Source};
@@ -158,15 +158,11 @@ struct Ledger {
     attempts: Option<BTreeMap<String, Attempt>>,
 }
 
-fn num(value: &Value, field: &str) -> f64 {
-    value.number(field).unwrap_or(0.0)
-}
-
 fn kept_of(value: &Value) -> Kept {
     Kept {
-        key: text(value, "key").to_owned(),
-        size: num(value, "size").max(0.0) as u64,
-        mtime: num(value, "mtime").max(0.0) as u64,
+        key: value.text("key").to_owned(),
+        size: value.number_or_zero("size").max(0.0) as u64,
+        mtime: value.number_or_zero("mtime").max(0.0) as u64,
     }
 }
 
@@ -176,8 +172,8 @@ fn kept_json(kept: &Kept) -> Value {
 
 fn known_of(value: &Value) -> Known {
     Known {
-        rev: num(value, "rev") as i64,
-        body: text(value, "body").to_owned(),
+        rev: value.number_or_zero("rev") as i64,
+        body: value.text("body").to_owned(),
         files: value
             .object("files")
             .map(|files| {
@@ -228,8 +224,8 @@ impl Ledger {
                     (
                         id.clone(),
                         Attempt {
-                            base: num(attempt, "base") as i64,
-                            body_key: text(attempt, "bodyKey").to_owned(),
+                            base: attempt.number_or_zero("base") as i64,
+                            body_key: attempt.text("bodyKey").to_owned(),
                             known: known_of(attempt.get("known").unwrap_or(&Value::Null)),
                         },
                     )
@@ -398,7 +394,7 @@ fn built_in(body: &Value) -> bool {
 
 /// Whether a script body is an import that never finished here.
 fn unfinished(body: &Value) -> bool {
-    let status = text(body, "status");
+    let status = body.text("status");
     status == "processing" || (status == "error" && store::clips(body).is_empty())
 }
 
@@ -671,12 +667,14 @@ impl Sync {
             readable: script.is_some(),
             status: script
                 .as_ref()
-                .map(|one| text(one, "status").to_owned())
+                .map(|one| one.text("status").to_owned())
                 .unwrap_or_default(),
-            updated_at: script.as_ref().map_or(0.0, |one| num(one, "updatedAt")),
+            updated_at: script
+                .as_ref()
+                .map_or(0.0, |one| one.number_or_zero("updatedAt")),
             original_path: script
                 .as_ref()
-                .map(|one| text(one, "originalPath").to_owned())
+                .map(|one| one.text("originalPath").to_owned())
                 .unwrap_or_default(),
             built: script.as_ref().is_some_and(built_in),
             unfinished: script.as_ref().is_some_and(unfinished),
@@ -698,9 +696,9 @@ impl Sync {
                             (
                                 slot,
                                 Sending {
-                                    key: text(&entry, "key").to_owned(),
-                                    size: num(&entry, "size") as u64,
-                                    mtime: num(&entry, "mtime") as u64,
+                                    key: entry.text("key").to_owned(),
+                                    size: entry.number_or_zero("size") as u64,
+                                    mtime: entry.number_or_zero("mtime") as u64,
                                     done: entry.boolean("done") == Some(true),
                                 },
                             )
@@ -905,7 +903,7 @@ pub async fn convex(app: &App, kind: &str, path: &str, args: Value) -> Result<An
                 .filter(|one| one.is_object())
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let code = text(&data, "code").to_owned();
+            let code = data.text("code").to_owned();
             if code.is_empty() {
                 let said = data
                     .string("message")
@@ -956,7 +954,7 @@ pub async fn remove_under(app: &App, prefix: &str, keys: &[String]) -> Result<us
             .await
             .map_err(|problem| problem.message)?;
         for object in answer.items("objects") {
-            let key = text(object, "key");
+            let key = object.text("key");
             if key.starts_with(prefix) && !found.iter().any(|one| one == key) {
                 found.push(key.to_owned());
             }
@@ -1460,7 +1458,7 @@ pub async fn sync_round(app: &Arc<App>, pull: bool) -> bool {
         return false;
     }
     set(&mut sync.status.lock(), "enabled", json!(true));
-    let was = text(&sync.status.lock(), "state").to_owned();
+    let was = sync.status.lock().text("state").to_owned();
     let data = store::data_dir(app.store.home());
     let ran = tick(app, &data, pull).await;
     let mut status = sync.status.lock();
@@ -1624,7 +1622,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                 .get(&id)
                 .is_some_and(|(rev, key, until)| {
                     *until > now_ms()
-                        && *rev == num(&row, "rev") as i64
+                        && *rev == row.number_or_zero("rev") as i64
                         && *key == scalar(row.get("bodyKey"))
                         && row.get("deletedAt").is_none_or(Value::is_null)
                 })
@@ -1680,7 +1678,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
             left = left.saturating_sub(1);
             continue;
         }
-        let title = text(&one.script, "title").to_owned();
+        let title = one.script.text("title").to_owned();
         match push(app, data, &one).await {
             Ok(Pushed::Overtaken) => {
                 // Another Mac saved it first: theirs comes down, then this waits a little longer each time.
@@ -1873,7 +1871,7 @@ fn changed_here(app: &Arc<App>, data: &Path) -> (Vec<Changed>, usize) {
         let Some(script) = parsed(&body) else {
             continue;
         };
-        if text(&script, "status") == "processing" {
+        if script.text("status") == "processing" {
             waiting += 1;
             continue;
         }
@@ -2420,7 +2418,7 @@ pub(crate) async fn cloud_scripts(app: &App, data: &Path) -> Result<Vec<Value>, 
             });
         if let Some(answer) = script_changes(app, since).await? {
             let full = answer.boolean("full") == Some(true);
-            let cursor = num(&answer, "cursor");
+            let cursor = answer.number_or_zero("cursor");
             let mut listing = sync.listing.lock();
             if since.is_none() || full || listing.kept.is_none() {
                 listing.kept = Some((whose.clone(), BTreeMap::new(), cursor, now));
@@ -2455,7 +2453,10 @@ pub(crate) async fn cloud_scripts(app: &App, data: &Path) -> Result<Vec<Value>, 
                 .as_ref()
                 .map(|(_, rows, _, _)| rows.values().cloned().collect())
                 .unwrap_or_default();
-            rows.sort_by(|a, b| num(b, "updatedAt").total_cmp(&num(a, "updatedAt")));
+            rows.sort_by(|a, b| {
+                b.number_or_zero("updatedAt")
+                    .total_cmp(&a.number_or_zero("updatedAt"))
+            });
             return Ok(rows);
         }
         sync.listing.lock().changes_unknown_until = now + CHANGES_AGAIN_MS;
@@ -2571,7 +2572,8 @@ async fn saved_since(app: &App, id: &str, row: &Value) -> Result<Option<Value>, 
     if !listed.is_object() {
         return Ok(None);
     }
-    if num(&listed, "rev") <= num(row, "rev") && listed.get("deletedAt").is_none_or(Value::is_null)
+    if listed.number_or_zero("rev") <= row.number_or_zero("rev")
+        && listed.get("deletedAt").is_none_or(Value::is_null)
     {
         return Ok(None);
     }
@@ -2596,7 +2598,7 @@ fn row_files(row: &Value) -> BTreeMap<String, Kept> {
                     name,
                     Kept {
                         key,
-                        size: num(file, "size") as u64,
+                        size: file.number_or_zero("size") as u64,
                         mtime: 0,
                     },
                 )
@@ -2611,7 +2613,7 @@ fn own_commit(app: &App, data: &Path, id: &str, row: &Value) -> bool {
         let Some(attempt) = ledger.attempts.as_ref().and_then(|all| all.get(id)).cloned() else {
             return (false, false);
         };
-        if num(row, "rev") as i64 != attempt.base + 1 || scalar(row.get("bodyKey")) != attempt.body_key {
+        if row.number_or_zero("rev") as i64 != attempt.base + 1 || scalar(row.get("bodyKey")) != attempt.body_key {
             return (false, false);
         }
         let mut known = attempt.known.clone();
@@ -2692,7 +2694,7 @@ fn pull_one<'a>(
         if !store::id_ok(&id) || app.script.working(&id) || deleting(data).contains(&id) {
             return Ok(());
         }
-        let rev = num(&row, "rev") as i64;
+        let rev = row.number_or_zero("rev") as i64;
         let Ok(dir) = store::script_dir(data, &id) else {
             return Ok(());
         };
@@ -2826,7 +2828,7 @@ fn pull_one<'a>(
         // This Mac's "Not synced" versions not pushed yet: the cloud's index coming down doesn't drop them.
         let kept_here: Vec<Value> = versions::list(&dir)
             .into_iter()
-            .filter(|version| text(version, "author") == "kept")
+            .filter(|version| version.text("author") == "kept")
             .collect();
         let _ = std::fs::create_dir_all(&dir);
         let mut files: BTreeMap<String, Kept> = BTreeMap::new();
@@ -2835,7 +2837,7 @@ fn pull_one<'a>(
             let (name, key, size) = (
                 scalar(file.get("name")),
                 scalar(file.get("key")),
-                num(&file, "size") as u64,
+                file.number_or_zero("size") as u64,
             );
             let Some(path) = inside(&dir, &name).filter(|_| !name.is_empty() && !key.is_empty())
             else {
@@ -2969,7 +2971,7 @@ async fn keep_cloud_files(
         Err(problem) if problem.offline => return Err(problem),
         Err(_) => return Ok(()),
     };
-    if num(&row, "rev") as i64 != base {
+    if row.number_or_zero("rev") as i64 != base {
         return Ok(());
     }
     let purged: HashSet<String> = purged_names(data, id).into_iter().collect();
@@ -2992,7 +2994,7 @@ enum Pushed {
 async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Problem> {
     let sync = &app.script.sync;
     let id = one.id.as_str();
-    let title = text(&one.script, "title").to_owned();
+    let title = one.script.text("title").to_owned();
     // A commit sent before whose answer never came: landed, it's this Mac's, and nothing more is sent for it.
     let attempted = sync.with_ledger(data, |ledger| {
         ledger

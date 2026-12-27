@@ -23,7 +23,7 @@ use std::{
 fn voicing_now(app: &App, project: &str) -> bool {
     app.project_scripts
         .get(project)
-        .is_some_and(|job| store::text(&job, "state") == "voicing")
+        .is_some_and(|job| job.text("state") == "voicing")
 }
 
 pub(crate) fn voicing(app: &Arc<App>, project: &Arc<Project>) {
@@ -77,7 +77,7 @@ pub(crate) fn voicing(app: &Arc<App>, project: &Arc<Project>) {
 }
 
 pub(crate) fn script(app: &Arc<App>, dir: &Path, script: &Value, stop: Arc<AtomicBool>) {
-    let id = store::text(script, "id").to_owned();
+    let id = script.text("id").to_owned();
     let app = Arc::clone(app);
     let dir = dir.to_owned();
     // Avoid copying the full word and edit lists into the worker.
@@ -117,8 +117,8 @@ fn script_paths(dir: &Path, cache: &Path, parts: &[Value]) -> Vec<PathBuf> {
         if store::truthy(part.get("reuse")) {
             continue;
         }
-        let url = store::text(part, "url");
-        let title = store::text(part, "title");
+        let url = part.text("url");
+        let title = part.text("title");
         let source = if let Some(source) = part.string("mediaSource") {
             source.to_owned()
         } else if let Some(id) = sources::video_id(url) {
@@ -140,10 +140,10 @@ fn script_paths(dir: &Path, cache: &Path, parts: &[Value]) -> Vec<PathBuf> {
             continue;
         }
         let prefix = format!("edit/originals/{kind}/{id}/");
-        let row = shared.iter().find(|row| {
-            store::text(row, "source") == source && store::text(row, "key").starts_with(&prefix)
-        });
-        if let Some(file) = row.map(|item| store::text(item, "file")) {
+        let row = shared
+            .iter()
+            .find(|row| row.text("source") == source && row.text("key").starts_with(&prefix));
+        if let Some(file) = row.map(|item| item.text("file")) {
             let relative = Path::new(file);
             let original = dir.join(relative);
             if !file.is_empty()
@@ -163,7 +163,7 @@ fn script_paths(dir: &Path, cache: &Path, parts: &[Value]) -> Vec<PathBuf> {
             }
         }
         let key = row
-            .map(|item| store::text(item, "key"))
+            .map(|item| item.text("key"))
             .or_else(|| part.string("originalKey"))
             .filter(|key| {
                 key.strip_prefix(&prefix).is_some_and(|file| {
@@ -185,11 +185,8 @@ fn script_paths(dir: &Path, cache: &Path, parts: &[Value]) -> Vec<PathBuf> {
                     .as_ref()
                     .and_then(|m| m.get("recordings"))
                     .and_then(Value::as_array)
-                    .and_then(|rows| rows.iter().find(|row| store::text(row, "id") == id))
-                    .map_or_else(
-                        || format!("{title}.mp4"),
-                        |row| store::text(row, "name").to_owned(),
-                    )
+                    .and_then(|rows| rows.iter().find(|row| row.text("id") == id))
+                    .map_or_else(|| format!("{title}.mp4"), |row| row.text("name").to_owned())
             };
             streamed::original_key(&source, &name)
         });

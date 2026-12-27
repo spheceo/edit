@@ -492,7 +492,7 @@ pub fn boxes(answer: &Value) -> Vec<(String, crate::faces::Face)> {
                 .iter()
                 .filter_map(Value::as_f64)
                 .collect();
-            let name = person.string("name")?.to_owned();
+            let name = person.owned_string("name")?;
             Some((name, crate::faces::box_shares(&sides)?))
         })
         .collect()

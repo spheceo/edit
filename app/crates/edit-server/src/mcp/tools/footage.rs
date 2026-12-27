@@ -486,7 +486,7 @@ pub async fn level_footage(call: ToolCall) -> Answer {
 // clean_detect, clean_footage (clean_tools.ts)
 
 pub async fn clean_detect(call: ToolCall) -> Answer {
-    let media = call.string("media").map(str::to_owned);
+    let media = call.owned_string("media");
     let force = call.flag("force") == Some(true);
     let (app, project) = (Arc::clone(&call.app), call.project.clone());
     let items = blocking(move || {

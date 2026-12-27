@@ -82,7 +82,7 @@ impl MovingSeats {
     }
 
     fn parse(value: Value) -> Option<Self> {
-        let key = value.string("key")?.to_owned();
+        let key = value.owned_string("key")?;
         let tracks: BTreeMap<String, Vec<(i64, Face)>> =
             serde_json::from_value(value.get("tracks")?.clone()).ok()?;
         Some(Self {

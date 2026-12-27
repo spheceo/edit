@@ -505,7 +505,7 @@ async fn models_on(app: &App, account: Account, stop: Option<&Stop>) -> Result<V
         .items("models")
         .iter()
         .filter_map(|model| {
-            let id = model.string("id")?.to_owned();
+            let id = model.owned_string("id")?;
             let image = model
                 .pointer("/modes/image")
                 .and_then(Value::as_array)

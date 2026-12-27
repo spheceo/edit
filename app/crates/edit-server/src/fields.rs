@@ -28,6 +28,10 @@ pub(crate) trait Fields {
         self.field(key)?.as_f64()
     }
 
+    fn number_or_zero(&self, key: &str) -> f64 {
+        self.number(key).unwrap_or(0.)
+    }
+
     fn signed(&self, key: &str) -> Option<i64> {
         self.field(key)?.as_i64()
     }
@@ -87,6 +91,8 @@ mod tests {
             assert_eq!(fields.text("missing"), "");
             assert_eq!(fields.boolean("active"), Some(false));
             assert_eq!(fields.number("active"), None);
+            assert_eq!(fields.number_or_zero("active"), 0.0);
+            assert_eq!(fields.number_or_zero("duration"), 1.25);
             assert_eq!(fields.number("duration"), Some(1.25));
             assert_eq!(fields.number("string"), None);
             assert_eq!(fields.unsigned("start"), Some(0));

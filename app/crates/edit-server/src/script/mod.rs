@@ -168,7 +168,7 @@ impl ScriptMode {
     pub fn write(&self, dir: &Path, script: &Value) -> ApiResult<()> {
         let gate = self.save_lock(dir);
         let _save = gate.lock();
-        let id = store::text(script, "id").to_owned();
+        let id = script.text("id").to_owned();
         self.locks.may_write(&id, &self.timing())?;
         std::fs::create_dir_all(dir).map_err(|error| failed(error.to_string()))?;
         let keyed = match self.shared_keys.lock().clone() {
@@ -200,7 +200,7 @@ impl ScriptMode {
         change(&mut script);
         let fields = store::object(&mut script);
         if !keep_revision {
-            let revision = fields.number("revision").unwrap_or(0.0);
+            let revision = fields.number_or_zero("revision");
             fields.insert("revision".to_owned(), json!(revision as i64 + 1));
         }
         fields.insert("updatedAt".to_owned(), json!(now_ms()));
@@ -216,10 +216,9 @@ impl ScriptMode {
             .map_err(|_| not_found("That script is missing."))?;
         let mut script: Value =
             serde_json::from_str(&text).map_err(|_| failed("That script could not be read."))?;
-        self.locks
-            .may_write(store::text(&script, "id"), &self.timing())?;
+        self.locks.may_write(script.text("id"), &self.timing())?;
         let fields = store::object(&mut script);
-        let revision = fields.number("revision").unwrap_or(0.0);
+        let revision = fields.number_or_zero("revision");
         fields.insert("channel".to_owned(), json!(channel));
         fields.insert("revision".to_owned(), json!(revision as i64 + 1));
         fields.insert("updatedAt".to_owned(), json!(now_ms()));
@@ -323,7 +322,7 @@ impl ScriptMode {
 
     /// A script as the page reads it: the body, where its preview is, and this Mac's state of it.
     pub fn detail(&self, app: &App, data: &Path, mut script: Value) -> Value {
-        let id = store::text(&script, "id").to_owned();
+        let id = script.text("id").to_owned();
         let Ok(dir) = store::script_dir(data, &id) else {
             return script;
         };
@@ -390,8 +389,8 @@ fn stamp_of(path: &Path) -> Option<String> {
 /// Where a script's footage is on its way up, as the page says it.
 pub fn preview_line(state: &Value, now: u64) -> String {
     let mb = |bytes: f64| format!("{} MB", thousands(((bytes / 1e6).round() as u64).max(1)));
-    let num = |field: &str| state.number(field).unwrap_or(0.0);
-    match store::text(state, "state") {
+    let num = |field: &str| state.number_or_zero(field);
+    match state.text("state") {
         "queued" => {
             let ahead = num("ahead") as u64;
             if ahead == 0 {
@@ -408,7 +407,7 @@ pub fn preview_line(state: &Value, now: u64) -> String {
         "retrying" => format!(
             "going up again in {} s ({})",
             ((num("at") - now as f64) / 1000.0).round().max(1.0) as u64,
-            store::text(state, "why")
+            state.text("why")
         ),
         "up" => "up; the sync names it next".to_owned(),
         _ => "not queued to go up from here".to_owned(),

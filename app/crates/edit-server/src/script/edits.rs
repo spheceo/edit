@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use super::store::{self, is_cut_in, text};
+use super::store::{self, is_cut_in};
 use super::versions::{self, Author};
 use super::{chat, ScriptMode};
 use crate::files::now_ms;
@@ -19,10 +19,6 @@ const CHANGED: &str = "This script changed. Reload it.";
 
 fn has_control(text: &str) -> bool {
     text.chars().any(char::is_control)
-}
-
-fn number(value: &Value, field: &str) -> Option<f64> {
-    value.number(field)
 }
 
 /// Timeline items stay in the order given (a hook plays footage from anywhere); refused when one is malformed.
@@ -44,7 +40,7 @@ pub fn check_clips(clips: Vec<Value>, duration_ms: f64) -> ApiResult<Vec<Value>>
         if let Some(id) = id {
             seen.insert(id.to_owned());
         }
-        let (start, end) = (number(clip, "startMs"), number(clip, "endMs"));
+        let (start, end) = (clip.number("startMs"), clip.number("endMs"));
         let bad_range = match (start, end) {
             (Some(start), Some(end)) => {
                 end <= start || (!is_cut_in(clip) && duration_ms > 0.0 && end > duration_ms)
@@ -59,8 +55,8 @@ pub fn check_clips(clips: Vec<Value>, duration_ms: f64) -> ApiResult<Vec<Value>>
             let text = note.string("text");
             let id = note.string("id");
             let anchor_bad = note.get("anchor").is_some_and(|anchor| {
-                let start = number(anchor, "start").unwrap_or(f64::NAN);
-                let end = number(anchor, "end").unwrap_or(f64::NAN);
+                let start = anchor.number("start").unwrap_or(f64::NAN);
+                let end = anchor.number("end").unwrap_or(f64::NAN);
                 let quote = anchor.text("quote");
                 start >= end
                     || end > 200_000.0
@@ -88,7 +84,7 @@ pub fn check_clips(clips: Vec<Value>, duration_ms: f64) -> ApiResult<Vec<Value>>
                 }
             }
             Some(Value::String(kind)) if kind == "cut-in" => {
-                if text(clip, "narration").chars().count() > 6_000 {
+                if clip.text("narration").chars().count() > 6_000 {
                     return Err(bad("A cut-in holds at most 6,000 characters."));
                 }
                 if let Some(role) = clip.get("narrationRole") {
@@ -109,8 +105,8 @@ pub fn settle(clips: &[Value], proposals: &[Value]) -> Vec<Value> {
         .iter()
         .filter(|proposal| {
             clips.iter().any(|clip| {
-                text(clip, "id") == text(proposal, "cutIn")
-                    && text(clip, "narration").trim() == text(proposal, "before").trim()
+                clip.text("id") == proposal.text("cutIn")
+                    && clip.text("narration").trim() == proposal.text("before").trim()
             })
         })
         .cloned()
@@ -126,7 +122,7 @@ fn fields(script: &mut Value) -> &mut Map<String, Value> {
 }
 
 fn revision_of(script: &Value) -> f64 {
-    number(script, "revision").unwrap_or(0.0)
+    script.number_or_zero("revision")
 }
 
 /// Moves a script's revision on and stamps the change.
@@ -162,7 +158,7 @@ fn edit(
 }
 
 fn duration(script: &Value) -> f64 {
-    number(script, "durationMs").unwrap_or(0.0)
+    script.number_or_zero("durationMs")
 }
 
 pub fn save_clips(
@@ -206,8 +202,8 @@ pub fn correct_word(
         |script| {
             let found = store::words(script)
                 .iter()
-                .find(|item| text(item, "id") == word)
-                .map(|item| text(item, "text").to_owned())
+                .find(|item| item.text("id") == word)
+                .map(|item| item.text("text").to_owned())
                 .ok_or_else(|| bad("That word is not in the transcript."))?;
             let given = given.trim();
             if given.chars().count() > 200 {
@@ -288,7 +284,7 @@ pub fn restore_version(
     let snapshot = versions::read(&dir, version).map_err(bad)?;
     let at = versions::list(&dir)
         .iter()
-        .find(|item| text(item, "id") == version)
+        .find(|item| item.text("id") == version)
         .and_then(|item| item.unsigned("at"))
         .unwrap_or(0);
     let before = script.clone();
@@ -296,7 +292,7 @@ pub fn restore_version(
     let clips = check_clips(clips, duration(&script))?;
     let words: HashSet<String> = store::words(&script)
         .iter()
-        .map(|word| text(word, "id").to_owned())
+        .map(|word| word.text("id").to_owned())
         .collect();
     let corrections: Map<String, Value> = snapshot
         .object("corrections")
@@ -347,7 +343,7 @@ pub fn resolve_proposals(
             if chosen.is_empty()
                 || chosen
                     .iter()
-                    .any(|one| !waiting.iter().any(|item| text(item, "id") == one))
+                    .any(|one| !waiting.iter().any(|item| item.text("id") == one))
             {
                 return Err(bad(
                     "These suggested changes are no longer waiting for review.",
@@ -357,13 +353,13 @@ pub fn resolve_proposals(
                 let mut clips = store::clips(script).to_vec();
                 for proposal in waiting
                     .iter()
-                    .filter(|item| chosen.iter().any(|one| one == text(item, "id")))
+                    .filter(|item| chosen.iter().any(|one| one == item.text("id")))
                 {
                     let cue = clips
                         .iter_mut()
-                        .find(|clip| text(clip, "id") == text(proposal, "cutIn") && is_cut_in(clip))
+                        .find(|clip| clip.text("id") == proposal.text("cutIn") && is_cut_in(clip))
                         .ok_or_else(|| bad("A proposed paragraph is no longer in the script."))?;
-                    if text(cue, "narration") != text(proposal, "before") {
+                    if cue.text("narration") != proposal.text("before") {
                         return Err(bad(
                             "A proposed paragraph changed. Review it again before accepting.",
                         ));
@@ -383,7 +379,7 @@ pub fn resolve_proposals(
             }
             let left: Vec<Value> = waiting
                 .into_iter()
-                .filter(|item| !chosen.iter().any(|one| one == text(item, "id")))
+                .filter(|item| !chosen.iter().any(|one| one == item.text("id")))
                 .collect();
             fields(script).insert("proposals".to_owned(), Value::Array(left));
             Ok(())

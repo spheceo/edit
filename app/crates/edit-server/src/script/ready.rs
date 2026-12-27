@@ -23,8 +23,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use super::store::{self, text};
-use super::tidy::num;
+use super::store;
 use crate::files::now_ms;
 use crate::App;
 
@@ -71,7 +70,7 @@ pub fn blockers_in(answer: &Value, script: &Value) -> Result<Vec<Value>, String>
     given
         .iter()
         .map(|one| {
-            let kind = text(one, "type");
+            let kind = one.text("type");
             if !TYPES.contains(&kind) {
                 return Err(format!("A blocker's type is one of {}.", TYPES.join(", ")));
             }
@@ -84,7 +83,7 @@ pub fn blockers_in(answer: &Value, script: &Value) -> Result<Vec<Value>, String>
                         .ok_or("A blocker's source is a number in THE BRIEF, or null for the whole script.")?,
                 ),
             };
-            let reason = text(one, "reason").trim();
+            let reason = one.text("reason").trim();
             if reason.is_empty() {
                 return Err("Give each blocker its reason, in one short sentence.".to_owned());
             }
@@ -95,10 +94,6 @@ pub fn blockers_in(answer: &Value, script: &Value) -> Result<Vec<Value>, String>
 
 // ------------------------------------------------------------------------------------------------- the brief
 
-fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value.items(field)
-}
-
 /// What a new compilation is asked to cover: its links, then the cases named without one.
 pub fn asked(urls: &[String], unlinked: &[String]) -> Value {
     let linked = urls.iter().map(|url| json!({ "url": url }));
@@ -108,18 +103,19 @@ pub fn asked(urls: &[String], unlinked: &[String]) -> Value {
 
 /// The script's inputs in order: as kept, else (a script from before) its links.
 fn brief(script: &Value) -> Vec<Value> {
-    let kept = list(script, "brief");
+    let kept = script.items("brief");
     if !kept.is_empty() {
         return kept.to_vec();
     }
-    let links: Vec<Value> = text(script, "sourceUrl")
+    let links: Vec<Value> = script
+        .text("sourceUrl")
         .lines()
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(|url| json!({ "url": url }))
         .collect();
     if links.is_empty() {
-        vec![json!({ "title": text(script, "title") })]
+        vec![json!({ "title": script.text("title") })]
     } else {
         links
     }
@@ -131,11 +127,11 @@ pub fn source_of(script: &Value, part: &Value) -> Option<u64> {
         return Some(source);
     }
     let inputs = brief(script);
-    let key = super::links::key_of(text(part, "url"));
+    let key = super::links::key_of(part.text("url"));
     let known = key.and_then(|key| {
         inputs
             .iter()
-            .position(|input| super::links::key_of(text(input, "url")).as_deref() == Some(&key))
+            .position(|input| super::links::key_of(input.text("url")).as_deref() == Some(&key))
     });
     // Whatever joined a script of one source is that source's (a Drive folder's recordings).
     known
@@ -153,11 +149,13 @@ pub fn claim(script: &Value, parts: &[Value], part: &Value) -> Option<u64> {
                 .any(|one| source_of(script, one) == Some(source))
         };
         let coming = |source: u64| {
-            list(script, "missing")
+            script
+                .items("missing")
                 .iter()
                 .any(|one| one.unsigned("source") == Some(source))
         };
-        list(script, "brief")
+        script
+            .items("brief")
             .iter()
             .zip(1_u64..)
             .find(|(input, source)| {
@@ -176,7 +174,7 @@ pub fn name(script: &mut Value, named: &[(Option<u64>, String)]) {
         return;
     };
     for (input, source) in inputs.iter_mut().zip(1_u64..) {
-        if text(input, "title").is_empty() {
+        if input.text("title").is_empty() {
             if let Some((_, title)) = named.iter().find(|(of, _)| *of == Some(source)) {
                 store::object(input).insert("title".to_owned(), json!(title));
             }
@@ -187,7 +185,8 @@ pub fn name(script: &mut Value, named: &[(Option<u64>, String)]) {
 /// The producer goes on without an input, once none of its recordings is left to come.
 pub fn leave(script: &mut Value, source: u64) {
     let still = |field: &str| {
-        list(script, field)
+        script
+            .items(field)
             .iter()
             .any(|one| one.unsigned("source") == Some(source))
     };
@@ -204,7 +203,7 @@ pub fn leave(script: &mut Value, source: u64) {
 }
 
 fn title_of(input: &Value, source: u64) -> String {
-    match text(input, "title") {
+    match input.text("title") {
         "" => format!("Case {source}"),
         title => format!("“{title}”"),
     }
@@ -212,8 +211,8 @@ fn title_of(input: &Value, source: u64) -> String {
 
 /// A folder of a script from before, which kept only its links: its recordings don't say they're its.
 fn old_folder(script: &Value, input: &Value) -> bool {
-    list(script, "brief").is_empty()
-        && matches!(super::imports::drive_of(text(input, "url")), Ok((true, _)))
+    script.items("brief").is_empty()
+        && matches!(super::imports::drive_of(input.text("url")), Ok((true, _)))
 }
 
 /// An input's recordings on the script's clock.
@@ -223,10 +222,10 @@ fn stretches(script: &Value, source: u64) -> Vec<(f64, f64)> {
         // One recording, whole: the first input that has a link (or the script's only one).
         let first = brief(script)
             .iter()
-            .position(|input| !text(input, "url").is_empty())
+            .position(|input| !input.text("url").is_empty())
             .unwrap_or(0);
-        return (first as u64 + 1 == source && num(script, "durationMs") > 0.0)
-            .then(|| (0.0, num(script, "durationMs")))
+        return (first as u64 + 1 == source && script.number_or_zero("durationMs") > 0.0)
+            .then(|| (0.0, script.number_or_zero("durationMs")))
             .into_iter()
             .collect();
     }
@@ -234,8 +233,8 @@ fn stretches(script: &Value, source: u64) -> Vec<(f64, f64)> {
         .iter()
         .filter(|part| part.get("reuse").is_none() && source_of(script, part) == Some(source))
         .map(|part| {
-            let start = num(part, "startMs");
-            (start, start + num(part, "durationMs"))
+            let start = part.number_or_zero("startMs");
+            (start, start + part.number_or_zero("durationMs"))
         })
         .collect()
 }
@@ -247,8 +246,8 @@ pub fn told(script: &Value) -> String {
         .iter()
         .zip(1_u64..)
         .map(|(input, source)| {
-            let title = match text(input, "title") {
-                "" => text(input, "url"),
+            let title = match input.text("title") {
+                "" => input.text("url"),
                 title => title,
             };
             let footage: Vec<String> = stretches(script, source)
@@ -299,7 +298,7 @@ pub fn gaps(script: &Value) -> Vec<Value> {
         let title = title_of(input, source);
         let here = stretches(script, source);
         if here.is_empty() {
-            out.push(if text(input, "url").is_empty() {
+            out.push(if input.text("url").is_empty() {
                 blocker(
                     "missing_case",
                     Some(source),
@@ -316,13 +315,14 @@ pub fn gaps(script: &Value) -> Vec<Value> {
         }
         let within = |at: f64| here.iter().any(|(start, end)| at >= *start && at < *end);
         let of_it = |clip: &Value| {
-            !store::is_cut_in(clip) && within((num(clip, "startMs") + num(clip, "endMs")) / 2.0)
+            !store::is_cut_in(clip)
+                && within((clip.number_or_zero("startMs") + clip.number_or_zero("endMs")) / 2.0)
         };
         if !clips.iter().any(of_it) {
             let heard = store::truthy(script.get("noSpeech"))
                 || store::words(script)
                     .iter()
-                    .any(|word| within(num(word, "startMs")));
+                    .any(|word| within(word.number_or_zero("startMs")));
             out.push(if heard {
                 blocker(
                     "missing_footage",
@@ -350,19 +350,19 @@ pub fn gaps(script: &Value) -> Vec<Value> {
 }
 
 fn told_by(clip: &Value) -> bool {
-    store::is_cut_in(clip) && !text(clip, "narration").trim().is_empty()
+    store::is_cut_in(clip) && !clip.text("narration").trim().is_empty()
 }
 
 /// Whether Claude can fill a gap from what's here: the footage and its words are in, only the script lacks them.
 pub fn fillable(gap: &Value) -> bool {
-    matches!(text(gap, "type"), "missing_footage" | "missing_narration")
+    matches!(gap.text("type"), "missing_footage" | "missing_narration")
         && gap.get("source").is_some_and(Value::is_u64)
 }
 
 /// Whether a blocker says a case is missing something, as a gap does. A wrong fact in a case with no footage is another
 /// matter: filling the footage doesn't settle it, and it doesn't stand for the footage.
 fn lacking(one: &Value) -> bool {
-    text(one, "type").starts_with("missing_")
+    one.text("type").starts_with("missing_")
 }
 
 /// What the script lacks now: what Rust sees, and what the last check left.
@@ -371,7 +371,7 @@ pub fn standing(script: &Value) -> Vec<Value> {
     let same = |one: &Value, field: &str, value: &Value| one.get(field) == Some(value);
     let kept: Vec<&Value> = script
         .get("check")
-        .map_or(&[][..], |check| list(check, "blockers"))
+        .map_or(&[][..], |check| check.items("blockers"))
         .iter()
         .filter(|one| match one.get("seen") {
             None => true,
@@ -398,7 +398,7 @@ pub fn standing(script: &Value) -> Vec<Value> {
 /// Everything keeping the script from being ready now: what it lacks, and rewrites waiting on the producer.
 fn open(script: &Value) -> Vec<Value> {
     let mut out = standing(script);
-    match list(script, "proposals").len() {
+    match script.items("proposals").len() {
         0 => {}
         1 => out.push(blocker(
             "correction",
@@ -422,7 +422,7 @@ pub fn asks(script: &Value) -> String {
             let source = one
                 .unsigned("source")
                 .map_or_else(String::new, |source| format!(" (source {source})"));
-            format!("- {}{source}: {}", text(one, "type"), text(one, "reason"))
+            format!("- {}{source}: {}", one.text("type"), one.text("reason"))
         })
         .collect();
     let left = if left.is_empty() {
@@ -476,7 +476,7 @@ fn pending(script: &Value) -> bool {
 pub fn left(script: &Value) -> Vec<Value> {
     script
         .get("check")
-        .map_or(&[][..], |check| list(check, "blockers"))
+        .map_or(&[][..], |check| check.items("blockers"))
         .to_vec()
 }
 
@@ -512,7 +512,7 @@ pub fn of(script: &Value) -> Option<Value> {
     let why = |open: &[Value]| -> Vec<String> {
         open.iter()
             .take(MOST_REASONS)
-            .map(|one| crate::diag::gist(text(one, "reason"), MOST_REASON))
+            .map(|one| crate::diag::gist(one.text("reason"), MOST_REASON))
             .collect()
     };
     let open = open(script);
@@ -537,8 +537,8 @@ pub fn shown(row: &Value, now: u64) -> Value {
     };
     let mut state = state.clone();
     let at = state.unsigned("at").unwrap_or(0);
-    if text(&state, "state") == "writing" && now.saturating_sub(at) > PENDING_MS {
-        let mut why = list(&state, "reasons").to_vec();
+    if state.text("state") == "writing" && now.saturating_sub(at) > PENDING_MS {
+        let mut why = state.items("reasons").to_vec();
         why.push(json!(CUT_OFF));
         let fields = store::object(&mut state);
         fields.insert("state".to_owned(), json!("attention"));
@@ -590,8 +590,9 @@ mod tests {
         let row = store::summary(script, None);
         let readiness = shown(&row, now_ms());
         (
-            text(&readiness, "state").to_owned(),
-            list(&readiness, "reasons")
+            readiness.text("state").to_owned(),
+            readiness
+                .items("reasons")
                 .iter()
                 .filter_map(|one| one.as_str().map(str::to_owned))
                 .collect(),
@@ -604,7 +605,7 @@ mod tests {
             .get_mut("clips")
             .and_then(Value::as_array_mut)
             .unwrap_or_else(|| panic!("clips"))
-            .retain(|clip| !gone.iter().any(|id| id == text(clip, "id")));
+            .retain(|clip| !gone.iter().any(|id| id == clip.text("id")));
     }
 
     #[test]
@@ -728,11 +729,11 @@ mod tests {
             )],
             false,
         );
-        assert_eq!(text(&standing(&script)[0], "type"), "missing_transcript");
+        assert_eq!(standing(&script)[0].text("type"), "missing_transcript");
         assert!(!gaps(&script).iter().any(fillable));
         // Transcribed: what's left is writing it in, which Claude can do.
         store::object(&mut script).insert("words".to_owned(), heard);
-        assert_eq!(text(&standing(&script)[0], "type"), "missing_footage");
+        assert_eq!(standing(&script)[0].text("type"), "missing_footage");
         assert!(gaps(&script).iter().any(fillable));
     }
 
@@ -780,7 +781,7 @@ mod tests {
         let mut script = compilation(2);
         set(&mut script, Vec::new(), true);
         let row = store::summary(&script, None);
-        assert_eq!(text(&shown(&row, now_ms()), "state"), "writing");
+        assert_eq!(shown(&row, now_ms()).text("state"), "writing");
         let later = shown(&row, now_ms() + PENDING_MS + 1);
         assert_eq!(later["reasons"], json!([CUT_OFF]), "{later}");
         assert_eq!(later["state"], "attention");

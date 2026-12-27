@@ -104,26 +104,25 @@ pub fn drew(thumb: &Thumbnail, comment: &str) -> Option<String> {
         .map(|one| one.drew.unwrap_or_default())
 }
 
-fn text_of<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    value.string(name)
-}
-
-fn number(value: &Value, name: &str) -> f64 {
-    value.number(name).unwrap_or(0.0)
-}
-
 /// A mark's own point on the canvas (an arrow's end, the middle of a shape) and what it is in words.
 fn mark_words(mark: &Value) -> (f64, f64, String) {
-    let (x, y) = (number(mark, "x") * WIDTH, number(mark, "y") * HEIGHT);
-    let (w, h) = (number(mark, "w") * WIDTH, number(mark, "h") * HEIGHT);
-    let colour = text_of(mark, "color")
+    let (x, y) = (
+        mark.number_or_zero("x") * WIDTH,
+        mark.number_or_zero("y") * HEIGHT,
+    );
+    let (w, h) = (
+        mark.number_or_zero("w") * WIDTH,
+        mark.number_or_zero("h") * HEIGHT,
+    );
+    let colour = mark
+        .string("color")
         .filter(|named| ["yellow", "green", "blue", "white"].contains(named))
         .unwrap_or("red");
-    if text_of(mark, "shape") == Some("arrow") {
+    if mark.string("shape") == Some("arrow") {
         let (x, y) = (x + w, y + h);
         return (x, y, format!("a {colour} arrow to {x:.0}, {y:.0}"));
     }
-    let shape = if text_of(mark, "shape") == Some("circle") {
+    let shape = if mark.string("shape") == Some("circle") {
         "circle"
     } else {
         "square"
@@ -167,17 +166,17 @@ fn take_in(thumb: &mut Thumbnail, given: &Value) -> bool {
     };
     let before = (review.clone(), thumb.comments.clone());
     let theirs = |note: &&Value| !crate::review_notes::from_app(note);
-    let at = |note: &Value| number(note, "createdAt") as i64;
+    let at = |note: &Value| note.number_or_zero("createdAt") as i64;
     for note in all.iter().filter(theirs) {
-        let (Some(id), None) = (text_of(note, "noteId"), text_of(note, "parentId")) else {
+        let (Some(id), None) = (note.string("noteId"), note.string("parentId")) else {
             continue;
         };
         if let Some(known) = review.notes.iter().find(|one| one.id == id) {
             // Settled here, and said there not to have been fixed since.
             let missed = note
                 .get("notFixed")
-                .map_or(0, |missed| number(missed, "at") as i64);
-            if text_of(note, "status") == Some("open") {
+                .map_or(0, |missed| missed.number_or_zero("at") as i64);
+            if note.string("status") == Some("open") {
                 if let Some(comment) = comment_mut(thumb, &known.comment) {
                     if comment
                         .settled
@@ -190,7 +189,7 @@ fn take_in(thumb: &mut Thumbnail, given: &Value) -> bool {
             }
             continue;
         }
-        if text_of(note, "status") != Some("open") {
+        if note.string("status") != Some("open") {
             continue;
         }
         let waiting = thumb
@@ -214,13 +213,13 @@ fn take_in(thumb: &mut Thumbnail, given: &Value) -> bool {
                         .map(|first| first.id.clone())
                 })
             });
-        let words = text_of(note, "text").unwrap_or_default();
+        let words = note.string("text").unwrap_or_default();
         let words = if words.trim().is_empty() {
             "See what's drawn."
         } else {
             words
         };
-        let who = text_of(note, "author").unwrap_or("Someone");
+        let who = note.string("author").unwrap_or("Someone");
         let Ok(made) = add_comment(thumb, x, y, words, who, version.as_deref()) else {
             continue;
         };
@@ -235,8 +234,7 @@ fn take_in(thumb: &mut Thumbnail, given: &Value) -> bool {
         });
     }
     for reply in all.iter().filter(theirs) {
-        let (Some(id), Some(parent)) = (text_of(reply, "noteId"), text_of(reply, "parentId"))
-        else {
+        let (Some(id), Some(parent)) = (reply.string("noteId"), reply.string("parentId")) else {
             continue;
         };
         let Some(note) = review.notes.iter_mut().find(|one| one.id == parent) else {
@@ -248,8 +246,8 @@ fn take_in(thumb: &mut Thumbnail, given: &Value) -> bool {
         note.heard.push(id.to_owned());
         if let Some(comment) = comment_mut(thumb, &note.comment) {
             comment.replies.get_or_insert_with(Vec::new).push(Reply {
-                by: text_of(reply, "author").unwrap_or("Someone").to_owned(),
-                text: text_of(reply, "text").unwrap_or_default().to_owned(),
+                by: reply.string("author").unwrap_or("Someone").to_owned(),
+                text: reply.string("text").unwrap_or_default().to_owned(),
                 at: at(reply),
             });
         }
@@ -257,7 +255,7 @@ fn take_in(thumb: &mut Thumbnail, given: &Value) -> bool {
     // Taken back by who wrote it.
     let there: HashSet<&str> = all
         .iter()
-        .filter_map(|note| text_of(note, "noteId"))
+        .filter_map(|note| note.string("noteId"))
         .collect();
     let gone: Vec<String> = review
         .notes
@@ -443,7 +441,7 @@ pub async fn share(app: &Arc<App>, id: &str) -> Result<String, Failure> {
         .filter(|one| one.get("deleted") != Some(&Value::Bool(true)))
         .filter_map(|one| {
             let n = one.get("n").and_then(crate::team_docs::number)?;
-            Some((n, text_of(one, "key")?.to_owned()))
+            Some((n, one.owned_string("key")?))
         })
         .collect();
     let mut newest = given
@@ -530,7 +528,7 @@ pub async fn share(app: &Arc<App>, id: &str) -> Result<String, Failure> {
         )
         .await?;
         let (Some(link), Some(n)) = (
-            text_of(&made, "url"),
+            made.string("url"),
             made.get("version").and_then(crate::team_docs::number),
         ) else {
             return Err(said("The review site didn't give a link.".to_owned()));
@@ -619,18 +617,18 @@ async fn say_pictures(app: &App, id: &str, n: i64, pictures: Value) -> Result<()
 fn to_resolve<'a>(comment: &'a ThumbComment, note: &Value) -> Option<&'a super::types::Settled> {
     let missed = note
         .get("notFixed")
-        .map_or(0, |missed| number(missed, "at") as i64);
+        .map_or(0, |missed| missed.number_or_zero("at") as i64);
     comment
         .settled
         .as_ref()
-        .filter(|done| text_of(note, "status") == Some("open") && done.at >= missed)
+        .filter(|done| note.string("status") == Some("open") && done.at >= missed)
 }
 
 /// The comments settled in Edit marked done on the review as it was `given`, fixed in its version `n`; then what's
 /// new there brought in.
 async fn carried(app: &Arc<App>, thumb: &Thumbnail, n: i64, given: Value) -> Result<(), Failure> {
     for note in given.items("notes") {
-        let Some(id) = text_of(note, "noteId") else {
+        let Some(id) = note.string("noteId") else {
             continue;
         };
         let comment = review_of(thumb)

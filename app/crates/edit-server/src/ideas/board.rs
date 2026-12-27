@@ -134,11 +134,7 @@ pub async fn lanes(app: &App, at: &Where) -> Result<Vec<Value>, Failure> {
         30,
     )
     .await?;
-    Ok(list_of(&found, "lanes"))
-}
-
-fn list_of(value: &Value, field: &str) -> Vec<Value> {
-    value.items(field).to_vec()
+    Ok(found.items("lanes").to_vec())
 }
 
 /// The cards anywhere on the board that already have these videos, by video id.
@@ -187,18 +183,16 @@ pub async fn approved(app: &App, at: &Where) -> Result<Vec<Approved>, Failure> {
         60,
     )
     .await?;
-    Ok(list_of(&found, "titles")
+    Ok(found
+        .items("titles")
+        .to_vec()
         .iter()
         .map(|one| Approved {
-            title: text(one, "title"),
-            url: text(one, "url"),
+            title: one.text("title").to_owned(),
+            url: one.text("url").to_owned(),
             cover: one.owned_string("cover"),
         })
         .collect())
-}
-
-fn text(value: &Value, field: &str) -> String {
-    value.text(field).to_owned()
 }
 
 /// Where each sent card is now: `{cardId: {list, closed, approved, changes, missing}}`.
@@ -252,7 +246,7 @@ pub async fn changes(app: &App, at: &Where) -> Result<Vec<Value>, Failure> {
         90,
     )
     .await?;
-    Ok(list_of(&found, "cards"))
+    Ok(found.items("cards").to_vec())
 }
 
 /// One card, whole: `{id, name, url, list, comments, cover, desc, closed, changes, attachments}`.
@@ -271,13 +265,14 @@ pub async fn card(app: &App, id: &str, at: &Where) -> Result<Value, Failure> {
 
 /// A card's comments as an idea keeps them.
 pub fn comments_of(card: &Value) -> Vec<Comment> {
-    list_of(card, "comments")
+    card.items("comments")
+        .to_vec()
         .iter()
         .map(|one| Comment {
-            id: text(one, "id"),
-            text: text(one, "text"),
-            author: text(one, "author"),
-            at: text(one, "at"),
+            id: one.text("id").to_owned(),
+            text: one.text("text").to_owned(),
+            author: one.text("author").to_owned(),
+            at: one.text("at").to_owned(),
         })
         .collect()
 }
@@ -368,10 +363,10 @@ pub async fn send(app: &App, idea: &Idea, lane: &str, by: &str) -> Result<Card, 
     app.ideas.board.forget();
     // The board it went to stays the card's, whatever the channel's is later.
     Ok(Card {
-        card_id: text(&sent, "cardId"),
-        url: text(&sent, "url"),
-        lane: text(&sent, "lane"),
-        list: text(&sent, "list"),
+        card_id: sent.text("cardId").to_owned(),
+        url: sent.text("url").to_owned(),
+        lane: sent.text("lane").to_owned(),
+        list: sent.text("list").to_owned(),
         sent_at: idea.card.as_ref().map_or_else(now, |card| card.sent_at),
         sent_by: idea
             .card

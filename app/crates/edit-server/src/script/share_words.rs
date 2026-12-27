@@ -1,7 +1,7 @@
 //! Hand a script's timings to Edit on each original's clock. Only a
 //! verified full transcript may populate the full-hearing slot. Captions
 //! and Apple transcripts go in the partial slot with exact speech spans.
-use super::{store, tidy::num};
+use super::store;
 use crate::fields::Fields as _;
 use crate::{
     cloud_media,
@@ -39,8 +39,8 @@ fn own(
         .collect::<Vec<_>>();
     let rough = whole.is_none();
     for word in store::words(script) {
-        let start = (num(word, "startMs") - offset) / 1000.;
-        let end = (num(word, "endMs") - offset).max(0.) / 1000.;
+        let start = (word.number_or_zero("startMs") - offset) / 1000.;
+        let end = (word.number_or_zero("endMs") - offset).max(0.) / 1000.;
         if start < 0. || start >= length / 1000. {
             continue;
         }
@@ -51,7 +51,7 @@ fn own(
             None
         };
         out.words.push(Word {
-            text: store::text(word, "text").into(),
+            text: word.text("text").into(),
             start,
             end,
             speaker,
@@ -109,7 +109,7 @@ pub(crate) async fn share(app: &App, dir: &Path, script: &Value) {
     let parts = store::parts(script);
     for index in 0..parts.len().max(1) {
         let part = parts.get(index).unwrap_or(script);
-        let url = store::text(part, if parts.is_empty() { "sourceUrl" } else { "url" });
+        let url = part.text(if parts.is_empty() { "sourceUrl" } else { "url" });
         let source = part
             .owned_string("mediaSource")
             .or_else(|| super::sources::video_id(url).map(|id| format!("youtube:{id}")))
@@ -137,8 +137,8 @@ pub(crate) async fn share(app: &App, dir: &Path, script: &Value) {
         let words = own(
             script,
             index,
-            num(part, "startMs"),
-            num(part, "durationMs"),
+            part.number_or_zero("startMs"),
+            part.number_or_zero("durationMs"),
             whole,
         );
         if words.words.is_empty() {

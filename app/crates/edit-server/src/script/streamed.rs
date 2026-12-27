@@ -94,10 +94,10 @@ pub(crate) fn remember(dir: &Path, file: Option<&Path>, source: &str, key: &str,
         .map(|p| p.to_string_lossy().replace('\\', "/"));
     let mut kept = entries(dir);
     kept.retain(|one| {
-        store::text(one, "source") != source
+        one.text("source") != source
             && relative
                 .as_ref()
-                .is_none_or(|file| store::text(one, "file") != file)
+                .is_none_or(|file| one.text("file") != file)
     });
     let mut entry = json!({"source":source,"key":key,"file":relative});
     if pending {
@@ -108,8 +108,8 @@ pub(crate) fn remember(dir: &Path, file: Option<&Path>, source: &str, key: &str,
 }
 
 fn master(entry: &Value) -> Option<(&str, &str)> {
-    let source = store::text(entry, "source");
-    let key = store::text(entry, "key");
+    let source = entry.text("source");
+    let key = entry.text("key");
     let sha = source.strip_prefix("sha256:")?;
     (sha.len() == 64
         && sha.bytes().all(|c| c.is_ascii_hexdigit())
@@ -120,7 +120,7 @@ fn master(entry: &Value) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn with_shared_keys(dir: &Path, mut script: Value) -> Value {
-    if store::text(&script, "sourceKind") != "compilation" {
+    if script.text("sourceKind") != "compilation" {
         return script;
     }
     let Some(parts) = script.get_mut("parts").and_then(Value::as_array_mut) else {
@@ -130,10 +130,7 @@ pub(crate) fn with_shared_keys(dir: &Path, mut script: Value) -> Value {
         .iter_mut()
         .filter(|part| {
             part.get("mediaSource").is_none()
-                && matches!(
-                    super::imports::drive_of(store::text(part, "url")),
-                    Ok((true, _))
-                )
+                && matches!(super::imports::drive_of(part.text("url")), Ok((true, _)))
         })
         .peekable();
     if candidates.peek().is_none() {
@@ -148,11 +145,11 @@ pub(crate) fn with_shared_keys(dir: &Path, mut script: Value) -> Value {
         return script;
     };
     for part in candidates {
-        let url = store::text(part, "url");
+        let url = part.text("url");
         let mut hits = videos
             .iter()
             .enumerate()
-            .filter(|(_, v)| store::text(v, "url") == url);
+            .filter(|(_, v)| v.text("url") == url);
         let Some((index, _)) = hits.next() else {
             continue;
         };
@@ -160,7 +157,7 @@ pub(crate) fn with_shared_keys(dir: &Path, mut script: Value) -> Value {
             continue;
         }
         let file = format!("compilation/{index:02}.mp4");
-        let mut rows = kept.iter().filter(|row| store::text(row, "file") == file);
+        let mut rows = kept.iter().filter(|row| row.text("file") == file);
         let Some(row) = rows.next() else { continue };
         if rows.next().is_some() || store::truthy(row.get("pending")) {
             continue;
@@ -181,7 +178,7 @@ pub(crate) fn landed(app: &App, dir: &Path, source: &str, key: &str) {
         let mut kept = entries(dir);
         let Some(row) = kept
             .iter_mut()
-            .find(|row| store::text(row, "source") == source && store::text(row, "key") == key)
+            .find(|row| row.text("source") == source && row.text("key") == key)
         else {
             return;
         };
@@ -227,7 +224,7 @@ pub(super) fn settle_pending(app: &Arc<App>) {
                     let Some((source, key)) = master(entry) else {
                         continue;
                     };
-                    let file = store::text(entry, "file");
+                    let file = entry.text("file");
                     if !file.starts_with("compilation/") || file.contains("..") {
                         continue;
                     }
@@ -291,16 +288,16 @@ fn unnoted(dir: &Path) -> Vec<FromDrive> {
     let recordings = list(&read("drive/manifest.json"), "recordings");
     let compiled =
         videos.iter().enumerate().filter_map(|(at, video)| {
-            match super::imports::drive_of(store::text(video, "url")) {
+            match super::imports::drive_of(video.text("url")) {
                 Ok((false, id)) => Some((format!("compilation/{at:02}.mp4"), id)),
                 _ => None,
             }
         });
     let case = recordings.iter().enumerate().map(|(at, one)| {
-        let extension = super::imports::extension(store::text(one, "name"));
+        let extension = super::imports::extension(one.text("name"));
         (
             format!("drive/{at:02}.{extension}"),
-            store::text(one, "id").to_owned(),
+            one.text("id").to_owned(),
         )
     });
     let mut kept = entries(dir);
@@ -309,8 +306,8 @@ fn unnoted(dir: &Path) -> Vec<FromDrive> {
         let source = format!("drive:{id}");
         // One copy of a source is noted: a second of the same video stays.
         if kept.iter().any(|row| {
-            store::text(row, "file") == file
-                || (store::text(row, "source") == source && !store::text(row, "file").is_empty())
+            row.text("file") == file
+                || (row.text("source") == source && !row.text("file").is_empty())
         }) {
             continue;
         }
@@ -432,7 +429,7 @@ fn settled(app: &App, data: &Path, id: &str, dir: &Path) -> bool {
         .lists
         .row_of(dir)
         .or_else(|| store::read(dir).ok())
-        .is_some_and(|row| store::text(&row, "status") == "ready");
+        .is_some_and(|row| row.text("status") == "ready");
     ready
         && !app.script.working(id)
         && !super::archive::archived(data, id)

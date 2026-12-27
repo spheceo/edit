@@ -17,8 +17,8 @@ use crate::App;
 pub async fn of(app: &App, dir: &Path, script: &Value, research: Option<&Value>) -> Vec<String> {
     crate::names::names_for(
         app,
-        store::text(script, "id"),
-        store::text(script, "title"),
+        script.text("id"),
+        script.text("title"),
         &sources(script, research),
         &dir.join("names.json"),
     )
@@ -30,7 +30,7 @@ pub async fn of(app: &App, dir: &Path, script: &Value, research: Option<&Value>)
 fn sources(script: &Value, research: Option<&Value>) -> Vec<Source> {
     let mut out: Vec<Source> = store::parts(script)
         .iter()
-        .map(|part| store::text(part, "title"))
+        .map(|part| part.text("title"))
         .filter(|title| !title.trim().is_empty())
         .enumerate()
         .map(|(index, title)| Source {
@@ -47,10 +47,10 @@ fn sources(script: &Value, research: Option<&Value>) -> Vec<Source> {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        let text = format!("{}\n{}", store::text(article, "summary"), facts.join("\n"));
+        let text = format!("{}\n{}", article.text("summary"), facts.join("\n"));
         if !text.trim().is_empty() {
             out.push(Source {
-                title: store::text(article, "title").to_owned(),
+                title: article.text("title").to_owned(),
                 text,
             });
         }
@@ -59,12 +59,7 @@ fn sources(script: &Value, research: Option<&Value>) -> Vec<Source> {
     for clip in store::clips(script) {
         said.extend(clip.string("narration"));
         let notes = clip.array("notes");
-        said.extend(
-            notes
-                .into_iter()
-                .flatten()
-                .map(|note| store::text(note, "text")),
-        );
+        said.extend(notes.into_iter().flatten().map(|note| note.text("text")));
     }
     let narration = said.join("\n").trim().to_owned();
     if narration.chars().count() >= 40 {

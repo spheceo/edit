@@ -296,7 +296,7 @@ pub fn state(app: &App, data: &Path, id: &str, dir: &Path) -> Option<Value> {
     let doing = coming
         .then(|| app.script.footage.status(data, id))
         .flatten()
-        .map(|status| store::text(&status, "stage").to_owned())
+        .map(|status| status.text("stage").to_owned())
         .filter(|stage| !stage.is_empty());
     let preview =
         store::proxy_path(dir).is_file() || (!archived && preview_in_cloud(app, data, id));
@@ -549,7 +549,7 @@ fn start_back(app: &Arc<App>, data: &Path, id: &str) -> Result<(), String> {
         return Ok(());
     }
     let title = store::read(&dir)
-        .map(|script| store::text(&script, "title").to_owned())
+        .map(|script| script.text("title").to_owned())
         .map_err(|error| error.message)?;
     let (doing, data_in, id_in) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
     app.script

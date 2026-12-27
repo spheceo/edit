@@ -1639,6 +1639,223 @@
     "name": "search_youtube"
   },
   {
+    "name": "read_kanban",
+    "description": "The team's boards on Kanban (kanban.spheceo.com; the same boards and cards are on Trello). With nothing given: the card this work is from, and the list it's on now (the person's boards when it's from none). link: any card's or board's link. A card comes with its list, labels, people, due date, description, checklists, attachments and comments, and the lists it can move to. A board comes with its lists and the first cards on each; add list for all of one list's cards. find: cards by words, on one board or all of them.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "link": {
+          "type": "string",
+          "description": "A card's or a board's link, on Kanban or Trello."
+        },
+        "board": {
+          "type": "string",
+          "description": "A board's name."
+        },
+        "list": {
+          "type": "string",
+          "description": "With a board: one of its lists, by name."
+        },
+        "find": {
+          "type": "string",
+          "description": "Words to find cards by."
+        },
+        "boards": {
+          "type": "boolean",
+          "description": "true: the boards the person has."
+        },
+        "project_id": {
+          "type": "string",
+          "description": "Defaults to the project open in the UI."
+        }
+      }
+    }
+  },
+  {
+    "name": "change_card",
+    "description": "Changes a card on Kanban: this work's own, or the one card names. Moves it to another list, comments on it, or changes its labels, people, due date, checklists, name or description. Only what the person asked for: the whole team sees it at once. Names of lists, labels, people and items are matched to what's there, and nothing changes when one isn't.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "card": {
+          "type": "string",
+          "description": "The card's link, when it isn't this work's own."
+        },
+        "move_to": {
+          "type": "string",
+          "description": "The list to move it to, by name, on the same board."
+        },
+        "position": {
+          "type": "string",
+          "enum": [
+            "top",
+            "bottom"
+          ],
+          "description": "Where in its list. The bottom unless said."
+        },
+        "description": {
+          "type": "string",
+          "description": "Its description. Replaces the one there; empty takes it off."
+        },
+        "due": {
+          "type": "string",
+          "description": "When it's due: a day (2026-12-30), a time (2026-12-30T17:00:00+02:00), or \"none\" to take it off."
+        },
+        "assign": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "People to put on it, by name."
+        },
+        "attach": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Links to attach."
+        },
+        "comment": {
+          "type": "string",
+          "description": "A comment, signed with the person's name."
+        },
+        "done": {
+          "type": "boolean",
+          "description": "Mark it done, or not done."
+        },
+        "add_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Labels to put on it."
+        },
+        "remove_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Labels to take off."
+        },
+        "unassign": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "People to take off it."
+        },
+        "tick": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Checklist items to tick, by their words."
+        },
+        "untick": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Checklist items to untick."
+        },
+        "add_items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "New checklist items."
+        },
+        "checklist": {
+          "type": "string",
+          "description": "The checklist tick, untick and add_items mean. Leave out when it has one or none."
+        },
+        "archive": {
+          "type": "boolean",
+          "description": "true archives it, false brings it back. Cards can't be deleted."
+        },
+        "name": {
+          "type": "string",
+          "description": "Its new name."
+        },
+        "project_id": {
+          "type": "string",
+          "description": "Defaults to the project open in the UI."
+        }
+      }
+    }
+  },
+  {
+    "name": "add_card",
+    "description": "Adds a card to a list on one of the person's boards on Kanban. Only when they ask for it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "board": {
+          "type": "string",
+          "description": "The board's name or link."
+        },
+        "list": {
+          "type": "string",
+          "description": "The list's name."
+        },
+        "name": {
+          "type": "string",
+          "description": "The card's name."
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Labels to put on it."
+        },
+        "position": {
+          "type": "string",
+          "enum": [
+            "top",
+            "bottom"
+          ],
+          "description": "Where in its list. The bottom unless said."
+        },
+        "description": {
+          "type": "string",
+          "description": "Its description. Replaces the one there; empty takes it off."
+        },
+        "due": {
+          "type": "string",
+          "description": "When it's due: a day (2026-12-30), a time (2026-12-30T17:00:00+02:00), or \"none\" to take it off."
+        },
+        "assign": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "People to put on it, by name."
+        },
+        "attach": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Links to attach."
+        },
+        "comment": {
+          "type": "string",
+          "description": "A comment, signed with the person's name."
+        },
+        "project_id": {
+          "type": "string",
+          "description": "Defaults to the project open in the UI."
+        }
+      },
+      "required": [
+        "board",
+        "list",
+        "name"
+      ]
+    }
+  },
+  {
     "description": "A reviewer's comments on an export of this edit, read from its Frame.io share link (headless, about half a minute): every comment and reply with its timecode, its time and frame on this timeline (the export starts at frame 0) and the clips there (id, track, span, what it is), so each note is matched to what it's about. For a round of FEEDBACK (the feedback skill).",
     "inputSchema": {
       "properties": {

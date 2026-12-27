@@ -141,6 +141,8 @@ struct Working {
     mode: String,
     /// A channel's idea: held only to what the channel was taught, none of the house's checks.
     taught: bool,
+    /// The card it was sent to, by its link.
+    card: Option<String>,
     /// The channel whose Ideas lane it's taught from, with the lane's own tools.
     place: Option<lanes::Place>,
     by: String,
@@ -171,6 +173,13 @@ impl scoped::Session for Tools {
             .place
             .as_ref()
             .map(|place| place.channel.clone())
+    }
+
+    fn card(&self, name: &str) -> Result<Option<String>, String> {
+        if name == "add_card" {
+            return Err("An idea goes on its board with the person's Send button, with its titles and thumbnail. Say so instead of adding a card.".to_owned());
+        }
+        Ok(self.working.card.clone())
     }
 
     fn tools(&self) -> Vec<Value> {
@@ -2374,6 +2383,7 @@ async fn turn(
         id: id.to_owned(),
         mode: what.to_owned(),
         taught,
+        card: idea.card.as_ref().map(|card| card.url.clone()),
         place: lanes::Place::of(idea.channel.as_deref(), "ideas", &hex_token(8)),
         by: cx.by.to_owned(),
         style: prepared.style.clone(),

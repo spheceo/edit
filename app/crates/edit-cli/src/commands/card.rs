@@ -9,7 +9,24 @@ use crate::json::J;
 use crate::words::ago_of;
 use crate::{obj, out, Fail, Res};
 
-pub const CARD_USAGE: &str = "usage: edit card <trello-card-url> [--move <list name>] [--json]";
+pub const CARD_USAGE: &str =
+    "usage: edit card <trello or kanban card url> [--move <list name>] [--json]";
+
+/// The id in a card's link, on Trello (`trello.com/c/<id>`) or the team's Kanban, whose cards go by Trello's ids
+/// (`kanban.spheceo.com/b/<board>/<name>?card=<id>`). The server's own rule (script/trello.rs `card_id`).
+pub fn card_id(link: &str) -> Option<&str> {
+    let after = |start: &str| link.split_once(start).map(|(_, rest)| rest);
+    let id = after("trello.com/c/").or_else(|| {
+        let page = after("kanban.spheceo.com/b/")?;
+        let (_, query) = page.split_whitespace().next()?.split_once('?')?;
+        query
+            .split(['&', '#'])
+            .find_map(|part| part.strip_prefix("card="))
+    })?;
+    id.split(|char: char| !char.is_ascii_alphanumeric())
+        .next()
+        .filter(|id| !id.is_empty())
+}
 
 /// Whether a project's script source is the card `id` (the slug after the id is optional).
 pub fn source_is_card(source: Option<&str>, id: &str) -> bool {
@@ -17,13 +34,7 @@ pub fn source_is_card(source: Option<&str>, id: &str) -> bool {
     if id.is_empty() {
         return false;
     }
-    let lower = source.to_lowercase();
-    let wanted = format!("trello.com/c/{}", id.to_lowercase());
-    lower.match_indices(&wanted).any(|(at, _)| {
-        let before_ok = at == 0 || lower.get(..at).is_some_and(|before| before.ends_with('/'));
-        let after = lower.get(at + wanted.len()..).unwrap_or("");
-        before_ok && (after.is_empty() || after.starts_with(['/', '?', '#']))
-    })
+    card_id(source).is_some_and(|on| on.eq_ignore_ascii_case(id))
 }
 
 /// The script made from `card`: first by the card link saved on it, then (older scripts) by its exact title.
@@ -235,5 +246,13 @@ mod tests {
             "AbC123"
         ));
         assert!(!source_is_card(None, "AbC123"));
+        assert!(source_is_card(
+            Some("https://kanban.spheceo.com/b/BoArD123/a-board?card=AbC123"),
+            "AbC123"
+        ));
+        assert_eq!(
+            card_id("https://kanban.spheceo.com/b/BoArD123/a-board"),
+            None
+        );
     }
 }

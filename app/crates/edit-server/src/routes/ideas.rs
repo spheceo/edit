@@ -211,7 +211,7 @@ async fn source_of(app: &Arc<App>, link: &str) -> Result<Source, String> {
     if let Some(id) = youtube::video_id(link) {
         return Ok(sources::video(app, &id).await?.source);
     }
-    if link.contains("trello.com/c/") {
+    if crate::script::trello::card_id(link).is_some() {
         return Err(
             "That's a Trello card: open cards waiting on changes from Home's Needs you.".to_owned(),
         );

@@ -89,7 +89,6 @@ pattern!(PLAIN_START, r"^(\d+(?:\.\d+)?)s?$");
 pattern!(CLOCK_START, r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$");
 pattern!(REVIEW_HOST, r"^feedback\.spheceo\.com$|^feedback\.[\w.-]+$");
 pattern!(REVIEW_PATH, r"^/r/([\w-]{16,64})/?$");
-pattern!(TRELLO_PATH, r"^/c/[a-zA-Z0-9]+(?:/|$)");
 pattern!(SOURCE_URL, r#"https?://[^\s<>"\]]+"#);
 pattern!(
     CASE_HEADING,
@@ -1745,7 +1744,9 @@ pub fn source_kind(value: &str) -> Option<&'static str> {
     if review_code(value).is_some() {
         return Some("video");
     }
-    if host == "trello.com" && is(&TRELLO_PATH, url.path()) {
+    if ["trello.com", "kanban.spheceo.com"].contains(&host)
+        && super::trello::card_id(value).is_some()
+    {
         return Some("trello");
     }
     None
@@ -1965,9 +1966,7 @@ pub fn card_sources(card: &Value) -> Vec<Source> {
 
 /// A Trello card through the relay.
 async fn read_card(app: &App, url: &str) -> Result<Value, String> {
-    let id = parsed_url(url)
-        .and_then(|parsed| parsed.path().split('/').nth(2).map(str::to_owned))
-        .unwrap_or_default();
+    let id = super::trello::card_id(url).unwrap_or_default();
     super::trello::trello(
         app,
         Method::GET,
@@ -2734,7 +2733,6 @@ mod tests {
             &CLOCK_START,
             &REVIEW_HOST,
             &REVIEW_PATH,
-            &TRELLO_PATH,
             &SOURCE_URL,
             &CASE_HEADING,
             &CASE_AHEAD,

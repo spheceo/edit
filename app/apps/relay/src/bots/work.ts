@@ -1,7 +1,8 @@
 // The four kinds of work a bot starts and follows in Edit (an edit, a script, an idea, a thumbnail), each answered the
 // same way whatever Edit keeps underneath. Named `kind:id`; a link into Edit is taken too.
 
-import { ask, computersOf, forNew, Missing, NONE_ONLINE, pick, reach, Refused, slug, type Ctx, type Row } from "./computers";
+import { isCard } from "@edit/types/cards";
+import { ask, computersOf, forNew, Missing, NONE_ONLINE, onlineOf, pick, reach, Refused, slug, type Ctx, type Row } from "./computers";
 import { livePortCtx } from "../db/port-kit";
 import { answerOf } from "../db/ports";
 import type { Listed } from "../devices";
@@ -150,6 +151,33 @@ export async function bring(ctx: Ctx, work: Work, named: string | null): Promise
 export function editOf(script: Row): string | null {
   const id = text(inner(script, "edit"), "project") ?? text(script, "editProject");
   return id === null ? null : `edit:${id}`;
+}
+
+/**
+ * The card a work is from, by its link: the one its script was started from, an edit's own, or the one an idea was sent
+ * to. Any computer can say, wherever the work is: each lists the team's edits and scripts.
+ */
+export async function cardOf(ctx: Ctx, work: Work): Promise<string> {
+  if (work.kind === "thumbnail") throw new Refused("A thumbnail has no card. Give the card's link, or find it with read_kanban.");
+  const isIt = (link: string | null) => (link !== null && isCard(link) ? link : null);
+  let refused: Refused | null = null;
+  for (const computer of await onlineOf(ctx)) {
+    try {
+      let card: string | null = null;
+      if (work.kind === "idea") card = isIt(text(inner(doc(work, await ask(ctx, computer, "GET", pathOf(work))), "card"), "url"));
+      else {
+        const scripts = rows((await ask(ctx, computer, "GET", "/api/host/scripts?all=1")).scripts);
+        card = isIt(text(scripts.find((one) => (work.kind === "script" ? one.id === work.id : editOf(one) === nameOf(work)) && isIt(text(one, "trello")) !== null), "trello"));
+        if (card === null && work.kind === "edit") card = isIt(text(rows((await ask(ctx, computer, "GET", "/api/host/projects")).projects).find((one) => one.id === work.id), "script_source"));
+      }
+      if (card !== null) return card;
+    } catch (error) {
+      if (!(error instanceof Refused)) throw error;
+      refused ??= error;
+    }
+  }
+  if (refused !== null) throw refused;
+  throw new Refused(`${nameOf(work)} wasn't made from a card, as far as Edit knows. Find its card with read_kanban (find, with words from its name).`);
 }
 
 export const cut = (value: string, most: number) => (value.length > most ? `${value.slice(0, most)}…` : value);

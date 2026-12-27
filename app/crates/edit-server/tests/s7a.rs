@@ -29,8 +29,10 @@ use base64::Engine;
 use common::{Client, Home};
 use edit_core::ScriptBlock;
 use edit_server::cloud::SCRIPT_KEYS;
+use edit_server::mcp::scoped::Server;
 use edit_server::script::docs::{KIND_PROPERTY, SCRIPT_PROPERTY};
 use edit_server::script::locks::{State as LockState, LOCK_PREFIX};
+use edit_server::script::turn_tools;
 use edit_server::script::{cloud as script_cloud, speech, storage, streamed};
 use serde_json::{json, Value};
 
@@ -83,6 +85,8 @@ struct World {
     scripts: BTreeMap<String, Value>,
     calls: Vec<(String, Value)>,
     moves: Vec<Value>,
+    /// What Kanban was asked: ("read", the arguments).
+    kanban: Vec<(String, Value)>,
     /// Docs a script is read from: id → (name, HTML).
     docs: HashMap<String, (String, String)>,
     spoken_audio: HashMap<String, Vec<u8>>,
@@ -617,6 +621,20 @@ async fn trello_move(
     Json(json!({ "ok": true, "list": "Scripted" })).into_response()
 }
 
+async fn kanban(
+    State(world): State<Shared>,
+    headers: HeaderMap,
+    Path(does): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    signed(&world, &headers, "kanban");
+    if body["move_to"] == "Nowhere" {
+        return refused(StatusCode::NOT_FOUND, "There's no list called Nowhere.");
+    }
+    world.lock().unwrap().kanban.push((does, body));
+    Json(json!({ "card": "Two stops", "list": "Scripted" })).into_response()
+}
+
 fn google_refused(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": { "message": message } }))).into_response()
 }
@@ -791,6 +809,7 @@ async fn mock() -> (String, Shared) {
         .route("/v1/trello/cards", get(trello_cards))
         .route("/v1/trello/card", get(trello_card))
         .route("/v1/trello/card/move", post(trello_move))
+        .route("/v1/kanban/{does}", post(kanban))
         .route("/v1/google/{*rest}", any(google))
         .route("/v1/speech", post(speak))
         .route("/v1/transcribe", post(transcribe))
@@ -2191,8 +2210,16 @@ async fn trello_and_google_docs_answer_through_the_relay() {
         .await;
     assert_eq!(
         error_of(&not_trello),
-        "That isn't a Trello card link (trello.com/c/…)."
+        "That isn't a card's link: open the card on Kanban or Trello and copy its link."
     );
+
+    // The same card by its link on Kanban.
+    let there = "https://kanban.spheceo.com/b/BoArD123/a-board?card=AbCdEf12";
+    let same = client
+        .post("/api/script/trello/card", json!({ "link": there }))
+        .await;
+    assert_eq!(same.json()["url"], card["url"], "{}", same.text());
+    assert_eq!(same.json()["lines"], card["lines"]);
 
     // A card moved to another list; a list the board doesn't have says which it has.
     let moved = client
@@ -2786,6 +2813,118 @@ async fn a_failed_recording_upload_is_reported_and_held_narration_pays_for_nothi
             .count(),
         2
     );
+}
+
+/// A chat's tool called at `path`: (failed, its words).
+async fn told(client: &Client, path: &str, name: &str, args: Value) -> (bool, String) {
+    let answer = client
+        .post(
+            path,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }),
+        )
+        .await
+        .json();
+    let result = &answer["result"];
+    assert!(result.is_object(), "{answer}");
+    (
+        result["isError"] == json!(true),
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chats_see_and_move_their_card_on_kanban() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let asked = || std::mem::take(&mut world.lock().unwrap().kanban);
+    let card = "https://trello.com/c/AbCdEf12/two-stops";
+    let there = "https://kanban.spheceo.com/b/BoArD123/a-board?card=ZzYyXx99";
+
+    // A script's chat: its own card when none is named, another by its link, whichever tool the link is given to.
+    let session = Arc::new(turn_tools::Session::new(
+        &client.app,
+        home.path(),
+        &json!({ "id": SCRIPT, "title": "Two stops", "trello": card }),
+    ));
+    let chat = "/mcp/script-turn/kanban";
+    client.app.mcp.scoped.open(
+        Server::ScriptTurn,
+        "kanban",
+        Arc::new(turn_tools::Tools(Arc::clone(&session))),
+    );
+    let (failed, said) = told(&client, chat, "read_kanban", json!({})).await;
+    assert!(!failed && said.contains("Scripted"), "{said}");
+    told(&client, chat, "read_kanban", json!({ "boards": true })).await;
+    told(&client, chat, "read_page", json!({ "url": there })).await;
+    assert!(!session.touched()());
+    told(&client, chat, "change_card", json!({ "move_to": "Done" })).await;
+    // Something was changed, so the turn isn't asked again from the start.
+    assert!(session.touched()());
+    assert_eq!(
+        asked(),
+        [
+            ("read".to_owned(), json!({ "link": card })),
+            ("read".to_owned(), json!({})),
+            ("read".to_owned(), json!({ "link": there })),
+            (
+                "change".to_owned(),
+                json!({ "card": card, "move_to": "Done" })
+            ),
+        ]
+    );
+    let (failed, said) = told(
+        &client,
+        chat,
+        "change_card",
+        json!({ "move_to": "Nowhere" }),
+    )
+    .await;
+    assert!(
+        failed && said == "There's no list called Nowhere.",
+        "{said}"
+    );
+    // The review's notes come from outside the team: not in a turn that has read the board.
+    let (failed, said) = told(&client, chat, "pull_feedback", json!({})).await;
+    assert!(
+        failed && said.contains("read another project or Kanban"),
+        "{said}"
+    );
+    client.app.mcp.scoped.close(Server::ScriptTurn, "kanban");
+
+    // An edit's: the card it was made from, and none for a pasted script that only mentions one.
+    let id = local_project(&client, &base, "Two stops").await;
+    let sourced = |source: &str| {
+        let source = source.to_owned();
+        client
+            .app
+            .store
+            .update(&id, "test", |project| {
+                project.script.get_or_insert_default().source = Some(source);
+                Ok(())
+            })
+            .unwrap();
+    };
+    let edit = format!("/mcp?project={id}&by=edit");
+    sourced(there);
+    let (failed, said) = told(&client, &edit, "read_kanban", json!({})).await;
+    assert!(!failed, "{said}");
+    assert_eq!(
+        asked(),
+        [(
+            "read".to_owned(),
+            json!({ "link": "https://trello.com/c/ZzYyXx99" })
+        )]
+    );
+    sourced(&format!("The first case.\nREUSE {card} case 4"));
+    let (failed, said) = told(&client, &edit, "change_card", json!({ "comment": "hi" })).await;
+    assert!(failed && said.contains("isn't from a card"), "{said}");
+    assert_eq!(asked(), []);
+    assert!(world.lock().unwrap().unsigned.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

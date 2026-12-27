@@ -302,6 +302,37 @@ describe("its tools", () => {
     expect((await use("list_computers")).note).not.toContain("update_computer");
   });
 
+  it("start work from a card on Kanban, and say where work sits there and move it", async () => {
+    const link = "https://kanban.spheceo.com/b/BoArD001/a-board?card=CaRd0001";
+    const [board, list, review, card] = ["1", "2", "3", "4"].map((one) => one.repeat(24));
+    env.TRELLO_API_KEY = "k";
+    env.TRELLO_TOKEN = "t";
+    let on = list;
+    answers["POST /api/script/trello/card"] = () => ({ url: "https://trello.com/c/CaRd0001/12-a-case", name: "A case", lines: ["https://youtu.be/dQw4w9WgXcQ"], channel: "ch-2" });
+    answers["GET /api/host/scripts"] = () => ({ scripts: [] });
+    answers["POST /api/script/scripts/youtube"] = () => ({ id: "script-1" });
+    expect(await use("start_work", { kind: "script", links: [link] })).toMatchObject({ work: "script:script-1" });
+    // As Trello writes it, which an Edit from before Kanban's links reads too.
+    expect(asked.find((one) => one.path === "/api/script/trello/card")?.body).toEqual({ link: "https://trello.com/c/CaRd0001" });
+    expect((await use("start_work", { kind: "script", links: ["https://kanban.spheceo.com/b/BoArD001/a-board"] })).refused).toContain("whole board");
+
+    answers["GET /api/host/scripts"] = () => ({ scripts: [{ id: "script-1", trello: "https://trello.com/c/CaRd0001/12-a-case", editProject: PROJECT }] });
+    answers["api.trello.com"] = ({ method, path, body }) => {
+      if (method === "PUT") on = body.idList;
+      const place = { id: board, name: "Cases", shortLink: "BoArD001" };
+      if (path.includes("/boards/")) return { ...place, lists: [{ id: list, name: "Scripting" }, { id: review, name: "In review" }], labels: [], members: [] };
+      return { id: card, shortLink: "CaRd0001", name: "A case", idBoard: board, idList: on, board: place };
+    };
+    const admin = await token({ admin: true });
+    for (const work of ["script:script-1", `edit:${PROJECT}`]) expect(await use("read_kanban", { work }, admin)).toMatchObject({ work, card: "A case", list: "Scripting" });
+    expect(await use("change_card", { work: `edit:${PROJECT}`, move_to: "in review" }, admin)).toMatchObject({ changed: ["moved to In review"], list: "In review" });
+    // Neither the key nor a card goes to a person Kanban hasn't let in.
+    asked = [];
+    expect((await use("read_kanban", { link })).refused).toContain("You do not have permission");
+    expect(asked.some((one) => one.host === "api.trello.com")).toBe(false);
+    expect((await use("read_kanban", { work: "script:script-2" }, admin)).refused).toContain("wasn't made from a card");
+  });
+
   it("say whether a review link has its full-quality video yet", async () => {
     const d1 = await local();
     try {

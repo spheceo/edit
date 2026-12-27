@@ -8,6 +8,7 @@
 import { Mic, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { isCard } from "@edit/types/cards";
 import { api, ApiError, START_EDITING, type ScriptRow } from "../lib/api";
 import { loadChannels, useChannels, type Channel, type Form } from "../lib/channels";
 import { selected, switchMachine } from "../lib/devices";
@@ -28,9 +29,8 @@ export type NewProjectStart = { title: string; text: string; style: Style; chann
 
 type Preview = Awaited<ReturnType<typeof api.scriptPreview>>;
 
-/** What a paste holds: script Docs, videos, Trello cards. */
+/** What a paste holds: script Docs, videos, and cards on Trello or Kanban (`isCard`). */
 const DOC = /docs\.google\.com\/document\//i;
-const TRELLO = /trello\.com\/c\//i;
 const DRIVE = /drive\.google\.com/i;
 const LINK = /https?:\/\/\S+/gi;
 const RECORDING_FILE = /\.(wav|mp3|m4a|aac|aiff|flac)$/i;
@@ -176,8 +176,10 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         const named: string[] = [];
         const pasted: string[] = [];
         for (const line of input.split(/\n+/).map((one) => one.trim()).filter(Boolean)) {
-          if (TRELLO.test(line)) {
-            const card = await scriptApi.trelloCard(line.match(LINK)?.[0] ?? line, machine);
+          // A card named after a video ("REUSE <video> <card> case 4") says where that case was used: the server reads it.
+          const first = line.match(LINK)?.[0] ?? line;
+          if (isCard(first)) {
+            const card = await scriptApi.trelloCard(first, machine);
             if (!alive) return;
             if (trelloPlace.current === null) trelloPlace.current = { board: card.board ?? null, boardName: card.boardName ?? null, list: card.list ?? null, listName: card.listName ?? null };
             if (alive && !typedTitle.current && card.name) setTitle(card.name);
@@ -598,7 +600,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
               <span className="shrink-0 text-[12px] text-faint tabular">{one.project !== null ? "Has an edit" : ago(one.updatedAt)}</span>
             </button>
           ))}
-          {words.length > 0 && matches.length === 0 && <div className="px-2.5 py-2 text-[12.5px] text-faint">{scripts === null ? "Looking…" : /https?:\/\//iu.test(query) ? "Edit can’t start from that link. Paste a Google Doc, Drive, YouTube, Trello or review link." : "No script by that name."}</div>}
+          {words.length > 0 && matches.length === 0 && <div className="px-2.5 py-2 text-[12.5px] text-faint">{scripts === null ? "Looking…" : /https?:\/\//iu.test(query) ? "Edit can’t start from that link. Paste a Google Doc, Drive, YouTube, Kanban or review link." : "No script by that name."}</div>}
           {matches.length > OFFERED && words.length > 0 && <div className="px-2.5 py-1.5 text-[12px] text-faint">{matches.length - OFFERED} more match</div>}
         </div>
       )}
@@ -668,7 +670,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
             rows={2}
             autoFocus
             value={text}
-            placeholder="Paste the footage: YouTube, Drive or a Trello card"
+            placeholder="Paste the footage: YouTube, Drive or a Kanban card"
             onChange={(event) => setText(event.target.value)}
             onPaste={(event) => {
               const plain = event.clipboardData.getData("text/plain");

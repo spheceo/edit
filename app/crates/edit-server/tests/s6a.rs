@@ -177,7 +177,7 @@ async fn initialize_batches_notifications_and_the_tool_list() {
 
     // Every tool tools.json declares, the 15 core ones loaded upfront and every other deferred.
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 139);
+    assert_eq!(tools.len(), 142);
     let names: BTreeSet<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -430,7 +430,10 @@ async fn scoped_servers_answer_by_their_token() {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        for name in edit_server::web_tools::NAMES {
+        for name in edit_server::web_tools::NAMES
+            .iter()
+            .chain(&edit_server::kanban::NAMES)
+        {
             assert!(names.contains(name), "{path}: {name}");
         }
         client.app.mcp.scoped.close(server, "web");

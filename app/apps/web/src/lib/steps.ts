@@ -142,6 +142,12 @@ export function stepTitle(entry: AgentEntry): string {
       return "Looked at a YouTube video";
     case "channel_videos":
       return "Looked at a YouTube channel";
+    case "read_kanban":
+      return "Looked at Kanban";
+    case "change_card":
+      return str(a.move_to) ? `Moved the card to ${str(a.move_to)}` : "Changed the card on Kanban";
+    case "add_card":
+      return `Added ${str(a.name) || "a card"} to Kanban`;
     case "get_edit_context":
       return count(a.clip_ids) > 0 ? `Read ${many(count(a.clip_ids), "clip")} of the edit` : "Read the edit";
     case "read_skill":

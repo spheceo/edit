@@ -43,7 +43,7 @@ pub const CORE_TOOLS: [&str; 15] = [
 /// 190 s `watch_footage` held up eight reads sent beside it, about 25 minutes an edit (measured over 8 of the team's
 /// edits). A tool that saves a clip, a track or a setting never belongs here: two at once would each plan on a cut the
 /// other is changing. Ones that only fill a cache or a transcript do.
-pub const LOOK_TOOLS: [&str; 40] = [
+pub const LOOK_TOOLS: [&str; 41] = [
     "list_projects",
     "other_projects",
     "get_project_brief",
@@ -76,6 +76,7 @@ pub const LOOK_TOOLS: [&str; 40] = [
     "search_web",
     "read_page",
     "read_youtube",
+    "read_kanban",
     "search_youtube",
     "read_broll_source",
     "case_articles",

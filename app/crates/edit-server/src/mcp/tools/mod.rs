@@ -263,6 +263,9 @@ pub fn table() -> HashMap<&'static str, Registered> {
     for name in crate::web_tools::NAMES {
         add(name, handler!(crate::web_tools::edit));
     }
+    for name in crate::kanban::NAMES {
+        add(name, handler!(crate::kanban::edit));
+    }
     // effect_tools.ts (S6c)
     for (name, _) in crate::effect_tools::TOOLS {
         add(name, handler!(effect));

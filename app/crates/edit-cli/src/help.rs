@@ -55,7 +55,7 @@ USAGE
   edit script revise <id|link> "<request>" [--wait]
   edit script proposals <id|link> [accept|reject] [<pid>…]
   edit script share <id|link> [--wait]
-  edit script new <youtube|drive|trello url…> [--channel <name>] [--title <title>] [--note <note>] [--wait]
+  edit script new <youtube|drive|card url…> [--channel <name>] [--title <title>] [--note <note>] [--wait]
                           Start a script; it builds as it's imported
   edit script build <id|link> [--note <note>] [--no-review] [--wait]
                           Start or retry a script's build
@@ -69,7 +69,7 @@ USAGE
   edit script detach <project>
                           Let an edit go of its script (its clips and media stay): a wrong edit
                           then never syncs back over the script it came from
-  edit card <trello-card-url> [--move <list name>]
+  edit card <trello or kanban card url> [--move <list name>]
                           A Trello card: board, list, labels, links, channel, script/project
   edit render <id|link> [--effect <name>] [--force] [--wait]
                           Start (or re-queue) unrendered timeline effects for a project

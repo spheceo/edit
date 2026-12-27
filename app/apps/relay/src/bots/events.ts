@@ -22,6 +22,7 @@ import { issuer } from "../auth";
 import type { D1 } from "../db/d1";
 import type { DevicesEnv, Listed } from "../devices";
 import { isObject, json } from "../http";
+import type { TrelloEnv } from "../trello";
 import type { Ctx } from "./computers";
 import type { Kind } from "./work";
 
@@ -30,7 +31,7 @@ interface Namespace {
   get(id: unknown): { fetch(request: Request): Promise<Response> };
 }
 
-export interface BotsEnv extends DevicesEnv {
+export interface BotsEnv extends DevicesEnv, TrelloEnv {
   /** The reviews' database (work.ts `fullQuality`). */
   DB?: D1;
   /** One `BotEvents` object per person (by their account id). */

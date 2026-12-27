@@ -51,7 +51,7 @@ fn clip(given: &str, count: usize) -> String {
 }
 
 /// One of Edit's relay's Trello routes, as the signed-in person.
-pub(super) async fn trello(
+pub(crate) async fn trello(
     app: &App,
     method: Method,
     route: &str,
@@ -89,22 +89,26 @@ pub(super) async fn trello(
     Ok(value)
 }
 
-pub(super) fn refusal(status: u16, value: &Value) -> String {
+pub(crate) fn refusal(status: u16, value: &Value) -> String {
     value
         .get("error")
         .and_then(Value::as_str)
         .map_or_else(|| format!("Trello refused ({status})"), str::to_owned)
 }
 
-/// The id in a card link: trello.com/c/<id>/<slug>.
+/// The id in a card's link: `trello.com/c/<id>/<slug>`, or `kanban.spheceo.com/b/<board>/<slug>?card=<id>`, the team's
+/// own front for Trello, whose cards go by Trello's ids. The same rule as the pages' and the relay's `placeOf`
+/// (`@edit/types/cards`) and the command's `card_id`.
 pub fn card_id(link: &str) -> Option<String> {
-    let link = link.trim();
-    let at = link.find("trello.com/c/")?;
-    let id: String = link
-        .get(at + "trello.com/c/".len()..)?
-        .chars()
-        .take_while(char::is_ascii_alphanumeric)
-        .collect();
+    let after = |start: &str| link.split_once(start).map(|(_, rest)| rest);
+    let id = after("trello.com/c/").or_else(|| {
+        let page = after("kanban.spheceo.com/b/")?;
+        let (_, query) = page.split_whitespace().next()?.split_once('?')?;
+        query
+            .split(['&', '#'])
+            .find_map(|part| part.strip_prefix("card="))
+    })?;
+    let id: String = id.chars().take_while(char::is_ascii_alphanumeric).collect();
     (6..=32).contains(&id.len()).then_some(id)
 }
 
@@ -666,7 +670,6 @@ pub fn links_in(given: &str) -> Vec<Link> {
         };
         let card = all
             .iter()
-            .filter(|url| url.contains("trello.com/c/"))
             .find_map(|url| card_id(url))
             .map(|id| format!("https://trello.com/c/{id}"));
         let base = card.or_else(|| beside.first().map(|one| (*one).clone()));
@@ -892,7 +895,8 @@ pub fn card_links(description: &str, more: &[String]) -> Vec<Link> {
 }
 
 /// Hosts whose pages are never a case's article, as Repack's NOT_ARTICLE.
-const NOT_ARTICLE: [&str; 17] = [
+const NOT_ARTICLE: [&str; 18] = [
+    "spheceo.com",
     "google.com",
     "youtube.com",
     "youtu.be",
@@ -1167,9 +1171,12 @@ pub async fn cards(app: &App, data: &Path, list: &str, titles: &[String]) -> Res
     Ok(json!({"list": value.get("list").and_then(Value::as_str).unwrap_or(list), "cards": parsed}))
 }
 
+const NOT_A_CARD: &str =
+    "That isn't a card's link: open the card on Kanban or Trello and copy its link.";
+
 /// The card a pasted link names.
 pub async fn card(app: &App, data: &Path, link: &str, titles: &[String]) -> Result<Value, String> {
-    let id = card_id(link).ok_or("That isn't a Trello card link (trello.com/c/…).")?;
+    let id = card_id(link).ok_or(NOT_A_CARD)?;
     let value = trello(
         app,
         Method::GET,
@@ -1183,7 +1190,7 @@ pub async fn card(app: &App, data: &Path, link: &str, titles: &[String]) -> Resu
 
 /// Moves `link`'s card to `list` through the relay; the relay matches the list name on the card's board.
 pub async fn move_card(app: &App, link: &str, list: &str) -> Result<Value, String> {
-    let id = card_id(link).ok_or("That isn't a Trello card link (trello.com/c/…).")?;
+    let id = card_id(link).ok_or(NOT_A_CARD)?;
     trello(
         app,
         Method::POST,
@@ -1238,15 +1245,23 @@ fn stage_list<'a>(lists: &'a [String], wanted: &[&str]) -> Option<&'a str> {
     })
 }
 
-pub(crate) async fn follow(app: &App, project: &str, done: bool) -> Option<Value> {
+/// The id of the card a project is from: its script's, or the one it was made from itself.
+pub(crate) async fn card_of(app: &App, project: &str) -> Option<String> {
     let live = app.store.get(project)?;
     let source = live.project.script.as_ref()?.source.as_deref()?;
-    let card = if let Some(id) = crate::project_script::script_of_source(source) {
+    if let Some(id) = crate::project_script::script_of_source(source) {
         let script = crate::script_handoff::fetch_script(app, id).await.ok()?;
-        card_id(script.get("trello")?.as_str()?)?
+        card_id(script.get("trello")?.as_str()?)
+    } else if source.trim().contains(char::is_whitespace) {
+        // A pasted script: a card in its words is where a reused case came from, not its own.
+        None
     } else {
-        card_id(source)?
-    };
+        card_id(source)
+    }
+}
+
+pub(crate) async fn follow(app: &App, project: &str, done: bool) -> Option<Value> {
+    let card = card_of(app, project).await?;
     let wanted = if done { DONE } else { REVIEW };
     let first = *wanted.first()?;
     let answer = trello(
@@ -1392,6 +1407,31 @@ mod tests {
             Some("AbCdEf12".to_owned())
         );
         assert_eq!(card_id("https://trello.com/b/AbCdEf12"), None);
+    }
+
+    #[test]
+    fn a_kanban_link_is_the_card_open_on_it() {
+        let card = Some("AbCdEf12".to_owned());
+        for link in [
+            "https://kanban.spheceo.com/b/BoArD123/a-board?card=AbCdEf12",
+            "https://kanban.spheceo.com/b/BoArD123?view=1&card=AbCdEf12#top",
+            "kanban.spheceo.com/b/BoArD123/a-board?card=AbCdEf12 (the card)",
+        ] {
+            assert_eq!(card_id(link), card, "{link}");
+        }
+        for link in [
+            "https://kanban.spheceo.com/b/BoArD123/a-board",
+            "https://kanban.spheceo.com/b/BoArD123/a-board and ?card=AbCdEf12",
+            "https://kanban.spheceo.com/",
+        ] {
+            assert_eq!(card_id(link), None, "{link}");
+        }
+        // On a compilation card, the earlier card a reused case is on.
+        let links = card_links("Case 2 - Reuse:\nhttps://youtu.be/bbbbbbbbbbb https://kanban.spheceo.com/b/BoArD123/a-board?card=AbCdEf12 (Case 4)", &[]);
+        assert_eq!(
+            links.iter().map(line).collect::<Vec<_>>(),
+            ["REUSE https://youtu.be/bbbbbbbbbbb https://trello.com/c/AbCdEf12 case 4"]
+        );
     }
 
     #[test]

@@ -1499,10 +1499,18 @@ async fn a_share_goes_up_while_its_export_renders() {
     let _turn = SERIAL.lock().await;
     let (base, mock) = mock().await;
     let home = Home::new();
-    let Some(shared) = share_an_edit(&home, &base, &mock, 12, (640, 360)).await else {
+    let Some((client, id)) = an_edit(&home, &base, 12, (640, 360)).await else {
         eprintln!("no FFmpeg here: nothing is shared");
         return;
     };
+    // The first chunk of this small fixture can be under 3 MiB. Leave room
+    // for a complete part between the changing MP4 header and the 1 MiB
+    // unsettled tail, even if the last two chunks finish together.
+    client
+        .app
+        .cloud
+        .set_timing(|timing| timing.file_part = 256 << 10);
+    let shared = share_it(client, id, &mock).await;
     let state = reviews_json(&home);
     let version = &state["shared"][&shared.id]["versions"][0];
     let file = version["path"].as_str().unwrap();

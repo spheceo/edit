@@ -15,6 +15,7 @@ use regex::Regex;
 use sha1::{Digest, Sha1};
 
 use super::chat::{Attached, Entry};
+use crate::team_chat::Conversation;
 use crate::{diag, App};
 
 /// The project's folder of kept pictures.
@@ -186,6 +187,87 @@ pub fn inline_pictures(text: &str, mut place: impl FnMut(&str) -> Option<String>
                 .into_owned()
         })
         .collect()
+}
+
+impl<S: crate::team_docs::Spec> crate::team_docs::TeamDocs<S>
+where
+    S::Doc: Conversation,
+{
+    /// Resolve all the pictures against one copy of the conversation. A new
+    /// picture stays with the document when the turn's scratch folder goes away.
+    pub(crate) async fn place_pictures(
+        self: &Arc<Self>,
+        app: &Arc<App>,
+        id: &str,
+        text: &str,
+        roots: &[PathBuf],
+    ) -> String {
+        if !text.contains("![") {
+            return text.to_owned();
+        }
+        let mut wanted = Vec::new();
+        let missing = inline_pictures(text, |source| {
+            wanted.push(source.to_owned());
+            None
+        });
+        if wanted.is_empty() {
+            return missing;
+        }
+        let owner = app.accounts.who();
+        let Ok(Some((doc, _))) = self.get(id).await else {
+            return missing;
+        };
+        let base = format!("/api/{}/{}", S::KIND, encode_component(id));
+        let folder = format!("edit/{}/{id}", S::KIND);
+        let mut placed = std::collections::HashMap::new();
+        for source in wanted {
+            if placed.contains_key(&source) {
+                continue;
+            }
+            if owner != app.accounts.who() || !doc.permitted(app.store.signed.granted().as_deref())
+            {
+                return missing;
+            }
+            let address = if let Some(image) = doc.image_id(&source) {
+                Some(format!("{base}/images/{}", encode_component(image)))
+            } else {
+                let file = source.clone();
+                let roots = roots.to_vec();
+                let read = tokio::task::spawn_blocking(move || {
+                    let path = picture_file(&file, &roots)?;
+                    let ext = path
+                        .extension()?
+                        .to_str()?
+                        .to_ascii_lowercase()
+                        .replace("jpeg", "jpg");
+                    Some((std::fs::read(path).ok()?, ext))
+                })
+                .await;
+                let Ok(Some((bytes, ext))) = read else {
+                    continue;
+                };
+                if owner != app.accounts.who() {
+                    return missing;
+                }
+                let kind = crate::cloud::content_type(&format!("x.{ext}"));
+                match crate::team_pictures::put(app, &folder, bytes, kind, &ext).await {
+                    Ok(key) => Some(format!(
+                        "{base}/files/{}",
+                        key.rsplit('/').next().unwrap_or(&key)
+                    )),
+                    Err(error) => {
+                        diag::warn(
+                            S::KIND,
+                            &format!("{id}: a picture in Claude's answer: {error}"),
+                        );
+                        None
+                    }
+                }
+            };
+            placed.insert(source, address);
+        }
+        inline_pictures(text, |source| placed.get(source).cloned().flatten())
+    }
 }
 
 fn picture_file_name(name: &str) -> bool {

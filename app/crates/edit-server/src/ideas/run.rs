@@ -27,7 +27,6 @@ use super::types::{
     NICHES,
 };
 use super::{board, cloud, frames, sources};
-use crate::agent::pictures::{inline_pictures, picture_file};
 use crate::jobs::Job;
 use crate::lanes::{self, Teaching};
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
@@ -519,18 +518,6 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
         .collect::<Option<Vec<f64>>>()
         .ok_or_else(refused)?;
     let found = video_of(app, working).await?;
-    let late: Vec<String> = asked
-        .iter()
-        .filter(|one| **one > found.duration)
-        .map(|one| clock(*one))
-        .collect();
-    if !late.is_empty() {
-        return Err(format!(
-            "The video is {} long: {} is past its end.",
-            clock(found.duration),
-            late.join(", ")
-        ));
-    }
     let got = frames::grab(app, &found, &asked, &working.folder, &working.stop).await?;
     let mut lines = vec!["Read each frame:".to_owned()];
     let mut grabbed = working.grabbed.lock();
@@ -540,16 +527,7 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
             Some(kept) => *kept = (at.clone(), one.at, one.path.clone()),
             None => grabbed.push((at.clone(), one.at, one.path.clone())),
         }
-        let asked = clock(one.asked);
-        lines.push(format!(
-            "- the frame at {at}{}: {}",
-            if asked == at {
-                String::new()
-            } else {
-                format!(" (asked {asked})")
-            },
-            one.path.display()
-        ));
+        lines.push(format!("- {}: {}", one.description(), one.path.display()));
     }
     Ok(lines.join("\n"))
 }
@@ -1288,67 +1266,6 @@ async fn prepare(cx: &Ctx<'_>, idea: &Idea) -> Result<Prep, String> {
     })))
 }
 
-/// Where a picture in Claude's answer is, for the page: one of the idea's pictures (by id), else a picture file it
-/// has on this Mac (a frame, a storyboard sheet, the case's thumbnail), kept in the idea's folder on R2 so it's there
-/// once the turn's folder is gone and on a teammate's Mac.
-async fn place_picture(
-    app: &Arc<App>,
-    id: &str,
-    source: &str,
-    roots: &[PathBuf],
-) -> Option<String> {
-    let base = format!("/api/ideas/{}", board::encode(id));
-    if let Ok(Some((idea, _))) = app.ideas.docs.get(id).await {
-        if let Some(image) = idea.images.iter().find(|one| one.id == source) {
-            return Some(format!("{base}/images/{}", board::encode(&image.id)));
-        }
-    }
-    let file = picture_file(source, roots)?;
-    let extension = file
-        .extension()
-        .and_then(|one| one.to_str())
-        .map_or_else(|| "jpg".to_owned(), str::to_lowercase)
-        .replace("jpeg", "jpg");
-    let kind = match extension.as_str() {
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        _ => "image/jpeg",
-    };
-    let bytes = tokio::fs::read(&file).await.ok()?;
-    match cloud::put_picture(app, &format!("edit/ideas/{id}"), bytes, kind, &extension).await {
-        Ok(key) => Some(format!(
-            "{base}/files/{}",
-            key.rsplit('/').next().unwrap_or(&key)
-        )),
-        Err(error) => {
-            diag::warn(
-                "ideas",
-                &format!("{id}: a picture in Claude's answer: {error}"),
-            );
-            None
-        }
-    }
-}
-
-/// Claude's answer with its pictures placed: each found first, then put in.
-async fn place_pictures(app: &Arc<App>, id: &str, text: &str, roots: &[PathBuf]) -> String {
-    let mut wanted: Vec<String> = Vec::new();
-    let _ = inline_pictures(text, |source| {
-        wanted.push(source.to_owned());
-        None
-    });
-    let mut placed: HashMap<String, Option<String>> = HashMap::new();
-    for source in wanted {
-        if placed.contains_key(&source) {
-            continue;
-        }
-        let at = place_picture(app, id, &source, roots).await;
-        placed.insert(source, at);
-    }
-    inline_pictures(text, |source| placed.get(source).cloned().flatten())
-}
-
 /// The pictures the person attached in the chat (the latest eight, in the order sent), saved in `folder` for
 /// Claude to Read, each able to go on the card (save_thumbnail_guide's frames, `picture: n`).
 async fn attached_pictures(app: &Arc<App>, idea: &Idea, folder: &Path) -> Vec<Attached> {
@@ -1541,6 +1458,12 @@ impl crate::team_chat::Conversation for Idea {
             .unwrap_or("Idea")
             .to_owned();
         (title, !self.titles.is_empty())
+    }
+    fn image_id(&self, source: &str) -> Option<&str> {
+        self.images
+            .iter()
+            .find(|one| one.id == source)
+            .map(|one| one.id.as_str())
     }
     fn permitted(&self, grants: Option<&HashSet<String>>) -> bool {
         crate::ideas::may_idea(&self.workspace, self.channel.as_deref(), grants)
@@ -1981,7 +1904,11 @@ async fn turn(
     let text = answer
         .text
         .unwrap_or_else(|| cx.running.live.lock().text.clone());
-    let said = place_pictures(app, id, text.trim(), std::slice::from_ref(&prepared.folder)).await;
+    let said = app
+        .ideas
+        .docs
+        .place_pictures(app, id, text.trim(), std::slice::from_ref(&prepared.folder))
+        .await;
     if let Some(skipped) = working.skipped.lock().clone() {
         return Ok(Ending::done(skipped));
     }

@@ -9,9 +9,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::types::{summarize, Thumbnail};
-use crate::cloud::Verb;
-use crate::ideas::cloud::{convex_for, hex::encode_sha};
+use crate::ideas::cloud::convex_for;
 use crate::team_docs::{now, Failure, Spec};
+use crate::team_pictures;
 use crate::App;
 
 pub(super) async fn call(app: &App, kind: &str, path: &str, args: Value) -> Result<Value, Failure> {
@@ -145,16 +145,9 @@ impl Spec for ThumbnailsSpec {
 
 /// Where bytes go on R2 under `folder`: named by their hash.
 pub fn key_of(folder: &str, bytes: &[u8], extension: &str) -> String {
-    let hash = encode_sha(bytes);
-    format!(
-        "edit/thumbnails/{folder}/{}.{extension}",
-        hash.get(..24).unwrap_or(&hash)
-    )
+    team_pictures::key_of(&format!("edit/thumbnails/{folder}"), bytes, extension)
 }
 
-/// Bytes put on R2 under `folder` (named by their hash): the key. Each try is bounded and a failed one (a dropped
-/// connection, R2 busy) is tried again a few times, a fresh address each time: a picture OpenArt was paid for went
-/// up in one PUT, with no time limit, and was lost when it failed (Nov 16 audit).
 pub async fn put(
     app: &App,
     folder: &str,
@@ -162,70 +155,21 @@ pub async fn put(
     content_type: &str,
     extension: &str,
 ) -> Result<String, String> {
-    let key = key_of(folder, &bytes, extension);
-    let (timeout, waits) = {
-        let putting = app.thumbnails.putting.lock();
-        (putting.0, putting.1.clone())
-    };
-    let mut attempt = 0;
-    loop {
-        let failure = match app.cloud.presign(&key, Verb::Put, None, false).await {
-            Err(error) => error.message().to_owned(),
-            Ok(url) => {
-                let sent = app
-                    .relay
-                    .http()
-                    .put(url)
-                    .header("content-type", content_type)
-                    .body(bytes.clone())
-                    .timeout(timeout)
-                    .send()
-                    .await;
-                match sent {
-                    Ok(answer) if answer.status().is_success() => return Ok(key),
-                    Ok(answer) => {
-                        let status = answer.status().as_u16();
-                        let said = format!("the cloud refused the picture ({status})");
-                        // A refusal that isn't passing (a bad address, no access) won't change on asking again.
-                        if status < 500 && status != 408 && status != 429 {
-                            return Err(said);
-                        }
-                        said
-                    }
-                    Err(error) => error.to_string(),
-                }
-            }
-        };
-        let Some(wait) = waits.get(attempt).copied() else {
-            return Err(format!("{failure}; tried {} times", attempt + 1));
-        };
-        crate::diag::warn(
-            "thumbnails",
-            &format!(
-                "putting {key} up: {failure}; trying again in {} s",
-                (wait + 500) / 1000
-            ),
-        );
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-        attempt += 1;
-    }
+    team_pictures::put(
+        app,
+        &format!("edit/thumbnails/{folder}"),
+        bytes,
+        content_type,
+        extension,
+    )
+    .await
 }
 
 /// A picture's bytes from R2 (`Missing` when it isn't there).
 pub async fn bytes_of(app: &App, key: &str) -> Result<Vec<u8>, Failure> {
-    let url = app
-        .cloud
-        .presign(key, Verb::Get, None, false)
+    let answer = team_pictures::fetch(app, key, Duration::from_secs(120))
         .await
-        .map_err(|error| Failure::Said(error.message().to_owned()))?;
-    let answer = app
-        .relay
-        .http()
-        .get(url)
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await
-        .map_err(|error| Failure::Said(error.to_string()))?;
+        .map_err(Failure::Said)?;
     if !answer.status().is_success() {
         return Err(Failure::Missing(
             "That picture isn't in the cloud.".to_owned(),

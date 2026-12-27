@@ -183,6 +183,7 @@ pub mod teaching_read;
 mod team_chat;
 pub mod team_docs;
 pub mod team_feed;
+mod team_pictures;
 
 pub mod team_turn;
 pub mod thumbnails;

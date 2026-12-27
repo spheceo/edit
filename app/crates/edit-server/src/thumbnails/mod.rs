@@ -22,7 +22,7 @@ pub mod types;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
@@ -60,8 +60,6 @@ pub struct Thumbnails {
     pub renderer: render::Renderer,
     /// The team's assets as last read, and when.
     pub team_assets: Mutex<Option<(Instant, Vec<Value>)>>,
-    /// A picture's upload: how long one try may take, and the waits before each try again.
-    pub putting: Mutex<(Duration, Vec<u64>)>,
     /// When each shared thumbnail's review was last read (review.rs).
     pub reviews_read: Mutex<HashMap<String, Instant>>,
 }
@@ -76,7 +74,6 @@ impl Default for Thumbnails {
             openart: openart::State::default(),
             renderer: render::Renderer::default(),
             team_assets: Mutex::new(None),
-            putting: Mutex::new((Duration::from_secs(120), vec![2_000, 8_000, 30_000])),
             reviews_read: Mutex::new(HashMap::new()),
         }
     }

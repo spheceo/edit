@@ -123,6 +123,7 @@ pub trait Conversation: Doc {
     type Name: Send + 'static;
     type Picture: Default;
     fn name_for_notice(&self) -> Self::Name;
+    fn image_id(&self, source: &str) -> Option<&str>;
     fn permitted(&self, grants: Option<&HashSet<String>>) -> bool;
     fn run(&mut self) -> &mut Option<Run>;
     const KEPT_TURNS: usize;

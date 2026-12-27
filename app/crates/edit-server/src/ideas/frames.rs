@@ -366,6 +366,17 @@ pub struct Grabbed {
     pub path: PathBuf,
 }
 
+impl Grabbed {
+    pub fn description(&self) -> String {
+        let (at, asked) = (clock(self.at), clock(self.asked));
+        if at == asked {
+            format!("the frame at {at}")
+        } else {
+            format!("the frame at {at} (asked {asked})")
+        }
+    }
+}
+
 /// Full-size frames (up to 1080p) at these seconds: for each, the sharpest of the frames in the second and a half
 /// around it, as a JPEG in `dir`.
 pub async fn grab(
@@ -375,6 +386,18 @@ pub async fn grab(
     dir: &Path,
     stop: &Stop,
 ) -> Result<Vec<Grabbed>, String> {
+    let late: Vec<String> = times
+        .iter()
+        .filter(|one| **one > found.duration)
+        .map(|one| clock(*one))
+        .collect();
+    if !late.is_empty() {
+        return Err(format!(
+            "The video is {} long: {} is past its end.",
+            clock(found.duration),
+            late.join(", ")
+        ));
+    }
     let Some(stream) = found.stream.clone() else {
         return Err(
             "YouTube offers no picture stream for this video to take frames from.".to_owned(),
@@ -384,7 +407,9 @@ pub async fn grab(
     if port == 0 {
         return Err("Edit isn't listening on a port for FFmpeg to read the video from.".to_owned());
     }
-    let _ = std::fs::create_dir_all(dir);
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| e.to_string())?;
     let token = super::types::hex_token(16);
     app.ideas.forwarding.lock().insert(
         token.clone(),

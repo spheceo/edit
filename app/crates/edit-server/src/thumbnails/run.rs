@@ -27,7 +27,6 @@ use super::types::{
     HEIGHT, WIDTH,
 };
 use super::{assets, cloud, graphics, openart, review, size};
-use crate::agent::pictures::{inline_pictures, picture_file};
 use crate::export_capacity::THIS_MACHINE;
 use crate::ideas::frames;
 use crate::ideas::sources::clock;
@@ -1801,35 +1800,19 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
     }
     if !asked.is_empty() {
         let found = video_of(app, working, args.get("video")).await?;
-        let late: Vec<String> = asked
-            .iter()
-            .filter(|one| **one > found.duration)
-            .map(|one| clock(*one))
-            .collect();
-        if !late.is_empty() {
-            return Err(format!(
-                "The video is {} long: {} is past its end.",
-                clock(found.duration),
-                late.join(", ")
-            ));
-        }
         for one in frames::grab(app, &found, &asked, &working.folder, &working.stop).await? {
-            let (at, asked) = (clock(one.at), clock(one.asked));
-            let said = if at == asked {
-                String::new()
-            } else {
-                format!(" (asked {asked})")
-            };
             got.push((
-                format!("frame at {at}"),
-                format!("the frame at {at}{said}"),
+                format!("frame at {}", clock(one.at)),
+                one.description(),
                 one.path,
             ));
         }
     }
     let mut added = Vec::new();
     for (name, _, path) in &got {
-        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|error| error.to_string())?;
         let (width, height) =
             size::size_of(&bytes).map_or((WIDTH, HEIGHT), |(w, h)| (f64::from(w), f64::from(h)));
         let key = cloud::put(app, &working.id, bytes, "image/jpeg", "jpg").await?;
@@ -2021,6 +2004,18 @@ async fn comments_brief(app: &Arc<App>, working: &Working, thumb: &Thumbnail) ->
     parts.join("\n")
 }
 
+/// A queued attachment can be older than the recent pictures by the time it starts.
+fn prompt_images<'a>(
+    images: &'a [ThumbImage],
+    given: &'a [String],
+) -> impl Iterator<Item = &'a ThumbImage> {
+    let (older, recent) = images.split_at(images.len().saturating_sub(24));
+    older
+        .iter()
+        .filter(|image| given.contains(&image.id))
+        .chain(recent)
+}
+
 async fn prompt(
     app: &Arc<App>,
     working: &Working,
@@ -2031,8 +2026,7 @@ async fn prompt(
 ) -> String {
     let library = assets::all_or_none(app).await;
     let mut images = Vec::new();
-    let start = thumb.images.len().saturating_sub(24);
-    for image in thumb.images.iter().skip(start) {
+    for image in prompt_images(&thumb.images, given) {
         let path = match file_of(app, working, image).await {
             Ok(path) => Some(path),
             Err(error) => {
@@ -2086,7 +2080,7 @@ async fn prompt(
         Some(render) => match assets::local_path(app, &render.key).await {
             Ok(path) => {
                 let copy = working.folder.join("current.png");
-                std::fs::copy(path, &copy).ok().map(|_| copy)
+                tokio::fs::copy(path, &copy).await.ok().map(|_| copy)
             }
             Err(error) => {
                 diag::warn(
@@ -2234,83 +2228,20 @@ async fn prompt(
         .join("\n\n")
 }
 
-/// Where a picture in Claude's answer is, for the page: one of the thumbnail's pictures (by id, or the copy of it
-/// Claude read), else a picture file it has on this computer (a look, a comparison), kept with the thumbnail.
-async fn place_picture(
-    app: &Arc<App>,
-    id: &str,
-    source: &str,
-    roots: &[PathBuf],
-) -> Option<String> {
-    let thumb = get(app, id).await.ok()?;
-    let base = format!("/api/thumbnails/{}", crate::ideas::board::encode(id));
-    let named = source.rsplit('/').next().unwrap_or(source);
-    let named = named.rsplit_once('.').map_or(named, |(stem, _)| stem);
-    let image = thumb
-        .images
-        .iter()
-        .find(|one| one.id == source || (source.starts_with('/') && one.id == named));
-    if let Some(image) = image {
-        return Some(format!(
-            "{base}/images/{}",
-            crate::ideas::board::encode(&image.id)
-        ));
-    }
-    let file = picture_file(source, roots)?;
-    let extension = file
-        .extension()
-        .and_then(|one| one.to_str())
-        .map_or_else(|| "png".to_owned(), str::to_lowercase)
-        .replace("jpeg", "jpg");
-    let bytes = tokio::fs::read(&file).await.ok()?;
-    match cloud::put(
-        app,
-        id,
-        bytes,
-        assets::type_of(&format!("x.{extension}")),
-        &extension,
-    )
-    .await
-    {
-        Ok(key) => Some(format!(
-            "{base}/files/{}",
-            key.rsplit('/').next().unwrap_or(&key)
-        )),
-        Err(error) => {
-            diag::warn(
-                "thumbnails",
-                &format!("{id}: a picture in Claude's answer: {error}"),
-            );
-            None
-        }
-    }
-}
-
-/// Claude's answer with its pictures placed: each found first, then put in.
-async fn place_pictures(app: &Arc<App>, id: &str, text: &str, roots: &[PathBuf]) -> String {
-    let mut wanted: Vec<String> = Vec::new();
-    let _ = inline_pictures(text, |source| {
-        wanted.push(source.to_owned());
-        None
-    });
-    let mut placed: HashMap<String, Option<String>> = HashMap::new();
-    for source in wanted {
-        if placed.contains_key(&source) {
-            continue;
-        }
-        let at = place_picture(app, id, &source, roots).await;
-        placed.insert(source, at);
-    }
-    inline_pictures(text, |source| placed.get(source).cloned().flatten())
-}
-
-// ------------------------------------------------------------------------------------------------------ turns
-
 impl crate::team_chat::Conversation for Thumbnail {
     type Picture = String;
     type Name = String;
     fn name_for_notice(&self) -> Self::Name {
         self.title.clone()
+    }
+    fn image_id(&self, source: &str) -> Option<&str> {
+        // Claude may cite a local copy it read, saved as <image id>.<extension>.
+        let named = source.rsplit('/').next().unwrap_or(source);
+        let named = named.rsplit_once('.').map_or(named, |(stem, _)| stem);
+        self.images
+            .iter()
+            .find(|one| one.id == source || (source.starts_with('/') && one.id == named))
+            .map(|one| one.id.as_str())
     }
     fn permitted(&self, grants: Option<&HashSet<String>>) -> bool {
         crate::ideas::may_idea(
@@ -2326,6 +2257,33 @@ impl crate::team_chat::Conversation for Thumbnail {
     fn chat(&mut self) -> &mut Vec<ThumbTurn> {
         &mut self.chat
     }
+}
+
+/// Revalidate against the exact version of the document we are about to save.
+fn prepare_chat(
+    thumb: &mut Thumbnail,
+    images: &[String],
+    version: Option<&str>,
+) -> Result<(), Failure> {
+    if images
+        .iter()
+        .any(|id| !thumb.images.iter().any(|image| image.id == *id))
+    {
+        return Err(Failure::Said(
+            "An attached picture is missing from this thumbnail. Attach it again.".into(),
+        ));
+    }
+    if let Some(version) =
+        version.filter(|version| thumb.active_version.as_deref() != Some(*version))
+    {
+        if !thumb.versions.iter().flatten().any(|one| one.id == version) {
+            return Err(Failure::Said(
+                "That thumbnail version is gone. Open the version you want and send the message again.".to_owned(),
+            ));
+        }
+        switch_version(thumb, version);
+    }
+    Ok(())
 }
 
 /// A turn of the conversation: answers once it's queued. `version`: the one the person is looking at as they send,
@@ -2352,27 +2310,21 @@ pub async fn chat(
         asked.clone()
     };
     let given = images.clone();
-    let (holder, by) = app.thumbnails.docs.start_turn(
-        app, &app.thumbnails.runs, id, "", [("asked", json!(said)), ("images", json!(images))],
-        move |thumb| {
-                    if let Some(version) = &version {
-                        let known = thumb
-                            .versions
-                            .iter()
-                            .flatten()
-                            .any(|one| &one.id == version);
-                        if thumb.active_version.as_ref() != Some(version) {
-                            if !known {
-                                return Err(Failure::Said(
-                                    "That thumbnail version is gone. Open the version you want and send the message again.".to_owned(),
-                                ));
-                            }
-                            switch_version(thumb, version);
-                        }
-                    }
-            Ok((asked.clone(), given.clone()))
-        }
-    ).await?;
+    let (holder, by) = app
+        .thumbnails
+        .docs
+        .start_turn(
+            app,
+            &app.thumbnails.runs,
+            id,
+            "",
+            [("asked", json!(said)), ("images", json!(images))],
+            move |thumb| {
+                prepare_chat(thumb, &given, version.as_deref())?;
+                Ok((asked.clone(), given.clone()))
+            },
+        )
+        .await?;
     tokio::spawn(work(
         Arc::clone(app),
         id.to_owned(),
@@ -2602,7 +2554,11 @@ async fn turn(
         .unwrap_or_else(|| running.live.lock().text.clone());
     // Every picture its tools name is in this run's folder: nothing else goes up with the answer.
     let roots = [folder.to_path_buf()];
-    let said = place_pictures(app, id, text.trim(), &roots).await;
+    let said = app
+        .thumbnails
+        .docs
+        .place_pictures(app, id, text.trim(), &roots)
+        .await;
     let changed = working.changed.load(Ordering::Acquire);
     let text = if !said.is_empty() {
         said
@@ -2678,6 +2634,23 @@ The team's words (Nov 3): "by default we use nano banana pro for most complex st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_older_attachments_in_the_prompt_without_duplicating_recent_ones() {
+        let images: Vec<_> = (0..30)
+            .map(|i| ThumbImage {
+                id: i.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let given = ["2".to_owned(), "29".to_owned()];
+        let shown: Vec<_> = prompt_images(&images, &given)
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(shown.len(), 25);
+        assert_eq!(shown[0..2], ["2", "6"]);
+        assert_eq!(shown.last(), Some(&"29"));
+    }
 
     fn model(id: &str, edits: bool, affordable: bool) -> openart::Model {
         openart::Model {

@@ -58,6 +58,8 @@ struct World {
     /// The team's overlays and pictures (`thumbnails:listAssets`), by id: their bodies.
     assets: BTreeMap<String, Value>,
     objects: HashMap<String, Vec<u8>>,
+    refuse_put: Option<StatusCode>,
+    refused: Vec<(String, Vec<u8>)>,
     /// OpenArt's tools as called: (route, tool, arguments).
     openart: Vec<(String, String, Value)>,
     /// Pictures handed to OpenArt, by upload.
@@ -238,7 +240,12 @@ async fn object_put(
     Path(key): Path<String>,
     bytes: Bytes,
 ) -> Response {
-    world.lock().unwrap().objects.insert(key, bytes.to_vec());
+    let mut world = world.lock().unwrap();
+    if let Some(code) = world.refuse_put.take() {
+        world.refused.push((key, bytes.to_vec()));
+        return code.into_response();
+    }
+    world.objects.insert(key, bytes.to_vec());
     ([(header::ETAG, "\"e\"")], "").into_response()
 }
 
@@ -717,6 +724,55 @@ fn calls(log: &[Value]) -> Vec<(String, bool, String)> {
 }
 
 // ── Ideas ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_pictures_retry_with_a_fresh_url_and_identical_bytes_only_on_temporary_failures() {
+    let home = Home::new();
+    let (relay, world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    edit.app
+        .cloud
+        .set_timing(|timing| timing.retry_unit = Duration::ZERO);
+    let upload = |size| {
+        edit.http
+            .post(format!(
+                "{}/api/ideas/example/chat-images?name=one.png",
+                edit.base
+            ))
+            .header("x-edit-token", &edit.token)
+            .header("content-type", "image/png")
+            .body(png(size, size))
+            .send()
+    };
+
+    world.lock().unwrap().refuse_put = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let sent = upload(64).await.unwrap();
+    assert_eq!(sent.status(), 200);
+    let answer: Value = serde_json::from_slice(&sent.bytes().await.unwrap()).unwrap();
+    let key = answer["image"]["key"].as_str().unwrap();
+    assert!(key.starts_with("edit/ideas/example/"));
+    {
+        let world = world.lock().unwrap();
+        assert_eq!(world.refused, [(key.to_owned(), png(64, 64))]);
+        assert_eq!(world.objects.get(key), Some(&png(64, 64)));
+        assert_eq!(
+            world
+                .asked
+                .iter()
+                .filter(|q| **q == format!("r2 url {key}"))
+                .count(),
+            2
+        );
+    }
+
+    world.lock().unwrap().refuse_put = Some(StatusCode::FORBIDDEN);
+    let refused = upload(65).await.unwrap();
+    assert_eq!(refused.status(), 502);
+    assert!(refused.text().await.unwrap().contains("403"));
+    let world = world.lock().unwrap();
+    assert_eq!(world.refused.len(), 2);
+    assert!(!world.objects.contains_key(&world.refused[1].0));
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_idea_is_made_from_a_link_titled_by_claude_through_its_tools_changed_and_removed() {
@@ -1905,6 +1961,25 @@ async fn queued_chat_runs_once_in_order_without_the_page_and_a_steer_can_jump_th
         .unwrap()
         .contains("version is gone"));
     edit.post(&queue, json!({"action":"cancel","id":key(5)}))
+        .await;
+    edit.post(
+        &queue,
+        json!({"action":"add", "message": {
+            "id":key(6), "text":"use my picture",
+            "files":[{"kind":"image","size":12,"name":"photo","landed":"removed"}]
+        }}),
+    )
+    .await;
+    let failed = edit.until(&queue, |q| q[0]["failure"].is_string()).await;
+    assert!(
+        failed[0]["failure"].as_str().unwrap().contains("picture"),
+        "{failed}"
+    );
+    assert!(edit.get(&page).await["thumb"]["chat"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    edit.post(&queue, json!({"action":"cancel","id":key(6)}))
         .await;
     edit.post(&format!("{page}/chat"), json!({"text": "first"}))
         .await;

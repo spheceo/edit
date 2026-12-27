@@ -466,16 +466,31 @@ pub(super) async fn send_chat(
     images: Option<&Value>,
     version: Option<String>,
 ) -> ApiResult<()> {
-    let images = images
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .take(8)
-        .map(str::to_owned)
-        .collect();
+    let images = super::chat_queue::pictures(images)?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| bad("An attached picture is missing."))
+        })
+        .collect::<ApiResult<_>>()?;
+    let owner = app.accounts.who();
     if let Ok(Some((thumb, _))) = app.thumbnails.docs.get(id).await {
+        if owner != app.accounts.who()
+            || !crate::team_chat::Conversation::permitted(
+                &thumb,
+                app.store.signed.granted().as_deref(),
+            )
+        {
+            return Err(bad(
+                "Reopen this thumbnail with the right account to continue.",
+            ));
+        }
         review::sync(app, &thumb, false, REVIEW_WAIT).await;
+    }
+    if owner != app.accounts.who() {
+        return Err(bad("Reopen the chat to continue."));
     }
     super::chat_queue::answer(run::chat(app, id, text, images, version).await, failed)
 }

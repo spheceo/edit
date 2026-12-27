@@ -1273,14 +1273,7 @@ async fn repackage(
 
 /// The pictures a chat message carries: ones uploaded to this idea's folder (chat-images), at most eight.
 fn chat_images(id: &str, given: Option<&Value>) -> ApiResult<Vec<Image>> {
-    let list = match given {
-        None | Some(Value::Null) => return Ok(Vec::new()),
-        Some(Value::Array(list)) => list,
-        Some(_) => return Err(bad("images must be the attached pictures.")),
-    };
-    if list.len() > 8 {
-        return Err(bad("Eight pictures at most with one message."));
-    }
+    let list = super::chat_queue::pictures(given)?;
     let folder = format!("edit/ideas/{id}/");
     list.iter()
         .map(|item| {

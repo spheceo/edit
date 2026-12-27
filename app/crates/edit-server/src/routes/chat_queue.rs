@@ -122,6 +122,19 @@ async fn request(
     .map_err(|e| failed(e.to_string()))?
 }
 
+/// Both team chats accept up to eight uploaded pictures. Never drop one silently.
+pub(super) fn pictures(given: Option<&Value>) -> ApiResult<&[Value]> {
+    let list = match given {
+        None | Some(Value::Null) => return Ok(&[]),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(bad("images must be the attached pictures.")),
+    };
+    if list.len() > 8 {
+        return Err(bad("Eight pictures at most with one message."));
+    }
+    Ok(list)
+}
+
 pub(super) fn answer(
     result: Result<(), crate::team_docs::Failure>,
     failed: fn(crate::team_docs::Failure) -> crate::http::error::ApiError,

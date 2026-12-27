@@ -8,11 +8,10 @@ use std::time::Duration;
 
 use axum::http::Method;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use super::types::{summarize, Idea};
-use crate::cloud::Verb;
 use crate::team_docs::{now, Failure, Spec};
+pub(crate) use crate::team_pictures::put as put_picture;
 use crate::App;
 
 /// A call to mamagi's ideas module through the relay: its value, or its refusal (`conflict`, `missing`) in its words.
@@ -169,55 +168,9 @@ impl Spec for IdeasSpec {
     }
 }
 
-/// A picture put in a folder on R2 (`<prefix>/<hash>.<extension>`, named by its bytes): its key.
-pub async fn put_picture(
-    app: &App,
-    prefix: &str,
-    bytes: Vec<u8>,
-    content_type: &str,
-    extension: &str,
-) -> Result<String, String> {
-    let hash = hex::encode_sha(&bytes);
-    let key = format!("{prefix}/{}.{extension}", hash.get(..24).unwrap_or(&hash));
-    let url = app
-        .cloud
-        .presign(&key, Verb::Put, None, false)
-        .await
-        .map_err(|error| error.message().to_owned())?;
-    let answer = app
-        .relay
-        .http()
-        .put(url)
-        .header("content-type", content_type)
-        .body(bytes)
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await
-        .map_err(|error| format!("the cloud couldn't take the picture: {error}"))?;
-    if !answer.status().is_success() {
-        return Err(format!(
-            "the cloud refused the picture ({})",
-            answer.status().as_u16()
-        ));
-    }
-    Ok(key)
-}
-
 /// A picture's bytes from R2, with its type.
 pub async fn get_picture(app: &App, key: &str) -> Result<(Vec<u8>, String), String> {
-    let url = app
-        .cloud
-        .presign(key, Verb::Get, None, false)
-        .await
-        .map_err(|error| error.message().to_owned())?;
-    let answer = app
-        .relay
-        .http()
-        .get(url)
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
+    let answer = crate::team_pictures::fetch(app, key, Duration::from_secs(60)).await?;
     if !answer.status().is_success() {
         return Err(format!("the cloud answered {}", answer.status().as_u16()));
     }
@@ -229,16 +182,4 @@ pub async fn get_picture(app: &App, key: &str) -> Result<(Vec<u8>, String), Stri
         .to_owned();
     let bytes = answer.bytes().await.map_err(|error| error.to_string())?;
     Ok((bytes.to_vec(), kind))
-}
-
-pub mod hex {
-    use super::{Digest, Sha256};
-
-    /// sha256 as hex.
-    pub fn encode_sha(bytes: &[u8]) -> String {
-        Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    }
 }

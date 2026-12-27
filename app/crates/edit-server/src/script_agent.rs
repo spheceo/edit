@@ -132,6 +132,7 @@ fn script_of(app: &App, id: &str) -> Result<(PathBuf, PathBuf, Value), String> {
 /// A follow-up during the first build is usually a revision by the time it
 /// starts. Never widen a targeted change if those clips have since gone away.
 pub(crate) async fn follow_up(app: &Arc<App>, id: &str, asked: &Message) -> Result<(), String> {
+    let owner = app.accounts.who();
     let loaded = script_of(app, id)?;
     if store::written(&loaded.2)
         || asked
@@ -143,6 +144,9 @@ pub(crate) async fn follow_up(app: &Arc<App>, id: &str, asked: &Message) -> Resu
         return revise_loaded(app, id, asked, loaded).map(|_| ());
     }
     lanes::refresh(app).await;
+    if owner != app.accounts.who() {
+        return Err("Reopen the chat to continue.".into());
+    }
     match start_build(app, id, asked) {
         Ok(_) | Err(NotStarted::Waits(_)) => Ok(()),
         Err(NotStarted::Refused(error)) => Err(error),

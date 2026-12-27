@@ -296,7 +296,7 @@ async function askList(ctx: Ctx, computer: Listed, path: string): Promise<unknow
 
 export interface Status extends Row {
   work: string;
-  state: "working" | "needs_answer" | "retrying" | "failed" | "paused" | "idle" | "unreachable";
+  state: "working" | "needs_answer" | "retrying" | "failed" | "paused" | "idle" | "completed" | "unreachable";
 }
 
 /** What's known of a work whose computer can't be asked: never that it's idle. */
@@ -329,17 +329,32 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
       text(row, "share"),
       text(inner(agent, "first"), "why") === null ? null : `the first message ${text(inner(agent, "first"), "why")}`,
     ].filter((one): one is string => one !== null && one !== "imported");
-    const problems = mine
-      .filter((job) => job.state === "waiting" || job.state === "failed")
-      .map((job) => ({ what: text(job, "kind"), state: text(job, "state"), why: text(job, "why") ?? text(job, "error") ?? text(job, "step"), retries_at: when(job.retry_at) }));
+    // Only a later, downloadable share supersedes failed inputs. Keep these in the
+    // history, including the reason, without hiding a live retry or a new failure.
+    const shared = review && full?.ready === true ? Date.parse(String(full.shared_at)) : 0;
+    const problems: Row[] = [], earlier: Row[] = [];
+    for (const job of mine) {
+      if (job.state !== "waiting" && job.state !== "failed") continue;
+      const what = text(job, "kind");
+      const retries_at = when(job.retry_at);
+      const past = job.state === "failed" && !retries_at && (what === "clean" || what === "import") && Number(job.updated_ms) > 0 && Number(job.updated_ms) < shared;
+      (past ? earlier : problems).push({ what, state: job.state, why: text(job, "why") ?? text(job, "error") ?? text(job, "step"), retries_at });
+    }
     const waiting = Array.isArray(row.waiting) ? row.waiting : [];
     const questions = rows(row.questions).map((one) => ({ id: one.id, asks: one.asks, answers: one.answers }));
     // What the agent ended its turn with; gone once it's answered (its next turn starts).
     const asks = agent?.running === true ? null : text(agent, "asks");
-    const failed = problems.some((one) => one.state === "failed" && one.retries_at === null);
-    const state = agent?.paused === true ? "paused" : questions.length > 0 || asks !== null ? "needs_answer" : seen.running && agent?.running === true ? "working" : problems.some((one) => one.retries_at !== null) ? "retrying" : failed ? "failed" : seen.running || doing.length > 0 ? "working" : "idle";
+    let state: Status["state"];
+    if (agent?.paused === true) state = "paused";
+    else if (questions.length > 0 || asks !== null) state = "needs_answer";
+    else if (agent?.running === true) state = "working";
+    else if (problems.some((one) => one.retries_at !== null)) state = "retrying";
+    else if (problems.some((one) => one.state === "failed")) state = "failed";
+    else if (seen.running || doing.length || mine.some((job) => job.state === "running" || job.state === "queued")) state = "working";
+    else if (shared && !problems.length && !waiting.length && !agent?.queued) state = "completed";
+    else state = "idle";
     const last = said.filter((one) => one.who === "agent").at(-1);
-    return { ...base, name: row.name, state, doing, ...(rows(row.progress).length === 0 ? {} : { progress: rows(row.progress).map(({ at, ...one }) => ({ ...one, at: when(at) })) }), queued_messages: agent?.queued ?? 0, problems, waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, ...(review === null || full === null ? {} : { full_quality: full }), last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
+    return { ...base, name: row.name, state, doing, ...(rows(row.progress).length === 0 ? {} : { progress: rows(row.progress).map(({ at, ...one }) => ({ ...one, at: when(at) })) }), queued_messages: agent?.queued ?? 0, problems, ...(earlier.length ? { earlier_failures: earlier } : {}), waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, ...(review === null || full === null ? {} : { full_quality: full }), last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
   }
   if (work.kind === "script") {
     const said = await conversation(ctx, work, seen);

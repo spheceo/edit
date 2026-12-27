@@ -366,8 +366,22 @@ describe("its tools", () => {
       await set({ replacedAt });
       expect(await quality()).toMatchObject({ version: 1, shared_at: new Date(replacedAt).toISOString(), replaced_the_one_before: true });
       expect(await said("get_feedback")).toMatchObject({ ready: true });
+      const status = () => use("get_status", { work }, admin);
+      const job = { project: PROJECT, kind: "clean", state: "failed", error: "out of space", updated_ms: replacedAt - 1 };
+      answers["GET /api/host/jobs"] = () => ({ jobs: [job] });
+      expect(await status()).toMatchObject({ state: "completed", problems: [], earlier_failures: [{ what: "clean", why: "out of space" }] });
+      job.updated_ms = replacedAt + 1;
+      expect(await status()).toMatchObject({ state: "failed", problems: [{ what: "clean" }] });
+      job.updated_ms = replacedAt - 1;
+      job.kind = "sync";
+      expect(await status()).toMatchObject({ state: "failed" });
+      job.kind = "import";
+      answers["GET /api/host/jobs"] = () => ({ jobs: [{ ...job, state: "waiting", retry_at: replacedAt + 30_000 }] });
+      expect(await status()).toMatchObject({ state: "retrying" });
+      answers["GET /api/host/jobs"] = () => ({ jobs: [job] });
       // Cleared to save room long after: only the small copy is left.
       await set({ fullKey: null });
+      expect(await status()).toMatchObject({ state: "failed" });
       clock = Date.now() + 60 * 60_000;
       vi.spyOn(Date, "now").mockImplementation(() => clock);
       const later = await token({ admin: true });

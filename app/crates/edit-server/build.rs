@@ -3,7 +3,6 @@
 //! the feature the table is empty. Nightlies ship the UI separately and dev reads it from disk.
 //! On Linux Btrfs, compress debug sections at the final link. This keeps line numbers in Rust backtraces
 //! while avoiding hundreds of MB of writes per server or test binary on a copy-on-write filesystem.
-//! For `just check-server`, also generate the combined test module list inside Cargo's build directory.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -24,11 +23,6 @@ fn main() {
             .is_ok_and(|out| out.status.success() && out.stdout == b"btrfs\n")
     {
         println!("cargo:rustc-link-arg=-Wl,--compress-debug-sections=zlib");
-    }
-    if std::env::var_os("CARGO_FEATURE_CI_SUITES").is_some() {
-        if let Err(error) = test_modules(&out) {
-            fail(&format!("listing the server integration tests: {error}"));
-        }
     }
     let mut table = String::from("&[\n");
     if std::env::var_os("CARGO_FEATURE_EMBED_WEB").is_some() {
@@ -60,24 +54,6 @@ fn main() {
     if let Err(error) = std::fs::write(out.join("web.rs"), table) {
         fail(&format!("writing web.rs: {error}"));
     }
-}
-
-// Cargo keeps discovering each tests/*.rs individually. The runner checks the combined program's
-// cases against those targets, so a missing suite (including a new target in a subfolder) fails CI.
-fn test_modules(out: &Path) -> std::io::Result<()> {
-    println!("cargo:rerun-if-changed=tests");
-    let mut modules = Vec::new();
-    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "rs") {
-            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                fail(&format!("invalid test name: {}", path.display()));
-            };
-            modules.push(format!("#[path = {path:?}]\nmod {name};\n"));
-        }
-    }
-    modules.sort();
-    std::fs::write(out.join("ci_suites.rs"), modules.concat())
 }
 
 /// Every file under `dir` (hidden ones left out): its path as served (`assets/app-1.js`) and on disk.

@@ -16,7 +16,7 @@ interface Program {
 
 interface Crate {
   name: string;
-  targets: { name: string; kind: string[] }[];
+  targets: { name: string; kind: string[]; src_path: string }[];
 }
 
 const { packages }: { packages: Crate[] } = await Bun.$`cargo metadata --no-deps --format-version 1`.json();
@@ -30,8 +30,16 @@ const windowTests = suites("edit-window").flatMap(t => ["--test", t.name]);
 const stop = new AbortController();
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => stop.abort());
 
+/** The combined program's list of suites, written only when it changed so Cargo doesn't build it again. */
+async function listSuites() {
+  const file = Bun.file("crates/edit-server/tests/ci/modules.rs");
+  const list = server.map(t => `#[path = ${JSON.stringify(t.src_path)}]\nmod ${t.name};\n`).sort().join("");
+  if (!(await file.exists()) || (await file.text()) !== list) await Bun.write(file, list);
+}
+
 async function compile(args: string[]) {
-  const targets = ["--features", "edit-server/ci-suites", "--test", "ci_suites", ...windowTests];
+  await listSuites();
+  const targets = ["--test", "ci_suites", ...windowTests];
   const cargo = Bun.spawn([...args, ...targets, "--no-run", "--message-format=json-render-diagnostics"], {
     stdout: "pipe", stderr: "inherit", signal: stop.signal,
   });

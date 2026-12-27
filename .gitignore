@@ -1,6 +1,9 @@
 # Rust build output
 /app/target/
 
+# The list of server test suites (scripts/server-tests.ts writes it)
+/app/crates/edit-server/tests/ci/modules.rs
+
 # Bun workspace installs (root and every app/package)
 node_modules/
 

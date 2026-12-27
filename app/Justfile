@@ -358,11 +358,10 @@ check-engine:
 
 # Link the server integration suites once, then run each in its own process. `all` runs both CI
 # parts locally. `tests` keeps Cargo's separate binaries available for comparison and debugging.
-# The server alone is unoptimised for tests. The engine keeps its normal dev optimisations.
 check-server part="all":
     #!/usr/bin/env bash
     set -euo pipefail
-    test=(cargo test --no-fail-fast --config 'profile.dev.package.edit-server.opt-level=0')
+    test=(cargo test --no-fail-fast)
     case "{{part}}" in
         ci|all|prepare|tests)
             if [ "{{part}}" = prepare ]; then test=(--prepare "${test[@]}"); fi

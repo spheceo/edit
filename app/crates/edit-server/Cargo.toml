@@ -10,14 +10,13 @@ build = "build.rs"
 # Stable releases embed the built web UI. Nightlies read the sealed edit-ui and dev serves apps/web/dist.
 [features]
 embed-web = []
-ci-suites = []
 
-# Only the parallel runner asks for the combined executable. Keep Cargo's individual test targets.
+# Every suite in one program, for scripts/server-tests.ts: it writes the list of them (tests/ci/modules.rs) and is the
+# only one to ask for this, by name. Not a feature: that built the whole server again under it.
 [[test]]
 name = "ci_suites"
 path = "tests/ci/suites.rs"
 test = false
-required-features = ["ci-suites"]
 
 [lib]
 path = "src/lib.rs"

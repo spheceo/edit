@@ -1,2 +1,2 @@
-// One link for all the suites. scripts/server-tests.ts still starts a separate process for each.
-include!(concat!(env!("OUT_DIR"), "/ci_suites.rs"));
+// One link for all the suites (modules.rs: scripts/server-tests.ts writes it). Each still runs in its own process.
+include!("modules.rs");

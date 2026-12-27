@@ -298,19 +298,25 @@ describe("relay sign-in gate", () => {
   it("a request waiting on another's read of the keys that never comes back reads them itself, rather than waiting for good", async () => {
     forgetKeys();
     vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     try {
       let reads = 0;
       // The first read never comes back (its request cancelled, Nov 4); the next answers.
       vi.stubGlobal("fetch", vi.fn(() => (++reads === 1 ? new Promise<Response>(() => {}) : Promise.resolve(Response.json({ keys: [jwk] })))));
       const made = await token();
       void caller(asked(made), env()).catch(() => {});
-      const second = await caller(asked(made), env());
-      expect(second).toMatchObject({ kind: "person" });
+      const second = caller(asked(made), env());
+      // Share the first read for its full five seconds, then recover on the next poll.
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(reads).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
       expect(reads).toBe(2);
+      expect(await second).toMatchObject({ kind: "person" });
     } finally {
+      vi.useRealTimers();
       forgetKeys();
     }
-  }, 15_000);
+  });
 
   it("keeps each person's budget apart, and connections apart for anyone else", async () => {
     const one = await budgetKey(asked(null), { kind: "person", sub: "a", perms: [], admin: false });

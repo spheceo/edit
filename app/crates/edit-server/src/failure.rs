@@ -148,7 +148,7 @@ static DRIVE_LIMIT: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"download limit for this file|Too many users|downloadQuotaExceeded"));
 static PERSON: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
-        r"isn't shared|can't find this file|deleted, or in the trash|Private video|This video is private|confirm your age|age.restricted|members.only|Join this channel|not available in your country|blocked it in your country|Video unavailable|has been removed|has been terminated|no longer available|isn't a Drive file|isn't a Google Drive|isn't a YouTube video|has no bytes|A shared folder master|is not uploaded yet|pictures only, with no video|only shown to someone signed in|couldn't be read as video",
+        r"isn't shared|can't find this file|deleted, or in the trash|Private video|This video is private|confirm your age|age.restricted|members.only|Join this channel|not available in your country|blocked it in your country|Video unavailable|has been removed|has been terminated|no longer available|isn't a Drive file|isn't a Google Drive|isn't a YouTube video|has no bytes|A shared folder master|is not uploaded yet|pictures only, with no video|only shown to someone signed in|couldn't be read as video|couldn't verify the certificate",
     )
 });
 static ROOM: LazyLock<Regex> = LazyLock::new(|| {

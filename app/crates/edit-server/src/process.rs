@@ -215,8 +215,17 @@ pub fn killed_words(what: &str) -> String {
     format!("{what} was killed by the system (SIGKILL), most likely short of memory; Edit tries it again by itself")
 }
 
+/// What a tool that couldn't trust an address says, for FFmpeg's own last line ("Input/output error") reads as a dropped
+/// connection and was tried again for hours without a word (failure.rs takes this one to the person).
+const UNTRUSTED: &str = "This computer couldn't verify the certificate of the address the footage is read from. Check its date and time and its network, then try again.";
+
 /// The last non-empty line a tool wrote: what it says went wrong.
 pub fn last_line(stderr: &str, fallback: &str) -> String {
+    if stderr.contains("not correctly signed by the trusted CA")
+        || stderr.contains("certificate verify failed")
+    {
+        return UNTRUSTED.to_owned();
+    }
     stderr
         .lines()
         .rev()
@@ -437,6 +446,14 @@ mod tests {
     fn last_lines_and_killed_words() {
         assert_eq!(last_line("one\ntwo\n\n  \n", "x"), "two");
         assert_eq!(last_line("", "ffmpeg failed"), "ffmpeg failed");
+        let untrusted = last_line(
+            "[tls @ 0x1] The certificate is not correctly signed by the trusted CA.\nError opening input files: Input/output error\n",
+            "x",
+        );
+        assert_eq!(
+            crate::failure::surely_words(&untrusted),
+            Some(crate::failure::Kind::Person)
+        );
         assert!(killed_words("Chrome").starts_with("Chrome was killed by the system (SIGKILL)"));
     }
 

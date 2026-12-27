@@ -27,6 +27,7 @@ use serde_json::{json, Map, Value};
 use super::{blocks, cloud, store};
 use crate::cloud::SCRIPT_KEYS;
 use crate::files::{now_ms, write_atomic};
+use crate::review_notes;
 use crate::{diag, App};
 
 /// The most a version's page data may be (Repack's cap is 512 KB).
@@ -410,33 +411,23 @@ fn known_path(data: &Path) -> PathBuf {
     data.join("reviews").join("notes.json")
 }
 
+const RECORDS: &[&str] = &["notes", "links", "tried", "attempts", "approved", "owed"];
+
 fn load(data: &Path) -> Map<String, Value> {
-    let mut known = std::fs::read(known_path(data))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
-        .unwrap_or_default();
-    for field in ["notes", "links", "tried", "attempts", "approved", "owed"] {
-        if !known.get(field).is_some_and(Value::is_object) {
-            known.insert(field.to_owned(), json!({}));
-        }
-    }
-    if !known.get("cursor").is_some_and(Value::is_number) {
-        known.insert("cursor".to_owned(), json!(0));
-    }
-    known
+    review_notes::read(&known_path(data), RECORDS).unwrap_or_else(review_notes::unavailable)
 }
 
-fn change<T>(data: &Path, edit: impl FnOnce(&mut Map<String, Value>) -> T) -> T {
+fn change<T: Default>(data: &Path, edit: impl FnOnce(&mut Map<String, Value>) -> T) -> T {
+    try_change(data, edit).unwrap_or_else(review_notes::unavailable)
+}
+
+fn try_change<T>(
+    data: &Path,
+    edit: impl FnOnce(&mut Map<String, Value>) -> T,
+) -> Result<T, String> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock();
-    let mut known = load(data);
-    let out = edit(&mut known);
-    let _ = std::fs::create_dir_all(data.join("reviews"));
-    let _ = write_atomic(
-        &known_path(data),
-        Value::Object(known).to_string().as_bytes(),
-    );
-    out
+    review_notes::edit(&known_path(data), RECORDS, edit).map(|(out, _)| out)
 }
 
 fn field<'a>(known: &'a mut Map<String, Value>, name: &str) -> &'a mut Map<String, Value> {
@@ -634,14 +625,19 @@ pub(super) fn start(app: &Arc<App>) {
 pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
     let _turn = app.script.reviews.polling.lock().await;
     *app.script.reviews.polled.lock() = now_ms();
-    pay_owed(app, data).await;
+    let mut snapshot = review_notes::read(&known_path(data), RECORDS)?;
+    let cursor = snapshot.get("cursor").and_then(Value::as_i64).unwrap_or(0);
+    let links = snapshot.remove("links").unwrap_or_default();
+    let owed = field(&mut snapshot, "owed");
+    let owed = std::mem::take(owed);
+    drop(snapshot);
+    pay_owed(app, data, owed).await?;
     let listed = call(app, "query", "reviews:open", json!({}))
         .await
         .ok()
         .and_then(|value| value.as_array().cloned());
-    let rows = listed.clone().unwrap_or_default();
     let mut approved = Map::new();
-    for row in &rows {
+    for row in listed.iter().flatten() {
         if let (Some(source), Some(found)) = (
             row.get("sourceId").and_then(Value::as_str),
             row.get("approved").and_then(approval_of),
@@ -649,7 +645,7 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
             approved.insert(source.to_owned(), found);
         }
     }
-    let mut moved = change(data, |known| {
+    let mut moved = try_change(data, |known| {
         // A failed listing must not clear the last known approvals.
         if listed.is_none() {
             return false;
@@ -674,11 +670,7 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
             field(known, "attempts").remove(id);
         }
         moved || !gone.is_empty()
-    });
-    let cursor = load(data)
-        .get("cursor")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    })?;
     let mut at = cursor;
     let mut notes: Vec<Value> = Vec::new();
     for _ in 0..50 {
@@ -702,16 +694,12 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
     if notes.is_empty() && at == cursor {
         return Ok(moved);
     }
-    let links = load(data)
-        .get("links")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
     let scan = notes.iter().any(|one| {
         one.get("scriptId").is_none_or(Value::is_null)
             && links.get(store::text(one, "reviewId")).is_none()
     });
     let scanned = if scan { scan_links(data) } else { Map::new() };
-    let changed = change(data, |known| {
+    let changed = try_change(data, |known| {
         field(known, "links").extend(scanned);
         let links = known.get("links").cloned().unwrap_or_else(|| json!({}));
         let mut changed = false;
@@ -752,7 +740,7 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
         }
         known.insert("cursor".to_owned(), json!(at));
         changed
-    });
+    })?;
     moved |= changed;
     Ok(moved)
 }
@@ -1051,8 +1039,12 @@ pub async fn release(app: &App, notes: &[String]) -> Result<(), String> {
 
 /// The grant can take time. Return a fresh copy of the full conversation
 /// from the same read that records the attempts, independent of note count.
-pub(super) fn mark_tried(data: &Path, script: &str, notes: &[String]) -> Vec<Value> {
-    change(data, |known| {
+pub(super) fn mark_tried(
+    data: &Path,
+    script: &str,
+    notes: &[String],
+) -> Result<Vec<Value>, String> {
+    try_change(data, |known| {
         for id in notes {
             let tries = field(known, "attempts")
                 .get(id)
@@ -1117,24 +1109,41 @@ async fn send_mark(app: &App, id: &str, owed: &Value) -> Result<(), String> {
 }
 
 /// The owed marks, tried again: each one that lands is no longer owed; one whose note is gone is let go.
-async fn pay_owed(app: &App, data: &Path) {
-    let owed = load(data)
-        .get("owed")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    for (id, owed) in owed {
-        let landed = send_mark(app, &id, &owed).await;
-        if landed.is_ok() || note(data, &id).is_none() {
-            change(data, |known| field(known, "owed").remove(&id));
-        }
+async fn pay_owed(app: &App, data: &Path, owed: Map<String, Value>) -> Result<(), String> {
+    if owed.is_empty() {
+        return Ok(());
+    }
+    let mut sent = HashSet::new();
+    for (id, mark) in &owed {
+        let landed = send_mark(app, id, mark).await;
         if let Err(error) = landed {
             diag::warn(
                 "script",
                 &format!("review note {id}: still couldn't be marked on the review: {error}"),
             );
+        } else {
+            sent.insert(id.clone());
         }
     }
+    settle_marks(data, owed, &sent)
+}
+
+fn settle_marks(
+    data: &Path,
+    owed: Map<String, Value>,
+    sent: &HashSet<String>,
+) -> Result<(), String> {
+    // One write for the batch. A newer mark made while the cloud answered
+    // still needs to reach the review, even if the previous one went through.
+    try_change(data, |known| {
+        for (id, mark) in owed {
+            if (sent.contains(&id) || !field(known, "notes").contains_key(&id))
+                && field(known, "owed").get(&id) == Some(&mark)
+            {
+                field(known, "owed").remove(&id);
+            }
+        }
+    })
 }
 
 /// A reply the agent writes while fixing (why a note is left), signed as the agent, never as the person signed in.
@@ -1808,6 +1817,28 @@ mod note_tests {
     use crate::review_notes::Replies;
 
     #[test]
+    fn a_late_receipt_only_clears_the_marks_actually_sent() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let mut old = Map::new();
+        for id in ["ok", "newer", "offline", "deleted"] {
+            old.insert(id.to_owned(), json!({"version": 1}));
+        }
+        change(data, |state| {
+            field(state, "owed").extend(old.clone());
+            field(state, "owed").insert("newer".into(), json!({"version":2}));
+            for id in ["ok", "newer", "offline"] {
+                field(state, "notes").insert(id.to_owned(), json!({"id":id}));
+            }
+        });
+        settle_marks(data, old, &HashSet::from(["newer".into(), "ok".into()])).unwrap();
+        assert_eq!(
+            load(data)["owed"],
+            json!({"offline":{"version":1}, "newer":{"version":2}})
+        );
+    }
+
+    #[test]
     fn a_claim_reads_the_latest_thread_once_and_stays_in_its_script() {
         let home = tempfile::tempdir().unwrap();
         let data = home.path();
@@ -1832,7 +1863,7 @@ mod note_tests {
                 json!({"reviewId":"review","parentId":"a","createdAt":4,"text":"late"}),
             );
         });
-        let fresh = mark_tried(data, "story", &["a".into()]);
+        let fresh = mark_tried(data, "story", &["a".into()]).unwrap();
         let replies = Replies::new(&fresh);
         let texts: Vec<_> = replies.under("a").map(|r| store::text(r, "text")).collect();
         assert_eq!(texts, ["first", "late"]);

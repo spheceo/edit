@@ -510,8 +510,14 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
         };
         return Ok(format!("The review's {} open {what} being fixed by another run just now: leave {it} to it, and say so.", open.len()));
     }
+    let fresh = match reviews::mark_tried(data, id, &taken) {
+        Ok(fresh) => fresh,
+        Err(error) => {
+            let _ = reviews::release(app, &taken).await;
+            return Err(error);
+        }
+    };
     session.touched.store(true, Ordering::Relaxed);
-    let fresh = reviews::mark_tried(data, id, &taken);
     let taken: HashSet<_> = taken.iter().map(String::as_str).collect();
     let notes: Vec<_> = fresh
         .iter()

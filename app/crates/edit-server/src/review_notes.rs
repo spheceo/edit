@@ -1,7 +1,69 @@
 //! Review threads are grouped once per read. Each workspace still decides
 //! which notes are open, what counts as a fix and how to present a reply.
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::path::Path;
+
+/// Each review file has its own cursor and sets of records. Keep fields added
+/// by newer versions. Failed reads never authorize a write over the old file.
+pub(crate) fn read(path: &Path, sets: &[&str]) -> Result<Map<String, Value>, String> {
+    let mut state = match crate::files::read_state(path)? {
+        None => Map::new(),
+        Some(Value::Object(state)) => state,
+        Some(_) => {
+            return Err(format!(
+                "Unexpected review data in {}. Left it unchanged.",
+                path.display()
+            ))
+        }
+    };
+    for &name in sets {
+        match state.get(name) {
+            None | Some(Value::Null) => {
+                state.insert(name.to_owned(), json!({}));
+            }
+            Some(Value::Object(_)) => {}
+            Some(_) => {
+                return Err(format!(
+                    "Can't read {name} in {}. Left it unchanged.",
+                    path.display()
+                ))
+            }
+        }
+    }
+    if !state.get("cursor").is_some_and(Value::is_number) {
+        state.insert("cursor".to_owned(), json!(0));
+    }
+    Ok(state)
+}
+
+/// Called with the workspace's writer lock. Idle checks shouldn't replace
+/// the file, invalidate the cache or wait for a disk sync.
+pub(crate) fn edit<T>(
+    path: &Path,
+    sets: &[&str],
+    change: impl FnOnce(&mut Map<String, Value>) -> T,
+) -> Result<(T, Value), String> {
+    let previous = read(path, sets)?;
+    let mut state = previous.clone();
+    let out = change(&mut state);
+    let touched = previous != state;
+    let state = Value::Object(state);
+    if touched {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        crate::files::write_atomic(path, state.to_string().as_bytes())
+            .map_err(|error| format!("Saving {}: {error}", path.display()))?;
+    }
+    Ok((out, state))
+}
+
+pub(crate) fn unavailable<T: Default>(error: String) -> T {
+    crate::diag::error("review", &error);
+    T::default()
+}
 
 pub(crate) fn all(state: &Value) -> impl Iterator<Item = &Value> {
     state
@@ -46,6 +108,40 @@ impl<'a> Replies<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_idle_poll_leaves_the_file_alone_and_a_failed_read_cannot_replace_it() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("review/notes.json");
+        for fields in [&["notes", "links"], &["notes", "shared"]] {
+            edit(&path, fields, |state| {
+                state.insert("other".into(), json!({"kept":true}));
+            })
+            .unwrap();
+            let epoch = std::time::SystemTime::UNIX_EPOCH;
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(epoch)
+                .unwrap();
+            edit(&path, fields, |state| {
+                state.insert("cursor".into(), json!(0));
+            })
+            .unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), epoch);
+            assert_eq!(read(&path, fields).unwrap()["other"]["kept"], true);
+        }
+        let future = br#"{"notes":["new format"]}"#;
+        std::fs::write(&path, future).unwrap();
+        assert!(edit(&path, &["notes"], |_| panic!("never edit unreadable data")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), future);
+        // A read error is different from a missing file.
+        assert!(edit(home.path(), &["notes"], |_| panic!(
+            "never replace an unreadable path"
+        ))
+        .is_err());
+    }
 
     #[test]
     fn a_thread_only_uses_its_replies_in_time_order_including_ties() {

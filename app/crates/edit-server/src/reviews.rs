@@ -52,7 +52,7 @@ use crate::exports::{self, ExportRecord, Extra};
 use crate::files::{now_ms, write_atomic};
 use crate::in_language::{in_language, language_name, path_in};
 use crate::jobs::{self, Job, Resume, Resumers, Settled, State};
-use crate::review_notes::{all as notes_of, is_root};
+use crate::review_notes::{self, all as notes_of, is_root};
 use crate::App;
 
 const FILE: &str = "reviews.json";
@@ -255,37 +255,7 @@ pub fn stamp_of(path: &Path) -> String {
     }
 }
 
-fn parse(home: &Path) -> Value {
-    let path = home.join(FILE);
-    let Ok(text) = std::fs::read(&path) else {
-        return empty();
-    };
-    match serde_json::from_slice::<Value>(&text) {
-        Ok(Value::Object(mut given)) => {
-            for (name, default) in [
-                ("cursor", json!(0)),
-                ("shared", json!({})),
-                ("notes", json!({})),
-            ] {
-                if !given.get(name).is_some_and(|value| !value.is_null()) {
-                    given.insert(name.to_owned(), default);
-                }
-            }
-            Value::Object(given)
-        }
-        Ok(_) => empty(),
-        Err(error) => {
-            // A file that won't read is set aside, never read as empty and written over (files.readState).
-            let aside = home.join(format!("{FILE}.unreadable-{}", now_ms()));
-            let _ = std::fs::rename(&path, &aside);
-            crate::diag::warn(
-                "review",
-                &format!("{FILE} didn't read ({error}); kept as {}", aside.display()),
-            );
-            empty()
-        }
-    }
-}
+const RECORDS: &[&str] = &["notes", "shared"];
 
 /// The saved state, to read: parsed again only when the file has changed.
 pub fn read(app: &App) -> Arc<Value> {
@@ -300,7 +270,13 @@ pub fn read(app: &App) -> Arc<Value> {
             }
         }
     }
-    let state = Arc::new(parse(home));
+    let state = match review_notes::read(&path, RECORDS) {
+        Ok(state) => Arc::new(Value::Object(state)),
+        Err(error) => {
+            crate::diag::error("review", &error);
+            return Arc::new(empty());
+        }
+    };
     if stamp != "none" {
         *app.reviews.kept.lock() = Some((path, stamp, Arc::clone(&state)));
     }
@@ -308,25 +284,19 @@ pub fn read(app: &App) -> Arc<Value> {
 }
 
 /// Changes the saved state (read, change, write: one at a time in this process).
-pub fn update<T>(app: &App, change: impl FnOnce(&mut Map<String, Value>) -> T) -> T {
+pub fn update<T: Default>(app: &App, change: impl FnOnce(&mut Map<String, Value>) -> T) -> T {
+    try_update(app, change).unwrap_or_else(review_notes::unavailable)
+}
+
+fn try_update<T>(
+    app: &App,
+    change: impl FnOnce(&mut Map<String, Value>) -> T,
+) -> Result<T, String> {
     let _held = app.reviews.writing.lock();
-    let home = app.store.home();
-    let mut state = parse(home);
-    let out = match state.as_object_mut() {
-        Some(map) => change(map),
-        None => {
-            let mut map = Map::new();
-            let out = change(&mut map);
-            state = Value::Object(map);
-            out
-        }
-    };
-    let path = home.join(FILE);
-    match write_atomic(&path, state.to_string().as_bytes()) {
-        Ok(()) => *app.reviews.kept.lock() = Some((path.clone(), stamp_of(&path), Arc::new(state))),
-        Err(error) => crate::diag::error("review", &format!("writing {FILE}: {error}")),
-    }
-    out
+    let path = app.store.home().join(FILE);
+    let (out, state) = review_notes::edit(&path, RECORDS, change)?;
+    *app.reviews.kept.lock() = Some((path.clone(), stamp_of(&path), Arc::new(state)));
+    Ok(out)
 }
 
 fn shared_of<'a>(state: &'a Value, project: &str) -> Option<&'a Value> {
@@ -2320,7 +2290,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             seconds,
             (described + publishing.elapsed()).as_secs_f64(),
         );
-        let url = update(app, |state| {
+        let url = try_update(app, |state| {
             let shared = state
                 .get_mut("shared")
                 .and_then(|shared| shared.get_mut(project));
@@ -2343,7 +2313,10 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 version.insert("replacedAt".to_owned(), json!(replaced_at));
             }
             url
-        });
+        })
+        .map_err(|error| {
+            format!("The review was updated, but Edit couldn't save its link here. {error}")
+        })?;
         app.reviews.halted(project)?;
         crate::diag::info(
             "review",
@@ -4099,7 +4072,15 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let fresh = update(app, |state| {
+        if given.is_empty()
+            && answer.get("more") != Some(&Value::Bool(true))
+            && answer
+                .get("cursor")
+                .is_none_or(|next| !next.is_number() || next == &cursor)
+        {
+            break;
+        }
+        let fresh = try_update(app, |state| {
             let fresh = heard(state, &given, &projects);
             if let Some(cursor) = answer.get("cursor").filter(|cursor| cursor.is_number()) {
                 state.insert("cursor".to_owned(), cursor.clone());
@@ -4116,7 +4097,7 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
                     (project, url)
                 })
                 .collect::<Vec<_>>()
-        });
+        })?;
         for (project, url) in fresh {
             app.feed.publish_about(
                 "notes",

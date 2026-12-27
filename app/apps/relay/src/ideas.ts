@@ -282,7 +282,12 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
     if (forbidden !== null) return forbidden;
     if (isObject(parsed) && parsed.status === "success" && !isAdmin(found)) {
       // Reads: only the workspaces the caller works in.
-      if (path === "ideas:list" && Array.isArray(parsed.value)) return json(200, { ...parsed, value: parsed.value.filter((row) => mayIdea(found, row)) });
+      if (path === "ideas:list") {
+        const list = parsed.value;
+        const visible = (row: unknown) => mayIdea(found, row);
+        if (Array.isArray(list)) return json(200, { ...parsed, value: list.filter(visible) });
+        if (isObject(list) && Array.isArray(list.rows)) return json(200, { ...parsed, value: { ...list, rows: list.rows.filter(visible) } });
+      }
       if (path === "ideas:get" && parsed.value !== null && parsed.value !== undefined && !mayIdea(found, parsed.value)) return json(403, { error: NOT_THIS_WORKSPACE });
     }
     if (isObject(parsed) && (parsed.status === "success" || parsed.status === "error")) return json(200, parsed);

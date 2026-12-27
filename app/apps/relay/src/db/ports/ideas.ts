@@ -72,12 +72,14 @@ const rowOf = (kind: Kind, doc: Doc) => ({
 const list = (kind: Kind): Port => ({
   kind: "query",
   async run(ctx, args) {
-    checkArgs(args, { caller: CALLER });
+    checkArgs(args, { caller: CALLER, withCoverage: v.optional(v.boolean) });
     const caller = callerOf(args);
     needIdeas(caller);
     const docs = await docsOf(ctx, kind.table, `SELECT "_id", "_creationTime", "${kind.id}", "workspace", "rev", "summary", "updatedAt", "updatedBy", "deletedAt", "createdBy" FROM "${kind.table}" ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT ?`, LIST_LIMIT);
     // A channel's for who's been given that channel, whatever workspaces they hold; the rest by workspace.
-    return docs.filter((doc) => !doc.deletedAt && (!caller || mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy))).map((doc) => rowOf(kind, doc));
+    const rows = docs.filter((doc) => !doc.deletedAt && (!caller || mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy))).map((doc) => rowOf(kind, doc));
+    // A partial listing cannot prove that a cached document was deleted.
+    return args.withCoverage ? { rows, complete: docs.length < LIST_LIMIT } : rows;
   },
 });
 

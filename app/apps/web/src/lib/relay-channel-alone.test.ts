@@ -186,6 +186,24 @@ describe("a channel's visibility by creator", () => {
     }
   };
 
+  it.each([["ideas", "ideaId"], ["thumbnails", "thumbId"]] as const)(
+    "reports a capped %s list even when none of the first thousand are visible",
+    async (table, id) => {
+      await seed();
+      const list = () => value<{ rows: Record<string, string>[]; complete: boolean }>(
+        ideas(`${table}:list`, "query", { withCoverage: true }, "mixed"),
+      );
+      const first = await list();
+      expect(first.complete).toBe(true);
+      expect(first.rows.map((row) => row[id]).sort()).toEqual(["mine", "shared"]);
+      await d1.db.prepare(`WITH RECURSIVE copies(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM copies WHERE n < 1000)
+        INSERT INTO "${table}" ("_id","_creationTime","${id}","workspace","rev","body","summary","updatedAt","updatedBy","createdBy")
+        SELECT _id || n, _creationTime, "${id}" || n, workspace, rev, body, summary, 2000000000000+n, updatedBy, createdBy
+        FROM "${table}", copies WHERE "${id}" = 'peer'`).run();
+      expect(await list()).toEqual({ rows: [], complete: false });
+    },
+  );
+
   it("allows every script but only own edits on X, and the reverse on Y, including handoff and files", async () => {
     await seed();
     const visible = ["mine", "shared"];

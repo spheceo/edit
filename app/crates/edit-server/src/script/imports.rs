@@ -1941,14 +1941,8 @@ async fn room(app: &Arc<App>, dir: &Path, sub: &str, items: &[Item]) -> Result<b
             return Ok(kept_any(&dir));
         }
         let Needs { whole, tight } = needs(&recordings);
-        let admit = |bytes| {
-            crate::cache_cleanup::admit(&app, &dir, bytes, "This import", "retry").map_err(
-                |message| Failure {
-                    message,
-                    ..Failure::no_room(bytes)
-                },
-            )
-        };
+        let admit =
+            |bytes| crate::cache_cleanup::admit_job(&app, &dir, bytes, "This import", "retry");
         // One recording has no pieces to be made of: it's here whole, or waits.
         if items.len() < 2 {
             return admit(whole).map(|()| false);

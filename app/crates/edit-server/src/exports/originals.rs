@@ -94,17 +94,13 @@ async fn download(
             )));
         }
         let required = render_space.saturating_add(cloud::remaining_bytes(path, &object));
-        cache_cleanup::admit(
+        cache_cleanup::admit_job(
             app,
             &app.store.cache_dir(),
             required,
             "Downloading the footage and exporting",
             "let the export resume",
-        )
-        .map_err(|message| Failure {
-            room_bytes: required,
-            ..Failure::of(Kind::Room, message)
-        })?;
+        )?;
         app.cloud
             .download_object(key, path, object, Some(report))
             .await

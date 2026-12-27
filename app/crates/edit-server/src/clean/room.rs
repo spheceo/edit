@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
+use crate::failure::{Failure, Kind};
 use regex::Regex;
 
 use super::{
@@ -80,8 +81,8 @@ pub(super) fn check(
     src: &str,
     dir: &Path,
     used: &[[f64; 2]],
-) -> Result<(), String> {
-    crate::cache_cleanup::admit(
+) -> Result<(), Failure> {
+    crate::cache_cleanup::admit_job(
         app,
         &app.store.cache_dir(),
         file(media, Path::new(src), dir, used),
@@ -94,7 +95,7 @@ pub(super) fn job<'a>(
     app: &App,
     project: &Project,
     targets: impl Iterator<Item = &'a Media>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let mut bytes = 0_u64;
     for original in targets {
         let src = state_path_of(app, original);
@@ -109,7 +110,7 @@ pub(super) fn job<'a>(
         let used = used_ranges(project, &original.id, &extra);
         bytes = bytes.saturating_add(file(original, Path::new(&src), &dir, &used));
     }
-    crate::cache_cleanup::admit(
+    crate::cache_cleanup::admit_job(
         app,
         &app.store.cache_dir(),
         bytes,
@@ -118,7 +119,7 @@ pub(super) fn job<'a>(
     )
 }
 
-/// What the disk is short of, in the words a clean stops with (an import's, or `export_bar::room_line`).
+/// Legacy errors from external tools and nested imports may carry only a message.
 fn short_of(why: &str) -> u64 {
     static SHORT: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"(\d+) MB (?:more needed|short\))").ok());
@@ -139,19 +140,18 @@ fn short_of(why: &str) -> u64 {
 
 /// A clean's failure for want of room, with how much its next try needs: it waits for that, since a try that can't end
 /// joins the whole file again only to throw it away. `None` for any other failure.
-pub(super) fn waits(app: &App, why: &str) -> Option<crate::failure::Failure> {
-    use crate::failure::{surely_words, Failure, Kind};
-    if surely_words(why) != Some(Kind::Room) {
+pub(super) fn waits(app: &App, mut error: Failure) -> Option<Failure> {
+    if crate::failure::surely(&error) != Some(Kind::Room) {
         return None;
     }
-    let room_bytes = match short_of(why) {
-        0 => 0,
-        short => crate::cache_cleanup::with_room_for(app, short),
-    };
-    Some(Failure {
-        room_bytes,
-        ..Failure::of(Kind::Room, why)
-    })
+    if error.room_bytes == 0 {
+        let short = short_of(&error.message);
+        if short > 0 {
+            error.room_bytes = crate::cache_cleanup::with_room_for(app, short);
+        }
+    }
+    error.kind = Some(Kind::Room);
+    Some(error)
 }
 
 #[cfg(test)]
@@ -159,7 +159,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_the_disk_is_short_of_is_read_from_every_refusal() {
+    fn typed_size_wins_over_the_display_message() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let error = Failure {
+            message: "This clean needs about 3 GB free and this Mac has 2 GB.".into(),
+            ..Failure::no_room(900_123_456)
+        };
+        assert_eq!(waits(&app, error.clone()), Some(error));
+        assert!(waits(&app, Failure::new("cancelled")).is_none());
+    }
+
+    #[test]
+    fn string_only_errors_still_wait_for_room() {
         assert_eq!(short_of("a.mp4 couldn't be imported: not enough disk space to keep the source and its working copy (at least 889 MB more needed for this file)"), 889_000_000);
         let line = |need, has| crate::export_bar::room_line("This clean", need, has, "clean again");
         assert_eq!(short_of(&line(12.5e9, 10.5e9)), 2_000_000_000);

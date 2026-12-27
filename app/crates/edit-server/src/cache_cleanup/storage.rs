@@ -147,6 +147,21 @@ pub(crate) fn admit(
     check_write(app, dir, bytes, what, retry, true)
 }
 
+/// A resumable job must keep the byte count used for this decision. The message
+/// rounds both numbers for people and cannot be used to decide when to retry.
+pub(crate) fn admit_job(
+    app: &App,
+    dir: &Path,
+    bytes: u64,
+    what: &str,
+    retry: &str,
+) -> Result<(), crate::failure::Failure> {
+    admit(app, dir, bytes, what, retry).map_err(|message| crate::failure::Failure {
+        message,
+        ..crate::failure::Failure::no_room(bytes)
+    })
+}
+
 /// Don't start a background sweep based on previews alone. It could hold
 /// the cleanup lock when the worker asks for the full source a moment later.
 pub(crate) fn admit_video_batch(app: &App, bytes: u64) -> Result<(), String> {
@@ -206,6 +221,17 @@ fn check_write(
 mod tests {
     use super::super::retention_floor;
     use super::*;
+
+    #[test]
+    fn resumable_jobs_keep_their_exact_size_even_when_displayed_gigabytes_are_rounded() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let bytes = 1_000_000_001_234_567;
+        let error = admit_job(&app, home.path(), bytes, "This clean", "retry").unwrap_err();
+        assert_eq!(error.room_bytes, bytes);
+        assert_eq!(error.kind, Some(crate::failure::Kind::Room));
+        assert!(error.message.starts_with("This clean"));
+    }
 
     #[test]
     fn a_video_preflight_reclaims_before_returning_and_leaves_the_input_in_place() {

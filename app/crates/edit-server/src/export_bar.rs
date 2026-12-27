@@ -632,11 +632,7 @@ pub(crate) fn work_room(dir: &Path, what: &str, bytes: u64, retry: &str) -> Resu
         return Ok(());
     }
     let free = crate::cache_cleanup::free_bytes(dir);
-    let floor = if crate::browser::slots::total_memory() <= 8 << 30 {
-        3_000_000_000
-    } else {
-        2_000_000_000
-    };
+    let floor = crate::cache_cleanup::work_floor(crate::browser::slots::total_memory());
     let required = bytes.saturating_add(floor);
     if free > 0 && free < required {
         Err(room_line(what, required as f64, free as f64, retry))

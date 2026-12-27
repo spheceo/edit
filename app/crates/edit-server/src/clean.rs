@@ -3427,7 +3427,7 @@ pub fn clean_project_media(
     });
     let aborted = || flag.load(Ordering::Acquire);
 
-    let outcome = (|| -> Result<Vec<Item>, String> {
+    let outcome = (|| -> Result<Vec<Item>, crate::failure::Failure> {
         let mut results: Vec<Item> = carried.items.clone();
         // A second run under this key replaces the one before it.
         app.cleans.abort_except(&key, Some(&run_id));
@@ -3449,7 +3449,7 @@ pub fn clean_project_media(
         *app.cleans.turn.lock() = Some(live.project.name.clone());
         let turn = Turn(&app.cleans, lease);
         if aborted() {
-            return Err("cancelled".to_owned());
+            return Err("cancelled".into());
         }
         run.step(
             &format!("cleaning {count} file{}", plural(count)),
@@ -3491,7 +3491,7 @@ pub fn clean_project_media(
         let mut i = 0;
         while i < queue.len() {
             if aborted() {
-                return Err("cancelled".to_owned());
+                return Err("cancelled".into());
             }
             let Some((original, given)) = queue.get(i).cloned() else {
                 break;
@@ -3575,7 +3575,7 @@ pub fn clean_project_media(
             );
             let found = dets(&detections);
             if let Some(refused) = selector_refusal(&merged, &found) {
-                return Err(refused);
+                return Err(refused.into());
             }
             // What's asked is saved as it starts, not only as it ends (#90).
             // Save a new guide or clock opt-in only once it has matched.
@@ -3771,7 +3771,7 @@ pub fn clean_project_media(
                         if !held {
                             let _ = std::fs::remove_file(&cleaned.output);
                         }
-                        return Err(error);
+                        return Err(error.into());
                     }
                 };
             notes.extend(unmatched_notes(&run_options, &cleaned.unmatched));
@@ -3886,19 +3886,21 @@ pub fn clean_project_media(
         Ok(results)
     })();
 
-    let outcome = outcome.map_err(|said| {
+    let outcome = outcome.map_err(|mut error| {
         // A cancel says why (a newer ask, or a person's Stop), never a bare "cancelled" (#90).
-        let why = if said == "cancelled" || aborted() {
+        if error.message == "cancelled" || aborted() {
             let cause = app.cleans.causes.lock().get(&run_id).cloned();
-            format!("cancelled: {}", cause.as_deref().unwrap_or("stopped"))
-        } else {
-            said
-        };
-        if !run.mine() {
-            return why;
+            error = crate::failure::Failure::new(format!(
+                "cancelled: {}",
+                cause.as_deref().unwrap_or("stopped")
+            ));
         }
-        // One with a caller of its own (no ticket) ends with it; any other goes on by itself (`resume_here`).
-        let Some(short) = ticket.as_ref().and_then(|_| room::waits(app, &why)) else {
+        if !run.mine() {
+            return error.message;
+        }
+        // A clean owned by another caller ends with it. A queued clean can resume here.
+        let why = error.message.clone();
+        let Some(short) = ticket.as_ref().and_then(|_| room::waits(app, error)) else {
             app.jobs.settle(&key, State::Failed, Some(&why), None);
             return why;
         };

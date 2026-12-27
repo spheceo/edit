@@ -55,7 +55,7 @@ mod confirm;
 mod storage;
 pub(crate) mod twins;
 pub(crate) use storage::{
-    admit, admit_video_batch, ask_for_room, cache_floor, prepare_import, room_to_go_on,
+    admit, admit_job, admit_video_batch, ask_for_room, cache_floor, prepare_import, room_to_go_on,
     with_room_for, work_floor,
 };
 

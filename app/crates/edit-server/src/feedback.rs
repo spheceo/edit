@@ -2587,7 +2587,6 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
         );
     }
     let path = call.string("path").map(str::to_owned);
-    let (_, replace) = reviews::next_share(app, &project);
     let languages = match call.args.get("languages").filter(|asked| asked.is_array()) {
         None => Vec::new(),
         Some(asked) => match reviews::languages_of(asked) {
@@ -2602,21 +2601,18 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
             "languages goes with a fresh share, not an export already made: leave path out".into(),
         );
     }
-    let started = match path {
-        None => {
-            reviews::export_and_share(
-                app,
-                &project,
-                reviews::next_share_options(app, &project),
-                reviews::Asked {
-                    replace,
-                    languages,
-                    ..reviews::Asked::default()
-                },
-            )
-            .await?
-        }
-        Some(path) => reviews::share(app, &project, Some(&path), replace)?,
+    let source = match path {
+        Some(path) => reviews::Share::Existing(Some(path)),
+        None => reviews::Share::Fresh(reviews::Asked {
+            languages,
+            ..Default::default()
+        }),
+    };
+    let started=match reviews::share(app,&project,source,call.string("reviewed")).await?{
+        reviews::Sharing::Started(started)=>started,
+        reviews::Sharing::Check{message,key}=>return Ok(text(format!(
+            "Sharing paused.\n{message}\nUse review_edit and inspect the flagged moments. Correct accidental issues first. Only after the user confirms deliberate exceptions, share again with reviewed=\"{key}\"."
+        ))),
     };
     let shared = started
         .await

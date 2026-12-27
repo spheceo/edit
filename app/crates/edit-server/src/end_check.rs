@@ -35,6 +35,12 @@ const FIXABLE: &[&str] = &[
     "zoom_past_source",
     "watermarked_picture",
     "burned_subtitles",
+    "source_subtitles",
+    "source_watermark",
+    "source_mark_blurred",
+    "transition_without_cut",
+    "transition_glitch",
+    "transition_sound_glitch",
     "picture_on_face",
     "name_not_introduced",
     "unsubtitled_speech",
@@ -355,19 +361,18 @@ async fn check(
         Ok((span, touched))
     })
     .await?;
-    let until = tokio::time::Instant::now() + Duration::from_secs(60);
-    let audit = loop {
-        if !app
-            .agent
+    let current = || {
+        app.agent
             .checks
             .0
             .lock()
             .get(id)
             .is_some_and(|w| Arc::ptr_eq(&w.token, token))
-        {
-            return Ok(vec![]);
-        }
-        let audit = checks::audited(app, live).await?;
+    };
+    if !current() {
+        return Ok(vec![]);
+    }
+    let audit = checks::wait_for_readings(app, live, Duration::from_secs(60), |audit| {
         let pending = checks::PENDING
             .iter()
             .filter_map(|key| audit.get(key)?.as_array())
@@ -376,8 +381,8 @@ async fn check(
             .filter(|name| touched.contains(*name))
             .collect::<HashSet<_>>()
             .len() as u64;
-        if pending == 0 || tokio::time::Instant::now() >= until {
-            break audit;
+        if pending == 0 {
+            return false;
         }
         if let Some(line) = app
             .agent
@@ -390,11 +395,15 @@ async fn check(
         {
             line.total = line.total.max(pending);
             line.done = line.total - pending;
+            true
         } else {
-            return Ok(vec![]);
+            false
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    };
+    })
+    .await?;
+    if !current() {
+        return Ok(vec![]);
+    }
     let scope = scoped_audit(&audit, span, live.project.fps());
     let prior = if issues(&audit).any(whole) {
         checks::of_copy(app, (*before.project).clone()).await?

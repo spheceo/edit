@@ -203,6 +203,10 @@ pub fn issues(view: &View, files: &Files) -> Vec<Value> {
         matches!(clip.content, ClipContent::Adjustment { .. }) && covers_a_mark(clip)
     }) {
         let level = view.level(cover);
+        if box_at(view, cover, cover.start + cover.duration / 2).is_some() {
+            issues.push(json!({"kind":"source_mark_blurred","clip":cover.id,"start":cover.start,
+                "fix":"Check the covered mark. Prefer clean_footage in short sections, preserving the camera stamp. Keep a tight blur only when removal fails or privacy requires it."}));
+        }
         if let Some((footage, at)) = over_face(view, files, cover, level) {
             issues.push(json!({
                 "kind": "blur_over_face", "clip": cover.id, "start": cover.start, "at": at, "over": footage,

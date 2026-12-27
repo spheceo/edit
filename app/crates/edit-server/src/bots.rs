@@ -198,6 +198,7 @@ const FIELDS: &[&str] = &[
     "reason",
     "for",
     "settled",
+    "reviewed",
 ];
 
 /// The most a bot's call may send.
@@ -1432,12 +1433,12 @@ mod tests {
     #[test]
     fn a_bot_sends_only_plain_fields() {
         let kept = only_fields(
-            br#"{"text":"hi","attachments":"[\"/etc/passwd\"]","path":"~/x.mp4","options":{},"model":"x","file":"y"}"#,
+            br#"{"text":"hi","reviewed":"review-key","attachments":"[\"/etc/passwd\"]","path":"~/x.mp4","options":{},"model":"x","file":"y"}"#,
         )
         .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&kept).unwrap(),
-            json!({ "text": "hi" })
+            json!({ "text": "hi", "reviewed":"review-key" })
         );
         assert!(only_fields(b"[1]").is_none());
         assert_eq!(only_fields(b"").unwrap(), b"");

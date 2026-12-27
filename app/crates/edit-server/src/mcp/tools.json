@@ -2086,6 +2086,10 @@
     "description": "Puts the edit up on its review link, when asked. Only when the user asks (\"put this up on the review site\"): it exports the whole edit as it is now with the last share's settings and watermark, then a 720p copy goes up on feedback.spheceo.com, where anyone with the link comments at a moment of the video. The first share makes the link; after that it replaces the latest version when no one has commented on it, or adds the next version when someone has (Edit decides, as the Export dialog does). It shows on the Exports page while it runs. Says which it did, with the link: give the user that line. It also says where the file it put up is: check moments of it with check_sound (of \"review\") and look_at_media (path), never with another export. Their notes wait for the user to ask you to pull them (pull_feedback).",
     "inputSchema": {
       "properties": {
+        "reviewed": {
+          "type": "string",
+          "description": "The key from a paused share. Inspect and fix flagged issues first. Use this only after the person approves deliberate exceptions in this edit."
+        },
         "path": {
           "description": "An export already made to share instead (as the exports list has it), such as an opening's preview. Default: the whole edit as it is now, exported first.",
           "type": "string"

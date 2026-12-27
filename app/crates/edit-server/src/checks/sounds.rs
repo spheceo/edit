@@ -30,7 +30,6 @@ pub const HIT_PLAY: f64 = 1.8;
 const LATE_HIT: f64 = 0.2;
 /// The waveform byte at -50 dBFS: at or below it a sound plays nothing anyone hears.
 const SILENT_BYTE: u8 = 14;
-const TRANSITIONS: [&str; 5] = ["Drop", "Flash", "Dip", "Light leak", "Bridge flash"];
 
 pattern!(
     HIT_NAME,
@@ -138,30 +137,51 @@ pub fn issues(view: &View, section_beds: bool) -> Vec<Value> {
     issues
 }
 
+fn transitions<'a>(view: &'a View<'a>) -> impl Iterator<Item = &'a Clip> + 'a {
+    view.shown()
+        .filter(|clip| !is_audio(clip) && super::transitions::is_one(view, clip))
+}
+
 /// Transitions and pop-ups with no sound of their own.
 fn unheard(view: &View, issues: &mut Vec<Value>) {
-    let heard: Vec<(i64, i64)> = view
-        .clips()
-        .filter(|clip| {
-            is_audio(clip)
-                && !is_narration(clip)
-                && view
-                    .source(clip)
-                    .is_some_and(|media| media.kind == MediaKind::Audio)
-        })
-        .map(|clip| (clip.start, clip.end()))
+    let heard: Vec<_> = placed(view)
+        .filter(|(clip, _)| !is_narration(clip) && !view.is_music(clip))
         .collect();
+    let effects: Vec<_> = transitions(view).collect();
+    super::picture::check_transitions(view, &effects, issues);
     let (near, short) = (view.frames(0.5), view.frames(4.0));
-    for clip in view
-        .clips()
-        .filter(|clip| TRANSITIONS.contains(&name(clip)))
-    {
+    for clip in effects {
         let middle = clip.start + clip.duration / 2;
-        if !heard.iter().any(|(start, stop)| {
-            (start - middle).abs() <= near
-                || (stop - start <= short && *start <= middle && middle <= stop + near)
-        }) {
-            issues.push(json!({ "kind": "silent_transition", "clip": clip.id, "at": middle }));
+        let mut seen = HashMap::new();
+        let mut audible = false;
+        let mut glitch = false;
+        for &(sound, media) in &heard {
+            if (sound.start - middle).abs() > near
+                && !(sound.duration <= short
+                    && sound.start <= middle
+                    && middle <= sound.end() + near)
+            {
+                continue;
+            }
+            let (from, to, speed) = played(view, sound);
+            let hit = media.markers.iter().find(|marker| marker.name == HIT);
+            let cut_short = hit.is_some_and(|marker| {
+                marker.time < from - 0.03
+                    || marker.time >= to
+                    || (sound.start + view.frames((marker.time - from) / speed) - middle).abs()
+                        > near
+            });
+            let double = seen
+                .insert(&media.id, sound.start)
+                .is_some_and(|prior: i64| (prior - sound.start).abs() <= view.frames(0.12));
+            glitch |= double || cut_short || sound.duration <= 2;
+            audible = true;
+        }
+        if !audible {
+            issues.push(json!({"kind":"silent_transition","clip":clip.id,"at":middle}));
+        } else if glitch {
+            issues.push(json!({"kind":"transition_sound_glitch","clip":clip.id,"at":middle,
+                "fix":"Check the sound at the cut. A hit is clipped, out of time or playing twice."}));
         }
     }
     let (before, after) = (view.frames(0.7), view.frames(0.3));
@@ -177,8 +197,10 @@ fn unheard(view: &View, issues: &mut Vec<Value>) {
             continue;
         }
         popped.push(clip.start);
-        if !heard.iter().any(|(start, stop)| {
-            stop - start <= short && *start >= clip.start - before && *start <= clip.start + after
+        if !heard.iter().any(|(sound, _)| {
+            sound.duration <= short
+                && sound.start >= clip.start - before
+                && sound.start <= clip.start + after
         }) {
             issues.push(json!({ "kind": "silent_popup", "clip": clip.id, "at": clip.start, "fix": "a soft click on it (add_from_library, ~8 LU under the speech)" }));
         }
@@ -396,9 +418,7 @@ pub fn effects(view: &View) -> Vec<Value> {
 
 /// Risers whose climax (their hit in the last 40%, else their end) misses the cut they build into.
 pub fn risers(view: &View) -> Vec<Value> {
-    let mut cuts: Vec<i64> = view
-        .clips()
-        .filter(|clip| TRANSITIONS.contains(&name(clip)))
+    let mut cuts: Vec<i64> = transitions(view)
         .map(|clip| clip.start + clip.duration / 2)
         .chain(
             view.clips()

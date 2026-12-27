@@ -20,6 +20,7 @@ fn read() -> File {
     File {
         openings: Default::default(),
         text: Texts::new(),
+        looked: Vec::new(),
         faces: Some((0..1400).map(|index| (index, Vec::new())).collect()),
         cuts: Some(Vec::new()),
         censors: Some(std::collections::BTreeMap::new()),
@@ -210,6 +211,7 @@ fn another_channels_subtitles_under_ours_are_flagged_until_theyre_off_the_frame(
     };
     let mut edit = base();
     assert!(edit.seen(&file, "burned_subtitles").is_empty());
+    assert_eq!(edit.seen(&file, "source_subtitles").len(), 1);
     ours(&mut edit);
     let found = edit.seen(&file, "burned_subtitles");
     assert_eq!(
@@ -231,6 +233,9 @@ fn another_channels_subtitles_under_ours_are_flagged_until_theyre_off_the_frame(
     ours(&mut edit);
     edit.blur("b", (0, 300), json!({ "radius": 35.0, "x": 0.0, "y": 420.0, "width": 1400.0, "height": 160.0, "shape": "rect" }), "Subtitle blur");
     assert!(edit.seen(&file, "burned_subtitles").is_empty());
+    assert_eq!(edit.seen(&file, "source_mark_blurred").len(), 1);
+    edit.set("b", json!({"name":"Face"}));
+    assert!(edit.seen(&file, "source_mark_blurred").is_empty());
     // A timestamp and a credit aren't subtitles.
     for line in file.text.values_mut() {
         line.remove(0);
@@ -590,4 +595,35 @@ fn a_required_intro_sound_counts_only_when_audible_in_a_teaser() {
     assert_eq!(of(&found(&project), "sound"), ["boom"]);
     edit.set("hit", json!({"start":30}));
     assert_eq!(of(&found(&edit.project()), "seconds"), [json!(2.0)]);
+}
+
+#[test]
+fn a_static_uploader_mark_is_different_from_a_camera_stamp_or_a_passing_sign() {
+    let mut edit = Edit::new("bodycam");
+    edit.shot("scene", (0, 240), 5.0, json!({}));
+    let mut file = read();
+    for second in 5..13 {
+        file.text.insert(
+            second,
+            vec![seen([0.6, 0.01, 0.96, 0.05], "AXON BODY 3 X60AC1210")],
+        );
+    }
+    file.text
+        .get_mut(&6)
+        .unwrap()
+        .push(seen([0.03, 0.04, 0.2, 0.09], "Main Street"));
+    assert!(edit.seen(&file, "source_watermark").is_empty());
+    for second in 7..13 {
+        file.text
+            .get_mut(&second)
+            .unwrap()
+            .push(seen([0.03, 0.04, 0.2, 0.09], "@OtherChannel"));
+    }
+    let warnings = edit.seen(&file, "source_watermark");
+    assert_eq!(of(&warnings, "start"), [60]);
+    edit.set(
+        "scene",
+        json!({"crop":{"left":0.25,"right":0,"top":0,"bottom":0}}),
+    );
+    assert!(edit.seen(&file, "source_watermark").is_empty());
 }

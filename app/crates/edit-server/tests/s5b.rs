@@ -1367,6 +1367,67 @@ async fn an_edit(home: &Home, base: &str, cuts: i64, size: (u32, u32)) -> Option
     Some((client, id))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_checks_the_whole_cut_and_an_exception_is_only_for_the_inspected_version() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = client.new_project("Examine the last cut").await;
+    client.app.store.update(&id, "test", |edit| {
+        edit.settings.fps = 30;
+        edit.tracks = serde_json::from_value(json!([
+            {"kind":"video","id":"v1"}, {"kind":"video","id":"v2"}
+        ])).unwrap();
+        edit.media = serde_json::from_value(json!([{
+            "id":"source","kind":"video","path":"/no-such-recording","name":"Tape",
+            "fps":30,"width":1920,"height":1080,"duration":4350
+        }])).unwrap();
+        edit.clips = serde_json::from_value(json!([
+            {"id":"scene","track":"v1","type":"video","media":"source","source_in":0,"start":0,"duration":130500},
+            {"id":"fx","track":"v2","name":"Flash","type":"solid","fill":[1,1,1,1],"start":128755,"duration":10}
+        ])).unwrap();
+        Ok(())
+    }).unwrap();
+    let url = format!("/api/projects/{id}/share");
+    let first = client.post(&url, json!({})).await;
+    assert_eq!(first.status, StatusCode::CONFLICT, "{}", first.text());
+    let problem = first.json();
+    assert!(
+        problem["error"]
+            .as_str()
+            .unwrap()
+            .contains("1:11:32 · Transition without a cut"),
+        "{problem}"
+    );
+    assert!(
+        problem["error"].as_str().unwrap().contains("unchecked"),
+        "{problem}"
+    );
+    let key = problem["review_check"].as_str().unwrap();
+    let mcp = client
+        .post(
+            &format!("/mcp?project={id}&by=edit"),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"share_for_review","arguments":{"project_id":id}}}),
+        )
+        .await;
+    assert!(mcp.text().contains(key), "{}", mcp.text());
+    client
+        .app
+        .store
+        .update(&id, "move cut", |edit| {
+            edit.clips[1].start -= 30;
+            Ok(())
+        })
+        .unwrap();
+    let changed = client.post(&url, json!({"reviewed":key})).await;
+    assert_eq!(changed.status, StatusCode::CONFLICT);
+    assert_ne!(changed.json()["review_check"], key);
+    assert!(client.app.jobs.get(&reviews::share_key(&id)).is_none());
+    assert!(called(&mock, "reviews:publish").is_empty());
+}
+
 /// A share's copy is made and both files' parts go up while its export renders (reviews/ahead.rs), and what's up in the
 /// end is the finished files, byte for byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2157,8 +2218,14 @@ async fn an_export_is_shared_heard_approved_pulled_and_its_link_deleted() {
         .to_string(),
     )
     .unwrap();
+    // This pre-timeline export has no saved edit to inspect. The team can check the file itself.
+    let url = format!("/api/projects/{id}/review/share");
+    let paused = client.post(&url, json!({})).await;
+    assert_eq!(paused.status, StatusCode::CONFLICT, "{}", paused.text());
+    assert!(paused.text().contains("Check the file itself"));
+    assert!(called(&mock, "reviews:publish").is_empty());
     let started = client
-        .post(&format!("/api/projects/{id}/review/share"), json!({}))
+        .post(&url, json!({"reviewed":paused.json()["review_check"]}))
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.text());
     until("the share is published", || {

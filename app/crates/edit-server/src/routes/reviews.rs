@@ -22,16 +22,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, RawQuery, Request, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
-use tokio::task::JoinHandle;
 
 use crate::http::body::Body;
 use crate::http::error::{bad, bad_query, not_found, ApiResult};
 use crate::http::host::query_param;
-use crate::reviews::{self, Published};
+use crate::reviews::{self, Share, Sharing};
 use crate::App;
 
 pub fn routes() -> Router<Arc<App>> {
@@ -69,12 +69,32 @@ async fn review(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response
     Json(reviews::view(&app, &id).await).into_response()
 }
 
-/// A share's first moments: done or refused within `wait` is answered as such; else it runs on.
+/// One entry for an existing export and a fresh share. Preserve the first immediate outcome.
 async fn first(
-    started: JoinHandle<Result<Published, String>>,
-    wait: Duration,
+    app: &Arc<App>,
+    id: &str,
+    source: Share,
+    reviewed: Option<Value>,
 ) -> ApiResult<Response> {
-    let mut started = started;
+    let wait = Duration::from_millis(if matches!(source, Share::Existing(_)) {
+        1500
+    } else {
+        300
+    });
+    let mut started =
+        match reviews::share(app, id, source, reviewed.as_ref().and_then(Value::as_str))
+            .await
+            .map_err(bad)?
+        {
+            Sharing::Check { message, key } => {
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":message,"review_check":key})),
+                )
+                    .into_response())
+            }
+            Sharing::Started(started) => started,
+        };
     match tokio::time::timeout(wait, &mut started).await {
         Err(_) => Ok(Json(json!({ "started": true })).into_response()),
         Ok(Ok(Ok(done))) => Ok(Json(done.json()).into_response()),
@@ -97,11 +117,9 @@ async fn share(
             .and_then(|body| body.value(name).ok().flatten())
     };
     let options = match value("options") {
-        Some(Value::Object(options)) => options,
-        _ => reviews::next_share_options(&app, &id),
+        Some(Value::Object(options)) => Some(options),
+        _ => None,
     };
-    // Comments decide: no comment on the latest version, this replaces it; any comment, the next version.
-    let (_, replace) = reviews::next_share(&app, &id);
     let watermark = match value("watermark") {
         Some(Value::String(mark)) if !mark.is_empty() => Some(Some(mark)),
         Some(Value::Null) => Some(None),
@@ -120,15 +138,12 @@ async fn share(
         _ => None,
     };
     let asked = reviews::Asked {
-        replace,
+        options,
         watermark,
         languages,
         into,
     };
-    let started = reviews::export_and_share(&app, &id, options, asked)
-        .await
-        .map_err(bad)?;
-    first(started, Duration::from_millis(300)).await
+    first(&app, &id, Share::Fresh(asked), value("reviewed")).await
 }
 
 async fn cancel(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
@@ -146,9 +161,10 @@ async fn review_share(
         .as_ref()
         .and_then(|body| body.value("path").ok().flatten())
         .and_then(|path| path.as_str().map(str::to_owned));
-    let (_, replace) = reviews::next_share(&app, &id);
-    let started = reviews::share(&app, &id, path.as_deref(), replace).map_err(bad)?;
-    first(started, Duration::from_millis(1500)).await
+    let reviewed = given
+        .as_ref()
+        .and_then(|body| body.value("reviewed").ok().flatten());
+    first(&app, &id, Share::Existing(path), reviewed).await
 }
 
 async fn review_pull(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {

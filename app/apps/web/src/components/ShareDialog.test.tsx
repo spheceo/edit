@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useAccount } from "../lib/account";
-import { api, type Review } from "../lib/api";
+import { api, ApiError, type Review } from "../lib/api";
 import { useEditor } from "../lib/store";
 import type { Project } from "../lib/types";
 import { ShareDialog } from "./ShareDialog";
@@ -256,7 +256,7 @@ describe("ShareDialog once an export has ended (Astra, Nov 18: one obvious next 
     act(() => [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === "Retry")!.click());
     await settle();
     expect(saved).not.toHaveBeenCalled();
-    expect(shared).toHaveBeenCalledWith("p1", expect.anything(), false, true, null, undefined);
+    expect(shared).toHaveBeenCalledWith("p1", { options: expect.anything(), watermark: null, languages: undefined });
   });
 
   it("a cancelled export: Export again, no Retry", async () => {
@@ -307,7 +307,25 @@ describe("ShareDialog's Send for feedback says what it will do, as the server an
     const shared = vi.spyOn(api, "shareProject").mockResolvedValue({ started: true } as never);
     act(() => [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === "Replace v2")!.click());
     await settle();
-    expect(shared).toHaveBeenCalledWith("p1", expect.anything(), false, true, null, undefined);
+    expect(shared).toHaveBeenCalledWith("p1", { options: expect.anything(), watermark: null, languages: undefined });
+  });
+
+  it("keeps a flagged edit private until the team has checked this version", async () => {
+    await linked({ version: 2, replace: true });
+    const problem = new ApiError("0:18 · Transition without a cut", 409, { review_check: "v2-a" });
+    const shared = vi.spyOn(api, "shareProject").mockRejectedValueOnce(problem).mockRejectedValueOnce(problem).mockResolvedValue({ started: true });
+    const click = async (label: string) => {
+      act(() => [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === label)!.click());
+      await settle();
+    };
+    await click("Replace v2");
+    expect(document.body.textContent).toContain("0:18 · Transition without a cut");
+    await click("Cancel");
+    expect(shared).toHaveBeenCalledTimes(1);
+    await click("Replace v2");
+    await click("Share anyway");
+    expect(shared).toHaveBeenCalledTimes(3);
+    expect(shared.mock.calls[2]?.[1]).toMatchObject({ reviewed: "v2-a", watermark: null });
   });
 
   it("someone has commented on v2: Share as v3", async () => {

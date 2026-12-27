@@ -66,6 +66,7 @@ const GROUP_AT: usize = 4;
 pub struct Found {
     pub issues: Vec<Value>,
     pub pictures: Vec<String>,
+    pub unread: Vec<String>,
     pub censors: Vec<String>,
     pub levels: usize,
 }
@@ -157,7 +158,8 @@ fn run(app: &Arc<App>, project: &Project, heard: &Heard, live: Option<&Live>) ->
             }
         }
     }
-    let (files, reading) = onscreen::files(&view);
+    let (files, reading, unread) = onscreen::files(app, &view);
+    found.unread = unread;
     found.pictures.extend(reading);
     found.issues.extend(of_files(&view, &files));
     let (scanned, scanning) = scan::issues(app, &view, live);
@@ -233,6 +235,9 @@ pub fn report(project: &Project, mut found: Found) -> Value {
         }
         if !found.censors.is_empty() {
             fields.insert("censor_check_pending".into(), json!(found.censors));
+        }
+        if !found.unread.is_empty() {
+            fields.insert("source_text_unchecked".into(), json!(found.unread));
         }
         if !found.pictures.is_empty() {
             fields.insert("picture_check_pending".into(), json!(found.pictures));
@@ -553,6 +558,24 @@ fn missing_sounds(project: &Project, intros: &[(i64, i64)], required: &[Value]) 
             }))
         })
         .collect()
+}
+
+/// File readers outlive the call. Reuse the live audit as soon as its short cache expires, stopping
+/// when the caller has its evidence, the edit is cancelled, or the caller's time budget runs out.
+pub(crate) async fn wait_for_readings(
+    app: &Arc<App>,
+    live: &Live,
+    budget: Duration,
+    mut waiting: impl FnMut(&Value) -> bool,
+) -> Result<Value, String> {
+    let until = tokio::time::Instant::now() + budget;
+    loop {
+        let audit = audited(app, live).await?;
+        if !waiting(&audit) || tokio::time::Instant::now() >= until {
+            return Ok(audit);
+        }
+        tokio::time::sleep_until(until.min(tokio::time::Instant::now() + KEPT_PENDING)).await;
+    }
 }
 
 /// The audit of a live revision, kept a while.

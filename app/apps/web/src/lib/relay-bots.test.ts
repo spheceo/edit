@@ -391,6 +391,19 @@ describe("its tools", () => {
     }
   }, 60_000);
 
+  it("returns the edit check and forwards only the acknowledged version when asked to share again", async () => {
+    const work = `edit:${PROJECT}`;
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({});
+    const path = `/api/projects/${PROJECT}/share`;
+    answers[`POST ${path}`] = () => Response.json({ error: "0:31 · Source subtitles", review_check: "edit-key" }, { status: 409 });
+    const denied = await use("share_for_review", { work });
+    expect(denied.refused).toContain("0:31");
+    expect(denied.refused).toContain("edit-key");
+    answers[`POST ${path}`] = () => ({ started: true });
+    expect(await use("share_for_review", { work, reviewed: "edit-key" })).toMatchObject({ work });
+    expect(asked.filter((call) => call.path === path).map((call) => call.body)).toEqual([{}, { reviewed: "edit-key" }]);
+  });
+
   it("say what an agent asked when it ended its turn, and the review link", async () => {
     answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: false, queued: 0, asks: "Which county is it?" } });
     answers[`GET /api/projects/${PROJECT}/review`] = () => ({ url: "https://feedback.example/r/abc" });

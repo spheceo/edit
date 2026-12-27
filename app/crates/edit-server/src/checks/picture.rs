@@ -220,9 +220,10 @@ fn links_misaligned(view: &View, issues: &mut Vec<Value>) {
     }
 }
 
-/// Pictures on screen for under half a second between two others, however long the clip, because the rest of it is
-/// under something else. Flashes, dissolves and glitches are meant to be quick.
-pub fn glimpses(view: &View) -> Vec<Value> {
+/// The picture actually on top between each pair of boundaries. A transition and the shots underneath
+/// it have separate jobs. When checking the cut we need the layers *below* the effect.
+type Shot<'a> = (i64, i64, Option<&'a Clip>);
+fn shots<'a>(view: &View<'a>, underlying: bool) -> Vec<Shot<'a>> {
     let (width, height) = view.frame();
     let fills = |clip: &Clip| {
         let ClipContent::Video {
@@ -248,30 +249,117 @@ pub fn glimpses(view: &View) -> Vec<Value> {
             && cy - h * scale / 2.0 <= height * 0.02
             && cy + h * scale / 2.0 >= height * 0.98
     };
-    let mut layered: Vec<&Clip> = view.shown().filter(|clip| fills(clip)).collect();
-    layered.sort_by_key(|clip| view.level(clip));
-    // The frame-filling picture on top, cut wherever one starts or ends.
-    let mut edges: Vec<i64> = layered
-        .iter()
-        .flat_map(|clip| [clip.start, clip.end()])
-        .chain([0, view.total])
-        .filter(|at| (0..=view.total).contains(at))
-        .collect();
-    edges.sort_unstable();
-    edges.dedup();
-    let mut runs: Vec<(i64, i64, Option<&Clip>)> = Vec::new();
-    for pair in edges.windows(2) {
-        let [from, to] = pair else { continue };
-        let top = layered
-            .iter()
-            .rev()
-            .find(|clip| clip.contains(*from))
-            .copied();
-        match runs.last_mut() {
-            Some(last) if last.2.map(|clip| &clip.id) == top.map(|clip| &clip.id) => last.1 = *to,
-            _ => runs.push((*from, *to, top)),
+    // Sweep once, even on an hour-long edit. Track level and then clip order break ties as in the player.
+    let mut events = BTreeMap::<i64, Vec<_>>::new();
+    events.entry(0).or_default();
+    events.entry(view.total).or_default();
+    for (i, clip) in view.shown().enumerate() {
+        if clip.start >= view.total
+            || clip.end() <= 0
+            || clip.duration <= 0
+            || !fills(clip)
+            || (underlying && super::transitions::is_one(view, clip))
+        {
+            continue;
+        }
+        let key = (view.level(clip), i);
+        events
+            .entry(clip.start.max(0))
+            .or_default()
+            .push((key, Some(clip)));
+        events
+            .entry(clip.end().min(view.total))
+            .or_default()
+            .push((key, None));
+    }
+    let mut active = BTreeMap::new();
+    let mut runs: Vec<Shot<'a>> = Vec::new();
+    for (at, events) in events {
+        for (key, clip) in events {
+            if let Some(clip) = clip {
+                active.insert(key, clip);
+            } else {
+                active.remove(&key);
+            }
+        }
+        let top = active.last_key_value().map(|(_, clip)| *clip);
+        if let Some(last) = runs.last_mut() {
+            if last.2.map(|c| &c.id) == top.map(|c| &c.id) {
+                continue;
+            }
+            last.1 = at;
+        }
+        if at < view.total {
+            runs.push((at, view.total, top));
         }
     }
+    runs
+}
+
+fn changed(view: &View, before: &Clip, after: &Clip, at: i64) -> bool {
+    let moment = |clip: &Clip| {
+        let (source, speed) = source_of(clip)?;
+        Some(source + view.seconds(at - clip.start) * speed)
+    };
+    match (
+        before.media_id(),
+        after.media_id(),
+        moment(before),
+        moment(after),
+    ) {
+        (Some(a), Some(b), Some(from), Some(to)) => {
+            view.footage_id(a) != view.footage_id(b) || (from - to).abs() > view.seconds(1)
+        }
+        _ => before.id != after.id,
+    }
+}
+
+pub(super) fn check_transitions(view: &View, effects: &[&Clip], issues: &mut Vec<Value>) {
+    if effects.is_empty() {
+        return;
+    }
+    let runs = shots(view, true);
+    for fx in effects {
+        // A fade in from or out to black (including the opening dip) needs no second picture.
+        if fx.start <= 0 || fx.end() >= view.total || name(fx).eq_ignore_ascii_case("Opening dip") {
+            continue;
+        }
+        let at = fx.start + fx.duration / 2;
+        let start = runs
+            .partition_point(|(_, to, _)| *to < fx.start)
+            .saturating_sub(1);
+        let stop = runs.partition_point(|(from, _, _)| *from <= fx.end() + 1);
+        let around = &runs[start..stop];
+        // A one- or two-frame gap or sliver between shots is still a glitch under a transition.
+        if let Some((frame, _, _)) = around.iter().find(|(from, to, _)| {
+            *from > 0 && *to < view.total && *from <= fx.end() && *to >= fx.start && to - from <= 2
+        }) {
+            issues.push(json!({"kind":"transition_glitch","clip":fx.id,"at":frame,
+                "fix":"A stray frame or gap shows through this transition. Trim the shots to meet on one cut and check it with the sound."}));
+            continue;
+        }
+        let cut = around.windows(2).any(|pair| match pair {
+            [(_, _, Some(a)), (frame, _, Some(b))] if (fx.start..=fx.end()).contains(frame) => {
+                changed(view, a, b, *frame)
+            }
+            _ => false,
+        });
+        // If there is no picture either side (title over black), a transition may be intentional.
+        if !cut
+            && around
+                .iter()
+                .any(|(from, to, clip)| *from <= at && *to > at && clip.is_some())
+        {
+            issues.push(json!({"kind":"transition_without_cut","clip":fx.id,"at":at,
+                "fix":"This transition plays over continuous footage. Move it and its sound to a real change of shot, or remove both."}));
+        }
+    }
+}
+
+/// Pictures on screen for under half a second between two others, however long the clip, because the rest of it is
+/// under something else. Flashes, dissolves and glitches are meant to be quick.
+pub fn glimpses(view: &View) -> Vec<Value> {
+    let runs = shots(view, false);
     let shortest = view.frames(GLIMPSE_SECONDS);
     runs.windows(3)
         .filter_map(|three| {

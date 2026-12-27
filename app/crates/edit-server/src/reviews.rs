@@ -46,6 +46,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use tokio::sync::Notify;
 
+use crate::checks;
 use crate::effects::ready;
 use crate::events::Severity;
 use crate::exports::{self, ExportRecord, Extra};
@@ -53,6 +54,7 @@ use crate::files::{now_ms, write_atomic};
 use crate::in_language::{in_language, language_name, path_in};
 use crate::jobs::{self, Job, Resume, Resumers, Settled, State};
 use crate::review_notes::{self, all as notes_of, is_root};
+use crate::store::Live;
 use crate::App;
 
 const FILE: &str = "reviews.json";
@@ -812,50 +814,19 @@ fn start_share(
     })
 }
 
-/// Shares one of the project's whole exports for review (`POST …/review/share`).
-pub fn share(
-    app: &Arc<App>,
-    project: &str,
-    path: Option<&str>,
-    replace: bool,
-) -> Result<tokio::task::JoinHandle<Result<Published, String>>, String> {
-    if !app.cloud.enabled() {
-        return Err("sharing needs Edit's cloud (the relay token)".to_owned());
-    }
-    let Some(live) = app.store.get(project) else {
-        return Err("no such project".to_owned());
-    };
-    let listed = app.exports.list(app.store.home(), project);
-    let Some(chosen) = shareable(&listed, path, ORIGINAL) else {
-        return Err(if path.is_none() {
-            "export the whole edit first: a review shares an export".to_owned()
-        } else {
-            "that isn't one of this project's whole exports or an export of its opening".to_owned()
-        });
-    };
-    can_share(app, project)?;
-    if replace && newest_version(app, project).is_none() {
-        return Err("nothing shared yet to replace".to_owned());
-    }
-    let mut args = Map::new();
-    args.insert(
-        "path".to_owned(),
-        path.map_or(Value::Null, |path| json!(path)),
-    );
-    if replace {
-        args.insert("replace".to_owned(), json!(true));
-    }
-    if chosen.timeline.as_deref() == Some(exports::timeline_hash(&live.project).as_str()) {
-        args.insert("takenAt".to_owned(), json!(now_ms()));
-    }
-    Ok(start_share(app, project, args))
+/// A request from Home, Export or either agent. All share one decision before any export or upload.
+pub enum Share {
+    Existing(Option<String>),
+    Fresh(Asked),
+}
+pub enum Sharing {
+    Check { message: String, key: String },
+    Started(tokio::task::JoinHandle<Result<Published, String>>),
 }
 
-/// What a share is asked to do beside its export's settings.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct Asked {
-    /// Over the review's latest version, when no one has a note on it (never with `into`).
-    pub replace: bool,
+    pub options: Option<Map<String, Value>>,
     /// A channel's watermark, `Some(None)` for none; `None` keeps the last one.
     pub watermark: Option<Option<String>>,
     /// The languages it goes up in, the version's own first; empty, the edit's own alone.
@@ -879,22 +850,157 @@ pub fn languages_of(asked: &Value) -> Option<Vec<String>> {
     (!codes.is_empty()).then_some(codes)
 }
 
-/// The Share button: the whole edit exported for its review link, then shared.
-pub async fn export_and_share(
+/// Before making a review link, check the *whole* timeline, including sections untouched this turn.
+/// A warning is advisory: a deliberate exception is valid for this edit, export and set of findings only.
+async fn inspection(
+    app: &Arc<App>,
+    live: &Live,
+    export: Option<&ExportRecord>,
+    reviewed: Option<&str>,
+) -> Result<Option<Sharing>, String> {
+    let mut lines = Vec::new();
+    let file = export.map(|e| (&e.path, e.finished_ms, e.bytes));
+    if export.is_some_and(|e| {
+        e.timeline.as_deref() != Some(exports::timeline_hash(&live.project).as_str())
+    }) {
+        lines.push("This export cannot be matched to the current edit. Check the file itself before sharing it.".to_owned());
+    } else {
+        let audit = checks::wait_for_readings(app, live, Duration::from_secs(15), |audit| {
+            audit.get("source_text_unchecked").is_some()
+                && audit.get("picture_check_pending").is_some()
+        })
+        .await?;
+        if let Some(files) = audit.get("source_text_unchecked").and_then(Value::as_array) {
+            lines.push(format!("Source text still unchecked in {} file(s). Let the picture check finish or inspect the footage.",files.len()));
+        }
+        for issue in audit
+            .get("issues")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let label = match checks::kind_of(issue) {
+                "transition_without_cut" => "Transition without a cut",
+                "transition_glitch" => "Stray frame or gap in a transition",
+                "transition_sound_glitch" => "Clipped, doubled or mistimed transition sound",
+                "silent_transition" => "Transition without an audible effect",
+                "sound_silent" => "Silent sound effect",
+                "sfx_late_hit" | "sfx_several_hits" => {
+                    "Check the timing and number of sound effects"
+                }
+                "source_subtitles" | "burned_subtitles" => "Source subtitles still visible",
+                "source_watermark" => "Possible source watermark",
+                "source_mark_blurred" => "Blur over source text or logo. Try removal first",
+                _ => continue,
+            };
+            if let Some(frame) = checks::place_of(issue) {
+                let time =
+                    crate::watch::clock((checks::view::float(frame) / live.project.fps()).floor());
+                lines.push(format!("{time} · {label}"));
+            } else if let Some(more) = issue.get("more") {
+                lines.push(format!("{more} more · {label}"));
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let key = format!(
+        "{:016x}-{:016x}",
+        crate::wyhash::hash(live.json.as_bytes()),
+        crate::wyhash::hash(json!([live.rev, file, lines]).to_string().as_bytes())
+    );
+    if reviewed == Some(key.as_str()) {
+        return Ok(None);
+    }
+    if lines.len() > 12 {
+        let rest = lines.len() - 12;
+        lines.truncate(12);
+        lines.push(format!(
+            "And {rest} more. Review the full edit before sharing."
+        ));
+    }
+    Ok(Some(Sharing::Check {
+        message: lines.join("\n"),
+        key,
+    }))
+}
+
+pub async fn share(
     app: &Arc<App>,
     project: &str,
-    options: Map<String, Value>,
-    asked: Asked,
-) -> Result<tokio::task::JoinHandle<Result<Published, String>>, String> {
+    source: Share,
+    reviewed: Option<&str>,
+) -> Result<Sharing, String> {
+    if matches!(source, Share::Existing(_)) && !app.cloud.enabled() {
+        return Err("sharing needs Edit's cloud (the relay token)".into());
+    }
     can_share(app, project)?;
+    let live = app.store.get(project).ok_or("no such project")?;
+    let chosen = if let Share::Existing(path) = &source {
+        let listed = app.exports.list(app.store.home(), project);
+        Some(
+            shareable(&listed, path.as_deref(), ORIGINAL).ok_or_else(|| {
+                if path.is_none() {
+                    "export the whole edit first: a review shares an export"
+                } else {
+                    "that isn't one of this project's whole exports or an export of its opening"
+                }
+            })?,
+        )
+    } else {
+        None
+    };
+    if let Some(check) = inspection(app, &live, chosen.as_ref(), reviewed).await? {
+        return Ok(check);
+    }
+    let mut args = match source {
+        Share::Fresh(asked) => fresh_share(app, project, &live.project, asked).await,
+        Share::Existing(_) => {
+            let chosen = chosen.ok_or("export is gone")?;
+            let mut args = Map::new();
+            args.insert("path".into(), json!(chosen.path));
+            if chosen.timeline.as_deref() == Some(exports::timeline_hash(&live.project).as_str()) {
+                args.insert("takenAt".into(), json!(now_ms()));
+            }
+            args
+        }
+    };
+    // Never apply approval to a newer cut, even if the person was still watching the first one.
+    can_share(app, project)?;
+    if !app
+        .store
+        .get(project)
+        .is_some_and(|now| Arc::ptr_eq(&live.project, &now.project))
+    {
+        return Err(
+            "The edit changed during the check. Share again to check the latest version.".into(),
+        );
+    }
+    if !args.contains_key("into") && next_share(app, project).1 {
+        args.insert("replace".into(), json!(true));
+    }
+    args.insert(
+        "inspected".into(),
+        json!(crate::wyhash::hash(live.json.as_bytes())),
+    );
+    Ok(Sharing::Started(start_share(app, project, args)))
+}
+
+async fn fresh_share(
+    app: &Arc<App>,
+    project: &str,
+    edit: &Project,
+    asked: Asked,
+) -> Map<String, Value> {
     let Asked {
-        replace,
+        options,
         watermark,
         languages,
         into,
     } = asked;
+    let options = options.unwrap_or_else(|| next_share_options(app, project));
     let into = into.filter(|into| into != project);
-    let live = app.store.get(project);
     // Remembered for the shares after it: these settings, not this span or its chapters.
     let mut settings = options.clone();
     settings.remove("range");
@@ -912,19 +1018,13 @@ pub async fn export_and_share(
             return;
         };
         let picked = picked.clone().unwrap_or_default();
-        let own = live.as_ref().is_some_and(|live| {
-            !picked.is_empty()
-                && live
-                    .project
-                    .channel
-                    .as_deref()
-                    .is_some_and(|key| !key.is_empty())
-                && app
-                    .channels
-                    .channel_of(live.project.channel.as_deref())
-                    .and_then(|channel| crate::channel_marks::mark_for(&channel))
-                    .is_some_and(|mark| mark == picked)
-        });
+        let own = !picked.is_empty()
+            && edit.channel.as_deref().is_some_and(|key| !key.is_empty())
+            && app
+                .channels
+                .channel_of(edit.channel.as_deref())
+                .and_then(|channel| crate::channel_marks::mark_for(&channel))
+                .is_some_and(|mark| mark == picked);
         let marks = state.entry("shareWatermark").or_insert_with(|| json!({}));
         if let Some(marks) = marks.as_object_mut() {
             marks.insert(
@@ -936,20 +1036,14 @@ pub async fn export_and_share(
                 }),
             );
         }
-        if let Some(live) = &live {
-            if live.project.channel.as_deref().is_none_or(str::is_empty) {
-                let styles = state.entry("styleWatermark").or_insert_with(|| json!({}));
-                if let Some(styles) = styles.as_object_mut() {
-                    styles.insert(crate::kinds::style_name(live.project.style), json!(picked));
-                }
+        if edit.channel.as_deref().is_none_or(str::is_empty) {
+            let styles = state.entry("styleWatermark").or_insert_with(|| json!({}));
+            if let Some(styles) = styles.as_object_mut() {
+                styles.insert(crate::kinds::style_name(edit.style), json!(picked));
             }
         }
     });
-    let state = read(app);
-    let mark = match &live {
-        Some(live) => next_watermark(app, &live.project, &state).await,
-        None => None,
-    };
+    let mark = next_watermark(app, edit, &read(app)).await;
     let mut export = Map::new();
     export.insert("options".to_owned(), Value::Object(options));
     if let Some(mark) = mark {
@@ -957,16 +1051,13 @@ pub async fn export_and_share(
     }
     let mut args = Map::new();
     args.insert("export".to_owned(), Value::Object(export));
-    if replace && into.is_none() {
-        args.insert("replace".to_owned(), json!(true));
-    }
     if let Some(into) = into {
         args.insert("into".to_owned(), json!(into));
     }
     if !languages.is_empty() && languages != [ORIGINAL] {
         args.insert("languages".to_owned(), json!(languages));
     }
-    Ok(start_share(app, project, args))
+    args
 }
 
 /// The export settings a share sent with none goes with: the last Share's.
@@ -1530,6 +1621,21 @@ async fn export_step(
             let Some(live) = app.store.get(project) else {
                 return Err("no such project".to_owned());
             };
+            if args
+                .get("inspected")
+                .and_then(Value::as_u64)
+                .is_some_and(|hash| hash != crate::wyhash::hash(live.json.as_bytes()))
+            {
+                if let Some(Sharing::Check { message, .. }) =
+                    inspection(app, &live, None, None).await?
+                {
+                    return Err(format!(
+                        "The edit changed before export. Check the new cut and share again.\
+{message}"
+                    ));
+                }
+                app.reviews.halted(project)?;
+            }
             let edit = (*live.project).clone();
             let _ = std::fs::create_dir_all(home.join("jobs"));
             let text = serde_json::to_vec(&edit).map_err(|error| error.to_string())?;

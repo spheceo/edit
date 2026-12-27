@@ -22,7 +22,7 @@ use edit_engine::mix::{self, RATE};
 use edit_engine::screen_text::{self, Seen};
 
 use super::common::{blocking, fixed, live};
-use crate::checks::onscreen::camera_stamp;
+use crate::checks::onscreen::{is_of, showings, CLEAN_EDGE as EDGE};
 use crate::clean::Looked;
 use crate::clean_view::{covers_of, pieces_of, seen_rect, Rect};
 use crate::mcp::path_guard::{self, Want};
@@ -34,12 +34,8 @@ use crate::App;
 
 /// Seconds between the frames read through a stretch.
 const EVERY: f64 = 0.5;
-/// Every frame is read this close (s) to where something removed starts or ends.
-const EDGE: f64 = 0.3;
 /// Frames read in one call: a minute or two of reading.
 const MOST_FRAMES: usize = 1500;
-/// Reads of one text this far apart (s) are one showing.
-const SAME_SHOWING: f64 = 1.2;
 /// Text there this long (s) in one place is probably the scene's or the camera's.
 const LONG: f64 = 20.0;
 
@@ -90,93 +86,6 @@ impl Stretch {
             .map(|frame| (frame as f64 + 0.25) / self.fps)
             .collect()
     }
-}
-
-/// One showing of a text.
-#[derive(Clone, Debug, PartialEq)]
-struct Showing {
-    text: String,
-    area: Rect,
-    from: f64,
-    to: f64,
-    reads: usize,
-}
-
-fn letters(said: &str) -> String {
-    said.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-/// The share of the smaller box the two have in common.
-fn overlap(a: Rect, b: Rect) -> f64 {
-    let wide = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
-    let high = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
-    let size = |one: Rect| ((one[2] - one[0]) * (one[3] - one[1])).max(1e-9);
-    wide * high / size(a).min(size(b))
-}
-
-/// Whether two reads are of the same words, a letter misread here and there: most of their letter pairs the same.
-fn alike(a: &str, b: &str) -> bool {
-    let pairs =
-        |said: &str| -> Vec<(char, char)> { said.chars().zip(said.chars().skip(1)).collect() };
-    let (a, mut b) = (pairs(a), pairs(b));
-    let all = a.len() + b.len();
-    let shared = a
-        .iter()
-        .filter(|pair| {
-            let at = b.iter().position(|one| one == *pair);
-            at.map(|at| b.swap_remove(at)).is_some()
-        })
-        .count();
-    shared * 4 >= all
-}
-
-/// What was read, in time order, as showings: the same words in the same place, a moment apart. The camera's own
-/// clock and ID, what the clip crops away and stray marks are left out.
-fn showings(reads: &[(f64, Vec<Seen>)], view: Rect) -> Vec<Showing> {
-    let mut out: Vec<Showing> = Vec::new();
-    for (time, lines) in reads {
-        for line in lines {
-            let word = letters(&line.t);
-            if word.chars().count() < 3 || camera_stamp(line) || overlap(line.b, view) < 0.3 {
-                continue;
-            }
-            let same = out.iter_mut().rev().find(|one| {
-                time - one.to <= SAME_SHOWING
-                    && overlap(one.area, line.b) > 0.5
-                    && alike(&letters(&one.text), &word)
-            });
-            match same {
-                Some(one) => {
-                    if line.t.len() > one.text.len() {
-                        one.text.clone_from(&line.t);
-                        one.area = line.b;
-                    }
-                    one.to = *time;
-                    one.reads += 1;
-                }
-                None => out.push(Showing {
-                    text: line.t.clone(),
-                    area: line.b,
-                    from: *time,
-                    to: *time,
-                    reads: 1,
-                }),
-            }
-        }
-    }
-    out
-}
-
-/// The thing a clean looked for that `shown` is, if any.
-fn is_of(shown: &Showing, looked: &[Looked]) -> Option<usize> {
-    looked.iter().position(|one| {
-        shown.from <= one.to + EDGE
-            && one.from <= shown.to + EDGE
-            && overlap(shown.area, one.area) > 0.3
-    })
 }
 
 /// The stretches of the project's footage on screen in [from, to) (timeline seconds): the cleaned copies, or `wanted`
@@ -323,7 +232,10 @@ fn report_text(found: &[Stretch]) -> Result<String, String> {
                 results.entry((stretch.media.clone(), index)).or_default();
             }
         }
-        for shown in showings(&reads, stretch.view) {
+        for shown in showings(
+            reads.iter().map(|(time, lines)| (*time, lines.as_slice())),
+            stretch.view,
+        ) {
             let where_ = place(stretch, shown.from, shown.to);
             let line = format!(
                 "\"{}\" at {} {where_}, {} read{}",
@@ -1014,7 +926,10 @@ mod tests {
             (6.5, vec![line("SUBSCRlBE NOW", POPUP)]),
             (7.0, vec![line("Watch till the end", POPUP)]),
         ];
-        let found = showings(&reads, [0.1, 0.0, 1.0, 0.85]);
+        let found = showings(
+            reads.iter().map(|(time, lines)| (*time, lines.as_slice())),
+            [0.1, 0.0, 1.0, 0.85],
+        );
         let when: Vec<_> = found
             .iter()
             .map(|one| (one.text.as_str(), one.from, one.to, one.reads))

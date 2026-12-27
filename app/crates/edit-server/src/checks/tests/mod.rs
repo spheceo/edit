@@ -1162,3 +1162,48 @@ fn checking_thousands_of_lines_takes_a_moment() {
         400
     );
 }
+
+#[test]
+fn a_transition_needs_a_change_in_the_picture_and_an_audible_effect() {
+    let mut edit = Edit::new("bodycam");
+    edit.clip("video", "left", "v1", (0, 300), json!({"media":"m1"}))
+        .clip(
+            "video",
+            "right",
+            "v1",
+            (300, 300),
+            json!({"media":"m1","source_in":10.0}),
+        )
+        .clip("solid", "fx", "v3", (295, 10), json!({"name":"Flash"}))
+        .media("song", "audio", "music.wav", 120.0, json!({}))
+        .clip("audio", "bed", "a1", (296, 304), json!({"media":"song"}))
+        .media("hit", "audio", "hit.wav", 1.0, json!({}))
+        .clip(
+            "audio",
+            "sound",
+            "a2",
+            (299, 18),
+            json!({"media":"hit","volume_db":-80}),
+        );
+    assert_eq!(of(&edit.kinds("transition_without_cut"), "at"), [300]);
+    assert_eq!(of(&edit.kinds("silent_transition"), "at"), [300]);
+    edit.set("right", json!({"source_in":37.0}))
+        .set("sound", json!({"volume_db":-6}));
+    assert!(edit.kinds("transition_without_cut").is_empty());
+    assert!(edit.kinds("silent_transition").is_empty());
+    edit.clip(
+        "video",
+        "over",
+        "v2",
+        (190, 190),
+        json!({"media":"m1","source_in":65.0}),
+    );
+    assert_eq!(edit.kinds("transition_without_cut").len(), 1);
+    edit.set("over", json!({"start":300,"duration":1}));
+    assert_eq!(of(&edit.kinds("transition_glitch"), "at"), [300]);
+    edit.clip("audio", "double", "a2", (300, 18), json!({"media":"hit"}));
+    assert_eq!(edit.kinds("transition_sound_glitch").len(), 1);
+    edit.value["tracks"][2]["hidden"] = json!(true);
+    assert!(edit.kinds("transition_glitch").is_empty());
+    assert!(edit.kinds("transition_sound_glitch").is_empty());
+}

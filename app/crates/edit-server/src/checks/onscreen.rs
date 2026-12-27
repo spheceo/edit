@@ -23,6 +23,8 @@ use serde_json::{json, Value};
 
 use super::blurs::{area, box_at, covers_a_mark, purpose, share, Rect};
 use super::view::{float, head, is_text, is_video, name, one, pattern, source_of, whole, View};
+use crate::clean::Looked;
+use crate::clean_view::{covers_of, pieces_of, seen_rect, Cover};
 use crate::speaker_captions::{in_frame, RATE};
 
 // A channel's call to action: "SUBSCRIBE", the bell, "like and subscribe".
@@ -74,6 +76,7 @@ type Boxes = BTreeMap<i64, Vec<[f64; 4]>>;
 #[derive(Clone, Default)]
 pub struct File {
     pub text: Texts,
+    pub looked: Vec<Looked>,
     pub faces: Option<Faces>,
     pub cuts: Option<Vec<f64>>,
     pub openings: BTreeMap<String, Option<f64>>,
@@ -134,7 +137,8 @@ fn opening_key(start: f64) -> String {
 
 /// Every file of the timeline as it's been read so far, and the names of those still being read: what's missing (the
 /// seconds it plays, its cuts when B-roll uses it) starts reading in the background.
-pub fn files(view: &View) -> (Files, Vec<String>) {
+pub fn files(app: &crate::App, view: &View) -> (Files, Vec<String>, Vec<String>) {
+    let mut unread = Vec::new();
     let mut wanted: BTreeMap<&str, (&Media, BTreeSet<i64>, bool)> = BTreeMap::new();
     let mut openings: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (clip, media) in footage(view) {
@@ -154,6 +158,12 @@ pub fn files(view: &View) -> (Files, Vec<String>) {
     for (id, (media, seconds, broll)) in wanted {
         let source = Path::new(&media.path);
         let file = File {
+            looked: media
+                .cleaned_from
+                .as_deref()
+                .and_then(|id| view.project.media(id))
+                .map(|original| crate::clean::looked_for(app, &view.project.id, original))
+                .unwrap_or_default(),
             text: edit_engine::screen_text::cached(source).unwrap_or_default(),
             faces: edit_engine::faces::cached(source),
             cuts: kept(source, CUTS_FILE),
@@ -204,6 +214,9 @@ pub fn files(view: &View) -> (Files, Vec<String>) {
             .copied()
             .filter(|second| !file.text.contains_key(second))
             .collect();
+        if !text.is_empty() {
+            unread.push(media.name.clone());
+        }
         let faces: BTreeSet<i64> = seconds
             .iter()
             .flat_map(|second| samples(*second))
@@ -226,7 +239,7 @@ pub fn files(view: &View) -> (Files, Vec<String>) {
         }
         out.insert(id.to_owned(), file);
     }
-    (out, pending)
+    (out, pending, unread)
 }
 
 /// The face samples of a second.
@@ -600,7 +613,151 @@ fn blurred(view: &View, blurs: &[&Clip], rect: Rect, frame: i64) -> bool {
     })
 }
 
+/// Reads of one text this far apart (s) are one showing.
+const SAME_SHOWING: f64 = 1.2;
+/// Every frame is read this close (s) to where something removed starts or ends.
+pub(crate) const CLEAN_EDGE: f64 = 0.3;
+
+/// One showing of a text.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Showing {
+    pub text: String,
+    pub area: Rect,
+    pub from: f64,
+    pub to: f64,
+    pub reads: usize,
+}
+
+fn letters(said: &str) -> String {
+    said.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The share of the smaller box the two have in common.
+fn overlap(a: Rect, b: Rect) -> f64 {
+    let wide = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let high = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    let size = |one: Rect| ((one[2] - one[0]) * (one[3] - one[1])).max(1e-9);
+    wide * high / size(a).min(size(b))
+}
+
+/// Whether two reads are of the same words, a letter misread here and there: most of their letter pairs the same.
+fn alike(a: &str, b: &str) -> bool {
+    let pairs =
+        |said: &str| -> Vec<(char, char)> { said.chars().zip(said.chars().skip(1)).collect() };
+    let (a, mut b) = (pairs(a), pairs(b));
+    let all = a.len() + b.len();
+    let shared = a
+        .iter()
+        .filter(|pair| {
+            let at = b.iter().position(|one| one == *pair);
+            at.map(|at| b.swap_remove(at)).is_some()
+        })
+        .count();
+    shared * 4 >= all
+}
+
+/// What was read, in time order, as showings: the same words in the same place, a moment apart. The camera's own
+/// clock and ID, what the clip crops away and stray marks are left out.
+pub(crate) fn showings<'a>(
+    reads: impl IntoIterator<Item = (f64, &'a [Seen])>,
+    view: Rect,
+) -> Vec<Showing> {
+    let mut out: Vec<Showing> = Vec::new();
+    // A long edit can have thousands of unrelated words. Compare only against showings still open.
+    let mut active: Vec<usize> = Vec::new();
+    for (time, lines) in reads {
+        active.retain(|i| time - out[*i].to <= SAME_SHOWING);
+        for line in lines {
+            let word = letters(&line.t);
+            if word.chars().count() < 3 || camera_stamp(line) || overlap(line.b, view) < 0.3 {
+                continue;
+            }
+            let same = active.iter().rev().find(|i| {
+                let one = &out[**i];
+                overlap(one.area, line.b) > 0.5 && alike(&letters(&one.text), &word)
+            });
+            match same.map(|i| &mut out[*i]) {
+                Some(one) => {
+                    if line.t.len() > one.text.len() {
+                        one.text.clone_from(&line.t);
+                        one.area = line.b;
+                    }
+                    one.to = time;
+                    one.reads += 1;
+                }
+                None => {
+                    active.push(out.len());
+                    out.push(Showing {
+                        text: line.t.clone(),
+                        area: line.b,
+                        from: time,
+                        to: time,
+                        reads: 1,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The thing a clean looked for that `shown` is, if any.
+pub(crate) fn is_of(shown: &Showing, looked: &[Looked]) -> Option<usize> {
+    looked.iter().position(|one| {
+        shown.from <= one.to + CLEAN_EDGE
+            && one.from <= shown.to + CLEAN_EDGE
+            && overlap(shown.area, one.area) > 0.3
+    })
+}
+
+/// Use the same OCR grouping and crop as find_leftover_text. A mark is a likely publisher credit
+/// fixed near the edge, or words in an area the clean was explicitly asked to repair.
+fn leftover(
+    view: &View,
+    clip: &Clip,
+    media: &Media,
+    file: &File,
+    covers: &[Cover],
+    blurs: &[&Clip],
+) -> Option<Value> {
+    if file.text.is_empty() {
+        return None;
+    }
+    let (_, speed) = source_of(clip)?;
+    if speed <= 0.0 {
+        return None;
+    }
+    let visible = seen_rect(view.project, clip, Some(media));
+    for piece in pieces_of(view.project, clip, covers, view.fps) {
+        let reads = seconds_of((piece.from, piece.to))
+            .filter_map(|t| Some((float(t), file.text.get(&t)?.as_slice())));
+        for mark in showings(reads, visible) {
+            let [left, top, right, bottom] = mark.area;
+            let corner = (right < 0.46 || left > 0.54) && (bottom < 0.24 || top > 0.76);
+            let credit = corner
+                && mark.to - mark.from >= 3.0
+                && mark.text.chars().filter(|c| c.is_alphabetic()).count() >= 5;
+            if !credit && is_of(&mark, &file.looked).is_none() {
+                continue;
+            }
+            let at = whole(piece.at + ((mark.from - piece.from) / speed).max(0.0) * view.fps);
+            if blurred(view, blurs, placed(view, clip, media, mark.area, at), at) {
+                continue;
+            }
+            return Some(
+                json!({"kind":"source_watermark","clip":clip.id,"start":at,"text":mark.text,
+                "fix":"Check this possible source mark with find_leftover_text and preview_overlays. Remove confirmed publisher marks with clean_footage. Preserve camera stamps and scene text."}),
+            );
+        }
+    }
+    None
+}
+
 pub fn issues(view: &View, files: &Files, held: bool) -> Vec<Value> {
+    let covers = covers_of(view.project);
     let blurs = strong_blurs(view);
     let clips = footage(view);
     let reused = crate::clean::reused_media(view.project);
@@ -613,7 +770,7 @@ pub fn issues(view: &View, files: &Files, held: bool) -> Vec<Value> {
     let unread = File::default();
     let mut issues = Vec::new();
     // One issue a file (a tape plays in many clips), its clips listed.
-    let mut subtitled: Vec<(&str, Burned, Vec<&str>)> = Vec::new();
+    let mut subtitled: Vec<(&str, &str, Burned, Vec<&str>)> = Vec::new();
     for (clip, media) in &clips {
         let file = files.get(&media.id).unwrap_or(&unread);
         let span = played(view, clip);
@@ -622,15 +779,24 @@ pub fn issues(view: &View, files: &Files, held: bool) -> Vec<Value> {
         let under_ours = ours
             .iter()
             .any(|one| one.start < clip.end() && clip.start < one.end());
-        if under_ours && !reused.contains(&media.id) {
+        if !reused.contains(&media.id) {
+            issues.extend(leftover(view, clip, media, file, &covers, &blurs));
             if let Some(found) = burned(view, &blurs, clip, media, &file.text) {
-                match subtitled.iter_mut().find(|(id, ..)| *id == media.id) {
-                    Some((_, whole, clips)) => {
+                let kind = if under_ours {
+                    "burned_subtitles"
+                } else {
+                    "source_subtitles"
+                };
+                match subtitled
+                    .iter_mut()
+                    .find(|(id, issue, ..)| *id == media.id && *issue == kind)
+                {
+                    Some((_, _, whole, clips)) => {
                         clips.push(&clip.id);
                         whole.seconds += found.seconds;
                         whole.end = whole.end.max(found.end);
                     }
-                    None => subtitled.push((&media.id, found, vec![&clip.id])),
+                    None => subtitled.push((&media.id, kind, found, vec![&clip.id])),
                 }
             }
         }
@@ -667,9 +833,9 @@ pub fn issues(view: &View, files: &Files, held: bool) -> Vec<Value> {
             }));
         }
     }
-    issues.extend(subtitled.into_iter().map(|(media, found, clips)| {
+    issues.extend(subtitled.into_iter().map(|(media,kind, found, clips)| {
         json!({
-            "kind": "burned_subtitles", "media": view.project.media(media).map(|media| &media.name),
+            "kind": kind, "media": view.project.media(media).map(|media| &media.name),
             "start": found.start, "end": found.end, "seconds": found.seconds, "band_top": found.top, "clips": clips,
             "fix": "Call clean_footage on the played footage. Check the transitions. If any burned-in subtitles remain, verify a tight subtitle guide with preview_overlays in excerpt seconds, then pass it to clean_footage on that media in source seconds. Preserve the camera stamp. Avoid blurring a band, zooming or cropping.",
         })

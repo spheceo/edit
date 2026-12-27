@@ -45,6 +45,7 @@ import { SetupCard } from "./SetupCard";
 import { StartedBy } from "./StartedBy";
 import { StatusChips } from "./MemoryChip";
 import { UpdateButton } from "./UpdateButton";
+import { useReviewCheck } from "./useReviewCheck";
 import { Button, ConfirmDialog, cx, Modal, ProgressRing, Pulse, spring } from "./ui";
 import { aboutWords, sizeWords } from "./FootageReady";
 import { isListed, promoteItem, TestBadge } from "./TestProjects";
@@ -912,16 +913,17 @@ function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boo
     }
     onChanged();
   };
-  const share = async () => {
+  const share = async (reviewed?: string): Promise<void> => {
     try {
       // A share needs no exports folder (Nov 22: a first share stopped behind the question).
-      await api.shareProject(project.id, null, false, true);
+      await api.shareProject(project.id, { reviewed });
       toast(`Sharing “${project.name}”: exporting it now`, "info");
       onChanged();
     } catch (error) {
-      useEditor.getState().toastError(error, `share “${project.name}”`);
+      if (!reviewCheck.show(error)) useEditor.getState().toastError(error, `share “${project.name}”`);
     }
   };
+  const reviewCheck = useReviewCheck(project.id, share);
   const open = () => {
     if (renaming) return;
     if (project.problem) useEditor.getState().toastError(project.problem, `open “${project.name}”`);
@@ -975,6 +977,7 @@ function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boo
   ) : null;
   const dialogs = (
     <>
+      {reviewCheck.dialog}
       <ConfirmDialog
         open={deleting}
         onClose={() => setDeleting(false)}

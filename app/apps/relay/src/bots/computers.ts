@@ -105,6 +105,9 @@ export async function ask(ctx: Ctx, computer: Listed, method: string, path: stri
   if (answer.ok) return isObject(said) ? said : {};
   const why = isObject(said) && typeof said.error === "string" ? said.error : `it answered ${answer.status}`;
   if (answer.status === 403) throw new Refused(`You do not have permission: ${why}`);
+  if (answer.status === 409 && isObject(said) && typeof said.review_check === "string") {
+    throw new Refused(`${why}\nSharing paused. Fix these first. Only after approval of deliberate exceptions, share again with reviewed="${said.review_check}".`);
+  }
   throw new Missing(why, answer.status);
 }
 

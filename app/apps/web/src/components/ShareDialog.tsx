@@ -23,6 +23,7 @@ import { useGrants } from "../script/can";
 import { askExportFolder } from "./ExportFolder";
 import { ExportSteps } from "./ExportSteps";
 import { ProblemView } from "./ProblemView";
+import { useReviewCheck } from "./useReviewCheck";
 import { Button, cx, Modal, Select } from "./ui";
 
 /**
@@ -345,21 +346,23 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
       const embedded = chaptersInSpan(chapters, span, rate(project.settings));
       await go({ ...HOUSE, range: span, chapters: embedded.length >= 2 ? embedded : [] }, marked && channel !== null ? channel : null);
     } catch (error) {
-      setProblem((error as Error).message);
+      if (saving || !reviewCheck.show(error)) setProblem((error as Error).message);
     } finally {
       setStarting(false);
     }
   };
-  const share = () =>
+  const share = (reviewed?: string): Promise<void> =>
     start(async (options, watermark) => {
       setOnly(false);
       setBatchShown(false);
       // The version's own first: the edit's own when it's in, else the first picked.
       const made = [ORIGINAL, ...languagesOf(project)];
       const codes = made.filter((code) => sharedIn.includes(code));
-      await api.shareProject(project.id, options, false, true, watermark, codes.length === 1 && codes[0] === ORIGINAL ? undefined : codes);
+      const languages = codes.length === 1 && codes[0] === ORIGINAL ? undefined : codes;
+      await api.shareProject(project.id, { options, watermark, languages, reviewed });
       setReview(await api.review(project.id));
     }, false);
+  const reviewCheck = useReviewCheck(project.id, share);
   const exportHere = () =>
     start(async (options, watermark) => {
       // In the language the viewer shows: what's seen is what's saved.
@@ -507,6 +510,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
 
   return (
     <Modal open={open} onClose={onClose} width={500}>
+      {reviewCheck.dialog}
       <div className="p-6">
         {running ? (
           // While it runs: nothing to choose; what's happening, one number and one bar, each step where it is.

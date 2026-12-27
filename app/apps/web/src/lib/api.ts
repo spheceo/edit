@@ -118,6 +118,8 @@ export interface YoutubeSignIn {
   problem: string | null;
 }
 
+type ShareResult = { started?: boolean; url?: string; version?: number };
+
 export interface Live {
   rev: number;
   project: Project;
@@ -426,15 +428,11 @@ export const api = {
   /** The project's Repack review: its link, its notes with their frames, the agent's fixes. */
   review: (id: string) => request<Review>("GET", `/api/projects/${id}/review`),
   /** Shares a whole export for review (the newest without `path`); `started` while it uploads. */
-  shareReview: (id: string, path?: string) =>
-    request<{ started?: boolean; url?: string; version?: number }>("POST", `/api/projects/${id}/review/share`, path === undefined ? {} : { path }),
-  /** Approves the latest shared version: the review closes and the other versions' files (and their exports here) are deleted. */
-  /** Share: exports the whole edit, then puts it on the project's review link. */
-  /** The latest version is replaced when it has no comments, and the next version is added when it has any. `replace` and `byRule` are ignored. */
-  /** `options` null: the last Share's settings. `watermark`: a channel's picture id, or null for none; left out, the last Share's. */
-  /** `languages`: the languages it goes up in, the version's own first (languages.ts); left out, the edit's own alone. */
-  shareProject: (id: string, options: ExportOptions | null, replace = false, byRule = false, watermark?: string | null, languages?: string[]) =>
-    request<{ started?: boolean; url?: string; version?: number }>("POST", `/api/projects/${id}/share`, { ...(options === null ? {} : { options }), replace, byRule, ...(watermark === undefined ? {} : { watermark }), ...(languages === undefined ? {} : { languages }) }),
+  shareReview: (id: string, path?: string, reviewed?: string) =>
+    request<ShareResult>("POST", `/api/projects/${id}/review/share`, { path, reviewed }),
+  /** Omitted settings use the previous share. A null watermark clears it. The server chooses the version from comments. */
+  shareProject: (id: string, settings: { options?: ExportOptions; watermark?: string | null; languages?: string[]; reviewed?: string } = {}) =>
+    request<ShareResult>("POST", `/api/projects/${id}/share`, settings),
   /**
    * The watermarks `project`'s Export offers (channel_marks.ts): a channel's
    * project its channel's logo alone, or none (`channel` set); a project of

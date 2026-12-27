@@ -28,6 +28,7 @@
 //! reuses every chunk it finished. What's asked is saved as a run starts (#90), a run writes only its own job row
 //! (`args.run`), and a cancel says its cause. Cleans asked while one runs wait in its row's `queue` (#168) and start in
 //! order as it ends (`drain_clean_queue`). One clean runs at a time on this machine (`scheduler::Scheduler::clean`).
+//! One the disk is too full for waits, those behind it too, and goes on the same way once there's room (#276).
 //!
 //! A cleaned copy that takes the place of an earlier one keeps the earlier one's id (`Media::replaced`, #110), and a
 //! clip a clean moved and put back on the original since stays there (#91, `put_back`).
@@ -3363,6 +3364,12 @@ pub fn clean_project_media(
         }
     }
     let count = targets.len();
+    // What waited behind a clean that waits for room goes behind the one taking its row.
+    let asleep = app.jobs.get(&key_of("clean", project_id, ""));
+    let behind = queued_cleans(asleep.filter(Job::asleep).as_ref());
+    if queued.is_empty() && !behind.is_empty() {
+        begun.insert("queue".to_owned(), Value::Array(behind));
+    }
     let key = app.jobs.begin(
         "clean",
         project_id,
@@ -3867,10 +3874,17 @@ pub fn clean_project_media(
         } else {
             said
         };
-        if run.mine() {
-            app.jobs.settle(&key, State::Failed, Some(&why), None);
+        if !run.mine() {
+            return why;
         }
-        why
+        // One with a caller of its own (no ticket) ends with it; any other goes on by itself (`resume_here`).
+        let Some(short) = ticket.as_ref().and_then(|_| room::waits(app, &why)) else {
+            app.jobs.settle(&key, State::Failed, Some(&why), None);
+            return why;
+        };
+        let line = crate::failure::wait_line(crate::failure::Kind::Room, &why, None);
+        app.jobs.wait(&key, &short, Some(&line));
+        line
     });
     app.cleans.causes.lock().remove(&run_id);
     app.cleans.unregister(&key, &run_id);
@@ -3893,7 +3907,7 @@ pub fn queue_clean(app: &App, project_id: &str, args: &Args, ticket: &str) -> bo
     let Some(job) = app.jobs.get(&key) else {
         return false;
     };
-    if !job.live() || !app.jobs.owned(&key) {
+    if !job.live() || !(app.jobs.owned(&key) || job.asleep()) {
         return false;
     }
     let mut queue = queued_cleans(Some(&job));
@@ -4189,10 +4203,11 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
                 "clean",
                 &format!("{project}: carrying on its clean: {error}"),
             );
-            // Ended before its run took the row over: never left running under its ticket.
+            // Ended before its run took the row over: never left running under its ticket. One out of room again waits.
             let row = app.jobs.get(&key);
             if row.is_some_and(|row| {
                 row.live()
+                    && !row.asleep()
                     && row.args.get("ticket").and_then(Value::as_str) == Some(ticket.as_str())
             }) {
                 app.jobs.settle(&key, State::Failed, Some(&error), None);
@@ -4229,7 +4244,10 @@ pub fn clean_played(app: &Arc<App>, id: &str) {
     let Some(live) = app.store.get(id) else {
         return;
     };
-    if app.jobs.owned(&key_of("clean", id, "")) || app.cleans.running(&key_of("clean", id, "")) > 0
+    let key = key_of("clean", id, "");
+    if app.jobs.owned(&key)
+        || app.cleans.running(&key) > 0
+        || app.jobs.get(&key).is_some_and(|job| job.asleep())
     {
         return;
     }

@@ -1027,6 +1027,8 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
                 }
                 replaced = true;
             }
+            // One waiting for room on the disk gives its row up too.
+            replaced |= app.jobs.get(&key).is_some_and(|job| job.asleep());
             let (tell, ended) = tokio::sync::watch::channel(None);
             AGENT_RUNS.lock().insert(
                 slot.clone(),

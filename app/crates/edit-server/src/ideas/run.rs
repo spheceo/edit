@@ -6,7 +6,7 @@
 //!
 //! Three runs at a time on a Mac; a run another Mac holds is that Mac's while its lease holds (run_lease.rs), and its
 //! ending is in jobs.json until the cloud has it. Before Edit stops, each run stops without an ending, its job left
-//! as it was, so the next start carries it on as the same run (`resume_run`).
+//! as it was, so the next start carries it on as the same run (`team_chat::resume`).
 
 use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
@@ -28,13 +28,12 @@ use super::types::{
     NICHES,
 };
 use super::{board, cloud, frames, sources};
-use crate::jobs::Job;
 use crate::lanes::{self, Teaching};
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
-use crate::run_lease::{Ending, Running};
+use crate::run_lease::Ending;
 pub use crate::team_chat::stale;
 use crate::team_docs::{now, Failure};
-use crate::team_turn::{self, Question, Stop};
+use crate::team_turn::{Question, Stop};
 use crate::{diag, App};
 
 /// Runs at once on one Mac.
@@ -1006,7 +1005,6 @@ struct Prepared {
     case_text: String,
     examples: Vec<String>,
     style: Option<LengthStyle>,
-    folder: PathBuf,
     bases: HashMap<String, (String, String)>,
     case_thumbnail: Option<String>,
     pictures: String,
@@ -1018,35 +1016,7 @@ enum Prep {
     Skip(String),
 }
 
-/// Who a run is for, and where it says what it's doing.
-struct Ctx<'a> {
-    app: &'a Arc<App>,
-    id: &'a str,
-    holder: &'a str,
-    by: &'a str,
-    running: &'a Running,
-}
-
-impl Ctx<'_> {
-    /// What the run is doing now, on the page and in the cloud.
-    async fn step(&self, text: &str) -> Result<(), String> {
-        *self.running.step.lock() = text.to_owned();
-        let holder = self.holder.to_owned();
-        let text = text.to_owned();
-        change(self.app, self.id, self.by, move |idea| {
-            match &mut idea.run {
-                Some(run) if run.holder == holder => {
-                    run.state = "running".to_owned();
-                    run.step = Some(text.clone());
-                    Ok(true)
-                }
-                _ => Ok(false),
-            }
-        })
-        .await
-        .map(|_| ())
-    }
-}
+type Ctx<'a> = crate::team_chat::Context<'a, cloud::IdeasSpec>;
 
 /// What Claude reads of the case: its source, the transcript or article, the team's approved titles, the thumbnails.
 async fn prepare(cx: &Ctx<'_>, idea: &Idea) -> Result<Prep, String> {
@@ -1172,13 +1142,7 @@ async fn prepare(cx: &Ctx<'_>, idea: &Idea) -> Result<Prep, String> {
         .collect();
     let style = length_style(&titles);
     // The pictures Claude may look at: the case's thumbnail, and the closest approved titles' covers.
-    let folder =
-        app.store
-            .home()
-            .join("cache")
-            .join("ideas")
-            .join(format!("run-{}-{}", idea.id, now()));
-    std::fs::create_dir_all(&folder).map_err(|error| format!("The run's folder: {error}"))?;
+    let folder = &cx.folder;
     let mut pictures: Vec<String> = Vec::new();
     let youtube = idea
         .sources
@@ -1248,7 +1212,6 @@ async fn prepare(cx: &Ctx<'_>, idea: &Idea) -> Result<Prep, String> {
         case_text: case.join("\n"),
         examples,
         style,
-        folder,
         bases,
         case_thumbnail,
         pictures: picture_parts.join("\n\n"),
@@ -1473,12 +1436,10 @@ pub async fn repackage(app: &Arc<App>, id: &str, options: Options) -> Result<(),
     } else {
         "Repackage this case."
     };
-    let (holder, by) = app
-        .ideas
+    app.ideas
         .docs
         .start_turn(
             app,
-            &app.ideas.runs,
             id,
             "repackage",
             [("options", options.to_json()), ("asked", Value::Null)],
@@ -1491,500 +1452,343 @@ pub async fn repackage(app: &Arc<App>, id: &str, options: Options) -> Result<(),
                 Ok((text, vec![]))
             },
         )
-        .await?;
-    tokio::spawn(work(
-        Arc::clone(app),
-        id.to_owned(),
-        "repackage",
-        holder,
-        by,
-        options,
-        None,
-        false,
-    ));
-    Ok(())
+        .await
 }
 
 /// A turn of the conversation about an idea.
 pub async fn chat(app: &Arc<App>, id: &str, text: &str, images: Vec<Image>) -> Result<(), Failure> {
-    let asked = if !text.trim().is_empty() {
-        text.trim().to_owned()
-    } else if !images.is_empty() {
-        "Here are the pictures I've attached.".to_owned()
-    } else {
-        return Err(Failure::Said("Write what you'd like changed.".to_owned()));
-    };
-    if asked.chars().count() > 4000 {
-        return Err(Failure::Said(
-            "Keep the message under 4,000 characters.".to_owned(),
-        ));
+    let mut asked =
+        crate::team_chat::message(text, !images.is_empty(), "Write what you'd like changed.")?;
+    if asked.is_empty() {
+        asked = "Here are the pictures I've attached.".into();
     }
     let said = asked.clone();
-    let (holder, by) = app
-        .ideas
+    app.ideas
         .docs
         .start_turn(
             app,
-            &app.ideas.runs,
             id,
             "chat",
             [("options", json!({})), ("asked", json!(asked))],
             move |_| Ok((said.clone(), images.clone())),
         )
-        .await?;
-    tokio::spawn(work(
-        Arc::clone(app),
-        id.to_owned(),
-        "chat",
-        holder,
-        by,
-        Options::default(),
-        Some(asked),
-        false,
-    ));
-    Ok(())
-}
-
-pub(super) async fn resume_run(app: Arc<App>, job: Job) {
-    app.ideas
-        .runs
-        .resume(
-            &app,
-            &job,
-            app.ideas.docs.save_for(&app, &job.project, None),
-            carry_on(&app, &job),
-        )
-        .await;
-}
-
-/// Carries on a run a restart cut short, when it's still this Mac's and Edit wasn't away long: whether it did.
-async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
-    let id = job.project.clone();
-    let (Some(options), Some(asked)) = (job.args.get("options"), job.args.get("asked")) else {
-        return Ok(false);
-    };
-    let what: &'static str = match job.args.string("what") {
-        Some("chat") => "chat",
-        _ => "repackage",
-    };
-    let options = Options::of(options);
-    let asked = asked.as_str().map(str::to_owned);
-    let Some((holder, by)) = app.ideas.docs.reclaim(app, &app.ideas.runs, job).await? else {
-        return Ok(false);
-    };
-    diag::info!(
-        "ideas",
-        "{id}: carrying on the {what} the restart cut short"
-    );
-    tokio::spawn(work(
-        Arc::clone(app),
-        id,
-        what,
-        holder,
-        by,
-        options,
-        asked,
-        true,
-    ));
-    Ok(true)
-}
-
-/// A run, from its queue to its ending. `carried`: carried on after a restart cut it short (Claude is told).
-#[allow(clippy::too_many_arguments)]
-async fn work(
-    app: Arc<App>,
-    id: String,
-    what: &'static str,
-    holder: String,
-    by: String,
-    options: Options,
-    asked: Option<String>,
-    carried: bool,
-) {
-    let Some(running) = app.ideas.runs.get(&id) else {
-        return;
-    };
-    let renewing = app
-        .ideas
-        .docs
-        .renew(&app, &app.ideas.runs, &id, &holder, &by, &running);
-    let folder: Mutex<Option<PathBuf>> = Mutex::new(None);
-    let cx = Ctx {
-        app: &app,
-        id: &id,
-        holder: &holder,
-        by: &by,
-        running: &running,
-    };
-    let ending = turn(&cx, what, options, asked.as_deref(), carried, &folder)
         .await
-        .unwrap_or_else(|error| running.failure("ideas", &id, error));
-    drop(renewing);
-    if let Some(folder) = folder.lock().take() {
-        let _ = std::fs::remove_dir_all(folder);
-    }
-    let named = Arc::new(Mutex::new(None));
-    if !app
-        .ideas
-        .runs
-        .finish(
-            &app,
-            &id,
-            &running,
-            &ending,
-            app.ideas.docs.save_for(&app, &id, Some(Arc::clone(&named))),
-        )
-        .await
-    {
-        return;
-    }
-    let named = named.lock().clone();
-    tell(&app, &id, what, &ending, named);
 }
 
-/// The run's turn: its slot, the case read, Claude asked.
-async fn turn(
-    cx: &Ctx<'_>,
-    what: &'static str,
-    options: Options,
-    asked: Option<&str>,
-    carried: bool,
-    folder: &Mutex<Option<PathBuf>>,
-) -> Result<Ending, String> {
-    let app = cx.app;
-    let id = cx.id;
-    let slots = Arc::clone(&app.ideas.slots);
-    let _slot = tokio::select! {
-        slot = slots.acquire_owned() => slot.map_err(|_| "Edit is stopping.".to_owned())?,
-        () = cx.running.stop.wait() => return Ok(Ending::stopped()),
-    };
-    if cx.running.stop.stopped() {
-        return Ok(Ending::stopped());
+impl crate::team_chat::Workspace for cloud::IdeasSpec {
+    const SERVER: Server = Server::Ideas;
+    fn local(
+        app: &App,
+    ) -> (
+        &Arc<crate::team_docs::TeamDocs<Self>>,
+        &crate::run_lease::Runs,
+        &tokio::sync::Semaphore,
+    ) {
+        let space = &app.ideas;
+        (&space.docs, &space.runs, &space.slots)
     }
-    cx.step(if what == "chat" {
-        "Reading the idea"
-    } else {
-        "Reading the case"
-    })
-    .await?;
-    let Some((idea, _)) = app
-        .ideas
-        .docs
-        .get(id)
-        .await
-        .map_err(|error| error.message())?
-    else {
-        return Err("This idea was deleted.".to_owned());
-    };
-    if idea.sources.is_empty() {
-        let said = "This idea has no video or article to repackage.";
-        return Ok(Ending::failed(said, said));
+    type Input = (Options, Option<String>);
+    fn request(args: &Map<String, Value>) -> Option<Self::Input> {
+        Some((
+            Options::of(args.get("options")?),
+            args.get("asked")?.as_str().map(str::to_owned),
+        ))
     }
-    // The board first: a video already there is a decision for the person, not a run.
-    if what == "repackage" && !options.improve && !options.changes && idea.card.is_none() {
-        cx.step("Checking the board").await?;
-        let ids: Vec<String> = idea
-            .sources
+
+    async fn turn(cx: &Ctx<'_>, (options, asked): Self::Input) -> Result<Ending, String> {
+        let app = cx.app;
+        let id = cx.id;
+        let what = if cx.what == "chat" {
+            "chat"
+        } else {
+            "repackage"
+        };
+        let idea = cx
+            .step(if what == "chat" {
+                "Reading the idea"
+            } else {
+                "Reading the case"
+            })
+            .await?;
+        if idea.sources.is_empty() {
+            let said = "This idea has no video or article to repackage.";
+            return Ok(Ending::failed(said, said));
+        }
+        // The board first: a video already there is a decision for the person, not a run.
+        if what == "repackage" && !options.improve && !options.changes && idea.card.is_none() {
+            cx.step("Checking the board").await?;
+            let ids: Vec<String> = idea
+                .sources
+                .iter()
+                .filter_map(|one| one.video_id().map(str::to_owned))
+                .collect();
+            let found = board::duplicates(app, &ids, &board::where_of(app, &idea))
+                .await
+                .map_err(|error| error.message())?;
+            if let Some(hit) = ids.iter().find_map(|one| found.get(one)) {
+                let duplicate = Duplicate {
+                    card_id: hit.text("cardId").to_owned(),
+                    name: hit.text("name").to_owned(),
+                    url: hit.text("url").to_owned(),
+                    list: hit.text("list").to_owned(),
+                };
+                let said = format!(
+                    "It's already on the board as “{}” ({}). Improve it, or leave it.",
+                    duplicate.name,
+                    if duplicate.list.is_empty() {
+                        "archived"
+                    } else {
+                        &duplicate.list
+                    }
+                );
+                change(app, id, cx.by, move |fresh| {
+                    fresh.duplicate = Some(duplicate.clone());
+                    Ok(true)
+                })
+                .await?;
+                return Ok(Ending::done(said));
+            }
+        }
+        let prepared = match prepare(cx, &idea).await? {
+            Prep::Skip(said) => {
+                let skipped = said.clone();
+                change(app, id, cx.by, move |fresh| {
+                    fresh.skipped = Some(skipped.clone());
+                    Ok(true)
+                })
+                .await?;
+                return Ok(Ending::done(said));
+            }
+            Prep::Ready(prepared) => *prepared,
+        };
+        // The pictures the person attached in the chat, beside the run's own (Read them; each can go on the card).
+        let attached = attached_pictures(app, &idea, &cx.folder).await;
+        let working_step = if what == "chat" {
+            "Claude is working"
+        } else {
+            "Writing titles"
+        };
+        cx.step(working_step).await?;
+        let taught = is_taught(idea.channel.as_deref());
+        if taught {
+            lanes::refresh(app).await;
+        }
+        let attached_text = if attached.is_empty() {
+            String::new()
+        } else {
+            let listed: Vec<String> = attached
+                .iter()
+                .enumerate()
+                .map(|(index, one)| {
+                    format!(
+                        "- picture {} (“{}”): {}",
+                        index + 1,
+                        one.name,
+                        one.path.display()
+                    )
+                })
+                .collect();
+            format!("# Pictures the person attached in the chat (Read them)\nWhen the person means one for the thumbnail (its base, or a person in it), put it on the card in save_thumbnail_guide's frames by its number (picture: 1), and the guide names it by its place on the card (“the first picture”).\n{}", listed.join("\n"))
+        };
+        let working = Arc::new(Working {
+            id: id.to_owned(),
+            mode: what.to_owned(),
+            taught,
+            card: idea.card.as_ref().map(|card| card.url.clone()),
+            place: lanes::Place::of(idea.channel.as_deref(), "ideas", &hex_token(8)),
+            by: cx.by.to_owned(),
+            style: prepared.style.clone(),
+            bases: prepared.bases.clone(),
+            case_thumbnail: prepared.case_thumbnail.clone(),
+            video_id: idea
+                .sources
+                .iter()
+                .find_map(|one| one.video_id().map(str::to_owned)),
+            video: tokio::sync::Mutex::new(None),
+            folder: cx.folder.clone(),
+            grabbed: Mutex::new(Vec::new()),
+            attached,
+            skipped: Mutex::new(None),
+            stop: cx.running.stop.clone(),
+        });
+        // The conversation before this message.
+        let before = idea.chat.len().saturating_sub(1);
+        let recent: Vec<String> = idea
+            .chat
+            .get(before.saturating_sub(SENT_TURNS)..before)
+            .unwrap_or(&[])
             .iter()
-            .filter_map(|one| one.video_id().map(str::to_owned))
-            .collect();
-        let found = board::duplicates(app, &ids, &board::where_of(app, &idea))
-            .await
-            .map_err(|error| error.message())?;
-        if let Some(hit) = ids.iter().find_map(|one| found.get(one)) {
-            let duplicate = Duplicate {
-                card_id: hit.text("cardId").to_owned(),
-                name: hit.text("name").to_owned(),
-                url: hit.text("url").to_owned(),
-                list: hit.text("list").to_owned(),
-            };
-            let said = format!(
-                "It's already on the board as “{}” ({}). Improve it, or leave it.",
-                duplicate.name,
-                if duplicate.list.is_empty() {
-                    "archived"
+            .map(|turn| {
+                if turn.role == "you" {
+                    format!(
+                        "{}: {}",
+                        turn.by.as_deref().unwrap_or("Producer"),
+                        turn.text
+                    )
                 } else {
-                    &duplicate.list
+                    format!("You (Claude): {}", turn.text)
                 }
-            );
-            change(app, id, cx.by, move |fresh| {
-                fresh.duplicate = Some(duplicate.clone());
-                Ok(true)
-            })
-            .await?;
-            return Ok(Ending::done(said));
-        }
-    }
-    let prepared = match prepare(cx, &idea).await? {
-        Prep::Skip(said) => {
-            let skipped = said.clone();
-            change(app, id, cx.by, move |fresh| {
-                fresh.skipped = Some(skipped.clone());
-                Ok(true)
-            })
-            .await?;
-            return Ok(Ending::done(said));
-        }
-        Prep::Ready(prepared) => *prepared,
-    };
-    *folder.lock() = Some(prepared.folder.clone());
-    // The pictures the person attached in the chat, beside the run's own (Read them; each can go on the card).
-    let attached = attached_pictures(app, &idea, &prepared.folder).await;
-    let working_step = if what == "chat" {
-        "Claude is working"
-    } else {
-        "Writing titles"
-    };
-    cx.step(working_step).await?;
-    let taught = is_taught(idea.channel.as_deref());
-    if taught {
-        lanes::refresh(app).await;
-    }
-    let attached_text = if attached.is_empty() {
-        String::new()
-    } else {
-        let listed: Vec<String> = attached
-            .iter()
-            .enumerate()
-            .map(|(index, one)| {
-                format!(
-                    "- picture {} (“{}”): {}",
-                    index + 1,
-                    one.name,
-                    one.path.display()
-                )
             })
             .collect();
-        format!("# Pictures the person attached in the chat (Read them)\nWhen the person means one for the thumbnail (its base, or a person in it), put it on the card in save_thumbnail_guide's frames by its number (picture: 1), and the guide names it by its place on the card (“the first picture”).\n{}", listed.join("\n"))
-    };
-    let working = Arc::new(Working {
-        id: id.to_owned(),
-        mode: what.to_owned(),
-        taught,
-        card: idea.card.as_ref().map(|card| card.url.clone()),
-        place: lanes::Place::of(idea.channel.as_deref(), "ideas", &hex_token(8)),
-        by: cx.by.to_owned(),
-        style: prepared.style.clone(),
-        bases: prepared.bases.clone(),
-        case_thumbnail: prepared.case_thumbnail.clone(),
-        video_id: idea
-            .sources
-            .iter()
-            .find_map(|one| one.video_id().map(str::to_owned)),
-        video: tokio::sync::Mutex::new(None),
-        folder: prepared.folder.clone(),
-        grabbed: Mutex::new(Vec::new()),
-        attached,
-        skipped: Mutex::new(None),
-        stop: cx.running.stop.clone(),
-    });
-    let token = hex_token(16);
-    // The conversation before this message.
-    let before = idea.chat.len().saturating_sub(1);
-    let recent: Vec<String> = idea
-        .chat
-        .get(before.saturating_sub(SENT_TURNS)..before)
-        .unwrap_or(&[])
-        .iter()
-        .map(|turn| {
-            if turn.role == "you" {
-                format!(
-                    "{}: {}",
-                    turn.by.as_deref().unwrap_or("Producer"),
-                    turn.text
-                )
-            } else {
-                format!("You (Claude): {}", turn.text)
-            }
-        })
-        .collect();
-    let mut ask = vec![
-        prepared.case_text.clone(),
-        prepared.examples.join("\n"),
-        prepared.pictures.clone(),
-    ];
-    if what == "chat" || !idea.titles.is_empty() {
-        ask.push(idea_text(&idea));
-    }
-    if let (Some(duplicate), true) = (&idea.duplicate, options.improve) {
-        ask.push(format!("# Already on the board\nThe card is “{}” ({}). The person wants this case improved: that title is the bad version.", duplicate.name, duplicate.list));
-    }
-    if let (Some(changes), true) = (&idea.changes, options.changes) {
-        let comments: Vec<String> = changes
-            .comments
-            .iter()
-            .map(|one| format!("- {}: {}", one.author, one.text))
-            .collect();
-        ask.push(format!(
-            "# The reviewers' comments on its card\n{}",
-            comments.join("\n")
-        ));
-    }
-    if !recent.is_empty() {
-        ask.push(format!(
-            "# The conversation so far\n{}",
-            recent.join("\n\n")
-        ));
-    }
-    ask.push("# The chat\nThe person reads your words as Markdown, and it shows pictures: ![what it is](a picture's file path or image id).".to_owned());
-    ask.push(attached_text);
-    if carried {
-        ask.push("# Carrying on\nEdit restarted while you were on this. What you saved before it is in the idea as it is now; carry on from there rather than doing it again.".to_owned());
-    }
-    ask.push(if what == "chat" {
-        format!("# The person asks\n{}", asked.unwrap_or(""))
-    } else {
-        format!(
-            "# The task\n{} Steer: {}. Summary: {}.",
-            if options.changes {
-                "Make the changes the reviewers asked for."
-            } else {
-                "Repackage this case."
-            },
-            if idea.steer.trim().is_empty() {
-                "none"
-            } else {
-                idea.steer.trim()
-            },
-            if idea.wants_summary {
-                "asked for"
-            } else {
-                "not asked for"
-            }
-        )
-    });
-    let ask: Vec<String> = ask.into_iter().filter(|part| !part.is_empty()).collect();
-    let mut prompt = ask.join("\n\n");
-    // A channel's competitors, for its ideas to look at.
-    if let Some(channel) = idea.channel.as_deref().filter(|_| taught) {
-        prompt.push_str(&competitors_of(app, channel));
-    }
-    let choice = app.agent.choice();
-    let question = Question {
-        model: if idea.titles.is_empty() {
-            crate::agent::models::OPUS.id.to_owned()
-        } else {
-            choice.revision.clone()
-        },
-        system: system(app, idea.channel.as_deref()),
-        prompt,
-        tools: format!("http://127.0.0.1:{}/mcp/ideas/{token}", app.port()),
-        read: Some(prepared.folder.clone()),
-        max_turns: 40,
-        effort: Some(choice.effort.clone()),
-        time: Duration::from_secs(20 * 60),
-        label: format!("Ideas {id}"),
-    };
-    app.mcp.scoped.open(
-        Server::Ideas,
-        &token,
-        Arc::new(Tools {
-            app: Arc::downgrade(app),
-            working: Arc::clone(&working),
-        }),
-    );
-    let answered =
-        team_turn::ask_patiently(app, &question, &cx.running.live, &cx.running.stop).await;
-    app.mcp.scoped.close(Server::Ideas, &token);
-    let answer = answered?;
-    let text = answer
-        .text
-        .unwrap_or_else(|| cx.running.live.lock().text.clone());
-    let said = app
-        .ideas
-        .docs
-        .place_pictures(app, id, text.trim(), std::slice::from_ref(&prepared.folder))
-        .await;
-    if let Some(skipped) = working.skipped.lock().clone() {
-        return Ok(Ending::done(skipped));
-    }
-    if what == "chat" {
-        return Ok(Ending::done(if said.is_empty() {
-            "Done.".to_owned()
-        } else {
-            said
-        }));
-    }
-    let now_idea = app
-        .ideas
-        .docs
-        .get(id)
-        .await
-        .ok()
-        .flatten()
-        .map(|(idea, _)| idea);
-    let count = now_idea.as_ref().map_or(0, |idea| idea.titles.len());
-    let guide = now_idea
-        .as_ref()
-        .is_some_and(|idea| !idea.thumbnail_guide.trim().is_empty());
-    // How many titles a channel's ideas get is what it was taught: one is enough to be done.
-    let least = if taught { 1 } else { 3 };
-    if count >= least && guide {
-        return Ok(Ending::done(if said.is_empty() {
-            format!("{count} titles and the thumbnail guide are written.")
-        } else {
-            said
-        }));
-    }
-    let mut missing = Vec::new();
-    if count < least {
-        missing.push(if taught { "a title" } else { "3–5 titles" });
-    }
-    if !guide {
-        missing.push("the thumbnail guide");
-    }
-    let error = format!("Claude stopped before saving {}.", missing.join(" and "));
-    Ok(Ending::failed(
-        error.clone(),
-        if said.is_empty() { error } else { said },
-    ))
-}
-
-/// The first line of `text`, short enough for a notice.
-pub fn notice_line(text: &str) -> String {
-    let line = text.trim().lines().next().unwrap_or("").trim();
-    if line.chars().count() > 140 {
-        format!("{}…", line.chars().take(139).collect::<String>())
-    } else {
-        line.to_owned()
-    }
-}
-
-/// The person hears how a run ended, unless they stopped it.
-fn tell(app: &App, id: &str, what: &str, ending: &Ending, named: Option<(String, bool)>) {
-    if ending.state == "stopped" {
-        return;
-    }
-    let titled = named.as_ref().is_some_and(|(_, titled)| *titled);
-    let name = named.map_or_else(|| "Idea".to_owned(), |(title, _)| title);
-    let titles = what == "repackage" && ending.state == "done" && titled;
-    let asks = (ending.state == "done" && !titles)
-        .then(|| crate::window::notices::question(&ending.text))
-        .flatten();
-    let title = if ending.state != "done" {
-        "Claude stopped on the idea"
-    } else if titles {
-        "Titles are ready"
-    } else if asks.is_some() {
-        "Claude has a question"
-    } else {
-        "Claude answered"
-    };
-    app.platform.window.notify(crate::window::Notice {
-        key: format!("idea:{id}:{}", now()),
-        title: title.to_owned(),
-        body: if titles {
-            name
+        let mut ask = vec![
+            prepared.case_text.clone(),
+            prepared.examples.join("\n"),
+            prepared.pictures.clone(),
+        ];
+        if what == "chat" || !idea.titles.is_empty() {
+            ask.push(idea_text(&idea));
+        }
+        if let (Some(duplicate), true) = (&idea.duplicate, options.improve) {
+            ask.push(format!("# Already on the board\nThe card is “{}” ({}). The person wants this case improved: that title is the bad version.", duplicate.name, duplicate.list));
+        }
+        if let (Some(changes), true) = (&idea.changes, options.changes) {
+            let comments: Vec<String> = changes
+                .comments
+                .iter()
+                .map(|one| format!("- {}: {}", one.author, one.text))
+                .collect();
+            ask.push(format!(
+                "# The reviewers' comments on its card\n{}",
+                comments.join("\n")
+            ));
+        }
+        if !recent.is_empty() {
+            ask.push(format!(
+                "# The conversation so far\n{}",
+                recent.join("\n\n")
+            ));
+        }
+        ask.push("# The chat\nThe person reads your words as Markdown, and it shows pictures: ![what it is](a picture's file path or image id).".to_owned());
+        ask.push(attached_text);
+        if cx.carried {
+            ask.push("# Carrying on\nEdit restarted while you were on this. What you saved before it is in the idea as it is now; carry on from there rather than doing it again.".to_owned());
+        }
+        ask.push(if what == "chat" {
+            format!("# The person asks\n{}", asked.as_deref().unwrap_or(""))
         } else {
             format!(
-                "{name}: {}",
-                asks.unwrap_or_else(|| notice_line(&ending.text))
+                "# The task\n{} Steer: {}. Summary: {}.",
+                if options.changes {
+                    "Make the changes the reviewers asked for."
+                } else {
+                    "Repackage this case."
+                },
+                if idea.steer.trim().is_empty() {
+                    "none"
+                } else {
+                    idea.steer.trim()
+                },
+                if idea.wants_summary {
+                    "asked for"
+                } else {
+                    "not asked for"
+                }
             )
-        },
-        path: format!("/ideas/{id}"),
-    });
-}
+        });
+        let ask: Vec<String> = ask.into_iter().filter(|part| !part.is_empty()).collect();
+        let mut prompt = ask.join("\n\n");
+        // A channel's competitors, for its ideas to look at.
+        if let Some(channel) = idea.channel.as_deref().filter(|_| taught) {
+            prompt.push_str(&competitors_of(app, channel));
+        }
+        let choice = app.agent.choice();
+        let session = Arc::new(Tools {
+            app: Arc::downgrade(app),
+            working: Arc::clone(&working),
+        });
+        let said = cx
+            .ask(session, |tools| Question {
+                model: if idea.titles.is_empty() {
+                    crate::agent::models::OPUS.id.to_owned()
+                } else {
+                    choice.revision.clone()
+                },
+                system: system(app, idea.channel.as_deref()),
+                prompt,
+                tools,
+                read: Some(cx.folder.clone()),
+                max_turns: 40,
+                effort: Some(choice.effort.clone()),
+                time: Duration::from_secs(20 * 60),
+                label: format!("Ideas {id}"),
+            })
+            .await?;
+        if let Some(skipped) = working.skipped.lock().clone() {
+            return Ok(Ending::done(skipped));
+        }
+        if what == "chat" {
+            return Ok(Ending::done(if said.is_empty() {
+                "Done.".to_owned()
+            } else {
+                said
+            }));
+        }
+        let now_idea = app
+            .ideas
+            .docs
+            .get(id)
+            .await
+            .ok()
+            .flatten()
+            .map(|(idea, _)| idea);
+        let count = now_idea.as_ref().map_or(0, |idea| idea.titles.len());
+        let guide = now_idea
+            .as_ref()
+            .is_some_and(|idea| !idea.thumbnail_guide.trim().is_empty());
+        // How many titles a channel's ideas get is what it was taught: one is enough to be done.
+        let least = if taught { 1 } else { 3 };
+        if count >= least && guide {
+            return Ok(Ending::done(if said.is_empty() {
+                format!("{count} titles and the thumbnail guide are written.")
+            } else {
+                said
+            }));
+        }
+        let mut missing = Vec::new();
+        if count < least {
+            missing.push(if taught { "a title" } else { "3–5 titles" });
+        }
+        if !guide {
+            missing.push("the thumbnail guide");
+        }
+        let error = format!("Claude stopped before saving {}.", missing.join(" and "));
+        Ok(Ending::failed(
+            error.clone(),
+            if said.is_empty() { error } else { said },
+        ))
+    }
 
+    fn notify(app: &App, id: &str, what: &str, ending: &Ending, named: Option<(String, bool)>) {
+        let titled = named.as_ref().is_some_and(|(_, titled)| *titled);
+        let name = named.map_or_else(|| "Idea".to_owned(), |(title, _)| title);
+        let titles = what != "chat" && ending.state == "done" && titled;
+        let asks = (ending.state == "done" && !titles)
+            .then(|| crate::window::notices::question(&ending.text))
+            .flatten();
+        let title = if ending.state != "done" {
+            "Claude stopped on the idea"
+        } else if titles {
+            "Titles are ready"
+        } else if asks.is_some() {
+            "Claude has a question"
+        } else {
+            "Claude answered"
+        };
+        app.platform.window.notify(crate::window::Notice {
+            key: format!("idea:{id}:{}", now()),
+            title: title.to_owned(),
+            body: if titles {
+                name
+            } else {
+                format!(
+                    "{name}: {}",
+                    asks.unwrap_or_else(|| crate::window::notices::line(&ending.text))
+                )
+            },
+            path: format!("/ideas/{id}"),
+        });
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

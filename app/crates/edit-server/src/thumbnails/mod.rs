@@ -95,5 +95,5 @@ pub fn stop(app: &App) {
 
 /// A turn a restart cut short: carried on, its ending saved, or marked stopped.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    app.thumbnails.runs.resumers(app, run::resume_run)
+    app.thumbnails.runs.resumers(app, crate::team_chat::resume::<cloud::ThumbnailsSpec>)
 }

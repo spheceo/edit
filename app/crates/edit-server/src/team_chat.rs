@@ -1,6 +1,14 @@
 //! A team document holds a conversation and the lease on its current turn.
 //! The document supplies its picture type, access rule, history limit and
 //! notification title. Recheck access on every optimistic cloud retry.
+
+use crate::mcp::scoped::{Server, Session};
+use crate::run_lease::Ending;
+use crate::team_turn::{self, Question};
+use std::future::Future;
+use std::path::PathBuf;
+use tokio::sync::Semaphore;
+
 use crate::fields::Fields as _;
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -96,6 +104,10 @@ pub struct Run {
 }
 
 impl Run {
+    fn owns(&self, machine: &str, started: i64) -> bool {
+        self.holder == machine && self.started_at == started && run_lease::going(&self.state)
+    }
+
     fn elsewhere(&self, machine: &str) -> bool {
         run_lease::held_elsewhere(
             &self.state,
@@ -160,7 +172,6 @@ where
     pub(crate) async fn start_turn(
         self: &Arc<Self>,
         app: &Arc<App>,
-        runs: &Runs,
         id: &str,
         what: &'static str,
         extra: impl IntoIterator<Item = (&'static str, Value)>,
@@ -168,7 +179,11 @@ where
             + Send
             + Sync
             + 'static,
-    ) -> Result<(String, String), Failure> {
+    ) -> Result<(), Failure>
+    where
+        S: Workspace,
+    {
+        let (_, runs, _) = S::local(app);
         let started_at = now();
         let kind = runs.kind;
         let reserved = runs.reserve(id, started_at).ok_or_else(|| {
@@ -191,6 +206,18 @@ where
                 "The last turn is still saving. Try again once it finishes.".to_owned(),
             ));
         }
+        let mut args: serde_json::Map<_, _> = extra
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+        args.insert("holder".to_owned(), app.machine.clone().into());
+        args.insert("by".to_owned(), who.clone().into());
+        args.insert("startedAt".to_owned(), started_at.into());
+        if !what.is_empty() {
+            args.insert("what".to_owned(), what.into());
+        }
+        let input = S::request(&args)
+            .ok_or_else(|| Failure::Said("This turn is missing its request.".into()))?;
         let weak = Arc::downgrade(app);
         let run = Run {
             what: what.to_owned(),
@@ -237,29 +264,24 @@ where
             Some(LEASE_SETTLE_MS),
         )
         .await?;
-        let mut args: serde_json::Map<_, _> = extra
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect();
-        args.insert("holder".to_owned(), app.machine.clone().into());
-        args.insert("by".to_owned(), who.clone().into());
-        args.insert("startedAt".to_owned(), started_at.into());
-        if !what.is_empty() {
-            args.insert("what".to_owned(), what.into());
-        }
         app.jobs.begin(kind, id, args, "", Some("queued"));
-        reserved.hand_off();
-        Ok((app.machine.clone(), who))
+        let lease = Lease {
+            running: reserved.hand_off(),
+            what: what.to_owned(),
+            by: who,
+        };
+        launch::<S>(app, id, lease, input, false);
+        Ok(())
     }
 
     /// Claim a job left by a restart only while the same turn still belongs
     /// to this machine, both before and after the cloud request.
-    pub(crate) async fn reclaim(
+    async fn reclaim(
         self: &Arc<Self>,
         app: &Arc<App>,
         runs: &Runs,
         job: &Job,
-    ) -> Result<Option<(String, String)>, String> {
+    ) -> Result<Option<Lease>, String> {
         if crate::files::now_ms().saturating_sub(job.updated_ms) > TURN_RESUME_MS {
             return Ok(None);
         }
@@ -285,9 +307,7 @@ where
                 if !doc.permitted(signed.granted().as_deref()) {
                     return Ok(false);
                 }
-                let Some(run) = doc.run().as_mut().filter(|run| {
-                    run.holder == me && run.started_at == started_at && run_lease::going(&run.state)
-                }) else {
+                let Some(run) = doc.run().as_mut().filter(|run| run.owns(&me, started_at)) else {
                     return Ok(false);
                 };
                 noted.store(true, Ordering::Release);
@@ -303,23 +323,25 @@ where
         if !ours.load(Ordering::Acquire) || !run_lease::can_resume(app, job, &holder, started_at) {
             return Ok(None);
         }
-        reserved.hand_off();
-        Ok(Some((holder, by)))
+        Ok(Some(Lease {
+            running: reserved.hand_off(),
+            what: field("what"),
+            by,
+        }))
     }
 
     /// Stop only the exact local turn that lost the cloud lease. Holding its
     /// handle here also prevents a late response from stopping a newer turn.
-    pub(crate) fn renew(
+    fn renew(
         self: &Arc<Self>,
         app: &Arc<App>,
         runs: &Runs,
         id: &str,
-        holder: &str,
         by: &str,
         running: &Arc<Running>,
     ) -> run_lease::Renewing {
         let docs = Arc::clone(self);
-        let (id, holder, by) = (id.to_owned(), holder.to_owned(), by.to_owned());
+        let (id, holder, by) = (id.to_owned(), app.machine.clone(), by.to_owned());
         let running = Arc::clone(running);
         run_lease::renewing(
             app,
@@ -335,11 +357,9 @@ where
                             &id,
                             &by,
                             Arc::new(move |doc| {
-                                let Some(run) = doc.run().as_mut().filter(|run| {
-                                    run.holder == me
-                                        && run.started_at == started_at
-                                        && run_lease::going(&run.state)
-                                }) else {
+                                let Some(run) =
+                                    doc.run().as_mut().filter(|run| run.owns(&me, started_at))
+                                else {
                                     return Ok(false);
                                 };
                                 run.renewed_at = Some(now());
@@ -352,7 +372,7 @@ where
                     if current
                         .run()
                         .as_ref()
-                        .is_some_and(|run| run.elsewhere(&holder))
+                        .is_none_or(|run| !run.owns(&holder, started_at))
                     {
                         running.cancel();
                     }
@@ -464,4 +484,205 @@ where
             Err(error) => Err(error.message()),
         }
     }
+}
+
+/// Both fresh turns and restarts decode the job we save. A workspace supplies
+/// its own inputs, scoped tools, prompt and definition of a finished answer.
+pub(crate) trait Workspace: Spec<Doc: Conversation> + Sized {
+    const SERVER: Server;
+    type Input: Send + 'static;
+    fn local(app: &App) -> (&Arc<TeamDocs<Self>>, &Runs, &Semaphore);
+    fn request(args: &serde_json::Map<String, Value>) -> Option<Self::Input>;
+    fn turn(
+        cx: &Context<'_, Self>,
+        input: Self::Input,
+    ) -> impl Future<Output = Result<Ending, String>> + Send;
+    fn notify(
+        app: &App,
+        id: &str,
+        what: &str,
+        ending: &Ending,
+        named: Option<<Self::Doc as Conversation>::Name>,
+    );
+}
+
+pub(crate) struct Context<'a, S: Workspace> {
+    pub app: &'a Arc<App>,
+    pub id: &'a str,
+    pub by: &'a str,
+    pub running: &'a Running,
+    pub carried: bool,
+    pub what: &'a str,
+    pub folder: PathBuf,
+    docs: &'a Arc<TeamDocs<S>>,
+}
+
+impl<S: Workspace> Context<'_, S> {
+    /// A late step must never replace a completed turn, or a newer turn on
+    /// this same machine. Recheck against the copy returned by the cloud.
+    pub async fn step(&self, text: &str) -> Result<S::Doc, String> {
+        if self.running.stop.stopped() {
+            return Err("Stopped.".into());
+        }
+        *self.running.step.lock() = text.to_owned();
+        let holder = self.app.machine.clone();
+        let started = self.running.started_at;
+        let signed = self.app.store.signed.clone();
+        let text = text.to_owned();
+        let (mut doc, _) = self
+            .docs
+            .change(
+                self.id,
+                self.by,
+                Arc::new(move |doc| {
+                    if !doc.permitted(signed.granted().as_deref()) {
+                        return Ok(false);
+                    }
+                    let Some(run) = doc.run().as_mut().filter(|r| r.owns(&holder, started)) else {
+                        return Ok(false);
+                    };
+                    run.state = "running".to_owned();
+                    run.step = Some(text.clone());
+                    Ok(true)
+                }),
+                None,
+            )
+            .await
+            .map_err(|error| error.message())?;
+        if !doc.permitted(self.app.store.signed.granted().as_deref())
+            || !doc
+                .run()
+                .as_ref()
+                .is_some_and(|r| r.owns(&self.app.machine, started))
+        {
+            self.running.cancel();
+            return Err("This turn is no longer active.".into());
+        }
+        Ok(doc)
+    }
+
+    /// Keep the tools alive across retries, and revoke them before publishing
+    /// any pictures. Only files from this turn's folder may be attached.
+    pub async fn ask(
+        &self,
+        session: Arc<dyn Session>,
+        question: impl FnOnce(String) -> Question + Send,
+    ) -> Result<String, String> {
+        let answer = {
+            let grant = self.app.mcp.scoped.grant(S::SERVER, session)?;
+            let url = format!(
+                "http://127.0.0.1:{}/mcp/{}/{}",
+                self.app.port(),
+                S::SERVER.path(),
+                grant.token
+            );
+            team_turn::ask_patiently(
+                self.app,
+                &question(url),
+                &self.running.live,
+                &self.running.stop,
+            )
+            .await?
+        };
+        let text = answer
+            .text
+            .unwrap_or_else(|| self.running.live.lock().text.clone());
+        Ok(self
+            .docs
+            .place_pictures(
+                self.app,
+                self.id,
+                text.trim(),
+                std::slice::from_ref(&self.folder),
+            )
+            .await)
+    }
+}
+
+fn launch<S: Workspace>(app: &Arc<App>, id: &str, lease: Lease, input: S::Input, carried: bool) {
+    let app = Arc::clone(app);
+    let id = id.to_owned();
+    tokio::spawn(async move {
+        let (docs, runs, slots) = S::local(&app);
+        let Lease { running, by, what } = lease;
+        let renewing = docs.renew(&app, runs, &id, &by, &running);
+        let work = async {
+            let _slot = tokio::select! {
+                slot = slots.acquire() => slot.map_err(|_| "Edit is stopping.".to_owned())?,
+                () = running.stop.wait() => return Ok(Ending::stopped()),
+            };
+            if running.stop.stopped() {
+                return Ok(Ending::stopped());
+            }
+            let cache = app.store.cache_dir().join(runs.area);
+            let folder = crate::blocking(move || {
+                std::fs::create_dir_all(&cache)?;
+                tempfile::Builder::new().prefix("run-").tempdir_in(cache)
+            })
+            .await?
+            .map_err(|e| format!("The run's folder: {e}"))?;
+            let cx = Context::<S> {
+                app: &app,
+                docs,
+                id: &id,
+                by: &by,
+                running: &running,
+                what: &what,
+                carried,
+                folder: folder.path().to_owned(),
+            };
+            let result = S::turn(&cx, input).await;
+            let _ = crate::spawn_blocking(move || folder.close()).await;
+            result
+        };
+        let ending = work
+            .await
+            .unwrap_or_else(|e| running.failure(runs.area, &id, e));
+        drop(renewing);
+        let named = Arc::new(Mutex::new(None));
+        let save = docs.save_for(&app, &id, Some(Arc::clone(&named)));
+        if runs.finish(&app, &id, &running, &ending, save).await && ending.state != "stopped" {
+            S::notify(&app, &id, &what, &ending, named.lock().take());
+        }
+    });
+}
+
+struct Lease {
+    running: Arc<Running>,
+    what: String,
+    by: String,
+}
+
+pub(crate) async fn resume<S: Workspace>(app: Arc<App>, job: Job) {
+    let (docs, runs, _) = S::local(&app);
+    let id = &job.project;
+    let save = docs.save_for(&app, id, None);
+    runs.resume(&app, &job, save, async {
+        let Some(input) = S::request(&job.args) else {
+            return Ok(false);
+        };
+        let Some(lease) = docs.reclaim(&app, runs, &job).await? else {
+            return Ok(false);
+        };
+        crate::diag::info!(
+            runs.area,
+            "{id}: carrying on the turn the restart cut short"
+        );
+        launch::<S>(&app, id, lease, input, true);
+        Ok(true)
+    })
+    .await;
+}
+
+pub(crate) fn message(text: &str, has_pictures: bool, empty: &str) -> Result<String, Failure> {
+    let text = text.trim();
+    if text.is_empty() && !has_pictures {
+        return Err(Failure::Said(empty.to_owned()));
+    }
+    if text.chars().count() > 4000 {
+        return Err(Failure::Said(
+            "Keep the message under 4,000 characters.".into(),
+        ));
+    }
+    Ok(text.to_owned())
 }

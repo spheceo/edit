@@ -108,7 +108,38 @@ pub struct Servers {
     sessions: RwLock<HashMap<(Server, String), Arc<dyn Session>>>,
 }
 
+/// A turn owns its tools until completion or cancellation. Dropping the
+/// future must revoke its token even when no answer or error was returned.
+pub(crate) struct Grant<'a> {
+    servers: &'a Servers,
+    server: Server,
+    pub token: String,
+}
+
+impl Drop for Grant<'_> {
+    fn drop(&mut self) {
+        self.servers.close(self.server, &self.token);
+    }
+}
+
 impl Servers {
+    pub(crate) fn grant(
+        &self,
+        server: Server,
+        session: Arc<dyn Session>,
+    ) -> Result<Grant<'_>, String> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| format!("Could not open tools for the turn: {e}"))?;
+        let token = format!("{:032x}", u128::from_be_bytes(bytes));
+        self.open(server, &token, session);
+        Ok(Grant {
+            servers: self,
+            server,
+            token,
+        })
+    }
+
     /// A session's tools, reached at its token from now on.
     pub fn open(&self, server: Server, token: &str, session: Arc<dyn Session>) {
         self.sessions
@@ -265,4 +296,49 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/mcp/thumbnails/{token}", route!(Server::Thumbnails))
         .route("/mcp/script/{token}", route!(Server::Script))
         .route("/mcp/script-turn/{token}", route!(Server::ScriptTurn))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Tools;
+    impl Session for Tools {
+        fn tools(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn call(&self, _: &str, _: Value) -> ToolFuture {
+            Box::pin(async { ToolResult::text("unused", false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_a_turn_revokes_only_its_own_tools() {
+        let servers = Arc::new(Servers::default());
+        let other = servers.grant(Server::Script, Arc::new(Tools)).unwrap();
+        for server in [
+            Server::Ideas,
+            Server::Thumbnails,
+            Server::Script,
+            Server::ScriptTurn,
+        ] {
+            let (sent, received) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn({
+                let servers = Arc::clone(&servers);
+                async move {
+                    let grant = servers.grant(server, Arc::new(Tools)).unwrap();
+                    sent.send(grant.token.clone()).unwrap();
+                    std::future::pending::<()>().await;
+                }
+            });
+            let token = received.await.unwrap();
+            assert!(servers.get(server, &token).is_some());
+            assert!(
+                servers.get(Server::Thumbnails, &token).is_none() || server == Server::Thumbnails
+            );
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert!(servers.get(server, &token).is_none());
+            assert!(servers.get(Server::Script, &other.token).is_some());
+        }
+    }
 }

@@ -749,16 +749,15 @@ pub(crate) async fn revise(
     if asked.own {
         return turn(app, job, dir, &script, asked, &earlier, None).await;
     }
-    let token = crate::ideas::types::hex_token(16);
     let session = Arc::new(turn_tools::Session::new(app, &data, &script));
-    app.mcp.scoped.open(
-        Server::ScriptTurn,
-        &token,
-        Arc::new(turn_tools::Tools(Arc::clone(&session))),
-    );
-    let tools = Some((token.as_str(), session.as_ref()));
-    let done = turn(app, job, dir, &script, asked, &earlier, tools).await;
-    app.mcp.scoped.close(Server::ScriptTurn, &token);
+    let done = {
+        let grant = app.mcp.scoped.grant(
+            Server::ScriptTurn,
+            Arc::new(turn_tools::Tools(Arc::clone(&session))),
+        )?;
+        let tools = Some((grant.token.as_str(), session.as_ref()));
+        turn(app, job, dir, &script, asked, &earlier, tools).await
+    };
     // The notes it pulled are settled on the review as it saves; a turn that failed or starts over lets them go.
     let held: Vec<String> = session
         .unsettled()

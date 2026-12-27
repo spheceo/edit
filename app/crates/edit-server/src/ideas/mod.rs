@@ -91,7 +91,7 @@ pub fn stop(app: &App) {
 
 /// A run a restart cut short: carried on, its ending saved, or marked stopped.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    app.ideas.runs.resumers(app, run::resume_run)
+    app.ideas.runs.resumers(app, crate::team_chat::resume::<cloud::IdeasSpec>)
 }
 
 /// Whether the signed-in person works on ideas: an `ideas.*` capability, or a channel given to them (an admin, or

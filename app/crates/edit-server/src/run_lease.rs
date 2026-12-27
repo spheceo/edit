@@ -172,7 +172,8 @@ impl Runs {
         Some(Reservation {
             runs: self,
             id: id.to_owned(),
-            owner: Some(owner),
+            owner,
+            handed_off: false,
         })
     }
 
@@ -311,21 +312,22 @@ impl Runs {
 pub(crate) struct Reservation<'a> {
     runs: &'a Runs,
     id: String,
-    owner: Option<Arc<Running>>,
+    owner: Arc<Running>,
+    handed_off: bool,
 }
 impl Reservation<'_> {
-    pub(crate) fn hand_off(mut self) {
-        if let Some(owner) = self.owner.take() {
-            if self.runs.restarting.load(Ordering::Acquire) {
-                owner.stop.stop();
-            }
+    pub(crate) fn hand_off(mut self) -> Arc<Running> {
+        if self.runs.restarting.load(Ordering::Acquire) {
+            self.owner.stop.stop();
         }
+        self.handed_off = true;
+        Arc::clone(&self.owner)
     }
 }
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        if let Some(owner) = self.owner.take() {
-            self.runs.forget(&self.id, &owner);
+        if !self.handed_off {
+            self.runs.forget(&self.id, &self.owner);
         }
     }
 }

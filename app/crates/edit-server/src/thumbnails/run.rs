@@ -6,7 +6,7 @@
 //!
 //! Two turns at a time on a Mac; a turn another Mac holds is that Mac's while its lease holds (run_lease.rs), and its
 //! ending is in jobs.json until the cloud has it. Before Edit stops, each turn stops without an ending, its job left
-//! as it was, so the next start carries it on as the same turn (`resume_run`).
+//! as it was, so the next start carries it on as the same turn (`team_chat::resume`).
 
 use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
@@ -32,13 +32,12 @@ use crate::export_capacity::THIS_MACHINE;
 use crate::ideas::frames;
 use crate::ideas::sources::clock;
 use crate::ideas::types::{hex_token, short_id};
-use crate::jobs::Job;
 use crate::lanes;
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
-use crate::run_lease::{Ending, Running};
+use crate::run_lease::Ending;
 pub use crate::team_chat::stale;
 use crate::team_docs::{now, Failure};
-use crate::team_turn::{self, Question, Stop};
+use crate::team_turn::{Question, Stop};
 use crate::{diag, App};
 
 /// Turns at once on one Mac.
@@ -2281,168 +2280,52 @@ pub async fn chat(
     images: Vec<String>,
     version: Option<String>,
 ) -> Result<(), Failure> {
-    let asked = text.trim().to_owned();
-    if asked.is_empty() && images.is_empty() {
-        return Err(Failure::Said("Write what you'd like.".to_owned()));
-    }
-    if asked.chars().count() > 4000 {
-        return Err(Failure::Said(
-            "Keep the message under 4,000 characters.".to_owned(),
-        ));
-    }
+    let asked = crate::team_chat::message(text, !images.is_empty(), "Write what you'd like.")?;
     let said = if asked.is_empty() {
         "Here are pictures for the thumbnail.".to_owned()
     } else {
         asked.clone()
     };
-    let given = images.clone();
-    let (holder, by) = app
-        .thumbnails
+    app.thumbnails
         .docs
         .start_turn(
             app,
-            &app.thumbnails.runs,
             id,
             "",
             [("asked", json!(said)), ("images", json!(images))],
             move |thumb| {
-                prepare_chat(thumb, &given, version.as_deref())?;
-                Ok((asked.clone(), given.clone()))
+                prepare_chat(thumb, &images, version.as_deref())?;
+                Ok((asked.clone(), images.clone()))
             },
         )
-        .await?;
-    tokio::spawn(work(
-        Arc::clone(app),
-        id.to_owned(),
-        holder,
-        by,
-        said,
-        images,
-        false,
-    ));
-    Ok(())
-}
-
-pub(super) async fn resume_run(app: Arc<App>, job: Job) {
-    app.thumbnails
-        .runs
-        .resume(
-            &app,
-            &job,
-            app.thumbnails.docs.save_for(&app, &job.project, None),
-            carry_on(&app, &job),
-        )
-        .await;
-}
-
-/// Carries on a turn a restart cut short, when it's still this Mac's and Edit wasn't away long: whether it did.
-async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
-    let id = job.project.clone();
-    let (Some(asked), Some(images)) = (job.args.string("asked"), job.args.array("images")) else {
-        return Ok(false);
-    };
-    let images: Vec<String> = images
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    let Some((holder, by)) = app
-        .thumbnails
-        .docs
-        .reclaim(app, &app.thumbnails.runs, job)
-        .await?
-    else {
-        return Ok(false);
-    };
-    diag::info!(
-        "thumbnails",
-        "{id}: carrying on the turn the restart cut short"
-    );
-    tokio::spawn(work(
-        Arc::clone(app),
-        id,
-        holder,
-        by,
-        asked.to_owned(),
-        images,
-        true,
-    ));
-    Ok(true)
-}
-
-/// What the turn is doing now, on the page and in the cloud.
-async fn step_to(
-    app: &Arc<App>,
-    id: &str,
-    holder: &str,
-    by: &str,
-    running: &Running,
-    text: &str,
-) -> Result<Thumbnail, String> {
-    *running.step.lock() = text.to_owned();
-    let (holder, text) = (holder.to_owned(), text.to_owned());
-    change(app, id, by, move |thumb| match &mut thumb.run {
-        Some(run) if run.holder == holder => {
-            run.state = "running".to_owned();
-            run.step = Some(text.clone());
-            Ok(true)
-        }
-        _ => Ok(false),
-    })
-    .await
-}
-
-/// A turn, from its queue to its ending. `carried`: carried on after a restart cut it short (Claude is told).
-async fn work(
-    app: Arc<App>,
-    id: String,
-    holder: String,
-    by: String,
-    asked: String,
-    given: Vec<String>,
-    carried: bool,
-) {
-    let Some(running) = app.thumbnails.runs.get(&id) else {
-        return;
-    };
-    let renewing =
-        app.thumbnails
-            .docs
-            .renew(&app, &app.thumbnails.runs, &id, &holder, &by, &running);
-    let folder = app
-        .store
-        .cache_dir()
-        .join("thumbnails")
-        .join(format!("run-{id}-{}", now()));
-    let ending = turn(
-        &app, &id, &holder, &by, &running, &asked, &given, carried, &folder,
-    )
-    .await
-    .unwrap_or_else(|error| running.failure("thumbnails", &id, error));
-    drop(renewing);
-    let _ = std::fs::remove_dir_all(&folder);
-    let named = Arc::new(Mutex::new(None));
-    if !app
-        .thumbnails
-        .runs
-        .finish(
-            &app,
-            &id,
-            &running,
-            &ending,
-            app.thumbnails
-                .docs
-                .save_for(&app, &id, Some(Arc::clone(&named))),
-        )
         .await
-    {
-        return;
+}
+
+impl crate::team_chat::Workspace for cloud::ThumbnailsSpec {
+    const SERVER: Server = Server::Thumbnails;
+    fn local(
+        app: &App,
+    ) -> (
+        &Arc<crate::team_docs::TeamDocs<Self>>,
+        &crate::run_lease::Runs,
+        &tokio::sync::Semaphore,
+    ) {
+        let space = &app.thumbnails;
+        (&space.docs, &space.runs, &space.slots)
     }
-    // The person hears how it went, unless they stopped it.
-    if ending.state != "stopped" {
+    type Input = (String, Vec<String>);
+    fn request(args: &serde_json::Map<String, Value>) -> Option<Self::Input> {
+        let images = args
+            .array("images")?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        Some((args.owned_string("asked")?, images))
+    }
+
+    fn notify(app: &App, id: &str, _what: &str, ending: &Ending, named: Option<String>) {
         let name = named
-            .lock()
-            .clone()
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "Thumbnail".to_owned());
         let asks = (ending.state == "done")
@@ -2462,100 +2345,69 @@ async fn work(
             title: title.to_owned(),
             body: format!(
                 "{name}: {}",
-                asks.unwrap_or_else(|| crate::ideas::run::notice_line(&ending.text))
+                asks.unwrap_or_else(|| crate::window::notices::line(&ending.text))
             ),
             path: format!("/thumbnails/{id}"),
         });
     }
-}
-
-/// The turn: its slot, the thumbnail read, Claude asked.
-#[allow(clippy::too_many_arguments)]
-async fn turn(
-    app: &Arc<App>,
-    id: &str,
-    holder: &str,
-    by: &str,
-    running: &Running,
-    asked: &str,
-    given: &[String],
-    carried: bool,
-    folder: &Path,
-) -> Result<Ending, String> {
-    let slots = Arc::clone(&app.thumbnails.slots);
-    let _slot = tokio::select! {
-        slot = slots.acquire_owned() => slot.map_err(|_| "Edit is stopping.".to_owned())?,
-        () = running.stop.wait() => return Ok(Ending::stopped()),
-    };
-    if running.stop.stopped() {
-        return Ok(Ending::stopped());
-    }
-    let thumb = step_to(app, id, holder, by, running, "Claude is working").await?;
-    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-    let channel = thumb.channel.clone().filter(|one| !one.is_empty());
-    if channel.is_some() {
-        lanes::refresh(app).await;
-    }
-    let working = Arc::new(Working {
-        id: id.to_owned(),
-        by: by.to_owned(),
-        folder: folder.to_path_buf(),
-        stop: running.stop.clone(),
-        changed: AtomicBool::new(false),
-        made: AtomicUsize::new(0),
-        asked: asked.to_owned(),
-        channel: channel.clone(),
-        place: lanes::Place::of(channel.as_deref(), "thumbnails", &hex_token(8)),
-        videos: tokio::sync::Mutex::new(HashMap::new()),
-    });
-    let token = hex_token(16);
-    let ask = prompt(app, &working, &thumb, asked, given, carried).await;
-    let question = Question {
-        model: crate::agent::models::OPUS.id.to_owned(),
-        system: system(app, channel.as_deref()),
-        prompt: ask,
-        tools: format!("http://127.0.0.1:{}/mcp/thumbnails/{token}", app.port()),
-        read: Some(folder.to_path_buf()),
-        max_turns: 60,
-        effort: Some("medium".to_owned()),
-        time: Duration::from_secs(25 * 60),
-        label: format!("Thumbnail {id}"),
-    };
-    app.mcp.scoped.open(
-        Server::Thumbnails,
-        &token,
-        Arc::new(Tools {
+    async fn turn(
+        cx: &crate::team_chat::Context<'_, Self>,
+        (asked, given): Self::Input,
+    ) -> Result<Ending, String> {
+        let app = cx.app;
+        let id = cx.id;
+        let running = cx.running;
+        let folder = &cx.folder;
+        let by = cx.by;
+        let thumb = cx.step("Claude is working").await?;
+        let channel = thumb.channel.clone().filter(|one| !one.is_empty());
+        if channel.is_some() {
+            lanes::refresh(app).await;
+        }
+        let working = Arc::new(Working {
+            id: id.to_owned(),
+            by: by.to_owned(),
+            folder: folder.to_path_buf(),
+            stop: running.stop.clone(),
+            changed: AtomicBool::new(false),
+            made: AtomicUsize::new(0),
+            asked: asked.to_owned(),
+            channel: channel.clone(),
+            place: lanes::Place::of(channel.as_deref(), "thumbnails", &hex_token(8)),
+            videos: tokio::sync::Mutex::new(HashMap::new()),
+        });
+        let ask = prompt(app, &working, &thumb, &asked, &given, cx.carried).await;
+        let session = Arc::new(Tools {
             app: Arc::downgrade(app),
             working: Arc::clone(&working),
-        }),
-    );
-    let answered = team_turn::ask_patiently(app, &question, &running.live, &running.stop).await;
-    app.mcp.scoped.close(Server::Thumbnails, &token);
-    let answer = answered?;
-    let text = answer
-        .text
-        .unwrap_or_else(|| running.live.lock().text.clone());
-    // Every picture its tools name is in this run's folder: nothing else goes up with the answer.
-    let roots = [folder.to_path_buf()];
-    let said = app
-        .thumbnails
-        .docs
-        .place_pictures(app, id, text.trim(), &roots)
-        .await;
-    let changed = working.changed.load(Ordering::Acquire);
-    let text = if !said.is_empty() {
-        said
-    } else if changed {
-        "Done.".to_owned()
-    } else {
-        "Nothing changed.".to_owned()
-    };
-    Ok(Ending {
-        changed,
-        ..Ending::done(text)
-    })
+        });
+        let said = cx
+            .ask(session, |tools| Question {
+                model: crate::agent::models::OPUS.id.to_owned(),
+                system: system(app, channel.as_deref()),
+                prompt: ask,
+                tools,
+                read: Some(folder.to_path_buf()),
+                max_turns: 60,
+                effort: Some("medium".to_owned()),
+                time: Duration::from_secs(25 * 60),
+                label: format!("Thumbnail {id}"),
+            })
+            .await?;
+        let changed = working.changed.load(Ordering::Acquire);
+        let text = if !said.is_empty() {
+            said
+        } else if changed {
+            "Done.".to_owned()
+        } else {
+            "Nothing changed.".to_owned()
+        };
+        Ok(Ending {
+            changed,
+            ..Ending::done(text)
+        })
+    }
 }
-
 /// How a thumbnail turn works and what its tools do; how a channel's thumbnails look is its Thumbnails lane alone.
 pub fn system(app: &App, channel: Option<&str>) -> String {
     format!(

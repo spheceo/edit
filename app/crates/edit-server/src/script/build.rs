@@ -971,19 +971,18 @@ async fn ask(app: &Arc<App>, job: &Job, draft: &Draft, mut turn: Turn) -> Result
     if draft.state.lock().phase == Phase::Outline {
         effort = outline_effort(&effort).to_owned();
     }
-    let token = crate::ideas::types::hex_token(16);
-    app.mcp
+    let tools = app
+        .mcp
         .scoped
-        .open(Server::Script, &token, Arc::new(draft.clone()));
+        .grant(Server::Script, Arc::new(draft.clone()))
+        .map_err(Trouble::new)?;
     crate::ask_claude::OPUS.clone_into(&mut turn.model);
     turn.effort = effort;
-    turn.tools = Some((Server::Script, token.clone()));
+    turn.tools = Some((Server::Script, tools.token.clone()));
     let before = draft.state.lock().calls;
     let state = Arc::clone(&draft.state);
     turn.touched = Some(Arc::new(move || state.lock().calls > before));
-    let answered = asking::ask(app, job, &turn).await;
-    app.mcp.scoped.close(Server::Script, &token);
-    answered
+    asking::ask(app, job, &turn).await
 }
 
 /// A turn that should end on `finish`, asked once more in its own session when it ended without it: its last answer,

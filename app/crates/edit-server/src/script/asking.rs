@@ -76,7 +76,7 @@ pub struct Trouble {
 }
 
 impl Trouble {
-    fn new(said: impl Into<String>) -> Self {
+    pub(super) fn new(said: impl Into<String>) -> Self {
         Self {
             said: said.into(),
             again: false,

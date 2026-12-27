@@ -1788,6 +1788,103 @@ async fn claude_makes_a_thumbnail_with_openart_through_the_relay_and_lays_it_out
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_turn_cannot_revive_a_newer_finished_turn_on_the_same_machine() {
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let app = &edit.app;
+    let ideas = &app.ideas;
+    let thumbs = &app.thumbnails;
+    let hold = |slots: &Arc<tokio::sync::Semaphore>| {
+        Arc::clone(slots).acquire_many_owned(slots.available_permits().try_into().unwrap())
+    };
+    let idea_slot = hold(&ideas.slots).await.unwrap();
+    let thumb_slot = hold(&thumbs.slots).await.unwrap();
+
+    let idea = edit
+        .post(
+            "/api/ideas",
+            json!({"links":"https://youtu.be/abcdefghijk"}),
+        )
+        .await;
+    let idea_id = idea["ideas"][0]["id"].as_str().unwrap();
+    let thumb = edit.post("/api/thumbnails", json!({"title":"Late"})).await;
+    let thumb_id = thumb["id"].as_str().unwrap();
+    edit.post(
+        &format!("/api/thumbnails/{thumb_id}/chat"),
+        json!({"text":"first"}),
+    )
+    .await;
+    for (runs, id) in [(&ideas.runs, idea_id), (&thumbs.runs, thumb_id)] {
+        assert!(runs.is_running(id));
+    }
+    // Another turn already finished while the old worker was waiting for a slot.
+    // Use the real document mutation and relay paths so the page reads that copy.
+    let replace = |run: &mut edit_server::ideas::types::Run| {
+        run.started_at += 1000;
+        run.state = "done".into();
+        run.ended_at = Some(run.started_at + 1);
+        run.step = None;
+        Ok(true)
+    };
+    ideas
+        .docs
+        .change(
+            idea_id,
+            "Test",
+            Arc::new(move |idea| replace(idea.run.as_mut().unwrap())),
+            Some(5000),
+        )
+        .await
+        .unwrap();
+    thumbs
+        .docs
+        .change(
+            thumb_id,
+            "Test",
+            Arc::new(move |thumb| replace(thumb.run.as_mut().unwrap())),
+            Some(5000),
+        )
+        .await
+        .unwrap();
+    drop((idea_slot, thumb_slot));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ideas.runs.is_running(idea_id) || thumbs.runs.is_running(thumb_id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both stale turns must release their slots");
+    for run in [
+        ideas
+            .docs
+            .get(idea_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .run
+            .unwrap(),
+        thumbs
+            .docs
+            .get(thumb_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .run
+            .unwrap(),
+    ] {
+        assert_eq!(run.state, "done");
+        assert_eq!(run.step, None);
+    }
+    assert!(
+        edit.log().is_empty(),
+        "a stale turn must never reach Claude"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turns_mcp_server_is_its_own_and_ends_with_it() {
     let home = Home::new();
     let (relay, _world) = mock().await;

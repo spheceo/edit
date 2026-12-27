@@ -9,56 +9,335 @@
 //! forgotten, so the page never shows the run "running" for good.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
-use crate::jobs::{Settled, State};
+use crate::jobs::{self, Job, Resume, Resumer, Resumers, Settled, State};
+use crate::team_docs::now;
+use crate::team_turn::{Live, Stop};
 use crate::{diag, App};
 
-// Reserve the local turn before the first cloud await. A competing start or
-// restart must not overwrite its stop handle, even on the same computer.
-pub(crate) struct Reservation<'a, T> {
-    runs: &'a Mutex<HashMap<String, Arc<T>>>,
-    id: String,
-    owner: Option<Arc<T>>,
+/// A run on this Mac: its live turn (what Claude has said, its tools) and how to stop it.
+pub struct Running {
+    pub live: Arc<Mutex<Live>>,
+    pub stop: Stop,
+    pub step: Mutex<String>,
+    pub started_at: i64,
+    /// Its ending is being saved.
+    ending: AtomicBool,
+    /// Stopped by the person (its ending is theirs), not by a restart.
+    stopped: AtomicBool,
 }
-impl<'a, T> Reservation<'a, T> {
-    pub(crate) fn take(
-        runs: &'a Mutex<HashMap<String, Arc<T>>>,
-        id: &str,
-        owner: &Arc<T>,
-    ) -> Option<Self> {
-        let mut active = runs.lock();
-        if active.contains_key(id) {
-            return None;
+
+impl Running {
+    pub fn new(started_at: i64) -> Self {
+        Self {
+            live: Arc::new(Mutex::new(Live::new())),
+            stop: Stop::default(),
+            step: Mutex::new("Waiting for a turn".to_owned()),
+            started_at,
+            ending: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         }
-        active.insert(id.to_owned(), Arc::clone(owner));
-        Some(Self {
-            runs,
-            id: id.to_owned(),
-            owner: Some(Arc::clone(owner)),
-        })
-    }
-    pub(crate) fn hand_off(mut self) {
-        self.owner = None;
     }
 }
-impl<T> Drop for Reservation<'_, T> {
-    fn drop(&mut self) {
-        if let Some(owner) = self.owner.take() {
-            let mut active = self.runs.lock();
-            if active
-                .get(&self.id)
-                .is_some_and(|current| Arc::ptr_eq(current, &owner))
-            {
-                active.remove(&self.id);
+
+/// How a run ended, said in one line for the page.
+pub(crate) struct Ending {
+    pub changed: bool,
+    pub state: &'static str,
+    pub error: Option<String>,
+    pub text: String,
+}
+
+impl Ending {
+    pub fn done(text: impl Into<String>) -> Self {
+        Self {
+            changed: false,
+            state: "done",
+            error: None,
+            text: text.into(),
+        }
+    }
+
+    pub fn failed(error: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            changed: false,
+            state: "failed",
+            error: Some(error.into()),
+            text: text.into(),
+        }
+    }
+
+    pub fn stopped() -> Self {
+        Self {
+            changed: false,
+            state: "stopped",
+            error: None,
+            text: "Stopped.".to_owned(),
+        }
+    }
+}
+
+impl Running {
+    pub(crate) fn failure(&self, area: &str, id: &str, error: String) -> Ending {
+        if self.stop.stopped() {
+            Ending {
+                error: Some("Stopped.".to_owned()),
+                ..Ending::stopped()
+            }
+        } else {
+            diag::warn(area, &format!("{id}: turn failed: {error}"));
+            Ending::failed(&error, &error)
+        }
+    }
+}
+
+/// The local owner of each conversation stays registered until the first save
+/// finishes. A restart leaves its job resumable. A person pressing Stop ends it.
+pub struct Runs {
+    kind: &'static str,
+    area: &'static str,
+    active: Mutex<HashMap<String, Arc<Running>>>,
+    restarting: AtomicBool,
+    finished: tokio::sync::watch::Sender<()>,
+}
+
+impl Runs {
+    pub(crate) fn new(kind: &'static str, area: &'static str) -> Self {
+        Self {
+            kind,
+            area,
+            active: Mutex::default(),
+            restarting: AtomicBool::new(false),
+            finished: tokio::sync::watch::Sender::new(()),
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<Running>> {
+        self.active.lock().get(id).cloned()
+    }
+
+    pub fn is_running(&self, id: &str) -> bool {
+        self.active.lock().contains_key(id)
+    }
+
+    pub fn live_of(&self, id: &str) -> Option<Value> {
+        let running = self.get(id)?;
+        let live = running.live.lock();
+        let step = if running.ending.load(Ordering::Acquire) {
+            "Saving how it ended".to_owned()
+        } else {
+            running.step.lock().clone()
+        };
+        Some(json!({ "said": live.text, "tools": live.tools(), "step": step }))
+    }
+
+    pub fn stop(&self, id: &str) -> bool {
+        let Some(running) = self.get(id) else {
+            return false;
+        };
+        running.stopped.store(true, Ordering::Release);
+        running.stop.stop();
+        true
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.restarting.store(true, Ordering::Release);
+        for running in self.active.lock().values() {
+            if !running.ending.load(Ordering::Acquire) {
+                running.stop.stop();
             }
         }
     }
+
+    pub(crate) fn reserve(&self, id: &str, started_at: i64) -> Option<Reservation<'_>> {
+        let mut active = self.active.lock();
+        if active.contains_key(id) {
+            return None;
+        }
+        let owner = Arc::new(Running::new(started_at));
+        active.insert(id.to_owned(), Arc::clone(&owner));
+        Some(Reservation {
+            runs: self,
+            id: id.to_owned(),
+            owner: Some(owner),
+        })
+    }
+
+    fn forget(&self, id: &str, owner: &Arc<Running>) {
+        let mut active = self.active.lock();
+        if active
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, owner))
+        {
+            active.remove(id);
+            self.finished.send_replace(());
+        }
+    }
+
+    /// Wait for a local turn, including its first attempt to save, without polling.
+    pub(crate) async fn finished(&self, id: &str) {
+        let mut changed = self.finished.subscribe();
+        while self.is_running(id) && changed.changed().await.is_ok() {}
+    }
+
+    pub(crate) fn key(&self, id: &str) -> String {
+        jobs::key_of(self.kind, id, "")
+    }
+
+    /// Keep the original holder, author and operation, even if someone else
+    /// has signed in by the time Edit resumes the job.
+    fn record(job: &Job, ending: &Ending) -> Value {
+        let mut note = json!({
+            "state": ending.state, "text": ending.text, "endedAt": now(),
+            "holder": job.args.get("holder"), "by": job.args.get("by"),
+            "startedAt": job.args.get("startedAt"),
+        });
+        if let Some(what) = job.args.get("what") {
+            note["what"] = what.clone();
+        }
+        if let Some(error) = &ending.error {
+            note["error"] = json!(error);
+        }
+        note
+    }
+
+    /// Record the result before contacting the cloud, with the same job used for retries.
+    pub(crate) async fn finish(
+        &self,
+        app: &Arc<App>,
+        id: &str,
+        running: &Arc<Running>,
+        ending: &Ending,
+        save: Save,
+    ) -> bool {
+        if self.restarting.load(Ordering::Acquire)
+            && running.stop.stopped()
+            && !running.stopped.load(Ordering::Acquire)
+            && ending.state == "stopped"
+        {
+            self.forget(id, running);
+            diag::info(
+                self.area,
+                &format!("{id}: Edit is stopping. The turn will resume."),
+            );
+            return false;
+        }
+        let key = self.key(id);
+        let Some(job) = app.jobs.get(&key).filter(|job| {
+            job.args.get("startedAt").and_then(Value::as_i64) == Some(running.started_at)
+                && job.args.get("ending").is_none()
+        }) else {
+            self.forget(id, running);
+            return false;
+        };
+        let mut note = Self::record(&job, ending);
+        {
+            let live = running.live.lock();
+            note["workedMs"] = json!(now() - live.started_at);
+            let tools = live.tools();
+            if !tools.is_empty() {
+                note["tools"] = json!(tools);
+            }
+        }
+        ended(app, &key, note);
+        running.ending.store(true, Ordering::Release);
+        land(app, &key, save, self.area, 1).await;
+        self.forget(id, running);
+        true
+    }
+
+    pub(crate) fn resumers<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        app: &Arc<App>,
+        resume: fn(Arc<App>, Job) -> F,
+    ) -> Resumers {
+        let weak = Arc::downgrade(app);
+        let resumer: Resumer = Arc::new(move |job| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let app = weak
+                    .upgrade()
+                    .ok_or_else(|| Resume::Gone("Edit is stopping".to_owned()))?;
+                resume(app, job).await;
+                Ok(())
+            })
+        });
+        HashMap::from([(self.kind.to_owned(), resumer)])
+    }
+
+    /// Replay a recorded ending without rerunning the agent. Otherwise the
+    /// workspace checks the original request, permissions and lease before resuming.
+    pub(crate) async fn resume(
+        &self,
+        app: &Arc<App>,
+        job: &Job,
+        save: Save,
+        carry_on: impl Future<Output = Result<bool, String>>,
+    ) {
+        let id = &job.project;
+        let current = || !self.is_running(id) && same_job(app, job);
+        if !current() {
+            return;
+        }
+        if job.args.get("ending").is_none() {
+            let carried = carry_on.await.unwrap_or_else(|error| {
+                diag::warn(self.area, &format!("{id}: resuming after restart: {error}"));
+                false
+            });
+            if carried || !current() {
+                return;
+            }
+            let text = "Edit restarted before Claude finished. Ask again.";
+            let mut note = Self::record(
+                job,
+                &Ending {
+                    text: text.into(),
+                    error: Some(text.into()),
+                    ..Ending::stopped()
+                },
+            );
+            note["interrupted"] = json!(true);
+            ended(app, &job.key, note);
+        }
+        tokio::spawn(land(app, &job.key, save, self.area, 1));
+    }
+}
+
+// Reserve before the first cloud await. Dropping a cancelled start releases only its own slot.
+pub(crate) struct Reservation<'a> {
+    runs: &'a Runs,
+    id: String,
+    owner: Option<Arc<Running>>,
+}
+impl Reservation<'_> {
+    pub(crate) fn hand_off(mut self) {
+        if let Some(owner) = self.owner.take() {
+            if self.runs.restarting.load(Ordering::Acquire) {
+                owner.stop.stop();
+            }
+        }
+    }
+}
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            self.runs.forget(&self.id, &owner);
+        }
+    }
+}
+
+fn same_job(app: &App, job: &Job) -> bool {
+    app.jobs
+        .get(&job.key)
+        .is_some_and(|current| current.started_ms == job.started_ms && current.args == job.args)
 }
 
 pub(crate) fn can_resume(app: &App, job: &crate::jobs::Job, holder: &str, started_at: i64) -> bool {
@@ -66,10 +345,7 @@ pub(crate) fn can_resume(app: &App, job: &crate::jobs::Job, holder: &str, starte
         && !holder.is_empty()
         && started_at > 0
         && !app.jobs.person_cancelled(&job.key)
-        && app
-            .jobs
-            .get(&job.key)
-            .is_some_and(|current| current.started_ms == job.started_ms && current.args == job.args)
+        && same_job(app, job)
 }
 
 /// Renewed this often; lapsed after `ms` without; an ending tried `tries` times, `retry_ms` apart (tests shorten).
@@ -205,11 +481,7 @@ pub fn land(
         let outcome = save(ending).await;
         // Another turn can have claimed the same document while this save
         // was awaiting the cloud. Never end or reschedule that newer job.
-        if app
-            .jobs
-            .get(&key)
-            .is_none_or(|now| now.started_ms != job.started_ms || now.args != job.args)
-        {
+        if !same_job(&app, &job) {
             return true;
         }
         match outcome {
@@ -273,14 +545,42 @@ mod tests {
 
     #[test]
     fn a_pending_start_blocks_another_and_releases_on_cancellation() {
-        let runs = Mutex::new(HashMap::new());
-        let owner = Arc::new(1);
-        let first = Reservation::take(&runs, "a", &owner).unwrap();
-        assert!(Reservation::take(&runs, "a", &Arc::new(2)).is_none());
+        let runs = Runs::new("doc", "docs");
+        let first = runs.reserve("a", 1).unwrap();
+        assert!(runs.reserve("a", 2).is_none());
         drop(first);
-        let second = Reservation::take(&runs, "a", &owner).unwrap();
+        runs.reserve("a", 3).unwrap().hand_off();
+        assert_eq!(runs.get("a").unwrap().started_at, 3);
+    }
+
+    #[tokio::test]
+    async fn following_a_turn_waits_for_its_own_slot_to_be_released() {
+        let runs = Runs::new("doc", "docs");
+        let first = runs.reserve("a", 1).unwrap();
+        let second = runs.reserve("b", 2).unwrap();
+        let wait = runs.finished("b");
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        drop(first);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        drop(second);
+        assert!(futures_util::poll!(&mut wait).is_ready());
+    }
+
+    #[test]
+    fn a_restart_and_a_stop_have_distinct_owners() {
+        let runs = Runs::new("doc", "docs");
+        runs.reserve("a", 1).unwrap().hand_off();
+        let second = runs.reserve("b", 2).unwrap();
+        assert!(runs.stop("a"));
+        assert!(!runs.stop("missing"));
+        runs.shutdown();
         second.hand_off();
-        assert!(Arc::ptr_eq(runs.lock().get("a").unwrap(), &owner));
+        for id in ["a", "b"] {
+            let running = runs.get(id).unwrap();
+            assert!(running.stop.stopped());
+            assert_eq!(running.stopped.load(Ordering::Acquire), id == "a");
+        }
     }
 
     #[tokio::test]

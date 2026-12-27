@@ -383,7 +383,7 @@ async fn page(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<
     let mut shown = serde_json::to_value(&thumb).map_err(|error| gateway(error.to_string()))?;
     // Going on a Mac that stopped renewing its lease: stopped, not "running" for good.
     if let Some(turn) = &thumb.run {
-        let live = run::live_of(&app, &thumb.id);
+        let live = app.thumbnails.runs.live_of(&thumb.id);
         let mut run_value = match &live {
             Some(_) => serde_json::to_value(turn),
             None => serde_json::to_value(run::stale(turn)),
@@ -432,7 +432,7 @@ async fn patch(
 
 async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
     guard(&app)?;
-    run::stop(&app, &id);
+    app.thumbnails.runs.stop(&id);
     app.thumbnails
         .docs
         .remove(&id, &by(&app))
@@ -592,7 +592,7 @@ async fn share(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult
 
 async fn stop(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
     guard(&app)?;
-    Ok(Json(json!({ "stopped": run::stop(&app, &id) })).into_response())
+    Ok(Json(json!({ "stopped": app.thumbnails.runs.stop(&id) })).into_response())
 }
 
 /// A picture's name as the images list shows it: without its extension or odd marks.

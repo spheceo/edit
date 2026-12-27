@@ -31,9 +31,9 @@ use crate::agent::pictures::{inline_pictures, picture_file};
 use crate::jobs::{self, Job};
 use crate::lanes::{self, Teaching};
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
-use crate::run_lease;
+use crate::run_lease::{self, Ending, Running};
 use crate::team_docs::{now, Failure};
-use crate::team_turn::{self, Live, Question, Stop};
+use crate::team_turn::{self, Question, Stop};
 use crate::{diag, App};
 
 /// Runs at once on one Mac.
@@ -48,60 +48,9 @@ const ATTACHED_MOST: usize = 8;
 /// for it (another Mac's run said as a refusal), then goes on from the copy here, the cloud out of reach.
 const LEASE_SETTLE_MS: u64 = 15_000;
 
-/// A run on this Mac: its live turn (what Claude has said, its tools) and how to stop it.
-pub struct Running {
-    pub live: Arc<Mutex<Live>>,
-    pub stop: Stop,
-    pub step: Mutex<String>,
-    pub started_at: i64,
-    /// Its ending is being saved.
-    pub ending: AtomicBool,
-    /// Stopped by the person (its ending is theirs), not by a restart.
-    pub stopped: AtomicBool,
-}
-
-impl Running {
-    fn new(started_at: i64) -> Self {
-        Self {
-            live: Arc::new(Mutex::new(Live::new())),
-            stop: Stop::default(),
-            step: Mutex::new("Waiting for a turn".to_owned()),
-            started_at,
-            ending: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
-        }
-    }
-}
-
 /// This Mac, as teammates see it.
 pub fn holder(app: &App) -> String {
     app.machine.clone()
-}
-
-/// What a run on this Mac is doing now, for the page: `{said, tools, step}`.
-pub fn live_of(app: &App, id: &str) -> Option<Value> {
-    let running = app.ideas.runs.lock().get(id).cloned()?;
-    let live = running.live.lock();
-    let step = if running.ending.load(Ordering::Acquire) {
-        "Saving how it ended".to_owned()
-    } else {
-        running.step.lock().clone()
-    };
-    Some(json!({ "said": live.text, "tools": live.tools(), "step": step }))
-}
-
-pub fn is_running(app: &App, id: &str) -> bool {
-    app.ideas.runs.lock().contains_key(id)
-}
-
-/// Stops this Mac's run on an idea.
-pub fn stop(app: &App, id: &str) -> bool {
-    let Some(running) = app.ideas.runs.lock().get(id).cloned() else {
-        return false;
-    };
-    running.stopped.store(true, Ordering::Release);
-    running.stop.stop();
-    true
 }
 
 /// A channel's idea is written only from what the channel was taught, none of the house's craft.
@@ -1564,39 +1513,6 @@ fn competitors_of(app: &App, channel: &str) -> String {
 
 // ----------------------------------------------------------------------------------------------------------- runs
 
-/// How a run ended, said in one line for the page.
-struct Ending {
-    state: &'static str,
-    error: Option<String>,
-    text: String,
-}
-
-impl Ending {
-    fn done(text: impl Into<String>) -> Self {
-        Self {
-            state: "done",
-            error: None,
-            text: text.into(),
-        }
-    }
-
-    fn failed(error: impl Into<String>, text: impl Into<String>) -> Self {
-        Self {
-            state: "failed",
-            error: Some(error.into()),
-            text: text.into(),
-        }
-    }
-
-    fn stopped() -> Self {
-        Self {
-            state: "stopped",
-            error: None,
-            text: "Stopped.".to_owned(),
-        }
-    }
-}
-
 /// What a repackaging was asked to do.
 #[derive(Clone, Copy, Default)]
 pub struct Options {
@@ -1635,7 +1551,7 @@ fn push_turn(idea: &mut Idea, turn: Turn) {
 /// Repackages an idea: its sources read, the board asked whether it already has the video (unless the person asked
 /// to improve the card, or it's the reviewers' changes), then Claude writes. Answers once it's queued.
 pub async fn repackage(app: &Arc<App>, id: &str, options: Options) -> Result<(), Failure> {
-    if is_running(app, id) {
+    if app.ideas.runs.is_running(id) {
         return Err(Failure::Said(
             "Claude is already working on this idea.".to_owned(),
         ));
@@ -1704,7 +1620,7 @@ pub async fn chat(app: &Arc<App>, id: &str, text: &str, images: Vec<Image>) -> R
             "Keep the message under 4,000 characters.".to_owned(),
         ));
     }
-    if is_running(app, id) {
+    if app.ideas.runs.is_running(id) {
         return Err(Failure::Said(
             "Claude is already working on this idea: wait for it, or stop it.".to_owned(),
         ));
@@ -1749,11 +1665,6 @@ pub async fn chat(app: &Arc<App>, id: &str, text: &str, images: Vec<Image>) -> R
     Ok(())
 }
 
-/// A run's job in jobs.json: its lease while it runs, then its ending until the cloud has it.
-fn job_of(id: &str) -> String {
-    jobs::key_of("idea", id, "")
-}
-
 /// Where a saved ending leaves the idea's title, and whether it has titles now (for the notice).
 type Named = Arc<Mutex<Option<(String, bool)>>>;
 
@@ -1786,11 +1697,21 @@ async fn begin(
     also: impl Fn(&mut Idea) + Send + Sync + 'static,
 ) -> Result<(), Failure> {
     let started_at = now();
-    let running = Arc::new(Running::new(started_at));
-    let reserved = run_lease::Reservation::take(&app.ideas.runs, id, &running)
+    let reserved = app
+        .ideas
+        .runs
+        .reserve(id, started_at)
         .ok_or_else(|| Failure::Said("Claude is already working on this idea.".to_owned()))?;
     // The last run's ending first, if it hasn't landed: the new run would take its place.
-    if !run_lease::land(app, &job_of(id), save_for(app, id, None), "ideas", 1).await {
+    if !run_lease::land(
+        app,
+        &app.ideas.runs.key(id),
+        save_for(app, id, None),
+        "ideas",
+        1,
+    )
+    .await
+    {
         return Err(Failure::Said(
             "The last run is still saving. Try again once it finishes.".to_owned(),
         ));
@@ -1842,10 +1763,6 @@ async fn begin(
     args.insert("asked".to_owned(), asked);
     app.jobs.begin("idea", id, args, "", Some("queued"));
     reserved.hand_off();
-    // Asked as Edit stops: left for the next start to carry on.
-    if app.ideas.restarting.load(Ordering::Acquire) {
-        running.stop.stop();
-    }
     Ok(())
 }
 
@@ -1861,7 +1778,7 @@ fn renew_lease(
     let (id, holder, by) = (id.to_owned(), holder.to_owned(), by.to_owned());
     run_lease::renewing(
         app,
-        &job_of(&id),
+        &app.ideas.runs.key(&id),
         Arc::new(move || {
             let weak = weak.clone();
             let (id, holder, by) = (id.clone(), holder.clone(), by.clone());
@@ -1885,7 +1802,6 @@ fn renew_lease(
                 let ours = app
                     .ideas
                     .runs
-                    .lock()
                     .get(&id)
                     .is_some_and(|running| running.started_at == started_at);
                 if let Some(run) = &now_idea.run {
@@ -1899,7 +1815,7 @@ fn renew_lease(
                             now(),
                         )
                     {
-                        stop(&app, &id);
+                        app.ideas.runs.stop(&id);
                     }
                 }
                 Ok(())
@@ -2029,51 +1945,16 @@ async fn save_ending(
     }
 }
 
-/// A run a restart cut short (the `idea` resumer). One whose ending was noted before it: that ending saved, never
-/// run again. One cut short before it ended, with Edit back soon (within jobs::TURN_RESUME_MS, as agent turns):
-/// carried on as the same run, Claude told that what it saved is there. Away longer, from a build that didn't keep
-/// what was asked, or no longer this Mac's run: marked stopped, until the cloud has it.
-pub async fn resume_run(app: &Arc<App>, job: Job) {
-    let id = job.project.clone();
-    if is_running(app, &id) {
-        return;
-    }
-    if job.args.get("ending").is_none() {
-        let carried = carry_on(app, &job).await.unwrap_or_else(|error| {
-            diag::warn(
-                "ideas",
-                &format!("{id}: carrying on the run the restart cut short: {error}"),
-            );
-            false
-        });
-        if carried
-            || is_running(app, &id)
-            || app
-                .jobs
-                .get(&job.key)
-                .is_none_or(|now| now.started_ms != job.started_ms || now.args != job.args)
-        {
-            return;
-        }
-        let text = "Edit restarted before Claude finished. Ask again.";
-        let arg = |field: &str| job.args.get(field).cloned().unwrap_or(Value::Null);
-        run_lease::ended(
-            app,
-            &job.key,
-            json!({
-                "what": arg("what"), "state": "stopped", "error": text, "text": text,
-                "holder": arg("holder"), "by": arg("by"), "startedAt": arg("startedAt"),
-                "endedAt": now(), "interrupted": true,
-            }),
-        );
-    }
-    tokio::spawn(run_lease::land(
-        app,
-        &job.key,
-        save_for(app, &id, None),
-        "ideas",
-        1,
-    ));
+pub(super) async fn resume_run(app: Arc<App>, job: Job) {
+    app.ideas
+        .runs
+        .resume(
+            &app,
+            &job,
+            save_for(&app, &job.project, None),
+            carry_on(&app, &job),
+        )
+        .await;
 }
 
 /// Carries on a run a restart cut short, when it's still this Mac's and Edit wasn't away long: whether it did.
@@ -2101,8 +1982,7 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
     if !run_lease::can_resume(app, job, &holder, started_at) {
         return Ok(false);
     }
-    let running = Arc::new(Running::new(started_at));
-    let Some(reserved) = run_lease::Reservation::take(&app.ideas.runs, &id, &running) else {
+    let Some(reserved) = app.ideas.runs.reserve(&id, started_at) else {
         return Ok(false);
     };
     // The lease renewed as it's taken back, so the page shows it going, and another Mac never takes it meanwhile.
@@ -2144,9 +2024,6 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
         return Ok(false);
     }
     reserved.hand_off();
-    if app.ideas.restarting.load(Ordering::Acquire) {
-        running.stop.stop();
-    }
     diag::info(
         "ideas",
         &format!("{id}: carrying on the {what} the restart cut short"),
@@ -2176,7 +2053,7 @@ async fn work(
     asked: Option<String>,
     carried: bool,
 ) {
-    let Some(running) = app.ideas.runs.lock().get(&id).cloned() else {
+    let Some(running) = app.ideas.runs.get(&id) else {
         return;
     };
     let renewing = renew_lease(&app, &id, &holder, &by, running.started_at);
@@ -2188,78 +2065,28 @@ async fn work(
         by: &by,
         running: &running,
     };
-    let ending = match turn(&cx, what, options, asked.as_deref(), carried, &folder).await {
-        Ok(ending) => ending,
-        Err(message) => {
-            let stopped = running.stop.stopped();
-            if !stopped {
-                diag::warn("ideas", &format!("{id}: {what} failed: {message}"));
-            }
-            let message = if stopped {
-                "Stopped.".to_owned()
-            } else {
-                message
-            };
-            Ending {
-                state: if stopped { "stopped" } else { "failed" },
-                error: Some(message.clone()),
-                text: message,
-            }
-        }
-    };
+    let ending = turn(&cx, what, options, asked.as_deref(), carried, &folder)
+        .await
+        .unwrap_or_else(|error| running.failure("ideas", &id, error));
     drop(renewing);
-    let (tools, worked_ms) = {
-        let live = running.live.lock();
-        (live.tools(), now() - live.started_at)
-    };
     if let Some(folder) = folder.lock().take() {
         let _ = std::fs::remove_dir_all(folder);
     }
-    let forget = |app: &App| {
-        let mut runs = app.ideas.runs.lock();
-        if runs.get(&id).is_some_and(|one| Arc::ptr_eq(one, &running)) {
-            runs.remove(&id);
-        }
-    };
-    // Stopped by Edit stopping, not by the person: no ending, its job stays as it was and the cloud's run this Mac's,
-    // so the next start carries it on.
-    if app.ideas.restarting.load(Ordering::Acquire)
-        && running.stop.stopped()
-        && !running.stopped.load(Ordering::Acquire)
-        && ending.state == "stopped"
+    let named = Arc::new(Mutex::new(None));
+    if !app
+        .ideas
+        .runs
+        .finish(
+            &app,
+            &id,
+            &running,
+            &ending,
+            save_for(&app, &id, Some(Arc::clone(&named))),
+        )
+        .await
     {
-        forget(&app);
-        diag::info(
-            "ideas",
-            &format!("{id}: Edit is stopping; the {what} carries on after it"),
-        );
         return;
     }
-    // Noted before the cloud is told, and saved until it lands; still running here until the first try's done.
-    let mut noted = json!({
-        "what": what, "state": ending.state, "text": ending.text, "workedMs": worked_ms,
-        "holder": holder, "by": by, "startedAt": running.started_at, "endedAt": now(),
-    });
-    if let Some(object) = noted.as_object_mut() {
-        if let Some(error) = &ending.error {
-            object.insert("error".to_owned(), json!(error));
-        }
-        if !tools.is_empty() {
-            object.insert("tools".to_owned(), json!(tools));
-        }
-    }
-    run_lease::ended(&app, &job_of(&id), noted);
-    running.ending.store(true, Ordering::Release);
-    let named = Arc::new(Mutex::new(None));
-    run_lease::land(
-        &app,
-        &job_of(&id),
-        save_for(&app, &id, Some(Arc::clone(&named))),
-        "ideas",
-        1,
-    )
-    .await;
-    forget(&app);
     let named = named.lock().clone();
     tell(&app, &id, what, &ending, named);
 }

@@ -369,8 +369,8 @@ fn agent_going(app: &App, agent: &str, projects: &[String]) -> bool {
     match agent.split_once('/') {
         Some(("projects", id)) => projects.iter().any(|one| one == id),
         Some(("scripts", id)) => app.script.working(id),
-        Some(("ideas", id)) => crate::ideas::run::is_running(app, id),
-        Some(("thumbnails", id)) => crate::thumbnails::run::is_running(app, id),
+        Some(("ideas", id)) => app.ideas.runs.is_running(id),
+        Some(("thumbnails", id)) => app.thumbnails.runs.is_running(id),
         _ => false,
     }
 }
@@ -389,10 +389,10 @@ async fn stop_agent(app: &Arc<App>, agent: &str) {
             }
         }
         Some(("ideas", id)) => {
-            crate::ideas::run::stop(app, id);
+            app.ideas.runs.stop(id);
         }
         Some(("thumbnails", id)) => {
-            crate::thumbnails::run::stop(app, id);
+            app.thumbnails.runs.stop(id);
         }
         _ => {}
     }

@@ -706,7 +706,7 @@ async fn page_of(app: &Arc<App>, id: &str) -> ApiResult<(Idea, Value)> {
     let mut shown =
         serde_json::to_value(&idea).map_err(|error| failed(Failure::Said(error.to_string())))?;
     if let Some(run) = &idea.run {
-        let mut value = match run::live_of(app, id) {
+        let mut value = match app.ideas.runs.live_of(id) {
             Some(live) => {
                 let mut value = serde_json::to_value(run).unwrap_or(Value::Null);
                 if let (Some(object), Some(live)) = (value.as_object_mut(), live.as_object()) {
@@ -1229,7 +1229,7 @@ async fn patch(
 
 async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
     guard_id(&app, &id).await?;
-    run::stop(&app, &id);
+    app.ideas.runs.stop(&id);
     app.ideas
         .docs
         .remove(&id, &by(&app))
@@ -1363,7 +1363,7 @@ async fn chat(
 
 async fn stop(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
     guard_id(&app, &id).await?;
-    Ok(Json(json!({ "stopped": run::stop(&app, &id) })).into_response())
+    Ok(Json(json!({ "stopped": app.ideas.runs.stop(&id) })).into_response())
 }
 
 async fn comments(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
@@ -1430,7 +1430,7 @@ async fn send(
             "This idea is already on the board: update its card instead.",
         ));
     }
-    if run::is_running(&app, &found.id) {
+    if app.ideas.runs.is_running(&found.id) {
         return Err(bad("Claude is still working on this idea."));
     }
     // The board checked again first: someone may have put the video there since (it fails closed). A second card
@@ -1518,7 +1518,7 @@ async fn update_card(State(app): State<Arc<App>>, Path(id): Path<String>) -> Api
     if !missing.is_empty() {
         return Err(bad(format!("Not ready: {}.", missing.join(", "))));
     }
-    if run::is_running(&app, &found.id) {
+    if app.ideas.runs.is_running(&found.id) {
         return Err(bad("Claude is still working on this idea."));
     }
     let done = board::update(&app, &found).await.map_err(failed)?;

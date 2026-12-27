@@ -17,13 +17,12 @@ pub mod types;
 pub mod youtube;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 
-use crate::jobs::{Job, Resume, Resumer, Resumers};
+use crate::jobs::Resumers;
 use crate::team_docs::TeamDocs;
 use crate::transcribe::Transcript;
 use crate::{kinds, App};
@@ -51,7 +50,7 @@ pub struct Ideas {
     pub docs: Arc<TeamDocs<cloud::IdeasSpec>>,
     pub board: board::Kept,
     /// The runs on this Mac, by idea.
-    pub runs: Mutex<HashMap<String, Arc<run::Running>>>,
+    pub runs: crate::run_lease::Runs,
     /// Runs at once on this Mac.
     pub slots: Arc<tokio::sync::Semaphore>,
     /// Grabs' videos, read by FFmpeg through Edit's port (frames.rs), by token.
@@ -59,8 +58,6 @@ pub struct Ideas {
     /// Ideas whose footage is being named now.
     pub naming: Mutex<HashSet<String>>,
     pub hooks: Mutex<Hooks>,
-    /// Set once Edit is about to stop or restart: runs stop without an ending, to be carried on after it.
-    pub restarting: AtomicBool,
     /// The waits before an idea asks YouTube again for its case's words, once YouTube turned Edit away.
     pub youtube_waits: Mutex<Vec<u64>>,
     pub(crate) downloads: youtube::Downloads,
@@ -71,12 +68,11 @@ impl Default for Ideas {
         Self {
             docs: Arc::new(TeamDocs::new(cloud::IdeasSpec)),
             board: board::Kept::default(),
-            runs: Mutex::new(HashMap::new()),
+            runs: crate::run_lease::Runs::new("idea", "ideas"),
             slots: Arc::new(tokio::sync::Semaphore::new(run::AT_ONCE)),
             forwarding: Mutex::new(HashMap::new()),
             naming: Mutex::new(HashSet::new()),
             hooks: Mutex::new(Hooks::default()),
-            restarting: AtomicBool::new(false),
             downloads: Default::default(),
             youtube_waits: Mutex::new(vec![2 * 60_000, 5 * 60_000, 10 * 60_000]),
         }
@@ -90,30 +86,12 @@ pub fn start(app: &Arc<App>) {
 
 /// Before Edit stops: each run is stopped without an ending, its job left as it was, so the next start carries it on.
 pub fn stop(app: &App) {
-    app.ideas.restarting.store(true, Ordering::Release);
-    for one in app.ideas.runs.lock().values() {
-        if !one.ending.load(Ordering::Acquire) {
-            one.stop.stop();
-        }
-    }
+    app.ideas.runs.shutdown();
 }
 
 /// A run a restart cut short: carried on, its ending saved, or marked stopped.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let weak: Weak<App> = Arc::downgrade(app);
-    let resumer: Resumer = Arc::new(move |job: Job| {
-        let weak = weak.clone();
-        Box::pin(async move {
-            let Some(app) = weak.upgrade() else {
-                return Err(Resume::Gone("Edit is stopping".to_owned()));
-            };
-            run::resume_run(&app, job).await;
-            Ok(())
-        })
-    });
-    let mut out = HashMap::new();
-    out.insert("idea".to_owned(), resumer);
-    out
+    app.ideas.runs.resumers(app, run::resume_run)
 }
 
 /// Whether the signed-in person works on ideas: an `ideas.*` capability, or a channel given to them (an admin, or

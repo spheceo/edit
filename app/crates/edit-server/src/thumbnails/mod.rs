@@ -21,15 +21,14 @@ pub mod types;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::Value;
 
-use crate::jobs::{Job, Resume, Resumer, Resumers};
+use crate::jobs::Resumers;
 use crate::team_docs::TeamDocs;
 use crate::App;
 
@@ -53,11 +52,9 @@ pub struct Hooks {
 pub struct Thumbnails {
     pub docs: Arc<TeamDocs<cloud::ThumbnailsSpec>>,
     /// The turns on this Mac, by thumbnail.
-    pub runs: Mutex<HashMap<String, Arc<run::Running>>>,
+    pub runs: crate::run_lease::Runs,
     /// Turns at once on this Mac.
     pub slots: Arc<tokio::sync::Semaphore>,
-    /// Set once Edit is about to stop or restart: turns stop without an ending, to be carried on after it.
-    pub restarting: AtomicBool,
     pub hooks: Mutex<Hooks>,
     pub openart: openart::State,
     pub renderer: render::Renderer,
@@ -73,9 +70,8 @@ impl Default for Thumbnails {
     fn default() -> Self {
         Self {
             docs: Arc::new(TeamDocs::new(cloud::ThumbnailsSpec)),
-            runs: Mutex::new(HashMap::new()),
+            runs: crate::run_lease::Runs::new("thumbnail", "thumbnails"),
             slots: Arc::new(tokio::sync::Semaphore::new(run::AT_ONCE)),
-            restarting: AtomicBool::new(false),
             hooks: Mutex::new(Hooks::default()),
             openart: openart::State::default(),
             renderer: render::Renderer::default(),
@@ -96,29 +92,11 @@ pub fn start(app: &Arc<App>) {
 /// Before Edit stops: each turn is stopped without an ending, its job left as it was, so the next start carries it
 /// on; the Chrome thumbnails are drawn in is closed.
 pub fn stop(app: &App) {
-    app.thumbnails.restarting.store(true, Ordering::Release);
-    for one in app.thumbnails.runs.lock().values() {
-        if !one.ending.load(Ordering::Acquire) {
-            one.stop.stop();
-        }
-    }
+    app.thumbnails.runs.shutdown();
     app.thumbnails.renderer.close();
 }
 
 /// A turn a restart cut short: carried on, its ending saved, or marked stopped.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let weak: Weak<App> = Arc::downgrade(app);
-    let resumer: Resumer = Arc::new(move |job: Job| {
-        let weak = weak.clone();
-        Box::pin(async move {
-            let Some(app) = weak.upgrade() else {
-                return Err(Resume::Gone("Edit is stopping".to_owned()));
-            };
-            run::resume_run(&app, job).await;
-            Ok(())
-        })
-    });
-    let mut out = HashMap::new();
-    out.insert("thumbnail".to_owned(), resumer);
-    out
+    app.thumbnails.runs.resumers(app, run::resume_run)
 }

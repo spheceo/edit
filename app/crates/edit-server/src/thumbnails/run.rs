@@ -35,9 +35,9 @@ use crate::ideas::types::{hex_token, short_id};
 use crate::jobs::{self, Job};
 use crate::lanes;
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
-use crate::run_lease;
+use crate::run_lease::{self, Ending, Running};
 use crate::team_docs::{now, Failure};
-use crate::team_turn::{self, Live, Question, Stop};
+use crate::team_turn::{self, Question, Stop};
 use crate::{diag, App};
 
 /// Turns at once on one Mac.
@@ -48,57 +48,6 @@ const SENT_TURNS: usize = 14;
 const KEPT_TURNS: usize = 80;
 /// A turn's lease is taken in the cloud when it answers, so two Macs never run on one thumbnail.
 const LEASE_SETTLE_MS: u64 = 15_000;
-
-/// A turn on this Mac: its live words and tools, and how to stop it.
-pub struct Running {
-    pub live: Arc<Mutex<Live>>,
-    pub stop: Stop,
-    pub step: Mutex<String>,
-    pub started_at: i64,
-    /// Its ending is being saved.
-    pub ending: AtomicBool,
-    /// Stopped by the person (its ending is theirs), not by a restart.
-    pub stopped: AtomicBool,
-}
-
-impl Running {
-    fn new(started_at: i64) -> Self {
-        Self {
-            live: Arc::new(Mutex::new(Live::new())),
-            stop: Stop::default(),
-            step: Mutex::new("Waiting for a turn".to_owned()),
-            started_at,
-            ending: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
-        }
-    }
-}
-
-/// What a turn on this Mac is doing now, for the page: `{said, tools, step}`.
-pub fn live_of(app: &App, id: &str) -> Option<Value> {
-    let running = app.thumbnails.runs.lock().get(id).cloned()?;
-    let live = running.live.lock();
-    let step = if running.ending.load(Ordering::Acquire) {
-        "Saving how it ended".to_owned()
-    } else {
-        running.step.lock().clone()
-    };
-    Some(json!({ "said": live.text, "tools": live.tools(), "step": step }))
-}
-
-pub fn is_running(app: &App, id: &str) -> bool {
-    app.thumbnails.runs.lock().contains_key(id)
-}
-
-/// Stops this Mac's turn on a thumbnail.
-pub fn stop(app: &App, id: &str) -> bool {
-    let Some(running) = app.thumbnails.runs.lock().get(id).cloned() else {
-        return false;
-    };
-    running.stopped.store(true, Ordering::Release);
-    running.stop.stop();
-    true
-}
 
 /// A turn's state as a page shows it: going on a Mac that stopped renewing its lease, stopped (with why).
 pub fn stale(run: &ThumbRun) -> ThumbRun {
@@ -2373,14 +2322,6 @@ async fn place_pictures(app: &Arc<App>, id: &str, text: &str, roots: &[PathBuf])
 
 // ------------------------------------------------------------------------------------------------------ turns
 
-/// How a turn ended.
-struct Ending {
-    state: &'static str,
-    error: Option<String>,
-    text: String,
-    changed: bool,
-}
-
 fn push_turn(thumb: &mut Thumbnail, turn: ThumbTurn) {
     thumb.chat.push(turn);
     let extra = thumb.chat.len().saturating_sub(KEPT_TURNS);
@@ -2407,18 +2348,24 @@ pub async fn chat(
     }
     // Taken before the cloud is written, so a second message sent at once finds it taken.
     let started_at = now();
-    let running = Arc::new(Running::new(started_at));
-    let reserved =
-        run_lease::Reservation::take(&app.thumbnails.runs, id, &running).ok_or_else(|| {
-            Failure::Said(
-                "Claude is already working on this thumbnail: wait for it, or stop it.".to_owned(),
-            )
-        })?;
+    let reserved = app.thumbnails.runs.reserve(id, started_at).ok_or_else(|| {
+        Failure::Said(
+            "Claude is already working on this thumbnail: wait for it, or stop it.".to_owned(),
+        )
+    })?;
     let holder = app.machine.clone();
     let by = crate::ideas::by(app);
     let began = async {
         // The last turn's ending first, if it hasn't landed: this one would take its place.
-        if !run_lease::land(app, &job_of(id), save_for(app, id, None), "thumbnails", 1).await {
+        if !run_lease::land(
+            app,
+            &app.thumbnails.runs.key(id),
+            save_for(app, id, None),
+            "thumbnails",
+            1,
+        )
+        .await
+        {
             return Err(Failure::Said(
                 "The last turn is still saving. Try again once it finishes.".to_owned(),
             ));
@@ -2495,10 +2442,6 @@ pub async fn chat(
     args.insert("images".to_owned(), json!(images));
     app.jobs.begin("thumbnail", id, args, "", Some("queued"));
     reserved.hand_off();
-    // Asked as Edit stops: left for the next start to carry on.
-    if app.thumbnails.restarting.load(Ordering::Acquire) {
-        running.stop.stop();
-    }
     tokio::spawn(work(
         Arc::clone(app),
         id.to_owned(),
@@ -2509,11 +2452,6 @@ pub async fn chat(
         false,
     ));
     Ok(())
-}
-
-/// A turn's job in jobs.json: its lease while it runs, then its ending until the cloud has it.
-fn job_of(id: &str) -> String {
-    jobs::key_of("thumbnail", id, "")
 }
 
 fn save_for(
@@ -2648,49 +2586,16 @@ async fn save_ending(
     }
 }
 
-/// A turn a restart cut short (the `thumbnail` resumer). One whose ending was noted before it: that ending saved,
-/// never run again. One cut short before it ended, with Edit back soon: carried on as the same turn, Claude told
-/// that what it changed is there. Away longer, or no longer this Mac's turn: marked stopped, until the cloud has it.
-pub async fn resume_run(app: &Arc<App>, job: Job) {
-    let id = job.project.clone();
-    if is_running(app, &id) {
-        return;
-    }
-    if job.args.get("ending").is_none() {
-        let carried = carry_on(app, &job).await.unwrap_or_else(|error| {
-            diag::warn(
-                "thumbnails",
-                &format!("{id}: carrying on the turn the restart cut short: {error}"),
-            );
-            false
-        });
-        if carried
-            || is_running(app, &id)
-            || app
-                .jobs
-                .get(&job.key)
-                .is_none_or(|now| now.started_ms != job.started_ms || now.args != job.args)
-        {
-            return;
-        }
-        let text = "Edit restarted before Claude finished. Ask again.";
-        let arg = |field: &str| job.args.get(field).cloned().unwrap_or(Value::Null);
-        run_lease::ended(
-            app,
-            &job.key,
-            json!({
-                "state": "stopped", "error": text, "text": text, "holder": arg("holder"), "by": arg("by"),
-                "startedAt": arg("startedAt"), "endedAt": now(), "interrupted": true,
-            }),
-        );
-    }
-    tokio::spawn(run_lease::land(
-        app,
-        &job.key,
-        save_for(app, &id, None),
-        "thumbnails",
-        1,
-    ));
+pub(super) async fn resume_run(app: Arc<App>, job: Job) {
+    app.thumbnails
+        .runs
+        .resume(
+            &app,
+            &job,
+            save_for(&app, &job.project, None),
+            carry_on(&app, &job),
+        )
+        .await;
 }
 
 /// Carries on a turn a restart cut short, when it's still this Mac's and Edit wasn't away long: whether it did.
@@ -2719,8 +2624,7 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
     if !run_lease::can_resume(app, job, &holder, started_at) {
         return Ok(false);
     }
-    let running = Arc::new(Running::new(started_at));
-    let Some(reserved) = run_lease::Reservation::take(&app.thumbnails.runs, &id, &running) else {
+    let Some(reserved) = app.thumbnails.runs.reserve(&id, started_at) else {
         return Ok(false);
     };
     // The lease renewed as it's taken back, so the page shows it going, and another Mac never takes it meanwhile.
@@ -2762,9 +2666,6 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
         return Ok(false);
     }
     reserved.hand_off();
-    if app.thumbnails.restarting.load(Ordering::Acquire) {
-        running.stop.stop();
-    }
     diag::info(
         "thumbnails",
         &format!("{id}: carrying on the turn the restart cut short"),
@@ -2793,7 +2694,7 @@ fn renew_lease(
     let (id, holder, by) = (id.to_owned(), holder.to_owned(), by.to_owned());
     run_lease::renewing(
         app,
-        &job_of(&id),
+        &app.thumbnails.runs.key(&id),
         Arc::new(move || {
             let (weak, id, holder, by) = (weak.clone(), id.clone(), holder.clone(), by.clone());
             Box::pin(async move {
@@ -2825,7 +2726,6 @@ fn renew_lease(
                 let ours = app
                     .thumbnails
                     .runs
-                    .lock()
                     .get(&id)
                     .is_some_and(|running| running.started_at == started_at);
                 if let Some(run) = &now_thumb.run {
@@ -2839,7 +2739,7 @@ fn renew_lease(
                             now(),
                         )
                     {
-                        stop(&app, &id);
+                        app.thumbnails.runs.stop(&id);
                     }
                 }
                 Ok(())
@@ -2881,7 +2781,7 @@ async fn work(
     given: Vec<String>,
     carried: bool,
 ) {
-    let Some(running) = app.thumbnails.runs.lock().get(&id).cloned() else {
+    let Some(running) = app.thumbnails.runs.get(&id) else {
         return;
     };
     let renewing = renew_lease(&app, &id, &holder, &by, running.started_at);
@@ -2890,81 +2790,28 @@ async fn work(
         .cache_dir()
         .join("thumbnails")
         .join(format!("run-{id}-{}", now()));
-    let ending = match turn(
+    let ending = turn(
         &app, &id, &holder, &by, &running, &asked, &given, carried, &folder,
     )
     .await
-    {
-        Ok(ending) => ending,
-        Err(message) => {
-            let stopped = running.stop.stopped();
-            if !stopped {
-                diag::warn("thumbnails", &format!("{id}: turn failed: {message}"));
-            }
-            let message = if stopped {
-                "Stopped.".to_owned()
-            } else {
-                message
-            };
-            Ending {
-                state: if stopped { "stopped" } else { "failed" },
-                error: Some(message.clone()),
-                text: message,
-                changed: false,
-            }
-        }
-    };
+    .unwrap_or_else(|error| running.failure("thumbnails", &id, error));
     drop(renewing);
-    let (tools, worked_ms) = {
-        let live = running.live.lock();
-        (live.tools(), now() - live.started_at)
-    };
     let _ = std::fs::remove_dir_all(&folder);
-    let forget = |app: &App| {
-        let mut runs = app.thumbnails.runs.lock();
-        if runs.get(&id).is_some_and(|one| Arc::ptr_eq(one, &running)) {
-            runs.remove(&id);
-        }
-    };
-    // Stopped by Edit stopping, not by the person: no ending, its job stays as it was and the cloud's turn this
-    // Mac's, so the next start carries it on.
-    if app.thumbnails.restarting.load(Ordering::Acquire)
-        && running.stop.stopped()
-        && !running.stopped.load(Ordering::Acquire)
-        && ending.state == "stopped"
+    let named = Arc::new(Mutex::new(None));
+    if !app
+        .thumbnails
+        .runs
+        .finish(
+            &app,
+            &id,
+            &running,
+            &ending,
+            save_for(&app, &id, Some(Arc::clone(&named))),
+        )
+        .await
     {
-        forget(&app);
-        diag::info(
-            "thumbnails",
-            &format!("{id}: Edit is stopping; the turn carries on after it"),
-        );
         return;
     }
-    // Noted before the cloud is told, and saved until it lands; still running here until the first try's done.
-    let mut noted = json!({
-        "state": ending.state, "text": ending.text, "workedMs": worked_ms, "holder": holder, "by": by,
-        "startedAt": running.started_at, "endedAt": now(),
-    });
-    if let Some(object) = noted.as_object_mut() {
-        if let Some(error) = &ending.error {
-            object.insert("error".to_owned(), json!(error));
-        }
-        if !tools.is_empty() {
-            object.insert("tools".to_owned(), json!(tools));
-        }
-    }
-    run_lease::ended(&app, &job_of(&id), noted);
-    running.ending.store(true, Ordering::Release);
-    let named = Arc::new(Mutex::new(None));
-    run_lease::land(
-        &app,
-        &job_of(&id),
-        save_for(&app, &id, Some(Arc::clone(&named))),
-        "thumbnails",
-        1,
-    )
-    .await;
-    forget(&app);
     // The person hears how it went, unless they stopped it.
     if ending.state != "stopped" {
         let name = named
@@ -3012,15 +2859,10 @@ async fn turn(
     let slots = Arc::clone(&app.thumbnails.slots);
     let _slot = tokio::select! {
         slot = slots.acquire_owned() => slot.map_err(|_| "Edit is stopping.".to_owned())?,
-        () = running.stop.wait() => return Ok(Ending { state: "stopped", error: None, text: "Stopped.".to_owned(), changed: false }),
+        () = running.stop.wait() => return Ok(Ending::stopped()),
     };
     if running.stop.stopped() {
-        return Ok(Ending {
-            state: "stopped",
-            error: None,
-            text: "Stopped.".to_owned(),
-            changed: false,
-        });
+        return Ok(Ending::stopped());
     }
     let thumb = step_to(app, id, holder, by, running, "Claude is working").await?;
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
@@ -3079,10 +2921,8 @@ async fn turn(
         "Nothing changed.".to_owned()
     };
     Ok(Ending {
-        state: "done",
-        error: None,
-        text,
         changed,
+        ..Ending::done(text)
     })
 }
 

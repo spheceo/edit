@@ -454,9 +454,11 @@ fn below_not_drawn(app: &App, project: &str, name: &str) -> Vec<String> {
         return Vec::new();
     }
     app.effects
-        .needed(&app.store, project)
+        .needed_for(&app.store, project, |name| {
+            below.iter().any(|other| other == name)
+        })
         .into_iter()
-        .filter(|effect| below.contains(&effect.name) && !effect.fresh && effect.current.is_some())
+        .filter(|effect| !effect.fresh && effect.current.is_some())
         .map(|effect| effect.name)
         .collect()
 }
@@ -464,9 +466,9 @@ fn below_not_drawn(app: &App, project: &str, name: &str) -> Vec<String> {
 /// Whether effect `name`'s render on the timeline is of its code as it is here (effects.ts `rendersItsCode`).
 fn renders_its_code(app: &App, project: &str, name: &str) -> bool {
     app.effects
-        .needed(&app.store, project)
+        .needed_for(&app.store, project, |candidate| candidate == name)
         .into_iter()
-        .any(|effect| effect.name == name && effect.current.is_some() && effect.fresh)
+        .any(|effect| effect.current.is_some() && effect.fresh)
 }
 
 fn sha256_hex(text: &str) -> String {

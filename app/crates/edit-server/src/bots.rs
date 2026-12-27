@@ -1065,9 +1065,9 @@ fn hash_of(text: &str) -> String {
 fn still_broken(app: &App, project: &str, graphic: &str) -> Option<String> {
     let current = app
         .effects
-        .needed(&app.store, project)
+        .needed_for(&app.store, project, |name| name == graphic)
         .into_iter()
-        .find(|one| one.name == graphic && !one.fresh)?
+        .find(|one| !one.fresh)?
         .current?;
     app.effects
         .renders

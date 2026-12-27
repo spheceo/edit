@@ -585,27 +585,21 @@ pub async fn start_renders(
         Trigger::Manual { force } => (true, force),
         Trigger::Export { first } => (first, false),
     };
-    let in_scope = |app: &Arc<App>| -> Vec<super::Needed> {
-        app.effects
-            .needed(&app.store, project)
-            .into_iter()
-            .filter(|one| only.is_none_or(|only| one.name == only))
-            .collect()
-    };
-    let scoped = {
+    let in_scope = || {
         let app = Arc::clone(app);
         let project = project.to_owned();
         let only = only.map(str::to_owned);
-        tokio::task::spawn_blocking(move || {
-            app.effects
-                .needed(&app.store, &project)
-                .into_iter()
-                .filter(|one| only.as_deref().is_none_or(|only| one.name == only))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|error| StartError::Failed(error.to_string()))?
+        async move {
+            tokio::task::spawn_blocking(move || {
+                app.effects.needed_for(&app.store, &project, |name| {
+                    only.as_deref().is_none_or(|only| name == only)
+                })
+            })
+            .await
+            .map_err(|error| StartError::Failed(error.to_string()))
+        }
     };
+    let scoped = in_scope().await?;
     if let Some(only) = only {
         if scoped.is_empty() {
             return Err(StartError::NotOnTimeline(format!(
@@ -658,7 +652,7 @@ pub async fn start_renders(
         .await;
     // What's beneath each that draws it, made again first when it changed (effect_inputs.ts `keepBeneath`).
     crate::effect_beneath::keep(app, project, only, force).await;
-    let scoped = in_scope(app);
+    let scoped = in_scope().await?;
     let fresh: Vec<String> = scoped
         .iter()
         .filter(|one| one.fresh && !forced.contains(&one.name))
@@ -776,8 +770,8 @@ pub(crate) async fn repair_missing(app: &Arc<App>, project: &str, name: &str, ke
         let Some(live) = app.store.get(&project) else { return; };
         let Some(media) = live.project.media.iter().find(|media| names_render(media, &name, &key)) else { return; };
         let Some(source) = media.effect_key.as_deref() else { return; };
-        let effect = app.effects.list(&app.store, &project).into_iter()
-            .find(|effect| effect.name == name && app.effects.matches_render(&project, effect, source));
+        let effect = app.effects.read_effect(&app.store, &project, &name, super::Frame::of(&live.project))
+            .filter(|effect| app.effects.matches_render(&project, effect, source));
         let Some(effect) = effect else {
             crate::diag::warn("effects", &format!("{project}: cannot redraw {key} until the code for {name} version {source} is here"));
             return;
@@ -2064,9 +2058,8 @@ fn prune(app: &App, project: &str, name: &str, kept: &Path) {
 pub fn render_line(app: &App, project: &str, name: &str) -> Option<String> {
     let effect = app
         .effects
-        .needed(&app.store, project)
-        .into_iter()
-        .find(|one| one.name == name)?;
+        .needed_for(&app.store, project, |candidate| candidate == name)
+        .pop()?;
     let fonts = super::fonts_missing_line(&app.effects.fonts_missing(&app.store, project, name));
     let with_fonts = |line: String| {
         if fonts.is_empty() {

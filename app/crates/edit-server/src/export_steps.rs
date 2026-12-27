@@ -301,9 +301,11 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
         });
         let only = crate::exports::graphics_in(&live.project, range);
         app.effects
-            .needed(&app.store, id)
+            .needed_for(&app.store, id, |name| {
+                only.as_ref().is_none_or(|names| names.contains(name))
+            })
             .into_iter()
-            .filter(|e| !e.fresh && only.as_ref().is_none_or(|names| names.contains(&e.name)))
+            .filter(|e| !e.fresh)
             .map(|e| {
                 let what = if e.media.kind == edit_core::MediaKind::Audio {
                     Some("sound")

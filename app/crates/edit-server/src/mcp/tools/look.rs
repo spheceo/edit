@@ -7,6 +7,7 @@
 //!
 //! Language and channel marks are applied to a private copy, as in export.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,9 +51,13 @@ async fn draw_before(
     max: u32,
     deadline: Instant,
 ) -> Result<(Vec<RgbaImage>, Option<String>), String> {
-    draw_with(app, live, frames, deadline, |live, frames| async move {
-        draw_ready(app, &live, frames, max).await
-    })
+    draw_with(
+        app,
+        live,
+        frames,
+        deadline,
+        |live, frames, visible| async move { draw_ready(app, &live, frames, max, &visible).await },
+    )
     .await
 }
 
@@ -60,13 +65,13 @@ async fn draw_before(
 /// and one under full-frame footage aren't drawn (`evaluate_seen`), so either can be away (Dec 21: an offline clip on a
 /// hidden track refused a look at a frame that was all here). A coded effect may be drawn live with what's under it
 /// showing, so it covers nothing here.
-fn pictured(project: &Project, frames: &[i64]) -> std::collections::HashSet<String> {
+fn pictured(project: &Project, frames: &[i64]) -> HashSet<String> {
     use edit_core::Layer;
     let coded = |layer: &Layer| {
         matches!(layer, Layer::Video { media, .. }
             if project.media(media).is_some_and(|media| media.effect.is_some()))
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for &frame in frames {
         let scene = edit_core::evaluate(project, frame);
         let top = scene
@@ -94,7 +99,7 @@ async fn draw_with<T, F>(
     live: &Live,
     frames: Vec<i64>,
     deadline: Instant,
-    draw: impl FnOnce(Live, Vec<i64>) -> F,
+    draw: impl FnOnce(Live, Vec<i64>, HashSet<String>) -> F,
 ) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>>,
@@ -114,7 +119,7 @@ where
     }
     let mut live = live.clone();
     live.project = Arc::new(project);
-    until(app, deadline, &footage, draw(live, frames)).await
+    until(app, deadline, &footage, draw(live, frames, visible)).await
 }
 
 async fn draw_ready(
@@ -122,9 +127,12 @@ async fn draw_ready(
     live: &Live,
     frames: Vec<i64>,
     max: u32,
+    visible: &HashSet<String>,
 ) -> Result<(Vec<RgbaImage>, Option<String>), String> {
     let renderer = app.frames.renderer()?;
-    let Some((projects, shown)) = crate::effects::live::projects_for(app, live, &frames).await
+    let Some((projects, shown)) =
+        crate::effects::live::projects_for_visible(app, live, &frames, |id| visible.contains(id))
+            .await
     else {
         return Ok((
             renderer
@@ -156,27 +164,27 @@ pub(crate) fn caption_with(caption: String, said: Option<String>) -> String {
 // changed code or the deadline returns control to the live drawing fallback.
 async fn wait_effects(call: &ToolCall, project: &Project, frames: &[i64]) -> Result<(), String> {
     use crate::effects::render::{start_renders, Trigger};
-    let ids: std::collections::HashSet<_> = project
-        .clips
+    let ids = pictured(project, frames);
+    let names: HashSet<_> = project
+        .media
         .iter()
-        .filter_map(|clip| match &clip.content {
-            edit_core::ClipContent::Video { media, .. }
-                if frames
-                    .iter()
-                    .any(|f| *f >= clip.start && *f < clip.start + clip.duration) =>
-            {
-                Some(media)
-            }
-            _ => None,
-        })
+        .filter(|media| ids.contains(&media.id))
+        .filter_map(|media| media.effect.clone())
         .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
     let app = call.app.clone();
     let id = call.project.clone();
     const REQUESTED_EFFECT_WAIT: Duration = Duration::from_secs(600);
     let deadline = Instant::now() + REQUESTED_EFFECT_WAIT;
     let Ok(pending) = tokio::time::timeout_at(
         deadline,
-        blocking(move || Ok(app.effects.needed(&app.store, &id))),
+        blocking(move || {
+            Ok(app
+                .effects
+                .needed_for(&app.store, &id, |name| names.contains(name)))
+        }),
     )
     .await
     else {

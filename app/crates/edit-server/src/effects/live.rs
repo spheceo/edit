@@ -3,7 +3,7 @@
 //! (`look::draw_frames`, about a second) at the moment of its render's frame the clip shows there, and its PNG takes
 //! the render's place for that frame alone; the engine then draws the edit over and under it as it will the render.
 //! What can't be drawn here (its code isn't on this computer, its page fails) is said in `Shown::missing`, and the
-//! frame is drawn as ever.
+//! frame is drawn as ever. When the caller already evaluated the scene, use just the graphics it saw.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -74,11 +74,30 @@ pub async fn projects_for(
         .filter(|clip| shows(clip))
         .filter_map(|clip| clip.media_id())
         .collect();
+    projects_for_visible(app, live, frames, |id| visible.contains(id)).await
+}
+
+/// An agent look already knows what the renderer sees. A hidden or fully covered graphic
+/// should neither fetch files nor draw a frame the person will never see.
+pub(crate) async fn projects_for_visible(
+    app: &Arc<App>,
+    live: &Live,
+    frames: &[i64],
+    pictured: impl Fn(&str) -> bool,
+) -> Option<(Vec<Option<Project>>, Shown)> {
+    let project = &live.project;
     let visible: Vec<_> = project
         .media
         .iter()
-        .filter(|media| visible.contains(media.id.as_str()))
+        .filter(|media| media.effect.is_some() && pictured(&media.id))
         .cloned()
+        .collect();
+    if visible.is_empty() {
+        return None;
+    }
+    let names: HashSet<_> = visible
+        .iter()
+        .filter_map(|media| media.effect.clone())
         .collect();
     let lost: HashSet<_> = stream::iter(visible)
         .map(|media| async move {
@@ -96,12 +115,15 @@ pub async fn projects_for(
     let stale: Vec<super::Needed> = {
         let app = Arc::clone(app);
         let id = project.id.clone();
-        tokio::task::spawn_blocking(move || app.effects.needed(&app.store, &id))
-            .await
-            .ok()?
-            .into_iter()
-            .filter(|effect| !effect.fresh || lost.contains(effect.media.id.as_str()))
-            .collect()
+        tokio::task::spawn_blocking(move || {
+            app.effects
+                .needed_for(&app.store, &id, |name| names.contains(name))
+        })
+        .await
+        .ok()?
+        .into_iter()
+        .filter(|effect| !effect.fresh || lost.contains(effect.media.id.as_str()))
+        .collect()
     };
     if stale.is_empty() {
         return None;

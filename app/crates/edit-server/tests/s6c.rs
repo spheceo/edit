@@ -133,6 +133,10 @@ async fn added_unseen(client: &Client, id: &str, name: &str, seconds: f64) -> St
 
 /// `media` placed on the project's first video track from frame 0 for `frames`.
 async fn place(client: &Client, id: &str, name: &str, media: &str, frames: i64) {
+    place_at(client, id, name, media, 0, frames).await;
+}
+
+async fn place_at(client: &Client, id: &str, name: &str, media: &str, start: i64, frames: i64) {
     let read = client.get(&format!("/api/projects/{id}")).await.json();
     let mut project = read["project"].clone();
     let track = project["tracks"]
@@ -150,7 +154,7 @@ async fn place(client: &Client, id: &str, name: &str, media: &str, frames: i64) 
         });
     project["clips"].as_array_mut().unwrap().push(json!({
         "id": format!("clip-{name}"), "track": track, "type": "video", "media": media,
-        "start": 0, "duration": frames, "source_in": 0,
+        "start": start, "duration": frames, "source_in": 0,
     }));
     let saved = client
         .put(
@@ -451,6 +455,24 @@ async fn agent_preview_draws_live_unless_the_finished_render_was_requested() {
     app.blocks
         .set_timing(|t| t.viewer_rest = Duration::from_secs(60));
     client.app.blocks.note_viewer_miss();
+    let hide = |hidden| {
+        app.store
+            .update(&id, "test", |project| {
+                for track in &mut project.tracks {
+                    track.hidden = hidden;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    hide(true);
+    let hidden = preview(json!({"frame": 5, "wait_for_effects": true}))
+        .await
+        .unwrap();
+    assert!(has_picture(&hidden));
+    assert!(!words(&hidden).contains("LIVE:"), "{}", words(&hidden));
+    assert!(media_of(&client, &id, "title-card").effect_key.is_none());
+    hide(false);
     let live = preview(json!({"frame": 5})).await.unwrap();
     assert!(
         words(&live).contains("LIVE: title-card"),
@@ -472,6 +494,64 @@ async fn agent_preview_draws_live_unless_the_finished_render_was_requested() {
     assert!(!words(&rendered).contains("LIVE:"), "{}", words(&rendered));
     assert!(media_of(&client, &id, "title-card").effect_key.is_some());
     assert!(has_picture(&rendered));
+}
+
+// The full list includes unplaced graphics. A scoped readiness check must still report a
+// placed graphic with no local code, and recognize the old render key until the code changes.
+#[tokio::test]
+async fn graphic_status_checks_only_the_requested_part_of_the_timeline() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = project(&client, "Scope", 320, 180, false).await;
+    let app = &client.app;
+    for name in ["card", "unused"] {
+        let dir = folder(&client, &id, name);
+        std::fs::write(dir.join("scene.json"), FAST_SCENE).unwrap();
+    }
+    for (name, start) in [("card", 0), ("away", 30)] {
+        let media = added_unseen(&client, &id, name, 1.).await;
+        place_at(&client, &id, name, &media, start, 30).await;
+    }
+    let all = app.effects.list(&app.store, &id);
+    assert_eq!(
+        all.iter()
+            .map(|effect| effect.name.as_str())
+            .collect::<Vec<_>>(),
+        ["card", "unused"]
+    );
+    let needs = app.effects.needed(&app.store, &id);
+    assert_eq!(needs.len(), 2);
+    assert_eq!(needs[0].current.as_ref(), Some(&all[0]));
+    assert_eq!(needs[1].name, "away");
+    assert!(needs[1].current.is_none() && !needs[1].fresh);
+    let only = std::collections::HashSet::from(["card".to_owned(), "unused".to_owned()]);
+    let pending = || effects::ready::unready(app, &id, Some(&only));
+    assert_eq!(pending().await.unwrap().len(), 1);
+    let old = all[0].old.clone();
+    app.store
+        .update(&id, "test", move |project| {
+            let card = project
+                .media
+                .iter_mut()
+                .find(|m| m.effect.as_deref() == Some("card"))
+                .unwrap();
+            card.effect_key = Some(old);
+            Ok(())
+        })
+        .unwrap();
+    assert!(pending().await.unwrap().is_empty());
+    std::fs::write(
+        folder(&client, &id, "card").join("scene.json"),
+        format!("{FAST_SCENE}\n"),
+    )
+    .unwrap();
+    let changed = pending().await.unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].name, "card");
+    assert_ne!(changed[0].current.as_ref().unwrap().key, all[0].key);
 }
 
 /// An effect of text and solids is drawn by Edit's compositor: live in `/frame/{n}` before its render, then rendered

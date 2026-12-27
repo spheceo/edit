@@ -43,7 +43,7 @@ async fn a_look_stops_waiting_for_a_cloud_read_and_names_its_footage() {
             &live,
             vec![0],
             Instant::now() + Duration::from_millis(250),
-            |live, _| {
+            |live, _, _| {
                 began.set(true);
                 async move {
                     assert_eq!(

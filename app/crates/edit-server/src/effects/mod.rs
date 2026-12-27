@@ -13,6 +13,8 @@
 //! (`Media::effect_key` says which version of the code it is), so the engine
 //! plays and exports it like footage. A frame of the edit asked for before
 //! its render is done draws it live from its code (`live`, `/frame/{n}`).
+//! Looks and render status select the graphics they need before reading any
+//! of their folders. Only a full listing walks the project's other effects.
 //!
 //! The page is shut in wherever it runs: no origin of its own, no network,
 //! nothing loaded from outside its own folder (`serve::policy`). Its files are
@@ -614,8 +616,12 @@ impl Effects {
 
     /// An effect's code as V2's cloud lists a version's files.
     pub fn code_in(&self, dir: &Path) -> std::io::Result<Vec<Code>> {
+        self.code_from(dir, files_in(dir)?)
+    }
+
+    fn code_from(&self, dir: &Path, files: Vec<Listed>) -> std::io::Result<Vec<Code>> {
         let mut code = Vec::new();
-        for (path, _, _) in files_in(dir)? {
+        for (path, _, _) in files {
             if !is_code(&path) {
                 continue;
             }
@@ -819,36 +825,41 @@ impl Effects {
         let Ok(entries) = std::fs::read_dir(root(store, project)) else {
             return Vec::new();
         };
-        let mut names: Vec<String> = entries
+        let mut names: Vec<_> = entries
             .flatten()
-            .filter(|entry| !entry.file_type().is_ok_and(|kind| kind.is_symlink()))
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| valid_name(name))
+            .filter_map(|entry| entry.file_name().into_string().ok())
             .collect();
         names.sort();
-        let mut found = Vec::new();
-        for name in names {
-            let dir = root(store, project).join(&name);
-            if !(dir.join(ENTRY).is_file() || dir.join(FAST_ENTRY).is_file()) {
-                // A folder with no page yet: the agent is still writing it.
-                continue;
-            }
-            let Ok(files) = files_in(&dir) else {
-                continue;
-            };
-            let Ok(code) = self.code_in(&dir) else {
-                continue;
-            };
-            let used = self.render_inputs(store, project, &dir);
-            found.push(Effect {
-                changed: files.iter().map(|one| one.2).max().unwrap_or(0),
-                page: format!("{}{ENTRY}", self.address_of(project, &name)),
-                key: self.code_key(&code, frame, &used),
-                old: self.old_key(&files, frame, &used),
-                name,
-            });
+        names
+            .into_iter()
+            .filter_map(|name| self.read_effect(store, project, &name, frame))
+            .collect()
+    }
+
+    fn read_effect(
+        &self,
+        store: &Store,
+        project: &str,
+        name: &str,
+        frame: Frame,
+    ) -> Option<Effect> {
+        let dir = folder(store, project, name).ok()?;
+        if !(dir.join(ENTRY).is_file() || dir.join(FAST_ENTRY).is_file()) {
+            // The folder may still be in the process of being written.
+            return None;
         }
-        found
+        let files = files_in(&dir).ok()?;
+        let used = self.render_inputs(store, project, &dir);
+        let changed = files.iter().map(|one| one.2).max().unwrap_or(0);
+        let old = self.old_key(&files, frame, &used);
+        let code = self.code_from(&dir, files).ok()?;
+        Some(Effect {
+            changed,
+            page: format!("{}{ENTRY}", self.address_of(project, name)),
+            key: self.code_key(&code, frame, &used),
+            old,
+            name: name.to_owned(),
+        })
     }
 
     /// Effect `name`'s version as it is here (`whole` false leaves out its own mark of what's beneath it); None when
@@ -880,12 +891,23 @@ impl Effects {
 
     /// Each effect on the timeline, with whether its render there is of its code now (effects.ts `needed`).
     pub fn needed(&self, store: &Store, project: &str) -> Vec<Needed> {
+        self.needed_for(store, project, |_| true)
+    }
+
+    /// Keep timeline order and the media of effects whose code is only on another computer.
+    pub(crate) fn needed_for(
+        &self,
+        store: &Store,
+        project: &str,
+        include: impl Fn(&str) -> bool,
+    ) -> Vec<Needed> {
         let Some(live) = store.get(project) else {
             return Vec::new();
         };
-        let effects = self.list(store, project);
+        let frame = Frame::of(&live.project);
         on_timeline(&live.project)
             .into_iter()
+            .filter(|name| include(name))
             .filter_map(|name| {
                 let media = live
                     .project
@@ -893,7 +915,7 @@ impl Effects {
                     .iter()
                     .find(|one| one.effect.as_deref() == Some(name.as_str()))?
                     .clone();
-                let current = effects.iter().find(|one| one.name == name).cloned();
+                let current = self.read_effect(store, project, &name, frame);
                 let fresh = match &current {
                     None => media.effect_key.is_some(),
                     Some(current) => media
@@ -1211,6 +1233,25 @@ mod tests {
         assert!(folder(store, "p1", "whole")
             .unwrap_err()
             .contains("is a link"));
+
+        assert!(app
+            .effects
+            .read_effect(
+                store,
+                "p1",
+                "whole",
+                Frame {
+                    width: 320,
+                    height: 180,
+                    fps: 30.
+                }
+            )
+            .is_none());
+        assert!(!app
+            .effects
+            .list(store, "p1")
+            .iter()
+            .any(|one| one.name == "whole"));
 
         // Links out go before an agent's turn; the rest, and what they led to, stay.
         symlink(outside.join("gone"), own.join("parts/dangling")).unwrap();

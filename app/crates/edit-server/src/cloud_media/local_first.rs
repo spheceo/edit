@@ -153,8 +153,21 @@ pub(super) fn room(app: &App, needed: u64) -> Result<(), String> {
 /// Where the disk can, the snapshot shares the source's blocks (twin.rs): it's
 /// there at once, takes no room, and the source, unchanged since it was
 /// hashed, needs no second reading.
-fn snapshot(app: &App, source: &Path, at: &Path, hex: &str) -> Result<(), String> {
+fn snapshot(app: &App, source: &Path, at: &Path, hex: &str, working: u64) -> Result<(), String> {
+    let admit = |extra: u64| {
+        let needed = working.saturating_add(extra);
+        if app
+            .cloud_media
+            .keep_free
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == crate::cache_cleanup::KEEP_FREE_BYTES
+        {
+            crate::cache_cleanup::prepare_import(app, needed);
+        }
+        room(app, needed)
+    };
     if at.exists() {
+        admit(0)?;
         file_size(at)?;
         if super::sha256_file(app, at)? != hex {
             return Err("the cached source has changed".to_owned());
@@ -164,12 +177,16 @@ fn snapshot(app: &App, source: &Path, at: &Path, hex: &str) -> Result<(), String
     let dir = parent(at)?;
     let shares = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     if edit_engine::twin::share(source, shares.path()) {
+        // The clone already exists and shares its blocks. Charging for the
+        // entire source again here used to strand completed cleans on APFS.
+        admit(0)?;
         if super::sha256_file(app, source)? != hex {
             return Err("the source changed during import".to_owned());
         }
         shares.persist_noclobber(at).map_err(|e| e.to_string())?;
         return Ok(());
     }
+    admit(file_size(source)?)?;
     let staging = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     let mut input = crate::drives::file_blocking(source, |path| std::fs::File::open(path))
         .map_err(|e| e.to_string())?;
@@ -183,7 +200,7 @@ fn snapshot(app: &App, source: &Path, at: &Path, hex: &str) -> Result<(), String
         if count == 0 {
             break;
         }
-        room(app, count as u64)?;
+        room(app, working.saturating_add(count as u64))?;
         let block = buffer.get(..count).ok_or("source read failed")?;
         hash.update(block);
         output.write_all(block).map_err(|e| e.to_string())?;
@@ -288,17 +305,11 @@ fn video(
     let cached_source = local_path(&cache, &masters::source_key(&original_key));
     let raw = local_path(&cache, &original_key);
     let _cache_files = crate::file_pins::pin([&input, &cached_source, &raw, &master, &at]);
-    let needed = if !cached_source.exists() && !raw.exists() {
-        let working_estimate =
-            (item.probe.duration.max(0.) * (1_800_000. + 128_000.) * 1.25 / 8.).ceil() as u64;
-        file_size(&input)?.saturating_add(working_estimate)
-    } else {
+    let working_bytes = if cached_source.is_file() || raw.is_file() {
         0
+    } else {
+        (item.probe.duration.max(0.) * (1_800_000. + 128_000.) * 1.25 / 8.).ceil() as u64
     };
-    if make_room {
-        crate::cache_cleanup::prepare_import(app, needed);
-    }
-    room(app, needed)?;
     // Decode a stable, hash-checked source. A recording replaced while the
     // encoder runs must never populate another recording's cache keys.
     let folder = tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
@@ -311,7 +322,7 @@ fn video(
             .path()
             .join(format!("source.{}", super::extension_of(&item.name)))
     };
-    snapshot(app, &input, &stable, &hex)?;
+    snapshot(app, &input, &stable, &hex, working_bytes)?;
     let ownable = local && masters::ownable(&stable, &item.probe);
     let mut made =
         outside && file_size(&master).is_ok() && masters::reusable(&stable, &master, true);
@@ -899,10 +910,7 @@ fn registered(
         }
         item.probe = edit_engine::media::probe(&original)?;
     } else {
-        if !original.exists() {
-            room(app, file_size(input)?)?;
-        }
-        snapshot(app, input, &original, hex)?;
+        snapshot(app, input, &original, hex, 0)?;
     }
     let size = file_size(&original)?;
     if ready && record.bytes() != 0 && record.bytes() != size {
@@ -1036,6 +1044,37 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_snapshot_charges_for_copied_blocks_and_always_reserves_the_working_copy() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(dir.path())).unwrap();
+        let source = dir.path().join("cleaned.mp4");
+        let dest = dir.path().join("kept.mp4");
+        let probe = dir.path().join("trial.mp4");
+        fs::File::create(&source)
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
+        let hex = super::super::sha256_file(&app, &source).unwrap();
+        let shares = edit_engine::twin::share(&source, &probe);
+        let keep = &app.cloud_media.keep_free;
+        keep.store(u64::MAX, Ordering::Relaxed);
+        assert!(snapshot(&app, &source, &dest, &hex, 1).is_err());
+        assert!(!dest.exists());
+        let free = crate::cache_cleanup::free_bytes(&app.store.cache_dir());
+        keep.store(free.saturating_sub(32 << 20), Ordering::Relaxed);
+        let result = snapshot(&app, &source, &dest, &hex, 1 << 20);
+        assert_eq!(result.is_ok(), shares, "{result:?}");
+        keep.store(0, Ordering::Relaxed);
+        if !shares {
+            snapshot(&app, &source, &dest, &hex, 1 << 20).unwrap();
+        }
+        fs::write(&source, b"replaced").unwrap();
+        assert_eq!(file_size(&dest).unwrap(), 64 << 20);
+        assert!(snapshot(&app, &source, &dest, "changed", 0).is_err());
+    }
 
     /// A project whose recording stands in for a master nobody has made yet, and the job that makes it.
     fn waiting(home: &Path) -> (Arc<App>, String, Coming, String) {

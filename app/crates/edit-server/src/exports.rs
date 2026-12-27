@@ -3939,60 +3939,40 @@ fn start_archive(app: Arc<App>, job: Job) {
 /// What starts exports (and batches of marked stretches) again after a restart or a wait (`Jobs::resume`). Holds the
 /// app weakly: the table it's kept in is the app's.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let weak = Arc::downgrade(app);
-    let mut out: Resumers = HashMap::new();
-    let archives = weak.clone();
-    out.insert(
-        "archive".to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = archives.clone();
-            Box::pin(async move {
-                let app = weak
-                    .upgrade()
-                    .ok_or_else(|| Resume::Gone("Edit is stopping".to_owned()))?;
-                start_archive(app, job);
-                Ok(())
-            })
+    crate::jobs::Resumers::from([
+        crate::jobs::handler(app, "archive", |app, job| async move {
+            start_archive(app, job);
+            Ok(())
         }),
-    );
-    out.insert(
-        "export".to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                if crate::ranges::is_batch(&job) {
-                    return crate::ranges::carry_on(&app, job).await;
-                }
-                if graphics_wait(&job) {
-                    let (options, output, extra) = request(&job).map_err(Resume::from)?;
-                    let mark = match &extra.watermark {
-                        Some(name) => Some(resolve_mark(&app, name).await.map_err(Resume::from)?),
-                        None => None,
-                    };
-                    let Some(preparing) =
-                        claim_preparation(&app, &job.project, Some(&job)).map_err(Resume::from)?
-                    else {
-                        return Ok(());
-                    };
-                    return prepare(preparing, options, output, extra, mark)
-                        .await
-                        .map(|_| ())
-                        .map_err(Resume::from);
-                }
-                let mark = match job.args.get("watermark").and_then(Value::as_str) {
-                    Some(mark) => Some(resolve_mark(&app, mark).await.map_err(Resume::from)?),
+        crate::jobs::handler(app, "export", |app, job| async move {
+            if crate::ranges::is_batch(&job) {
+                return crate::ranges::carry_on(&app, job).await;
+            }
+            if graphics_wait(&job) {
+                let (options, output, extra) = request(&job)?;
+                let mark = match &extra.watermark {
+                    Some(name) => Some(resolve_mark(&app, name).await?),
                     None => None,
                 };
-                tokio::task::spawn_blocking(move || resume(&app, &job, mark))
+                let Some(preparing) =
+                    claim_preparation(&app, &job.project, Some(&job)).map_err(Resume::from)?
+                else {
+                    return Ok(());
+                };
+                return prepare(preparing, options, output, extra, mark)
                     .await
-                    .map_err(|error| Resume::from(format!("its restart crashed ({error})")))?
-            })
+                    .map(|_| ())
+                    .map_err(Resume::from);
+            }
+            let mark = match job.args.get("watermark").and_then(Value::as_str) {
+                Some(mark) => Some(resolve_mark(&app, mark).await?),
+                None => None,
+            };
+            tokio::task::spawn_blocking(move || resume(&app, &job, mark))
+                .await
+                .map_err(|error| Resume::from(format!("its restart crashed ({error})")))?
         }),
-    );
-    out
+    ])
 }
 
 /// Project `id`'s exports as `GET …/exports` lists them (routes.ts `exportsOf`).

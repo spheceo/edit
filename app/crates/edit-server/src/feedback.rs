@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::jobs::{Job, Resume, Resumers};
+use crate::jobs::{Resume, Resumers};
 use crate::mcp::registry::{text, Answer, Caller, ToolCall};
 use crate::mcp::stable_stringify;
 use crate::mcp::tools::project::js_number;
@@ -2525,56 +2525,42 @@ async fn follow_fix(app: &Arc<App>, project: &str, ids: &[String]) -> Result<(),
 
 /// A fix a restart cut short, followed again to its end (the `fix` job's resumer).
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let mut out: Resumers = HashMap::new();
-    let weak = Arc::downgrade(app);
-    out.insert(
-        "fix".to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                if readying(&app, &job.project) {
-                    return Ok(());
-                }
-                if app.store.get(&job.project).is_none() {
-                    return Err(Resume::Gone("the project is gone".to_owned()));
-                }
-                let at = job
-                    .args
-                    .get("at")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(job.started_ms);
-                if now_ms().saturating_sub(at) > FIX_TURN_MS {
-                    return Err(Resume::Gone(format!(
-                        "its fix began more than {} hours ago",
-                        FIX_TURN_MS / 3_600_000
-                    )));
-                }
-                let ids: Vec<String> = job
-                    .args
-                    .get("noteIds")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect();
-                with_fixes(&app, |fixes| fixes.readying.insert(job.project.clone()));
-                diag::info(
-                    "review",
-                    &format!(
-                        "{}: following the feedback fix a restart cut short",
-                        job.project
-                    ),
-                );
-                follow_in_background(&app, &job.project, ids, (follow_ms() * 6).min(30_000));
-                Ok(())
-            })
-        }),
-    );
-    out
+    crate::jobs::Resumers::from([crate::jobs::handler(app, "fix", |app, job| async move {
+        if readying(&app, &job.project) {
+            return Ok(());
+        }
+        job.project_in(&app)?;
+        let at = job
+            .args
+            .get("at")
+            .and_then(Value::as_u64)
+            .unwrap_or(job.started_ms);
+        if now_ms().saturating_sub(at) > FIX_TURN_MS {
+            return Err(Resume::Gone(format!(
+                "its fix began more than {} hours ago",
+                FIX_TURN_MS / 3_600_000
+            )));
+        }
+        let ids: Vec<String> = job
+            .args
+            .get("noteIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        with_fixes(&app, |fixes| fixes.readying.insert(job.project.clone()));
+        diag::info(
+            "review",
+            &format!(
+                "{}: following the feedback fix a restart cut short",
+                job.project
+            ),
+        );
+        follow_in_background(&app, &job.project, ids, (follow_ms() * 6).min(30_000));
+        Ok(())
+    })])
 }
 
 /// A share through any relay but the live one is stored in dev, which the review site never reads.

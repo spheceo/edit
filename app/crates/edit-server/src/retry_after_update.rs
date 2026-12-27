@@ -1,4 +1,4 @@
-//! On a new build mark recent, already exported shares and failed standalone exports.
+//! On a new build retry failed exports, ready shares and previously stranded clean imports.
 //! Take one per idle minute, shares first. Check the cloud without acquiring a lock,
 //! and never replace a newer request while waiting for those checks.
 use crate::{
@@ -20,6 +20,17 @@ fn share(job: &Job, now: u64) -> bool {
         && now.saturating_sub(job.updated_ms) < WEEK
         && job.args.get("id").is_some_and(Value::is_string)
         && (!job.args.contains_key("export") || job.args.get("path").is_some_and(Value::is_string))
+}
+
+// Older builds left a ticketed clean failed when the last import ran out of
+// room. Its recovered run uses the usual space checks and durable retry timer.
+fn stranded(job: &Job, now: u64) -> bool {
+    job.kind == "clean"
+        && job.state == State::Failed
+        && now.saturating_sub(job.updated_ms) < WEEK
+        && job.args.get("ticket").is_some_and(Value::is_string)
+        && job.args.get("request").is_some_and(Value::is_object)
+        && job.error.as_deref().and_then(failure::surely_words) == Some(failure::Kind::Room)
 }
 
 fn note(jobs: &Jobs, build: &str, now: u64) -> std::io::Result<()> {
@@ -49,8 +60,9 @@ fn note(jobs: &Jobs, build: &str, now: u64) -> std::io::Result<()> {
             && !shares.contains(j.project.as_str())
             && j.args.get("options").is_some_and(Value::is_object)
             && exports::request(j).is_ok_and(|(_, _, extra)| !extra.share && !extra.stretch);
-        let retry =
-            ((share(j, now) || export) && j.build.as_deref() != Some(build)).then_some(build);
+        let retry = ((share(j, now) || export || stranded(j, now))
+            && j.build.as_deref() != Some(build))
+        .then_some(build);
         if j.retry.as_deref() != retry {
             jobs.queue_retry(&j.key, retry);
         }
@@ -67,7 +79,7 @@ fn next(jobs: &Jobs, build: &str) -> Option<Job> {
         .filter(|j| {
             j.state == State::Failed
                 && j.retry.as_deref() == Some(build)
-                && matches!(j.kind.as_str(), "share" | "export")
+                && matches!(j.kind.as_str(), "share" | "export" | "clean")
         })
         .min_by_key(|j| (j.kind != "share", j.updated_ms))
 }
@@ -80,7 +92,7 @@ fn busy(app: &App) -> bool {
             j.state == State::Running
                 && matches!(
                     j.kind.as_str(),
-                    "export" | "case" | "script" | "fix" | "import"
+                    "export" | "case" | "script" | "fix" | "import" | "clean"
                 )
         })
 }
@@ -106,6 +118,10 @@ async fn allowed(app: &App, j: &Job) -> Result<(), String> {
     let id = &j.project;
     available(app, id).await?;
 
+    if j.kind == "clean" && (!stranded(j, now_ms()) || !app.store.unchanged_since(id, j.updated_ms))
+    {
+        return Err("clean expired or edit changed since".into());
+    }
     if j.kind == "share" {
         if !share(j, now_ms()) {
             return Err("share expired".into());
@@ -157,12 +173,14 @@ async fn step(app: &Arc<App>) -> Result<(), String> {
     let Some(job) = next(&app.jobs, current_build()) else {
         return Ok(());
     };
-    if !app.cloud.enabled() || busy(app) {
+    if (!app.cloud.enabled() && (job.kind != "clean" || app.cloud_projects.is_cloud(&job.project)))
+        || busy(app)
+    {
         return Ok(());
     }
-    let is_share = job.kind == "share";
+    let resume = job.kind != "export";
     let safe = allowed(app, &job).await;
-    if busy(app) || !app.jobs.take_retry(&job, is_share && safe.is_ok()) {
+    if busy(app) || !app.jobs.take_retry(&job, resume && safe.is_ok()) {
         return Ok(());
     }
     if let Err(reason) = safe {
@@ -170,7 +188,7 @@ async fn step(app: &Arc<App>) -> Result<(), String> {
         return Ok(());
     }
     crate::diag::info("update", &format!("{}: {NOTE}", job.key));
-    if !is_share {
+    if !resume {
         let (options, path, mut extra) = exports::request(&job)?;
         extra.note = Some(NOTE.into());
         extra.fresh_chunks = matches!(
@@ -188,14 +206,17 @@ async fn step(app: &Arc<App>) -> Result<(), String> {
             exports::start_ready(app, &job.project, options, path, extra, mark).await?;
         }
     } else {
-        let resume = reviews::resumers(app)
-            .remove("share")
-            .ok_or("missing share resumer")?;
-        if resume(job.clone()).await.is_err() {
+        let mut handlers = if job.kind == "clean" {
+            crate::clean::resumers(app)
+        } else {
+            reviews::resumers(app)
+        };
+        let resume = handlers.remove(&job.kind).ok_or("missing resumer")?;
+        if let Err(reason) = resume(job.clone()).await {
             app.jobs.settle(
                 &job.key,
                 State::Failed,
-                Some("couldn't resume sharing"),
+                Some(&format!("couldn't resume {}: {reason:?}", job.kind)),
                 Some(current_build()),
             );
         }
@@ -281,6 +302,36 @@ mod tests {
         assert!(next(&jobs, "new").is_none());
         note(&jobs, "newer", now_ms()).unwrap();
         assert_eq!(next(&jobs, "newer").unwrap().key, job.key);
+    }
+
+    #[tokio::test]
+    async fn a_stranded_clean_can_resume_only_while_its_project_is_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let jobs = &app.jobs;
+        let project = edit_core::Project::new("one".into(), "One".into(), Default::default());
+        app.store.put(project, "test").unwrap();
+        let ticket = json!({"ticket":"keep","request":{"media":"m1"}});
+        let key = failed(jobs, "clean", "one", ticket.clone());
+        failed(jobs, "clean", "manual", json!({}));
+        failed(jobs, "clean", "other", ticket);
+        let room = "not enough disk space to keep the source and its working copy (at least 207 MB more needed for this file)";
+        for key in [&key[..], "clean:manual"] {
+            jobs.settle(key, State::Failed, Some(room), Some("old"));
+        }
+        note(jobs, "new", now_ms()).unwrap();
+        let job = next(jobs, "new").unwrap();
+        assert_eq!(job.key, key);
+        assert!(allowed(&app, &job).await.is_ok());
+        assert!(!stranded(&job, job.updated_ms + WEEK));
+        assert!(jobs.get("clean:manual").unwrap().retry.is_none());
+        assert!(jobs.get("clean:other").unwrap().retry.is_none());
+        let path = home.path().join("projects/one.json");
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3))
+            .unwrap();
+        assert!(allowed(&app, &job).await.is_err());
     }
 
     #[test]

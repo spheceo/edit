@@ -405,21 +405,9 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
 
 /// What starts a script's tries again after a restart, or when their wait falls due.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let mut out: Resumers = std::collections::HashMap::new();
-    let weak = Arc::downgrade(app);
-    out.insert(
-        KIND.to_owned(),
-        Arc::new(move |job: crate::jobs::Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                try_again(&app, &job.project).await
-            })
-        }),
-    );
-    out
+    crate::jobs::Resumers::from([crate::jobs::handler(app, KIND, |app, job| async move {
+        try_again(&app, &job.project).await
+    })])
 }
 
 #[cfg(test)]

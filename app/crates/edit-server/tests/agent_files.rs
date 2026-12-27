@@ -335,3 +335,58 @@ async fn a_look_and_an_export_are_held_to_the_projects_own() {
     }
     assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "made up");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_can_import_its_clean_range_without_borrowing_access_from_chat() {
+    let Some(ffmpeg) = common::ffmpeg() else {
+        return;
+    };
+    let home = Home::new();
+    let client = open(&home);
+    let id = client.new_project("One").await;
+    let other = client.new_project("Another").await;
+    let previews = client.app.store.cache_dir().join("clean-preview");
+    let dir = previews.join(&id).join("portion");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("after.mp4");
+    assert!(std::process::Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:size=64x64:duration=1",
+            "-c:v",
+            "libx264"
+        ])
+        .arg(&file)
+        .status()
+        .unwrap()
+        .success());
+    let path = file.to_str().unwrap();
+    assert!(!opens(&client, &other, path).await);
+    #[cfg(unix)]
+    {
+        let secret = Files::new();
+        let link = dir.join("escape.txt");
+        std::os::unix::fs::symlink(secret.at("brief.txt"), &link).unwrap();
+        assert!(!opens(&client, &id, link.to_str().unwrap()).await);
+        std::os::unix::fs::symlink(&dir, previews.join(&other)).unwrap();
+        assert!(!opens(&client, &other, path).await);
+    }
+    // Only the finished clip is imported when a caller supplies its preview folder.
+    std::fs::copy(&file, dir.join("before.mp4")).unwrap();
+    let (failed, said) = tool(&client, &id, "import_media", json!({"paths":[dir]})).await;
+    assert!(!failed && !said.contains("errors:"), "{said}");
+    assert!(opens(&client, &id, path).await);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let live = client.app.store.get(&id).unwrap();
+    assert!(!live.project.media.is_empty());
+    for item in &live.project.media {
+        assert!(
+            item.name.starts_with("after") && Path::new(&item.path).is_file(),
+            "{item:?}"
+        );
+    }
+}

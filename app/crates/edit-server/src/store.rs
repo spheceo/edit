@@ -229,6 +229,24 @@ impl Store {
         self.home.join("cache")
     }
 
+    /// A preview belongs to one project. Follow a relocated cache, never
+    /// a preview folder redirected to another project or elsewhere.
+    pub(crate) fn clean_previews(&self, project: &str) -> Result<PathBuf, String> {
+        if !valid_id(project) {
+            return Err("invalid project".to_owned());
+        }
+        let mut path = self.cache_dir().canonicalize().map_err(|e| e.to_string())?;
+        for part in ["clean-preview", project] {
+            path.push(part);
+            match path.symlink_metadata() {
+                Ok(meta) if !meta.is_dir() => return Err("unsafe clean preview folder".to_owned()),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+                _ => {}
+            }
+        }
+        Ok(path)
+    }
+
     /// Where media made for a project is kept (uploads, renders).
     pub fn uploads_dir(&self, project: &str) -> PathBuf {
         self.home.join("media").join(project)
@@ -236,6 +254,17 @@ impl Store {
 
     fn path(&self, id: &str) -> PathBuf {
         self.home.join("projects").join(format!("{id}.json"))
+    }
+
+    pub(crate) fn unchanged_since(&self, id: &str, at_ms: u64) -> bool {
+        valid_id(id)
+            && self
+                .path(id)
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|at| at.as_millis() <= u128::from(at_ms))
     }
 
     fn rev_path(&self, id: &str) -> PathBuf {

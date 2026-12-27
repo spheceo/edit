@@ -77,7 +77,7 @@ pub(crate) async fn preview(
             let original = super::resolve_original_media(&live.project, &media)?;
             range(start, end, original.duration)?;
             let path = PathBuf::from(super::local_original_path(&app, original)?);
-            let dir = app.store.cache_dir().join("clean-preview").join(&id);
+            let dir = app.store.clean_previews(&id)?;
             let scratch =
                 crate::effects::Scratch::new(&dir, "watermark-").map_err(|e| e.to_string())?;
             let overview = with_astra.then(|| scratch.path().join("overview.mp4"));

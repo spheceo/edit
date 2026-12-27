@@ -3771,82 +3771,60 @@ async fn language_full(
 
 /// The share and full-quality rows a restart cut short, carried on.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let mut out: Resumers = HashMap::new();
-    let weak = Arc::downgrade(app);
-    out.insert(
-        "share".to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                if app.store.get(&job.project).is_none() {
-                    return Err(Resume::Gone("the project is gone".to_owned()));
-                }
-                if app.reviews.sharing_now(&job.project) {
-                    return Ok(());
-                }
-                if !app.cloud.enabled() {
-                    app.jobs.settle(
-                        &job.key,
-                        State::Failed,
-                        Some("sharing needs Edit's cloud (sign in)"),
-                        Some(crate::config::current_build()),
+    crate::jobs::Resumers::from([
+        crate::jobs::handler(app, "share", |app, job| async move {
+            job.project_in(&app)?;
+            if app.reviews.sharing_now(&job.project) {
+                return Ok(());
+            }
+            if !app.cloud.enabled() {
+                app.jobs.settle(
+                    &job.key,
+                    State::Failed,
+                    Some("sharing needs Edit's cloud (sign in)"),
+                    Some(crate::config::current_build()),
+                );
+                return Ok(());
+            }
+            let at = job.step.clone().unwrap_or_else(|| "sharing".to_owned());
+            app.reviews.say(&job.project, &at);
+            let (app, project) = (Arc::clone(&app), job.project.clone());
+            tokio::spawn(async move {
+                if let Err(error) = run_share(&app, &project).await {
+                    crate::diag::warn(
+                        "review",
+                        &format!("sharing {project} after the restart: {error}"),
                     );
-                    return Ok(());
                 }
-                let at = job.step.clone().unwrap_or_else(|| "sharing".to_owned());
-                app.reviews.say(&job.project, &at);
-                let (app, project) = (Arc::clone(&app), job.project.clone());
-                tokio::spawn(async move {
-                    if let Err(error) = run_share(&app, &project).await {
-                        crate::diag::warn(
-                            "review",
-                            &format!("sharing {project} after the restart: {error}"),
-                        );
-                    }
-                });
-                Ok(())
-            })
+            });
+            Ok(())
         }),
-    );
-    let weak = Arc::downgrade(app);
-    out.insert(
-        "full".to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                let text = |name: &str| {
-                    job.args
-                        .get(name)
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                };
-                let (Some(name), Some(path), Some(key)) = (text("name"), text("path"), text("key"))
-                else {
-                    return Err(Resume::Gone("no file kept".to_owned()));
-                };
-                let version = job.args.get("version").and_then(Value::as_i64);
-                let source = text("sourceId").unwrap_or_else(|| job.project.clone());
-                let full = Full {
-                    language: text("language"),
-                    name,
-                    path,
-                    key,
-                };
-                let (app, project) = (Arc::clone(&app), job.project.clone());
-                tokio::spawn(async move {
-                    full_behind(&app, &project, &full, version, &source).await;
-                });
-                Ok(())
-            })
+        crate::jobs::handler(app, "full", |app, job| async move {
+            let text = |name: &str| {
+                job.args
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            let (Some(name), Some(path), Some(key)) = (text("name"), text("path"), text("key"))
+            else {
+                return Err(Resume::Gone("no file kept".to_owned()));
+            };
+            let version = job.args.get("version").and_then(Value::as_i64);
+            let source = text("sourceId").unwrap_or_else(|| job.project.clone());
+            let full = Full {
+                language: text("language"),
+                name,
+                path,
+                key,
+            };
+            let (app, project) = (Arc::clone(&app), job.project.clone());
+            tokio::spawn(async move {
+                full_behind(&app, &project, &full, version, &source).await;
+            });
+            Ok(())
         }),
-    );
-    out
+    ])
 }
 
 // ── Following the reviews while Edit runs ──

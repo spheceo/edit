@@ -184,6 +184,13 @@ pub struct Job {
 }
 
 impl Job {
+    /// Jobs that need an edit can only resume while that edit still exists.
+    pub(crate) fn project_in(&self, app: &crate::App) -> Result<crate::store::Live, Resume> {
+        app.store
+            .get(&self.project)
+            .ok_or_else(|| Resume::Gone("the project is gone".to_owned()))
+    }
+
     /// Still to do (not done, failed or given up).
     pub fn live(&self) -> bool {
         matches!(self.state, State::Queued | State::Running | State::Waiting)
@@ -287,6 +294,24 @@ pub type ResumeFuture = Pin<Box<dyn Future<Output = Result<(), Resume>> + Send>>
 pub type Resumer = Arc<dyn Fn(Job) -> ResumeFuture + Send + Sync>;
 /// What starts each kind again, by kind.
 pub type Resumers = HashMap<String, Resumer>;
+
+/// The runner belongs to the application. Only hold the application alive while
+/// actually starting a job, and never restart work after it has shut down.
+pub(crate) fn handler<F>(
+    app: &Arc<crate::App>,
+    kind: &str,
+    run: impl Fn(Arc<crate::App>, Job) -> F + Send + Sync + 'static,
+) -> (String, Resumer)
+where
+    F: Future<Output = Result<(), Resume>> + Send + 'static,
+{
+    let weak = Arc::downgrade(app);
+    let resume: Resumer = Arc::new(move |job| match weak.upgrade() {
+        Some(app) => Box::pin(run(app, job)),
+        None => Box::pin(async { Err(Resume::Gone("Edit is stopping".to_owned())) }),
+    });
+    (kind.to_owned(), resume)
+}
 
 type Listener<T> = Arc<dyn Fn(&T) + Send + Sync>;
 type RoomCheck = Arc<dyn Fn(u64) -> bool + Send + Sync>;
@@ -1185,8 +1210,8 @@ impl Inner {
     }
 
     /// Consume only the failure we examined. A manual retry or a replacement while
-    /// checking the cloud must never be overwritten. A share resumes its saved step.
-    pub(crate) fn take_retry(&self, expected: &Job, resume_share: bool) -> bool {
+    /// checking the cloud must never be overwritten. Resume the saved step only after checking the project.
+    pub(crate) fn take_retry(&self, expected: &Job, resume_saved: bool) -> bool {
         self.change(|jobs| {
             let Some(row) = jobs
                 .iter_mut()
@@ -1195,7 +1220,7 @@ impl Inner {
                 return (false, false);
             };
             row.retry = None;
-            if resume_share {
+            if resume_saved {
                 row.state = State::Running;
                 row.error = None;
                 row.build = None;

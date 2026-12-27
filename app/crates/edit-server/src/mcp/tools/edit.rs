@@ -861,7 +861,7 @@ pub async fn import_media(call: ToolCall) -> Answer {
     let tool = call.clone();
     let mut imported = blocking(move || {
         let paths = if tool.caller.in_app {
-            out_of_effects(&tool, paths)?
+            keep_generated(&tool, paths)?
         } else {
             paths
         };
@@ -882,26 +882,35 @@ pub async fn import_media(call: ToolCall) -> Answer {
     )))
 }
 
-/// Pictures, footage and sound in the effects folder copied beside the project's media first: an agent can put a link
-/// where a file was there, and media is read by its path long after it's imported.
-fn out_of_effects(call: &ToolCall, paths: Vec<String>) -> Result<Vec<String>, String> {
+/// Effects can be edited and previews cleared. Import a stable project copy.
+/// A portion folder names only after.mp4. Never expand an arbitrary directory.
+fn keep_generated(call: &ToolCall, paths: Vec<String>) -> Result<Vec<String>, String> {
     let store = &call.app.store;
-    let Ok(effects) = path_guard::real(&crate::effects::root(store, &call.project)) else {
-        return Ok(paths);
-    };
-    let dir = store.uploads_dir(&call.project).join("from-effects");
+    let effects = path_guard::real(&crate::effects::root(store, &call.project)).ok();
+    let previews = store.clean_previews(&call.project).ok();
     paths
         .into_iter()
         .map(|given| {
-            let path = Path::new(&given);
-            if !path.starts_with(&effects) || !(is_media_path(path) || is_image_path(path)) {
+            let mut path = Path::new(&given).to_path_buf();
+            let folder = if previews.as_ref().is_some_and(|root| path.starts_with(root)) {
+                if path.is_dir() {
+                    path.push("after.mp4");
+                }
+                "from-clean"
+            } else if effects.as_ref().is_some_and(|root| path.starts_with(root)) {
+                "from-effects"
+            } else {
+                return Ok(given);
+            };
+            if !(is_media_path(&path) || is_image_path(&path)) {
                 return Ok(given);
             }
+            let dir = store.uploads_dir(&call.project).join(folder);
             let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            crate::uploads::keep_file(&dir, path, &name, false)
+            crate::uploads::keep_file(&dir, &path, &name, false)
                 .map(|kept| kept.to_string_lossy().into_owned())
                 .map_err(|error| format!("{name} couldn't be kept: {error}"))
         })

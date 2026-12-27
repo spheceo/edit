@@ -36,7 +36,7 @@ use serde_json::{json, Map, Value};
 use crate::diag;
 use crate::failure::{self, Kind};
 use crate::files::{now_ms, write_atomic};
-use crate::jobs::{self, Job, Resume, Resumers, Settled, State};
+use crate::jobs::{self, Resume, Resumers, Settled, State};
 use crate::App;
 
 /// The row a project's missing footage waits in.
@@ -780,28 +780,14 @@ fn after_retry(app: &App, id: &str) -> Option<Value> {
 
 /// What starts a project's tries again after a restart, or when its wait falls due.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let weak = Arc::downgrade(app);
-    let mut out: Resumers = HashMap::new();
-    out.insert(
-        KIND.to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                let project = job.project.clone();
-                if app.store.get(&project).is_none() {
-                    return Err(Resume::Gone("the project is gone".into()));
-                }
-                try_again(&app, &project, false).await.ok_or_else(|| {
-                    Resume::from("Couldn't check the project's missing media.".to_owned())
-                })?;
-                Ok(())
-            })
-        }),
-    );
-    out
+    crate::jobs::Resumers::from([crate::jobs::handler(app, KIND, |app, job| async move {
+        let project = job.project.clone();
+        job.project_in(&app)?;
+        try_again(&app, &project, false).await.ok_or_else(|| {
+            Resume::from("Couldn't check the project's missing media.".to_owned())
+        })?;
+        Ok(())
+    })])
 }
 
 #[cfg(test)]

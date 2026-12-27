@@ -1412,44 +1412,32 @@ async fn hand_on(
 
 /// What carries a hunt on after a restart: from what it kept, nothing searched or added twice.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let mut out: Resumers = HashMap::new();
-    let weak = Arc::downgrade(app);
-    out.insert(
-        KIND.to_owned(),
-        Arc::new(move |job: crate::jobs::Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                let id = job.project.clone();
-                let data = super::data_of(&app);
-                let dir = store::script_dir(&data, &id)
-                    .map_err(|_| Resume::Gone("the script is gone".to_owned()))?;
-                let looked = dir.clone();
-                let found = tokio::task::spawn_blocking(move || {
-                    let title = store::read(&looked)
-                        .ok()
-                        .map(|script| store::text(&script, "title").to_owned());
-                    (kept(&looked).is_some(), title)
-                })
-                .await
-                .unwrap_or((false, None));
-                let (true, Some(title)) = found else {
-                    return Err(Resume::Gone(
-                        "its footage search's notes are gone".to_owned(),
-                    ));
-                };
-                if app.script.jobs.running(&id) {
-                    return Err(Resume::Gone("Claude is on the script already".to_owned()));
-                }
-                launch(&app, &id, &dir, &title)
-                    .map(|_| ())
-                    .map_err(Resume::Gone)
-            })
-        }),
-    );
-    out
+    crate::jobs::Resumers::from([crate::jobs::handler(app, KIND, |app, job| async move {
+        let id = job.project.clone();
+        let data = super::data_of(&app);
+        let dir = store::script_dir(&data, &id)
+            .map_err(|_| Resume::Gone("the script is gone".to_owned()))?;
+        let looked = dir.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let title = store::read(&looked)
+                .ok()
+                .map(|script| store::text(&script, "title").to_owned());
+            (kept(&looked).is_some(), title)
+        })
+        .await
+        .unwrap_or((false, None));
+        let (true, Some(title)) = found else {
+            return Err(Resume::Gone(
+                "its footage search's notes are gone".to_owned(),
+            ));
+        };
+        if app.script.jobs.running(&id) {
+            return Err(Resume::Gone("Claude is on the script already".to_owned()));
+        }
+        launch(&app, &id, &dir, &title)
+            .map(|_| ())
+            .map_err(Resume::Gone)
+    })])
 }
 
 #[cfg(test)]

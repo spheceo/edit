@@ -601,10 +601,42 @@ pub fn local_original(cache: &Path, key: &str, used: bool) -> Option<PathBuf> {
     local_original_checked(cache, key, used).ok().flatten()
 }
 
+/// A downloaded original can be filed by content or still be at its recorded
+/// location. Only use a whole file. A partial download is never a master.
+pub(crate) fn original_here(
+    cache: &Path,
+    key: &str,
+    size: u64,
+    used: bool,
+) -> Result<Option<PathBuf>, String> {
+    if !valid_key(key) {
+        return Ok(None);
+    }
+    let indexed = checked_recording(cache, key, used, size);
+    if matches!(indexed, Ok(Some(_))) {
+        return indexed;
+    }
+    let file = local_path(cache, key);
+    if complete_copy(&file, size) {
+        Ok(Some(file))
+    } else {
+        indexed
+    }
+}
+
 pub(crate) fn local_original_checked(
     cache: &Path,
     key: &str,
     used: bool,
+) -> Result<Option<PathBuf>, String> {
+    checked_recording(cache, key, used, 0)
+}
+
+fn checked_recording(
+    cache: &Path,
+    key: &str,
+    used: bool,
+    size: u64,
 ) -> Result<Option<PathBuf>, String> {
     let mut known = read_local_originals(cache);
     let Some(entry) = known.get_mut(key) else {
@@ -624,6 +656,7 @@ pub(crate) fn local_original_checked(
     if !(meta.is_file()
         && meta.len() > 0
         && meta.len() == entry.size
+        && (size == 0 || entry.size == size)
         && same_ms(mtime_ms(&meta), entry.mtime_ms))
     {
         return Ok(None);
@@ -1335,21 +1368,9 @@ fn resume_upload(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
 
 /// What starts the uploads again after a restart.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let weak = Arc::downgrade(app);
-    let mut out: Resumers = HashMap::new();
-    out.insert(
-        "upload".to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                resume_upload(&app, &job)
-            })
-        }),
-    );
-    out
+    crate::jobs::Resumers::from([crate::jobs::handler(app, "upload", |app, job| async move {
+        resume_upload(&app, &job)
+    })])
 }
 
 /// Every upload job still to do whose original goes up: said to the cloud as going up (cloud.ts `goingUp`).
@@ -2322,10 +2343,7 @@ pub(crate) fn for_export_checked(app: &Arc<App>, project: &Project) -> Result<Pr
         {
             continue;
         }
-        let here = local_original_checked(&cache, &original, true)?.or_else(|| {
-            Some(local_path(&cache, &original)).filter(|path| complete_copy(path, cloud.size))
-        });
-        if let Some(here) = here {
+        if let Some(here) = original_here(&cache, &original, cloud.size, true)? {
             media.path = here.to_string_lossy().into_owned();
         } else if app.cloud.enabled() && image {
             // Dec 18: exports skipped cloud stills, which image decoders need on disk.
@@ -2380,8 +2398,7 @@ pub(crate) fn export_reads_cloud(app: &App, project: &Project, start: i64, end: 
         shown.contains(media.id.as_str())
             && from_cloud
             && valid_key(key)
-            && !matches!(local_original_checked(&cache, key, false), Ok(Some(_)))
-            && !complete_copy(&local_path(&cache, key), cloud.size)
+            && !matches!(original_here(&cache, key, cloud.size, false), Ok(Some(_)))
             && app
                 .blocks
                 .size_of(key)

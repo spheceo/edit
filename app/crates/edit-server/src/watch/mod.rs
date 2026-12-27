@@ -1409,31 +1409,21 @@ pub(crate) fn watching(app: &App, project: &str) -> bool {
 /// valid unless the inputs changed. Background work must still respect the
 /// rough-word guard and must never force a paid transcription.
 pub fn resumers(app: &Arc<App>) -> crate::jobs::Resumers {
-    let weak = Arc::downgrade(app);
-    let resume: crate::jobs::Resumer = Arc::new(move |job| {
-        let weak = weak.clone();
-        Box::pin(async move {
-            let Some(app) = weak.upgrade() else {
-                return Err(crate::jobs::Resume::Gone("Edit is stopping".into()));
+    crate::jobs::Resumers::from([crate::jobs::handler(app, "watch", |app, job| async move {
+        job.project_in(&app)?;
+        let id = job.project;
+        tokio::spawn(async move {
+            let options = Options {
+                background: true,
+                force: false,
+                segments: None,
             };
-            let id = job.project;
-            if app.store.get(&id).is_none() {
-                return Err(crate::jobs::Resume::Gone("the project is gone".into()));
+            if let Err(error) = watch_footage(&app, &id, options).await {
+                crate::diag::warn("watch", &format!("resuming watch of {id}: {error}"));
             }
-            tokio::spawn(async move {
-                let options = Options {
-                    background: true,
-                    force: false,
-                    segments: None,
-                };
-                if let Err(error) = watch_footage(&app, &id, options).await {
-                    crate::diag::warn("watch", &format!("resuming watch of {id}: {error}"));
-                }
-            });
-            Ok(())
-        })
-    });
-    HashMap::from([("watch".to_owned(), resume)])
+        });
+        Ok(())
+    })])
 }
 
 /// Watches the project's footage: corrects who says each line in the transcripts and sets the segments.

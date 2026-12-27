@@ -1483,9 +1483,9 @@ pub fn preview_project_clean(
     validate_guidance(args, &targets)?;
     let state = read_state(app, &input);
     let options = merge_options(state.as_ref().and_then(|s| s.settings(id)), args);
-    let dir = app.store.cache_dir().join("clean-preview").join(id);
+    let dir = app.store.clean_previews(id)?;
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    // Only the newest preview of a footage is kept: nothing else reads them.
+    // An imported preview has its own copy beside the project.
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             if entry
@@ -1618,52 +1618,65 @@ pub fn target_project_media(
     Ok(out)
 }
 
-/// Where `media`'s saved clean state is read here: its file, or its cloud original's copy here.
-pub fn state_path_of(app: &App, media: &Media) -> String {
-    match media
-        .cloud
-        .as_ref()
-        .map(|cloud| cloud.original.as_str())
-        .filter(|one| !one.is_empty())
-    {
-        Some(original) if !Path::new(&media.path).exists() => {
-            crate::media::cloud_local_path(&app.store.cache_dir(), original)
-                .to_string_lossy()
-                .into_owned()
-        }
-        _ => media.path.clone(),
+/// Look up the same recording for detection, cleaning and space estimates.
+/// A playback URL or a cached proxy must never become the input to a repair.
+fn recording(app: &App, media: &Media) -> Result<Option<PathBuf>, String> {
+    let path = Path::new(&media.path);
+    let Some(cloud) = media.cloud.as_ref().filter(|c| !c.original.is_empty()) else {
+        return Ok(Some(if path.is_file() {
+            path.to_owned()
+        } else {
+            edit_engine::media::analysis_input(path)
+        }));
+    };
+    let cache = app.media.cache();
+    if !crate::cloud::valid_key(&cloud.original) {
+        return Err(format!("{} has an invalid original key", media.name));
     }
+    if let Some(file) =
+        crate::cloud_media::original_here(cache, &cloud.original, cloud.size, false)?
+    {
+        return Ok(Some(file));
+    }
+    // Older local projects also keep a direct source path.
+    Ok((!crate::media::is_local_copy(cache, &media.path)
+        && crate::media::playback_key(&media.path).is_none()
+        && crate::drives::metadata_blocking(path).is_ok_and(|m| {
+            m.is_file() && m.len() > 0 && (cloud.size == 0 || m.len() == cloud.size)
+        }))
+    .then(|| path.to_owned()))
 }
 
-/// The file a clean reads `media` from: its own, or its cloud original's copy here.
+pub fn state_path_of(app: &App, media: &Media) -> String {
+    recording(app, media)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            let original = &media.cloud.as_ref()?.original;
+            crate::cloud::valid_key(original)
+                .then(|| crate::cloud_media::local_path(app.media.cache(), original))
+        })
+        .map_or_else(|| media.path.clone(), |p| p.to_string_lossy().into_owned())
+}
+
 pub fn local_original_path(app: &App, media: &Media) -> Result<String, String> {
-    if Path::new(&media.path).exists() {
-        return Ok(media.path.clone());
+    if let Some(path) = recording(app, media)? {
+        return Ok(path.to_string_lossy().into_owned());
     }
-    if let Some(original) = media
+    if media
         .cloud
         .as_ref()
-        .map(|cloud| cloud.original.as_str())
-        .filter(|one| !one.is_empty())
+        .is_some_and(|c| crate::cloud_media::local_first::master_coming(app, &c.original))
     {
-        let local = crate::media::cloud_local_path(&app.store.cache_dir(), original);
-        if local.exists() {
-            return Ok(local.to_string_lossy().into_owned());
-        }
-        if crate::cloud_media::local_first::master_coming(app, original) {
-            return Err(format!(
-                "{} only just came in and its original is still being made, ask again in a few minutes",
-                media.name
-            ));
-        }
         return Err(format!(
-            "{}'s original isn't on this computer yet, and fetching it needs Edit's cloud connection",
+            "{} only just came in and its original is still being made, ask again in a few minutes",
             media.name
         ));
     }
-    Ok(edit_engine::media::analysis_input(Path::new(&media.path))
-        .to_string_lossy()
-        .into_owned())
+    Err(format!(
+        "{}'s original isn't on this computer yet, and fetching it needs Edit's cloud connection",
+        media.name
+    ))
 }
 
 /// What a detection of one footage found (`ProjectDetectSummary`).
@@ -4242,23 +4255,11 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
 
 /// What carries a clean on after a restart (`clean`, and a detection's row, crossed off).
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let weak = Arc::downgrade(app);
-    let mut out: Resumers = HashMap::new();
-    out.insert(
-        "clean".to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                tokio::task::spawn_blocking(move || resume_here(&app, &job))
-                    .await
-                    .map_err(|error| Resume::from(format!("its resume crashed ({error})")))?
-            })
-        }),
-    );
-    out
+    crate::jobs::Resumers::from([crate::jobs::handler(app, "clean", |app, job| async move {
+        tokio::task::spawn_blocking(move || resume_here(&app, &job))
+            .await
+            .map_err(|error| Resume::from(format!("its resume crashed ({error})")))?
+    })])
 }
 
 /// Each original played past where its cleaned copy is clean, cleaned again here (blocking; `follow`).
@@ -4742,6 +4743,46 @@ mod tests {
 
     fn project(value: Value) -> Project {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn an_offline_range_can_use_its_local_original_but_not_a_changed_file_or_proxy() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let cache = app.store.cache_dir();
+        let key = "edit/originals/sha256/hash/portion.master.mp4";
+        let file = home.path().join("downloaded-range.mp4");
+        let mut media: Media = serde_json::from_value(json!({
+            "id":"m1","name":"portion.mp4","duration":30,"kind":"video","path":"cloud:offline",
+            "cloud":{"source":"sha256:hash","original":key}
+        }))
+        .unwrap();
+        std::fs::write(&file, b"local footage").unwrap();
+        crate::cloud_media::remember_local_original(&cache, key, &file);
+        assert_eq!(
+            local_original_path(&app, &media).unwrap(),
+            file.to_string_lossy()
+        );
+        assert_eq!(state_path_of(&app, &media), file.to_string_lossy());
+        std::fs::write(&file, b"other file").unwrap();
+        assert!(local_original_path(&app, &media).is_err());
+        let proxy = "edit/proxies/hash/playback.mp4";
+        media.cloud.as_mut().unwrap().proxy = Some(proxy.to_owned());
+        let preview = crate::cloud_media::local_path(&cache, proxy);
+        std::fs::create_dir_all(preview.parent().unwrap()).unwrap();
+        std::fs::write(&preview, b"preview").unwrap();
+        media.path = preview.to_string_lossy().into_owned();
+        assert!(local_original_path(&app, &media).is_err());
+        let cached = crate::cloud_media::local_path(&cache, key);
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, b"short").unwrap();
+        media.cloud.as_mut().unwrap().size = 9;
+        assert!(local_original_path(&app, &media).is_err());
+        std::fs::write(&cached, b"completed").unwrap();
+        assert_eq!(
+            local_original_path(&app, &media).unwrap(),
+            cached.to_string_lossy()
+        );
     }
 
     #[test]

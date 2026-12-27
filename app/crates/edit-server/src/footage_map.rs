@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::cloud::valid_key;
-use crate::cloud_media::{local_original, local_path, remember_local_original};
+use crate::cloud_media::{local_path, original_here, remember_local_original};
 use crate::diag;
-use crate::files::{is_file, now_ms, write_atomic};
+use crate::files::{now_ms, write_atomic};
 use crate::ledger::Kind;
 use crate::App;
 
@@ -114,15 +114,6 @@ fn file_of(path: &Path) -> Option<((u64, u64), u64)> {
     (meta.is_file() && meta.len() > 0).then(|| ((meta.dev(), meta.ino()), meta.len()))
 }
 
-fn original_path(cache: &Path, key: &str) -> Option<PathBuf> {
-    let at = local_path(cache, key);
-    if is_file(&at) {
-        Some(at)
-    } else {
-        local_original(cache, key, false)
-    }
-}
-
 /// What this machine holds of each project's footage (blocking).
 fn held_now(app: &App) -> Value {
     let home = app.store.home().to_path_buf();
@@ -198,7 +189,11 @@ fn held_now(app: &App) -> Value {
                 };
                 let original = key_of("original");
                 let proxy = key_of("proxy");
-                let mut here = original.is_some_and(|key| add(original_path(&cache, key)));
+                let size = cloud
+                    .and_then(|v| v.get("size")?.as_u64())
+                    .unwrap_or_default();
+                let mut here = original
+                    .is_some_and(|key| add(original_here(&cache, key, size, false).ok().flatten()));
                 if let Some(proxy) = proxy.filter(|proxy| Some(*proxy) != original) {
                     add(Some(local_path(&cache, proxy)));
                 }
@@ -327,7 +322,10 @@ pub fn pull(app: &Arc<App>, id: &str, force: bool) -> Result<Pulling, PullRefuse
         };
         if !used.contains(media.id.as_str())
             || !valid_key(&cloud.original)
-            || original_path(&cache, &cloud.original).is_some()
+            || matches!(
+                original_here(&cache, &cloud.original, cloud.size, false),
+                Ok(Some(_))
+            )
             || wanted.iter().any(|(key, _)| *key == cloud.original)
         {
             continue;

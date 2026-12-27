@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::import::Imported;
-use crate::jobs::{self, Job, Resume, Resumers};
+use crate::jobs::{self, Resume, Resumers};
 use crate::App;
 
 const API: &str = "https://www.googleapis.com/drive/v3";
@@ -881,35 +881,35 @@ async fn import_now(
 
 /// A Drive import a restart cut short, carried on in the background from its downloads.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let mut out: Resumers = HashMap::new();
-    let weak = Arc::downgrade(app);
-    out.insert(
-        "footage".to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                let Some(url) = job.args.get("url").and_then(Value::as_str).map(str::to_owned) else {
-                    return Err(Resume::Gone("no link kept".to_owned()));
-                };
-                if app.store.get(&job.project).is_none() {
-                    return Err(Resume::Gone("the project is gone".to_owned()));
+    crate::jobs::Resumers::from([crate::jobs::handler(
+        app,
+        "footage",
+        |app, job| async move {
+            let Some(url) = job
+                .args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                return Err(Resume::Gone("no link kept".to_owned()));
+            };
+            job.project_in(&app)?;
+            let place = job.args.get("place") != Some(&Value::Bool(false));
+            let origin = job
+                .args
+                .get("origin")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let (app, project, key) = (Arc::clone(&app), job.project.clone(), job.key.clone());
+            tokio::spawn(async move {
+                if let Err(error) = run(&app, &key, &project, &url, place, &origin, true).await {
+                    crate::diag::warn("drive", &format!("{project}: the Drive footage a restart cut off didn't come in: {error}"));
                 }
-                let place = job.args.get("place") != Some(&Value::Bool(false));
-                let origin = job.args.get("origin").and_then(Value::as_str).unwrap_or_default().to_owned();
-                let (app, project, key) = (Arc::clone(&app), job.project.clone(), job.key.clone());
-                tokio::spawn(async move {
-                    if let Err(error) = run(&app, &key, &project, &url, place, &origin, true).await {
-                        crate::diag::warn("drive", &format!("{project}: the Drive footage a restart cut off didn't come in: {error}"));
-                    }
-                });
-                Ok(())
-            })
-        }),
-    );
-    out
+            });
+            Ok(())
+        },
+    )])
 }
 
 /// A field of a Drive answer, or null when it's missing.

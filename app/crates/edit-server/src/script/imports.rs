@@ -1102,65 +1102,44 @@ fn mark_stopped(app: &App, dir: &Path) {
 /// An import a restart cut off (its row still live) or one waiting by itself that's due: started again from what it
 /// kept, or put in line. One stopped, deleted or no longer importing is crossed off.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let mut out: Resumers = HashMap::new();
-    let weak = Arc::downgrade(app);
-    out.insert(
-        "writer".to_owned(),
-        Arc::new(move |job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let app = weak
-                    .upgrade()
-                    .ok_or_else(|| Resume::Gone("Edit is stopping".into()))?;
-                super::recovery::legacy(&app, job).map_err(Resume::Gone)
-            })
+    crate::jobs::Resumers::from([
+        crate::jobs::handler(app, "writer", |app, job| async move {
+            super::recovery::legacy(&app, job).map_err(Resume::Gone)
         }),
-    );
-    let weak = Arc::downgrade(app);
-    out.insert(
-        KIND.to_owned(),
-        Arc::new(move |job: crate::jobs::Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                if job.key == crate::jobs::key_of(KIND, &job.project, "exact") {
-                    let dir = store::script_dir(&super::data_of(&app), &job.project)
-                        .map_err(|e| Resume::Gone(e.message))?;
-                    if app.script.working(&job.project) {
-                        return Err(Resume::from("The script is busy.".to_owned()));
+        crate::jobs::handler(app, KIND, |app, job| async move {
+            if job.key == crate::jobs::key_of(KIND, &job.project, "exact") {
+                let dir = store::script_dir(&super::data_of(&app), &job.project)
+                    .map_err(|e| Resume::Gone(e.message))?;
+                if app.script.working(&job.project) {
+                    return Err(Resume::from("The script is busy.".to_owned()));
+                }
+                return match super::exact::refine(&app, &dir).await {
+                    Ok(()) => Ok(()),
+                    Err(error)
+                        if crate::failure::kind_of(&Failure::new(error.as_str()))
+                            == Kind::Quota =>
+                    {
+                        Ok(())
                     }
-                    return match super::exact::refine(&app, &dir).await {
-                        Ok(()) => Ok(()),
-                        Err(error)
-                            if crate::failure::kind_of(&Failure::new(error.as_str()))
-                                == Kind::Quota =>
-                        {
-                            Ok(())
-                        }
-                        Err(error) => Err(Resume::from(error)),
-                    };
-                }
-                // Ready before the restart, its first build not started yet: started now, and its row crossed off.
-                crate::skills::refresh(&app).await;
-                let (starting, which) = (Arc::clone(&app), job.project.clone());
-                let first =
-                    tokio::task::spawn_blocking(move || start_first_build(&starting, &which))
-                        .await
-                        .unwrap_or(FirstBuild::No);
-                match first {
-                    FirstBuild::Started => Err(Resume::Gone(
-                        "its import was ready: its first build started".to_owned(),
-                    )),
-                    // Its row waits again (`wait_for_lessons`).
-                    FirstBuild::WaitsForLessons => Ok(()),
-                    FirstBuild::No => carry_on(&app, &job.project).map_err(Resume::Gone),
-                }
-            })
+                    Err(error) => Err(Resume::from(error)),
+                };
+            }
+            // Ready before the restart, its first build not started yet: started now, and its row crossed off.
+            crate::skills::refresh(&app).await;
+            let (starting, which) = (Arc::clone(&app), job.project.clone());
+            let first = tokio::task::spawn_blocking(move || start_first_build(&starting, &which))
+                .await
+                .unwrap_or(FirstBuild::No);
+            match first {
+                FirstBuild::Started => Err(Resume::Gone(
+                    "its import was ready: its first build started".to_owned(),
+                )),
+                // Its row waits again (`wait_for_lessons`).
+                FirstBuild::WaitsForLessons => Ok(()),
+                FirstBuild::No => carry_on(&app, &job.project).map_err(Resume::Gone),
+            }
         }),
-    );
-    out
+    ])
 }
 
 /// Starts script `id`'s import again (or puts it in line) when it's still importing and wasn't stopped.

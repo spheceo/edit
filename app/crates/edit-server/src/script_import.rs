@@ -37,7 +37,7 @@ use serde_json::{json, Map, Value};
 use crate::failure::Failure;
 use crate::files::now_ms;
 use crate::import::Preparation;
-use crate::jobs::{Job, Resume, Resumers, Settled, State, Until};
+use crate::jobs::{Resume, Resumers, Settled, State, Until};
 use crate::project_script::{laid_out, missing_files, pending_case, placed};
 use crate::script::preview;
 use crate::transcribe::Word;
@@ -107,34 +107,15 @@ pub fn register(app: &Arc<App>) {
 
 /// An import a restart cut off (or one waiting on a file), carried on by itself.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let mut out: Resumers = HashMap::new();
-    let weak = Arc::downgrade(app);
-    out.insert(
-        KIND.to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                let Some(live) = app.store.get(&job.project) else {
-                    return Err(Resume::Gone("the project is gone".to_owned()));
-                };
-                if live.project.script.is_none() {
-                    return Err(Resume::Gone("the project has no script".to_owned()));
-                }
-                let recut = job.args.get("recut") == Some(&Value::Bool(true));
-                crate::project_script::start_with(
-                    &app,
-                    &job.project,
-                    recut,
-                    job.args.get("import"),
-                );
-                Ok(())
-            })
-        }),
-    );
-    out
+    crate::jobs::Resumers::from([crate::jobs::handler(app, KIND, |app, job| async move {
+        let live = job.project_in(&app)?;
+        if live.project.script.is_none() {
+            return Err(Resume::Gone("the project has no script".to_owned()));
+        }
+        let recut = job.args.get("recut") == Some(&Value::Bool(true));
+        crate::project_script::start_with(&app, &job.project, recut, job.args.get("import"));
+        Ok(())
+    })])
 }
 
 // ------------------------------------------------------------------------------------------------- the job's line

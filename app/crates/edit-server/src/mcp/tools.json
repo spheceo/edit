@@ -5028,7 +5028,7 @@
   },
   {
     "name": "preview_overlays",
-    "description": "Compare local before and after clips for up to 30 seconds of original footage. Detect and remove publisher logos and burned-in subtitles with local image processing. For a missed mark give its bounds and when it appears. Preserves camera timestamps: a guide can reach the top of the frame, but not cover a line of text that stays there as a camera's does. Returns a picture of before beside after, the clips' paths (look_at_media opens them by path, to zoom or see other moments), measured regions, timings and any review warning. Leaves the edit and original footage unchanged.",
+    "description": "Clean up to 30 seconds of local original footage, including offline. If a whole clean does not fit, use short ranges. Check the result, then pass the returned file (after.mp4) to import_media in this project to keep it. No path in chat is needed. Detect and remove publisher logos and burned-in subtitles with local image processing. For a missed mark give its bounds and when it appears. Preserves camera timestamps: a guide can reach the top of the frame, but not cover a line of text that stays there as a camera's does. Returns a picture of before beside after, the clips' paths (look_at_media opens them by path, to zoom or see other moments), measured regions, timings and any review warning. Leaves the edit and original footage unchanged.",
     "inputSchema": {
       "type": "object",
       "properties": {

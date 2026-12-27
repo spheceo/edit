@@ -38,7 +38,7 @@ use serde_json::{json, Map, Value};
 use crate::cloud_media;
 use crate::diag;
 use crate::files::{now_ms, write_atomic};
-use crate::jobs::{Job, Resume, Resumers};
+use crate::jobs::{Resume, Resumers};
 use crate::App;
 
 /// The durable job footage is brought back in, one a project.
@@ -622,44 +622,30 @@ fn file_at(job: &mut Value, at: usize, key: &str, to: Value) {
 /// A bring-back a restart cut short, carried on while the cloud still says the footage is cleared, or a person gave a
 /// link for some of it.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let mut out: Resumers = HashMap::new();
-    let weak = Arc::downgrade(app);
-    out.insert(
-        BACK.to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                let id = job.project.clone();
-                if app.store.get(&id).is_none() {
-                    return Err(Resume::Gone("the project is gone".to_owned()));
-                }
-                let replacements: BTreeMap<String, String> = job
-                    .args
-                    .get("replacements")
-                    .and_then(Value::as_object)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|(source, url)| Some((source.clone(), url.as_str()?.to_owned())))
-                    .collect();
-                if replacements.is_empty() && look_up(&app, &id).await.is_none() {
-                    return Err(Resume::Gone("its footage isn't cleared now".to_owned()));
-                }
-                tokio::spawn(async move {
-                    if let Err(why) = bring_back(&app, &id, &replacements).await {
-                        diag::warn(
-                            "cloud",
-                            &format!("{id}: bringing its footage back after a restart: {why}"),
-                        );
-                    }
-                });
-                Ok(())
-            })
-        }),
-    );
-    out
+    crate::jobs::Resumers::from([crate::jobs::handler(app, BACK, |app, job| async move {
+        let id = job.project.clone();
+        job.project_in(&app)?;
+        let replacements: BTreeMap<String, String> = job
+            .args
+            .get("replacements")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(source, url)| Some((source.clone(), url.as_str()?.to_owned())))
+            .collect();
+        if replacements.is_empty() && look_up(&app, &id).await.is_none() {
+            return Err(Resume::Gone("its footage isn't cleared now".to_owned()));
+        }
+        tokio::spawn(async move {
+            if let Err(why) = bring_back(&app, &id, &replacements).await {
+                diag::warn(
+                    "cloud",
+                    &format!("{id}: bringing its footage back after a restart: {why}"),
+                );
+            }
+        });
+        Ok(())
+    })])
 }
 
 #[cfg(test)]

@@ -710,60 +710,48 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
 /// Resume only the listed export: a path from the old journal alone
 /// must not authorize uploading a different file that replaced it.
 pub fn resumers(app: &Arc<App>) -> crate::jobs::Resumers {
-    use crate::jobs::{Job, Resume, Resumers};
-    let weak = Arc::downgrade(app);
-    let mut out = Resumers::new();
-    out.insert(
-        "drive".to_owned(),
-        Arc::new(move |job: Job| {
-            let app = weak.upgrade();
-            Box::pin(async move {
-                let app = app.ok_or_else(|| Resume::Gone("Edit is stopping".into()))?;
-                let path = job
-                    .args
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| Resume::Gone("the Drive job has no path".into()))?;
-                if uploading(Some(&job.project)) {
-                    return Ok(());
-                }
-                crate::drives::require(Path::new(path))
-                    .await
-                    .map_err(Resume::from)?;
-                let live = app
-                    .store
-                    .get(&job.project)
-                    .ok_or_else(|| Resume::Gone("the project is gone".into()))?;
-                let meta = tokio::fs::symlink_metadata(path)
-                    .await
-                    .map_err(|e| Resume::from(e.to_string()))?;
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|t| t.as_millis() as u64);
-                if !meta.is_file()
-                    || meta.len() == 0
-                    || !app.exports.list(app.store.home(), &job.project).iter().any(
-                        |(record, _)| {
-                            record.path == path
-                                && record.bytes == Some(meta.len())
-                                && modified.is_some_and(|at| {
-                                    at <= record.finished_ms.saturating_add(60_000)
-                                })
-                        },
-                    )
-                    || Session::of(job.args.get("session"))
-                        .is_some_and(|s| s.size != meta.len() || Some(s.mtime_ms) != modified)
-                {
-                    return Err(Resume::Gone("the export was replaced or removed".into()));
-                }
-                start(&app, &live.project, path);
-                Ok(())
-            })
-        }),
-    );
-    out
+    use crate::jobs::Resume;
+    crate::jobs::Resumers::from([crate::jobs::handler(app, "drive", |app, job| async move {
+        let path = job
+            .args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Resume::Gone("the Drive job has no path".into()))?;
+        if uploading(Some(&job.project)) {
+            return Ok(());
+        }
+        crate::drives::require(Path::new(path))
+            .await
+            .map_err(Resume::from)?;
+        let live = job.project_in(&app)?;
+        let meta = tokio::fs::symlink_metadata(path)
+            .await
+            .map_err(|e| Resume::from(e.to_string()))?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|t| t.as_millis() as u64);
+        if !meta.is_file()
+            || meta.len() == 0
+            || !app
+                .exports
+                .list(app.store.home(), &job.project)
+                .iter()
+                .any(|(record, _)| {
+                    record.path == path
+                        && record.bytes == Some(meta.len())
+                        && modified
+                            .is_some_and(|at| at <= record.finished_ms.saturating_add(60_000))
+                })
+            || Session::of(job.args.get("session"))
+                .is_some_and(|s| s.size != meta.len() || Some(s.mtime_ms) != modified)
+        {
+            return Err(Resume::Gone("the export was replaced or removed".into()));
+        }
+        start(&app, &live.project, path);
+        Ok(())
+    })])
 }
 
 /// Whether the file is still on Drive (not deleted or trashed). An error: it couldn't be told.

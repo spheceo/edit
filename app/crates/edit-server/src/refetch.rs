@@ -64,7 +64,7 @@ use sha2::{Digest, Sha256};
 use crate::cloud_media::{self, Record};
 use crate::failure::{self, Failure};
 use crate::files::{is_file, now_ms, write_atomic};
-use crate::jobs::{self, Job, Resume, Resumers, State};
+use crate::jobs::{self, Resume, Resumers, State};
 use crate::{diag, App};
 
 /// The durable job a live project's missing footage is fetched back in.
@@ -1312,48 +1312,36 @@ pub fn heal_key(id: &str, source: &str) -> String {
 
 /// A live project's fetch a restart cut short (or one waiting to be tried again), carried on.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let mut out: Resumers = HashMap::new();
-    let weak = Arc::downgrade(app);
-    out.insert(
-        HEAL.to_owned(),
-        Arc::new(move |job: Job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(app) = weak.upgrade() else {
-                    return Err(Resume::Gone("Edit is stopping".to_owned()));
-                };
-                let Some(media) = job
-                    .args
-                    .get("media")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                else {
-                    return Err(Resume::Gone("no media kept".to_owned()));
-                };
-                if !may_heal_here(&app, &job.project) {
-                    let (app, id) = (Arc::clone(&app), job.project.clone());
-                    tokio::spawn(async move {
-                        let (worker, own) = (Arc::clone(&app), id.clone());
-                        let found = tokio::task::spawn_blocking(move || {
-                            let live = worker.store.get(&own)?;
-                            live.project.media(&media).cloned()
-                        });
-                        if let Ok(Some(media)) = found.await {
-                            left_off(&app, &id, media).await;
-                        }
-                    });
-                    return Err(Resume::Gone(
-                        "its footage isn't Edit's to fetch by itself here now".to_owned(),
-                    ));
+    crate::jobs::Resumers::from([crate::jobs::handler(app, HEAL, |app, job| async move {
+        let Some(media) = job
+            .args
+            .get("media")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Err(Resume::Gone("no media kept".to_owned()));
+        };
+        if !may_heal_here(&app, &job.project) {
+            let (app, id) = (Arc::clone(&app), job.project.clone());
+            tokio::spawn(async move {
+                let (worker, own) = (Arc::clone(&app), id.clone());
+                let found = tokio::task::spawn_blocking(move || {
+                    let live = worker.store.get(&own)?;
+                    live.project.media(&media).cloned()
+                });
+                if let Ok(Some(media)) = found.await {
+                    left_off(&app, &id, media).await;
                 }
-                app.jobs.step(&job.key, "fetching again", Map::new());
-                let (app, id, key) = (Arc::clone(&app), job.project.clone(), job.key.clone());
-                tokio::spawn(async move { run_heal(&app, &id, &media, &key).await });
-                Ok(())
-            })
-        }),
-    );
-    out
+            });
+            return Err(Resume::Gone(
+                "its footage isn't Edit's to fetch by itself here now".to_owned(),
+            ));
+        }
+        app.jobs.step(&job.key, "fetching again", Map::new());
+        let (app, id, key) = (Arc::clone(&app), job.project.clone(), job.key.clone());
+        tokio::spawn(async move { run_heal(&app, &id, &media, &key).await });
+        Ok(())
+    })])
 }
 
 #[cfg(test)]

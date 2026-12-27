@@ -42,7 +42,7 @@ pub(crate) mod wake;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -54,7 +54,7 @@ use crate::claude;
 use crate::codex;
 use crate::diag;
 use crate::files::now_ms;
-use crate::jobs::{self, Job, Resume, Resumer, Resumers};
+use crate::jobs::{self, Job, Resume, Resumers};
 use crate::opencode;
 use crate::App;
 use chat::{Attached, Chat, Entry, Queued, ToolSchema};
@@ -3849,19 +3849,9 @@ fn chat_of_job(job: &Job) -> String {
 
 /// The turn resumer: each turn the last run left running carries on, as a new turn of the same conversation.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    let weak: Weak<App> = Arc::downgrade(app);
-    let resumer: Resumer = Arc::new(move |job: Job| {
-        let weak = weak.clone();
-        Box::pin(async move {
-            let Some(app) = weak.upgrade() else {
-                return Err(Resume::Gone("Edit is stopping".to_owned()));
-            };
-            resume_turn(&app, &job).await
-        })
-    });
-    let mut out = HashMap::new();
-    out.insert("turn".to_owned(), resumer);
-    out
+    crate::jobs::Resumers::from([crate::jobs::handler(app, "turn", |app, job| async move {
+        resume_turn(&app, &job).await
+    })])
 }
 
 async fn resume_turn(app: &Arc<App>, job: &Job) -> Result<(), Resume> {

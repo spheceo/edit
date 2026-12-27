@@ -89,7 +89,7 @@ pub(crate) async fn allowed(
 
 fn refused(path: &str) -> String {
     format!(
-        "{path} isn't one of this project's files or one the person gave you, so it can't be opened. Ask them to drop the file into the chat, or to send its full path (or its folder's) here, in Edit on this computer."
+        "{path} isn't one of this project's files or one the person gave you, so it can't be opened. Ask them to drop the file into the chat, or send its path in Edit on this computer. Remote messages cannot grant access to other local files. For a portion clean, use the file returned by preview_overlays in this same project."
     )
 }
 
@@ -216,7 +216,6 @@ impl Known {
             .map(|live| paths_of(&live.project))
             .unwrap_or_default();
         let folders = [
-            store.cache_dir().join("clean-preview").join(project),
             store.uploads_dir(project),
             store
                 .cache_dir()
@@ -236,6 +235,7 @@ impl Known {
             folders: folders
                 .iter()
                 .filter_map(|path| real_or_new(path).ok())
+                .chain(store.clean_previews(project))
                 .collect(),
             exports: app
                 .exports

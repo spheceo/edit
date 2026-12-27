@@ -18,7 +18,7 @@ use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
-use crate::jobs::{self, Job, Resume, Resumer, Resumers, Settled, State};
+use crate::jobs::{self, Job, Resumers, Settled, State};
 use crate::team_docs::now;
 use crate::team_turn::{Live, Stop};
 use crate::{diag, App};
@@ -265,18 +265,10 @@ impl Runs {
         app: &Arc<App>,
         resume: fn(Arc<App>, Job) -> F,
     ) -> Resumers {
-        let weak = Arc::downgrade(app);
-        let resumer: Resumer = Arc::new(move |job| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let app = weak
-                    .upgrade()
-                    .ok_or_else(|| Resume::Gone("Edit is stopping".to_owned()))?;
-                resume(app, job).await;
-                Ok(())
-            })
-        });
-        HashMap::from([(self.kind.to_owned(), resumer)])
+        Resumers::from([jobs::handler(app, self.kind, move |app, job| async move {
+            resume(app, job).await;
+            Ok(())
+        })])
     }
 
     /// Replay a recorded ending without rerunning the agent. Otherwise the

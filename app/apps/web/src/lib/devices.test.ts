@@ -6,7 +6,7 @@ const MINI = "macmini-12345";
 
 describe("a tab's computer", () => {
   it("scopes API, socket and media paths once and preserves encoded parameters", () => {
-    for (const path of ["/api/ws?patches=1", "/api/projects/p/media/m/proxy?name=a%2Fb", "/fonts/title.ttf", "/v1/3dtiles/root.json"]) {
+    for (const path of ["/api/ws?patches=1", "/api/chat-queue/idea/two%20words", "/api/projects/p/media/m/proxy?name=a%2Fb", "/fonts/title.ttf", "/v1/3dtiles/root.json"]) {
       const remote = machinePath(path, MINI);
       expect(remote).toBe("/api/devices/" + MINI + path);
       expect(machinePath(remote, MINI)).toBe(remote);

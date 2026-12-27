@@ -4453,6 +4453,14 @@ async fn devices_only_names_this_persons_computers_and_never_falls_back_to_local
         .post("/api/devices/mini-12345/api/update", json!({}))
         .await;
     assert_eq!(update.status, StatusCode::SERVICE_UNAVAILABLE);
+    let queued = client
+        .post(
+            "/api/devices/mini-12345/api/chat-queue/thumbnail/doc",
+            json!({"action":"add", "message":{"id":"123456789012345678901234","text":"Only on the Mini"}}),
+        )
+        .await;
+    assert_eq!(queued.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!home.path().join("chat-queues").exists());
     let made = client
         .post(
             "/api/devices/mini-12345/api/projects",

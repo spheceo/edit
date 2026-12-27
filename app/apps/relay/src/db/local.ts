@@ -17,7 +17,8 @@ import type { D1 } from "./d1";
  *
  * `migrate` applies a directory of migrations as `wrangler d1 migrations
  * apply` does, into its own `d1_migrations` table, so either may apply the
- * next one.
+ * next one. An empty, disposable test database takes the same SQL in a
+ * single batch inside workerd, keeping each prepare off the local socket.
  */
 
 export type Local = {
@@ -40,11 +41,46 @@ export interface R2Like {
 export const MIGRATIONS = join(import.meta.dirname, "migrations");
 export const MACHINES_MIGRATIONS = join(import.meta.dirname, "machines-migrations");
 
+const createLog = "CREATE TABLE IF NOT EXISTS d1_migrations(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)";
+const recordFile = "INSERT INTO d1_migrations (name) VALUES (?)";
+
+function migrations(dir: string, done = new Set<string>()) {
+  const files = readdirSync(dir).filter((file) => file.endsWith(".sql") && !done.has(file)).sort();
+  return files.map((file) => {
+    const statements = readFileSync(join(dir, file), "utf8")
+      .split("--> statement-breakpoint")
+      .map((part) => part.trim())
+      .filter((part) => part.replace(/^--.*$/gm, "").trim() !== "");
+    return { file, statements };
+  });
+}
+
+/** Over 800 statements per test runtime. Only the checked-in schema is available to this worker. */
+function freshDatabases() {
+  const schema = (dir: string) => [
+    [createLog],
+    ...migrations(dir).flatMap(({ file, statements }) => [...statements.map((sql) => [sql]), [recordFile, file]]),
+  ];
+  return {
+    bindings: { schemas: { DB: schema(MIGRATIONS), MACHINES: schema(MACHINES_MIGRATIONS) } },
+    script: `export default {
+      async fetch(_, env) {
+        await Promise.all(Object.entries(env.schemas).map(([name, queries]) => {
+          const db = env[name];
+          return db.batch(queries.map(([sql, file]) => file === undefined ? db.prepare(sql) : db.prepare(sql).bind(file)));
+        }));
+        return new Response(null, { status: 204 });
+      }
+    }`,
+  };
+}
+
 export async function local(options: { persistTo?: string; migrate?: boolean } = {}): Promise<Local> {
+  const fresh = options.persistTo === undefined && options.migrate !== false;
   const mf = new Miniflare(
     convertV4MiniflareOptions({
       modules: true,
-      script: "export default { fetch() { return new Response(null, { status: 404 }) } }",
+      ...(fresh ? freshDatabases() : { script: "export default { fetch() { return new Response(null, { status: 404 }) } }" }),
       compatibilityDate: "2026-09-07",
       d1Databases: { DB: "DB", MACHINES: "MACHINES" },
       r2Buckets: { R2: "R2" },
@@ -52,10 +88,14 @@ export async function local(options: { persistTo?: string; migrate?: boolean } =
     }),
   );
   try {
+    if (fresh) {
+      const setup = await mf.dispatchFetch("http://setup.test");
+      if (!setup.ok) throw new Error(`Building the test databases failed (${setup.status}): ${await setup.text()}`);
+    }
     const db = (await mf.getD1Database("DB")) as unknown as D1;
     const machines = (await mf.getD1Database("MACHINES")) as unknown as D1;
     const r2 = (await mf.getR2Bucket("R2")) as unknown as R2Like;
-    if (options.migrate !== false) {
+    if (!fresh && options.migrate !== false) {
       await migrate(db, MIGRATIONS);
       await migrate(machines, MACHINES_MIGRATIONS);
     }
@@ -83,14 +123,11 @@ export function relayInWorkerd(bundle: string): Miniflare {
 
 /** The migrations in `dir` not yet applied, in order, each recorded as wrangler records it. */
 export async function migrate(db: D1, dir: string): Promise<string[]> {
-  await db.prepare("CREATE TABLE IF NOT EXISTS d1_migrations(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)").run();
+  await db.prepare(createLog).run();
   const done = new Set(((await db.prepare("SELECT name FROM d1_migrations").all<{ name: string }>()).results ?? []).map((row) => row.name));
-  const applied: string[] = [];
-  for (const file of readdirSync(dir).filter((name) => name.endsWith(".sql")).sort()) {
-    if (done.has(file)) continue;
-    const statements = readFileSync(join(dir, file), "utf8").split("--> statement-breakpoint").map((part) => part.trim()).filter((part) => part.replace(/^--.*$/gm, "").trim() !== "");
-    await db.batch([...statements.map((sql) => db.prepare(sql)), db.prepare("INSERT INTO d1_migrations (name) VALUES (?)").bind(file)]);
-    applied.push(file);
+  const pending = migrations(dir, done);
+  for (const { file, statements } of pending) {
+    await db.batch([...statements.map((sql) => db.prepare(sql)), db.prepare(recordFile).bind(file)]);
   }
-  return applied;
+  return pending.map(({ file }) => file);
 }

@@ -4,6 +4,8 @@
 // bodies' upload URL as Edit speaks it, and the generic R2 routes refusing bodies. D1 and R2 are Cloudflare's own
 // local runtime (Miniflare, apps/relay/src/db/local.ts).
 
+import { readdirSync } from "node:fs";
+
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -16,7 +18,7 @@ import { differences, float, read, stringify } from "../../../relay/src/db/cjson
 import { afterChange, type D1 } from "../../../relay/src/db/d1";
 import { TRIES } from "../../../relay/src/db/occ";
 import { decode, encode, newId } from "../../../relay/src/db/ids";
-import { local, type Local } from "../../../relay/src/db/local";
+import { local, MACHINES_MIGRATIONS, migrate, MIGRATIONS, type Local } from "../../../relay/src/db/local";
 import type { PortCtx } from "../../../relay/src/db/port-kit";
 import { answerOf } from "../../../relay/src/db/ports";
 import { lineOf, rowOf } from "../../../relay/src/db/rows";
@@ -100,6 +102,14 @@ describe("D1: the schema and its change log", () => {
     d1 = await local();
   }, 60_000);
   afterAll(() => d1?.dispose());
+
+  it("builds both fresh schemas with every migration recorded in order", async () => {
+    for (const [db, dir] of [[d1.db, MIGRATIONS], [d1.machines, MACHINES_MIGRATIONS]] as const) {
+      const rows = await db.prepare("SELECT name FROM d1_migrations ORDER BY id").all<{ name: string }>();
+      expect(rows.results.map((row) => row.name)).toEqual(readdirSync(dir).filter((file) => file.endsWith(".sql")).sort());
+      expect(await migrate(db, dir)).toEqual([]);
+    }
+  });
 
   it("logs every insert, change and delete with the row as it is, exact to the last digit", async () => {
     const id = encode(SEEN, bytesOf(4));

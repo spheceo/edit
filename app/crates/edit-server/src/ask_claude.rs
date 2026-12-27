@@ -348,13 +348,14 @@ mod tests {
 #[cfg(all(test, unix))]
 mod provider_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     #[tokio::test]
     async fn transient_failure_is_counted_and_retried_but_login_failure_stops() {
         let home = tempfile::tempdir().unwrap();
         let app = App::open(&crate::Config::new(home.path())).unwrap();
         let binary = home.path().join("offline-provider");
-        std::fs::write(&binary,r#"#!/bin/sh
+        crate::process::test_program(
+            &binary,
+            r#"#!/bin/sh
 set -eu
 if test "$1" = --version; then echo fixture; exit 0; fi
 case " $* " in *" --effort low "*) ;; *) exit 3 ;; esac
@@ -370,8 +371,8 @@ case "$request" in
        echo '{"type":"result","subtype":"success","total_cost_usd":0.02,"structured_output":{"ok":true}}'
        fi ;;
 esac
-"#).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#,
+        );
         app.agent.use_claude(Some(binary));
         let mut q = Question::new(SONNET, "test", "fixture", "test").with_effort("low");
         q.timeout = Some(Duration::from_secs(3));

@@ -429,6 +429,25 @@ impl Held {
     }
 }
 
+/// Only the short-lived writer opens the program for writing. A fork in a
+/// parallel test could otherwise inherit that handle until exec, causing
+/// ETXTBSY when we launch the new program. Pass the source as data.
+#[cfg(test)]
+#[cfg(unix)]
+pub(crate) fn test_program(path: &Path, source: &str) {
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"umask 077; printf '%s' "$2" > "$1" && chmod 700 "$1""#,
+            "write-test-program",
+        ])
+        .arg(path)
+        .arg(source)
+        .status()
+        .unwrap();
+    assert!(status.success(), "creating {}: {status}", path.display());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

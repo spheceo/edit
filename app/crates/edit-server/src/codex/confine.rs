@@ -364,14 +364,12 @@ for line in sys.stdin:
     /// Starts a turn against a stand-in of `kind`: how it went, and the threads it asked for.
     #[cfg(unix)]
     async fn turn(kind: &str, resume: Option<&str>) -> (Result<(), String>, Vec<Value>) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let (binary, log) = (dir.path().join("codex"), dir.path().join("log"));
         let script = STAND_IN
             .replace("__KIND__", kind)
             .replace("__LOG__", &log.to_string_lossy());
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::process::test_program(&binary, &script);
         let mut options = super::super::Options::base(
             &binary,
             dir.path(),

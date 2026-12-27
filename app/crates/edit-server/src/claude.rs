@@ -935,11 +935,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_stalled_cli_cannot_block_the_first_request_forever() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("stalled-provider");
-        std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::process::test_program(&bin, "#!/bin/sh\nexec sleep 30\n");
         let options = super::base(&bin, dir.path());
         let message = serde_json::json!({"text":"x".repeat(2*1024*1024)});
         let time = std::time::Duration::from_millis(200);

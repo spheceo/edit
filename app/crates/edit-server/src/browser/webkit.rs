@@ -518,13 +518,12 @@ impl AskError {
 #[cfg(all(unix, test))]
 #[test]
 fn each_frame_renews_the_deadline_and_a_stuck_helper_releases_its_lease() {
-    use std::os::unix::fs::PermissionsExt;
     if crate::process::which("python3").is_none() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let helper = dir.path().join("edit-webkit");
-    std::fs::write(
+    crate::process::test_program(
         &helper,
         r#"#!/usr/bin/env python3
 import json,sys,time
@@ -538,9 +537,7 @@ for line in sys.stdin:
             print(json.dumps({'id':cmd['id'],'frame':frame}),flush=True)
     print(json.dumps({'id':cmd['id'],'value':1}),flush=True)
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let slots = Arc::new(super::slots::Slots::default());
     let opening = Opening {
         profile: "webkit-test-",

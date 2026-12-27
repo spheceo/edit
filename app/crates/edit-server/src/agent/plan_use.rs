@@ -750,10 +750,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn meter_uses_only_control_messages_with_a_local_standin() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let tool = dir.path().join("control-standin");
-        fs::write(&tool,r#"#!/bin/sh
+        crate::process::test_program(
+            &tool,
+            r#"#!/bin/sh
 set -eu
 for expected in initialize get_usage; do
  IFS= read -r line
@@ -761,8 +762,8 @@ for expected in initialize get_usage; do
  id=$(printf "%s" "$line" | sed 's/^.*"request_id":"\([^"]*\)".*$/\1/')
  printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":42}}}}}\n' "$id"
 done
-"#).unwrap();
-        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+"#,
+        );
         let read = meter(&tool, dir.path()).await.unwrap().unwrap();
         assert_eq!(read.five, Some(42.));
     }

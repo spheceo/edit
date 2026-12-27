@@ -753,19 +753,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn driver_reads_are_exclusive_and_bounded() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("gpu");
-        let install = |source: &str| {
-            std::fs::write(&program, source).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        };
+        let install = |source: &str| crate::process::test_program(&program, source);
         install("#!/bin/sh\necho 75\n");
         let lock = std::fs::File::create(dir.path().join("driver.lock")).unwrap();
         lock.try_lock().unwrap();
         let limit = Duration::from_secs(2);
         assert!(driver_load(&program, dir.path(), limit).is_none());
-        drop(lock);
+        // A concurrent fork can briefly retain a duplicate of the open file.
+        lock.unlock().unwrap();
         assert_eq!(
             driver_load(&program, dir.path(), limit),
             Some(Ok("75\n".into()))

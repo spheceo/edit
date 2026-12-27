@@ -901,12 +901,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_clean_probe_removes_all_inherited_credentials() {
-        use std::os::unix::fs::PermissionsExt;
-
         let home = tempfile::tempdir().unwrap();
         let support = Support::open(home.path());
         let fake = home.path().join("claude");
-        std::fs::write(
+        crate::process::test_program(
             &fake,
             r#"#!/bin/sh
 if [ "${CLAUDE_CODE_OAUTH_TOKEN+x}${ANTHROPIC_AUTH_TOKEN+x}${ANTHROPIC_API_KEY+x}" ]; then
@@ -915,9 +913,7 @@ if [ "${CLAUDE_CODE_OAUTH_TOKEN+x}${ANTHROPIC_AUTH_TOKEN+x}${ANTHROPIC_API_KEY+x
 fi
 echo '{"type":"result","subtype":"success","result":"OK"}'
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let inherited = vec![("ANTHROPIC_API_KEY".into(), Some("stale-test-value".into()))];
         let cancel = AtomicBool::new(false);
         let (_, auth, _) = support.probe(&fake, &cancel, inherited).await;

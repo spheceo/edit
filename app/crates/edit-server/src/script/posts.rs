@@ -256,10 +256,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_post_is_published_only_on_success_and_fetched_once() {
-        use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let tool = home.path().join("test-downloader");
-        std::fs::write(
+        crate::process::test_program(
             &tool,
             r#"#!/bin/sh
 set -eu
@@ -271,9 +270,7 @@ case "$4" in
    *private*) echo "ERROR: Login required" >&2; exit 1 ;;
 esac
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let folder = home.path().join("posts");
         let error = download_using("https://vimeo.com/private", &folder, || Ok(tool.clone()))
             .await

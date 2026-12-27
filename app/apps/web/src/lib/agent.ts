@@ -1,8 +1,9 @@
-// The agent chat: the user's Claude Code, through Edit's server (apps/server/src/agent.ts). Edit picks the model.
+// The edit agent keeps its playhead, queue and send IDs. All chats share response handling.
 
 import { create } from "zustand";
 
 import { fetchRetrying } from "./api";
+import { confirmed, readJson as json } from "./teamApi";
 import type { ChatFile, FileKind, Uploader } from "./chatFiles";
 import { perFrame } from "./frame";
 import type { ChatQuote } from "./chatQuotes";
@@ -253,12 +254,6 @@ async function loadModelName() {
 const chats = new Map<string, { entries: AgentEntry[]; running: boolean; chatModel?: string | null; queue?: QueuedMessage[] }>();
 let openedSerial = 0;
 
-const json = async <T>(response: Response): Promise<T> => {
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error ?? `request failed (${response.status})`);
-  return body as T;
-};
-
 /** Shows this project's chat (instantly if seen before), then refreshes it quietly. */
 export async function openAgent(project: string) {
   const serial = ++openedSerial;
@@ -347,7 +342,7 @@ async function postMessage(project: string, sendId: string, body: Record<string,
       if (there === "queued" || there === "chat") return { queued: there === "queued" };
     }
     if (response !== null && !RESTARTING.has(response.status)) {
-      const answer = await json<{ queued?: QueuedMessage }>(response);
+      const answer = confirmed(await json<{ ok: true; queued?: QueuedMessage }>(response));
       return answer.queued === undefined ? { queued: false } : { queued: true, item: answer.queued };
     }
     if (Date.now() - started > SEND_PATIENCE_MS) throw new Unanswered("Edit's server isn't answering. It goes when it's back.");
@@ -469,7 +464,9 @@ async function leaveQueue(id: string, how: "cancel" | "steer"): Promise<void> {
   leaving.add(id);
   useAgent.setState({ queue: queue.filter((one) => one.id !== id) });
   try {
-    await json(await fetchRetrying(`/api/projects/${project}/agent/queue/${encodeURIComponent(id)}/${how}`, { method: "POST" }));
+    const response = await fetchRetrying(`/api/projects/${project}/agent/queue/${encodeURIComponent(id)}/${how}`, { method: "POST" });
+    const answer = confirmed(await json<{ ok: true; cancelled?: boolean }>(response));
+    if (how === "cancel" && answer.cancelled !== true) throw new Error("That message has already left the queue.");
     leaving.delete(id);
   } catch (error) {
     leaving.delete(id);

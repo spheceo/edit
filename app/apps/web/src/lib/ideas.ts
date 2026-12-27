@@ -6,7 +6,7 @@ import { machineFetch, machinePath, type Machine } from "./devices";
 import type { Idea, IdeaImage, IdeaPlace, IdeasHome, Niche, Workspace } from "@edit/types/ideas";
 
 import { givenChannels, type Account } from "./account";
-import { call } from "./teamApi";
+import { call, confirmed } from "./teamApi";
 import { postPicture } from "./tiles";
 
 export { working } from "./teamApi";
@@ -54,7 +54,7 @@ export const ideasApi = {
   change: (id: string, change: IdeaChange) => call<{ idea: Idea; rev: number }>("PUT", `/api/ideas/${encodeURIComponent(id)}`, change),
   remove: (id: string) => call<void>("DELETE", `/api/ideas/${encodeURIComponent(id)}`),
   repackage: (id: string, options: { improve?: boolean; changes?: boolean; steer?: string } = {}) => call<{ ok: true }>("POST", `/api/ideas/${encodeURIComponent(id)}/repackage`, options),
-  chat: (id: string, text: string, images: IdeaImage[] = []) => call<{ ok: true }>("POST", `/api/ideas/${encodeURIComponent(id)}/chat`, { text, images }),
+  chat: (id: string, text: string, images: IdeaImage[] = []) => call<{ ok: true }>("POST", `/api/ideas/${encodeURIComponent(id)}/chat`, { text, images }).then(confirmed),
   stop: (id: string) => call<{ stopped: boolean }>("POST", `/api/ideas/${encodeURIComponent(id)}/stop`, {}),
   comments: (id: string) => call<{ changes: Idea["changes"] }>("POST", `/api/ideas/${encodeURIComponent(id)}/comments`, {}),
   send: (id: string, lane: string, anyway = false) => call<{ idea: Idea }>("POST", `/api/ideas/${encodeURIComponent(id)}/send`, { lane, anyway }),

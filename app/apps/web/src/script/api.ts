@@ -58,12 +58,17 @@ export const deleteScript = (id: string) =>
 export const stopScript = (id: string) =>
   http<{ stopped: boolean; import: boolean; claude: boolean }>(`/api/script/scripts/${id}/stop`, json({}));
 
+function started(job: BuildStatus): BuildStatus {
+  if (!Number.isFinite(job?.startedAt)) throw new Error("Edit didn't confirm the script job. Check the chat before retrying.");
+  return job;
+}
+
 export const startBuild = (id: string, note: string, kind?: Kind, files?: string[]) =>
-  http<BuildStatus>(`/api/script/scripts/${id}/build`, json({ note, kind, files }));
+  http<BuildStatus>(`/api/script/scripts/${id}/build`, json({ note, kind, files })).then(started);
 
 /** Opus revises a built script with targeted edits; followed as a build is. `files`: footage attached to the message (`footageUploader`), added first. */
 export const startRevision = (id: string, request: string, focus: Focus, files?: string[]) =>
-  http<BuildStatus>(`/api/script/scripts/${id}/revise`, json({ request, focus, files }));
+  http<BuildStatus>(`/api/script/scripts/${id}/revise`, json({ request, focus, files })).then(started);
 
 /** A file attached to a message in the script's chat, streamed to the script until the message adds it to the footage. */
 export interface AttachedFootage {

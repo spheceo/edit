@@ -222,7 +222,7 @@ describe("an Edit V2 chat's queue, kept on the server", () => {
 
   it("cancel and steer take the message out at once and ask the server", async () => {
     const { cancelQueued, steerQueued, useAgent } = await import("./agent");
-    fetchRetrying.mockImplementation(async () => response({ ok: true }));
+    fetchRetrying.mockImplementation(async (url: string) => response(url.endsWith("/cancel") ? { ok: true, cancelled: true } : { ok: true }));
     const second = { ...waiting, id: "queued-2", text: "then a stamp" };
     useAgent.setState({ project: "p1", loaded: true, running: true, entries: [], queue: [waiting, second] });
     await cancelQueued("queued-1");
@@ -231,6 +231,36 @@ describe("an Edit V2 chat's queue, kept on the server", () => {
     await steerQueued("queued-2");
     expect(fetchRetrying.mock.calls.at(-1)).toEqual(["/api/projects/p1/agent/queue/queued-2/steer", { method: "POST" }]);
     expect(useAgent.getState().queue).toEqual([]);
+  });
+
+  it.each([
+    ["a message that already started", () => response({ ok: true, cancelled: false })],
+    ["a missing cancellation receipt", () => response({ ok: true })],
+    ["a restart page", () => new Response("<html>Restarting</html>")],
+  ] as const)("editing never restores a duplicate after %s", async (_, reply) => {
+    const { editQueued, useAgent } = await import("./agent");
+    const { takeReturned } = await import("./sentNow");
+    fetchRetrying.mockImplementation(async (url: string) => {
+      if (url.endsWith("/cancel")) return reply();
+      if (url === "/api/agent") return response({ ready: true, provider: "claude" });
+      return response({ entries: [], running: true, queue: [] });
+    });
+    useAgent.setState({ project: "p1", loaded: true, running: true, entries: [], queue: [waiting] });
+    await expect(editQueued(waiting.id)).rejects.toThrow();
+    expect(takeReturned("project:p1")).toEqual([]);
+    expect(fetchRetrying.mock.calls.filter(([url]) => url.endsWith("/cancel"))).toHaveLength(1);
+  });
+
+  it("an edit request without confirmation stays in the chat for retry", async () => {
+    vi.useRealTimers();
+    const { sendToAgent, useAgent } = await import("./agent");
+    const { pendingOf } = await import("./sentNow");
+    fetchRetrying.mockResolvedValueOnce(new Response("<html>Restarting</html>"));
+    useAgent.setState({ project: "p1", loaded: true, running: false, entries: [], queue: [] });
+    await sendToAgent("go shorter");
+    await vi.waitFor(() => expect(pendingOf("p1")[0]?.state).not.toBe("sending"));
+    expect(pendingOf("p1")[0]).toMatchObject({state:"failed",text:"go shorter"});
+    expect(fetchRetrying).toHaveBeenCalledTimes(1);
   });
 
   it("a refused steer says why and reads the chat again", async () => {

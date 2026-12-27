@@ -6,7 +6,7 @@ import { machinePath, selected, type Machine } from "./devices";
 import { postPicture } from "./tiles";
 import type { OpenArtState, Thumbnail, ThumbRow } from "@edit/types/thumbnails";
 
-import { call } from "./teamApi";
+import { call, confirmed } from "./teamApi";
 
 export { working } from "./teamApi";
 export type * from "@edit/types/thumbnails";
@@ -20,7 +20,7 @@ export const thumbnailsApi = {
   change: (id: string, change: { title?: string; brief?: string; }, machine?: Machine) => call<{ thumb: Thumbnail; rev: number }>("PUT", base(id), change, machine),
   remove: (id: string) => call<void>("DELETE", base(id)),
   /** A message, with the version the person is looking at (the one the turn works on). */
-  chat: (id: string, text: string, images: string[], version?: string, machine?: Machine) => call<{ ok: true }>("POST", `${base(id)}/chat`, { text, images, ...(version !== undefined ? { version } : {}) }, machine),
+  chat: (id: string, text: string, images: string[], version?: string, machine?: Machine) => call<{ ok: true }>("POST", `${base(id)}/chat`, { text, images, ...(version !== undefined ? { version } : {}) }, machine).then(confirmed),
   stop: (id: string) => call<{ stopped: boolean }>("POST", `${base(id)}/stop`),
   switchVersion: (id: string, version: string) => call<{ thumb: Thumbnail; rev: number }>("POST", `${base(id)}/versions/switch`, { version }),
   /** A comment pinned at a spot on the canvas (canvas px), on the version showing; and one taken back. */

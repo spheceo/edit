@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { getScript } from "../script/api";
+import { getScript, startBuild, startRevision } from "../script/api";
 import { addChatPicture, ideasApi } from "./ideas";
 import { addPicture, thumbnailsApi } from "./thumbnails";
 
@@ -27,6 +27,16 @@ describe.each([
     vi.stubGlobal("fetch", async () => { throw new TypeError("offline"); });
     await expect(ask()).rejects.toBeInstanceOf(TypeError);
   });
+});
+
+it.each([["an empty page", ""], ["an unrelated JSON reply", "{}"]])("requires confirmation of a team message after %s", async (_, page) => {
+  const fetch = vi.fn(async () => new Response(page));
+  vi.stubGlobal("fetch", fetch);
+  await expect(ideasApi.chat("i", "Hello")).rejects.toThrow("confirm");
+  await expect(thumbnailsApi.chat("t", "Hello", [])).rejects.toThrow("confirm");
+  await expect(startBuild("s", "Hello")).rejects.toThrow("confirm");
+  await expect(startRevision("s", "Hello", { selected: [], picked: null, playheadMs: null })).rejects.toThrow("confirm");
+  expect(fetch).toHaveBeenCalledTimes(4);
 });
 
 it("sends a remote chat once on the selected machine, with its version and pictures", async () => {

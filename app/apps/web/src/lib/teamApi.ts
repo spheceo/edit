@@ -3,7 +3,10 @@
 import { machineFetch, type Machine } from "./devices";
 
 export async function http<T>(path: string, init?: RequestInit, machine?: Machine): Promise<T> {
-  const response = await machineFetch(path, init, machine);
+  return readJson<T>(await machineFetch(path, init, machine));
+}
+
+export async function readJson<T>(response: Response): Promise<T> {
   if (response.status === 204) return undefined as T;
   const text = await response.text();
   let body: unknown;
@@ -18,6 +21,12 @@ export async function http<T>(path: string, init?: RequestInit, machine?: Machin
     throw new Error(typeof said === "string" && said ? said : `Edit didn't answer (${response.status}). Try again in a moment.`);
   }
   return body as T;
+}
+
+/** The send routes confirm acceptance explicitly, including a message that was queued. */
+export function confirmed<T extends { ok: true }>(answer: T): T {
+  if (answer?.ok !== true) throw new Error("Edit didn't confirm the message. Check the chat before retrying.");
+  return answer;
 }
 
 export const json = (body: unknown, method = "POST"): RequestInit => ({

@@ -363,13 +363,6 @@ struct Cache {
     blocked: bool,
 }
 
-/// A hold on a row while it's live (`while_live`).
-struct Hold {
-    started: u64,
-    release: Box<dyn FnOnce() + Send>,
-    id: u64,
-}
-
 /// The runner's state: its resumers and the timers it set.
 #[derive(Default)]
 struct Runner {
@@ -380,7 +373,7 @@ struct Runner {
 }
 
 pub struct Inner {
-    /// This table, weakly: its timers and holds reach it through this.
+    /// This table, weakly: its timers reach it through this.
     me: Weak<Inner>,
     home: PathBuf,
     file: PathBuf,
@@ -395,8 +388,7 @@ pub struct Inner {
     crossed_off: Mutex<HashMap<String, (u64, bool)>>,
     cancelling: Mutex<HashSet<String>>,
     person_cancels: Mutex<HashMap<String, u64>>,
-    holds: Mutex<HashMap<(String, String), Hold>>,
-    hold_ids: AtomicU64,
+    listener_ids: AtomicU64,
     said_still: Mutex<HashMap<String, u64>>,
     last_woken: Mutex<HashMap<String, (String, u64)>>,
     shown_by: RwLock<Vec<(u64, ShownBy)>>,
@@ -440,8 +432,7 @@ impl Jobs {
                 crossed_off: Mutex::new(HashMap::new()),
                 cancelling: Mutex::new(HashSet::new()),
                 person_cancels: Mutex::new(HashMap::new()),
-                holds: Mutex::new(HashMap::new()),
-                hold_ids: AtomicU64::new(1),
+                listener_ids: AtomicU64::new(1),
                 said_still: Mutex::new(HashMap::new()),
                 last_woken: Mutex::new(HashMap::new()),
                 shown_by: RwLock::new(Vec::new()),
@@ -530,8 +521,6 @@ impl Inner {
     }
 
     fn write(&self, cache: &mut Cache, jobs: Vec<Job>) {
-        // Before the freeze's early out: what a row held is this run's memory, let go of however the table is kept.
-        self.end_holds(&jobs);
         if self.frozen.load(Ordering::Acquire) || cache.blocked {
             return;
         }
@@ -613,87 +602,6 @@ impl Inner {
     /// the work say isn't written, so the next start carries every job on.
     pub fn freeze(&self, on: bool) {
         self.frozen.store(on, Ordering::Release);
-    }
-}
-
-// ---------------------------------------------------------------- held while live
-
-/// A hold `while_live` gave: let go of it now with `let_go`.
-pub struct LiveHold {
-    jobs: Weak<Inner>,
-    at: (String, String),
-    id: u64,
-}
-
-impl LiveHold {
-    pub fn let_go(self) {
-        let Some(jobs) = self.jobs.upgrade() else {
-            return;
-        };
-        let hold = {
-            let mut holds = jobs.holds.lock();
-            match holds.get(&self.at) {
-                Some(hold) if hold.id == self.id => holds.remove(&self.at),
-                _ => None,
-            }
-        };
-        if let Some(hold) = hold {
-            (hold.release)();
-        }
-    }
-}
-
-impl Inner {
-    /// Holds `release` for row `key` while that row is live: called once it ends or is replaced, or at once when
-    /// it's already neither listed nor live. `what` names the hold: holding it again lets go of the one before.
-    pub fn while_live(&self, key: &str, what: &str, release: Box<dyn FnOnce() + Send>) -> LiveHold {
-        let at = (key.to_owned(), what.to_owned());
-        let id = self.hold_ids.fetch_add(1, Ordering::Relaxed);
-        let handle = LiveHold {
-            jobs: self.me.clone(),
-            at: at.clone(),
-            id,
-        };
-        let Some(job) = self.get(key).filter(Job::live) else {
-            release();
-            return handle;
-        };
-        let before = self.holds.lock().insert(
-            at,
-            Hold {
-                started: job.started_ms,
-                release,
-                id,
-            },
-        );
-        if let Some(before) = before {
-            (before.release)();
-        }
-        handle
-    }
-
-    /// The holds on rows `jobs` (the table as written) shows ended, or replaced by another run: let go of.
-    fn end_holds(&self, jobs: &[Job]) {
-        let ended: Vec<Hold> = {
-            let mut holds = self.holds.lock();
-            if holds.is_empty() {
-                return;
-            }
-            let gone: Vec<(String, String)> = holds
-                .iter()
-                .filter(|((key, _), hold)| {
-                    !jobs
-                        .iter()
-                        .any(|job| &job.key == key && job.live() && job.started_ms == hold.started)
-                })
-                .map(|(at, _)| at.clone())
-                .collect();
-            gone.iter().filter_map(|at| holds.remove(at)).collect()
-        };
-        // Let go of outside the lock: a release may hold something again.
-        for hold in ended {
-            (hold.release)();
-        }
     }
 }
 
@@ -1383,7 +1291,7 @@ impl Inner {
         list: impl Fn() -> Vec<Shown> + Send + Sync + 'static,
         cancel: Option<CancelBy>,
     ) -> u64 {
-        let id = self.hold_ids.fetch_add(1, Ordering::Relaxed);
+        let id = self.listener_ids.fetch_add(1, Ordering::Relaxed);
         self.shown_by.write().push((id, Arc::new(list)));
         if let Some(cancel) = cancel {
             self.cancel_by.write().push((id, cancel));
@@ -1401,7 +1309,7 @@ impl Inner {
         &self,
         cancel: impl Fn(&str) -> Option<Cancelled> + Send + Sync + 'static,
     ) -> u64 {
-        let id = self.hold_ids.fetch_add(1, Ordering::Relaxed);
+        let id = self.listener_ids.fetch_add(1, Ordering::Relaxed);
         self.cancel_by.write().push((id, Arc::new(cancel)));
         id
     }
@@ -1858,12 +1766,6 @@ impl Inner {
         said.retain(|key, _| rows.iter().any(|job| job.key == *key));
         rows
     }
-
-    /// Whether a running row has been still for `still_ms` (a wait on it ends as stalled).
-    pub fn is_still(&self, job: &Job, now: u64) -> bool {
-        job.state == State::Running
-            && now.saturating_sub(job.updated_ms) > get(&self.timing.still_ms)
-    }
 }
 
 /// A still row's line: "Job export:p1: running, nothing noted for 20 min (step uploading)".
@@ -2152,45 +2054,6 @@ impl Inner {
                 me.wake(None).await;
             }
         });
-    }
-
-    /// Unstick: the given-up jobs and those put off, their counts cleared and started again now if this run's
-    /// resumers are in. Returns their keys.
-    pub async fn start_given_up(&self) -> Vec<String> {
-        let Some(me) = self.me.upgrade() else {
-            return Vec::new();
-        };
-        let looked = Arc::clone(&me);
-        let revived = crate::spawn_blocking(move || {
-            let me = looked;
-            me.change(|jobs| {
-                let mut revived = Vec::new();
-                for job in jobs.iter_mut() {
-                    if job.state != State::GivenUp
-                        && !(job.state == State::Waiting && job.put_off.is_some())
-                    {
-                        continue;
-                    }
-                    job.given_up = None;
-                    job.retry_at = None;
-                    job.put_off = None;
-                    job.crashy = None;
-                    job.why = None;
-                    job.state = State::Running;
-                    job.attempts = 0;
-                    revived.push(job.clone());
-                }
-                (!revived.is_empty(), revived)
-            })
-        })
-        .await
-        .unwrap_or_default();
-        let keys = revived.iter().map(|job| job.key.clone()).collect();
-        let resumers = self.runner.lock().resumers.clone();
-        if let (false, Some(resumers)) = (revived.is_empty(), resumers) {
-            start_all(&me, revived, &resumers, "restart").await;
-        }
-        keys
     }
 }
 

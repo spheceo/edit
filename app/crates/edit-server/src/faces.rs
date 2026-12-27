@@ -7,7 +7,6 @@
 //! - `cached` / `faces_in`: the faces found so far in a file (a check, which never looks at anything new), or found now;
 //! - `picture_at`, `in_frame`: the footage under a frame, and a face of it in project pixels from the frame's centre;
 //! - `overlap`, `grown`, `subtitle_size`, `rect`: what a subtitle covers, against a face with its hair and chin;
-//! - `speaker_face`: the one face on screen at a frame, or why it can't be told;
 //! - `seats::seats` and `moving_seats::find`: which face is whose.
 //!
 //! `place_subtitles`: each of a subtitled video's labelled subtitles keeps the house place (bottom middle) unless a
@@ -393,53 +392,6 @@ pub fn placed_by_edit(
         && spots(size, label_room(style, height), frame, bottom)
             .iter()
             .any(|(x, y)| (x - transform.x).abs() < 1.0 && (y - transform.y).abs() < 1.0)
-}
-
-/// The one person on screen at `frame`: a point on their head (project pixels from the frame's centre), from the
-/// faces already found in the footage there; else why not (none found, or several of a size, listed to choose from).
-pub fn speaker_face(project: &Project, frame: i64) -> Result<(i64, i64), String> {
-    let nothing = || "no footage under it to find their face in".to_owned();
-    let clip = picture_at(project, frame).ok_or_else(nothing)?;
-    let under = Under::of(project, clip, frame, frame + 1).ok_or_else(nothing)?;
-    let found = cached(&under.path).unwrap_or_default();
-    let index = (under.source(frame) * RATE).round() as i64;
-    let faces = [0, 1, -1, 2, -2]
-        .into_iter()
-        .find_map(|near| found.get(&(index + near)).filter(|faces| !faces.is_empty()));
-    let (w, h) = (
-        project.settings.width as f32 / 2.0,
-        project.settings.height as f32 / 2.0,
-    );
-    let area = |face: &Face| (face[2] - face[0]).max(0.0) * (face[3] - face[1]).max(0.0);
-    let mut placed: Vec<Face> = faces
-        .into_iter()
-        .flatten()
-        .map(|face| under.on_frame(project, face))
-        .filter(|face| face[2] > -w && face[0] < w && face[3] > -h && face[1] < h)
-        .collect();
-    placed.sort_by(|a, b| area(b).total_cmp(&area(a)));
-    let head = |face: &Face| {
-        (
-            f64::from((face[0] + face[2]) / 2.0).round() as i64,
-            f64::from(face[1] + (face[3] - face[1]) * 0.35).round() as i64,
-        )
-    };
-    match placed.as_slice() {
-        [] => Err("no face found in the footage there".into()),
-        [first, second, ..] if area(second) > 0.5 * area(first) => {
-            let listed: Vec<String> = placed
-                .iter()
-                .take(3)
-                .map(head)
-                .map(|(x, y)| format!("[{x}, {y}]"))
-                .collect();
-            Err(format!(
-                "faces there at {}: give the speaker's",
-                listed.join(" and ")
-            ))
-        }
-        [first, ..] => Ok(head(first)),
-    }
 }
 
 /// The media a picture clip shows.

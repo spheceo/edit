@@ -21,15 +21,12 @@ use serde_json::{json, Map, Value};
 use crate::cloud::valid_key;
 use crate::cloud_media::{local_path, original_here, remember_local_original};
 use crate::diag;
-use crate::files::{now_ms, write_atomic};
+use crate::files::now_ms;
 use crate::ledger::Kind;
 use crate::App;
 
 /// How long a reading of what's held here is kept.
 pub const HELD_MS: u64 = 60_000;
-/// How long the copies fetched for a project are remembered.
-const FETCHED_KEPT_MS: u64 = 7 * 24 * 3_600_000;
-
 /// A pull under way or ended.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Pulling {
@@ -60,10 +57,10 @@ impl Footage {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Legacy projects can remember separately fetched source keys.
+#[derive(Deserialize)]
 struct FetchedFor {
     keys: Vec<String>,
-    at: u64,
 }
 
 fn fetched_file(cache: &Path) -> PathBuf {
@@ -75,37 +72,6 @@ fn read_fetched_for(cache: &Path) -> BTreeMap<String, FetchedFor> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
-}
-
-/// Notes `keys` as fetched here for project `id` (kept a week).
-pub fn note_fetched_for(app: &App, id: &str, keys: &[String]) {
-    let cache = app.store.cache_dir();
-    let now = now_ms();
-    let mut known = read_fetched_for(&cache);
-    known.retain(|_, one| now.saturating_sub(one.at) <= FETCHED_KEPT_MS);
-    let mut all: Vec<String> = known
-        .get(id)
-        .map(|one| one.keys.clone())
-        .unwrap_or_default();
-    for key in keys.iter().filter(|key| valid_key(key)) {
-        if !all.contains(key) {
-            all.push(key.clone());
-        }
-    }
-    known.insert(id.to_owned(), FetchedFor { keys: all, at: now });
-    let written = std::fs::create_dir_all(cache.join("cloud")).and_then(|()| {
-        write_atomic(
-            &fetched_file(&cache),
-            serde_json::to_string(&known).unwrap_or_default().as_bytes(),
-        )
-    });
-    match written {
-        Ok(()) => app.footage.forget(),
-        Err(error) => diag::warn!(
-            "cloud",
-            "couldn't note the footage fetched for {id}: {error}"
-        ),
-    }
 }
 
 /// A file's identity and size, when it's there with something in it.

@@ -18,7 +18,6 @@
 //! end never waits on the disk.
 
 use crate::fields::Fields as _;
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -876,30 +875,14 @@ tokio::task_local! {
     static CURRENT: Option<Span>;
 }
 
-thread_local! {
-    static THREAD_CURRENT: RefCell<Option<Span>> = const { RefCell::new(None) };
-}
-
-/// The span work runs under now: the task's, else the thread's.
+/// The current task’s span.
 pub fn current() -> Option<Span> {
-    CURRENT
-        .try_with(Clone::clone)
-        .ok()
-        .flatten()
-        .or_else(|| THREAD_CURRENT.with(|current| current.borrow().clone()))
+    CURRENT.try_with(Clone::clone).ok().flatten()
 }
 
 /// Runs `work` with `span` as the current span (`None`: none).
 pub async fn within<F: Future>(span: Option<Span>, work: F) -> F::Output {
     CURRENT.scope(span, work).await
-}
-
-/// Runs sync `work` with `span` as the thread's current span.
-pub fn within_sync<T>(span: Option<Span>, work: impl FnOnce() -> T) -> T {
-    let before = THREAD_CURRENT.with(|current| current.replace(span));
-    let result = work();
-    THREAD_CURRENT.with(|current| current.replace(before));
-    result
 }
 
 /// Starts a job: work with an id of its own. Under the current span (or `options.parent`), that span is its parent.

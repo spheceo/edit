@@ -196,18 +196,6 @@ pub fn heavy_command(command: &[String], kind: HeavyKind) -> Vec<String> {
     scoped
 }
 
-/// Whether a child that ended so was killed outright (SIGKILL: the OOM killer's, oomd's), not ended by Edit or itself.
-pub fn killed_outright(status: &ExitStatus) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if status.signal() == Some(libc::SIGKILL) {
-            return true;
-        }
-    }
-    status.code() == Some(137)
-}
-
 /// A killed child's failure: taken as passing (tried again by itself).
 pub fn killed_words(what: &str) -> String {
     format!("{what} was killed by the system (SIGKILL), most likely short of memory; Edit tries it again by itself")

@@ -507,17 +507,6 @@ impl Sync {
         change(&mut self.timing.lock());
     }
 
-    /// What the page shows: off, syncing, synced, offline or a problem.
-    pub fn status_now(&self) -> Value {
-        let mut status = self.status.lock().clone();
-        if status.get("transfer").is_none_or(Value::is_null) {
-            if let Some(sending) = self.sending.lock().clone() {
-                set(&mut status, "transfer", sending);
-            }
-        }
-        status
-    }
-
     /// The scripts the cloud last listed as not deleted (`None` until it has listed them since Edit started).
     pub fn live_in_cloud(&self) -> Option<HashSet<String>> {
         self.live.lock().clone()
@@ -531,15 +520,6 @@ impl Sync {
     /// Syncs on the next tick rather than waiting for the next pull.
     pub fn sync_soon(&self) {
         self.pull_now.store(true, Ordering::Relaxed);
-    }
-
-    /// Every script waiting after a refusal is tried again on the next tick: how many were.
-    pub fn try_all_again(&self) -> usize {
-        let mut backoff = self.backoff.lock();
-        let waiting = backoff.len();
-        backoff.clear();
-        self.sync_soon();
-        waiting
     }
 
     pub fn try_again(&self, id: &str) {

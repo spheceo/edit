@@ -2186,10 +2186,6 @@ fn read_range(asked: &str) -> Option<(u64, Option<u64>)> {
     Some((from, to))
 }
 
-/// `GET /api/cloud/reader/<id>/<name>`: a range of the reader's key, from R2; an open-ended read answered in a piece.
-pub async fn answer_read(app: &Arc<App>, id: &str, headers: &HeaderMap) -> Response {
-    answer_window(app, id, headers, None).await
-}
 pub(crate) async fn answer_window(
     app: &Arc<App>,
     id: &str,

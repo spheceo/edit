@@ -298,8 +298,3 @@ pub fn content_json(content: &[Content]) -> Value {
 pub fn text_of(content: &[Content]) -> String {
     Failure::Refused(content.to_vec()).message()
 }
-
-/// An empty JSON object, for a call given no arguments.
-pub fn no_args() -> Value {
-    json!({})
-}

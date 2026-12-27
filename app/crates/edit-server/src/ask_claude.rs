@@ -92,20 +92,6 @@ impl Asks {
     }
 }
 
-/// The user's `claude`: on PATH or where its installers put it (claude.ts `findClaude`).
-pub fn find_claude() -> Option<PathBuf> {
-    let home = crate::files::user_home();
-    let candidates = [
-        crate::process::which("claude"),
-        Some(home.join(".local/bin/claude")),
-        Some(home.join(".claude/local/claude")),
-        Some(PathBuf::from("/opt/homebrew/bin/claude")),
-        Some(PathBuf::from("/usr/local/bin/claude")),
-        Some(home.join(".npm-global/bin/claude")),
-    ];
-    candidates.into_iter().flatten().find(|path| path.is_file())
-}
-
 /// The question's prompt as Claude Code is given it: its pictures copied into a folder it may read, named in order.
 fn prompt_with_images(question: &Question, folder: &Path) -> Result<String, String> {
     if question.images.is_empty() {

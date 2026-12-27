@@ -935,30 +935,6 @@ pub fn reset_after_turn(app: &App, key: &str) {
     app.agent.state.lock().reset_after.insert(key.to_owned());
 }
 
-/// The project's next turn is a new conversation (it moved to another channel's edit): its entries stay.
-pub fn new_conversation(app: &Arc<App>, project: &str) -> Result<(), String> {
-    for key in [project.to_owned(), format!("{project}{SUB}review")] {
-        let known = app.agent.chat_loaded(&key) || app.store.chat_path(&key).exists();
-        if !known {
-            continue;
-        }
-        {
-            let mut state = app.agent.state.lock();
-            let chat = chat_mut(&mut state, app, &key);
-            if chat.running {
-                return Err("Its agent is working: move it once the turn is done.".to_owned());
-            }
-            chat.provider = None;
-            chat.thread = None;
-            chat.tools = None;
-            chat.model = None;
-            chat.effort = None;
-        }
-        save(app, &key);
-    }
-    Ok(())
-}
-
 /// A new chat: the turn running stopped, the chat and its file gone.
 pub fn reset(app: &Arc<App>, key: &str) {
     app.agent.checks.cancel(project_of(key));

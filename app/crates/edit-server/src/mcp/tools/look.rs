@@ -24,7 +24,7 @@ use super::common::{blocking, fixed, floor, live};
 use crate::effects::look::MediaFrames;
 use crate::mcp::look_wait::{until, Footage, LOOK_WAIT};
 use crate::mcp::path_guard::{self, Want};
-use crate::mcp::registry::{image, int_of, text, Answer, Content, ToolCall};
+use crate::mcp::registry::{image, text, Answer, Content, ToolCall};
 use crate::store::Live;
 use crate::App;
 
@@ -978,19 +978,6 @@ async fn study(call: &ToolCall, source: MediaFrames, start: f64, end: f64, count
         out.extend(text(rest.trim().to_owned()));
     }
     Ok(out)
-}
-
-/// The project of a call as it is now (for tools that only read it).
-pub fn project_of(call: &ToolCall) -> Result<Arc<Project>, String> {
-    Ok(live(&call.app, &call.project)?.project)
-}
-
-/// Whole numbers among `values`.
-pub fn ints(values: Option<&Value>) -> Vec<i64> {
-    values
-        .and_then(Value::as_array)
-        .map(|values| values.iter().filter_map(int_of).collect())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -7,14 +7,6 @@ use serde_json::{Map, Value};
 /// The kinds of idea, each with its own board and capability (`ideas.<workspace>`).
 pub const WORKSPACES: [&str; 2] = ["interrogation", "bodycam"];
 
-pub fn workspace_name(workspace: &str) -> &'static str {
-    if workspace == "bodycam" {
-        "Bodycam"
-    } else {
-        "Interrogation"
-    }
-}
-
 /// The title niches the craft sorts a case into.
 pub const NICHES: [&str; 4] = ["murder", "child-related", "karen", "other"];
 

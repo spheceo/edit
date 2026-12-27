@@ -505,32 +505,6 @@ pub fn media_from(id: &str, item: &Made) -> Result<edit_core::Media, String> {
     .map_err(|error| format!("{}: {error}", item.name))
 }
 
-/// Adds already-made media to project `id` (each path once, with where it was fetched from in `fetched`, by path),
-/// laid at the end when `place`; then their previews and loudness analysis start. The rev after, and each one's media
-/// id.
-pub fn add_media(
-    app: &App,
-    id: &str,
-    items: &[Made],
-    place: bool,
-    origin: &str,
-    fetched: &HashMap<String, String>,
-) -> Result<(u64, Vec<String>), String> {
-    add_prepared(
-        app,
-        id,
-        items,
-        if place {
-            Placement::Timeline
-        } else {
-            Placement::Bin
-        },
-        origin,
-        fetched,
-        &HashMap::new(),
-    )
-}
-
 fn add_prepared(
     app: &App,
     id: &str,

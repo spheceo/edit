@@ -370,23 +370,6 @@ fn start(
     app.media.status(source)
 }
 
-/// Transcribes `source` again, its transcript dropped first: for one the transcriber garbled.
-pub fn retranscribe(app: &Arc<App>, source: &str, has_audio: bool, whole: bool) -> Status {
-    let mut requests = app.hearing.starting.lock();
-    if !has_audio || app.media.status(source).transcript == Stage::Working {
-        return app.media.status(source);
-    }
-    requests.remove(source);
-    let _ = std::fs::remove_file(app.media.paths(source).transcript);
-    app.hearing.stop_waiting(source);
-    app.media.set(source, |status| {
-        status.transcript = Stage::Pending;
-        status.transcript_error = None;
-        status.transcript_retry_at = None;
-    });
-    start(app, source, has_audio, &[], false, whole)
-}
-
 /// Hears `source` again at `at`, by itself, if it's still waiting then (the wait ends at `at`, or when it's asked
 /// again or the server stops).
 fn wait_then_hear(

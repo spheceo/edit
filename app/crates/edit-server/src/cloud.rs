@@ -26,7 +26,7 @@
 //! a secret: no error or log line ever carries one.
 
 use crate::fields::Fields as _;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -64,8 +64,6 @@ const STALL_BYTES_PER_SECOND: u64 = 1024;
 pub const RESUMABLE_FROM: u64 = 2 * FILE_PART;
 /// R2 keeps an upload's parts until it's completed, or for this long.
 const JOURNAL_KEPT_MS: u64 = 7 * 86_400_000;
-/// Landings kept: the oldest go past it.
-const LANDED_KEPT: usize = 20_000;
 /// How much of a request's body is handed over at a time.
 const PUT_CHUNK: usize = 256 * 1024;
 /// A download's piece, held in memory until those before it are written.
@@ -769,7 +767,6 @@ pub struct Cloud {
     pub(crate) line: crate::network::Line,
     journals: RwLock<Option<PathBuf>>,
     timing: RwLock<Timing>,
-    landed: Mutex<(HashMap<String, u64>, VecDeque<String>)>,
     not_up_yet: Mutex<HashSet<String>>,
     never_up: Mutex<HashSet<String>>,
     asked_r2: Mutex<HashMap<String, u64>>,
@@ -789,7 +786,6 @@ impl Cloud {
             line: crate::network::Line::new(),
             journals: RwLock::new(Some(home.join("uploads"))),
             timing: RwLock::new(Timing::default()),
-            landed: Mutex::new((HashMap::new(), VecDeque::new())),
             not_up_yet: Mutex::new(HashSet::new()),
             never_up: Mutex::new(HashSet::new()),
             asked_r2: Mutex::new(HashMap::new()),
@@ -880,33 +876,9 @@ impl Cloud {
     // ── Landings ──
 
     pub fn note_landed(&self, key: &str) {
-        self.note_landed_at(key, now_ms());
-    }
-
-    pub fn note_landed_at(&self, key: &str, at: u64) {
         if key.starts_with("edit/originals/") {
             self.original_checks.note(key, None);
         }
-        let mut landed = self.landed.lock();
-        let (times, order) = &mut *landed;
-        if times.insert(key.to_owned(), at).is_some() {
-            order.retain(|one| one != key);
-        }
-        order.push_back(key.to_owned());
-        while order.len() > LANDED_KEPT {
-            if let Some(oldest) = order.pop_front() {
-                times.remove(&oldest);
-            }
-        }
-    }
-
-    /// Whether `key` landed in R2 from here at `at` or after.
-    pub fn landed_since(&self, key: &str, at: u64) -> bool {
-        self.landed
-            .lock()
-            .0
-            .get(key)
-            .is_some_and(|landed| *landed >= at)
     }
 
     pub fn going_up(&self, key: &str) {

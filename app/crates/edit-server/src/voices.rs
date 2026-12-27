@@ -629,7 +629,7 @@ pub async fn revoice(
     let took = began.elapsed().as_millis() as u64;
     log::line(&format!(
         "{}: {} gave its {} voices, from {from}, in {}; Scribe's words stay",
-        cloud_source.map_or_else(|| log::label_of(source), log::name_of),
+        cloud_source.map_or_else(|| log::label_of(source), str::to_owned),
         log::said(Some(MODEL)),
         heard.len(),
         log::took(took)

@@ -3,10 +3,8 @@
 //! back. `grep '\[hearing\]'` is every word Edit got.
 
 use crate::http::uri::decode_segment as percent_decode;
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use parking_lot::Mutex;
 use regex::Regex;
 
 /// The log's area for every hearing.
@@ -32,8 +30,6 @@ pub fn said(model: Option<&str>) -> String {
     }
 }
 
-/// What files named by their content are called: the name each came in with.
-static NAMES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
 static KEY: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[?&]key=([^&]+)").ok());
 static PLACE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^edit/(proxies|originals|excerpts)/").ok());
@@ -59,9 +55,6 @@ pub fn label_of(path: &str) -> String {
     {
         let decoded = percent_decode(key.as_str());
         let place = without_place(&decoded);
-        if let Some(name) = NAMES.lock().get(&place) {
-            return name.clone();
-        }
         if let Some(name) = SHA_NAME
             .as_ref()
             .and_then(|pattern| pattern.captures(&place))
@@ -77,34 +70,11 @@ pub fn label_of(path: &str) -> String {
     {
         return "the kept stretches, joined into one recording".to_owned();
     }
-    if let Some(name) = NAMES.lock().get(path) {
-        return name.clone();
-    }
     path.rsplit('/')
         .next()
         .filter(|one| !one.is_empty())
         .unwrap_or(path)
         .to_owned()
-}
-
-/// A cloud source said by the name its file came in with, when known.
-pub fn name_of(source: &str) -> String {
-    NAMES
-        .lock()
-        .get(source)
-        .cloned()
-        .unwrap_or_else(|| source.to_owned())
-}
-
-/// Names a file whose key or path says only its content by the name it came in with.
-pub fn known_as(keys_or_paths: &[String], name: &str) {
-    let mut names = NAMES.lock();
-    if names.len() > 5_000 {
-        names.clear();
-    }
-    for one in keys_or_paths {
-        names.insert(without_place(one), name.to_owned());
-    }
 }
 
 /// Seconds as a clock: "21:38", "1:02:03".

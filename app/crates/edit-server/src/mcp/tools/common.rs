@@ -1,8 +1,6 @@
 //! What every tool reads and saves through (edit_tools.ts's small readers, `live`, and the store's update as the
 //! agent's): arguments read as serde_json's `as_*` would, the project as it is, and a save kept as the tool's.
 
-use std::sync::Arc;
-
 use edit_core::{Clip, Keyframe, Project};
 use serde_json::Value;
 
@@ -92,16 +90,6 @@ pub fn floor(value: f64) -> i64 {
     {
         value.floor() as i64
     }
-}
-
-/// A whole number argument at least 0.
-pub fn uint(call: &ToolCall, name: &str) -> Option<i64> {
-    call.int(name).filter(|value| *value >= 0)
-}
-
-/// The app of a call.
-pub fn app(call: &ToolCall) -> &Arc<App> {
-    &call.app
 }
 
 /// Seconds as a timeline frame at the project's rate (rounded).

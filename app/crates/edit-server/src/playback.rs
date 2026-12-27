@@ -1481,49 +1481,6 @@ pub fn sections_of(rev: u64, project: &Project) -> Value {
     })
 }
 
-/// The stretches of `project`'s timeline (frames) whose every picture and sound is here to play from: the edit's
-/// length less each played clip's stretch whose footage is only in the cloud (its blocks are Slice 5's).
-pub fn ready_stretches(project: &Project) -> Vec<(i64, i64)> {
-    let length = project.duration();
-    if length <= 0 {
-        return Vec::new();
-    }
-    let hidden: std::collections::HashSet<&str> = project
-        .tracks
-        .iter()
-        .filter(|track| track.hidden || track.muted)
-        .map(|track| track.id.as_str())
-        .collect();
-    let mut gaps: Vec<(i64, i64)> = project
-        .clips
-        .iter()
-        .filter(|clip| !hidden.contains(clip.track.as_str()))
-        .filter_map(|clip| {
-            let media = project
-                .media
-                .iter()
-                .find(|media| Some(media.id.as_str()) == clip.media_id())?;
-            let away = media.cloud.is_some()
-                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here);
-            away.then_some((clip.start, clip.start + clip.duration))
-        })
-        .collect();
-    gaps.sort_unstable();
-    let mut out = Vec::new();
-    let mut at = 0;
-    for (from, to) in gaps {
-        if from > at {
-            out.push((at, from.min(length)));
-        }
-        at = at.max(to);
-    }
-    if at < length {
-        out.push((at, length));
-    }
-    out.retain(|(a, b)| b > a);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

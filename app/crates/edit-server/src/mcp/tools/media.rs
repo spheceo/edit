@@ -10,7 +10,7 @@ use crate::fields::Fields as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use edit_core::{Clip, ClipContent, LibraryKind, MediaKind, Project, TrackKind};
+use edit_core::{Clip, ClipContent, LibraryKind, Project, TrackKind};
 use serde_json::{json, Value};
 
 use super::common::{blocking, fixed, floor, live, round, save, strings};
@@ -846,21 +846,6 @@ pub async fn media_masks(call: ToolCall) -> Answer {
             if count == 1 { "that box" } else { "those boxes" }
         )
     }))
-}
-
-/// Media of `kind` in a project (tests and tools).
-pub fn media_of_kind(project: &Project, kind: MediaKind) -> Vec<String> {
-    project
-        .media
-        .iter()
-        .filter(|media| media.kind == kind)
-        .map(|media| media.id.clone())
-        .collect()
-}
-
-/// The app of a call.
-pub fn app_of(call: &ToolCall) -> &Arc<App> {
-    &call.app
 }
 
 #[cfg(test)]

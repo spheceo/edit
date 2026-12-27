@@ -1958,3 +1958,58 @@ async fn a_taught_channels_lessons_reach_the_build_and_the_revision_and_an_untau
     assert_eq!(status, 400, "{refused}");
     assert_eq!(refused["error"], edit_server::script_agent::UNREAD);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_script_requests_keep_their_upload_and_clip_boundaries() {
+    let _turn = SERIAL.lock().await;
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    put_script(&edit.app, &written_script(SCRIPT, "Interview"), false);
+    let queue = format!("/api/chat-queue/script/{SCRIPT}");
+    for (n, clip, expected) in [
+        (1, "deleted", "The selected clips changed"),
+        (2, "k1", "An attached file isn't on this computer"),
+    ] {
+        let id = format!("{n:024x}");
+        let message = json!({"id": id, "text": "Use this here",
+            "focus": {"selected": [clip], "pointed":true},
+            "files": [{"name":"clip.mp4","kind":"video","size":12,"landed":{"upload":"up1","name":"clip.mp4"}}]});
+        let (status, added) = edit
+            .send(
+                Method::POST,
+                &queue,
+                Some(json!({"action":"add","message":message})),
+            )
+            .await;
+        assert_eq!(status, 200, "{added}");
+        let started = Instant::now();
+        loop {
+            let (status, now) = edit.send(Method::GET, &queue, None).await;
+            assert_eq!(status, 200, "{now}");
+            if let Some(reason) = now[0]["failure"].as_str() {
+                assert!(reason.starts_with(expected), "{now}");
+                assert_eq!(now[0]["files"], message["files"]);
+                assert_eq!(now[0]["focus"], message["focus"]);
+                break;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the refusal never appeared: {now}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let (status, empty) = edit
+            .send(
+                Method::POST,
+                &queue,
+                Some(json!({"action":"cancel","id":id})),
+            )
+            .await;
+        assert_eq!((status, empty), (200, json!([])));
+    }
+    assert!(edit.prompts().is_empty());
+}

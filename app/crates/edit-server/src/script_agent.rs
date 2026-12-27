@@ -129,6 +129,30 @@ fn script_of(app: &App, id: &str) -> Result<(PathBuf, PathBuf, Value), String> {
     Ok((data, dir, script))
 }
 
+/// A follow-up during the first build is usually a revision by the time it
+/// starts. Never widen a targeted change if those clips have since gone away.
+pub(crate) async fn follow_up(app: &Arc<App>, id: &str, asked: &Message) -> Result<(), String> {
+    let (_, _, script) = script_of(app, id)?;
+    let selected = asked.focus.get("selected").and_then(Value::as_array);
+    let written = store::written(&script);
+    if selected.into_iter().flatten().any(|clip| {
+        !written
+            || !store::clips(&script)
+                .iter()
+                .any(|now| now.get("id") == Some(clip))
+    }) {
+        return Err("The selected clips changed. Edit the message and select them again.".into());
+    }
+    if written {
+        return start_revise(app, id, asked).map(|_| ());
+    }
+    lanes::refresh(app).await;
+    match start_build(app, id, asked) {
+        Ok(_) | Err(NotStarted::Waits(_)) => Ok(()),
+        Err(NotStarted::Refused(error)) => Err(error),
+    }
+}
+
 /// Said when a channel's script is asked to build with nothing to go on: taught nothing and told nothing.
 pub const UNTAUGHT: &str =
     "This channel's scripts aren't taught yet. Tell the agent how to write this one.";

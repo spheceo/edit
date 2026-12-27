@@ -524,12 +524,22 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
   // clicked in the script or the timeline (`marked`, the selection unless a
   // clip's menu names them) and the narrations quoted. Claude changes only
   // those (revise.ts `strays`), and the message shows them as a chip.
-  const revise = async (given: string, quotes: ChatQuote[] = [], files: ChatFile[] = [], marked: string[] = selected) => {
+  const revisionRequest = (given: string, quotes: ChatQuote[], marked = selected) => {
     const quotedClips = quotes.flatMap((one) => (one.clip !== undefined ? [one.clip] : []));
     const chip = markedQuote(clips, marked, script.parts);
     const request = given.trim() === "" ? "" : chip ? `${inlineQuote(chip)} ${given.trim()}` : given.trim();
-    if (!request) return false;
     const pointed = [...new Set([...marked.filter((id) => clips.some((clip) => clip.id === id)), ...quotedClips])];
+    const focus = {
+      selected: pointed,
+      picked: picked ? ([picked.startMs, picked.endMs] as [number, number]) : null,
+      playheadMs: Math.round(playhead.ms),
+      ...(pointed.length > 0 ? { pointed: true } : {}),
+    };
+    return { text: request, focus };
+  };
+  const revise = async (given: string, quotes: ChatQuote[] = [], files: ChatFile[] = [], marked: string[] = selected) => {
+    const { text: request, focus } = revisionRequest(given, quotes, marked);
+    if (!request) return false;
     const uploads = uploadsOf(files);
     setError(null);
     setStage(uploads.length > 0 ? "Adding the footage" : "Editing the script");
@@ -538,12 +548,6 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
     setAsking(true);
     setStarted(Date.now());
     try {
-      const focus = {
-        selected: pointed,
-        picked: picked ? ([picked.startMs, picked.endMs] as [number, number]) : null,
-        playheadMs: Math.round(playhead.ms),
-        ...(pointed.length > 0 ? { pointed: true } : {}),
-      };
       const job = uploads.length > 0 ? await startRevision(script.id, request, focus, uploads) : await startRevision(script.id, request, focus);
       follow(job.startedAt);
       // Asked about: the next message starts from nothing marked.
@@ -951,9 +955,17 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
                   composer: chatKey,
                   source: { entries: chatEntries, running: working, loaded: chatLoaded },
                   // Each answers whether it started: a message that didn't (the server restarting or out of reach) goes back in the composer.
-                  // One sent while Claude works, or while footage before it is still going up, waits in the composer's queue and goes when the job ends (the server runs one job at a time).
                   send: (text, files, quotes) => send(text, quotes, files),
-                  // A clip to add, the composer's + / paste / drop as Edit V2's: up to the script as it's sent, added with the message.
+                  followUps: {
+                    lane: "script",
+                    id: script.id,
+                    capture: (text, quotes) => {
+                      const request = revisionRequest(text, quotes);
+                      if (selected.length > 0) setSelected([]);
+                      return request;
+                    },
+                    started: () => follow(Date.now()),
+                  },
                   files: chatFiles,
                   stop: () => void stopJob(script.id).catch((cause) => setError(message(cause))),
                   times: chatTimes,

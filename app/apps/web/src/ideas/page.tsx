@@ -11,7 +11,8 @@ import { ideaBuilt } from "@edit/types/models";
 import { ArrowDown, ArrowLeft, ArrowUp, Check, Copy, ExternalLink, FileText, FolderOpen, Image as ImageIcon, MoreHorizontal, Plus, RotateCw, Send, Trash2, SquarePlay, TriangleAlert, X } from "lucide-react";
 import { type DragEvent, type KeyboardEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
+import { ChatShell, Empty } from "../components/AgentPanel";
+import { TeamChat } from "../components/TeamChat";
 import { ChatDock } from "../components/ChatDock";
 import { IDEA_FILES } from "../lib/chatFiles";
 import { AppMenu } from "../components/AppMenu";
@@ -19,7 +20,6 @@ import { ChannelLogo } from "../components/Channels";
 import { UpdateButton } from "../components/UpdateButton";
 import { toggleMenu } from "../components/ContextMenu";
 import { Button, ConfirmDialog, cx, DialogActions, DialogTitle, IconButton, Modal, Pulse } from "../components/ui";
-import { conversationEntries } from "../lib/agentTurns";
 import { footageIn, footageLine, WORKSPACE_NAMES, type IdeaFootage, type IdeaImage } from "@edit/types/ideas";
 import { addChatPicture, chatImageUrl, ideasApi, imageUrl, NICHE, viewsLabel, working, type Idea, type IdeaChange, type IdeaPage as Page } from "../lib/ideas";
 import { workKey } from "../lib/account";
@@ -901,34 +901,16 @@ function Guide({
 // ---------------------------------------------------------------- the chat (the editor's own)
 
 function Chat({ id, idea, untaught = false, onAsked }: { id: string; idea: Idea; untaught?: boolean; onAsked: () => void }) {
-  const toastError = useEditor((state) => state.toastError);
-  const running = working(idea);
-  const entries = conversationEntries(idea.chat, idea.createdAt, running ? idea.run : null, (turn) => (turn.images ?? []).map((image) => ({ name: image.name, kind: "image" as const, url: chatImageUrl(idea.id, image.id) })));
-  // Its own steps say what it's at ("Reading the video's words"); a plain "Claude is working" is left to the chat's thinking words.
-  const step = idea.run?.step !== undefined && !/^(Claude is working|Waiting for a turn)$/.test(idea.run.step) ? idea.run.step : undefined;
-  const other = running && idea.run !== null && idea.run.tools === undefined && idea.run.said === undefined ? `On ${idea.run.holder}` : undefined;
-  // The idea open now: one sent from another, its pictures up only after leaving it, reads nothing into this page.
-  const open = useRef(id);
-  open.current = id;
-  const files = useMemo(() => ({ ...IDEA_FILES, upload: addChatPicture.bind(null, id) }), [id]);
   return (
-    <AgentChat
-      adapter={{
-        key: `idea:${id}`,
-        composer: `idea:${id}`,
-        source: { entries, running, loaded: true },
-        deliver: (message, attached) => ideasApi.chat(id, message, attached.map((one) => one.landed as IdeaImage)).then(() => open.current === id && onAsked()),
-        stop: () => void ideasApi.stop(id).then(onAsked, (error: unknown) => toastError(error, "stop it")),
-        // The idea page has no video or transcript to go to: its times are marked, and stay put.
-        times: "inert",
-        files,
-        model: { revising: ideaBuilt(idea) },
-        placeholder: untaught ? "Tell the agent how this channel's ideas should be written…" : "Ask for another angle, or a change…",
-        draft: workKey(`ideas.chat-draft.${id}`),
-        thinking: running ? (step ?? other) : undefined,
-        empty: <Empty title="Ask for a change" detail="Another angle, punchier titles, one more title, a different place in the thumbnail. Claude changes the idea as you watch." />,
-      }}
-    />
+    <TeamChat<IdeaImage>
+      lane="idea" doc={idea} api={ideasApi} onAsked={onAsked}
+      files={{ ...IDEA_FILES, upload: addChatPicture.bind(null, id) }}
+      picture={(image) => ({ name: image.name, url: chatImageUrl(id, image.id) })}
+      model={{ revising: ideaBuilt(idea) }}
+      placeholder={untaught ? "Tell the agent how this channel's ideas should be written…" : "Ask for another angle, or a change…"}
+    >
+      <Empty title="Ask for a change" detail="Another angle, punchier titles, one more title, a different place in the thumbnail. Claude changes the idea as you watch." />
+    </TeamChat>
   );
 }
 

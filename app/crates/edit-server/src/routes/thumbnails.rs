@@ -84,7 +84,7 @@ const PICTURE_LIMIT: usize = 20 * 1024 * 1024;
 const REVIEW_PEEK: std::time::Duration = std::time::Duration::from_millis(1_500);
 const REVIEW_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn guard(app: &App) -> ApiResult<()> {
+pub(super) fn guard(app: &App) -> ApiResult<()> {
     if may_ideas(app.store.signed.granted().as_deref()) {
         Ok(())
     } else {
@@ -448,40 +448,36 @@ async fn chat(
 ) -> ApiResult<Response> {
     guard(&app)?;
     let body = read_json(request).await?;
-    let images: Vec<String> = body
-        .get("images")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .take(8)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let version = string_of(&body, "version").map(str::to_owned);
-    if let Ok(Some((thumb, _))) = app.thumbnails.docs.get(&id).await {
-        review::sync(&app, &thumb, false, REVIEW_WAIT).await;
-    }
-    match run::chat(
+    send_chat(
         &app,
         &id,
         string_of(&body, "text").unwrap_or(""),
-        images,
-        version,
+        body.get("images"),
+        string_of(&body, "version").map(str::to_owned),
     )
-    .await
-    {
-        Ok(()) => Ok(Json(json!({ "ok": true })).into_response()),
-        Err(Failure::Said(message))
-            if ["Write what", "Keep the message", "Claude is"]
-                .iter()
-                .any(|start| message.starts_with(start)) =>
-        {
-            Err(bad(message))
-        }
-        Err(error) => Err(failed(error)),
+    .await?;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+pub(super) async fn send_chat(
+    app: &Arc<App>,
+    id: &str,
+    text: &str,
+    images: Option<&Value>,
+    version: Option<String>,
+) -> ApiResult<()> {
+    let images = images
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(8)
+        .map(str::to_owned)
+        .collect();
+    if let Ok(Some((thumb, _))) = app.thumbnails.docs.get(id).await {
+        review::sync(app, &thumb, false, REVIEW_WAIT).await;
     }
+    super::chat_queue::answer(run::chat(app, id, text, images, version).await, failed)
 }
 
 /// A comment pinned where the person clicked, on the version showing.

@@ -382,7 +382,7 @@ impl Jobs {
     }
 
     /// Wait for the current job to publish its final status before starting a queued build.
-    pub(super) async fn finished(&self, id: &str) {
+    pub(crate) async fn finished(&self, id: &str) {
         let ended = self.jobs.lock().get(id).map(|j| j.ended.clone());
         if let Some(mut ended) = ended {
             let _ = ended.wait_for(|done| *done).await;

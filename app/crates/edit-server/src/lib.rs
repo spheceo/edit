@@ -35,6 +35,7 @@ pub mod channel_tools;
 pub mod channel_uses;
 pub mod channels;
 pub mod chapters;
+mod chat_queue;
 pub mod chat_sync;
 pub mod checks;
 pub mod claude;
@@ -303,6 +304,7 @@ pub struct App {
     pub asked_before: asked_before::AskedBefore,
     /// Slice 8: ideas (the team's, kept in the cloud) and Claude's runs on them.
     pub ideas: ideas::Ideas,
+    pub(crate) chat_workers: routes::chat_queue::Workers,
     /// Slice 8: thumbnails (the team's, kept in the cloud), Claude's turns on them, OpenArt and the renderer.
     pub thumbnails: thumbnails::Thumbnails,
     /// Slice 7a: Script mode's scripts, their cloud sync and locks, jobs, storage rounds and imports.
@@ -373,6 +375,7 @@ impl App {
             voicing: voices::Voicing::default(),
             asked_before: asked_before::AskedBefore::default(),
             ideas: ideas::Ideas::default(),
+            chat_workers: routes::chat_queue::Workers::default(),
             thumbnails: thumbnails::Thumbnails::default(),
             skills: skills::Skills::default(),
             jobs: {

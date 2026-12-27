@@ -108,7 +108,7 @@ fn guard_idea(app: &App, idea: &Idea) -> ApiResult<()> {
 }
 
 /// Refuses an idea that isn't theirs (an idea that's gone is the route's to say).
-async fn guard_id(app: &Arc<App>, id: &str) -> ApiResult<()> {
+pub(super) async fn guard_id(app: &Arc<App>, id: &str) -> ApiResult<()> {
     guard(app)?;
     if let Ok(Some((idea, _))) = app.ideas.docs.get(id).await {
         guard_idea(app, &idea)?;
@@ -1347,18 +1347,24 @@ async fn chat(
 ) -> ApiResult<Response> {
     guard_id(&app, &id).await?;
     let body = read_json(request).await?;
-    let images = chat_images(&id, body.get("images"))?;
-    match run::chat(&app, &id, string_of(&body, "text").unwrap_or(""), images).await {
-        Ok(()) => Ok(Json(json!({ "ok": true })).into_response()),
-        Err(Failure::Said(message))
-            if ["Write what", "Keep the message", "Claude is"]
-                .iter()
-                .any(|start| message.starts_with(start)) =>
-        {
-            Err(bad(message))
-        }
-        Err(error) => Err(failed(error)),
-    }
+    send_chat(
+        &app,
+        &id,
+        string_of(&body, "text").unwrap_or(""),
+        body.get("images"),
+    )
+    .await?;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+pub(super) async fn send_chat(
+    app: &Arc<App>,
+    id: &str,
+    text: &str,
+    images: Option<&Value>,
+) -> ApiResult<()> {
+    let images = chat_images(id, images)?;
+    super::chat_queue::answer(run::chat(app, id, text, images).await, failed)
 }
 
 async fn stop(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {

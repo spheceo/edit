@@ -1872,3 +1872,90 @@ async fn the_renderer_page_its_fonts_and_a_real_drawing() {
     );
     edit.app.thumbnails.renderer.close();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_chat_runs_once_in_order_without_the_page_and_a_steer_can_jump_the_line() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let slots = &edit.app.thumbnails.slots;
+    let held = slots
+        .acquire_many(slots.available_permits().try_into().unwrap())
+        .await
+        .unwrap();
+    let made = edit
+        .post("/api/thumbnails", json!({"title": "Waiting"}))
+        .await;
+    let id = made["id"].as_str().unwrap();
+    let page = format!("/api/thumbnails/{id}");
+    let queue = format!("/api/chat-queue/thumbnail/{id}");
+    let key = |n: u8| format!("{n:024x}");
+    let add = |n, text: &str| json!({"action": "add", "message": {"id": key(n), "text": text}});
+    edit.post(&format!("{page}/chat"), json!({"text": "first"}))
+        .await;
+    edit.post(&queue, add(1, "last")).await;
+    edit.post(&queue, add(1, "last")).await;
+    edit.post(&queue, add(2, "discard")).await;
+    edit.post(&queue, add(3, "steered")).await;
+    let pending = edit
+        .post(&queue, json!({"action": "cancel", "id": key(2)}))
+        .await;
+    assert_eq!(pending.as_array().unwrap().len(), 2);
+    assert_eq!(
+        edit.get(&format!("/api/chat-queue/idea/{id}")).await,
+        json!([])
+    );
+    let moved = edit
+        .post(&queue, json!({"action": "steer", "id":key(3)}))
+        .await;
+    assert_eq!(moved[0]["text"], "steered");
+    // The queue is never read while it drains. Only the server advances it.
+    drop(held);
+    let done = edit
+        .until(&page, |p| {
+            ended(&p["thumb"]["run"])
+                && p["thumb"]["chat"]
+                    .as_array()
+                    .is_some_and(|turns| turns.iter().any(|turn| turn["text"] == "last"))
+        })
+        .await;
+    let sent: Vec<_> = done["thumb"]["chat"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|turn| turn["text"].as_str())
+        .filter(|text| ["first", "last", "discard", "steered"].contains(text))
+        .collect();
+    assert_eq!(sent, ["first", "steered", "last"]);
+    assert_eq!(edit.post(&queue, add(1, "last")).await, json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_picture_has_the_same_ownership_check_as_a_direct_idea_message() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let queue = "/api/chat-queue/idea/example";
+    let id = "abcdabcdabcdabcdabcdabcd";
+    edit.post(queue, json!({"action":"add","message":{"id":id, "text":"keep this",
+        "files":[{"kind":"image","size":14,"name":"pic","landed":{"id":"pic","key":"edit/ideas/another/pic"}}]}})).await;
+    let failed = edit.until(queue, |q| q[0]["failure"].is_string()).await;
+    assert!(
+        failed[0]["failure"]
+            .as_str()
+            .unwrap()
+            .contains("isn't this idea's"),
+        "{failed}"
+    );
+    assert_eq!(failed[0]["files"][0]["name"], "pic");
+    assert_eq!(
+        edit.post(queue, json!({"action":"cancel","id":id})).await,
+        json!([])
+    );
+}

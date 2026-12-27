@@ -19,15 +19,15 @@ import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 
 import type { AgentEntry } from "./agent";
-import { landFiles, letGo, sentFiles, toLand, type ChatFile, type Uploader } from "./chatFiles";
+import { landFiles, letGo, sentFiles, toLand, uploadedFile, type ChatFile, type Uploader } from "./chatFiles";
 import type { ChatQuote } from "./chatQuotes";
-import { parseQuoted } from "./chatQuotes";
+import { addQuote, parseQuoted } from "./chatQuotes";
 
 /** No answer from Edit's server (not a refusal): the message goes again once it's back. */
 export class Unanswered extends Error {}
 
 /** A send's answer: `queued`, it waits in the chat's queue for the running turn (Edit V2). */
-export type Delivered = { queued?: boolean } | void;
+export type Delivered = { queued?: boolean; taken?: boolean } | void;
 
 /** How much of a message's files is up. */
 export interface Landing {
@@ -92,6 +92,13 @@ export function returnToComposer(composer: string, given: Returned): void {
   useReturned.setState((state) => ({ [composer]: [...(state[composer] ?? []), given] }));
 }
 
+/** A confirmed removal returns the same words, quote chips and uploaded files in every chat. */
+export function restoreQueued(composer: string, text: string, attached: Parameters<typeof uploadedFile>[0][]): void {
+  const { words, quotes } = parseQuoted(text);
+  for (const quote of quotes) addQuote(composer, quote);
+  returnToComposer(composer, { words, files: attached.map(uploadedFile), quotes: [] });
+}
+
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 
 const find = (id: string): Pending | undefined => Object.values(usePending.getState()).flatMap((list) => list ?? []).find((one) => one.id === id);
@@ -145,7 +152,7 @@ async function attempt(id: string, signal: AbortSignal): Promise<void> {
   const given = find(id);
   if (given === undefined) return;
   const sentBefore = pendingOf(given.chat);
-  const ahead = sentBefore.slice(0, sentBefore.indexOf(given)).flatMap((one) => (one.landing === undefined ? [] : (delivering.get(one.id)?.done ?? [])));
+  const ahead = sentBefore.slice(0, sentBefore.indexOf(given)).flatMap((one) => (one.landing === undefined && !given.queued ? [] : (delivering.get(one.id)?.done ?? [])));
   const lands = ahead.length > 0 || toLand(given.files).length > 0;
   const one = change(id, { state: "sending", failure: undefined, offline: false, landing: lands ? { loaded: 0, total: 0 } : undefined })!;
   try {
@@ -158,6 +165,9 @@ async function attempt(id: string, signal: AbortSignal): Promise<void> {
     if (now?.cancelled && queued) {
       remove(id);
       now.cancel?.(id);
+    } else if (answer?.taken) {
+      // The server returned the complete queue. It can drain before a closed chat reopens.
+      forgetSent(id);
     }
   } catch (error) {
     if (find(id)?.cancelled) {

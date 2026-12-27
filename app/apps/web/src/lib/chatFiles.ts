@@ -65,6 +65,11 @@ export function useFilesOf(key: string): ChatFile[] {
 
 let next = 0;
 
+/** An upload returned from a queue stays attached without having to upload again. */
+export function uploadedFile(file: Pick<ChatFile, "name" | "kind" | "size" | "landed">): ChatFile {
+  return { ...file, id: ++next, preview: null, state: "done" };
+}
+
 /** Every file whose message hasn't gone: on a composer, queued, on its way, or on a message that failed. */
 const held = new Set<ChatFile>();
 /** The deliveries putting files up now. */

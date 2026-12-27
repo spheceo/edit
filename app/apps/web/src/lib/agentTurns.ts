@@ -525,10 +525,10 @@ export function formatWorked(ms: number) {
 type KeptTool = { id?: string; name: string; state: "running" | "done" | "error"; detail?: string };
 
 /** A turn of an idea's or a thumbnail's conversation, kept on the team's record. */
-type KeptTurn = { role: "you" | "claude"; text: string; at: number; workedMs?: number; tools?: KeptTool[]; failed?: boolean };
+export type KeptTurn = { role: "you" | "claude"; text: string; at: number; workedMs?: number; tools?: KeptTool[]; failed?: boolean };
 
 /** The turn still running on this Mac: its words, reasoning and tools in order when it has them (`trace`), else its tools and words so far. */
-type KeptRun = {
+export type KeptRun = {
   startedAt: number;
   said?: string;
   tools?: KeptTool[];

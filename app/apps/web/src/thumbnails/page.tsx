@@ -11,7 +11,8 @@ import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, Link2, MessageSquare, MessageSquarePlus, RefreshCw } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
+import { ChatShell, Empty } from "../components/AgentPanel";
+import { TeamChat } from "../components/TeamChat";
 import { ChatDock } from "../components/ChatDock";
 import { attachFiles, THUMBNAIL_FILES, type Uploader } from "../lib/chatFiles";
 import { AppMenu } from "../components/AppMenu";
@@ -20,9 +21,9 @@ import { UpdateButton } from "../components/UpdateButton";
 import { openMenu, toggleMenu, type MenuItem } from "../components/ContextMenu";
 import { Draft, Pin, PIN_CURSOR } from "../components/CommentPins";
 import { Button, cx, IconButton, spring } from "../components/ui";
-import { conversationEntries, thumbActivity } from "../lib/agentTurns";
+import { thumbActivity } from "../lib/agentTurns";
 import { copyImage, copyLater, saveFile } from "../lib/files";
-import { useAccount, workKey } from "../lib/account";
+import { useAccount } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
 import { addPicture, sourceUrl, thumbnailsApi, working, type Design, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
@@ -869,34 +870,16 @@ function VersionTile({ version, design, showing, worked, final, comments, pictur
 // ---------------------------------------------------------------- the conversation
 
 function Chat({ id, thumb, upload, viewing, onSending, onAsked }: { id: string; thumb: Thumbnail; upload: Uploader; viewing: string | undefined; onSending: () => void; onAsked: () => void }) {
-  const toastError = useEditor((state) => state.toastError);
-  const running = working(thumb);
-  const entries = conversationEntries(thumb.chat, thumb.createdAt, running ? thumb.run : null, (turn) => (turn.images ?? []).map((image) => ({ name: thumb.images.find((one) => one.id === image)?.name ?? "picture", kind: "image" as const, url: sourceUrl(thumb.id, image) })));
-  const quiet = running && thumb.run !== null && thumb.run.trace === undefined && thumb.run.tools === undefined && thumb.run.said === undefined;
-  // The thumbnail open now: one sent from another, its pictures up only after leaving it, reads nothing into this page.
-  const open = useRef(id);
-  open.current = id;
-  const files = useMemo(() => ({ ...THUMBNAIL_FILES, upload }), [upload]);
   return (
-    <AgentChat
-      adapter={{
-        key: `thumbnail:${id}`,
-        composer: `thumb:${id}`,
-        source: { entries, running, loaded: true },
-        deliver: (message, attached) => {
-          onSending();
-          return thumbnailsApi.chat(id, message, attached.map((one) => one.landed as string), viewing).then(() => open.current === id && onAsked());
-        },
-        stop: () => void thumbnailsApi.stop(id).then(onAsked, (error: unknown) => toastError(error, "stop it")),
-        // A picture has no timeline: times the agent gives are marked, and clicking them does nothing (Sphe, Nov 18).
-        times: "inert",
-        files,
-        model: { name: "Opus 5.6" },
-        placeholder: "Ask for a thumbnail, or a change…",
-        draft: workKey(`thumbnails.chat-draft.${id}`),
-        thinking: quiet ? `On ${thumb.run?.holder}` : undefined,
-        empty: <Empty title="Make a thumbnail with Claude" detail="Drop in a frame or a thumbnail and say what you want: “clean this base and put the REC overlay on”, “three versions of the mom at the door”, “add ‘he abused me’ in a black box”, “a touch brighter”." />,
-      }}
-    />
+    <TeamChat<string>
+      lane="thumbnail" doc={thumb} api={thumbnailsApi} onAsked={onAsked}
+      version={viewing} onSending={onSending} composer={`thumb:${id}`}
+      files={{ ...THUMBNAIL_FILES, upload }}
+      picture={(image) => ({ name: thumb.images.find((one) => one.id === image)?.name ?? "picture", url: sourceUrl(id, image) })}
+      model={{ name: "Opus 5.6" }}
+      placeholder="Ask for a thumbnail, or a change…"
+    >
+      <Empty title="Make a thumbnail with Claude" detail="Drop in a frame or a thumbnail and say what you want: “clean this base and put the REC overlay on”, “three versions of the mom at the door”, “add ‘he abused me’ in a black box”, “a touch brighter”." />
+    </TeamChat>
   );
 }

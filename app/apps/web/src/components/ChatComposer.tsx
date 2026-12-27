@@ -7,19 +7,17 @@
 // attached to the chat rather than the message (queued messages, the team's
 // notes, the agent asking to reset) sits in an island on its top edge, inset
 // from its sides and the same black (after Phi's composer and queue).
-// A message sent while Claude works waits in the queue and goes when it's done
-// (an Edit V2 chat's waits on the server, which sends it: `editChat`).
+// AgentChat owns delivery and displays the server queue above this composer.
 // Words quoted into the chat (chatQuotes.ts) sit in the island until sent.
 
 import { machinePath } from "../lib/devices";
 import { AnimatePresence, motion } from "motion/react";
 import { AlertCircle, ArrowUp, Check, FileText, Film, Image as ImageIcon, Music, Plus, Square, X } from "lucide-react";
 import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
-import { create } from "zustand";
 
 import { inlineQuote, parseQuoted, quoteLabel, quotedMessage, removeQuote, restoreQuote, takeQuotes, useQuotesOf, type ChatQuote } from "../lib/chatQuotes";
 import { CHIP, MARK } from "./Quotes";
-import { attachFiles, detachFile, letGo, restoreFiles, takeFiles, useFilesOf, type ChatFile, type FileKind, type Rules } from "../lib/chatFiles";
+import { attachFiles, detachFile, restoreFiles, takeFiles, useFilesOf, type ChatFile, type FileKind, type Rules } from "../lib/chatFiles";
 import { useSettled } from "../lib/settled";
 import { usePinChat } from "../lib/chatScroll";
 import { takeReturned, useReturnedOf, type Landing } from "../lib/sentNow";
@@ -35,30 +33,8 @@ import { cx } from "./ui";
 /** The card's edge, and the island's: a shade under the app's line (Sphe, Nov 3: "a slightly darker border"). */
 const EDGE = "border-[#1c1c1c]";
 
-interface Queued {
-  id: number;
-  text: string;
-  /** The words alone, as typed: what goes back in the box if it can't be sent. */
-  words: string;
-  files: ChatFile[];
-  quotes: ChatQuote[];
-}
-
 /** What a chat's send answers: false (or a failure) when the message didn't go, and the composer gets it back. */
 export type SendResult = void | boolean | Promise<void | boolean>;
-
-/** Messages waiting for the turn to end, per chat. */
-const useQueue = create<{ chats: Record<string, Queued[]> }>(() => ({ chats: {} }));
-/**
- * A queued message waits this long after the turn ends: Edit's own next turn
- * (a follow-up, agent.ts followLater, a second on) goes first, and the queue
- * waits for it rather than racing it ("the agent is still working").
- */
-const AFTER_TURN_MS = 2000;
-/** And this long after it sent one: a chat that says it's running only once it's asked again (an idea, a thumbnail) has time to say so. */
-const AFTER_SEND_MS = 5000;
-let queuedId = 0;
-const NO_QUEUE: Queued[] = [];
 
 /**
  * A chip's mark in the words as an earlier build saved them (Nov 12's dev
@@ -130,7 +106,6 @@ function chipOf(quote: ChatQuote, onRemove: () => void): HTMLElement {
 /** The chat's composer: a message and its files, the model it runs on, Send, Queue or Stop. */
 export function ChatComposer({
   running,
-  holding = false,
   disabled,
   modelName,
   revising,
@@ -149,8 +124,6 @@ export function ChatComposer({
   project,
 }: {
   running: boolean;
-  /** A message is still on its way (its files going up): what's sent next queues behind it, as behind a turn. */
-  holding?: boolean;
   disabled: boolean;
   /** Who answers next, where the chat knows better than the menu's rule (the editor's: the server says). */
   modelName?: string;
@@ -179,11 +152,7 @@ export function ChatComposer({
   allowEmpty?: boolean;
   /** A quiet word at the footer's right, before Send. */
   hint?: string;
-  /**
-   * An edit chat: its own model menu, every model at any time,
-   * and a message sent while it works goes to `onSend` at once, for the server
-   * to queue (shown in `tray`), rather than waiting here.
-   */
+  /** Show the edit model menu. */
   editChat?: boolean;
   /** The project this chat is on: its model is its own pick (Opus 5.6 until picked in it), not the other chats'. */
   project?: string;
@@ -196,7 +165,6 @@ export function ChatComposer({
   };
   const attached = useFilesOf(chat);
   const quotes = useQuotesOf(chat);
-  const queue = useQueue((state) => state.chats[chat] ?? NO_QUEUE);
   // Stop takes a click only once the turn has run a moment: never the send's own second click.
   const stoppable = useSettled(running);
   const input = useRef<HTMLDivElement>(null);
@@ -308,34 +276,6 @@ export function ChatComposer({
     setEmpty(shown.current === "" && quotes.length === 0);
   }, [quotes, chat]);
 
-  // The queue goes one message at a time, each once the turn before it has
-  // ended and nothing of Edit's own follows it (AFTER_TURN_MS). Sent from a
-  // timer, never from the effect itself: a send in the commit that saw the
-  // turn end set the chat running again inside it.
-  const sendNow = useRef(onSend);
-  sendNow.current = onSend;
-  const wasRunning = useRef(running);
-  const nextAt = useRef(0);
-  useEffect(() => {
-    if (running || holding) {
-      wasRunning.current = true;
-      return;
-    }
-    if (wasRunning.current) {
-      wasRunning.current = false;
-      nextAt.current = Math.max(nextAt.current, Date.now() + AFTER_TURN_MS);
-    }
-    if (queue.length === 0 || disabled) return;
-    const timer = setTimeout(() => {
-      const first = useQueue.getState().chats[chat]?.[0];
-      if (first === undefined) return;
-      nextAt.current = Date.now() + AFTER_SEND_MS;
-      useQueue.setState(({ chats }) => ({ chats: { ...chats, [chat]: (chats[chat] ?? []).filter((one) => one.id !== first.id) } }));
-      settleNow.current(sendNow.current(first.text, first.files, first.quotes), first.words, first.files, first.quotes);
-    }, Math.max(0, nextAt.current - Date.now()));
-    return () => clearTimeout(timer);
-  }, [running, holding, queue, disabled, chat]);
-
   const attach = (given: File[] | DataTransfer) => {
     if (files === undefined) return;
     const refused = attachFiles(chat, given, files);
@@ -363,10 +303,6 @@ export function ChatComposer({
     if (box !== null) box.replaceChildren();
     setEmpty(true);
     setText("");
-    if (!editChat && (running || holding || queue.length > 0)) {
-      useQueue.setState(({ chats }) => ({ chats: { ...chats, [chat]: [...(chats[chat] ?? []), { id: ++queuedId, text: sent, words: typed, files: given, quotes: said }] } }));
-      return;
-    }
     settle(onSend(sent, given, said), typed, given, said);
   };
   const copyOut = (event: ClipboardEvent<HTMLDivElement>, cut: boolean) => {
@@ -379,23 +315,6 @@ export function ChatComposer({
   };
   const hasFiles = (event: DragEvent) => files !== undefined && event.dataTransfer.types.includes("Files");
   const showStop = running && !canSend;
-  const unqueue = (id: string | number) => useQueue.setState(({ chats }) => ({ chats: { ...chats, [chat]: (chats[chat] ?? []).filter((one) => one.id !== id) } }));
-  const discard = (id: string | number) => {
-    letGo(queue.find((one) => one.id === id)?.files ?? []);
-    unqueue(id);
-  };
-  const editQueued = (id: string | number) => {
-    const one = queue.find((each) => each.id === id);
-    if (one === undefined) return;
-    unqueue(id);
-    putBack({ chat, draft }, one.words, one.files, one.quotes);
-    input.current?.focus();
-  };
-  const islands = [
-    queue.length > 0 && <QueueIsland key="queue" rows={queue.map((one) => ({ id: one.id, text: one.text, files: one.files.length, quotes: one.quotes.length }))} onRemove={discard} onEdit={editQueued} />,
-    tray,
-  ].filter((one) => one !== false && one !== null && one !== undefined);
-
   return (
     // A plain form + labelled textarea: what dictation tools (Wispr Flow) look for to paste into.
     <form
@@ -405,7 +324,7 @@ export function ChatComposer({
         send();
       }}
     >
-      {islands.length > 0 && <div className={cx("mx-3 divide-y divide-[#1c1c1c] overflow-hidden rounded-t-xl border border-b-0 bg-black", EDGE)}>{islands}</div>}
+      {tray != null && <div className={cx("mx-3 divide-y divide-[#1c1c1c] overflow-hidden rounded-t-xl border border-b-0 bg-black", EDGE)}>{tray}</div>}
       {/* In focus its edge goes a light grey, not white (Sphe, Nov 2: "remove the white on click like the outline make it a light gray"). */}
       <div
         className={cx(
@@ -591,6 +510,8 @@ export interface QueueRow {
   text: string;
   files: number;
   quotes: number;
+  /** Already claimed by the server, so it can no longer be edited or removed. */
+  locked?: boolean;
   /** Still on its way to the server's queue, or it didn't get there (`failure` why). */
   pending?: "sending" | "failed";
   failure?: string;
@@ -644,7 +565,7 @@ export function QueueIsland({
       <div className="pb-1 text-[10.5px] font-medium tracking-wide text-faint uppercase">Queued · {rows.length}</div>
       {rows.map((one) => (
         <div key={one.id} role="listitem" className="group flex min-h-7 items-center gap-2">
-          {onEdit !== undefined ? (
+          {onEdit !== undefined && !one.locked ? (
             <button
               type="button"
               title="Edit"
@@ -681,7 +602,7 @@ export function QueueIsland({
               <button
                 type="button"
                 title="Stop the agent and send this now"
-                disabled={one.pending === "sending"}
+                disabled={one.locked || one.pending === "sending"}
                 onClick={() => onSteer(one.id)}
                 className="flex h-6 shrink-0 items-center rounded-md px-1.5 text-[11.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-40 disabled:hover:bg-transparent"
               >
@@ -691,6 +612,7 @@ export function QueueIsland({
           )}
           <button
             type="button"
+            disabled={one.locked}
             aria-label="Remove the queued message"
             title="Remove"
             onClick={() => onRemove(one.id)}

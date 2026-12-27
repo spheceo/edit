@@ -5,8 +5,8 @@ import { create } from "zustand";
 import { fetchRetrying } from "./api";
 import type { ChatFile, FileKind, Uploader } from "./chatFiles";
 import { perFrame } from "./frame";
-import { addQuote, parseQuoted, type ChatQuote } from "./chatQuotes";
-import { forgetSent, pendingOf, returnToComposer, sendNow, sending, settleSent, Unanswered } from "./sentNow";
+import type { ChatQuote } from "./chatQuotes";
+import { forgetSent, pendingOf, restoreQueued, sendNow, sending, settleSent, Unanswered } from "./sentNow";
 import type { ProjectFile } from "./upload";
 import { readSetting, writeSetting } from "./storage";
 
@@ -450,21 +450,13 @@ export async function editQueued(id: string): Promise<void> {
   const { project, queue } = useAgent.getState();
   const item = queue.find((one) => one.id === id);
   if (!project || item === undefined) return;
-  const composer = `project:${project}`;
-  const quoted = parseQuoted(item.text);
-  for (const quote of quoted.quotes) addQuote(composer, quote);
-  // Its files, already in the project, go back on it as they are.
-  const files: ChatFile[] = (item.attachments ?? []).map((one, index) => ({
-    id: -(Date.now() * 100 + index),
+  await leaveQueue(id, "cancel");
+  restoreQueued("project:" + project, item.text, (item.attachments ?? []).map((one) => ({
     name: one.name,
     size: 0,
     kind: one.kind,
-    preview: null,
-    state: "done",
     landed: { ...(one.media === undefined ? {} : { media: one.media }), ...(one.file === undefined ? {} : { file: one.file }) },
-  }));
-  returnToComposer(composer, { words: quoted.words, files, quotes: [] });
-  await leaveQueue(id, "cancel");
+  })));
 }
 
 /** Queued messages taken out here whose answer hasn't come: kept out of the queue the server's events show meanwhile. */

@@ -101,6 +101,9 @@ const SURFACES: Record<string, Surface> = {
 let root: Root;
 let container: HTMLElement;
 let refuse: boolean;
+type Waiter = { id: string; text: string; files: { name: string; landed: unknown }[]; failure?: string; focus?: unknown };
+let waiting: Waiter[];
+let changes: { path: string; action: string }[];
 let posted: { path: string; body: unknown; at: number; refused: boolean }[];
 let asked: string[];
 /** What each chat has been sent, as its server keeps it. */
@@ -115,6 +118,8 @@ beforeEach(() => {
   localStorage.clear();
   Upload.all = [];
   posted = [];
+  waiting = [];
+  changes = [];
   asked = [];
   refuse = false;
   const reads = (): Record<string, unknown> => ({
@@ -128,6 +133,17 @@ beforeEach(() => {
   vi.stubGlobal("XMLHttpRequest", Upload);
   vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
     asked.push(path);
+    if (path.startsWith("/api/chat-queue/")) {
+      if (init?.method === "POST") {
+        const { action, id, message } = JSON.parse(String(init.body));
+        changes.push({ path, action });
+        if (refuse) return Response.json({ error: "Already sent." }, { status: 409 });
+        if (action === "cancel") waiting = waiting.filter((row) => row.id !== id);
+        if (action === "add") waiting.push(message);
+        if (action === "retry") waiting = waiting.map((row) => row.id === id ? { ...row, failure: undefined } : row);
+      }
+      return Response.json(waiting);
+    }
     if (init?.method === "POST" && Object.values(SURFACES).some((one) => one.posts === path)) {
       posted.push({ path, body: JSON.parse(String(init.body)), at: Date.now(), refused: refuse });
       return refuse ? Response.json({ error: "Someone else is editing this." }, { status: 409 }) : Response.json({ ok: true, startedAt: Date.now() });
@@ -248,6 +264,56 @@ describe.each(Object.entries(SURFACES))("a file attached in %s", (_name, surface
     expect(Upload.all[0]!.aborted).toBe(true);
     expect([posted, attached(), box().textContent]).toEqual([[], 1, "Use this"]);
     expect(button("Cancel")).toBeUndefined();
+  });
+});
+
+describe.each([
+  ["an idea's chat", "idea/i1"],
+  ["a thumbnail's chat", "thumbnail/t1"],
+  ["a script's chat", "script/" + SCRIPT],
+] as const)("the shared queue in %s", (name, endpoint) => {
+  it("shows a saved failure, retries it and lets another upload wait on the server", async () => {
+    waiting = [{ id: "first", text: "Earlier", files: [], failure: "Could not send." }];
+    const surface = SURFACES[name]!;
+    await open(surface);
+    await act(async () => button("Retry")!.click());
+    await until(() => expect(button("Steer")).toBeDefined());
+    await act(async () => button("Steer")!.click());
+    const file = surface.file();
+    await attach(file);
+    await send("One more");
+    await until(() => expect(Upload.all).toHaveLength(1));
+    await act(async () => Upload.all[0]!.answer(surface.landed));
+    await until(() => expect(waiting).toHaveLength(2));
+    const { id, text, files, focus } = waiting[1]!;
+    expect(id).toMatch(/^[0-9a-f]{24}$/);
+    expect(text).toBe("One more");
+    expect(files[0]!.name).toBe(file.name);
+    expect(files[0]).not.toHaveProperty("file");
+    if (endpoint.startsWith("script/")) {
+      expect(files[0]!.landed).toMatchObject({ upload: "up1" });
+      expect(focus).toMatchObject({ selected: [] });
+    }
+    const rows = () => container.querySelectorAll('[aria-label="Queued messages"] [role="listitem"]');
+    await until(() => expect(rows()).toHaveLength(2));
+    await act(async () => rows()[1]!.querySelector<HTMLButtonElement>('[title="Edit"]')!.click());
+    await until(() => expect(attached()).toBe(1));
+    expect(box().textContent).toContain("One more");
+    await act(async () => rows()[0]!.querySelector<HTMLButtonElement>('[title="Remove"]')!.click());
+    await until(() => expect(rows()).toHaveLength(0));
+    expect(changes).toEqual(["retry","steer","add","cancel","cancel"].map((action) => ({ path: "/api/chat-queue/" + endpoint, action })));
+    await send("");
+    await until(() => expect(messages(surface)).toHaveLength(1));
+    expect(Upload.all).toHaveLength(1);
+  });
+
+  it("never restores a duplicate when the server can't cancel a message", async () => {
+    waiting = [{ id: "first", text: "Earlier", files: [] }];
+    await open(SURFACES[name]!);
+    refuse = true;
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Queued messages"] [title="Edit"]')!.click());
+    expect(box().textContent).not.toContain("Earlier");
+    expect(waiting).toHaveLength(1);
   });
 });
 

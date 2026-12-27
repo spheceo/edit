@@ -25,6 +25,7 @@ import {
 } from "../lib/agent";
 import { buildTurns, callTitle, formatWorked, groupSummary, isWorking, keepUnchanged, shortSpan, thinkingWord, type Turn, type TurnPart } from "../lib/agentTurns";
 import { argsOf, groupKind, shortTokens, stepKind, type StepKind } from "../lib/steps";
+import { useFollowUps, type FollowUps } from "../lib/followUps";
 import { cancelSent, editSent, retrySent, useSentNow } from "../lib/sentNow";
 import { useNow } from "../lib/now";
 import { api, mediaUrl } from "../lib/api";
@@ -211,7 +212,8 @@ export type ChatAdapter = {
   composer: string;
   source: ChatSource;
   stop: () => void;
-  /** The server's queue (source.queue): taking one out, Steer, Edit. Without it, the composer queues by itself and sends when the turn ends. */
+  /** The team queue, or the editor's existing queue delivered with its conversation. */
+  followUps?: FollowUps;
   queued?: { cancel: (id: string) => Promise<void>; steer: (id: string) => Promise<void>; edit: (id: string) => Promise<void> };
   times?: ChatTimes;
   /** Where Quote and "Add to chat" put the words: the composer's, unless null (none). */
@@ -262,12 +264,15 @@ export type ChatAdapter = {
 export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; above?: ReactNode; children?: ReactNode }) {
   const { key, source, composer } = adapter;
   const toastError = useEditor((state) => state.toastError);
-  const sent = useSentNow(key, source.entries, source.queue, source.running);
+  const follow = useFollowUps(adapter.followUps, composer);
+  const team = follow?.items;
+  const queue = useMemo(() => source.queue ?? team?.map((item) => ({ send_id: item.id })), [source.queue, team]);
+  const sent = useSentNow(key, source.entries, queue, source.running);
   // Built and pinned again for a new chat; what was there as it loaded doesn't animate in.
   const resetKey = source.loaded ? key : "loading";
   const { turns, known } = useChatTurns(resetKey, sent.entries, source.running || sent.sending);
   const quoteChat = adapter.quoteChat === undefined ? composer : adapter.quoteChat;
-  const queued = adapter.queued;
+  const queued = adapter.queued ?? follow;
   // The server's queue, then what was queued here and hasn't reached it yet (sentNow.ts), shown the moment it's sent.
   const rows = useMemo(
     () =>
@@ -275,6 +280,14 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
         ? []
         : [
             ...(source.queue ?? []).map((one) => ({ id: one.id, text: one.text, files: one.attachments?.length ?? 0, quotes: parseQuoted(one.text).quotes.length })),
+            ...(team ?? []).map((one) => ({
+              id: one.id,
+              text: one.text,
+              files: one.files.length,
+              quotes: parseQuoted(one.text).quotes.length,
+              locked: one.sending,
+              ...(one.failure ? { pending: "failed" as const, failure: one.failure } : {}),
+            })),
             ...sent.queued.map((one) => ({
               id: `sent-${one.id}`,
               text: one.text,
@@ -285,7 +298,7 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
               ...(one.landing === undefined ? {} : { landing: one.landing }),
             })),
           ],
-    [queued, source.queue, sent.queued],
+    [queued, source.queue, team, sent.queued],
   );
   const local = (id: string | number) => (String(id).startsWith("sent-") ? String(id).slice(5) : null);
   const island =
@@ -307,6 +320,7 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
         onRetry={(id) => {
           const mine = local(id);
           if (mine !== null) retrySent(mine);
+          else void follow?.retry(String(id)).catch((error: unknown) => toastError(error, "retry the message"));
         }}
       />
     ) : null;
@@ -317,6 +331,21 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
     ...(adapter.tray ?? []).filter(shown).map((node, index) => <Fragment key={`tray-${index}`}>{node}</Fragment>),
   ].filter(shown);
   const onSend = (text: string, files: ChatFile[], quotes: ChatQuote[]): SendResult => {
+    if (follow && (source.running || sent.holding || follow.items.length > 0)) {
+      const context = adapter.followUps?.capture?.(text, quotes);
+      sent.send({
+        text: context?.text ?? text,
+        composer,
+        files,
+        upload: adapter.files?.upload,
+        quotes,
+        queues: () => true,
+        resends: true,
+        deliver: (id) => follow.add(id, text, files, context),
+        cancel: (id) => void follow.cancel(id).catch((error: unknown) => toastError(error, "take the message out")),
+      });
+      return true;
+    }
     if (adapter.send !== undefined) return adapter.send(text, files, quotes);
     const deliver = adapter.deliver;
     // Shown now and kept: one that doesn't go says so on itself, with Retry and Edit (sentNow.ts).
@@ -348,7 +377,6 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
               files={adapter.files ?? undefined}
               tray={tray.length > 0 ? tray : undefined}
               running={source.running}
-              holding={sent.holding}
               disabled={adapter.disabled === true}
               allowEmpty={adapter.allowEmpty}
               hint={adapter.hint}

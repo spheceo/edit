@@ -5,6 +5,7 @@
 pub mod accounts;
 pub mod agent;
 pub mod channels;
+pub(crate) mod chat_queue;
 pub mod clean;
 pub mod cloud;
 pub(crate) mod devices;
@@ -43,6 +44,7 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .merge(projects::routes())
         .merge(agent::routes())
+        .merge(chat_queue::routes())
         .merge(exports::routes())
         .merge(playback::routes())
         .merge(host::routes())

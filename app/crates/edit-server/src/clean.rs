@@ -2901,6 +2901,8 @@ pub struct RunAsk {
     pub flag: Option<Arc<AtomicBool>>,
     /// Told once its job row is begun; dropped unsent when it ends before (`spawn_begun`).
     pub begun: Option<std::sync::mpsc::Sender<()>>,
+    /// Measured time remaining for a caller deciding whether to wait for this run.
+    pub remaining: Option<tokio::sync::watch::Sender<Option<Duration>>>,
 }
 
 /// The runs under one job's key: each one's id and its cancel.
@@ -3009,13 +3011,19 @@ struct Run<'a> {
     key: String,
     id: String,
     most: AtomicU64,
+    remaining: Option<tokio::sync::watch::Sender<Option<Duration>>>,
 }
 
 impl Run<'_> {
+    fn my_job(&self) -> Option<Job> {
+        self.app
+            .jobs
+            .get(&self.key)
+            .filter(|job| job.args.get("run").and_then(Value::as_str) == Some(self.id.as_str()))
+    }
+
     fn mine(&self) -> bool {
-        self.app.jobs.get(&self.key).is_some_and(|job| {
-            job.args.get("run").and_then(Value::as_str) == Some(self.id.as_str())
-        })
+        self.my_job().is_some()
     }
 
     fn note(&self, fields: Map<String, Value>) {
@@ -3031,7 +3039,17 @@ impl Run<'_> {
     }
 
     fn progressed(&self) {
-        if self.mine() {
+        if let Some(job) = self.my_job() {
+            if let Some(remaining) = &self.remaining {
+                let estimate = crate::jobs::chunk_progress(&job, now_ms())
+                    .and_then(|progress| progress.eta_s)
+                    .map(Duration::from_secs);
+                remaining.send_if_modified(|last| {
+                    let changed = *last != estimate;
+                    *last = estimate;
+                    changed
+                });
+            }
             self.app.jobs.progressed(&self.key);
         }
     }
@@ -3149,6 +3167,7 @@ pub fn clean_project_media(
         ended_before,
         flag,
         begun: told,
+        remaining,
     } = ask;
     let follow_args = follow_up(args);
 
@@ -3235,6 +3254,7 @@ pub fn clean_project_media(
         key: key.clone(),
         id: run_id.clone(),
         most: AtomicU64::new(0),
+        remaining,
     };
     let flag = flag.unwrap_or_default();
     app.cleans.register(&key, &run_id, &flag);
@@ -4165,6 +4185,39 @@ pub fn follow(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clean_only_reports_measured_progress_from_its_own_job() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let key = app.jobs.begin(
+            "clean",
+            "p",
+            obj(json!({
+                "run":"original", "chunks_since_ms": now_ms() - 10_000, "fraction":0.01
+            })),
+            "",
+            None,
+        );
+        let (tell, left) = tokio::sync::watch::channel(None);
+        let run = Run {
+            app: &app,
+            key,
+            id: "original".into(),
+            most: AtomicU64::new(0),
+            remaining: Some(tell),
+        };
+        run.progressed();
+        assert!(left.borrow().is_none());
+        run.note(obj(json!({"fraction":0.1})));
+        run.progressed();
+        let measured = *left.borrow();
+        assert!(measured.is_some_and(|time| time >= Duration::from_secs(89)));
+        app.jobs
+            .patch(&run.key, obj(json!({"run":"replacement","fraction":0.99})));
+        run.progressed();
+        assert_eq!(*left.borrow(), measured);
+    }
 
     fn det(id: &str, kind: &str, hash: &str) -> Det {
         Det {

@@ -2,9 +2,10 @@
 //! footage_levels.ts, library.ts `gainTo`/`footageLoudness`, broll.ts `smoothSlowMotion`/`smoothInBackground`).
 //!
 //! - `clean_detect` lists what the clean finds burned into the footage (logos, watermarks, subtitles), and
-//!   `clean_footage` cleans it in the background (S3a's `crate::clean`), answering with its results if it ends within
-//!   `CLEAN_QUICK_MS` and otherwise with its job and how far it is; `wait {for: ["clean"]}` follows it. The same ask
-//!   joins the clean under way; another replaces it (its finished chunks are reused).
+//!   `clean_footage` returns the result of a quick clean. When measured progress shows more than
+//!   `CLEAN_QUICK_MS` left, it returns the running job early so other work can continue. Without an estimate
+//!   the same deadline applies. `wait {for: ["clean"]}` follows it. The same ask joins the clean under way.
+//!   Another replaces it and reuses its finished chunks.
 //! - `preview_overlays` tests an isolated original excerpt, optionally narrowing the search
 //!   to a missed logo or line of text. The user's explicit clock option is separate from any guide.
 //! - `set_loudness` brings clips to a loudness (by default the footage's own, measured over the timeline), and
@@ -961,6 +962,22 @@ type Ended = Option<Result<Vec<crate::clean::Item>, String>>;
 struct AgentRun {
     request: String,
     ended: tokio::sync::watch::Receiver<Ended>,
+    remaining: tokio::sync::watch::Receiver<Option<Duration>>,
+}
+
+/// A finished result wins a race with the estimate. If the progress stream ends first,
+/// the worker still gets to send its final result before the original deadline.
+async fn initial_clean(
+    mut ended: tokio::sync::watch::Receiver<Ended>,
+    mut remaining: tokio::sync::watch::Receiver<Option<Duration>>,
+    quick: Duration,
+) -> Ended {
+    tokio::select! {
+        biased;
+        done = ended.wait_for(Option::is_some) => done.ok()?.clone(),
+        Ok(_) = remaining.wait_for(|left| left.is_some_and(|time| time > quick)) => None,
+        () = tokio::time::sleep(quick) => None,
+    }
 }
 
 /// The agents' cleans under way, by server home and job key.
@@ -1007,10 +1024,14 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
         let runs = AGENT_RUNS.lock();
         runs.get(&slot)
             .filter(|run| run.request == request && run.ended.borrow().is_none())
-            .map(|run| run.ended.clone())
+            .map(|run| (run.ended.clone(), run.remaining.clone()))
     };
-    let (mut ended, said) = match joined_run {
-        Some(ended) => (ended, Some("the same clean was already running: joined it")),
+    let (ended, remaining, said) = match joined_run {
+        Some((ended, remaining)) => (
+            ended,
+            remaining,
+            Some("the same clean was already running: joined it"),
+        ),
         None => {
             let mut replaced = false;
             if app.jobs.owned(&key) || app.cleans.running(&key) > 0 {
@@ -1028,11 +1049,13 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
                 replaced = true;
             }
             let (tell, ended) = tokio::sync::watch::channel(None);
+            let (progress, remaining) = tokio::sync::watch::channel(None);
             AGENT_RUNS.lock().insert(
                 slot.clone(),
                 AgentRun {
                     request: request.clone(),
                     ended: ended.clone(),
+                    remaining: remaining.clone(),
                 },
             );
             let (run_app, run_project) = (Arc::clone(&app), project.clone());
@@ -1046,6 +1069,7 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
                         &args,
                         crate::clean::RunAsk {
                             ticket: Some(ticket),
+                            remaining: Some(progress),
                             ..crate::clean::RunAsk::default()
                         },
                     );
@@ -1060,23 +1084,16 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
             }
             (
                 ended,
+                remaining,
                 replaced.then_some(
                     "replaced the clean that was running (its finished chunks are reused)",
                 ),
             )
         }
     };
-    // Waits for the clean to end, or the quick wait, whichever comes first.
     let quick = Duration::from_millis(CLEAN_QUICK_MS.load(Ordering::Relaxed));
-    let outcome = crate::agent::while_waiting(
-        &app,
-        &project,
-        tokio::time::timeout(quick, ended.wait_for(Option::is_some)),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(|value| value.clone());
+    let outcome =
+        crate::agent::while_waiting(&app, &project, initial_clean(ended, remaining, quick)).await;
     {
         let mut runs = AGENT_RUNS.lock();
         if runs
@@ -1755,6 +1772,43 @@ pub async fn smooth_slow_motion(call: ToolCall) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_a_measured_long_clean_returns_before_its_deadline() {
+        use futures_util::FutureExt;
+        let quick = Duration::from_secs(60);
+        let (finish, ended) = tokio::sync::watch::channel(None);
+        let (pace, left) = tokio::sync::watch::channel(None);
+        let first = initial_clean(ended.clone(), left.clone(), quick);
+        tokio::pin!(first);
+        assert!(first.as_mut().now_or_never().is_none());
+        pace.send(Some(quick)).unwrap();
+        assert!(first.as_mut().now_or_never().is_none());
+        pace.send(Some(Duration::from_secs(90))).unwrap();
+        assert!(matches!(first.as_mut().now_or_never(), Some(None)));
+        // A caller joining the same clean sees its estimate immediately.
+        assert!(matches!(
+            initial_clean(ended.clone(), left.clone(), quick).now_or_never(),
+            Some(None)
+        ));
+        finish.send(Some(Err("stopped".to_owned()))).unwrap();
+        assert!(
+            matches!(initial_clean(ended, left, quick).await, Some(Err(why)) if why == "stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_can_finish_without_a_time_estimate() {
+        use futures_util::FutureExt;
+        let (finish, ended) = tokio::sync::watch::channel(None);
+        let (pace, left) = tokio::sync::watch::channel(None);
+        drop(pace);
+        let answer = initial_clean(ended, left, Duration::from_secs(60));
+        tokio::pin!(answer);
+        assert!(answer.as_mut().now_or_never().is_none());
+        finish.send(Some(Ok(Vec::new()))).unwrap();
+        assert!(matches!(answer.await, Some(Ok(items)) if items.is_empty()));
+    }
 
     #[test]
     fn an_overlay_preview_accepts_timed_guides_but_never_a_clock_override_or_a_file() {

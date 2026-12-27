@@ -12,7 +12,7 @@ use edit_core::{Project, ScriptBlock};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use crate::mcp::registry::{text, Answer, BoxAnswer, Handler, ToolCall};
+use crate::mcp::registry::{text, Answer, Handler, ToolCall};
 use crate::mcp::stable_stringify;
 use crate::mcp::tools::common::{fixed, live, save, strings};
 use crate::App;
@@ -20,38 +20,17 @@ use crate::App;
 /// How long `reset_edit` waits for the person's answer.
 pub static RESET_WAIT: Mutex<Duration> = Mutex::new(Duration::from_secs(10 * 60));
 
-macro_rules! tool {
-    ($path:path) => {{
-        fn run(call: ToolCall) -> BoxAnswer {
-            Box::pin($path(call))
-        }
-        run as Handler
-    }};
-}
+use super::frame_review;
 
-/// Each tool here, by name.
-pub const TOOLS: &[(&str, Handler)] = &[
-    ("read_review", tool!(super::frame_review::read)),
-    ("add_article", tool!(add_article)),
-    ("case_articles", tool!(case_articles)),
-    ("look_at_found", tool!(look_at_found)),
-    ("reject_found", tool!(reject_found)),
-    ("collect_images", tool!(collect_images)),
-    ("use_found", tool!(use_found)),
-    ("add_cut_in", tool!(add_cut_in)),
-    ("realign_script", tool!(realign_script)),
-    ("pull_script", tool!(pull_script)),
-    ("place_voiceovers", tool!(place_voiceovers)),
-    ("tighten_voiceover", tool!(tighten_voiceover)),
-    ("speed_voiceover", tool!(speed_voiceover)),
-    ("replace_footage", tool!(replace_footage)),
-    ("skip_footage", tool!(skip_footage)),
-    ("generate_voiceover", tool!(generate_voiceover)),
-    ("recover_project", tool!(recover_project)),
-    ("revoice_cut_in", tool!(revoice_cut_in)),
-    ("insert_compilation_case", tool!(insert_compilation_case)),
-    ("reset_edit", tool!(reset_edit)),
-];
+pub const TOOLS: &[(&str, Handler)] = &crate::mcp::tools::handlers! {
+    frame_review { read as "read_review" }
+    self {
+        add_article, case_articles, look_at_found, reject_found, collect_images, use_found,
+        add_cut_in, realign_script, pull_script, place_voiceovers, tighten_voiceover,
+        speed_voiceover, replace_footage, skip_footage, generate_voiceover, recover_project,
+        revoice_cut_in, insert_compilation_case, reset_edit
+    }
+};
 
 fn pretty(value: &Value) -> String {
     crate::mcp::stable_pretty(value)

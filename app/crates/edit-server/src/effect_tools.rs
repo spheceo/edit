@@ -101,53 +101,20 @@ impl Call {
 pub type Answer = Result<Vec<Content>, String>;
 type Handler = fn(Call) -> std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send>>;
 
-macro_rules! handler {
-    ($name:path) => {
-        |call| Box::pin($name(call))
-    };
-}
+use crate::effect_inputs;
+use crate::library_tools;
 
-/// Every effect tool by name, in effect_tools.ts's order.
-pub const TOOLS: [(&str, Handler); 20] = [
-    ("effect_settings", handler!(settings::tool)),
-    ("effect_track", handler!(crate::effect_inputs::effect_track)),
-    ("effect_beneath", handler!(effect_beneath)),
-    ("effect_versions", handler!(effect_versions)),
-    ("restore_effect", handler!(restore_effect)),
-    ("library", handler!(crate::library_tools::library_tool)),
-    (
-        "use_from_library",
-        handler!(crate::library_tools::use_from_library),
-    ),
-    (
-        "save_to_library",
-        handler!(crate::library_tools::save_to_library),
-    ),
-    ("remove_effect_files", handler!(remove_effect_files)),
-    (
-        "archive_in_library",
-        handler!(crate::library_tools::archive_in_library),
-    ),
-    ("remember", handler!(crate::library_tools::remember)),
-    (
-        "draft_teaching",
-        handler!(crate::library_tools::draft_teaching),
-    ),
-    (
-        "teach_drafted",
-        handler!(crate::library_tools::teach_drafted),
-    ),
-    ("read_skill", handler!(crate::library_tools::read_skill)),
-    ("make_sound", handler!(make_sound)),
-    (
-        "effect_footage",
-        handler!(crate::effect_inputs::effect_footage),
-    ),
-    ("look_at_effect", handler!(look_at_effect)),
-    ("fetch_font", handler!(fetch_font)),
-    ("add_effect", handler!(add_effect)),
-    ("effect_picture", handler!(effect_picture)),
-];
+pub const TOOLS: [(&str, Handler); 20] = crate::mcp::tools::handlers! {
+    settings { tool as "effect_settings" }
+    effect_inputs { effect_track }
+    self { effect_beneath, effect_versions, restore_effect }
+    library_tools { library_tool as "library", use_from_library, save_to_library }
+    self { remove_effect_files }
+    library_tools { archive_in_library, remember, draft_teaching, teach_drafted, read_skill }
+    self { make_sound }
+    effect_inputs { effect_footage }
+    self { look_at_effect, fetch_font, add_effect, effect_picture }
+};
 
 /// Calls tool `name`; None when it isn't one of these.
 pub async fn dispatch(name: &str, call: Call) -> Option<Answer> {

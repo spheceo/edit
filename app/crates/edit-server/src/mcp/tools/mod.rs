@@ -41,16 +41,91 @@ pub mod brief {
 
 use std::collections::HashMap;
 
-use crate::mcp::registry::{Answer, BoxAnswer, Registered, ToolCall};
+use crate::broll;
+use crate::camera_clock;
+use crate::captions;
+use crate::case_files;
+use crate::channel_tools;
+use crate::feedback;
+use crate::gunfire_pass;
+use crate::languages;
+use crate::links;
+use crate::mcp::registry::{Answer, Handler, Registered, ToolCall};
+use crate::music_removal;
+use crate::speaker_captions;
+use crate::subtitles_tools;
+use crate::upload_words;
+use crate::watch;
+use crate::word_cuts;
 
-macro_rules! handler {
-    ($path:path) => {{
-        fn run(call: ToolCall) -> BoxAnswer {
-            Box::pin($path(call))
-        }
-        run as crate::mcp::registry::Handler
-    }};
+/// Bind a name and its async handler together. By default the tool name is the
+/// function name. An alias keeps a public tool stable when the names differ.
+/// The CLI and MCP still advertise tools.json in its original order.
+macro_rules! handlers {
+    (@name $f:ident) => { stringify!($f) };
+    (@name $f:ident $alias:literal) => { $alias };
+    ($($module:ident { $($f:ident $(as $alias:literal)?),* $(,)? })*) => {
+        [$($(($crate::mcp::tools::handlers!(@name $f $($alias)?), |call| Box::pin($module::$f(call))),)*)*]
+    };
 }
+pub(crate) use handlers;
+
+const TOOLS: &[(&str, Handler)] = &handlers! {
+    review { get_project_brief, finish_edit, get_edit_context, review_edit }
+    plan { apply_edit_plan }
+    edit {
+        list_projects, get_project, add_clip, update_clip, update_clips, set_in_out,
+        delete_clips, close_gaps_tool as "close_gaps", set_keyframes,
+        import_media, remove_media,
+        still_frame, markers, remove_time, tidy_tracks_tool as "tidy_tracks", other_projects
+    }
+    look { render_frame, contact_sheet, look_at_media }
+    shots { check_shots }
+    motion { review_motion }
+    work { export, wait }
+    batch { batch }
+    reports { set_ranges, read_render_log, report_problem, list_addons as "addons" }
+    channel_tools { set_addon, other_channels, channel_uses }
+    self { new_chat }
+    media {
+        list_library, add_from_library, add_sound_effect, voice_polish, measure_audio,
+        media_masks
+    }
+    results { check_sound, find_leftover_text }
+    hearing { transcribe, media_transcript, read_transcript, find_in_footage, listen }
+    footage {
+        clean_detect, preview_overlays, clean_footage, set_loudness, level_footage,
+        smooth_slow_motion
+    }
+    history { edit_history, undo_changes }
+    music_removal { remove_music_tool as "remove_music", bring_back_sound }
+    subtitles_tools {
+        repack_subtitles, place_subtitles, one_line_subtitles, set_segments, mute_house_words
+    }
+    gunfire_pass { lower_gunfire }
+    captions { add_subtitles, redo_speakers }
+    word_cuts { extend_clip }
+    speaker_captions {
+        caption_speakers_tool as "caption_speakers", place_captions_tool as "place_captions",
+        track_region_tool as "track_region"
+    }
+    languages { translate_edit, set_in_language }
+    feedback {
+        pull_feedback, feedback_done, feedback_unfixed, feedback_answer, feedback_reopen,
+        share_for_review
+    }
+    watch { watch_footage_tool as "watch_footage" }
+    camera_clock { find_camera_time_tool as "find_camera_time" }
+    links { import_link }
+    upload_words { read_upload }
+    case_files { case_files }
+    broll {
+        search_broll, read_broll_source, import_broll, record_broll_observations,
+        capture_evidence
+    }
+    stage { build_edit_stage }
+    cutin { cover as "cover_cut_in" }
+};
 
 /// S6c's effect tools, through their own dispatcher.
 async fn effect(call: ToolCall) -> Answer {
@@ -79,207 +154,29 @@ async fn new_chat(call: ToolCall) -> Answer {
 
 /// Every tool's handler, by name.
 pub fn table() -> HashMap<&'static str, Registered> {
-    let mut table: HashMap<&'static str, Registered> = HashMap::new();
-    let mut add = |name: &'static str, handler: crate::mcp::registry::Handler| {
-        table.insert(
+    let mut table = HashMap::new();
+    let mut add = |name: &'static str, handler: Handler| {
+        let previous = table.insert(
             name,
             Registered {
                 handler,
-                no_project: false,
+                no_project: name == "list_projects",
             },
         );
+        debug_assert!(previous.is_none(), "duplicate MCP handler for {name}");
     };
-    // edit_tools.ts
-    add("get_project_brief", handler!(review::get_project_brief));
-    add("finish_edit", handler!(review::finish_edit));
-    add("get_edit_context", handler!(review::get_edit_context));
-    add("review_edit", handler!(review::review_edit));
-    add("apply_edit_plan", handler!(plan::apply_edit_plan));
-    add("get_project", handler!(edit::get_project));
-    add("add_clip", handler!(edit::add_clip));
-    add("update_clip", handler!(edit::update_clip));
-    add("update_clips", handler!(edit::update_clips));
-    add("set_in_out", handler!(edit::set_in_out));
-    add("delete_clips", handler!(edit::delete_clips));
-    add("close_gaps", handler!(edit::close_gaps_tool));
-    add("set_keyframes", handler!(edit::set_keyframes));
-    add("import_media", handler!(edit::import_media));
-    add("remove_media", handler!(edit::remove_media));
-    add("still_frame", handler!(edit::still_frame));
-    add("markers", handler!(edit::markers));
-    add("remove_time", handler!(edit::remove_time));
-    add("tidy_tracks", handler!(edit::tidy_tracks_tool));
-    add("render_frame", handler!(look::render_frame));
-    add("contact_sheet", handler!(look::contact_sheet));
-    add("look_at_media", handler!(look::look_at_media));
-    add("check_shots", handler!(shots::check_shots));
-    add("review_motion", handler!(motion::review_motion));
-    add("export", handler!(work::export));
-    add("wait", handler!(work::wait));
-    add("batch", handler!(batch::batch));
-    // ranges.ts, agent_reports.ts, addon_tools.ts
-    add("set_ranges", handler!(reports::set_ranges));
-    add("read_render_log", handler!(reports::read_render_log));
-    add("report_problem", handler!(reports::report_problem));
-    add("addons", handler!(reports::list_addons));
-    // addon_tools.ts, channel_tools.ts, channel_uses.ts (S6a-4)
-    add("set_addon", handler!(crate::channel_tools::set_addon));
-    add(
-        "other_channels",
-        handler!(crate::channel_tools::other_channels),
-    );
-    add("channel_uses", handler!(crate::channel_tools::channel_uses));
-    // reset.ts (S6b's agent panel)
-    add("new_chat", handler!(new_chat));
-    // media_tools.ts
-    add("list_library", handler!(media::list_library));
-    add("add_from_library", handler!(media::add_from_library));
-    add("add_sound_effect", handler!(media::add_sound_effect));
-    add("voice_polish", handler!(media::voice_polish));
-    add("measure_audio", handler!(media::measure_audio));
-    // What the agent checks its finished work with
-    add("check_sound", handler!(results::check_sound));
-    add("find_leftover_text", handler!(results::find_leftover_text));
-    add("media_masks", handler!(media::media_masks));
-    // captions_tools.ts, media_tools.ts `listen` (S6a-2)
-    add("transcribe", handler!(hearing::transcribe));
-    add("media_transcript", handler!(hearing::media_transcript));
-    add("read_transcript", handler!(hearing::read_transcript));
-    add("find_in_footage", handler!(hearing::find_in_footage));
-    add("listen", handler!(hearing::listen));
-    // clean_tools.ts, media_tools.ts (S6a-2)
-    add("clean_detect", handler!(footage::clean_detect));
-    add("preview_overlays", handler!(footage::preview_overlays));
-    add("clean_footage", handler!(footage::clean_footage));
-    add("set_loudness", handler!(footage::set_loudness));
-    add("level_footage", handler!(footage::level_footage));
-    add("smooth_slow_motion", handler!(footage::smooth_slow_motion));
-    // changes.ts
-    add("edit_history", handler!(history::edit_history));
-    add("undo_changes", handler!(history::undo_changes));
-    // music_removal.ts (S6a-3)
-    add(
-        "remove_music",
-        handler!(crate::music_removal::remove_music_tool),
-    );
-    add(
-        "bring_back_sound",
-        handler!(crate::music_removal::bring_back_sound),
-    );
-    // subtitles_tools.ts and captions_tools.ts (S6a-3)
-    add(
-        "repack_subtitles",
-        handler!(crate::subtitles_tools::repack_subtitles),
-    );
-    add(
-        "place_subtitles",
-        handler!(crate::subtitles_tools::place_subtitles),
-    );
-    add(
-        "one_line_subtitles",
-        handler!(crate::subtitles_tools::one_line_subtitles),
-    );
-    add(
-        "set_segments",
-        handler!(crate::subtitles_tools::set_segments),
-    );
-    add(
-        "mute_house_words",
-        handler!(crate::subtitles_tools::mute_house_words),
-    );
-    add(
-        "lower_gunfire",
-        handler!(crate::gunfire_pass::lower_gunfire),
-    );
-    add("add_subtitles", handler!(crate::captions::add_subtitles));
-    add("extend_clip", handler!(crate::word_cuts::extend_clip));
-    // captions_tools.ts's speaker captions (S6a-4)
-    add(
-        "caption_speakers",
-        handler!(crate::speaker_captions::caption_speakers_tool),
-    );
-    add(
-        "place_captions",
-        handler!(crate::speaker_captions::place_captions_tool),
-    );
-    add(
-        "track_region",
-        handler!(crate::speaker_captions::track_region_tool),
-    );
-    add("redo_speakers", handler!(crate::captions::redo_speakers));
-    // languages.ts (S6a-3)
-    add("translate_edit", handler!(crate::languages::translate_edit));
-    add(
-        "set_in_language",
-        handler!(crate::languages::set_in_language),
-    );
-    // reviews.ts's feedback and sharing (S6a-5)
-    add("pull_feedback", handler!(crate::feedback::pull_feedback));
-    add("feedback_done", handler!(crate::feedback::feedback_done));
-    add(
-        "feedback_unfixed",
-        handler!(crate::feedback::feedback_unfixed),
-    );
-    add(
-        "feedback_answer",
-        handler!(crate::feedback::feedback_answer),
-    );
-    add(
-        "feedback_reopen",
-        handler!(crate::feedback::feedback_reopen),
-    );
-    add(
-        "share_for_review",
-        handler!(crate::feedback::share_for_review),
-    );
-    // captions_tools.ts's watching (S6a-5)
-    add("watch_footage", handler!(crate::watch::watch_footage_tool));
-    add(
-        "find_camera_time",
-        handler!(crate::camera_clock::find_camera_time_tool),
-    );
-    // links.ts: a pasted link brought in whole
-    add("import_link", handler!(crate::links::import_link));
-    // uploads.ts: a dropped file's words
-    add("read_upload", handler!(crate::upload_words::read_upload));
-    add("case_files", handler!(crate::case_files::case_files));
-    // commentary_sources.ts: B-roll research and evidence captures (broll.rs)
-    add("search_broll", handler!(crate::broll::search_broll));
-    add(
-        "read_broll_source",
-        handler!(crate::broll::read_broll_source),
-    );
-    add("import_broll", handler!(crate::broll::import_broll));
-    add(
-        "record_broll_observations",
-        handler!(crate::broll::record_broll_observations),
-    );
-    add("capture_evidence", handler!(crate::broll::capture_evidence));
-    // What every chat can open (web_tools.rs)
+    for &(name, run) in TOOLS.iter().chain(script::TOOLS) {
+        add(name, run);
+    }
     for name in crate::web_tools::NAMES {
-        add(name, handler!(crate::web_tools::edit));
+        add(name, |call| Box::pin(crate::web_tools::edit(call)));
     }
     for name in crate::kanban::NAMES {
-        add(name, handler!(crate::kanban::edit));
+        add(name, |call| Box::pin(crate::kanban::edit(call)));
     }
-    // effect_tools.ts (S6c)
     for (name, _) in crate::effect_tools::TOOLS {
-        add(name, handler!(effect));
+        add(name, |call| Box::pin(effect(call)));
     }
-    // script_tools.ts and reset.ts (S7b)
-    for (name, run) in script::TOOLS {
-        add(name, *run);
-    }
-    add("build_edit_stage", handler!(stage::build_edit_stage));
-    add("cover_cut_in", handler!(cutin::cover));
-    add("other_projects", handler!(edit::other_projects));
-    table.insert(
-        "list_projects",
-        Registered {
-            handler: handler!(edit::list_projects),
-            no_project: true,
-        },
-    );
     table
 }
 
@@ -295,6 +192,10 @@ mod tests {
             "declared without a handler: {unanswered:?}"
         );
         let table = table();
+        assert_eq!(table.len(), crate::mcp::registry::declared().len());
+        for (name, handler) in &table {
+            assert_eq!(handler.no_project, *name == "list_projects", "{name}");
+        }
         for tool in crate::mcp::registry::declared() {
             let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {
                 continue;

@@ -167,8 +167,6 @@ export interface HubDeps {
   /** Who a token is now: a person's id, or null when it's no good (ran out, cut off). Throws `KeysUnread` when it can't be told. */
   verify(token: string): Promise<string | null>;
   now?(): number;
-  /** Tests make it short. */
-  tokenWaitMs?: number;
 }
 
 /** A connection's sign-in is checked again (cut off, run out) at most this often, as its pings come. */
@@ -347,7 +345,7 @@ export class Hub {
         if (held !== connection.given && (expiresAt(held) ?? 0) - this.now() >= FRESH_LEFT_MS) return Promise.resolve((connection.given = held));
         return new Promise<string | null>((resolve) => {
           if (connection.closed) return resolve(null);
-          const timer = setTimeout(() => resolve(null), this.deps.tokenWaitMs ?? TOKEN_WAIT_MS);
+          const timer = setTimeout(() => resolve(null), TOKEN_WAIT_MS);
           connection.waiting.push((token) => {
             clearTimeout(timer);
             if (token !== null) connection.given = token;

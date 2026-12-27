@@ -6,7 +6,7 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWK } from
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { KeysUnread, readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import type { Session, SessionAuth } from "../../../relay/src/backend";
-import { CALLS, FRESH_LEFT_MS, Hub, RECHECK_MS, type LineSocket } from "../../../relay/src/machines";
+import { CALLS, FRESH_LEFT_MS, Hub, RECHECK_MS, TOKEN_WAIT_MS, type LineSocket } from "../../../relay/src/machines";
 import relay, { type Env } from "../../../relay/src/index";
 
 const ISSUER = "https://accounts.example.test";
@@ -21,6 +21,7 @@ beforeAll(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   useKeys(null);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -254,17 +255,30 @@ describe("the Machines hub", () => {
     expect(sent.map((one) => one.t)).toEqual(["pong"]);
   });
 
+  // A real signature can take longer than a short test timeout on a busy machine.
+  // Drive the hub's own deadline, including the last millisecond it still accepts a reply.
+  async function expectTokenTimeout(fresh: Promise<string | null>) {
+    const reply = vi.fn();
+    void fresh.then(reply);
+    await vi.advanceTimersByTimeAsync(TOKEN_WAIT_MS - 1);
+    expect(reply).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reply).toHaveBeenCalledWith(null);
+  }
+
   it("asks the Edit for a fresh token when the store wants one, and gives up after its wait", async () => {
     const store = fakeStore();
-    const hub = new Hub({ session: (auth) => store.session(auth), verify: async () => "person-1", tokenWaitMs: 30 });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const hub = new Hub({ session: (auth) => store.session(auth), verify: async () => "person-1" });
     const { socket, sent } = fakeSocket();
     const connection = hub.open(socket, "person-1", "t1");
     await hub.message(connection, JSON.stringify({ t: "sub", id: "w", area: "farm", name: "mine", args: {} }));
     const fresh = store.auth().fresh();
     expect(sent.at(-1)).toEqual({ t: "need-token" });
+    await vi.advanceTimersByTimeAsync(TOKEN_WAIT_MS - 1);
     await hub.message(connection, JSON.stringify({ t: "auth", token: "t2" }));
     expect(await fresh).toBe("t2");
-    expect(await store.auth().fresh()).toBeNull();
+    await expectTokenTimeout(store.auth().fresh());
   });
 
   // Dec 6, the dev relay: Convex's client asked for a fresh token every ~300 ms, each one a renewal at the accounts
@@ -272,7 +286,8 @@ describe("the Machines hub", () => {
   it("hands the store a newer token the Edit sent on its own without asking for another; the one the store has, or one about to run out, is asked for", async () => {
     const store = fakeStore();
     let now = Date.now();
-    const hub = new Hub({ session: (auth) => store.session(auth), verify: async () => "person-1", tokenWaitMs: 30, now: () => now });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const hub = new Hub({ session: (auth) => store.session(auth), verify: async () => "person-1", now: () => now });
     const { socket, sent } = fakeSocket();
     const first = await token();
     const connection = hub.open(socket, "person-1", first);
@@ -290,13 +305,13 @@ describe("the Machines hub", () => {
     expect(await store.auth().fresh()).toBe(third);
     expect(sent.filter((one) => one.t === "need-token")).toHaveLength(1);
     // Asked again with nothing newer: the Edit is asked (no answer within the wait: none).
-    expect(await store.auth().fresh()).toBeNull();
+    await expectTokenTimeout(store.auth().fresh());
     expect(sent.filter((one) => one.t === "need-token")).toHaveLength(2);
     // A newer one about to run out isn't handed over: the Edit is asked.
     const fourth = await token({ n: 4 });
     await hub.message(connection, JSON.stringify({ t: "auth", token: fourth }));
     now += 3600_000 - FRESH_LEFT_MS + 1_000;
-    expect(await store.auth().fresh()).toBeNull();
+    await expectTokenTimeout(store.auth().fresh());
     expect(sent.filter((one) => one.t === "need-token")).toHaveLength(3);
   });
 });

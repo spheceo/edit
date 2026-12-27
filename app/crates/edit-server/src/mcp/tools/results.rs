@@ -12,6 +12,7 @@
 //!
 //! Both read a stretch at a time, off the async workers, with the turn's slot lent meanwhile.
 
+use crate::fields::Fields as _;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -850,7 +851,7 @@ pub async fn check_sound(call: ToolCall) -> Answer {
         "" | "edit" => None,
         "review" => {
             let path = crate::reviews::newest_version(&call.app, &call.project)
-                .and_then(|one| Some(PathBuf::from(one.get("path")?.as_str()?)))
+                .and_then(|one| Some(PathBuf::from(one.string("path")?)))
                 .ok_or("this edit hasn't been shared for review from this computer")?;
             Some(path)
         }

@@ -8,6 +8,7 @@
 //! `bun -e 'const fs=require("fs");process.stdout.write(new Bun.Transpiler({loader:"ts"}).transformSync(fs.readFileSync("packages/edit-types/src/thumbnail_render.ts","utf8")).replace(/^import .*$/gm,""))'`
 //! with its first line saying the source's sha256.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -377,10 +378,7 @@ fn lost_page(closed: bool, error: &str) -> bool {
 
 fn decoded(value: &Value) -> Result<Drawn, String> {
     use base64::Engine;
-    let data = value
-        .get("data")
-        .and_then(Value::as_str)
-        .ok_or("Chrome drew nothing")?;
+    let data = value.string("data").ok_or("Chrome drew nothing")?;
     let comma = data.find(',').map_or(0, |at| at + 1);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data.get(comma..).unwrap_or(""))
@@ -389,8 +387,7 @@ fn decoded(value: &Value) -> Result<Drawn, String> {
         return Err("Chrome drew nothing".into());
     }
     let missing = value
-        .get("missing")
-        .and_then(Value::as_array)
+        .array("missing")
         .map(|list| {
             list.iter()
                 .filter_map(Value::as_str)

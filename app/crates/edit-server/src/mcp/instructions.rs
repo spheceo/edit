@@ -1,6 +1,7 @@
 //! The MCP server's instructions (mcp/instructions.ts): the timeline JSON model and validation rules every edit agent
 //! receives on initialize, the same text as the Bun server's; and every tool as one line (mcp/reference.ts).
 
+use crate::fields::Fields as _;
 use serde_json::Value;
 
 /// Said on `initialize`.
@@ -38,7 +39,7 @@ pub fn tool_reference(tools: &[Value]) -> String {
                         .join("|"),
                     _ => "any".to_owned(),
                 };
-                if let Some(values) = spec.get("enum").and_then(Value::as_array) {
+                if let Some(values) = spec.array("enum") {
                     if values.len() <= 8 {
                         kind = values
                             .iter()
@@ -56,11 +57,8 @@ pub fn tool_reference(tools: &[Value]) -> String {
         }
         args.sort_by_key(|(optional, _)| *optional);
         let ordered: Vec<String> = args.into_iter().map(|(_, arg)| arg).collect();
-        let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-        let description = tool
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let name = tool.text("name");
+        let description = tool.text("description");
         out.push_str(&format!(
             "- {name}({}) — {}\n",
             ordered.join(", "),

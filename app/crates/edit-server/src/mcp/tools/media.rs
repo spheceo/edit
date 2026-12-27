@@ -6,6 +6,7 @@
 //!
 //! Loudness targets use the part that plays and take precedence over manual gain.
 
+use crate::fields::Fields as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -738,7 +739,7 @@ pub async fn media_masks(call: ToolCall) -> Answer {
     let Some(media) = project.media(&id) else {
         return Err(format!("no media {id}").into());
     };
-    let Some(given) = call.args.get("masks").and_then(Value::as_array) else {
+    let Some(given) = call.args.array("masks") else {
         return Err("masks is a list of boxes (empty takes them off)".into());
     };
     let (width, height) = (f64::from(media.width), f64::from(media.height));

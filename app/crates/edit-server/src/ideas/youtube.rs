@@ -6,6 +6,7 @@
 //!
 //! Managed yt-dlp updates verify the release checksum (youtube_auth.rs).
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -227,12 +228,7 @@ pub async fn proxy_url(app: &App) -> String {
         .await
     {
         Ok(answer) => {
-            let url = answer
-                .get("proxyUrl")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_owned();
+            let url = answer.text("proxyUrl").trim().to_owned();
             *PROXY.lock() = Some((now(), url.clone()));
             url
         }
@@ -757,17 +753,9 @@ pub fn english(language: &str) -> bool {
 
 fn segments(value: &Value) -> impl Iterator<Item = &Value> {
     value
-        .get("events")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .flat_map(|event| {
-            event
-                .get("segs")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
+        .items("events")
+        .iter()
+        .flat_map(|event| event.items("segs").iter())
 }
 
 /// Whether a track times its words (most of them a segment of their own), not only its lines.
@@ -775,7 +763,7 @@ pub fn word_timed(value: &Value) -> bool {
     let mut total = 0;
     let mut timed = 0;
     for segment in segments(value) {
-        let text = segment.get("utf8").and_then(Value::as_str).unwrap_or("");
+        let text = segment.text("utf8");
         let count = text.trim_start_matches('>').split_whitespace().count();
         total += count;
         if count == 1 && segment.get("tOffsetMs").is_some_and(Value::is_number) {
@@ -787,11 +775,7 @@ pub fn word_timed(value: &Value) -> bool {
 
 /// A json3 track as words, each ">>" opening a turn of its own.
 pub fn parse(value: &Value) -> Option<Transcript> {
-    let events = value
-        .get("events")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let events = value.items("events").to_vec();
     let number =
         |value: Option<&Value>| value.and_then(Value::as_f64).filter(|one| one.is_finite());
     let mut said: Vec<(String, f64, bool, Option<f64>)> = Vec::new();
@@ -811,19 +795,10 @@ pub fn parse(value: &Value) -> Option<Transcript> {
             (Some(duration), Some(next)) => Some(duration.min(next)),
             (duration, next) => duration.or(next),
         };
-        let segs = event
-            .get("segs")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let segs = event.items("segs").to_vec();
         for (at_index, segment) in segs.iter().enumerate() {
-            let raw = segment
-                .get("utf8")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let change = segment.get("isSpeakerChange").and_then(Value::as_f64) == Some(1.0)
-                || raw.starts_with(">>");
+            let raw = segment.text("utf8").trim();
+            let change = segment.number("isSpeakerChange") == Some(1.0) || raw.starts_with(">>");
             let text = raw.strip_prefix(">>").unwrap_or(raw).trim();
             let offset = number(segment.get("tOffsetMs")).unwrap_or(0.0);
             if offset < 0.0 {

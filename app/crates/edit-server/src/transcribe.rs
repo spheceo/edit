@@ -20,6 +20,7 @@
 //!
 //! Not here yet: reading a pieced cloud proxy from its original (S5's `analysisInput`).
 
+use crate::fields::Fields as _;
 pub(crate) mod joined;
 
 use std::collections::BTreeMap;
@@ -166,17 +167,11 @@ impl Word {
 
     fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
-            text: value.get("text")?.as_str()?.to_owned(),
-            start: value.get("start")?.as_f64()?,
-            end: value.get("end")?.as_f64()?,
-            speaker: value
-                .get("speaker")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            confidence: value
-                .get("confidence")
-                .and_then(Value::as_f64)
-                .filter(|one| one.is_finite()),
+            text: value.string("text")?.to_owned(),
+            start: value.number("start")?,
+            end: value.number("end")?,
+            speaker: value.owned_string("speaker"),
+            confidence: value.number("confidence").filter(|one| one.is_finite()),
         })
     }
 
@@ -207,28 +202,26 @@ impl Transcript {
     /// A transcript as JSON reads it; None when it has no word list.
     pub fn from_json(value: &Value) -> Option<Self> {
         let words = value
-            .get("words")?
-            .as_array()?
+            .array("words")?
             .iter()
             .filter_map(Word::from_json)
             .collect();
         let events = value
-            .get("events")
-            .and_then(Value::as_array)
+            .array("events")
             .map(|events| {
                 events
                     .iter()
                     .filter_map(|event| {
                         Some(SoundEvent {
-                            start: event.get("start")?.as_f64()?,
-                            end: event.get("end")?.as_f64()?,
-                            label: event.get("label")?.as_str()?.to_owned(),
+                            start: event.number("start")?,
+                            end: event.number("end")?,
+                            label: event.string("label")?.to_owned(),
                         })
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let heard = value.get("heard").and_then(Value::as_array).map(|spans| {
+        let heard = value.array("heard").map(|spans| {
             spans
                 .iter()
                 .filter_map(|span| {
@@ -238,15 +231,8 @@ impl Transcript {
                 .collect()
         });
         Some(Self {
-            model: value
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            language: value
-                .get("language")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            model: value.text("model").to_owned(),
+            language: value.owned_string("language"),
             words,
             events,
             speakers: string_map(value.get("speakers")),
@@ -255,8 +241,7 @@ impl Transcript {
             looks: string_map(value.get("looks")),
             cameras: string_map(value.get("cameras")),
             keyterms: value
-                .get("keyterms")
-                .and_then(Value::as_array)
+                .array("keyterms")
                 .map(|terms| {
                     terms
                         .iter()
@@ -266,14 +251,12 @@ impl Transcript {
                 })
                 .unwrap_or_default(),
             voices: value
-                .get("voices")
-                .and_then(Value::as_str)
+                .string("voices")
                 .filter(|one| !one.is_empty())
                 .map(str::to_owned),
             heard,
             rough: value
-                .get("rough")
-                .and_then(Value::as_str)
+                .string("rough")
                 .filter(|one| !one.is_empty())
                 .map(str::to_owned),
         })
@@ -740,19 +723,16 @@ pub fn aligned(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
 
 /// Scribe's answer: spoken words, and the non-speech sounds it tagged (`parseScribe`).
 pub fn parse_scribe(value: &Value) -> Result<Transcript, String> {
-    let Some(items) = value.get("words").and_then(Value::as_array) else {
+    let Some(items) = value.array("words") else {
         return Err("the transcription service returned no words".to_owned());
     };
     let mut words = Vec::new();
     let mut events = Vec::new();
     for item in items {
-        let (Some(start), Some(end)) = (
-            item.get("start").and_then(Value::as_f64),
-            item.get("end").and_then(Value::as_f64),
-        ) else {
+        let (Some(start), Some(end)) = (item.number("start"), item.number("end")) else {
             continue;
         };
-        let Some(text) = item.get("text").and_then(Value::as_str) else {
+        let Some(text) = item.string("text") else {
             continue;
         };
         let text = text.trim();
@@ -760,7 +740,7 @@ pub fn parse_scribe(value: &Value) -> Result<Transcript, String> {
             continue;
         }
         let (word_start, word_end) = (start.max(0.0), end.max(start));
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        let kind = item.text("type");
         if kind == "audio_event" {
             let label = text
                 .strip_prefix('(')
@@ -780,28 +760,21 @@ pub fn parse_scribe(value: &Value) -> Result<Transcript, String> {
             continue;
         }
         let confidence = item
-            .get("confidence")
-            .and_then(Value::as_f64)
-            .or_else(|| item.get("logprob").and_then(Value::as_f64).map(f64::exp))
+            .number("confidence")
+            .or_else(|| item.number("logprob").map(f64::exp))
             .filter(|one| one.is_finite())
             .map(|one| one.clamp(0.0, 1.0));
         words.push(Word {
             text: text.to_owned(),
             start: word_start,
             end: word_end,
-            speaker: item
-                .get("speaker_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            speaker: item.owned_string("speaker_id"),
             confidence,
         });
     }
     Ok(Transcript {
         model: MODEL.to_owned(),
-        language: value
-            .get("language_code")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        language: value.owned_string("language_code"),
         words,
         events,
         ..Transcript::default()
@@ -940,7 +913,7 @@ impl Timing {
 /// What the relay said went wrong: its `error`, Scribe's `detail.message`, else the body.
 fn said(body: &str) -> String {
     let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    if let Some(error) = value.get("error").and_then(Value::as_str) {
+    if let Some(error) = value.string("error") {
         return error.to_owned();
     }
     if let Some(message) = value.pointer("/detail/message").and_then(Value::as_str) {
@@ -1026,15 +999,12 @@ async fn relay_request(
 fn scribe_of(body: &[u8]) -> Result<Transcript, AskError> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|error| AskError::Unreadable(format!("Scribe's answer: {error}")))?;
-    let Some(items) = value.get("words").and_then(Value::as_array) else {
+    let Some(items) = value.array("words") else {
         return Err(AskError::Unreadable(
             "Scribe's answer: it has no words list".to_owned(),
         ));
     };
-    if items
-        .iter()
-        .any(|item| item.get("type").and_then(Value::as_str).is_none())
-    {
+    if items.iter().any(|item| item.string("type").is_none()) {
         return Err(AskError::Unreadable(
             "Scribe's answer: a word without its type".to_owned(),
         ));
@@ -1195,7 +1165,7 @@ where
     let kept = std::fs::read(file)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(|found| found.get("tag").and_then(Value::as_str) == Some(tag))
+        .filter(|found| found.string("tag") == Some(tag))
         .and_then(|found| found.get("transcript").and_then(Transcript::from_json));
     if let Some(kept) = kept {
         return Ok(kept);
@@ -1336,7 +1306,7 @@ async fn jobs_available(app: &App) -> bool {
     answer.status == 200
         && serde_json::from_slice::<Value>(&answer.body)
             .ok()
-            .and_then(|health| health.get("jobs").and_then(Value::as_bool))
+            .and_then(|health| health.boolean("jobs"))
             == Some(true)
 }
 
@@ -1364,8 +1334,8 @@ async fn start_job(
     if answer.status == 200 || answer.status == 202 {
         let value: Value = serde_json::from_slice(&answer.body)
             .map_err(|error| AskError::Unreadable(format!("{SERVICE}'s answer: {error}")))?;
-        let id = value.get("id").and_then(Value::as_str);
-        let request = value.get("request").and_then(Value::as_str);
+        let id = value.string("id");
+        let request = value.string("request");
         return match (id, request) {
             (Some(id), Some(request)) => Ok((id.to_owned(), request.to_owned())),
             _ => Err(AskError::Unreadable(format!(
@@ -1386,7 +1356,7 @@ async fn start_job(
 
 /// The job's transcript once Scribe has it; None while it's still hearing.
 async fn poll_job(app: &App, job: &Value) -> Result<Option<Transcript>, AskError> {
-    let field = |name: &str| job.get(name).and_then(Value::as_str).unwrap_or("");
+    let field = |name: &str| job.text(name);
     let route = format!(
         "/v1/transcribe/jobs/{}?request={}&key={}",
         crate::cloud_media::encode_component(field("id")),
@@ -1440,19 +1410,18 @@ async fn job_hearing(
             ["id", "request", "key", "tag"]
                 .iter()
                 .all(|field| job.get(*field).and_then(Value::as_str).is_some())
-                && job.get("at").and_then(Value::as_f64).is_some()
+                && job.number("at").is_some()
         });
     let job = match kept {
         Some(job)
-            if job.get("tag").and_then(Value::as_str) == Some(tag.as_str())
-                && now.saturating_sub(job.get("at").and_then(Value::as_f64).unwrap_or(0.0) as u64)
-                    < JOB_KEPT_MS =>
+            if job.string("tag") == Some(tag.as_str())
+                && now.saturating_sub(job.number("at").unwrap_or(0.0) as u64) < JOB_KEPT_MS =>
         {
             diag::info(
                 "media",
                 &format!(
                     "{source}: carrying on its hearing by link (job {})",
-                    job.get("id").and_then(Value::as_str).unwrap_or("")
+                    job.text("id")
                 ),
             );
             job

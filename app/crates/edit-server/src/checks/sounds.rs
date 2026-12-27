@@ -6,6 +6,7 @@
 //! The silent check reads the waveform every file with sound has (`peaks.bin`: a byte per 1/`PEAKS_PER_SECOND` s, the
 //! peak as round(sqrt(peak) × 255)); a file whose waveform isn't made yet is passed over.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap};
 
 use edit_core::{Clip, ClipContent, Media, MediaKind, TextPreset};
@@ -833,10 +834,9 @@ pub fn silent_note(app: &App, project: &edit_core::Project, ids: &[String]) -> S
         .iter()
         .map(|issue| {
             let peak = issue
-                .get("peak_db")
-                .and_then(Value::as_i64)
+                .signed("peak_db")
                 .map_or_else(|| "none".to_owned(), |peak| format!("{peak} dBFS"));
-            let said = |key: &str| issue.get(key).and_then(Value::as_str).unwrap_or("");
+            let said = |key: &str| issue.text(key);
             format!(
                 "\nwarning: {} plays nothing (peak {peak}): {}",
                 said("clip"),

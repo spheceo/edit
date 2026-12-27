@@ -21,6 +21,7 @@
 //!
 //! Claude's tools are served at /mcp/ideas/<token> (mcp/scoped.rs), for the runs on this Mac only.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -140,7 +141,7 @@ fn workspace_in(given: Option<&Value>) -> ApiResult<String> {
 }
 
 fn string_of<'a>(body: &'a Value, field: &str) -> Option<&'a str> {
-    body.get(field).and_then(Value::as_str)
+    body.string(field)
 }
 
 fn new_id() -> String {
@@ -210,8 +211,7 @@ async fn places(
                 .and_then(|card| card.get("channel"))
                 .and_then(Value::as_str);
             channel == at.channel.as_deref()
-                && (at.channel.is_some()
-                    || row.get("workspace").and_then(Value::as_str) == Some(at.workspace.as_str()))
+                && (at.channel.is_some() || row.string("workspace") == Some(at.workspace.as_str()))
         })
         .filter_map(|row| {
             row_card(row)
@@ -243,8 +243,7 @@ async fn home(State(app): State<Arc<App>>) -> ApiResult<Response> {
             if kinds::on_channel(channel) {
                 kinds::may_channel(channel, given.as_deref())
             } else {
-                row.get("workspace")
-                    .and_then(Value::as_str)
+                row.string("workspace")
                     .is_some_and(|workspace| mine.iter().any(|one| one == workspace))
             }
         })
@@ -300,11 +299,11 @@ async fn home(State(app): State<Arc<App>>) -> ApiResult<Response> {
             match board::changes(&app, at).await {
                 Ok(cards) => {
                     for one in cards {
-                        let id = one.get("id").and_then(Value::as_str).unwrap_or("");
+                        let id = one.text("id");
                         if linked.contains(id) {
                             continue;
                         }
-                        let field = |name: &str| one.get(name).cloned().unwrap_or(Value::Null);
+                        let field = |name: &str| one.value_or_null(name);
                         changes.push(json!({
                             "id": field("id"), "workspace": at.workspace, "name": field("name"), "url": field("url"),
                             "list": field("list"), "comments": field("comments"), "cover": field("cover"),
@@ -429,7 +428,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
             }
         }
     }
-    let wants_summary = body.get("summary").and_then(Value::as_bool) == Some(true);
+    let wants_summary = body.boolean("summary") == Some(true);
     let one_link = links.len() == 1;
     // One idea a link.
     let made_or_refused = futures_util::future::join_all(links.iter().map(|link| {
@@ -486,7 +485,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
     }
     if !footage.is_empty() {
         for one in &made {
-            if let Some(id) = one.get("id").and_then(Value::as_str) {
+            if let Some(id) = one.string("id") {
                 name_footage(&app, id, &who, None);
             }
         }
@@ -498,7 +497,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
     };
     if waits.is_none() {
         for one in &made {
-            let Some(id) = one.get("id").and_then(Value::as_str) else {
+            let Some(id) = one.string("id") else {
                 continue;
             };
             if let Err(error) = run::repackage(&app, id, Options::default()).await {
@@ -531,12 +530,7 @@ async fn from_card(State(app): State<Arc<App>>, request: Request) -> ApiResult<R
 async fn idea_from_card(app: &Arc<App>, given: &str, workspace: &str) -> Result<String, Failure> {
     let at = board::in_workspace(workspace);
     let card = board::card(app, given, &at).await?;
-    let text = |field: &str| {
-        card.get(field)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    };
+    let text = |field: &str| card.text(field).to_owned();
     let card_id = text("id");
     let rows = app.ideas.docs.list().await?;
     if let Some(had) = rows.iter().find(|row| {
@@ -545,11 +539,7 @@ async fn idea_from_card(app: &Arc<App>, given: &str, workspace: &str) -> Result<
             .and_then(Value::as_str)
             == Some(card_id.as_str())
     }) {
-        return Ok(had
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned());
+        return Ok(had.text("id").to_owned());
     }
     let parsed = board::parse_card(&text("name"), &text("desc"));
     let mut found = Vec::new();
@@ -571,27 +561,25 @@ async fn idea_from_card(app: &Arc<App>, given: &str, workspace: &str) -> Result<
         .await
         .unwrap_or_default()
         .iter()
-        .find(|one| one.get("name").and_then(Value::as_str) == Some(list.as_str()))
-        .and_then(|one| one.get("key").and_then(Value::as_str))
+        .find(|one| one.string("name") == Some(list.as_str()))
+        .and_then(|one| one.string("key"))
         .unwrap_or("")
         .to_owned();
-    let cover = card.get("cover").and_then(Value::as_str).map(str::to_owned);
+    let cover = card.owned_string("cover");
     let mut pictures: Vec<Value> = card
-        .get("attachments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+        .items("attachments")
+        .to_vec()
         .into_iter()
-        .filter(|one| one.get("image").and_then(Value::as_bool) == Some(true))
+        .filter(|one| one.boolean("image") == Some(true))
         .collect();
     if let Some(cover) = &cover {
-        pictures.sort_by_key(|one| one.get("url").and_then(Value::as_str) != Some(cover.as_str()));
+        pictures.sort_by_key(|one| one.string("url") != Some(cover.as_str()));
     }
     let images: Vec<Image> = pictures
         .iter()
         .take(8)
         .map(|one| {
-            let name = one.get("name").and_then(Value::as_str).unwrap_or("");
+            let name = one.text("name");
             let name: String =
                 crate::team_docs::replaced(crate::re!(r"(?i)\.[a-z0-9]{2,5}$"), name, "")
                     .chars()
@@ -604,7 +592,7 @@ async fn idea_from_card(app: &Arc<App>, given: &str, workspace: &str) -> Result<
                 } else {
                     name
                 },
-                url: one.get("url").and_then(Value::as_str).map(str::to_owned),
+                url: one.owned_string("url"),
                 from: "card".to_owned(),
                 ..Image::default()
             }
@@ -652,7 +640,7 @@ async fn idea_from_card(app: &Arc<App>, given: &str, workspace: &str) -> Result<
         updated_at: None,
         channel: None,
     });
-    idea.changes = (card.get("changes").and_then(Value::as_bool) == Some(true)).then(|| Changes {
+    idea.changes = (card.boolean("changes") == Some(true)).then(|| Changes {
         comments: board::comments_of(&card),
         at: now(),
     });
@@ -889,17 +877,14 @@ fn read_patch(body: &Value) -> ApiResult<Patch> {
             .ok_or_else(|| bad("titles must be at most 20."))?;
         let mut titles = Vec::new();
         for one in list {
-            let text = clean_title(one.get("text").and_then(Value::as_str).unwrap_or(""));
+            let text = clean_title(one.text("text"));
             if text.is_empty() {
                 continue;
             }
             if text.chars().count() > 200 {
                 return Err(bad("A title is at most 200 characters."));
             }
-            titles.push((
-                one.get("id").and_then(Value::as_str).map(str::to_owned),
-                text,
-            ));
+            titles.push((one.owned_string("id"), text));
         }
         patch.titles = Some(titles);
     }
@@ -932,12 +917,7 @@ fn read_patch(body: &Value) -> ApiResult<Patch> {
             .ok_or_else(|| bad("footage is a list of at most 30 links."))?;
         let mut footage = Vec::new();
         for one in list {
-            let url = one
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_owned();
+            let url = one.text("url").trim().to_owned();
             let kind = footage_kind(&url).filter(|_| url.len() <= 2000);
             let Some(kind) = kind else {
                 return Err(bad(format!(
@@ -946,16 +926,15 @@ fn read_patch(body: &Value) -> ApiResult<Patch> {
                 )));
             };
             let title = one
-                .get("title")
-                .and_then(Value::as_str)
+                .string("title")
                 .map(str::trim)
                 .filter(|title| !title.is_empty())
                 .map(|title| title.chars().take(300).collect());
             footage.push((
-                one.get("id").and_then(Value::as_str).map(str::to_owned),
+                one.owned_string("id"),
                 url,
                 kind,
-                one.get("reuse").and_then(Value::as_bool) == Some(true),
+                one.boolean("reuse") == Some(true),
                 title,
             ));
         }
@@ -1228,7 +1207,7 @@ async fn repackage(
             .await
             .map_err(failed)?;
     }
-    let changes = body.get("changes").and_then(Value::as_bool) == Some(true);
+    let changes = body.boolean("changes") == Some(true);
     if changes {
         // The reviewers' comments, read fresh from the card: they're the brief.
         let found = app.ideas.docs.get(&id).await.map_err(failed)?;
@@ -1264,7 +1243,7 @@ async fn repackage(
         }
     }
     let options = Options {
-        improve: body.get("improve").and_then(Value::as_bool) == Some(true),
+        improve: body.boolean("improve") == Some(true),
         changes,
     };
     run::repackage(&app, &id, options).await.map_err(failed)?;
@@ -1278,16 +1257,14 @@ fn chat_images(id: &str, given: Option<&Value>) -> ApiResult<Vec<Image>> {
     list.iter()
         .map(|item| {
             let (Some(image), Some(key)) = (
-                item.get("id").and_then(Value::as_str),
-                item.get("key")
-                    .and_then(Value::as_str)
-                    .filter(|key| key.starts_with(&folder)),
+                item.string("id"),
+                item.string("key").filter(|key| key.starts_with(&folder)),
             ) else {
                 return Err(bad("An attached picture isn't this idea's."));
             };
             Ok(Image {
                 id: image.to_owned(),
-                name: item.get("name").and_then(Value::as_str).map_or_else(
+                name: item.string("name").map_or_else(
                     || "picture".to_owned(),
                     |name| name.chars().take(80).collect(),
                 ),
@@ -1342,13 +1319,9 @@ async fn comments(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiRes
     let read = board::card(&app, &card.card_id, &board::where_of(&app, &idea))
         .await
         .map_err(failed)?;
-    let waiting = read.get("changes").and_then(Value::as_bool) == Some(true);
+    let waiting = read.boolean("changes") == Some(true);
     let comments = board::comments_of(&read);
-    let list = read
-        .get("list")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let list = read.text("list").to_owned();
     let (idea, _) = app
         .ideas
         .docs
@@ -1400,7 +1373,7 @@ async fn send(
     }
     // The board checked again first: someone may have put the video there since (it fails closed). A second card
     // for a video already there only when the person says so.
-    if found.card.is_none() && body.get("anyway").and_then(Value::as_bool) != Some(true) {
+    if found.card.is_none() && body.boolean("anyway") != Some(true) {
         let ids: Vec<String> = found
             .sources
             .iter()
@@ -1410,12 +1383,7 @@ async fn send(
             .await
             .map_err(failed)?;
         if let Some(hit) = hits.values().next() {
-            let text = |field: &str| {
-                hit.get(field)
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned()
-            };
+            let text = |field: &str| hit.text(field).to_owned();
             let duplicate = Duplicate {
                 card_id: text("cardId"),
                 name: text("name"),
@@ -1487,11 +1455,7 @@ async fn update_card(State(app): State<Arc<App>>, Path(id): Path<String>) -> Api
         return Err(bad("Claude is still working on this idea."));
     }
     let done = board::update(&app, &found).await.map_err(failed)?;
-    let url = done
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let url = done.text("url").to_owned();
     let (idea, _) = app
         .ideas
         .docs
@@ -1510,10 +1474,7 @@ async fn update_card(State(app): State<Arc<App>>, Path(id): Path<String>) -> Api
         )
         .await
         .map_err(failed)?;
-    Ok(Json(
-        json!({ "idea": idea, "labelled": done.get("labelled").cloned().unwrap_or(Value::Null) }),
-    )
-    .into_response())
+    Ok(Json(json!({ "idea": idea, "labelled": done.value_or_null("labelled") })).into_response())
 }
 
 /// A picture's type, as its extension.

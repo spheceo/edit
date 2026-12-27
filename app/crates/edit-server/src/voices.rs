@@ -11,6 +11,7 @@
 //! restart asks for the same job again rather than paying for a new one.
 //! The bodycams are split again after new voices (cameras.rs).
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -160,9 +161,9 @@ pub fn read_turns(value: Option<&Value>) -> Result<Vec<Turn>, String> {
     let mut turns: Vec<Turn> = list
         .iter()
         .filter_map(|one| {
-            let start = one.get("start")?.as_f64()?;
-            let end = one.get("end")?.as_f64()?;
-            let speaker = one.get("speaker")?.as_str()?;
+            let start = one.number("start")?;
+            let end = one.number("end")?;
+            let speaker = one.string("speaker")?;
             (start.is_finite() && end.is_finite() && end > start).then(|| Turn {
                 start,
                 end,
@@ -230,18 +231,17 @@ pub async fn of_key(app: &App, key: &str, keep: &Path) -> Result<Vec<Turn>, Stri
 
 async fn heard_by_key(app: &App, key: &str, keep: &Path) -> Result<Vec<Turn>, String> {
     if let Some(kept) = read_json(keep) {
-        if kept.get("key").and_then(Value::as_str) == Some(key) {
+        if kept.string("key") == Some(key) {
             return read_turns(kept.get("turns"));
         }
     }
     let job_file = job_path(keep);
     let mut id: Option<String> = read_json(&job_file).and_then(|job| {
         let fresh = job
-            .get("at")
-            .and_then(Value::as_f64)
+            .number("at")
             .is_some_and(|at| (now_ms() as f64) - at < 24.0 * 3_600_000.0);
-        (job.get("key").and_then(Value::as_str) == Some(key) && fresh)
-            .then(|| job.get("id").and_then(Value::as_str).map(str::to_owned))
+        (job.string("key") == Some(key) && fresh)
+            .then(|| job.owned_string("id"))
             .flatten()
     });
     if let Some(parent) = keep.parent() {
@@ -265,7 +265,7 @@ async fn heard_by_key(app: &App, key: &str, keep: &Path) -> Result<Vec<Turn>, St
         }
         let made = serde_json::from_str::<Value>(&text)
             .ok()
-            .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|value| value.owned_string("id"))
             .ok_or_else(|| "the relay's answer has no job id".to_owned())?;
         let _ = write_atomic(
             &job_file,
@@ -330,13 +330,12 @@ async fn heard_by_key(app: &App, key: &str, keep: &Path) -> Result<Vec<Turn>, St
 /// The voices of a file only on this computer: its audio sent as small Opus (~14 MB an hour), then as `of_key`.
 pub async fn of_file(app: &Arc<App>, source: &str, keep: &Path) -> Result<Vec<Turn>, String> {
     if let Some(kept) = read_json(keep) {
-        if kept.get("file").and_then(Value::as_str) == Some(source) {
+        if kept.string("file") == Some(source) {
             return read_turns(kept.get("turns"));
         }
     }
     let mut key = read_json(&job_path(keep)).and_then(|job| {
-        job.get("key")
-            .and_then(Value::as_str)
+        job.string("key")
             .filter(|key| key.starts_with("edit/transcribe/"))
             .map(str::to_owned)
     });

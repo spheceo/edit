@@ -10,6 +10,7 @@
 //!
 //! `use_search` points the search at a test's own server (and lets images come from it).
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -120,10 +121,7 @@ fn shown_item(item: &Value) -> Value {
     for key in [
         "id", "file", "width", "height", "title", "page", "image", "query", "status",
     ] {
-        out.insert(
-            key.to_owned(),
-            item.get(key).cloned().unwrap_or(Value::Null),
-        );
+        out.insert(key.to_owned(), item.value_or_null(key));
     }
     if let Some(media) = item.get("media").filter(|media| media.is_string()) {
         out.insert("media".to_owned(), media.clone());
@@ -168,10 +166,7 @@ pub fn articles(home: &Path, project: &str) -> Vec<Value> {
         .map(|article| {
             let mut out = Map::new();
             for key in ["id", "url", "title", "outlet"] {
-                out.insert(
-                    key.to_owned(),
-                    article.get(key).cloned().unwrap_or(Value::Null),
-                );
+                out.insert(key.to_owned(), article.value_or_null(key));
             }
             if let Some(published) = article
                 .get("published")
@@ -180,10 +175,7 @@ pub fn articles(home: &Path, project: &str) -> Vec<Value> {
                 out.insert("published".to_owned(), published.clone());
             }
             for key in ["summary", "text"] {
-                out.insert(
-                    key.to_owned(),
-                    article.get(key).cloned().unwrap_or(Value::Null),
-                );
+                out.insert(key.to_owned(), article.value_or_null(key));
             }
             Value::Object(out)
         })
@@ -200,7 +192,7 @@ pub fn update(
     let mut index = items(home, project);
     let item = index
         .iter_mut()
-        .find(|own| own.get("id").and_then(Value::as_str) == Some(id))
+        .find(|own| own.string("id") == Some(id))
         .ok_or_else(|| format!("no found image {id}"))?;
     if let Value::Object(fields) = item {
         change(fields);
@@ -375,7 +367,7 @@ pub fn image_hits(page: &str) -> Vec<Hit> {
             let rest = tag.get(tag.find(" m=\"")? + 4..)?;
             let raw = decode_entities(rest.get(..rest.find('"')?)?);
             let meta: Value = serde_json::from_str(&raw).ok()?;
-            let field = |name: &str| meta.get(name).and_then(Value::as_str).map(str::to_owned);
+            let field = |name: &str| meta.owned_string(name);
             let image = field("murl").filter(|image| image.starts_with("http"))?;
             Some((
                 image,
@@ -729,7 +721,7 @@ async fn collect_inner(
         .flat_map(|item| {
             ["id", "image"]
                 .iter()
-                .filter_map(|key| item.get(*key).and_then(Value::as_str).map(str::to_owned))
+                .filter_map(|key| item.owned_string(key))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -796,14 +788,11 @@ pub async fn review_found(
     let home = app.store.home().to_path_buf();
     let found = items(&home, id)
         .into_iter()
-        .find(|own| own.get("id").and_then(Value::as_str) == Some(item))
+        .find(|own| own.string("id") == Some(item))
         .ok_or("no such found image")?;
-    let mut media = found
-        .get("media")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let mut media = found.owned_string("media");
     if status == "kept" && media.is_none() {
-        let file = PathBuf::from(found.get("file").and_then(Value::as_str).unwrap_or(""));
+        let file = PathBuf::from(found.text("file"));
         let path = crate::research_cloud::image(app, &file).await?;
         let (app_import, id_import, origin_import) =
             (Arc::clone(app), id.to_owned(), origin.to_owned());
@@ -824,13 +813,7 @@ pub async fn review_found(
                 imported.errors
             ));
         };
-        let name: String = found
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .take(80)
-            .collect();
+        let name: String = found.text("title").chars().take(80).collect();
         if !name.trim().is_empty() {
             let wanted = media_id.clone();
             app.store.update(id, origin, |project| {

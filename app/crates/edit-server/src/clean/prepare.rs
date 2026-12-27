@@ -3,6 +3,7 @@
 //! request shares the cached opening window and extends it on demand. Avoid
 //! blocking a foreground job on a scan of an entire unused recording.
 use super::{scan_file, state_path_of, target_project_media};
+use crate::fields::Fields as _;
 use crate::{
     script::{imports, sources, store, streamed},
     App,
@@ -118,7 +119,7 @@ fn script_paths(dir: &Path, cache: &Path, parts: &[Value]) -> Vec<PathBuf> {
         }
         let url = store::text(part, "url");
         let title = store::text(part, "title");
-        let source = if let Some(source) = part.get("mediaSource").and_then(Value::as_str) {
+        let source = if let Some(source) = part.string("mediaSource") {
             source.to_owned()
         } else if let Some(id) = sources::video_id(url) {
             format!("youtube:{id}")
@@ -163,7 +164,7 @@ fn script_paths(dir: &Path, cache: &Path, parts: &[Value]) -> Vec<PathBuf> {
         }
         let key = row
             .map(|item| store::text(item, "key"))
-            .or_else(|| part.get("originalKey").and_then(Value::as_str))
+            .or_else(|| part.string("originalKey"))
             .filter(|key| {
                 key.strip_prefix(&prefix).is_some_and(|file| {
                     !file.is_empty() && !file.contains(['/', '\\']) && file != ".." && file != "."

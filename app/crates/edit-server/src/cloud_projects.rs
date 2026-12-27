@@ -26,6 +26,7 @@
 //! An agent turn or a script's import running here keeps the lock (`working_here`); a turn stops when someone else
 //! takes over (agent.rs). Preparing, queued and running effects keep a held lock through placement.
 
+use crate::fields::Fields as _;
 use crate::http::uri::decode_segment as percent_decode;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -307,11 +308,10 @@ fn read_saved(value: &Value) -> Option<Saved> {
         Some(_) => false,
     };
     let attempt = fields.get("attempt").and_then(|attempt| {
-        let base = attempt.get("base")?.as_u64()?;
-        let hash = attempt.get("hash")?.as_str()?.to_owned();
+        let base = attempt.unsigned("base")?;
+        let hash = attempt.string("hash")?.to_owned();
         let earlier = attempt
-            .get("earlier")
-            .and_then(Value::as_array)
+            .array("earlier")
             .map(|earlier| {
                 earlier
                     .iter()
@@ -331,10 +331,7 @@ fn read_saved(value: &Value) -> Option<Saved> {
         token,
         attempt,
         worked,
-        left_by: fields
-            .get("leftBy")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        left_by: fields.owned_string("leftBy"),
     })
 }
 
@@ -873,10 +870,9 @@ pub struct Meta {
 /// Convex's `createdBy` as a project's `created_by`.
 pub fn creator_of(value: &Value) -> Option<Creator> {
     let sub = value.get("sub")?.as_str().filter(|sub| !sub.is_empty())?;
-    let name = value.get("name")?.as_str()?;
+    let name = value.string("name")?;
     let picture = value
-        .get("picture")
-        .and_then(Value::as_str)
+        .string("picture")
         .filter(|picture| !picture.is_empty())
         .map(str::to_owned);
     Some(Creator {
@@ -888,7 +884,7 @@ pub fn creator_of(value: &Value) -> Option<Creator> {
 
 /// The holder of a lease that hasn't run out by this machine's clock.
 pub fn live_holder(lock: &Value) -> Option<String> {
-    let until = lock.get("until")?.as_u64()?;
+    let until = lock.unsigned("until")?;
     if until <= now_ms() {
         return None;
     }
@@ -942,10 +938,7 @@ pub fn cloud_shape(given: &Value) -> crate::kinds::Shape {
             .unwrap_or_default(),
         subtitles: given.get("subtitles") == Some(&Value::Bool(true)),
         footage_only: given.get("footageOnly") == Some(&Value::Bool(true)),
-        channel: given
-            .get("channel")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        channel: given.owned_string("channel"),
     }
 }
 
@@ -970,7 +963,7 @@ fn ms(value: u64) -> Duration {
 }
 
 fn field_str(value: &Value, name: &str) -> Option<String> {
-    value.get(name).and_then(Value::as_str).map(str::to_owned)
+    value.owned_string(name)
 }
 
 /// A body read from the cloud, and the export keys it names.
@@ -1596,8 +1589,7 @@ async fn remote_renew(app: &App, id: &str, token: &str) -> Result<Renewed, Conve
         return Ok(Renewed::Yes);
     }
     let live = answer
-        .get("until")
-        .and_then(Value::as_u64)
+        .unsigned("until")
         .is_some_and(|until| until > now_ms());
     Ok(Renewed::Lost(field_str(&answer, "heldBy").filter(|_| live)))
 }
@@ -1633,11 +1625,11 @@ pub async fn remote_get(app: &App, id: &str) -> Result<Option<Meta>, ConvexFailu
         return Ok(None);
     }
     Ok(Some(Meta {
-        rev: answer.get("rev").and_then(Value::as_u64).unwrap_or(0),
+        rev: answer.unsigned("rev").unwrap_or(0),
         body_url: field_str(&answer, "bodyUrl").unwrap_or_default(),
         holder: answer.get("lock").and_then(live_holder),
         created_by: answer.get("createdBy").and_then(creator_of),
-        summary: answer.get("summary").cloned().unwrap_or(Value::Null),
+        summary: answer.value_or_null("summary"),
         updated_by: field_str(&answer, "updatedBy"),
     }))
 }
@@ -1724,8 +1716,7 @@ async fn remote_push(
     }
     let committed = convex_call(app, "mutation", "edit:commitProject", args, quick).await?;
     committed
-        .get("rev")
-        .and_then(Value::as_u64)
+        .unsigned("rev")
         .ok_or_else(|| ConvexFailure::relay("commitProject gave no rev", None))
 }
 
@@ -1966,7 +1957,7 @@ pub fn decide_failure(failure: &ConvexFailure, me: &str) -> FailureDecision {
         return FailureDecision::Offline;
     }
     if failure.code.as_deref() == Some("locked") && failure.kind == ConvexKind::Function {
-        return match failure.data.get("heldBy").and_then(Value::as_str) {
+        return match failure.data.string("heldBy") {
             Some(holder) if holder != me => FailureDecision::Lost(holder.to_owned()),
             _ => FailureDecision::RetakeLock,
         };
@@ -3036,18 +3027,18 @@ pub async fn list(app: &Arc<App>) -> Value {
         .map(|item| {
             let id = field_str(item, "projectId").unwrap_or_default();
             let holder_now = item.get("lock").and_then(live_holder);
-            let updated_by = item.get("updatedBy").cloned().unwrap_or(Value::Null);
+            let updated_by = item.value_or_null("updatedBy");
             json!({
                 "here": holder_now.as_deref() == Some(holder.as_str()),
                 "holder": holder_now.as_deref().map(display_name),
                 "local": crate::store::valid_id(&id) && local_file(app, &id),
                 "created_by": creator_value(item.get("createdBy").and_then(creator_of).as_ref()),
-                "name": item.get("name").cloned().unwrap_or(Value::Null),
-                "rev": item.get("rev").cloned().unwrap_or(Value::Null),
-                "summary": item.get("summary").cloned().unwrap_or(Value::Null),
+                "name": item.value_or_null("name"),
+                "rev": item.value_or_null("rev"),
+                "summary": item.value_or_null("summary"),
                 "updated_by": updated_by.as_str().map_or(updated_by.clone(), |by| json!(display_name(by))),
                 "updated_here": updated_by.as_str() == Some(holder.as_str()),
-                "updated_ms": item.get("updatedAt").cloned().unwrap_or(Value::Null),
+                "updated_ms": item.value_or_null("updatedAt"),
                 "id": id,
             })
         })
@@ -3080,7 +3071,7 @@ pub async fn listed(app: &Arc<App>) -> Result<Option<Vec<(String, String, u64)>>
                 Some((
                     field_str(item, "projectId")?,
                     field_str(item, "name")?,
-                    item.get("rev").and_then(Value::as_u64).unwrap_or(0),
+                    item.unsigned("rev").unwrap_or(0),
                 ))
             })
             .collect(),

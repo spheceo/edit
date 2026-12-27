@@ -22,6 +22,7 @@
 //! Every plan is also held to what Edit sets by itself: zooms inside what their source holds, the vignettes it laid
 //! fading in and out, typing sounds exactly as long as their lines type.
 
+use crate::fields::Fields as _;
 #[path = "looks.rs"]
 mod looks;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -160,8 +161,7 @@ fn asked(call: &ToolCall) -> Result<Vec<Value>, String> {
     let Some(fixes) = call.arg("fixes") else {
         return call
             .args
-            .get("operations")
-            .and_then(Value::as_array)
+            .array("operations")
             .cloned()
             .ok_or_else(|| "operations must be a list".to_owned());
     };
@@ -306,7 +306,7 @@ pub fn selected(project: &Project, select: Option<&Value>) -> Result<Vec<String>
             "select: unknown field `{unknown}`, expected one of `ids`, `track`, `label`, `media`, `name_prefix`, `type`, `start`, `end`"
         ));
     }
-    let string = |key: &str| picked.get(key).and_then(Value::as_str).map(str::to_owned);
+    let string = |key: &str| picked.owned_string(key);
     let ids: Option<Vec<String>> = match picked.get("ids").filter(|ids| !ids.is_null()) {
         None => None,
         Some(ids) => {
@@ -380,21 +380,15 @@ pub fn selected(project: &Project, select: Option<&Value>) -> Result<Vec<String>
 
 /// The sound already linked to the picture an audio clip asks to be linked to (edit_plan.ts `soundOf`).
 pub(super) fn sound_of(project: &Project, fields: &Map<String, Value>) -> Option<String> {
-    let link = fields.get("link")?.as_str()?;
+    let link = fields.string("link")?;
     let picture = project.clips.iter().find(|clip| {
         matches!(clip.content, ClipContent::Video { .. })
             && (clip.id == link || clip.link.as_deref() == Some(link))
     })?;
     let picture_link = picture.link.as_deref()?;
-    let start = fields
-        .get("start")
-        .and_then(Value::as_i64)
-        .unwrap_or(picture.start);
-    let from = fields
-        .get("source_in")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let media = fields.get("media").and_then(Value::as_str);
+    let start = fields.signed("start").unwrap_or(picture.start);
+    let from = fields.number("source_in").unwrap_or(0.0);
+    let media = fields.string("media");
     project
         .clips
         .iter()
@@ -409,7 +403,7 @@ pub(super) fn sound_of(project: &Project, fields: &Map<String, Value>) -> Option
 
 /// An operation's `clips`: the ids it's kept to, `None` for all of them.
 fn clips_of(args: &Map<String, Value>) -> Option<Vec<String>> {
-    let given = args.get("clips")?.as_array()?;
+    let given = args.array("clips")?;
     Some(
         given
             .iter()
@@ -448,8 +442,7 @@ fn ears_ids(project: &Project, select: Option<&Value>) -> Result<BTreeSet<String
 async fn measure(call: &ToolCall, project: &Project, operations: &[Value]) -> Sides {
     let mut wanted: BTreeMap<String, crate::ears::Spans> = BTreeMap::new();
     for op in operations.iter().filter(|op| {
-        op.get("op").and_then(Value::as_str) == Some("both_ears")
-            && op.get("side").is_none_or(Value::is_null)
+        op.string("op") == Some("both_ears") && op.get("side").is_none_or(Value::is_null)
     }) {
         let Ok(ids) = ears_ids(project, op.get("select")) else {
             continue;
@@ -576,7 +569,7 @@ fn operation_on(
     smooth: &mut Vec<String>,
     shutter: Option<&(String, f64)>,
 ) -> Result<Value, String> {
-    let Some(op) = args.get("op").and_then(Value::as_str) else {
+    let Some(op) = args.string("op") else {
         return Err("op is required".to_owned());
     };
     match op {
@@ -586,11 +579,11 @@ fn operation_on(
         "transition" => super::transitions::place(project, args),
         "both_ears" => both_ears(project, args, sides),
         "add" => {
-            let Some(given) = args.get("clip").and_then(Value::as_object) else {
+            let Some(given) = args.object("clip") else {
                 return Err("clip must be an object".to_owned());
             };
             let mut fields = given.clone();
-            let id = match fields.get("id").and_then(Value::as_str) {
+            let id = match fields.string("id") {
                 Some(id) => id.to_owned(),
                 None => project.fresh_id("c"),
             };
@@ -607,7 +600,7 @@ fn operation_on(
                 ));
             }
             fields.insert("id".to_owned(), json!(id));
-            let kind = if fields.get("type").and_then(Value::as_str) == Some("audio") {
+            let kind = if fields.string("type") == Some("audio") {
                 TrackKind::Audio
             } else {
                 TrackKind::Video
@@ -620,12 +613,12 @@ fn operation_on(
             };
             let end = start + length;
             let parent = (kind == TrackKind::Video)
-                .then(|| fields.get("parent").and_then(Value::as_str))
+                .then(|| fields.string("parent"))
                 .flatten()
                 .and_then(|parent| project.clip(parent))
                 .filter(|parent| matches!(parent.content, ClipContent::Video { .. }))
                 .map(|parent| parent.track.clone());
-            match fields.get("track").and_then(Value::as_str) {
+            match fields.string("track") {
                 Some("new") => {
                     let track = project.add_track(kind);
                     fields.insert("track".to_owned(), json!(track));
@@ -640,7 +633,7 @@ fn operation_on(
                 }
             }
             let asked = fields.remove("sound") == Some(Value::Bool(true));
-            if kind == TrackKind::Audio && given.get("id").and_then(Value::as_str).is_none() {
+            if kind == TrackKind::Audio && given.string("id").is_none() {
                 if let Some(carried) = sound_of(project, &fields) {
                     return Ok(json!(carried));
                 }
@@ -657,11 +650,11 @@ fn operation_on(
         }
         "update" => {
             let ids = selected(project, args.get("select"))?;
-            let Some(given) = args.get("patch").and_then(Value::as_object) else {
+            let Some(given) = args.object("patch") else {
                 return Err("patch must be an object".to_owned());
             };
             let mut patch = given.clone();
-            if patch.get("track").and_then(Value::as_str) == Some("new") {
+            if patch.string("track") == Some("new") {
                 let audio = project
                     .clips
                     .iter()
@@ -741,7 +734,7 @@ fn operation_on(
         }
         "keyframes" => {
             let ids = selected(project, args.get("select"))?;
-            let Some(param) = args.get("param").and_then(Value::as_str) else {
+            let Some(param) = args.string("param") else {
                 return Err("param is required".to_owned());
             };
             let mut keys: Vec<Keyframe> = super::common::keyframes_from(args.get("keyframes"))?;
@@ -824,7 +817,7 @@ fn run_operations(
     let mut gone: HashSet<&str> = HashSet::new();
     let mut results = Vec::with_capacity(operations.len());
     for (index, original) in operations.iter().enumerate() {
-        let alias = original.get("as").and_then(Value::as_str);
+        let alias = original.string("as");
         let mut leans_on = Vec::new();
         if !gone.is_empty() {
             refers_to(original, &mut leans_on);
@@ -1102,14 +1095,13 @@ async fn apply(
         return Err("give 1 to 2000 operations".into());
     }
     for args in operations.iter_mut().filter_map(Value::as_object_mut) {
-        if args.get("op").and_then(Value::as_str) == Some("cover_cut_in") {
+        if args.string("op") == Some("cover_cut_in") {
             super::cutin::trim_openings(&project, args).await?;
         }
     }
     let sides = measure(call, &project, &operations).await;
     let shutter = if operations.iter().any(|op| {
-        op.get("op").and_then(Value::as_str) == Some("evidence_board")
-            && op.get("shutters") != Some(&Value::Bool(false))
+        op.string("op") == Some("evidence_board") && op.get("shutters") != Some(&Value::Bool(false))
     }) {
         let app = call.app.clone();
         let (prepared, sound) = super::common::blocking(move || {

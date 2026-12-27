@@ -13,6 +13,7 @@
 //! - `set_edit_project` answers which Edit project a script became (`GET .../edit`; none: `null`).
 //! - `write`, `update` and `assign_channel` save a body as the routes do (the lock checked, listeners told).
 
+use crate::fields::Fields as _;
 pub mod archive;
 pub mod asking;
 pub mod audit;
@@ -199,10 +200,7 @@ impl ScriptMode {
         change(&mut script);
         let fields = store::object(&mut script);
         if !keep_revision {
-            let revision = fields
-                .get("revision")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+            let revision = fields.number("revision").unwrap_or(0.0);
             fields.insert("revision".to_owned(), json!(revision as i64 + 1));
         }
         fields.insert("updatedAt".to_owned(), json!(now_ms()));
@@ -221,10 +219,7 @@ impl ScriptMode {
         self.locks
             .may_write(store::text(&script, "id"), &self.timing())?;
         let fields = store::object(&mut script);
-        let revision = fields
-            .get("revision")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+        let revision = fields.number("revision").unwrap_or(0.0);
         fields.insert("channel".to_owned(), json!(channel));
         fields.insert("revision".to_owned(), json!(revision as i64 + 1));
         fields.insert("updatedAt".to_owned(), json!(now_ms()));
@@ -293,9 +288,9 @@ impl ScriptMode {
             None => {
                 let script = store::read(&dir)?;
                 let fields = json!({
-                    "sourceKind": script.get("sourceKind").cloned().unwrap_or(Value::Null),
-                    "compilation": script.get("compilation").cloned().unwrap_or(Value::Null),
-                    "kind": script.get("kind").cloned().unwrap_or(Value::Null),
+                    "sourceKind": script.value_or_null("sourceKind"),
+                    "compilation": script.value_or_null("compilation"),
+                    "kind": script.value_or_null("kind"),
                     "channel": script.get("channel"),
                     "createdBy": script.get("createdBy"),
                 });
@@ -335,7 +330,7 @@ impl ScriptMode {
         let building = self.jobs.running(&id);
         let failed = store::run_failed(&dir).is_some();
         let state = store::writing_state(&script, building, failed);
-        let import_status = script.get("status").cloned().unwrap_or(Value::Null);
+        let import_status = script.value_or_null("status");
         let proxy = store::proxy_path(&dir);
         let proxy_here = proxy.is_file();
         let away = archive::state(app, data, &id, &dir);
@@ -395,7 +390,7 @@ fn stamp_of(path: &Path) -> Option<String> {
 /// Where a script's footage is on its way up, as the page says it.
 pub fn preview_line(state: &Value, now: u64) -> String {
     let mb = |bytes: f64| format!("{} MB", thousands(((bytes / 1e6).round() as u64).max(1)));
-    let num = |field: &str| state.get(field).and_then(Value::as_f64).unwrap_or(0.0);
+    let num = |field: &str| state.number(field).unwrap_or(0.0);
     match store::text(state, "state") {
         "queued" => {
             let ahead = num("ahead") as u64;

@@ -6,6 +6,7 @@
 //!   GET /api/icon   {style}
 //!   PUT /api/icon   {style} → {style}: picked, and shown everywhere at once
 
+use crate::fields::Fields as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ pub fn read(home: &Path) -> &'static str {
     std::fs::read(home.join("icon.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.get("style").and_then(Value::as_str).and_then(style))
+        .and_then(|value| value.string("style").and_then(style))
         .unwrap_or(DEFAULT)
 }
 

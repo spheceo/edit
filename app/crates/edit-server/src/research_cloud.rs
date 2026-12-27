@@ -6,6 +6,7 @@
 //! sent 3 minutes after the start and every 10 minutes after; a project left 14 days has its images (in the cloud)
 //! removed here.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,14 +54,9 @@ fn sent_of(home: &Path, project: &str) -> (Map<String, Value>, Vec<String>) {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null);
-    let lists = value
-        .get("lists")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let lists = value.object("lists").cloned().unwrap_or_default();
     let images = value
-        .get("images")
-        .and_then(Value::as_array)
+        .array("images")
         .map(|images| {
             images
                 .iter()
@@ -117,7 +113,7 @@ pub async fn push(app: &Arc<App>, project: &str) -> Result<usize, String> {
         let Some(mtime) = mtime_ms(&path) else {
             continue;
         };
-        if lists.get(name).and_then(Value::as_f64) == Some(mtime) {
+        if lists.number(name) == Some(mtime) {
             continue;
         }
         app.cloud
@@ -171,8 +167,7 @@ pub async fn pull(app: &Arc<App>, project: &str) -> Result<(), String> {
         if let Ok(Value::Array(mut items)) = serde_json::from_str::<Value>(&text) {
             for item in &mut items {
                 let base = item
-                    .get("file")
-                    .and_then(Value::as_str)
+                    .string("file")
                     .and_then(|file| Path::new(file).file_name())
                     .and_then(|name| name.to_str())
                     .map(str::to_owned);

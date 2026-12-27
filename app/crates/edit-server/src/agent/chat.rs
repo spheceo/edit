@@ -7,6 +7,7 @@
 //! Also the words a new conversation starts with when the last one can't go on (`recap_of`, `handoff_brief`,
 //! `fresh_prompt`), and a tool call's one-line summary (`summarize_args`).
 
+use crate::fields::Fields as _;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -53,26 +54,22 @@ pub fn read_attached(given: Option<&str>) -> Result<Vec<Attached>, String> {
                 .as_object()
                 .ok_or_else(|| format!("attachments[{index}]: expected a file"))?;
             let name = fields
-                .get("name")
-                .and_then(Value::as_str)
+                .string("name")
                 .filter(|name| !name.trim().is_empty())
                 .ok_or_else(|| format!("attachments[{index}]: missing its name"))?;
             let kind = fields
-                .get("kind")
-                .and_then(Value::as_str)
+                .string("kind")
                 .filter(|kind| KINDS.contains(kind))
                 .unwrap_or("file");
             Ok(Attached {
                 name: name.chars().take(200).collect(),
                 kind: kind.to_owned(),
                 media: fields
-                    .get("media")
-                    .and_then(Value::as_str)
+                    .string("media")
                     .filter(|one| !one.is_empty())
                     .map(str::to_owned),
                 file: fields
-                    .get("file")
-                    .and_then(Value::as_str)
+                    .string("file")
                     .filter(|one| !one.is_empty())
                     .map(str::to_owned),
             })
@@ -87,23 +84,16 @@ pub fn saved_attached(value: Option<&Value>) -> Option<Vec<Attached>> {
         .iter()
         .filter_map(|item| {
             let fields = item.as_object()?;
-            let name = fields.get("name")?.as_str()?;
+            let name = fields.string("name")?;
             Some(Attached {
                 name: name.to_owned(),
                 kind: fields
-                    .get("kind")
-                    .and_then(Value::as_str)
+                    .string("kind")
                     .filter(|kind| KINDS.contains(kind))
                     .unwrap_or("file")
                     .to_owned(),
-                media: fields
-                    .get("media")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                file: fields
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                media: fields.owned_string("media"),
+                file: fields.owned_string("file"),
             })
         })
         .collect();
@@ -242,29 +232,17 @@ fn read_queue(value: Option<&Value>) -> Vec<Queued> {
     list.iter()
         .filter_map(|one| {
             let given = one.as_object()?;
-            let id = given.get("id")?.as_str()?;
-            let text = given.get("text")?.as_str()?;
+            let id = given.string("id")?;
+            let text = given.string("text")?;
             Some(Queued {
                 id: id.to_owned(),
                 text: text.to_owned(),
                 at: whole(given.get("at")),
-                playhead: given
-                    .get("playhead")
-                    .and_then(Value::as_f64)
-                    .filter(|one| one.is_finite()),
+                playhead: given.number("playhead").filter(|one| one.is_finite()),
                 attachments: saved_attached(given.get("attachments")),
-                model: given
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                effort: given
-                    .get("effort")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                send_id: given
-                    .get("send_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                model: given.owned_string("model"),
+                effort: given.owned_string("effort"),
+                send_id: given.owned_string("send_id"),
             })
         })
         .collect()
@@ -310,7 +288,7 @@ impl ToolSchema {
     pub fn current() -> Self {
         let mut tools = BTreeMap::new();
         for tool in crate::mcp::registry::declared() {
-            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            let Some(name) = tool.string("name") else {
                 continue;
             };
             let mut args: Vec<String> = tool
@@ -334,10 +312,9 @@ impl ToolSchema {
     /// A schema as saved with a chat, or `None` when it isn't one.
     pub fn read(value: Option<&Value>) -> Option<Self> {
         let given = value?.as_object()?;
-        let hash = given.get("hash")?.as_str()?;
+        let hash = given.string("hash")?;
         let tools = given
-            .get("tools")?
-            .as_object()?
+            .object("tools")?
             .iter()
             .filter_map(|(name, args)| {
                 Some((
@@ -552,10 +529,7 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
             let id = match fields.get("id") {
                 Some(Value::String(id)) => id.clone(),
                 None if given.get("savedAt").is_some_and(Value::is_number)
-                    && matches!(
-                        fields.get("kind").and_then(Value::as_str),
-                        Some("user" | "assistant")
-                    )
+                    && matches!(fields.string("kind"), Some("user" | "assistant"))
                     && fields.get("text").is_some_and(Value::is_string) =>
                 {
                     let mut id = format!("legacy-{index}");
@@ -567,10 +541,9 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
                 _ => return Err("missing field `id`".to_owned()),
             };
             let kind = fields
-                .get("kind")
-                .and_then(Value::as_str)
+                .string("kind")
                 .ok_or_else(|| "missing field `kind`".to_owned())?;
-            let text_of = |name: &str| fields.get(name).and_then(Value::as_str).map(str::to_owned);
+            let text_of = |name: &str| fields.owned_string(name);
             chat.entries.push(Entry {
                 id,
                 kind: kind.to_owned(),
@@ -580,8 +553,7 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
                 detail: text_of("detail"),
                 attachments: saved_attached(fields.get("attachments")),
                 send_id: text_of("send_id"),
-                by: (fields.get("by").and_then(Value::as_str) == Some("edit"))
-                    .then(|| "edit".to_owned()),
+                by: (fields.string("by") == Some("edit")).then(|| "edit".to_owned()),
                 result: text_of("result"),
                 at: whole(fields.get("at")),
                 updated: whole(fields.get("updated")),
@@ -833,30 +805,22 @@ pub fn failed_text(tool: &str, said: &str) -> String {
 
 /// Whether Claude Code's first message says Edit's own tools (`edit`) failed to connect.
 pub fn edit_tools_failed(message: &Value) -> bool {
-    if message.get("type").and_then(Value::as_str) != Some("system")
-        || message.get("subtype").and_then(Value::as_str) != Some("init")
-    {
+    if message.string("type") != Some("system") || message.string("subtype") != Some("init") {
         return false;
     }
     message
-        .get("mcp_servers")
-        .and_then(Value::as_array)
+        .array("mcp_servers")
         .and_then(|servers| {
             servers
                 .iter()
-                .find(|server| server.get("name").and_then(Value::as_str) == Some("edit"))
+                .find(|server| server.string("name") == Some("edit"))
         })
-        .is_some_and(|edit| {
-            !matches!(
-                edit.get("status").and_then(Value::as_str),
-                Some("connected" | "pending")
-            )
-        })
+        .is_some_and(|edit| !matches!(edit.string("status"), Some("connected" | "pending")))
 }
 
 /// Whether a turn's very first tool call(s) failed with "No such tool available" before Edit's MCP server connected.
 pub fn edit_tool_missing(message: &Value, succeeded: usize) -> bool {
-    if succeeded > 0 || message.get("type").and_then(Value::as_str) != Some("user") {
+    if succeeded > 0 || message.string("type") != Some("user") {
         return false;
     }
     message
@@ -865,8 +829,8 @@ pub fn edit_tool_missing(message: &Value, succeeded: usize) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|blocks| {
             blocks.iter().any(|block| {
-                block.get("type").and_then(Value::as_str) == Some("tool_result")
-                    && block.get("is_error").and_then(Value::as_bool) == Some(true)
+                block.string("type") == Some("tool_result")
+                    && block.boolean("is_error") == Some(true)
                     && crate::claude::result_text(block.get("content").unwrap_or(&Value::Null))
                         .to_lowercase()
                         .contains("no such tool available")

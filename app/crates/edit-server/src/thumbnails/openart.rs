@@ -11,6 +11,7 @@
 //! picked up on the account it was asked on (`<home>/openart-pending.json`, a day at most), never paid for twice.
 //! The old per-Mac choice (`<home>/openart-account.json`) is gone, its file removed on start.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -314,7 +315,7 @@ fn answer_of(reply: &Reply, id: u64) -> Result<Map<String, Value>, String> {
     if !(200..300).contains(&reply.status) {
         let said = serde_json::from_str::<Value>(&reply.text)
             .ok()
-            .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|body| body.owned_string("error"))
             .unwrap_or_else(|| reply.text.chars().take(300).collect());
         return Err(format!("OpenArt ({}): {said}", reply.status));
     }
@@ -345,22 +346,15 @@ fn answer_of(reply: &Reply, id: u64) -> Result<Map<String, Value>, String> {
     });
     let found = flat
         .filter(Value::is_object)
-        .find(|one| one.get("id").and_then(Value::as_u64) == Some(id))
+        .find(|one| one.unsigned("id") == Some(id))
         .ok_or("OpenArt didn't answer the request.")?;
     if let Some(error) = found.get("error").filter(|one| one.is_object()) {
         return Err(format!(
             "OpenArt: {}",
-            error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("refused")
+            error.string("message").unwrap_or("refused")
         ));
     }
-    Ok(found
-        .get("result")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default())
+    Ok(found.object("result").cloned().unwrap_or_default())
 }
 
 async fn open(app: &App, account: Account, stop: Option<&Stop>) -> Result<Option<String>, String> {
@@ -423,16 +417,11 @@ pub async fn tool(
 
 fn data_of(result: &Map<String, Value>) -> Result<Map<String, Value>, String> {
     let text = result
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-        .and_then(|part| part.get("text").and_then(Value::as_str));
-    let mut parsed = result
-        .get("structuredContent")
-        .and_then(Value::as_object)
-        .cloned();
+        .items("content")
+        .iter()
+        .find(|part| part.string("type") == Some("text"))
+        .and_then(|part| part.string("text"));
+    let mut parsed = result.object("structuredContent").cloned();
     if parsed.is_none() {
         if let Some(text) = text {
             parsed = Some(match serde_json::from_str::<Value>(text) {
@@ -446,7 +435,7 @@ fn data_of(result: &Map<String, Value>) -> Result<Map<String, Value>, String> {
             });
         }
     }
-    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+    if result.boolean("isError") == Some(true) {
         let message = parsed
             .as_ref()
             .and_then(|one| one.get("message").or_else(|| one.get("error")))
@@ -520,12 +509,10 @@ async fn models_on(app: &App, account: Account, stop: Option<&Stop>) -> Result<V
     }
     let data = tool(app, "openart_model_list", json!({}), account, stop).await?;
     let list: Vec<Model> = data
-        .get("models")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("models")
+        .iter()
         .filter_map(|model| {
-            let id = model.get("id")?.as_str()?.to_owned();
+            let id = model.string("id")?.to_owned();
             let image = model
                 .pointer("/modes/image")
                 .and_then(Value::as_array)
@@ -534,24 +521,22 @@ async fn models_on(app: &App, account: Account, stop: Option<&Stop>) -> Result<V
             let mode = |wanted: &str| {
                 image
                     .iter()
-                    .find(|one| one.get("mode").and_then(Value::as_str) == Some(wanted))
+                    .find(|one| one.string("mode") == Some(wanted))
                     .cloned()
             };
             let (text, edit) = (mode("text2image"), mode("image2image"));
             let priced = text.or_else(|| edit.clone())?;
             Some(Model {
                 name: model
-                    .get("displayName")
-                    .and_then(Value::as_str)
+                    .string("displayName")
                     .map_or_else(|| id.clone(), str::to_owned),
                 description: model
-                    .get("description")
-                    .and_then(Value::as_str)
+                    .string("description")
                     .map(|one| one.chars().take(240).collect())
                     .unwrap_or_default(),
-                credits: priced.get("totalCredits").and_then(Value::as_f64),
+                credits: priced.number("totalCredits"),
                 edits: edit.is_some(),
-                affordable: priced.get("affordable").and_then(Value::as_bool) != Some(false),
+                affordable: priced.boolean("affordable") != Some(false),
                 id,
             })
         })
@@ -571,10 +556,7 @@ pub async fn account(
     stop: Option<&Stop>,
 ) -> Result<(Option<String>, Option<f64>), String> {
     let data = tool(app, "openart_account_get", json!({}), which, stop).await?;
-    Ok((
-        data.get("plan").and_then(Value::as_str).map(str::to_owned),
-        data.get("credits").and_then(Value::as_f64),
-    ))
+    Ok((data.owned_string("plan"), data.number("credits")))
 }
 
 // ------------------------------------------------------------------------------------------------------ a picture
@@ -629,7 +611,7 @@ async fn upload(
         stop,
     )
     .await?;
-    let field = |name: &str| signed.get(name).and_then(Value::as_str).map(str::to_owned);
+    let field = |name: &str| signed.owned_string(name);
     let (Some(sign_url), Some(access_url), Some(upload_id)) =
         (field("signURL"), field("accessURL"), field("uploadId"))
     else {
@@ -722,11 +704,9 @@ pub fn params_of(
         if Some(key) == aspect_key.as_ref() || HIDDEN.contains(&key.to_lowercase().as_str()) {
             continue;
         }
-        let refused = match field.get("enum").and_then(Value::as_array) {
+        let refused = match field.array("enum") {
             Some(allowed) => !allowed.contains(value),
-            None if field.get("type").and_then(Value::as_str) == Some("boolean") => {
-                !value.is_boolean()
-            }
+            None if field.string("type") == Some("boolean") => !value.is_boolean(),
             None => true,
         };
         if refused {
@@ -807,13 +787,13 @@ pub async fn form_of(
         {
             continue;
         }
-        if let Some(allowed) = field.get("enum").and_then(Value::as_array) {
+        if let Some(allowed) = field.array("enum") {
             let shown: Vec<String> = allowed
                 .iter()
                 .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
                 .collect();
             options.push(format!("{key}: {}{}", shown.join(" | "), defaulted(field)));
-        } else if field.get("type").and_then(Value::as_str) == Some("boolean") {
+        } else if field.string("type") == Some("boolean") {
             options.push(format!("{key}: true | false{}", defaulted(field)));
         }
     }
@@ -821,7 +801,7 @@ pub async fn form_of(
         .get("visualReferences")
         .filter(|one| one.is_object());
     let most = match references {
-        Some(field) => field.get("maxItems").and_then(Value::as_u64).unwrap_or(1),
+        Some(field) => field.unsigned("maxItems").unwrap_or(1),
         None => 0,
     };
     Ok((aspects, options, most))
@@ -866,7 +846,7 @@ fn find_resources(value: &Value, depth: usize) -> Option<Vec<Value>> {
     match value {
         Value::Array(list) => list.iter().find_map(|item| find_resources(item, depth + 1)),
         Value::Object(object) => {
-            if let Some(resources) = object.get("resources").and_then(Value::as_array) {
+            if let Some(resources) = object.array("resources") {
                 return Some(
                     resources
                         .iter()

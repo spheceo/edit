@@ -8,6 +8,7 @@
 //! ending is in jobs.json until the cloud has it. Before Edit stops, each run stops without an ending, its job left
 //! as it was, so the next start carries it on as the same run (`resume_run`).
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -276,15 +277,14 @@ async fn call(
         "grab_frames" => grab_frames(app, working, args).await,
         "save_titles" => {
             let given = title_list(args.get("titles"))?;
-            let mode = match args.get("mode").and_then(Value::as_str) {
+            let mode = match args.string("mode") {
                 Some("add") => "add",
                 Some("replace") => "replace",
                 _ if working.mode == "repackage" => "replace",
                 _ => "add",
             };
             let niche = args
-                .get("niche")
-                .and_then(Value::as_str)
+                .string("niche")
                 .filter(|niche| NICHES.contains(niche))
                 .map(str::to_owned);
             save_titles(app, working, given, niche, mode == "replace").await
@@ -500,8 +500,7 @@ async fn scan_video(app: &Arc<App>, working: &Working, args: &Value) -> Result<S
 
 async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
     let asked: Vec<Option<f64>> = args
-        .get("times")
-        .and_then(Value::as_array)
+        .array("times")
         .map(|list| list.iter().map(frames::seconds_of).collect())
         .unwrap_or_default();
     let refused = || {
@@ -654,15 +653,14 @@ struct Taken {
 }
 
 fn who_of(one: &Value) -> Option<String> {
-    one.get("who")
-        .and_then(Value::as_str)
+    one.string("who")
         .map(str::trim)
         .filter(|who| !who.is_empty())
         .map(|who| who.to_lowercase().chars().take(40).collect())
 }
 
 fn use_of(one: &Value) -> Result<String, String> {
-    match one.get("use").and_then(Value::as_str) {
+    match one.string("use") {
         Some(use_ @ ("base" | "subject" | "base_and_subject")) => Ok(use_.to_owned()),
         _ => Err("Each frame's use is \"base\", \"subject\" or \"base_and_subject\".".to_owned()),
     }
@@ -773,7 +771,7 @@ async fn save_guide(app: &Arc<App>, working: &Working, args: &Value) -> Result<S
         }
     }
     // Where the subject's picture comes from, said on purpose.
-    let from = match args.get("subject_from").and_then(Value::as_str) {
+    let from = match args.string("subject_from") {
         Some(from @ ("case_thumbnail" | "find" | "video" | "picture")) => from.to_owned(),
         _ => return Err(r#"subject_from is "case_thumbnail" (the subject is in the case's own thumbnail), "video" (they come from frames you grabbed), "picture" (from a picture the person attached) or "find" (none has them)."#.to_owned()),
     };
@@ -808,11 +806,7 @@ async fn save_guide(app: &Arc<App>, working: &Working, args: &Value) -> Result<S
             .or_else(|| frames_problem(&guide, &nouns))
             .or_else(|| look_problem(&guide, &from))
     };
-    let novelty = args
-        .get("new_from_original")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+    let novelty = args.text("new_from_original").trim();
     if !working.taught && working.case_thumbnail.is_some() && novelty.split_whitespace().count() < 4
     {
         return Err(NOVELTY.to_owned());
@@ -872,8 +866,7 @@ async fn save_guide(app: &Arc<App>, working: &Working, args: &Value) -> Result<S
         })
         .cloned();
     let base_link = args
-        .get("base_card")
-        .and_then(Value::as_str)
+        .string("base_card")
         .map(str::trim)
         .filter(|link| !link.is_empty())
         .map(str::to_owned);
@@ -1408,8 +1401,7 @@ fn competitors_of(app: &App, channel: &str) -> String {
         .channel_of(Some(channel))
         .and_then(|found| {
             found
-                .get("competitors")
-                .and_then(Value::as_str)
+                .string("competitors")
                 .map(|text| text.trim().to_owned())
         })
         .unwrap_or_default();
@@ -1442,8 +1434,8 @@ impl Options {
 
     fn of(value: &Value) -> Self {
         Self {
-            improve: value.get("improve").and_then(Value::as_bool) == Some(true),
-            changes: value.get("changes").and_then(Value::as_bool) == Some(true),
+            improve: value.boolean("improve") == Some(true),
+            changes: value.boolean("changes") == Some(true),
         }
     }
 }
@@ -1452,11 +1444,7 @@ impl crate::team_chat::Conversation for Idea {
     type Picture = Image;
     type Name = (String, bool);
     fn name_for_notice(&self) -> Self::Name {
-        let title = summarize(self)
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("Idea")
-            .to_owned();
+        let title = summarize(self).string("title").unwrap_or("Idea").to_owned();
         (title, !self.titles.is_empty())
     }
     fn image_id(&self, source: &str) -> Option<&str> {
@@ -1577,7 +1565,7 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
     let (Some(options), Some(asked)) = (job.args.get("options"), job.args.get("asked")) else {
         return Ok(false);
     };
-    let what: &'static str = match job.args.get("what").and_then(Value::as_str) {
+    let what: &'static str = match job.args.string("what") {
         Some("chat") => "chat",
         _ => "repackage",
     };

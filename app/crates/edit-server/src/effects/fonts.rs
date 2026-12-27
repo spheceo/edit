@@ -17,6 +17,7 @@
 //! in its look and its render's answer, and fetched from Google Fonts when
 //! Google has it (`fetch_named`), so it's drawn as asked, never in a stand-in.
 
+use crate::fields::Fields as _;
 pub mod project;
 
 use std::collections::{HashMap, HashSet};
@@ -89,29 +90,24 @@ pub fn read(dir: &Path, slug: &str) -> Option<Font> {
     }
     let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
     let given: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let family = given.get("family")?.as_str()?.to_owned();
+    let family = given.string("family")?.to_owned();
     if family.contains(['<', '>', '"', '\\', '\n', '\r']) {
         return None;
     }
     let faces: Vec<Face> = given
-        .get("faces")?
-        .as_array()?
+        .array("faces")?
         .iter()
         .filter_map(|face| {
-            let file = face.get("file")?.as_str()?.to_owned();
+            let file = face.string("file")?.to_owned();
             if !project::filename(&file)
                 || !std::fs::symlink_metadata(dir.join(&file)).is_ok_and(|meta| meta.is_file())
             {
                 return None;
             }
             Some(Face {
-                weight: face
-                    .get("weight")
-                    .and_then(serde_json::Value::as_f64)
-                    .map_or(400, |weight| weight as u32),
+                weight: face.number("weight").map_or(400, |weight| weight as u32),
                 style: face
-                    .get("style")
-                    .and_then(serde_json::Value::as_str)
+                    .string("style")
                     .filter(|style| matches!(*style, "normal" | "italic" | "oblique"))
                     .unwrap_or("normal")
                     .to_owned(),
@@ -122,11 +118,7 @@ pub fn read(dir: &Path, slug: &str) -> Option<Font> {
     if faces.is_empty() {
         return None;
     }
-    let source = given
-        .get("source")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let source = given.text("source").to_owned();
     Some(Font {
         slug: slug.to_owned(),
         family,

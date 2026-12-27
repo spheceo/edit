@@ -41,6 +41,7 @@
 //! `DOWNLOADS` of them are here at a time; it's fetched again from its link when something needs it (storage.rs). With
 //! no room even for that, the import waits, saying how much it needs, and carries on by itself once there is.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -217,13 +218,7 @@ pub fn progress(app: &App) -> Vec<Value> {
         {
             continue;
         }
-        let text = |field: &str| {
-            job.args
-                .get(field)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        };
+        let text = |field: &str| job.args.text(field).to_owned();
         let when = job.retry_at.map_or_else(String::new, |at| {
             if at <= now {
                 " now".to_owned()
@@ -235,7 +230,7 @@ pub fn progress(app: &App) -> Vec<Value> {
             "id": job.project,
             "title": text("title"),
             "stage": text("stage"),
-            "percent": job.args.get("percent").and_then(Value::as_u64).unwrap_or(0),
+            "percent": job.args.unsigned("percent").unwrap_or(0),
             "detail": format!("{}: Edit tries again by itself{when}.", job.why.clone().unwrap_or_else(|| "Waiting for the connection".to_owned()).trim_end_matches('.')),
         });
         let fields = store::object(&mut one);
@@ -300,14 +295,7 @@ pub fn drive_of(url: &str) -> Result<(bool, String), String> {
 }
 
 fn given_title(body: &Value) -> Option<String> {
-    let given: String = body
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(180)
-        .collect();
+    let given: String = body.text("title").trim().chars().take(180).collect();
     (!given.is_empty()).then_some(given)
 }
 
@@ -420,8 +408,7 @@ struct Made {
 async fn made_of(app: &App, body: &Value) -> ApiResult<Made> {
     let test = body.get("person") != Some(&json!(true));
     let trello = body
-        .get("trello")
-        .and_then(Value::as_str)
+        .string("trello")
         .filter(|card| !card.is_empty())
         .map(str::to_owned);
     let channel = match body.get("channel") {
@@ -491,7 +478,7 @@ fn new_script(app: &App, title: &str, source_kind: &str, source_url: &str) -> Va
 /// A first message: a note of up to 4,000 characters, or a style's references with a script pasted in, of up to
 /// 100,000 (refused when over, rather than cut).
 fn first_build(body: &Value) -> Result<Option<Value>, String> {
-    let Some(note) = body.get("build").and_then(Value::as_str).map(str::trim) else {
+    let Some(note) = body.string("build").map(str::trim) else {
         return Ok(None);
     };
     if !style_learn::may_ask(note) {
@@ -518,7 +505,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
             fields.insert("trello".to_owned(), json!(trello));
         }
     }
-    let compilation = script.get("compilation").and_then(Value::as_bool);
+    let compilation = script.boolean("compilation");
     if let Some(channel) = &made.channel {
         // A channel's script has no kind, unless its add-on makes its scripts courtroom cases.
         let fields = store::object(&mut script);
@@ -529,7 +516,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
             fields.remove("kind");
         }
     } else if store::text(&script, "sourceKind") == "compilation" && compilation != Some(true) {
-        let asked = body.get("kind").and_then(Value::as_str);
+        let asked = body.string("kind");
         if asked.is_some_and(|kind| kind != "courtroom") {
             return Err(bad(
                 "Videos of one Courtroom case must use the Courtroom format.",
@@ -538,7 +525,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
         store::object(&mut script).insert("kind".to_owned(), json!("courtroom"));
         can::require_kind(&script, "courtroom", &who).map_err(bad)?;
     } else {
-        let kind = match body.get("kind").and_then(Value::as_str) {
+        let kind = match body.string("kind") {
             Some(kind) => kind.to_owned(),
             None if compilation == Some(true) => can::first_compilation_kind(given.as_deref())
                 .map_err(bad)?
@@ -555,8 +542,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     let dir = store::script_dir(&data, &id)?;
     std::fs::create_dir_all(&dir).map_err(|error| bad(error.to_string()))?;
     if let Some(link) = body
-        .get("article")
-        .and_then(Value::as_str)
+        .string("article")
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
@@ -610,7 +596,7 @@ fn from_words(script: &Value) -> String {
 /// A script from the YouTube video `body.url`: made and answered at once, imported in the background.
 pub async fn from_youtube(app: &Arc<App>, body: &Value) -> ApiResult<Value> {
     let made = made_of(app, body).await?;
-    let url = secure(body.get("url").and_then(Value::as_str).unwrap_or("").trim());
+    let url = secure(body.text("url").trim());
     check_url(&url).map_err(bad)?;
     let title = given_title(body).unwrap_or_else(|| YOUTUBE_DEFAULT.to_owned());
     let script = new_script(app, &title, "youtube", &url);
@@ -621,12 +607,7 @@ pub async fn from_youtube(app: &Arc<App>, body: &Value) -> ApiResult<Value> {
 /// name.
 pub async fn from_drive(app: &Arc<App>, body: &Value) -> ApiResult<Value> {
     let made = made_of(app, body).await?;
-    let url = body
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
+    let url = body.text("url").trim().to_owned();
     drive_of(&url).map_err(bad)?;
     let title = given_title(body).unwrap_or_else(|| DRIVE_DEFAULT.to_owned());
     let script = new_script(app, &title, "drive", &url);
@@ -637,18 +618,12 @@ pub async fn from_drive(app: &Arc<App>, body: &Value) -> ApiResult<Value> {
 /// across them. Each source is kept once however its link is written; the dropped are said (#201).
 pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> {
     let made = made_of(app, body).await?;
-    let title = body
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
+    let title = body.text("title").trim().to_owned();
     if title.is_empty() || title.chars().count() > 180 {
         return Err(bad("Give it a title (up to 180 characters)."));
     }
     let given: Vec<String> = body
-        .get("urls")
-        .and_then(Value::as_array)
+        .array("urls")
         .map(|all| {
             all.iter()
                 .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
@@ -658,10 +633,8 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
     let one_case = body.get("case") == Some(&json!(true));
     // The cases it names without a link (one case has none of its own).
     let unlinked: Vec<String> = body
-        .get("unlinked")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("unlinked")
+        .iter()
         .filter(|_| !one_case)
         .filter_map(Value::as_str)
         .map(|one| crate::diag::gist(one, 180))
@@ -1240,10 +1213,8 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
         return FirstBuild::No;
     }
     let missing: Vec<String> = script
-        .get("missing")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("missing")
+        .iter()
         .map(|one| store::text(one, "title").to_owned())
         .collect();
     if !missing.is_empty() {
@@ -1366,11 +1337,7 @@ pub fn adopt_cut(app: &Arc<App>, data: &Path) {
 pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value> {
     let data = super::data_of(app);
     let dir = store::script_dir(&data, id)?;
-    let kind = choice
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let kind = choice.text("kind").to_owned();
     if app.script.jobs.running(id) {
         return Err(bad(
             "Wait for this project's current job to finish before retrying its import.",
@@ -1381,17 +1348,13 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
     }
     let mut script = store::read(&dir)?;
     let status = store::text(&script, "status").to_owned();
-    let missing: Vec<Value> = script
-        .get("missing")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let missing: Vec<Value> = script.items("missing").to_vec();
     if kind == "retry_missing" || kind == "skip_missing" {
         if missing.is_empty() {
             return Err(bad("No footage is missing from this script."));
         }
         if kind == "skip_missing" {
-            let which = choice.get("id").and_then(Value::as_str).unwrap_or("");
+            let which = choice.text("id");
             let left = skip_missing(&dir, &script, which)?;
             let gone = missing
                 .iter()
@@ -1404,7 +1367,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
                 |script| {
                     store::object(script).insert("missing".to_owned(), json!(left));
                     super::missing::add_note(script, &super::missing::left_out_note(title));
-                    if let Some(source) = gone.get("source").and_then(Value::as_u64) {
+                    if let Some(source) = gone.unsigned("source") {
                         super::ready::leave(script, source);
                     }
                 },
@@ -1430,7 +1393,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
     {
         return Err(bad("This import isn't waiting on anything."));
     }
-    let decision = script.get("decision").cloned().unwrap_or(Value::Null);
+    let decision = script.value_or_null("decision");
     match kind.as_str() {
         "dismiss" => {
             return app.script.update(
@@ -1460,13 +1423,8 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
             store::object(&mut script).insert("noSpeech".to_owned(), json!(true));
         }
         "replace" => {
-            let url = choice
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            let which = choice.get("id").and_then(Value::as_str);
+            let url = choice.text("url").trim().to_owned();
+            let which = choice.string("id");
             replace_source(&dir, &mut script, which, &url).map_err(bad)?;
         }
         "retry" | "retry_missing" => {}
@@ -1494,11 +1452,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
 
 /// A recording that didn't come in, gone without: left out of the case for good.
 pub(super) fn skip_missing(dir: &Path, script: &Value, which: &str) -> ApiResult<Vec<Value>> {
-    let missing: Vec<Value> = script
-        .get("missing")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let missing: Vec<Value> = script.items("missing").to_vec();
     if !missing.iter().any(|one| store::text(one, "id") == which) {
         return Err(bad("That recording isn't missing from this script."));
     }
@@ -1508,11 +1462,7 @@ pub(super) fn skip_missing(dir: &Path, script: &Value, which: &str) -> ApiResult
     };
     if let Some(mut kept) = read_json(&file) {
         let fields = store::object(&mut kept);
-        let mut skipped: Vec<Value> = fields
-            .get(field)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let mut skipped: Vec<Value> = fields.items(field).to_vec();
         skipped.push(json!(which));
         fields.insert(field.to_owned(), json!(skipped));
         let _ = write_atomic(&file, store::pretty(&kept).as_bytes());
@@ -1564,10 +1514,8 @@ fn replace_source(
         };
         let fields = store::object(&mut videos);
         let skipped: Vec<Value> = fields
-            .get("skipped")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+            .items("skipped")
+            .to_vec()
             .into_iter()
             .filter(|one| one.as_str() != Some(&index.to_string()))
             .collect();
@@ -1682,7 +1630,7 @@ pub async fn check_videos(app: &App, given: &[String]) -> Vec<Value> {
     let lines = parse(&text);
     let mut wanted: Vec<(String, bool, Option<String>)> = Vec::new();
     let mut next_reuse = 0;
-    let after = |reuse: &Value| reuse.get("after").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let after = |reuse: &Value| reuse.unsigned("after").unwrap_or(0) as usize;
     for (index, url) in lines.urls.iter().enumerate() {
         while let Some(reuse) = lines
             .reuses
@@ -1692,10 +1640,7 @@ pub async fn check_videos(app: &App, given: &[String]) -> Vec<Value> {
             wanted.push((
                 store::text(reuse, "url").to_owned(),
                 true,
-                reuse
-                    .get("earlier")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                reuse.owned_string("earlier"),
             ));
             next_reuse += 1;
         }
@@ -1705,10 +1650,7 @@ pub async fn check_videos(app: &App, given: &[String]) -> Vec<Value> {
         wanted.push((
             store::text(reuse, "url").to_owned(),
             true,
-            reuse
-                .get("earlier")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            reuse.owned_string("earlier"),
         ));
     }
     let mut checks: Vec<Value> = futures_util::stream::iter(wanted)
@@ -1835,8 +1777,7 @@ async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<V
         }
     };
     let skipped: Vec<String> = manifest
-        .get("skipped")
-        .and_then(Value::as_array)
+        .array("skipped")
         .map(|all| {
             all.iter()
                 .filter_map(|one| one.as_str().map(str::to_owned))
@@ -1844,10 +1785,7 @@ async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<V
         })
         .unwrap_or_default();
     let items: Vec<Item> = manifest
-        .get("recordings")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .items("recordings")
         .iter()
         .enumerate()
         .filter(|(_, one)| !skipped.iter().any(|id| id == store::text(one, "id")))
@@ -1861,7 +1799,7 @@ async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<V
             ),
             ext: extension(store::text(one, "name")),
             source: None,
-            size: one.get("size").and_then(Value::as_u64),
+            size: one.unsigned("size"),
         })
         .collect();
     if items.is_empty() {
@@ -1968,9 +1906,9 @@ fn kept_piece(dir: &Path, item: &Item) -> Option<Fetched> {
         found: media::Streams {
             video: flag("video"),
             audio: flag("audio"),
-            duration_ms: kept.get("durationMs").and_then(Value::as_f64)?,
+            duration_ms: kept.number("durationMs")?,
         },
-        held: Some(kept.get("heldMs").and_then(Value::as_f64)?),
+        held: Some(kept.number("heldMs")?),
     })
 }
 
@@ -2054,8 +1992,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
         }
     };
     let skipped: Vec<String> = videos
-        .get("skipped")
-        .and_then(Value::as_array)
+        .array("skipped")
         .map(|all| {
             all.iter()
                 .filter_map(|one| one.as_str().map(str::to_owned))
@@ -2091,14 +2028,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
             .map_err(|e| Failure::new(e.to_string()))?;
     }
     let mut items: Vec<Item> = Vec::new();
-    for (index, video) in videos
-        .get("videos")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-    {
+    for (index, video) in videos.items("videos").iter().enumerate() {
         if skipped.contains(&index.to_string()) {
             continue;
         }
@@ -2121,7 +2051,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
             url,
             ext: "mp4".to_owned(),
             source: super::ready::source_of(script, video),
-            size: video.get("size").and_then(Value::as_u64),
+            size: video.unsigned("size"),
         });
     }
     items.sort_by_key(|item| {
@@ -2444,11 +2374,7 @@ async fn pipeline(
                 }
             }
             // Each one's tries carried from the run before: writing waits only through their quick tries (missing.rs).
-            let before: Vec<Value> = script
-                .get("missing")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let before: Vec<Value> = script.items("missing").to_vec();
             let missing = super::missing::carried(&before, missing, now_ms());
             let one_case = kind == "compilation" && script.get("compilation") != Some(&json!(true));
             let first_error = missing
@@ -2580,11 +2506,7 @@ async fn pipeline(
             .take(8)
             .collect::<String>()
     ));
-    let joined = fetched.len() > 1
-        || script
-            .get("missing")
-            .and_then(Value::as_array)
-            .is_some_and(|list| !list.is_empty());
+    let joined = fetched.len() > 1 || script.array("missing").is_some_and(|list| !list.is_empty());
     let mut parts: Vec<Value> = Vec::new();
     let mut pieces: Vec<PathBuf> = Vec::new();
     let made = if joined {
@@ -2683,10 +2605,8 @@ async fn pipeline(
                 .map(|(at, (part, piece))| {
                     (
                         piece.clone(),
-                        part.get("startMs").and_then(Value::as_f64).unwrap_or(0.0),
-                        part.get("durationMs")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0),
+                        part.number("startMs").unwrap_or(0.0),
+                        part.number("durationMs").unwrap_or(0.0),
                         format!("part-{:02}", at + 1),
                     )
                 })

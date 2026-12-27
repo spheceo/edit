@@ -18,6 +18,7 @@
 //! Each is a port of the TypeScript rule, number for number, so a project
 //! saved by either server is laid out the same.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -1589,10 +1590,9 @@ pub fn cleaned_info(media: &Media) -> Option<Cleaned> {
         .find(|marker| marker.name == MUSIC_REMOVED)?
         .note;
     let parsed: Value = serde_json::from_str(note).ok()?;
-    let of = parsed.get("of")?.as_str()?.to_owned();
+    let of = parsed.string("of")?.to_owned();
     let stretches = parsed
-        .get("stretches")?
-        .as_array()?
+        .array("stretches")?
         .iter()
         .map(|stretch| {
             let pair = stretch.as_array().filter(|pair| pair.len() == 2)?;
@@ -1720,7 +1720,7 @@ pub fn words_of(words: &[Value]) -> Words {
         .filter_map(|word| {
             let start = word.get("start")?.as_f64().filter(|one| one.is_finite())?;
             let end = word.get("end")?.as_f64().filter(|one| one.is_finite())?;
-            let text = word.get("text")?.as_str()?;
+            let text = word.string("text")?;
             (!text.trim().is_empty()).then_some((start, end))
         })
         .collect();
@@ -1897,12 +1897,7 @@ impl Transcripts {
         let words = std::fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|parsed| {
-                parsed
-                    .get("words")
-                    .and_then(Value::as_array)
-                    .map(|words| Arc::new(words_of(words)))
-            });
+            .and_then(|parsed| parsed.array("words").map(|words| Arc::new(words_of(words))));
         let mut kept = self.kept.lock();
         kept.retain(|(one, _, _)| one != path);
         kept.push((path.to_path_buf(), stamp, words.clone()));

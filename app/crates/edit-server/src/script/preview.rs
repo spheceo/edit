@@ -11,6 +11,7 @@
 //! (`sources::same_source`) and said as `duplicatesDropped`. `summary` is what the import dialog shows: files, footage
 //! ranges, cut-ins and seconds.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -1856,7 +1857,7 @@ fn strings_of(items: &[Value]) -> Vec<String> {
             Value::Object(one) => {
                 let mut out: Vec<String> = ["name", "url", "text"]
                     .iter()
-                    .filter_map(|key| one.get(*key).and_then(Value::as_str).map(str::to_owned))
+                    .filter_map(|key| one.owned_string(key))
                     .collect();
                 if let Some(Value::Array(more)) = one.get("checkItems") {
                     out.extend(strings_of(more));
@@ -1869,9 +1870,7 @@ fn strings_of(items: &[Value]) -> Vec<String> {
 }
 
 fn array_of<'a>(card: &'a Value, key: &str) -> &'a [Value] {
-    card.get(key)
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    card.items(key)
 }
 
 fn numbered(case: &str) -> bool {
@@ -1884,7 +1883,7 @@ fn case_number(case: &str) -> u64 {
 
 /// A Trello card's sources: its description's, then its attachments', checklists' and comments' (not thumbnails).
 pub fn card_sources(card: &Value) -> Vec<Source> {
-    let description = source_lines(card.get("desc").and_then(Value::as_str).unwrap_or(""));
+    let description = source_lines(card.text("desc"));
     let labels = array_of(card, "attachmentLabels");
     let excluded: HashSet<String> = labels
         .iter()
@@ -1901,14 +1900,11 @@ pub fn card_sources(card: &Value) -> Vec<Source> {
                 Vec::new()
             }
             Value::Object(one) => {
-                let name = one.get("name").and_then(Value::as_str).unwrap_or("");
+                let name = one.text("name");
                 if is(&REFERENCE_NAME, name) {
                     Vec::new()
                 } else {
-                    vec![format!(
-                        "{name} {}",
-                        one.get("url").and_then(Value::as_str).unwrap_or("")
-                    )]
+                    vec![format!("{name} {}", one.text("url"))]
                 }
             }
             other => strings_of(std::slice::from_ref(other)),
@@ -2019,14 +2015,13 @@ async fn look_up(app: &App, url: &str) -> Result<(String, String, u64), String> 
         .into_iter()
         .flatten()
         .find(|one| {
-            one.get("url")
-                .and_then(Value::as_str)
+            one.string("url")
                 .and_then(review_code)
                 .is_some_and(|found| found == code)
         })
         .cloned();
     let Some((row, source)) = row.and_then(|row| {
-        let source = row.get("sourceId").and_then(Value::as_str)?.to_owned();
+        let source = row.string("sourceId")?.to_owned();
         Some((row, source))
     }) else {
         return Err("That review link isn't one of Edit's videos: only a video shared for review from Edit can be put in whole.".to_owned());
@@ -2037,22 +2032,20 @@ async fn look_up(app: &App, url: &str) -> Result<(String, String, u64), String> 
         .await
         .map_err(|failure| failure.message())?;
     let versions: Vec<&Value> = review
-        .get("versions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("versions")
+        .iter()
         .filter(|one| {
             one.get("deleted") != Some(&json!(true))
                 && one.pointer("/meta/fullKey").is_some_and(Value::is_string)
         })
         .collect();
     let approved = row.pointer("/approved/version").and_then(Value::as_u64);
-    let n_of = |one: &Value| one.get("n").and_then(Value::as_u64).unwrap_or(0);
+    let n_of = |one: &Value| one.unsigned("n").unwrap_or(0);
     let chosen = versions
         .iter()
         .find(|one| approved.is_some_and(|approved| n_of(one) == approved))
         .or_else(|| versions.iter().max_by_key(|one| n_of(one)));
-    let title = row.get("title").and_then(Value::as_str);
+    let title = row.string("title");
     let Some(chosen) = chosen else {
         return Err(format!(
             "“{}” has no full-quality file to put in: share it for review again from its project in Edit.",
@@ -2257,7 +2250,7 @@ async fn youtube_title(app: &App, url: &str) -> Option<String> {
         return None;
     }
     let value: Value = serde_json::from_slice(&answer.bytes().await.ok()?).ok()?;
-    let title = value.get("title")?.as_str()?.trim().to_owned();
+    let title = value.string("title")?.trim().to_owned();
     (!title.is_empty()).then_some(title)
 }
 
@@ -2272,7 +2265,7 @@ async fn with_card_script(
         .iter()
         .filter(|source| numbered(&source.case) && source.kind == "video")
         .collect();
-    let name = plain_name(card.get("name").and_then(Value::as_str).unwrap_or(""));
+    let name = plain_name(card.text("name"));
     let mut seen: HashSet<String> = HashSet::new();
     for candidate in found {
         if candidate.kind != "script" || numbered(&candidate.case) {
@@ -2424,12 +2417,7 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
         if source.kind == "trello" {
             let card = read_card(app, &source.url).await?;
             if title.is_empty() {
-                title = card
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
+                title = card.text("name").trim().to_owned();
             }
             let found: Vec<Source> = card_sources(&card)
                 .into_iter()

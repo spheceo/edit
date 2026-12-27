@@ -23,6 +23,7 @@
 //!
 //! Only listed exports may redirect to their own signed cloud copy.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
@@ -519,7 +520,7 @@ pub(super) fn viewed_at(home: &FilePath, now: u64) -> u64 {
     std::fs::read(home.join(VIEWED))
         .ok()
         .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
-        .and_then(|value| value.get("at").and_then(Value::as_f64))
+        .and_then(|value| value.number("at"))
         .filter(|at| at.is_finite())
         .map_or_else(|| mark_viewed(home, now), |at| at as u64)
 }
@@ -551,7 +552,7 @@ pub(super) fn exports_here(app: &App) -> Vec<Value> {
         let live = app.store.get(&project);
         let fps = live.as_ref().map_or(30.0, |live| live.project.fps());
         for record in own {
-            let Some(path) = record.get("path").and_then(Value::as_str) else {
+            let Some(path) = record.string("path") else {
                 continue;
             };
             if !crate::drives::answering(path) {
@@ -563,11 +564,8 @@ pub(super) fn exports_here(app: &App) -> Vec<Value> {
             if !meta.is_file() || !seen.insert(path.to_owned()) {
                 continue;
             }
-            let finished = record
-                .get("finished_ms")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let frames = record.get("frames").and_then(Value::as_f64).unwrap_or(0.0);
+            let finished = record.number("finished_ms").unwrap_or(0.0);
+            let frames = record.number("frames").unwrap_or(0.0);
             let channel = live
                 .as_ref()
                 .and_then(|live| live.project.channel.clone())
@@ -577,7 +575,7 @@ pub(super) fn exports_here(app: &App) -> Vec<Value> {
                 json!({
                     "project": project,
                     "name": live.as_ref().map_or_else(
-                        || record.get("name").and_then(Value::as_str).unwrap_or("").to_owned(),
+                        || record.text("name").to_owned(),
                         |live| live.project.name.clone(),
                     ),
                     "path": path,
@@ -688,24 +686,19 @@ fn stored_exports(app: &App) -> Vec<Stored> {
         if !crate::routes::export_allowed(app, project) {
             seen.extend(
                 own.iter()
-                    .filter_map(|record| record.get("path").and_then(Value::as_str))
+                    .filter_map(|record| record.string("path"))
                     .map(str::to_owned),
             );
             continue;
         }
-        let at = |record: &Value| {
-            record
-                .get("finished_ms")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-        };
+        let at = |record: &Value| record.number("finished_ms").unwrap_or(0.0);
         let newest = own
             .iter()
             .max_by(|a, b| at(a).total_cmp(&at(b)))
             .and_then(|record| record.get("path"))
             .and_then(Value::as_str);
         for record in own {
-            let Some(path) = record.get("path").and_then(Value::as_str) else {
+            let Some(path) = record.string("path") else {
                 continue;
             };
             if !crate::drives::answering(path) {
@@ -718,8 +711,7 @@ fn stored_exports(app: &App) -> Vec<Stored> {
                 continue;
             }
             let name = record
-                .get("name")
-                .and_then(Value::as_str)
+                .string("name")
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned)
                 .or_else(|| {

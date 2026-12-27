@@ -42,6 +42,7 @@
 //! or the review link's full-quality file. Each says whether the edit's agent is still at work (`agent_working`) and
 //! the edit's revision (`rev`).
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -502,10 +503,10 @@ fn needs_you(app: &App, working: &[Value]) -> Vec<Value> {
         .filter_map(|(id, asks)| Some(said(&id, &app.store.get(&id)?.project.name, &asks)))
         .collect();
     for one in working {
-        let field = |name: &str| one.get(name).and_then(Value::as_str).unwrap_or_default();
-        let questions = one.get("questions").and_then(Value::as_array);
+        let field = |name: &str| one.text(name);
+        let questions = one.array("questions");
         for question in questions.into_iter().flatten() {
-            let asks = question.get("asks").and_then(Value::as_str);
+            let asks = question.string("asks");
             out.push(said(field("id"), field("name"), asks.unwrap_or_default()));
         }
     }
@@ -579,11 +580,7 @@ async fn space(State(app): State<Arc<App>>) -> ApiResult<Response> {
         let mut ctx = crate::platform::cache_context(&app);
         ctx.done = done;
         let view = app.platform.cleaner.view(&ctx, now_ms());
-        let projects: Vec<Value> = view
-            .get("projects")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+        let projects: Vec<Value> = view.items("projects").iter()
             .filter(|one| !one["id"].as_str().unwrap_or_default().is_empty())
             .take(SPACE_PROJECTS)
             .map(|one| {
@@ -1058,7 +1055,7 @@ impl Broken {
         if event.kind != "render" || event.severity != Severity::Error {
             return None;
         }
-        let name = data.get("effect").and_then(Value::as_str)?;
+        let name = data.string("effect")?;
         let why = event
             .text
             .split_once(" didn't render: ")

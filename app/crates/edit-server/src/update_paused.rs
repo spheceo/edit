@@ -16,6 +16,7 @@
 //! Graphics being drawn when Edit starts again (an update's restart too) are noted in `renders-paused.json`
 //! (`keep_renders`) and started again after: nothing else did, and they stood "not rendered" until somebody asked.
 
+use crate::fields::Fields as _;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -47,7 +48,7 @@ fn read_kept(app: &App) -> Vec<String> {
 }
 
 fn text<'a>(status: &'a Value, name: &str) -> &'a str {
-    status.get(name).and_then(Value::as_str).unwrap_or("")
+    status.text(name)
 }
 
 /// How this computer's Edit stands with updates, for a bot: read from what's known, nothing asked for.

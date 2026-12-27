@@ -10,6 +10,7 @@
 //! tool use + result, token usage → summed tokens, and `turn/completed` → a result. A stored chat's thread is Codex's
 //! thread id, resumed with `thread/resume`. Stopping interrupts the turn (`turn/interrupt`) and kills the process group.
 
+use crate::fields::Fields as _;
 pub(crate) mod confine;
 pub(crate) mod media;
 
@@ -477,7 +478,7 @@ impl Session {
             let Some(event) = events.recv().await else {
                 return self.finish_result();
             };
-            if event.get("method").and_then(Value::as_str) == Some("edit/eof") {
+            if event.string("method") == Some("edit/eof") {
                 return self.finish_result();
             }
             let messages = self.translator.lock().on_event(event, now_ms());
@@ -570,7 +571,7 @@ async fn read_events(
         let Ok(value) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        if let Some(method) = value.get("method").and_then(Value::as_str) {
+        if let Some(method) = value.string("method") {
             if let Some(id) = value.get("id").cloned() {
                 let params = value.get("params").unwrap_or(&Value::Null);
                 let response = match &media {
@@ -632,17 +633,15 @@ async fn read_events(
                     break;
                 }
             }
-        } else if let Some(id) = value.get("id").and_then(Value::as_u64) {
+        } else if let Some(id) = value.unsigned("id") {
             if let Some(waiter) = waiting.lock().remove(&id) {
                 if let Some(error) = value.get("error") {
                     let message = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
+                        .owned_string("message")
                         .unwrap_or_else(|| error.to_string());
                     let _ = waiter.send(Err(message));
                 } else {
-                    let _ = waiter.send(Ok(value.get("result").cloned().unwrap_or(Value::Null)));
+                    let _ = waiter.send(Ok(value.value_or_null("result")));
                 }
             }
         }
@@ -658,14 +657,14 @@ async fn read_events(
 /// A thread's config with Edit's server on and every other MCP server and app off (`inherited` is `config/read`'s).
 fn edit_only(inherited: &Value, edit: Value) -> Value {
     let mut servers = serde_json::Map::new();
-    if let Some(entries) = inherited.get("mcp_servers").and_then(Value::as_object) {
+    if let Some(entries) = inherited.object("mcp_servers") {
         for name in entries.keys().filter(|name| *name != "edit") {
             servers.insert(name.clone(), json!({ "enabled": false }));
         }
     }
     servers.insert("edit".into(), edit);
     let mut apps = serde_json::Map::new();
-    if let Some(entries) = inherited.get("apps").and_then(Value::as_object) {
+    if let Some(entries) = inherited.object("apps") {
         for name in entries.keys() {
             apps.insert(name.clone(), json!({ "enabled": false }));
         }
@@ -684,8 +683,7 @@ fn server_response(method: &str, params: &Value) -> Result<Value, String> {
                 .and_then(|meta| meta.get("codex_approval_kind"))
                 .and_then(Value::as_str);
             let edit = params
-                .get("serverName")
-                .and_then(Value::as_str)
+                .string("serverName")
                 .is_some_and(|server| server == "edit");
             if approval == Some("mcp_tool_call") && edit {
                 Ok(json!({ "action": "accept", "content": null, "_meta": null }))
@@ -858,7 +856,7 @@ impl Translator {
         }
         let mut out = Vec::new();
         self.ensure_init(&mut out);
-        let method = event.get("method").and_then(Value::as_str).unwrap_or("");
+        let method = event.text("method");
         let params = event.get("params").cloned().unwrap_or_else(|| json!({}));
         match method {
             "item/started" => {
@@ -870,10 +868,10 @@ impl Translator {
                 self.on_item_completed(&item, &mut out);
             }
             "item/agentMessage/delta" => {
-                let Some(id) = params.get("itemId").and_then(Value::as_str) else {
+                let Some(id) = params.string("itemId") else {
                     return out;
                 };
-                let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
+                let delta = params.text("delta");
                 if delta.is_empty() {
                     return out;
                 }
@@ -896,7 +894,7 @@ impl Translator {
             "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta"
             | "item/reasoning/summaryPartAdded" => {
-                let Some(id) = params.get("itemId").and_then(Value::as_str) else {
+                let Some(id) = params.string("itemId") else {
                     return out;
                 };
                 if !self.items.contains_key(id) {
@@ -913,30 +911,18 @@ impl Translator {
                             .and_then(|usage| usage.get("total"))
                     });
                 if let Some(usage) = usage {
-                    let input = usage
-                        .get("inputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let cached = usage
-                        .get("cachedInputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    let input = usage.unsigned("inputTokens").unwrap_or(0);
+                    let cached = usage.unsigned("cachedInputTokens").unwrap_or(0);
                     self.totals.input += input.saturating_sub(cached);
-                    self.totals.output += usage
-                        .get("outputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    self.totals.output += usage.unsigned("outputTokens").unwrap_or(0);
                     self.totals.cache_read += cached;
-                    self.totals.cache_write += usage
-                        .get("cacheWriteInputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    self.totals.cache_write += usage.unsigned("cacheWriteInputTokens").unwrap_or(0);
                 }
                 self.response_open = false;
             }
             "turn/completed" => {
                 let turn = params.get("turn").cloned().unwrap_or_else(|| json!({}));
-                let status = turn.get("status").and_then(Value::as_str).unwrap_or("");
+                let status = turn.text("status");
                 let said = turn
                     .get("error")
                     .and_then(|error| error.get("message"))
@@ -952,7 +938,7 @@ impl Translator {
                     ),
                 };
                 self.close_open_blocks(&mut out);
-                let elapsed = turn.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
+                let elapsed = turn.unsigned("durationMs").unwrap_or(0);
                 self.finished = true;
                 out.push(self.result(error, elapsed));
             }
@@ -967,8 +953,7 @@ impl Translator {
             }
             "edit/error" => {
                 let message = params
-                    .get("message")
-                    .and_then(Value::as_str)
+                    .string("message")
                     .unwrap_or("Codex reported an error")
                     .to_owned();
                 self.last_error = Some(message.clone());
@@ -981,21 +966,17 @@ impl Translator {
     }
 
     fn on_item_started(&mut self, item: &Value, out: &mut Vec<Value>) {
-        let Some(kind) = item.get("type").and_then(Value::as_str) else {
+        let Some(kind) = item.string("type") else {
             return;
         };
-        let id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("codex-item")
-            .to_owned();
+        let id = item.string("id").unwrap_or("codex-item").to_owned();
         match kind {
             "agentMessage" => {
                 if self.items.contains_key(&id) {
                     return;
                 }
                 self.start_text(&id, out);
-                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                let text = item.text("text");
                 if !text.is_empty() {
                     if let Some(state) = self.items.get_mut(&id) {
                         let index = state.index;
@@ -1026,20 +1007,16 @@ impl Translator {
     }
 
     fn on_item_completed(&mut self, item: &Value, out: &mut Vec<Value>) {
-        let Some(kind) = item.get("type").and_then(Value::as_str) else {
+        let Some(kind) = item.string("type") else {
             return;
         };
-        let id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("codex-item")
-            .to_owned();
+        let id = item.string("id").unwrap_or("codex-item").to_owned();
         match kind {
             "agentMessage" => {
                 if !self.items.contains_key(&id) {
                     self.start_text(&id, out);
                 }
-                let final_text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                let final_text = item.text("text");
                 let (index, extra) = {
                     let Some(state) = self.items.get_mut(&id) else {
                         return;
@@ -1185,11 +1162,11 @@ impl Translator {
 
 /// The tool name and arguments an item shows in the chat.
 fn tool_spec(item: &Value) -> Option<(String, Value)> {
-    let kind = item.get("type").and_then(Value::as_str)?;
+    let kind = item.string("type")?;
     match kind {
         "mcpToolCall" => {
-            let server = item.get("server").and_then(Value::as_str).unwrap_or("");
-            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
+            let server = item.text("server");
+            let tool = item.string("tool").unwrap_or("tool");
             let name = if server == "edit" {
                 format!("mcp__edit__{tool}")
             } else {
@@ -1206,9 +1183,9 @@ fn tool_spec(item: &Value) -> Option<(String, Value)> {
             Some((name, args))
         }
         "commandExecution" => {
-            let command = item.get("command").and_then(Value::as_str).unwrap_or("");
+            let command = item.text("command");
             let mut args = json!({ "command": command });
-            if let Some(cwd) = item.get("cwd").and_then(Value::as_str) {
+            if let Some(cwd) = item.string("cwd") {
                 if let Some(fields) = args.as_object_mut() {
                     fields.insert("cwd".into(), json!(cwd));
                 }
@@ -1217,17 +1194,11 @@ fn tool_spec(item: &Value) -> Option<(String, Value)> {
         }
         "fileChange" => {
             let paths: Vec<String> = item
-                .get("changes")
-                .and_then(Value::as_array)
+                .array("changes")
                 .map(|changes| {
                     changes
                         .iter()
-                        .filter_map(|change| {
-                            change
-                                .get("path")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
+                        .filter_map(|change| change.owned_string("path"))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1239,8 +1210,8 @@ fn tool_spec(item: &Value) -> Option<(String, Value)> {
             Some(("Edit".to_owned(), args))
         }
         "dynamicToolCall" => {
-            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
-            let name = match item.get("namespace").and_then(Value::as_str) {
+            let tool = item.string("tool").unwrap_or("tool");
+            let name = match item.string("namespace") {
                 Some(namespace) if !namespace.is_empty() => format!("{namespace}__{tool}"),
                 _ => tool.to_owned(),
             };
@@ -1253,8 +1224,8 @@ fn tool_spec(item: &Value) -> Option<(String, Value)> {
 
 /// Whether a tool item failed and the words its row carries.
 fn tool_result(item: &Value) -> (bool, String) {
-    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-    let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+    let kind = item.text("type");
+    let status = item.text("status");
     match kind {
         "mcpToolCall" => {
             let failed = status == "failed" || item.get("error").is_some_and(Value::is_object);
@@ -1295,20 +1266,13 @@ fn tool_result(item: &Value) -> (bool, String) {
             (false, String::new())
         }
         "commandExecution" => {
-            let exit_failed = item
-                .get("exitCode")
-                .and_then(Value::as_i64)
-                .is_some_and(|code| code != 0);
+            let exit_failed = item.signed("exitCode").is_some_and(|code| code != 0);
             let failed = status == "failed" || status == "declined" || exit_failed;
-            let mut said = item
-                .get("aggregatedOutput")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let mut said = item.text("aggregatedOutput").to_owned();
             if said.is_empty() && failed {
                 said = if status == "declined" {
                     "The command wasn't allowed.".to_owned()
-                } else if let Some(code) = item.get("exitCode").and_then(Value::as_i64) {
+                } else if let Some(code) = item.signed("exitCode") {
                     format!("Command failed (exit code {code}).")
                 } else {
                     "The command failed.".to_owned()
@@ -1318,10 +1282,7 @@ fn tool_result(item: &Value) -> (bool, String) {
         }
         "fileChange" => {
             let failed = status == "failed" || status == "declined";
-            let count = item
-                .get("changes")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+            let count = item.array("changes").map_or(0, Vec::len);
             let said = if failed {
                 "The file change failed.".to_owned()
             } else {
@@ -1330,15 +1291,13 @@ fn tool_result(item: &Value) -> (bool, String) {
             (failed, said)
         }
         "dynamicToolCall" => {
-            let failed =
-                status == "failed" || item.get("success").and_then(Value::as_bool) == Some(false);
+            let failed = status == "failed" || item.boolean("success") == Some(false);
             let said = item
-                .get("contentItems")
-                .and_then(Value::as_array)
+                .array("contentItems")
                 .map(|items| {
                     items
                         .iter()
-                        .filter_map(|one| one.get("text").and_then(Value::as_str))
+                        .filter_map(|one| one.string("text"))
                         .collect::<Vec<_>>()
                         .join("\n")
                 })

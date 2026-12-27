@@ -8,6 +8,7 @@
 //! A running turn in one line, for `edit tasks`, `/api/host/agents` and Home: how long it has run, whether it waits
 //! on renders now, and the agent's latest words ("working · 34 min so far · waiting on renders · last: “…”").
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -197,12 +198,9 @@ pub fn host_agents(app: &App) -> Value {
         .into_iter()
         .map(|project| {
             let status = turn_status(app, &project);
-            let since = status.get("since").and_then(Value::as_u64);
-            let last = status
-                .get("last")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let waiting = status.get("waiting").and_then(Value::as_bool) == Some(true);
+            let since = status.unsigned("since");
+            let last = status.owned_string("last");
+            let waiting = status.boolean("waiting") == Some(true);
             let turn = app
                 .agent
                 .turn_use(&project)

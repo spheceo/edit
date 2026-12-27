@@ -2,6 +2,7 @@
 //! (its recordings' titles, its research, its narration), kept in the script's `names.json`, and `one_spelling`, which
 //! holds its narration to the case's spelling of each person.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -42,10 +43,8 @@ fn sources(script: &Value, research: Option<&Value>) -> Vec<Source> {
         .and_then(Value::as_array);
     for article in articles.into_iter().flatten() {
         let facts: Vec<&str> = article
-            .get("facts")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("facts")
+            .iter()
             .filter_map(Value::as_str)
             .collect();
         let text = format!("{}\n{}", store::text(article, "summary"), facts.join("\n"));
@@ -58,8 +57,8 @@ fn sources(script: &Value, research: Option<&Value>) -> Vec<Source> {
     }
     let mut said: Vec<&str> = Vec::new();
     for clip in store::clips(script) {
-        said.extend(clip.get("narration").and_then(Value::as_str));
-        let notes = clip.get("notes").and_then(Value::as_array);
+        said.extend(clip.string("narration"));
+        let notes = clip.array("notes");
         said.extend(
             notes
                 .into_iter()

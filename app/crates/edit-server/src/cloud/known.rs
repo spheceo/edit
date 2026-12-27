@@ -11,6 +11,7 @@
 //! MD5 of what it copied, and a part that isn't this part's bytes, a file that's gone, or a relay that can't copy, is
 //! sent as any other. So what's in the cloud is the file's bytes either way.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -345,8 +346,7 @@ impl Cloud {
                     return None;
                 }
                 answer
-                    .get("etag")
-                    .and_then(Value::as_str)
+                    .string("etag")
                     .filter(|etag| etag.trim_matches('"').eq_ignore_ascii_case(md5))
                     .map(str::to_owned)
             }

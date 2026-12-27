@@ -16,6 +16,7 @@
 //! `<home>/admin-asked.json`, and goes with their access: looked at every minute with the idle watch
 //! (remote_actions.rs). Only a definite no takes it back, never a site that can't be reached; the update waits too then.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -172,10 +173,7 @@ async fn ask(app: &Arc<App>, guest: &Guest, what: &str) -> Result<(), Refused> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .ok_or(Refused::Unknown)?;
-    match (
-        said.get("allowed").and_then(Value::as_bool),
-        said.get("why").and_then(Value::as_str),
-    ) {
+    match (said.boolean("allowed"), said.string("why")) {
         (Some(true), _) => Ok(()),
         (Some(false), Some("off")) => Err(Refused::No(
             "The person on this computer doesn't let admins access it.",

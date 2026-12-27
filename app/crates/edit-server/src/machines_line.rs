@@ -26,6 +26,7 @@
 //! Each line is one task (its actor) holding the socket; every wait in it names what ends it: the ticker's next tick,
 //! the socket's next message or close, a command, the reconnect timer, a read's answer.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -141,12 +142,11 @@ pub async fn call(
     }
     let parsed: Value = serde_json::from_slice(&answer.body)
         .map_err(|_| CallError::Line("The relay's answer for the farm wasn't JSON.".to_owned()))?;
-    match parsed.get("status").and_then(Value::as_str) {
-        Some("success") => Ok(parsed.get("value").cloned().unwrap_or(Value::Null)),
+    match parsed.string("status") {
+        Some("success") => Ok(parsed.value_or_null("value")),
         Some("error") => Err(CallError::StoreSaid(
             parsed
-                .get("errorMessage")
-                .and_then(Value::as_str)
+                .string("errorMessage")
                 .unwrap_or("unknown error")
                 .to_owned(),
         )),
@@ -893,23 +893,17 @@ impl Actor {
         let Ok(message) = serde_json::from_str::<Map<String, Value>>(&message) else {
             return;
         };
-        let kind = message.get("t").and_then(Value::as_str).unwrap_or("");
-        let id = message
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let kind = message.text("t");
+        let id = message.text("id").to_owned();
         match kind {
             "backfill" => {
-                if let (Some(app), Some(project)) = (
-                    self.backfill_app(),
-                    message.get("project").and_then(Value::as_str),
-                ) {
+                if let (Some(app), Some(project)) = (self.backfill_app(), message.string("project"))
+                {
                     crate::cloud_media::recover::received(&app, project);
                 }
             }
             "value" => {
-                let Some(seq) = message.get("seq").and_then(Value::as_u64) else {
+                let Some(seq) = message.unsigned("seq") else {
                     return;
                 };
                 let Some(watch) = self.watches.get_mut(&id) else {
@@ -920,13 +914,12 @@ impl Actor {
                 }
                 watch.seq = seq;
                 watch.pushed_at = now_ms();
-                let value = message.get("value").cloned().unwrap_or(Value::Null);
+                let value = message.value_or_null("value");
                 (watch.on_value)(value);
             }
             "error" => {
                 let said = message
-                    .get("message")
-                    .and_then(Value::as_str)
+                    .string("message")
                     .unwrap_or("the watch ended")
                     .to_owned();
                 self.end(&id, said).await;
@@ -938,14 +931,10 @@ impl Actor {
                     shown.pong_at = now;
                     shown.upstream = upstream;
                 });
-                let seqs = message
-                    .get("seqs")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
+                let seqs = message.object("seqs").cloned().unwrap_or_default();
                 let mut out = Vec::new();
                 for (id, watch) in &self.watches {
-                    match seqs.get(id).and_then(Value::as_u64) {
+                    match seqs.unsigned(id) {
                         None => out.push(json!({ "t": "sub", "id": id, "area": watch.area, "name": watch.name, "args": watch.args })),
                         Some(there) if there > watch.seq => out.push(json!({ "t": "resend", "id": id })),
                         Some(_) => {}
@@ -963,7 +952,7 @@ impl Actor {
                 }
             }
             "changed" => {
-                if let Some(topics) = message.get("topics").and_then(Value::as_array) {
+                if let Some(topics) = message.array("topics") {
                     let topics = topics
                         .iter()
                         .filter_map(|one| one.as_str().map(str::to_owned))

@@ -24,6 +24,7 @@
 //! Cloud edits first check R2 for the exact picture. Stream a hit through the shared block cache and fill its
 //! local copy after the preview rests. A miss waits for playback to stop before taking an export slot.
 
+use crate::fields::Fields as _;
 pub(crate) mod cut;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1412,15 +1413,15 @@ pub fn attach(app: &Arc<App>) {
             let Ok(value) = serde_json::from_str::<Value>(&event.text) else {
                 continue;
             };
-            match value.get("type").and_then(Value::as_str) {
+            match value.string("type") {
                 Some("export") => {
-                    let state = value.get("state").and_then(Value::as_str).unwrap_or("");
+                    let state = value.text("state");
                     if state != "running" && state != "queued" {
                         let _ = tokio::task::spawn_blocking(move || next(&app)).await;
                     }
                 }
-                Some("agent") if value.get("event").and_then(Value::as_str) == Some("status") => {
-                    let Some(project) = value.get("project").and_then(Value::as_str) else {
+                Some("agent") if value.string("event") == Some("status") => {
+                    let Some(project) = value.string("project") else {
                         continue;
                     };
                     // A sub-agent's turns (`<project>~review`) are the project's.

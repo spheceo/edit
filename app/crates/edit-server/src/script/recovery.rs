@@ -9,6 +9,7 @@ use super::{
     scripting::{self, Message, Revision},
     store, style_learn, work,
 };
+use crate::fields::Fields as _;
 use crate::{files::now_ms, App};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -390,8 +391,7 @@ pub(super) fn legacy(app: &Arc<App>, listed: crate::jobs::Job) -> Result<(), Str
                 || (status.get("running") != Some(&Value::Bool(true))
                     && store::text(&status, "error") != super::jobs::INTERRUPTED)
                 || status
-                    .get("startedAt")
-                    .and_then(Value::as_u64)
+                    .unsigned("startedAt")
                     .is_none_or(|at| at > listed.started_ms)
             {
                 return Err(CHANGED.into());
@@ -401,8 +401,7 @@ pub(super) fn legacy(app: &Arc<App>, listed: crate::jobs::Job) -> Result<(), Str
         Err(_) => return Err(CHANGED.into()),
     }
     if script
-        .get("updatedAt")
-        .and_then(Value::as_u64)
+        .unsigned("updatedAt")
         .is_some_and(|time| time > listed.updated_ms.max(listed.started_ms))
     {
         app.script.jobs.hold_legacy(&data, &listed, CHANGED);
@@ -439,7 +438,7 @@ pub(super) fn legacy(app: &Arc<App>, listed: crate::jobs::Job) -> Result<(), Str
 
 fn from_bun(work: &Value, kept: &Value, script: &Value) -> Result<Task, String> {
     let kind = store::text(work, "kind");
-    let build = work.get("build").and_then(Value::as_bool).unwrap_or(false);
+    let build = work.boolean("build").unwrap_or(false);
     let mut asked = Message::new(store::text(
         work,
         if kind == "build" { "note" } else { "request" },
@@ -450,19 +449,12 @@ fn from_bun(work: &Value, kept: &Value, script: &Value) -> Result<Task, String> 
             .unwrap_or(Ok(vec![]))
     };
     asked.files = files("files")?;
-    asked.kind = work
-        .get("format")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    asked.review = work.get("review").and_then(Value::as_bool).unwrap_or(true);
+    asked.kind = work.owned_string("format");
+    asked.review = work.boolean("review").unwrap_or(true);
     asked.focus = work.get("focus").cloned().unwrap_or_default();
     if let Some(built) = kept.get("built") {
-        let report = built
-            .get("report")
-            .and_then(Value::as_str)
-            .ok_or(CHANGED)?
-            .to_owned();
-        let cost = built.get("cost").and_then(Value::as_f64).ok_or(CHANGED)?;
+        let report = built.string("report").ok_or(CHANGED)?.to_owned();
+        let cost = built.number("cost").ok_or(CHANGED)?;
         return Ok(Task::Fresh { report, cost });
     }
     if matches!(kind, "revise" | "link" | "hunt" | "style")

@@ -5,6 +5,7 @@
 //! words it's about when it names them. `outline` is the review page's rail (opening, each case or recording, ending)
 //! and `target_ms` the format's length. Offsets are UTF-16 units, as the review page counts them.
 
+use crate::fields::Fields as _;
 use serde_json::{json, Map, Value};
 
 use super::store;
@@ -15,7 +16,7 @@ pub const WORDS_PER_MINUTE: usize = 150;
 const CONTEXT_WORDS: usize = 25;
 
 fn num(value: &Value, field: &str) -> f64 {
-    value.get(field).and_then(Value::as_f64).unwrap_or(0.0)
+    value.number(field).unwrap_or(0.0)
 }
 
 pub(crate) fn units(text: &str) -> usize {
@@ -211,20 +212,14 @@ pub fn blocks_of(script: &Value) -> Vec<Value> {
             let mut notes = Map::new();
             let mut edit_notes: Vec<String> = Vec::new();
             let mut marks: Vec<Value> = Vec::new();
-            for note in clip
-                .get("notes")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default()
+            for note in clip.items("notes")
             {
                 let on = note.get("anchor").and_then(|anchor| {
                     note_anchor(
                         script,
                         clip,
                         store::text(anchor, "quote"),
-                        anchor
-                            .get("start")
-                            .and_then(Value::as_u64)
+                        anchor.unsigned("start")
                             .map(|at| at as usize),
                     )
                 });

@@ -10,6 +10,7 @@
 //! A recording that arrives too late is left out with a note. The missing job
 //! belongs only to the computer that imported it and survives restarts.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -30,11 +31,7 @@ pub fn key_of(id: &str) -> String {
 }
 
 fn listed(script: &Value) -> Vec<Value> {
-    script
-        .get("missing")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+    script.items("missing").to_vec()
 }
 
 fn kind_of(one: &Value) -> Kind {
@@ -42,11 +39,11 @@ fn kind_of(one: &Value) -> Kind {
 }
 
 fn tries(one: &Value) -> u64 {
-    one.get("tries").and_then(Value::as_u64).unwrap_or(0)
+    one.unsigned("tries").unwrap_or(0)
 }
 
 fn next_at(one: &Value) -> u64 {
-    one.get("nextAt").and_then(Value::as_u64).unwrap_or(0)
+    one.unsigned("nextAt").unwrap_or(0)
 }
 
 /// When a recording that failed on `error`, tried `tries` times, is tried next.
@@ -107,11 +104,7 @@ pub fn damaged_note(name: &str, case: &str) -> String {
 /// Adds a line to the script's notes, once.
 pub fn add_note(script: &mut Value, said: &str) {
     let fields = store::object(script);
-    let mut notes: Vec<Value> = fields
-        .get("notes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut notes: Vec<Value> = fields.items("notes").to_vec();
     if !notes.iter().any(|one| one == said) {
         notes.push(json!(said));
     }
@@ -127,10 +120,8 @@ pub fn for_writer(script: &Value) -> String {
         .collect();
     let noted = |head: &str, tail: &str| -> Vec<String> {
         script
-            .get("notes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("notes")
+            .iter()
             .filter_map(|one| one.as_str()?.strip_prefix(head))
             .map(|one| one.strip_suffix(tail).unwrap_or(one).to_owned())
             .collect()

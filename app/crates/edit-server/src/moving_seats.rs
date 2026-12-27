@@ -9,6 +9,7 @@
 //!
 //! Kept as `moving-seats-v1-<hash>.json` in the media's cache folder, one per set of stretches and people.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
@@ -81,7 +82,7 @@ impl MovingSeats {
     }
 
     fn parse(value: Value) -> Option<Self> {
-        let key = value.get("key")?.as_str()?.to_owned();
+        let key = value.string("key")?.to_owned();
         let tracks: BTreeMap<String, Vec<(i64, Face)>> =
             serde_json::from_value(value.get("tracks")?.clone()).ok()?;
         Some(Self {
@@ -292,13 +293,12 @@ async fn look(
     .with_images(images);
     let answer = ask_claude::ask_json(app, question).await?;
     let stills = answer
-        .get("stills")
-        .and_then(Value::as_array)
+        .array("stills")
         .ok_or("Claude's answer has no stills")?;
     Ok(stills
         .iter()
         .filter_map(|entry| {
-            let at = *times.get(usize::try_from(entry.get("still")?.as_u64()?).ok()?)?;
+            let at = *times.get(usize::try_from(entry.unsigned("still")?).ok()?)?;
             let seen = seats::boxes(entry).into_iter();
             Some(
                 seen.filter(|(name, _)| people.contains(name))

@@ -8,6 +8,7 @@
 //! tests); `run` is the `edit-server serve` command: its own runtime, until
 //! it's told to stop.
 
+use crate::fields::Fields as _;
 pub mod accounts;
 pub mod addons;
 pub mod agent;
@@ -76,6 +77,7 @@ pub mod faces;
 pub mod failure;
 pub mod feedback;
 pub mod file_pins;
+mod fields;
 pub mod files;
 pub mod folder_access;
 pub mod folders;
@@ -488,7 +490,7 @@ impl Server {
         // watchers would otherwise start the next import during shutdown.
         let imports = self.app.script.progress();
         for import in imports.iter().rev() {
-            if let Some(id) = import.get("id").and_then(serde_json::Value::as_str) {
+            if let Some(id) = import.string("id") {
                 self.app.script.imports_stop(id);
             }
         }

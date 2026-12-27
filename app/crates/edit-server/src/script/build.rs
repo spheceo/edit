@@ -17,6 +17,7 @@
 //!   carries on from there; it goes once the build ends well.
 //! - The case's names keep narration to one spelling of each person (`names::one_spelling`).
 
+use crate::fields::Fields as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -186,11 +187,7 @@ struct Draft {
 }
 
 fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    value.items(field)
 }
 
 fn word_count(text: &str) -> usize {
@@ -410,7 +407,7 @@ impl Draft {
             );
         }
         let words = &self.shared.words;
-        let at = |name: &str| plan::word_at(words.len(), item.get(name).and_then(Value::as_str));
+        let at = |name: &str| plan::word_at(words.len(), item.string(name));
         let range = at("firstWordId")
             .zip(at("lastWordId"))
             .and_then(|(first, last)| Some((first, last, words.get(first..=last)?)));
@@ -1073,14 +1070,13 @@ struct Progress {
 
 fn progress_in(path: &Path, key: &str) -> Option<Progress> {
     let kept: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let at = kept.get("at").and_then(Value::as_u64)?;
+    let at = kept.unsigned("at")?;
     if store::text(&kept, "key") != key || now_ms().saturating_sub(at) >= PROGRESS_MS {
         return None;
     }
     let outline = kept.get("outline")?;
     let sections: Vec<Section> = outline
-        .get("sections")?
-        .as_array()?
+        .array("sections")?
         .iter()
         .map(|one| Section {
             title: store::text(one, "title").to_owned(),
@@ -1088,10 +1084,10 @@ fn progress_in(path: &Path, key: &str) -> Option<Progress> {
             seconds: num(one, "footageSeconds") as u64,
         })
         .collect();
-    let written = kept.get("sections").and_then(Value::as_array).map(|all| {
+    let written = kept.array("sections").map(|all| {
         all.iter()
             .map(|one| {
-                let note = one.get("note").and_then(Value::as_str).map(str::to_owned);
+                let note = one.owned_string("note");
                 (list(one, "items").to_vec(), note)
             })
             .collect::<Vec<_>>()
@@ -1101,10 +1097,7 @@ fn progress_in(path: &Path, key: &str) -> Option<Progress> {
         sections: written.filter(|all| all.len() == sections.len()),
         outline: Outline {
             sections,
-            opening: outline
-                .get("opening")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            opening: outline.owned_string("opening"),
             report: store::text(outline, "report").to_owned(),
         },
     })

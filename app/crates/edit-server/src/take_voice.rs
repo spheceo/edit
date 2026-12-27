@@ -12,6 +12,7 @@
 //! recording of the team's (not one of Edit's takes) is a "recording". The takes' voices aren't written back into a
 //! script's cut-ins here: the media keeps the record.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
@@ -70,16 +71,12 @@ pub fn record_of(take: &Take, name: Option<&str>) -> SpokenBy {
 pub fn channel_voice(app: &App, project: &Project) -> Option<(String, String)> {
     let channel = app.channels.channel_of(project.channel.as_deref())?;
     let narration = channel.get("narration")?;
-    if narration.get("kind").and_then(Value::as_str) != Some("voice") {
+    if narration.string("kind") != Some("voice") {
         return None;
     }
     Some((
-        narration.get("id").and_then(Value::as_str)?.to_owned(),
-        narration
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        narration.string("id")?.to_owned(),
+        narration.text("name").to_owned(),
     ))
 }
 

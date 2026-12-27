@@ -5,6 +5,7 @@
 //! the script's `research.json` (the producer's own notes stay first), and shown with the case folder's documents
 //! (`documents.json`) ahead of what the web gave.
 
+use crate::fields::Fields as _;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -53,7 +54,7 @@ pub fn with_documents(dir: &Path, mut research: Value) -> Value {
     let documents: Vec<Value> = std::fs::read_to_string(dir.join("documents.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|found| found.get("read").and_then(Value::as_array).cloned())
+        .and_then(|found| found.array("read").cloned())
         .unwrap_or_default();
     if documents.is_empty() {
         return research;
@@ -62,22 +63,16 @@ pub fn with_documents(dir: &Path, mut research: Value) -> Value {
         .iter()
         .map(|one| {
             json!({
-                "title": one.get("title").cloned().unwrap_or(Value::Null),
+                "title": one.value_or_null("title"),
                 "outlet": if one.get("incidentReport") == Some(&json!(true)) { "Incident report (PDF in the case folder)" } else { "Case file (PDF in the case folder)" },
                 "published": null,
-                "url": one.get("url").cloned().unwrap_or(Value::Null),
-                "summary": one.get("summary").cloned().unwrap_or(Value::Null),
+                "url": one.value_or_null("url"),
+                "summary": one.value_or_null("summary"),
                 "facts": one.get("facts").cloned().unwrap_or_else(|| json!([])),
             })
         })
         .collect();
-    articles.extend(
-        research
-            .get("articles")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-    );
+    articles.extend(research.items("articles").to_vec());
     store::object(&mut research).insert("articles".to_owned(), json!(articles));
     research
 }
@@ -97,15 +92,15 @@ pub fn shown(dir: &Path) -> Value {
 
 /// A stretch of the transcript as plain lines (who, then what).
 fn excerpt(script: &Value, from: f64, to: f64, chars: usize) -> String {
-    let speakers = script.get("speakers").cloned().unwrap_or(Value::Null);
+    let speakers = script.value_or_null("speakers");
     let mut text = String::new();
     let mut speaker: Option<Value> = None;
     for word in store::words(script) {
-        let at = word.get("startMs").and_then(Value::as_f64).unwrap_or(0.0);
+        let at = word.number("startMs").unwrap_or(0.0);
         if at < from || at >= to {
             continue;
         }
-        let who = word.get("speaker").cloned().unwrap_or(Value::Null);
+        let who = word.value_or_null("speaker");
         if speaker.as_ref() != Some(&who) {
             let named = who
                 .as_str()
@@ -156,10 +151,7 @@ async fn find_case(
     )
     .await?;
     let queries: Vec<String> = asked
-        .get("queries")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .items("queries")
         .iter()
         .filter_map(Value::as_str)
         .map(str::trim)
@@ -222,12 +214,7 @@ async fn find_case(
     )
     .await?;
     let mut articles: Vec<Value> = Vec::new();
-    for item in chosen
-        .get("articles")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
+    for item in chosen.items("articles") {
         let Some(page) = pages
             .iter()
             .find(|page| page.url == store::text(item, "url"))
@@ -235,10 +222,7 @@ async fn find_case(
             continue;
         };
         let facts: Vec<String> = item
-            .get("facts")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+            .items("facts")
             .iter()
             .filter_map(Value::as_str)
             .map(|fact| fact.chars().take(300).collect())
@@ -272,8 +256,7 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
         .collect();
     if script.get("compilation") != Some(&json!(true)) || cases.len() < 2 {
         let named = script
-            .get("suspects")
-            .and_then(Value::as_array)
+            .array("suspects")
             .map(|all| {
                 all.iter()
                     .filter_map(Value::as_str)
@@ -291,11 +274,7 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
         )
         .await?;
         let mut research = json!({"articles": articles, "queries": queries, "at": now_ms()});
-        if research
-            .get("articles")
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-        {
+        if research.array("articles").is_some_and(Vec::is_empty) {
             store::object(&mut research).insert(
                 "problem".to_owned(),
                 json!("Reports were found, but none matched this case."),
@@ -307,12 +286,8 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
     let mut queries: Vec<String> = Vec::new();
     let mut problem: Option<String> = None;
     for (index, part) in cases {
-        let from = part.get("startMs").and_then(Value::as_f64).unwrap_or(0.0);
-        let to = from
-            + part
-                .get("durationMs")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+        let from = part.number("startMs").unwrap_or(0.0);
+        let to = from + part.number("durationMs").unwrap_or(0.0);
         let named = format!(
             "{} (Video {} of the compilation \"{title}\")",
             store::text(part, "title"),
@@ -348,11 +323,7 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
         );
     }
     let mut research = json!({"articles": articles, "queries": queries, "at": now_ms()});
-    if research
-        .get("articles")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty)
-    {
+    if research.array("articles").is_some_and(Vec::is_empty) {
         store::object(&mut research).insert(
             "problem".to_owned(),
             json!("Reports were found, but none matched these cases."),
@@ -390,11 +361,7 @@ pub fn kept_for_build(dir: &Path) -> Option<Value> {
 }
 
 fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    value.items(field)
 }
 
 fn add(research: &mut Value, articles: Vec<Value>) {
@@ -553,7 +520,7 @@ pub async fn again(app: &App, data: &Path, id: &str) -> Result<Value, String> {
         |problem| json!({"articles": [], "queries": [], "at": now_ms(), "problem": problem}),
     );
     let given: Vec<Value> = load(&dir)
-        .and_then(|kept| kept.get("articles").and_then(Value::as_array).cloned())
+        .and_then(|kept| kept.array("articles").cloned())
         .unwrap_or_default()
         .into_iter()
         .filter(|article| store::text(article, "outlet") == BRIEF)
@@ -562,13 +529,7 @@ pub async fn again(app: &App, data: &Path, id: &str) -> Result<Value, String> {
         let fields = store::object(&mut research);
         fields.remove("problem");
         let mut articles = given;
-        articles.extend(
-            fields
-                .get("articles")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        );
+        articles.extend(fields.items("articles").to_vec());
         fields.insert("articles".to_owned(), json!(articles));
     }
     keep(&dir, &research);

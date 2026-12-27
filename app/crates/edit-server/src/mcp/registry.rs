@@ -3,6 +3,7 @@
 //! other one carries `_meta["anthropic/alwaysLoad"]: false` so Claude Code defers its schema behind ToolSearch), the
 //! handler each tool name runs (`crate::mcp::tools`).
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -136,11 +137,11 @@ impl ToolCall {
     }
 
     pub fn string(&self, name: &str) -> Option<&str> {
-        self.args.get(name).and_then(Value::as_str)
+        self.args.string(name)
     }
 
     pub fn number(&self, name: &str) -> Option<f64> {
-        self.args.get(name).and_then(Value::as_f64)
+        self.args.number(name)
     }
 
     /// A whole number (`Number.isInteger`): 3 and 3.0 alike.
@@ -149,7 +150,7 @@ impl ToolCall {
     }
 
     pub fn flag(&self, name: &str) -> Option<bool> {
-        self.args.get(name).and_then(Value::as_bool)
+        self.args.boolean(name)
     }
 }
 
@@ -231,12 +232,12 @@ pub fn declared() -> &'static [Value] {
 pub fn is_declared(name: &str) -> bool {
     declared()
         .iter()
-        .any(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+        .any(|tool| tool.string("name") == Some(name))
 }
 
 /// The declaration with its metadata: every tool but the core ones deferred, and the ones that only look marked so.
 fn with_meta(tool: &Value) -> Value {
-    let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = tool.text("name");
     let (core, looks) = (CORE_TOOLS.contains(&name), LOOK_TOOLS.contains(&name));
     let mut tool = tool.clone();
     if let Some(fields) = tool.as_object_mut() {
@@ -276,7 +277,7 @@ pub fn handler_for(name: &str) -> Option<Registered> {
 pub fn unregistered() -> Vec<String> {
     declared()
         .iter()
-        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+        .filter_map(|tool| tool.string("name"))
         .filter(|name| handler_for(name).is_none())
         .map(str::to_owned)
         .collect()

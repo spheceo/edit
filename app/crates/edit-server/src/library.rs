@@ -10,6 +10,7 @@
 //!
 //! The development home can also use its own Google sign-in (google.rs).
 
+use crate::fields::Fields as _;
 pub use crate::http::uri::query_value as encode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -159,10 +160,10 @@ async fn children(app: &App, folder: &str) -> Result<Vec<Value>, String> {
         }
         let value: Value =
             serde_json::from_str(&text(app, &url).await?).map_err(|error| error.to_string())?;
-        if let Some(listed) = value.get("files").and_then(Value::as_array) {
+        if let Some(listed) = value.array("files") {
             files.extend(listed.iter().cloned());
         }
-        match value.get("nextPageToken").and_then(Value::as_str) {
+        match value.string("nextPageToken") {
             Some(next) => next.clone_into(&mut page),
             None => return Ok(files),
         }
@@ -182,13 +183,7 @@ async fn read(app: &App) -> Result<Listing, String> {
         let mut next = Vec::new();
         for ((_, path), result) in level.iter().zip(read) {
             for entry in result? {
-                let field = |name: &str| {
-                    entry
-                        .get(name)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned()
-                };
+                let field = |name: &str| entry.text(name).to_owned();
                 let (id, name, mime) = (field("id"), field("name"), field("mimeType"));
                 if mime == FOLDER {
                     let mut deeper = path.clone();

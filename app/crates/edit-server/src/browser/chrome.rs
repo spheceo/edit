@@ -12,6 +12,7 @@
 //! with a time limit, so whoever drives a page does it from the blocking pool, never the async workers. A render's
 //! frames are shot and written by that same thread (`capture`), so no relay process is needed as Bun's was.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -166,17 +167,13 @@ async fn fetch_newest_shell(browsers: &Browsers, root: &Path) -> Result<(), Stri
         .pointer("/channels/Stable")
         .cloned()
         .unwrap_or(Value::Null);
-    let version = stable
-        .get("version")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let version = stable.text("version").to_owned();
     let url = stable
         .pointer("/downloads/chrome-headless-shell")
         .and_then(Value::as_array)
         .and_then(|all| {
             all.iter()
-                .find(|one| one.get("platform").and_then(Value::as_str) == Some(shell_platform()))
+                .find(|one| one.string("platform") == Some(shell_platform()))
         })
         .and_then(|one| one.get("url"))
         .and_then(Value::as_str)
@@ -765,16 +762,14 @@ impl ChromePage {
                     let Ok(parsed) = serde_json::from_slice::<Value>(&message) else {
                         continue;
                     };
-                    match parsed.get("id").and_then(Value::as_u64) {
+                    match parsed.unsigned("id") {
                         Some(id) => {
                             if let Some(asker) = pending.lock().remove(&id) {
                                 let _ = asker.send(parsed);
                             }
                         }
                         None => {
-                            if parsed.get("method").and_then(Value::as_str)
-                                == Some("Page.loadEventFired")
-                            {
+                            if parsed.string("method") == Some("Page.loadEventFired") {
                                 loads.landed();
                             }
                         }
@@ -828,8 +823,7 @@ impl ChromePage {
         };
         if let Some(error) = answer.get("error") {
             return Err(error
-                .get("message")
-                .and_then(Value::as_str)
+                .string("message")
                 .unwrap_or("Chrome refused")
                 .to_owned());
         }
@@ -844,12 +838,8 @@ impl ChromePage {
                 .send("Target.getTargets", json!({}), None, FIRST_ANSWER)
                 .map_err(|error| format!("{}: Chrome didn't start ({error}).", self.what))?;
             let target = listed
-                .get("targetInfos")
-                .and_then(Value::as_array)
-                .and_then(|all| {
-                    all.iter()
-                        .find(|one| one.get("type").and_then(Value::as_str) == Some("page"))
-                })
+                .array("targetInfos")
+                .and_then(|all| all.iter().find(|one| one.string("type") == Some("page")))
                 .and_then(|one| one.get("targetId"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
@@ -862,11 +852,7 @@ impl ChromePage {
                         FIRST_ANSWER,
                     )
                     .map_err(|error| format!("{}: Chrome didn't start ({error}).", self.what))?;
-                let session = attached
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                let session = attached.text("sessionId").to_owned();
                 *self.session.lock() = Some(session);
                 return Ok(());
             }
@@ -897,7 +883,7 @@ impl ChromePage {
             let value = thrown
                 .pointer("/exception/value")
                 .filter(|value| !value.is_null());
-            let text = thrown.get("text").and_then(Value::as_str);
+            let text = thrown.string("text");
             return Err(described
                 .map(str::to_owned)
                 .or_else(|| value.map(Value::to_string))

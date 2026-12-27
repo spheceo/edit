@@ -15,6 +15,7 @@
 //! The ledger (`<home>/script/cloud/ledger.json`): `{scripts: {id: {rev, body (sha256), files: {name: {key, size,
 //! mtime}}, summary}}, copied?, attempts?: {id: {base, bodyKey, known}}}`, as the Bun server keeps it.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -158,7 +159,7 @@ struct Ledger {
 }
 
 fn num(value: &Value, field: &str) -> f64 {
-    value.get(field).and_then(Value::as_f64).unwrap_or(0.0)
+    value.number(field).unwrap_or(0.0)
 }
 
 fn kept_of(value: &Value) -> Kept {
@@ -178,8 +179,7 @@ fn known_of(value: &Value) -> Known {
         rev: num(value, "rev") as i64,
         body: text(value, "body").to_owned(),
         files: value
-            .get("files")
-            .and_then(Value::as_object)
+            .object("files")
             .map(|files| {
                 files
                     .iter()
@@ -187,7 +187,7 @@ fn known_of(value: &Value) -> Known {
                     .collect()
             })
             .unwrap_or_default(),
-        summary: value.get("summary").and_then(Value::as_u64),
+        summary: value.unsigned("summary"),
     }
 }
 
@@ -210,20 +210,19 @@ fn known_json(known: &Known) -> Value {
 impl Ledger {
     fn from_value(value: &Value) -> Self {
         let scripts = value
-            .get("scripts")
-            .and_then(Value::as_object)
+            .object("scripts")
             .map(|all| {
                 all.iter()
                     .map(|(id, known)| (id.clone(), known_of(known)))
                     .collect()
             })
             .unwrap_or_default();
-        let copied = value.get("copied").and_then(Value::as_object).map(|all| {
+        let copied = value.object("copied").map(|all| {
             all.iter()
                 .map(|(id, rev)| (id.clone(), rev.clone()))
                 .collect()
         });
-        let attempts = value.get("attempts").and_then(Value::as_object).map(|all| {
+        let attempts = value.object("attempts").map(|all| {
             all.iter()
                 .map(|(id, attempt)| {
                     (
@@ -702,7 +701,7 @@ impl Sync {
                                     key: text(&entry, "key").to_owned(),
                                     size: num(&entry, "size") as u64,
                                     mtime: num(&entry, "mtime") as u64,
-                                    done: entry.get("done").and_then(Value::as_bool) == Some(true),
+                                    done: entry.boolean("done") == Some(true),
                                 },
                             )
                         })
@@ -898,10 +897,8 @@ pub async fn convex(app: &App, kind: &str, path: &str, args: Value) -> Result<An
         &json!({"kind": kind, "path": path, "args": args}),
     )
     .await?;
-    match answer.get("status").and_then(Value::as_str) {
-        Some("success") => Ok(Answer::Ok(
-            answer.get("value").cloned().unwrap_or(Value::Null),
-        )),
+    match answer.string("status") {
+        Some("success") => Ok(Answer::Ok(answer.value_or_null("value"))),
         Some("error") => {
             let data = answer
                 .get("errorData")
@@ -911,9 +908,8 @@ pub async fn convex(app: &App, kind: &str, path: &str, args: Value) -> Result<An
             let code = text(&data, "code").to_owned();
             if code.is_empty() {
                 let said = data
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .or_else(|| answer.get("errorMessage").and_then(Value::as_str))
+                    .string("message")
+                    .or_else(|| answer.string("errorMessage"))
                     .unwrap_or("unknown error");
                 let said = said.rsplit("Uncaught ConvexError: ").next().unwrap_or(said);
                 return Err(Problem::new(crate::cloud::readable(said)));
@@ -930,9 +926,7 @@ pub async fn convex(app: &App, kind: &str, path: &str, args: Value) -> Result<An
 pub async fn presign(app: &App, key: &str, method: &str) -> Result<String, Problem> {
     let answer = call(app, "r2/url", &json!({"key": key, "method": method})).await?;
     answer
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+        .owned_string("url")
         .ok_or_else(|| Problem::new("The cloud gave no address for a file."))
 }
 
@@ -961,19 +955,14 @@ pub async fn remove_under(app: &App, prefix: &str, keys: &[String]) -> Result<us
         let answer = call(app, "r2/list", &body)
             .await
             .map_err(|problem| problem.message)?;
-        for object in answer
-            .get("objects")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice)
-        {
+        for object in answer.items("objects") {
             let key = text(object, "key");
             if key.starts_with(prefix) && !found.iter().any(|one| one == key) {
                 found.push(key.to_owned());
             }
         }
         cursor = answer
-            .get("cursor")
-            .and_then(Value::as_str)
+            .string("cursor")
             .filter(|cursor| !cursor.is_empty())
             .map(str::to_owned);
         if cursor.is_none() {
@@ -1160,10 +1149,7 @@ pub async fn get_bytes(app: &App, key: &str) -> Result<Option<Vec<u8>>, Problem>
 /// The size of what's at a key, or `None` when nothing is there.
 pub async fn head(app: &App, key: &str) -> Result<Option<u64>, Problem> {
     let answer = call(app, "r2/head", &json!({"key": key})).await?;
-    Ok(
-        (answer.get("exists").and_then(Value::as_bool) == Some(true))
-            .then(|| answer.get("size").and_then(Value::as_u64).unwrap_or(0)),
-    )
+    Ok((answer.boolean("exists") == Some(true)).then(|| answer.unsigned("size").unwrap_or(0)))
 }
 
 /// Downloads a file beside its place, then moves it in whole: 60 s without a chunk aborts it.
@@ -1498,7 +1484,7 @@ pub async fn sync_round(app: &Arc<App>, pull: bool) -> bool {
             set(&mut status, "lastSync", json!(now_ms()));
         }
         Err(problem) => {
-            if status.get("error").and_then(Value::as_str) != Some(problem.message.as_str()) {
+            if status.string("error") != Some(problem.message.as_str()) {
                 let said = format!(
                     "the cloud: {}: {}",
                     if problem.offline {
@@ -1570,8 +1556,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
             continue;
         };
         let keys: Vec<String> = value
-            .get("keys")
-            .and_then(Value::as_array)
+            .array("keys")
             .map(|keys| {
                 keys.iter()
                     .filter_map(|key| key.as_str().map(str::to_owned))
@@ -1662,7 +1647,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                     "script",
                     &format!(
                         "the cloud: {} didn't come down: {}",
-                        row.get("title").and_then(Value::as_str).unwrap_or(&id),
+                        row.string("title").unwrap_or(&id),
                         problem.message
                     ),
                 );
@@ -1927,7 +1912,7 @@ fn shared_files(dir: &Path) -> HashSet<String> {
         .map(|entries| {
             entries
                 .iter()
-                .filter_map(|entry| entry.get("file").and_then(Value::as_str).map(str::to_owned))
+                .filter_map(|entry| entry.owned_string("file"))
                 .collect()
         })
         .unwrap_or_default()
@@ -2405,9 +2390,9 @@ async fn script_changes(app: &App, since: Option<f64>) -> Result<Option<Value>, 
     let args = since.map_or_else(|| json!({}), |since| json!({"since": since}));
     match convex(app, "query", "scripts:scriptChanges", args).await {
         Ok(Answer::Ok(value)) => Ok(Some(value).filter(|value| {
-            value.get("full").and_then(Value::as_bool).is_some()
-                && value.get("cursor").and_then(Value::as_f64).is_some()
-                && value.get("scripts").and_then(Value::as_array).is_some()
+            value.boolean("full").is_some()
+                && value.number("cursor").is_some()
+                && value.array("scripts").is_some()
         })),
         Ok(Answer::Refused { .. }) => Ok(None),
         Err(problem) if problem.offline || problem.temporary => Err(problem),
@@ -2446,7 +2431,7 @@ pub(crate) async fn cloud_scripts(app: &App, data: &Path) -> Result<Vec<Value>, 
                 (*who == whose && now.saturating_sub(*full_at) < FULL_EVERY_MS).then_some(*cursor)
             });
         if let Some(answer) = script_changes(app, since).await? {
-            let full = answer.get("full").and_then(Value::as_bool) == Some(true);
+            let full = answer.boolean("full") == Some(true);
             let cursor = num(&answer, "cursor");
             let mut listing = sync.listing.lock();
             if since.is_none() || full || listing.kept.is_none() {
@@ -2455,20 +2440,12 @@ pub(crate) async fn cloud_scripts(app: &App, data: &Path) -> Result<Vec<Value>, 
             if let Some((_, rows, kept_cursor, _)) = listing.kept.as_mut() {
                 // Two lists asked at once: an answer older than one already kept changes nothing.
                 if cursor >= *kept_cursor {
-                    for row in answer
-                        .get("scripts")
-                        .and_then(Value::as_array)
-                        .map_or(&[][..], Vec::as_slice)
-                    {
-                        if let Some(id) = row.get("scriptId").and_then(Value::as_str) {
+                    for row in answer.items("scripts") {
+                        if let Some(id) = row.string("scriptId") {
                             rows.insert(id.to_owned(), row.clone());
                         }
                     }
-                    for id in answer
-                        .get("gone")
-                        .and_then(Value::as_array)
-                        .map_or(&[][..], Vec::as_slice)
-                    {
+                    for id in answer.items("gone") {
                         if let Some(id) = id.as_str() {
                             rows.remove(id);
                         }
@@ -2622,9 +2599,7 @@ async fn saved_since(app: &App, id: &str, row: &Value) -> Result<Option<Value>, 
 
 /// The cloud row's files, as this Mac would keep them.
 fn row_files(row: &Value) -> BTreeMap<String, Kept> {
-    row.get("files")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice)
+    row.items("files")
         .iter()
         .filter_map(|file| {
             let (name, key) = (scalar(file.get("name")), scalar(file.get("key")));
@@ -2671,9 +2646,7 @@ fn own_commit(app: &App, data: &Path, id: &str, row: &Value) -> bool {
 
 /// A pulled body with the cloud's `createdBy` in it, when the cloud has one and the body says otherwise.
 pub fn with_creator(body: Vec<u8>, created_by: Option<&Value>) -> Vec<u8> {
-    let Some(created_by) =
-        created_by.filter(|one| one.get("sub").and_then(Value::as_str).is_some())
-    else {
+    let Some(created_by) = created_by.filter(|one| one.string("sub").is_some()) else {
         return body;
     };
     let Some(mut value) = parsed(&body) else {
@@ -2874,12 +2847,7 @@ fn pull_one<'a>(
         let _ = std::fs::create_dir_all(&dir);
         let mut files: BTreeMap<String, Kept> = BTreeMap::new();
         let mut left: Vec<String> = Vec::new();
-        for file in row
-            .get("files")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-        {
+        for file in row.items("files").to_vec() {
             let (name, key, size) = (
                 scalar(file.get("name")),
                 scalar(file.get("key")),
@@ -2973,9 +2941,7 @@ fn pull_one<'a>(
             &format!(
                 "{}: rev {rev} came from {}",
                 named(&id, &title),
-                row.get("updatedBy")
-                    .and_then(Value::as_str)
-                    .unwrap_or("another computer")
+                row.string("updatedBy").unwrap_or("another computer")
             ),
         );
         let summary = if row
@@ -3198,8 +3164,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
         Ok(Answer::Ok(value)) => {
             clear_attempt(sync);
             let stale: Vec<String> = value
-                .get("stale")
-                .and_then(Value::as_array)
+                .array("stale")
                 .map(|keys| {
                     keys.iter()
                         .filter_map(|key| key.as_str().map(str::to_owned))
@@ -3207,7 +3172,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
                 })
                 .unwrap_or_default();
             remove(app, &stale).await;
-            let rev = value.get("rev").and_then(Value::as_i64).unwrap_or(base + 1);
+            let rev = value.signed("rev").unwrap_or(base + 1);
             diag::info(
                 "script",
                 &format!(
@@ -3242,7 +3207,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
             }
             Err(Problem::new(format!(
                 "The cloud refused {title}: {}",
-                said.get("message").and_then(Value::as_str).unwrap_or(&code)
+                said.string("message").unwrap_or(&code)
             )))
         }
         Err(problem) => Err(problem),

@@ -2,6 +2,7 @@
 //! All sizes are relative to the 1080p design; points use centred project pixels.
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 use super::{clip_from, clip_json, int_of};
+use crate::fields::Fields as _;
 use edit_core::{ClipContent, Project, TrackKind};
 use serde_json::{json, Map, Value};
 
@@ -110,10 +111,8 @@ pub(super) fn place(p: &mut Project, op: &str, args: &Args) -> Result<Value, Str
         "red_quote" => {
             let [x, y] = point(args.get("face"), "face")?;
             let mut quotes = args
-                .get("lines")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+                .items("lines")
+                .iter()
                 .filter_map(|v| words(Some(v)))
                 .collect::<Vec<_>>();
             if quotes.is_empty() {
@@ -160,8 +159,7 @@ pub(super) fn place(p: &mut Project, op: &str, args: &Args) -> Result<Value, Str
         }
         "annotate" => {
             let notes = args
-                .get("notes")
-                .and_then(Value::as_array)
+                .array("notes")
                 .filter(|a| (1..=5).contains(&a.len()))
                 .ok_or("annotate needs 1 to 5 notes of {text, at, point}")?;
             if args.get("look") != Some(&Value::Bool(false)) {
@@ -252,8 +250,7 @@ pub(super) fn board(
         .ok_or("evidence_board needs start (frames)")?
         .max(0);
     let items = args
-        .get("items")
-        .and_then(Value::as_array)
+        .array("items")
         .filter(|a| (1..=4).contains(&a.len()))
         .ok_or("evidence_board needs items: 1 to 4 photos")?;
     let mut times: Vec<i64> = Vec::new();

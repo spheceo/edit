@@ -7,6 +7,7 @@
 //! `{words: [{text, start, end}], language?, ms?, seconds?}` on stdout. A helper that says nothing for five minutes,
 //! or runs past twice the audio's length (at least ten minutes), is stopped and Scribe hears the file instead.
 
+use crate::fields::Fields as _;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -233,8 +234,7 @@ fn run(
         )
     })?;
     let words: Vec<Word> = heard
-        .get("words")
-        .and_then(Value::as_array)
+        .array("words")
         .ok_or("edit-speech's answer had no words")?
         .iter()
         .filter_map(|word| {
@@ -246,13 +246,7 @@ fn run(
         .collect();
     let transcript = Transcript {
         model: MODEL.to_owned(),
-        language: Some(
-            heard
-                .get("language")
-                .and_then(Value::as_str)
-                .unwrap_or("en-US")
-                .to_owned(),
-        ),
+        language: Some(heard.string("language").unwrap_or("en-US").to_owned()),
         words,
         ..Transcript::default()
     };
@@ -269,7 +263,7 @@ fn run(
             "{}: {} words in {:.1} s",
             file.display(),
             transcript.words.len(),
-            heard.get("ms").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0
+            heard.number("ms").unwrap_or(0.0) / 1000.0
         ),
     );
     Ok(transcript)

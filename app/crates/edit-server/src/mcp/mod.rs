@@ -13,6 +13,7 @@
 //! Guest-driven turns are limited by review_guard, and the files Edit's agents name by path by path_guard. Footage
 //! looks bring a cloud-only project here through the same read-only fetch as the editor before they start drawing.
 
+use crate::fields::Fields as _;
 pub mod instructions;
 mod look_wait;
 pub(crate) mod path_guard;
@@ -442,7 +443,7 @@ pub async fn dispatch(
 ) -> Option<Value> {
     let fields = message.as_object()?;
     let id = fields.get("id")?.clone();
-    let method = fields.get("method").and_then(Value::as_str).unwrap_or("");
+    let method = fields.text("method");
     let given = fields
         .get("params")
         .filter(|params| params.is_object())
@@ -450,10 +451,7 @@ pub async fn dispatch(
         .unwrap_or_else(|| json!({}));
     let result = match method {
         "initialize" => {
-            let requested = given
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or("2025-06-18");
+            let requested = given.string("protocolVersion").unwrap_or("2025-06-18");
             let version = if PROTOCOLS.contains(&requested) {
                 requested
             } else {
@@ -477,12 +475,12 @@ pub async fn dispatch(
         "tools/list" => json!({ "tools": registry::all_tools() }),
         "prompts/list" => json!({ "prompts": prompts() }),
         "prompts/get" => {
-            let name = given.get("name").and_then(Value::as_str).unwrap_or("");
+            let name = given.text("name");
             if name != "edit_project" {
                 return Some(error(&id, -32602, format!("unknown prompt {name}")));
             }
-            let arguments = given.get("arguments").cloned().unwrap_or(Value::Null);
-            let asked = arguments.get("project_id").and_then(Value::as_str);
+            let arguments = given.value_or_null("arguments");
+            let asked = arguments.string("project_id");
             let brief = async {
                 let named = target_project(scope.as_deref(), asked, "get_project_brief")?;
                 let project = app.store.resolve(named.as_deref())?;
@@ -509,11 +507,7 @@ pub async fn dispatch(
             }
         }
         "tools/call" => {
-            let tool = given
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let tool = given.text("name").to_owned();
             let args = match given.get("arguments") {
                 None | Some(Value::Null) => json!({}),
                 Some(args) => args.clone(),
@@ -648,10 +642,7 @@ pub async fn call(
         }
     }
     let registered = registry::handler_for(name);
-    let asked = args
-        .get("project_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let asked = args.owned_string("project_id");
     if let Some(registered) = registered.filter(|one| one.no_project) {
         let call = ToolCall {
             app: Arc::clone(app),

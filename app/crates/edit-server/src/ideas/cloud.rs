@@ -3,6 +3,7 @@
 //! computer and pushed behind (team_docs.rs): a change commits naming the rev it began from, and overtaken by another
 //! Mac's it's made again on top, so neither is lost.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,14 +38,14 @@ pub async fn convex_for(
             Duration::from_secs(60),
         )
         .await?;
-    if answer.get("status").and_then(Value::as_str) == Some("success") {
-        return Ok(answer.get("value").cloned().unwrap_or(Value::Null));
+    if answer.string("status") == Some("success") {
+        return Ok(answer.value_or_null("value"));
     }
     let data = answer.get("errorData").filter(|data| data.is_object());
     let said = data
         .and_then(|data| data.get("message"))
         .and_then(Value::as_str)
-        .or_else(|| answer.get("errorMessage").and_then(Value::as_str))
+        .or_else(|| answer.string("errorMessage"))
         .unwrap_or("the cloud refused")
         .to_owned();
     Err(
@@ -74,7 +75,7 @@ impl Spec for IdeasSpec {
         if found.is_null() {
             return Ok(None);
         }
-        let body = found.get("body").cloned().unwrap_or(Value::Null);
+        let body = found.value_or_null("body");
         let idea: Idea = serde_json::from_value(body)
             .map_err(|error| Failure::Said(format!("the cloud's idea {id}: {error}")))?;
         Ok(Some(crate::team_docs::Fetched::new(idea, &found)))

@@ -9,6 +9,7 @@
 //!
 //! The footage watcher is reported while it holds this project’s watch lock.
 
+use crate::fields::Fields as _;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -137,8 +138,7 @@ fn cleaning(app: &App, project: &str) -> Option<(String, Option<u64>)> {
     let now = chunk_progress(&row, crate::files::now_ms());
     let share = row
         .args
-        .get("percent")
-        .and_then(Value::as_f64)
+        .number("percent")
         .map(|percent| percent / 100.0)
         .or_else(|| now.as_ref().map(|now| now.fraction));
     let eta = now.as_ref().and_then(|now| now.eta_s);
@@ -232,19 +232,15 @@ fn cleaned(app: &App, project: &str) -> Option<String> {
 fn rendering(app: &App, project: &str) -> Option<String> {
     let names: Vec<String> = crate::effects::render::under_way(app)
         .into_iter()
-        .filter(|one| one.get("project").and_then(Value::as_str) == Some(project))
+        .filter(|one| one.string("project") == Some(project))
         .map(|one| {
-            let name = one
-                .get("effect")
-                .and_then(Value::as_str)
-                .unwrap_or("an effect")
-                .to_owned();
-            let drawn = one.get("drawn").and_then(Value::as_u64).unwrap_or(0);
-            let left = one.get("eta_s").and_then(Value::as_u64);
+            let name = one.string("effect").unwrap_or("an effect").to_owned();
+            let drawn = one.unsigned("drawn").unwrap_or(0);
+            let left = one.unsigned("eta_s");
             let left = left.map_or_else(String::new, |s| {
                 format!(", {} left", crate::waits::about(s.saturating_mul(1000)))
             });
-            match one.get("frames").and_then(Value::as_u64) {
+            match one.unsigned("frames") {
                 Some(frames) if frames > 0 => format!("{name} ({drawn}/{frames} frames{left})"),
                 _ => name,
             }
@@ -373,8 +369,7 @@ pub async fn wait(call: ToolCall) -> Answer {
     live(&call.app, &call.project)?;
     let named: Vec<String> = call
         .args
-        .get("for")
-        .and_then(Value::as_array)
+        .array("for")
         .map(|kinds| {
             kinds
                 .iter()

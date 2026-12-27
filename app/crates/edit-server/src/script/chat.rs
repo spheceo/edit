@@ -3,6 +3,7 @@
 //! with the script and goes back to Claude as context on the next request. A turn's live work (the tools Claude ran,
 //! how long it worked) is added by the job that writes it (Slice 7b).
 
+use crate::fields::Fields as _;
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
@@ -21,13 +22,11 @@ pub const REVIEW_FIX: &str = "Apply the review's feedback.";
 
 /// Whether an answer's tools read the review's notes (what it says may be the reviewers' words).
 pub fn pulled_feedback(turn: &Value) -> bool {
-    turn.get("trace")
-        .and_then(Value::as_array)
-        .into_iter()
+    turn.items("trace")
+        .iter()
+        .filter_map(|group| group.array("calls"))
         .flatten()
-        .filter_map(|group| group.get("calls").and_then(Value::as_array))
-        .flatten()
-        .any(|call| call.get("tool").and_then(Value::as_str) == Some("pull_feedback"))
+        .any(|call| call.string("tool") == Some("pull_feedback"))
 }
 
 pub fn read(dir: &Path) -> Vec<Value> {
@@ -92,11 +91,11 @@ pub fn add(dir: &Path, turn: Value) {
 }
 
 fn role_of(turn: &Value) -> &str {
-    turn.get("role").and_then(Value::as_str).unwrap_or("")
+    turn.text("role")
 }
 
 fn failed(turn: &Value) -> bool {
-    turn.get("failed").and_then(Value::as_bool) == Some(true)
+    turn.boolean("failed") == Some(true)
 }
 
 /// The producer's request, said once: a job carried on after a restart (`resumed`) said it already when it was cut
@@ -122,7 +121,7 @@ pub fn ask_reset(dir: &Path, text: &str, cost_usd: Option<f64>) -> std::io::Resu
     let mut turns: Vec<Value> = read(dir)
         .into_iter()
         .map(|mut turn| {
-            if turn.get("reset").and_then(Value::as_str) == Some("pending") {
+            if turn.string("reset") == Some("pending") {
                 if let Some(fields) = turn.as_object_mut() {
                     fields.insert("reset".to_owned(), json!("declined"));
                 }
@@ -144,7 +143,7 @@ pub fn settle_reset(dir: &Path, accepted: bool) -> Result<(), String> {
     let Some(turn) = turns
         .iter_mut()
         .rev()
-        .find(|turn| turn.get("reset").and_then(Value::as_str) == Some("pending"))
+        .find(|turn| turn.string("reset") == Some("pending"))
     else {
         return Err("Claude hasn't asked to start over.".to_owned());
     };
@@ -177,7 +176,7 @@ pub fn recent(dir: &Path) -> String {
                 } else {
                     "Editor"
                 },
-                turn.get("text").and_then(Value::as_str).unwrap_or("")
+                turn.text("text")
             )
         })
         .collect::<Vec<_>>()

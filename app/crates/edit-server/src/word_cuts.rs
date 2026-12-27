@@ -8,6 +8,7 @@
 //! timeline moves on; given clips and `seconds`, it lengthens those anyway. Only transcripts already made are read:
 //! nothing is transcribed here.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -588,7 +589,7 @@ pub async fn extend_clip(call: ToolCall) -> Answer {
     let app: &Arc<App> = &call.app;
     let found = crate::mcp::tools::common::live(app, &call.project)?;
     let fps = found.project.fps();
-    let given: Option<Vec<String>> = match call.args.get("clips").and_then(Value::as_array) {
+    let given: Option<Vec<String>> = match call.args.array("clips") {
         Some(list) => Some(
             list.iter()
                 .filter_map(Value::as_str)
@@ -754,9 +755,7 @@ pub async fn extend_clip(call: ToolCall) -> Answer {
         Ok(done)
     })?;
     let number = |one: &Map<String, Value>, key: &str| {
-        one.get(key)
-            .and_then(Value::as_str)
-            .and_then(|said| said.parse::<f64>().ok())
+        one.string(key).and_then(|said| said.parse::<f64>().ok())
     };
     let made: Vec<(f64, f64)> = report
         .iter()

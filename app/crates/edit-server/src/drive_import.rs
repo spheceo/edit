@@ -11,6 +11,7 @@
 //!
 //! Dec 18. The port lost public Drive downloads when the signed-in API could not see a shared file.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -208,14 +209,8 @@ async fn folder_entries(app: &App, folder: &str, want: Want) -> Result<Vec<Value
             return Err(drive_error(code, &text));
         }
         let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        files.extend(
-            value
-                .get("files")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        );
-        match value.get("nextPageToken").and_then(Value::as_str) {
+        files.extend(value.items("files").to_vec());
+        match value.string("nextPageToken") {
             Some(next) => page = next.to_owned(),
             None => break,
         }
@@ -885,22 +880,12 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
         app,
         "footage",
         |app, job| async move {
-            let Some(url) = job
-                .args
-                .get("url")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-            else {
+            let Some(url) = job.args.owned_string("url") else {
                 return Err(Resume::Gone("no link kept".to_owned()));
             };
             job.project_in(&app)?;
             let place = job.args.get("place") != Some(&Value::Bool(false));
-            let origin = job
-                .args
-                .get("origin")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let origin = job.args.text("origin").to_owned();
             let (app, project, key) = (Arc::clone(&app), job.project.clone(), job.key.clone());
             tokio::spawn(async move {
                 if let Err(error) = run(&app, &key, &project, &url, place, &origin, true).await {

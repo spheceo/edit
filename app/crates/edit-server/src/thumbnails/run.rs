@@ -8,6 +8,7 @@
 //! ending is in jobs.json until the cloud has it. Before Edit stops, each turn stops without an ending, its job left
 //! as it was, so the next start carries it on as the same turn (`resume_run`).
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -732,7 +733,7 @@ async fn sources_of(app: &Arc<App>, thumb: &Thumbnail) -> HashSet<String> {
         .chain(
             library
                 .iter()
-                .filter_map(|one| one.get("id").and_then(Value::as_str))
+                .filter_map(|one| one.string("id"))
                 .map(asset_ref),
         )
         .chain(
@@ -740,7 +741,7 @@ async fn sources_of(app: &Arc<App>, thumb: &Thumbnail) -> HashSet<String> {
                 .design
                 .layers
                 .iter()
-                .filter_map(|layer| layer.get("source").and_then(Value::as_str))
+                .filter_map(|layer| layer.string("source"))
                 .filter(|source| asset_of(source).is_some())
                 .map(str::to_owned),
         )
@@ -862,7 +863,7 @@ async fn marked(app: &Arc<App>, working: &Working, thumb: &Thumbnail) -> Result<
 }
 
 fn text_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str)
+    args.string(key)
 }
 
 fn shown(value: Option<&Value>) -> String {
@@ -941,7 +942,7 @@ async fn call(
             let Some(model) = text_arg(args, "model") else {
                 return Err("model is an OpenArt model id.".to_owned());
             };
-            let edits = args.get("edits").and_then(Value::as_bool) == Some(true);
+            let edits = args.boolean("edits") == Some(true);
             let (aspects, options, most) =
                 openart::form_of(app, model, edits, Some(&working.stop)).await?;
             let mut lines = vec![
@@ -1130,8 +1131,7 @@ async fn call(
         "undo" | "redo" => {
             let back = name == "undo";
             let times = args
-                .get("steps")
-                .and_then(Value::as_f64)
+                .number("steps")
                 .filter(|steps| steps.fract() == 0.0)
                 .map_or(1, |steps| steps.clamp(1.0, 10.0) as usize);
             let made = slot::<(Vec<String>, Design)>();
@@ -1175,8 +1175,8 @@ async fn call(
         }
         "look" => {
             let thumb = get(app, &working.id).await?;
-            let grid = args.get("grid").and_then(Value::as_bool) == Some(true);
-            let pins = args.get("comments").and_then(Value::as_bool) == Some(true);
+            let grid = args.boolean("grid") == Some(true);
+            let pins = args.boolean("comments") == Some(true);
             if let Some(wanted) = text_arg(args, "version").filter(|one| !one.trim().is_empty()) {
                 let Some(version) = thumb.version_named(wanted) else {
                     return Err(format!(
@@ -1240,8 +1240,7 @@ async fn call(
         "compare" => {
             let thumb = get(app, &working.id).await?;
             let asked: Vec<String> = args
-                .get("pictures")
-                .and_then(Value::as_array)
+                .array("pictures")
                 .map(|list| {
                     list.iter()
                         .filter_map(Value::as_str)
@@ -1480,29 +1479,27 @@ async fn call(
         "cut_out" => cut_out(app, working, args).await,
         "flatten" => {
             let thumb = get(app, &working.id).await?;
-            let wanted: Option<Vec<String>> =
-                args.get("layers").and_then(Value::as_array).map(|list| {
-                    list.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                });
-            let include_all = args.get("include_all").and_then(Value::as_bool) == Some(true);
+            let wanted: Option<Vec<String>> = args.array("layers").map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+            let include_all = args.boolean("include_all") == Some(true);
             let layers: Vec<Value> = thumb
                 .design
                 .layers
                 .iter()
                 .filter(|one| {
-                    let id = one.get("id").and_then(Value::as_str).unwrap_or("");
-                    let picture = one.get("kind").and_then(Value::as_str) == Some("image")
+                    let id = one.text("id");
+                    let picture = one.string("kind") == Some("image")
                         && one
-                            .get("source")
-                            .and_then(Value::as_str)
+                            .string("source")
                             .is_some_and(|source| asset_of(source).is_none());
                     let chosen = wanted.as_ref().map_or(include_all || picture, |wanted| {
                         wanted.iter().any(|one| one == id)
                     });
-                    chosen && one.get("hidden").and_then(Value::as_bool) != Some(true)
+                    chosen && one.boolean("hidden") != Some(true)
                 })
                 .cloned()
                 .collect();
@@ -1511,7 +1508,7 @@ async fn call(
                     .design
                     .layers
                     .iter()
-                    .filter_map(|one| one.get("id").and_then(Value::as_str))
+                    .filter_map(|one| one.string("id"))
                     .collect();
                 return Err(format!(
                     "Nothing to draw: {}.",
@@ -1524,7 +1521,7 @@ async fn call(
             }
             let ids: Vec<String> = layers
                 .iter()
-                .filter_map(|one| one.get("id").and_then(Value::as_str))
+                .filter_map(|one| one.string("id"))
                 .map(str::to_owned)
                 .collect();
             let (bytes, missing) =
@@ -1595,8 +1592,7 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
     }
     let thumb = get(app, &working.id).await?;
     let asked: Vec<String> = args
-        .get("references")
-        .and_then(Value::as_array)
+        .array("references")
         .map(|list| {
             list.iter()
                 .filter_map(Value::as_str)
@@ -1659,11 +1655,7 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
         .filter(|one| !one.is_empty())
         .unwrap_or("16:9")
         .to_owned();
-    let options = args
-        .get("options")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let options = args.object("options").cloned().unwrap_or_default();
     let request = openart::Request {
         prompt: prompt.clone(),
         model: model.clone(),
@@ -1771,8 +1763,7 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
         )
     };
     let asked: Vec<Option<f64>> = args
-        .get("times")
-        .and_then(Value::as_array)
+        .array("times")
         .map(|list| list.iter().map(frames::seconds_of).collect())
         .unwrap_or_default();
     let wants_thumbnail = args.get("thumbnail") == Some(&json!(true));
@@ -1878,18 +1869,15 @@ async fn cut_out(app: &Arc<App>, working: &Working, args: &Value) -> Result<Stri
             shown(args.get("image"))
         ));
     };
-    let point = args
-        .get("point")
-        .and_then(Value::as_array)
-        .and_then(|list| match list.as_slice() {
-            [x, y] => match (x.as_f64(), y.as_f64()) {
-                (Some(x), Some(y)) if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) => {
-                    Some((x, y))
-                }
-                _ => None,
-            },
+    let point = args.array("point").and_then(|list| match list.as_slice() {
+        [x, y] => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) => {
+                Some((x, y))
+            }
             _ => None,
-        });
+        },
+        _ => None,
+    });
     if args.get("point").is_some() && point.is_none() {
         return Err("point is [x, y], each from 0 to 1 across and down the picture.".to_owned());
     }
@@ -1950,17 +1938,16 @@ async fn cut_out(app: &Arc<App>, working: &Working, args: &Value) -> Result<Stri
 /// means this exact scene again, with that detail — the base goes to OpenArt as the reference).
 pub fn base_brief(thumb: &Thumbnail) -> String {
     let layer = thumb.design.layers.iter().find(|one| {
-        one.get("kind").and_then(Value::as_str) == Some("image")
+        one.string("kind") == Some("image")
             && one
-                .get("source")
-                .and_then(Value::as_str)
+                .string("source")
                 .is_some_and(|source| asset_of(source).is_none())
     });
     let Some(layer) = layer else {
         return String::new();
     };
-    let source = layer.get("source").and_then(Value::as_str).unwrap_or("");
-    let layer_id = layer.get("id").and_then(Value::as_str).unwrap_or("");
+    let source = layer.text("source");
+    let layer_id = layer.text("id");
     let image = thumb.image(source);
     let who = image.map_or_else(
         || source.to_owned(),
@@ -2181,7 +2168,7 @@ async fn prompt(
     let listed: Vec<String> = library
         .iter()
         .map(|one| {
-            let text = |key: &str| one.get(key).and_then(Value::as_str).unwrap_or("");
+            let text = |key: &str| one.text(key);
             format!(
                 "- asset:{} “{}” ({}, {}×{}): {}",
                 text("id"),
@@ -2352,10 +2339,7 @@ pub(super) async fn resume_run(app: Arc<App>, job: Job) {
 /// Carries on a turn a restart cut short, when it's still this Mac's and Edit wasn't away long: whether it did.
 async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
     let id = job.project.clone();
-    let (Some(asked), Some(images)) = (
-        job.args.get("asked").and_then(Value::as_str),
-        job.args.get("images").and_then(Value::as_array),
-    ) else {
+    let (Some(asked), Some(images)) = (job.args.string("asked"), job.args.array("images")) else {
         return Ok(false);
     };
     let images: Vec<String> = images

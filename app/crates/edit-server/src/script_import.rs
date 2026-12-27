@@ -21,6 +21,7 @@
 //! Preparing local copies can take longer than fetching them. Show the queue and the current encode separately
 //! from layout. If space runs out, keep the media already prepared and resume the missing work on the room timer.
 
+use crate::fields::Fields as _;
 mod reuse_cases;
 mod streamed;
 
@@ -185,7 +186,7 @@ fn file_row(app: &App, id: &str, file: &str, edit: impl FnOnce(&mut Map<String, 
         };
         let at = rows
             .iter()
-            .position(|row| row.get("file").and_then(Value::as_str) == Some(file))
+            .position(|row| row.string("file") == Some(file))
             .unwrap_or_else(|| {
                 rows.push(json!({"file": file, "bytes": 0, "state": "queued"}));
                 rows.len() - 1
@@ -199,12 +200,8 @@ fn file_row(app: &App, id: &str, file: &str, edit: impl FnOnce(&mut Map<String, 
 /// A line of what follows the layout (`step`: voiceover, recording, research, words, reuse), in their order.
 pub fn after_line(app: &App, id: &str, step: &str, state: &str, note: Option<&str>) {
     change(app, id, |job| {
-        let mut lines: Vec<Value> = job
-            .get("after")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        lines.retain(|line| line.get("step").and_then(Value::as_str) != Some(step));
+        let mut lines: Vec<Value> = job.items("after").to_vec();
+        lines.retain(|line| line.string("step") != Some(step));
         let mut line = json!({"step": step, "state": state});
         if let (Some(note), Some(fields)) = (note, line.as_object_mut()) {
             fields.insert("note".to_owned(), json!(note));
@@ -212,8 +209,7 @@ pub fn after_line(app: &App, id: &str, step: &str, state: &str, note: Option<&st
         lines.push(line);
         let order = ["words", "reuse", "recording", "voiceover", "research"];
         lines.sort_by_key(|line| {
-            line.get("step")
-                .and_then(Value::as_str)
+            line.string("step")
                 .and_then(|step| order.iter().position(|one| *one == step))
                 .unwrap_or(order.len())
         });
@@ -378,7 +374,7 @@ async fn import(
     for (index, file) in files.iter().enumerate() {
         let row = rows.and_then(|rows| {
             rows.iter()
-                .find(|row| row.get("file").and_then(Value::as_str) == Some(file.as_str()))
+                .find(|row| row.string("file") == Some(file.as_str()))
         });
         let tries = previous
             .get(file)
@@ -600,14 +596,14 @@ async fn import(
 // as another failure merely because a sibling woke the job.
 fn deferred(row: &Value, now: u64) -> Option<(u64, Failure)> {
     use crate::failure::Kind;
-    if !matches!(row.get("state")?.as_str()?, "waiting" | "failed") {
+    if !matches!(row.string("state")?, "waiting" | "failed") {
         return None;
     }
-    let at = row.get("retry_at")?.as_u64()?;
+    let at = row.unsigned("retry_at")?;
     if at <= now {
         return None;
     }
-    let kind = match row.get("why")?.as_str()? {
+    let kind = match row.string("why")? {
         "passing" => Kind::Passing,
         "quota" => Kind::Quota,
         "limit" => Kind::Limit,
@@ -617,10 +613,7 @@ fn deferred(row: &Value, now: u64) -> Option<(u64, Failure)> {
         "person" => Kind::Person,
         _ => return None,
     };
-    let message = row
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("Waiting for this recording.");
+    let message = row.string("error").unwrap_or("Waiting for this recording.");
     Some((at, Failure::of(kind, message)))
 }
 
@@ -711,8 +704,8 @@ fn script_copy(app: &App, project: &Project, file: &str) -> Option<PathBuf> {
     let kept: Vec<Value> =
         serde_json::from_str(&std::fs::read_to_string(dir.join("edit-shared.json")).ok()?).ok()?;
     kept.iter()
-        .filter(|entry| entry.get("source").and_then(Value::as_str) == Some(file))
-        .filter_map(|entry| entry.get("file").and_then(Value::as_str))
+        .filter(|entry| entry.string("source") == Some(file))
+        .filter_map(|entry| entry.string("file"))
         .map(|relative| dir.join(relative))
         .find(|path| path.is_file() && !relative_escapes(&dir, path))
 }
@@ -2068,8 +2061,7 @@ async fn fetch_recording(app: &Arc<App>, id: &str, file: &str) -> Result<(), Str
 async fn place_recording(app: &Arc<App>, id: &str, project: &Project, from_doc: bool) {
     // Home awaits the media upload's response (success or failure) before attaching the Doc.
     let upload_failure = app.project_scripts.get(id).and_then(|job| {
-        job.get("recording_upload_error")
-            .and_then(Value::as_str)
+        job.string("recording_upload_error")
             .map(|error| format!("The recording upload failed: {error}"))
     });
     let has_audio = project.media.iter().any(|media| {

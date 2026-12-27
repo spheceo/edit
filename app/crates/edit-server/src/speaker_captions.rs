@@ -16,6 +16,7 @@
 //!
 //! Subtitles burned into the footage (burned_subtitles.rs) are one more thing a caption keeps off, as it keeps off faces.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -592,32 +593,23 @@ struct Said {
 }
 
 fn read_watched(value: &Value) -> Result<Vec<Said>, String> {
-    let lines = value
-        .get("lines")
-        .and_then(Value::as_array)
-        .ok_or("missing field `lines`")?;
+    let lines = value.array("lines").ok_or("missing field `lines`")?;
     lines
         .iter()
         .map(|said| {
-            let n = said
-                .get("n")
-                .and_then(Value::as_u64)
-                .ok_or("missing field `n`")?;
+            let n = said.unsigned("n").ok_or("missing field `n`")?;
             let people = said
-                .get("people")
-                .and_then(Value::as_array)
+                .array("people")
                 .ok_or("missing field `people`")?
                 .iter()
                 .map(|person| {
                     Ok(Seen {
                         who: person
-                            .get("who")
-                            .and_then(Value::as_str)
+                            .string("who")
                             .ok_or("missing field `who`")?
                             .to_owned(),
                         face: person
-                            .get("face")
-                            .and_then(Value::as_array)
+                            .array("face")
                             .ok_or("missing field `face`")?
                             .iter()
                             .filter_map(Value::as_f64)
@@ -2101,7 +2093,7 @@ pub async fn place_captions_tool(call: ToolCall) -> Answer {
         .number("end")
         .map_or(project.duration(), |end| frame_of(end, fps));
     let mut under = HashMap::new();
-    if let Some(given) = call.args.get("under").and_then(Value::as_object) {
+    if let Some(given) = call.args.object("under") {
         for (clip, value) in given {
             let choice = match value {
                 Value::String(said) if said == "bottom" => Under::Bottom,
@@ -2163,17 +2155,8 @@ pub async fn track_region_tool(call: ToolCall) -> Answer {
         },
     };
     let mut more = Vec::new();
-    for extra in call
-        .args
-        .get("boxes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let at = extra
-            .get("time")
-            .and_then(Value::as_f64)
-            .ok_or("each of boxes is {time, box}")?;
+    for extra in call.args.items("boxes").iter() {
+        let at = extra.number("time").ok_or("each of boxes is {time, box}")?;
         let values = numbers(extra.get("box")).unwrap_or_default();
         let b = four(&values).ok_or("each of boxes is {time, box: [x0, y0, x1, y1]}")?;
         more.push((at, b));

@@ -12,6 +12,7 @@
 //! The picture beneath an effect (`effect_beneath`) is effect_beneath.rs's, and a sound made from code (`make_sound`)
 //! effect_sound.rs's.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -301,29 +302,18 @@ async fn ffmpeg(args: Vec<String>) -> Result<Vec<u8>, String> {
 pub async fn effect_footage(call: Call) -> Answer {
     let name = call
         .args
-        .get("name")
-        .and_then(Value::as_str)
+        .string("name")
         .filter(|name| !name.is_empty())
         .ok_or("name is required: the effect's folder under effects/")?
         .to_owned();
     let media_id = call
         .args
-        .get("media_id")
-        .and_then(Value::as_str)
+        .string("media_id")
         .ok_or("media_id is required")?
         .to_owned();
-    let seconds = |key: &str| {
-        call.args
-            .get(key)
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite())
-    };
+    let seconds = |key: &str| call.args.number(key).filter(|value| value.is_finite());
     let (from, to) = (seconds("start"), seconds("end"));
-    let as_given = call
-        .args
-        .get("as")
-        .and_then(Value::as_str)
-        .filter(|one| !one.is_empty());
+    let as_given = call.args.string("as").filter(|one| !one.is_empty());
     let app: &Arc<App> = &call.app;
     let project = app
         .store
@@ -549,40 +539,30 @@ fn footage_at(project: &Project, frame: i64) -> Option<(Clip, Media)> {
 pub async fn effect_track(call: Call) -> Answer {
     let name = call
         .args
-        .get("name")
-        .and_then(Value::as_str)
+        .string("name")
         .filter(|name| !name.is_empty())
         .ok_or("name is required: the effect's folder under effects/")?
         .to_owned();
     let time = call
         .args
-        .get("time")
-        .and_then(Value::as_f64)
+        .number("time")
         .filter(|time| time.is_finite() && *time >= 0.0)
         .ok_or("time is required: the timeline second the boxes are as given")?;
     let given = call
         .args
-        .get("points")
-        .and_then(Value::as_array)
+        .array("points")
         .ok_or("points is a list of {name, box, boxes?}")?;
     let mut points = Vec::new();
     for (at, one) in given.iter().enumerate() {
         let name = one
-            .get("name")
-            .and_then(Value::as_str)
+            .string("name")
             .ok_or_else(|| format!("points[{at}] needs a name"))?
             .to_owned();
         let region = box_of(one.get("box"), &format!("{name}'s box"))?;
         let mut boxes = Vec::new();
-        for more in one
-            .get("boxes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for more in one.items("boxes") {
             let when = more
-                .get("time")
-                .and_then(Value::as_f64)
+                .number("time")
                 .ok_or_else(|| format!("{name}'s boxes are {{time, box}}"))?;
             boxes.push((
                 when,
@@ -595,16 +575,8 @@ pub async fn effect_track(call: Call) -> Answer {
             boxes,
         });
     }
-    let span = (
-        call.args.get("from").and_then(Value::as_f64),
-        call.args.get("to").and_then(Value::as_f64),
-    );
-    let as_name = call
-        .args
-        .get("as")
-        .and_then(Value::as_str)
-        .unwrap_or("track")
-        .to_owned();
+    let span = (call.args.number("from"), call.args.number("to"));
+    let as_name = call.args.string("as").unwrap_or("track").to_owned();
     track(
         &call.app,
         &call.project,

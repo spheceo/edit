@@ -12,6 +12,7 @@
 //!
 //! Here too: which lines a cleanup pass reworded or deleted (`changed_lines`, the tools' `lines_changed`).
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -252,10 +253,8 @@ impl Kept {
     fn read(home: &Path, id: &str) -> Self {
         fn list<T: serde::de::DeserializeOwned>(value: &Value, key: &str) -> Vec<T> {
             value
-                .get(key)
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+                .items(key)
+                .iter()
                 .filter_map(|one| T::deserialize(one).ok())
                 .collect()
         }
@@ -264,7 +263,7 @@ impl Kept {
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .unwrap_or_default();
         Self {
-            rev: value.get("rev").and_then(Value::as_u64).unwrap_or(0),
+            rev: value.unsigned("rev").unwrap_or(0),
             deleted: list(&value, "deleted"),
             lengthened: list(&value, "lengthened"),
             corrected: list(&value, "corrected"),

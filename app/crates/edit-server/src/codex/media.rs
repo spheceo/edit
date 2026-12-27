@@ -77,10 +77,10 @@ pub(super) fn start(options: &Options, tools: &dyn Tools, inherited: &Value) -> 
 }
 
 pub(super) fn validate(thread: &Value) -> Result<(), String> {
-    if thread.get("model").and_then(Value::as_str) != Some(API_MODEL)
-        || thread.get("reasoningEffort").and_then(Value::as_str) != Some(EFFORT)
-        || thread.get("modelProvider").and_then(Value::as_str) != Some("openai")
-        || thread.get("approvalPolicy").and_then(Value::as_str) != Some("never")
+    if thread.string("model") != Some(API_MODEL)
+        || thread.string("reasoningEffort") != Some(EFFORT)
+        || thread.string("modelProvider") != Some("openai")
+        || thread.string("approvalPolicy") != Some("never")
         || thread
             .pointer("/sandbox/networkAccess")
             .and_then(Value::as_bool)
@@ -100,7 +100,7 @@ pub(super) async fn respond(
     params: &Value,
 ) -> Result<Value, String> {
     if method == "mcpServer/elicitation/request" {
-        let allow = params.get("serverName").and_then(Value::as_str) == Some("codex_apps")
+        let allow = params.string("serverName") == Some("codex_apps")
             && params
                 .pointer("/_meta/codex_approval_kind")
                 .and_then(Value::as_str)
@@ -112,10 +112,7 @@ pub(super) async fn respond(
     if method != "item/tool/call" {
         return super::server_response(method, params);
     }
-    let name = params
-        .get("tool")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let name = params.text("tool");
     let args = params.get("arguments").cloned().unwrap_or_default();
     Ok(match tools.call(name, args).await {
         Ok(item) => json!({"success":true,"contentItems":[item]}),

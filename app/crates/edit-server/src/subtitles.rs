@@ -20,6 +20,7 @@
 //! A word that spilled into the line of whoever spoke next is put back first (turns.rs), and each person has one colour
 //! across the whole video (people.rs).
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -2547,7 +2548,7 @@ pub async fn mute_house_words(
             .listed
             .iter()
             .filter_map(|listed| {
-                let time = listed.get("time").and_then(Value::as_f64)?;
+                let time = listed.number("time")?;
                 let off = (time - seconds).abs();
                 (off <= 1.0).then_some((off, listed))
             })
@@ -2556,7 +2557,7 @@ pub async fn mute_house_words(
         let Some(best) = best else {
             return Err(format!("no house word is muted near {seconds:.2}s"));
         };
-        let clip_id = best.get("clip").and_then(Value::as_str).unwrap_or_default();
+        let clip_id = best.text("clip");
         let Some(clip) = project.clips.iter().find(|clip| clip.id == clip_id) else {
             continue;
         };
@@ -2569,9 +2570,9 @@ pub async fn mute_house_words(
         else {
             continue;
         };
-        let time = best.get("time").and_then(Value::as_f64).unwrap_or_default();
+        let time = best.number("time").unwrap_or_default();
         let source = source_in + ((time * fps - clip.start as f64) / fps) * speed;
-        let term = best.get("term").and_then(Value::as_str).unwrap_or_default();
+        let term = best.text("term");
         marks.push((
             crate::captions_core::sound_source_id(&project, media),
             (source * 1000.0).round() / 1000.0,

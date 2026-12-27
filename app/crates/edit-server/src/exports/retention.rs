@@ -2,6 +2,7 @@
 //! An old filename and byte count alone cannot establish that Edit still owns it.
 use super::{now_ms, write_records, App, ExportRecord};
 use crate::export_folder::suggestion;
+use crate::fields::Fields as _;
 use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
@@ -86,7 +87,7 @@ fn verified(home: &Path, roots: &[PathBuf], record: &ExportRecord, now: u64) -> 
         return false;
     };
     if fingerprint(path).as_ref() != Some(saved)
-        || saved.get("bytes").and_then(Value::as_u64) != record.bytes
+        || saved.unsigned("bytes") != record.bytes
         || path.canonicalize().as_deref().ok() != Some(path)
     {
         return false;
@@ -94,14 +95,13 @@ fn verified(home: &Path, roots: &[PathBuf], record: &ExportRecord, now: u64) -> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if home.metadata().ok().map(|d| d.dev()) != saved.get("device").and_then(Value::as_u64) {
+        if home.metadata().ok().map(|d| d.dev()) != saved.unsigned("device") {
             return false;
         }
     }
     let _ = home;
     saved
-        .get("mtime")
-        .and_then(Value::as_u64)
+        .unsigned("mtime")
         .is_some_and(|sec| record.finished_ms.abs_diff(sec.saturating_mul(1000)) <= 60_000)
 }
 

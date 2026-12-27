@@ -5,6 +5,7 @@
 //! the edit reset to the script's first layout once the person accepts it in the chat.
 //!
 
+use crate::fields::Fields as _;
 use std::time::Duration;
 
 use edit_core::{Project, ScriptBlock};
@@ -68,14 +69,13 @@ fn clamp(value: Option<i64>, default: i64, low: i64, high: i64) -> usize {
 
 fn published_of(article: &Value) -> String {
     article
-        .get("published")
-        .and_then(Value::as_str)
+        .string("published")
         .map(|published| format!(", {published}"))
         .unwrap_or_default()
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or_default()
+    value.text(key)
 }
 
 // ---------------------------------------------------------------------------------------------------- research
@@ -274,8 +274,7 @@ async fn use_found(call: ToolCall) -> Answer {
         crate::research::review_found(&call.app, &call.project, &found, "kept", crate::mcp::ORIGIN)
             .await?;
     let media = item
-        .get("media")
-        .and_then(Value::as_str)
+        .string("media")
         .ok_or("it was kept but isn't in the media bin")?;
     Ok(text(format!(
         "kept {found}: media {media} ({})",
@@ -432,8 +431,7 @@ async fn generate_voiceover(call: ToolCall) -> Answer {
         // Only the person's own messages count; asked again in a later turn (one more message) is their approval.
         let turn = call.app.agent.person_messages(&call.project);
         let drafted = hold
-            .get("drafted_turn")
-            .and_then(Value::as_u64)
+            .unsigned("drafted_turn")
             .and_then(|turn| usize::try_from(turn).ok());
         if drafted.is_none_or(|drafted| turn <= drafted) || hold.get("lines") != Some(&json!(lines))
         {

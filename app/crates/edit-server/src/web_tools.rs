@@ -16,6 +16,7 @@
 //! Declared once, in the edit agent's tools.json. The scoped servers (Ideas, Thumbnails, a script's builds and turns)
 //! add them to every session (mcp/scoped.rs), and `LINKS` tells each agent when to use them.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -53,8 +54,7 @@ pub fn tools() -> Vec<Value> {
     registry::declared()
         .iter()
         .filter(|tool| {
-            tool.get("name")
-                .and_then(Value::as_str)
+            tool.string("name")
                 .is_some_and(|name| NAMES.contains(&name) || kanban::NAMES.contains(&name))
         })
         .cloned()
@@ -147,8 +147,7 @@ fn target(raw: &str) -> Target {
 
 /// An argument's words, None for none.
 fn filled<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
-    args.get(name)
-        .and_then(Value::as_str)
+    args.string(name)
         .map(str::trim)
         .filter(|text| !text.is_empty())
 }
@@ -159,14 +158,14 @@ fn needed<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
 
 /// A whole-number argument held to its limits.
 pub(crate) fn count(args: &Value, name: &str, fallback: usize, least: usize, most: usize) -> usize {
-    let given = args.get(name).and_then(Value::as_f64);
+    let given = args.number(name);
     given.map_or(fallback, |given| {
         (given.round().max(0.0) as usize).clamp(least, most)
     })
 }
 
 fn field<'a>(value: &'a Value, name: &str) -> &'a str {
-    value.get(name).and_then(Value::as_str).unwrap_or("")
+    value.text(name)
 }
 
 fn one_line(text: &str) -> String {
@@ -202,12 +201,10 @@ async fn search_youtube(app: &App, args: &Value) -> Result<String, String> {
     let found = broll::search(app, needed(args, "query")?, most).await?;
     Ok(listed(found.iter().enumerate().map(|(index, video)| {
         let length = video
-            .get("duration")
-            .and_then(Value::as_f64)
+            .number("duration")
             .map_or_else(|| "?".to_owned(), sources::clock);
         let views = video
-            .get("views")
-            .and_then(Value::as_f64)
+            .number("views")
             .map_or_else(String::new, |views| format!(" · {} views", compact(views)));
         format!(
             "{}. {} · {} · {length}{views}\n   {}",
@@ -378,11 +375,7 @@ async fn read_video(app: &App, id: &str, args: &Value) -> Result<Vec<Content>, S
 fn video_text(source: &Value, phrase: &str) -> String {
     let phrase = phrase.to_lowercase();
     let wanted: Vec<&str> = phrase.split_whitespace().collect();
-    let all = source
-        .get("lines")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let all = source.items("lines");
     let lines: Vec<String> = all
         .iter()
         .map(|line| (line, field(line, "text")))
@@ -391,7 +384,7 @@ fn video_text(source: &Value, phrase: &str) -> String {
             wanted.is_empty() || wanted.iter().any(|word| text.contains(word))
         })
         .map(|(line, text)| {
-            let at = line.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+            let at = line.number("at").unwrap_or(0.0);
             format!("[{}] {}\n", sources::clock(at), one_line(text))
         })
         .collect();
@@ -407,10 +400,10 @@ fn video_text(source: &Value, phrase: &str) -> String {
         field(source, "title").to_owned(),
         field(source, "channel").to_owned(),
     ];
-    if let Some(views) = source.get("views").and_then(Value::as_f64) {
+    if let Some(views) = source.number("views") {
         facts.push(format!("{} views", compact(views)));
     }
-    if let Some(length) = source.get("duration").and_then(Value::as_f64) {
+    if let Some(length) = source.number("duration") {
         facts.push(sources::clock(length));
     }
     let date = field(source, "date");
@@ -427,16 +420,12 @@ fn video_text(source: &Value, phrase: &str) -> String {
         out.push_str(&format!("\n\nDescription: {description}"));
     }
     let comments: Vec<String> = source
-        .get("comments")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .items("comments")
         .iter()
         .take(10)
         .map(|one| {
             let likes = one
-                .get("likes")
-                .and_then(Value::as_u64)
+                .unsigned("likes")
                 .map_or_else(String::new, |likes| format!(" ({likes} likes)"));
             let text: String = one_line(field(one, "text")).chars().take(500).collect();
             format!("- {}{likes}: {text}", field(one, "author"))
@@ -484,10 +473,10 @@ fn compact(views: f64) -> String {
 /// One of a channel's videos in a line: its views, length and age.
 fn video_line(video: &Value, now_ms: f64) -> String {
     let mut said = Vec::new();
-    if let Some(views) = video.get("views").and_then(Value::as_f64) {
+    if let Some(views) = video.number("views") {
         said.push(format!("{} views", compact(views)));
     }
-    if let Some(seconds) = video.get("seconds").and_then(Value::as_u64) {
+    if let Some(seconds) = video.unsigned("seconds") {
         said.push(if seconds <= 180 {
             format!("a short ({seconds} s)")
         } else {
@@ -608,14 +597,11 @@ async fn listed_by_page(
 
 fn from_page(page: &Value, order: &str, most: usize) -> Value {
     let mut videos: Vec<Value> = page
-        .get("entries")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .items("entries")
         .iter()
         .filter(|one| !field(one, "id").is_empty())
         .map(|one| {
-            let seconds = one.get("duration").and_then(Value::as_f64);
+            let seconds = one.number("duration");
             json!({
                 "id": field(one, "id"),
                 "title": field(one, "title"),
@@ -625,7 +611,7 @@ fn from_page(page: &Value, order: &str, most: usize) -> Value {
         })
         .collect();
     if order == "top" {
-        let views = |one: &Value| one.get("views").and_then(Value::as_u64).unwrap_or(0);
+        let views = |one: &Value| one.unsigned("views").unwrap_or(0);
         videos.sort_by_key(|one| std::cmp::Reverse(views(one)));
     }
     videos.truncate(most);
@@ -664,11 +650,7 @@ async fn channel_videos(
         None | Some("") => "That channel",
         Some(title) => title,
     };
-    let videos = found
-        .get("videos")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let videos = found.items("videos").to_vec();
     if videos.is_empty() {
         return Ok(said(format!("{title} has no videos on YouTube.")));
     }

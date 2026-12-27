@@ -9,6 +9,7 @@
 //!
 //! Declared in the edit agent's tools.json with the web's tools; `web_tools::LINKS` says when to use them.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
 use reqwest::Method;
@@ -31,13 +32,12 @@ pub fn is_link(url: &str) -> bool {
 
 /// A card's or a board's link given to a tool that opens links, as `read_kanban` takes it.
 pub fn opened(name: &str, args: &Value) -> Option<Value> {
-    let url = args.get("url")?.as_str()?;
+    let url = args.string("url")?;
     (["read_page", "read_youtube"].contains(&name) && is_link(url)).then(|| json!({ "link": url }))
 }
 
 fn given(args: &Value, name: &str) -> bool {
-    args.get(name)
-        .and_then(Value::as_str)
+    args.string(name)
         .is_some_and(|value| !value.trim().is_empty())
 }
 

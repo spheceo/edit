@@ -11,6 +11,7 @@
 //!   GET  /api/memory                 {low: false} or {low: true, critical, app}; app is null through the tunnel
 //!   GET  /api/memory/record          the memory record: now, peak, snapshot, isolation, estimates
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -92,8 +93,8 @@ async fn setup(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let chrome = chrome.await.unwrap_or(false);
     // Claude Code as the agent panel sees it (agent.rs `status`, claude.rs).
     let agent = crate::agent::status(&app).await;
-    let ready = agent.get("ready").and_then(Value::as_bool) == Some(true);
-    let logged_out = agent.get("state").and_then(Value::as_str) == Some("logged_out");
+    let ready = agent.boolean("ready") == Some(true);
+    let logged_out = agent.string("state") == Some("logged_out");
     Ok(Json(json!({ "checks": [
         {
             "fix": "curl -fsSL https://raw.githubusercontent.com/spheceo/edit/main/install.sh | sh",

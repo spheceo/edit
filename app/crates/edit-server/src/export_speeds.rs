@@ -8,6 +8,7 @@
 //! server keeps. A figure never measured is absent, and the time that needs it
 //! isn't shown until it is.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -50,8 +51,7 @@ pub fn read(home: &Path) -> Map<String, Value> {
 /// One figure, when it's been measured.
 pub fn figure(home: &Path, key: &str) -> Option<f64> {
     read(home)
-        .get(key)
-        .and_then(Value::as_f64)
+        .number(key)
         .filter(|value| value.is_finite() && *value > 0.0)
 }
 
@@ -64,7 +64,7 @@ fn note(home: &Path, key: &str, value: f64) {
     static WRITE: Mutex<()> = Mutex::new(());
     let _writing = WRITE.lock();
     let mut now = read(home);
-    let next = match now.get(key).and_then(Value::as_f64) {
+    let next = match now.number(key) {
         Some(before) => before + (value - before) * PULL,
         None => value,
     };

@@ -8,6 +8,7 @@
 //! until it lands: now, then a minute or more apart, and after a restart by its resumer. A failed save is never
 //! forgotten, so the page never shows the run "running" for good.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -238,7 +239,7 @@ impl Runs {
         }
         let key = self.key(id);
         let Some(job) = app.jobs.get(&key).filter(|job| {
-            job.args.get("startedAt").and_then(Value::as_i64) == Some(running.started_at)
+            job.args.signed("startedAt") == Some(running.started_at)
                 && job.args.get("ending").is_none()
         }) else {
             self.forget(id, running);

@@ -17,6 +17,7 @@
 //! The latest report is kept in the cloud while Edit runs (`keep_latest`: looked at every five minutes, sent when
 //! what needs attention changed or nine minutes passed), and the log goes up on the same beat (log_ship.rs).
 
+use crate::fields::Fields as _;
 mod edit_time;
 
 use std::path::{Path, PathBuf};
@@ -73,8 +74,7 @@ pub fn self_check(app: &App) -> Vec<String> {
     }
     let speeds = crate::export_speeds::read(app.store.home());
     if let Some(down) = speeds
-        .get("download_bps")
-        .and_then(Value::as_f64)
+        .number("download_bps")
         .filter(|down| *down > 0.0 && *down < 1e6)
     {
         out.push(format!(
@@ -86,15 +86,13 @@ pub fn self_check(app: &App) -> Vec<String> {
     }
     // Waits that aren't moving: the same failure three times in a row on a piece of work.
     for job in app.jobs.list() {
-        let same = job.args.get("same_count").and_then(Value::as_u64);
+        let same = job.args.unsigned("same_count");
         if job.state != crate::jobs::State::Waiting || same.is_none_or(|same| same < 3) {
             continue;
         }
         let why = job
             .args
-            .get("same_why")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+            .owned_string("same_why")
             .or_else(|| job.why.clone())
             .unwrap_or_default();
         out.push(format!(
@@ -125,7 +123,7 @@ pub fn waiting_by_itself(app: &App) -> Vec<String> {
     let on = |what: &str| {
         waiting
             .iter()
-            .filter(|job| job.args.get("waiting_on").and_then(Value::as_str) == Some(what))
+            .filter(|job| job.args.string("waiting_on") == Some(what))
             .count()
     };
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
@@ -189,14 +187,14 @@ pub fn attention(app: &App, setup: &[Value], relay_ok: bool) -> Vec<String> {
     }
     for check in setup {
         if check.get("ok") == Some(&Value::Bool(false)) {
-            let text = |name: &str| check.get(name).and_then(Value::as_str).unwrap_or("");
+            let text = |name: &str| check.text(name);
             out.push(format!("{} isn't ready: {}", text("title"), text("fix")));
         }
     }
     for summary in app.store.list() {
         let status = app.cloud_projects.status(&summary.id);
-        let message = status.get("message").and_then(Value::as_str).unwrap_or("");
-        let sync = status.get("sync").and_then(Value::as_str).unwrap_or("?");
+        let message = status.text("message");
+        let sync = status.string("sync").unwrap_or("?");
         if !message.is_empty() && sync != "synced" {
             out.push(format!(
                 "Project {} \"{}\": cloud {sync}: {message}",
@@ -399,8 +397,8 @@ fn project_lines(app: &App, projects: &[crate::store::ProjectSummary]) -> Vec<St
         .map(|summary| {
             let status = app.cloud_projects.status(&summary.id);
             let where_ = if status.get("cloud") == Some(&Value::Bool(true)) {
-                let sync = status.get("sync").and_then(Value::as_str).unwrap_or("?");
-                match status.get("message").and_then(Value::as_str) {
+                let sync = status.string("sync").unwrap_or("?");
+                match status.string("message") {
                     Some(message) if !message.is_empty() => format!("cloud {sync} ({message})"),
                     _ => format!("cloud {sync}"),
                 }
@@ -455,7 +453,7 @@ async fn setup_checks(app: &App) -> Vec<Value> {
         .await
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.get("checks").and_then(Value::as_array).cloned())
+        .and_then(|value| value.array("checks").cloned())
         .unwrap_or_default()
 }
 
@@ -496,10 +494,8 @@ pub async fn report(app: &App, why: &str) -> String {
     }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let perms: Vec<String> = status
-        .get("perms")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("perms")
+        .iter()
         .filter_map(|perm| perm.as_str().map(str::to_owned))
         .collect();
     let email = app.accounts.email().unwrap_or_else(|| "nobody".to_owned());
@@ -553,7 +549,7 @@ pub async fn report(app: &App, why: &str) -> String {
     ]);
     for check in &setup {
         let ok = check.get("ok") == Some(&Value::Bool(true));
-        let title = check.get("title").and_then(Value::as_str).unwrap_or("");
+        let title = check.text("title");
         out.push(format!("{}: {title}", if ok { "ok" } else { "NOT READY" }));
     }
     out.extend([String::new(), "Work under way:".to_owned()]);
@@ -708,8 +704,7 @@ pub async fn resume(app: &Arc<App>, id: &str) -> Result<String, String> {
     }
     let status = app.cloud_projects.status(id);
     if let Some(message) = status
-        .get("message")
-        .and_then(Value::as_str)
+        .string("message")
         .filter(|message| !message.is_empty())
     {
         done.push(format!("cloud: {message}"));
@@ -907,7 +902,7 @@ pub fn watch_idle(app: &Arc<App>) {
                 // Offline or the channel changed. The request is still pending.
                 continue;
             };
-            let latest = status.get("latest").and_then(Value::as_str).unwrap_or("");
+            let latest = status.text("latest");
             if status.get("enabled") != Some(&Value::Bool(true))
                 || latest.is_empty()
                 || latest == current_build()
@@ -925,7 +920,7 @@ pub fn watch_idle(app: &Arc<App>) {
             if !idle_now(&app).0 {
                 continue;
             }
-            if status.get("phase").and_then(Value::as_str) != Some("idle") {
+            if status.string("phase") != Some("idle") {
                 continue;
             }
             diag::info(

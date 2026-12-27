@@ -3,6 +3,7 @@
 //! on this computer are separate, explicit options. No transcript contents are
 //! copied to disk, sent to a service, or included in the report.
 use super::plan;
+use crate::fields::Fields as _;
 use crate::{claude, files};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,8 +38,8 @@ fn reading(meter: &Value, at: u64) -> Reading {
         .flatten()
         .filter_map(|row| {
             Some((
-                row.get("display_name")?.as_str()?.to_owned(),
-                row.get("percent")?.as_f64()?,
+                row.string("display_name")?.to_owned(),
+                row.number("percent")?,
             ))
         })
         .collect();
@@ -105,7 +106,7 @@ async fn meter(binary: &Path, dir: &Path) -> Result<Option<Reading>, String> {
     .await;
     session.close();
     let value = result?;
-    if value.get("rate_limits_available").and_then(Value::as_bool) != Some(true) {
+    if value.boolean("rate_limits_available") != Some(true) {
         return Ok(None);
     }
     Ok(value
@@ -508,11 +509,7 @@ fn report(home: &Path, history: &History, other: Option<&Outside>, hours: u64, n
     let first = plan::day_of(now.saturating_sub(7 * DAY));
     let days = plan::days_kept(home)
         .into_iter()
-        .filter(|row| {
-            row.get("day")
-                .and_then(Value::as_str)
-                .is_some_and(|day| day >= first.as_str())
-        })
+        .filter(|row| row.string("day").is_some_and(|day| day >= first.as_str()))
         .collect::<Vec<_>>();
     json!({
         "meter":history.readings.last(),

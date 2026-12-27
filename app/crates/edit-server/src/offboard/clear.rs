@@ -34,6 +34,7 @@
 //! Safe to cut off anywhere: footage goes before the project that shows it may, a project before the records it's
 //! judged by. What couldn't be deleted holds its project back, so the next run judges it the same.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -285,7 +286,7 @@ fn names(dir: &Path) -> Vec<String> {
 }
 
 fn str_of<'a>(value: &'a Value, field: &str) -> &'a str {
-    value.get(field).and_then(Value::as_str).unwrap_or("")
+    value.text(field)
 }
 
 /// `<file>.<pid>-<n>.tmp`, what a write cut short leaves beside `file`.
@@ -327,7 +328,7 @@ fn uploads(home: &Path) -> Option<Vec<Upload>> {
         if str_of(&row, "kind") != "upload" || str_of(&row, "state") == "done" {
             continue;
         }
-        let args = row.get("args").cloned().unwrap_or(Value::Null);
+        let args = row.value_or_null("args");
         let given = |fields: [&str; 2]| -> Vec<String> {
             fields
                 .iter()
@@ -375,7 +376,7 @@ struct Media {
 /// `None` when the file doesn't read as a project.
 fn media_of(path: &Path) -> Option<Vec<Media>> {
     let value = read(path).ok()??;
-    let list = value.get("media")?.as_array()?;
+    let list = value.array("media")?;
     let text = |value: Option<&Value>| {
         value
             .and_then(Value::as_str)
@@ -618,7 +619,7 @@ impl Clearing {
             let path = folder.join(&name);
             let state = saved.get(id);
             let up = state.is_some_and(|state| {
-                state.get("rev").and_then(Value::as_u64).unwrap_or(0) > 0
+                state.unsigned("rev").unwrap_or(0) > 0
                     && matches!(
                         state.get("dirty"),
                         None | Some(Value::Null | Value::Bool(false))
@@ -950,12 +951,11 @@ impl Clearing {
             .or_else(|| self.known.get(&text(&self.given.join(inside))))?;
         let same = |field: &str, seconds: i64, nanos: i64| {
             let now = seconds as f64 * 1000.0 + nanos as f64 / 1e6;
-            one.get(field)
-                .and_then(Value::as_f64)
+            one.number(field)
                 .is_some_and(|was| (was - now).abs() < 0.01)
         };
-        (one.get("size").and_then(Value::as_u64) == Some(meta.len())
-            && one.get("ino").and_then(Value::as_u64) == Some(meta.ino())
+        (one.unsigned("size") == Some(meta.len())
+            && one.unsigned("ino") == Some(meta.ino())
             && same("mtimeMs", meta.mtime(), meta.mtime_nsec())
             && same("ctimeMs", meta.ctime(), meta.ctime_nsec()))
         .then(|| str_of(one, "hex").to_lowercase())
@@ -1196,10 +1196,7 @@ impl Clearing {
         }
         let marks = data.join("reviews");
         let owed = match read(&marks.join("notes.json")) {
-            Ok(Some(notes)) => notes
-                .get("owed")
-                .and_then(Value::as_object)
-                .is_some_and(|owed| !owed.is_empty()),
+            Ok(Some(notes)) => notes.object("owed").is_some_and(|owed| !owed.is_empty()),
             Ok(None) => false,
             Err(()) => true,
         };
@@ -1229,7 +1226,7 @@ impl Clearing {
         if trying
             || !self.uploads_known
             || !is_file(&body)
-            || known.get("rev").and_then(Value::as_f64).unwrap_or(0.0) < 1.0
+            || known.number("rev").unwrap_or(0.0) < 1.0
         {
             return false;
         }
@@ -1250,7 +1247,7 @@ impl Clearing {
                 .get("files")
                 .and_then(|all| all.get(name))
                 .is_some_and(|had| {
-                    let number = |field: &str| had.get(field).and_then(Value::as_f64);
+                    let number = |field: &str| had.number(field);
                     let key = str_of(had, "key");
                     !key.is_empty()
                         && !self.uploading.contains(key)
@@ -1768,8 +1765,7 @@ fn doc_name(name: &str) -> bool {
 fn doc_waits(path: &Path) -> bool {
     match read(path) {
         Ok(Some(doc)) => {
-            doc.get("waiting") != Some(&Value::Bool(false))
-                || doc.get("rev").and_then(Value::as_i64).unwrap_or(0) < 1
+            doc.get("waiting") != Some(&Value::Bool(false)) || doc.signed("rev").unwrap_or(0) < 1
         }
         Ok(None) => false,
         Err(()) => true,

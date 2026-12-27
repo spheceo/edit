@@ -13,6 +13,7 @@
 //! Streamed previews are checked once per key. An upload wins over a missing
 //! answer that started before it landed. Ancillary work yields to playback.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -503,7 +504,7 @@ impl Processor {
         let thumb_count = std::fs::read(&paths.thumbs_meta)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|meta| meta.get("count").and_then(Value::as_u64))
+            .and_then(|meta| meta.unsigned("count"))
             .and_then(|count| u32::try_from(count).ok())
             .unwrap_or(0);
         let streamed = playback_key(source).is_some();

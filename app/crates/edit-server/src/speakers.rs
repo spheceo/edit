@@ -5,6 +5,7 @@
 //!
 //! Each file is named once at a time (`naming`); a read-modify-write of a transcript is never held across the model.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -288,20 +289,18 @@ pub fn bodycams(transcript: &Transcript) -> String {
 
 /// The model's answer as the speakers it names.
 pub fn parse_named(answer: &Value) -> Result<Vec<Speaker>, String> {
-    let Some(list) = answer.get("speakers").and_then(Value::as_array) else {
+    let Some(list) = answer.array("speakers") else {
         return Err("missing field `speakers`".to_owned());
     };
     list.iter()
         .map(|item| {
             let field = |name: &str| {
-                item.get(name)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                item.owned_string(name)
                     .ok_or_else(|| format!("missing field `{name}`"))
             };
             Ok(Speaker {
                 id: field("id")?,
-                name: item.get("name").and_then(Value::as_str).map(str::to_owned),
+                name: item.owned_string("name"),
                 title: field("title")?,
                 role: field("role")?,
             })

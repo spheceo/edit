@@ -10,6 +10,7 @@
 //!                                            with this start's key
 //!   GET  /v1/3dtiles/…                       the map page's tiles, through the relay with this Edit's sign-in
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
@@ -45,8 +46,7 @@ async fn asked(request: Request) -> (Option<String>, bool) {
         return (None, false);
     };
     let name = body
-        .get("name")
-        .and_then(Value::as_str)
+        .string("name")
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
     (name, body.get("force") == Some(&Value::Bool(true)))

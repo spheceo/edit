@@ -13,6 +13,7 @@
 //! numbering ("Detective 2") starts again in each case. Where the voices are pyannote's, one voice of one recording
 //! is one person (`by_voice`).
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
@@ -296,13 +297,13 @@ fn known_role(role: &str) -> String {
 /// The model's people, held together: an item given twice stays with the first person it's in, and one left out is a
 /// person of its own (the window's own name and role). None when it isn't a cast at all.
 pub fn checked(value: &Value, seen: &[Seen]) -> Option<Vec<CastPerson>> {
-    let given = value.get("people")?.as_array()?;
+    let given = value.array("people")?;
     let mut used: HashSet<usize> = HashSet::new();
     let mut out: Vec<CastPerson> = Vec::new();
     for raw in given {
-        let title = raw.get("title")?.as_str()?;
-        let members = raw.get("members")?.as_array()?;
-        let role = known_role(raw.get("role").and_then(Value::as_str).unwrap_or_default());
+        let title = raw.string("title")?;
+        let members = raw.array("members")?;
+        let role = known_role(raw.text("role"));
         let mut mine: Vec<usize> = Vec::new();
         for n in members.iter().filter_map(Value::as_u64) {
             let n = n as usize;
@@ -317,8 +318,7 @@ pub fn checked(value: &Value, seen: &[Seen]) -> Option<Vec<CastPerson>> {
         mine.sort_unstable();
         mine.dedup();
         let name = raw
-            .get("name")
-            .and_then(Value::as_str)
+            .string("name")
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_owned);

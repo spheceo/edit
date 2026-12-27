@@ -19,6 +19,7 @@
 //!
 //! Translated shares start with a fresh export in each requested language.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,7 +94,7 @@ fn one_line(text: &str) -> String {
 }
 
 fn str_of<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    value.get(name).and_then(Value::as_str)
+    value.string(name)
 }
 
 // ── Each home's fixes under way (changes.ts `taken`, `credited`) ──
@@ -568,7 +569,7 @@ fn note_project(note: &Value) -> &str {
 }
 
 fn number(note: &Value, name: &str) -> f64 {
-    note.get(name).and_then(Value::as_f64).unwrap_or(0.0)
+    note.number(name).unwrap_or(0.0)
 }
 
 fn intent(note: &Value) -> Option<&str> {
@@ -578,7 +579,7 @@ fn intent(note: &Value) -> Option<&str> {
 /// The note an agent means: its id, or a start of it only one of the project's notes has; a reply is its note's.
 pub fn note_id_of(app: &App, project: &str, given: &str) -> Result<String, String> {
     let state = reviews::read(app);
-    let notes = state.get("notes").and_then(Value::as_object);
+    let notes = state.object("notes");
     let mut id = given
         .trim()
         .trim_start_matches('[')
@@ -643,7 +644,7 @@ pub async fn done_review(
     let note = note_of(app, &id)
         .filter(|note| note_project(note) == project)
         .ok_or_else(|| format!("no note {id} on this project's review"))?;
-    let claimed = note.get("claimed").and_then(Value::as_u64);
+    let claimed = note.unsigned("claimed");
     let changed = fix_for(app, project, &id, by, which, claimed)?;
     let said = if summary.chars().count() > 1900 {
         format!("{}…", first_chars(summary, 1899))
@@ -731,10 +732,8 @@ pub async fn resolve_carried(app: &App, project: Option<&str>) -> Result<(), Str
             .map_or(30.0, |live| live.project.fps());
         let fix = note.get("fix").cloned().unwrap_or_default();
         let ranges: Vec<Value> = fix
-            .get("ranges")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("ranges")
+            .iter()
             .filter_map(|span| {
                 let start = span.get(0)?.as_f64()?;
                 let end = span.get(1)?.as_f64()?;
@@ -896,10 +895,8 @@ fn replies_of(app: &App, project: &str) -> Vec<Value> {
 
 /// What a reviewer drew on the frame (the review page's arrows, squares and circles), in shares of it.
 fn marks_of(asks: &Value) -> Vec<&Value> {
-    asks.get("marks")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    asks.items("marks")
+        .iter()
         .filter(|mark| mark.is_object())
         .take(MARKS_MOST)
         .collect()
@@ -1037,21 +1034,21 @@ pub fn fix_message(
                     )
                 })
                 .collect();
-            let n = note.get("version").and_then(Value::as_i64).unwrap_or(1);
+            let n = note.signed("version").unwrap_or(1);
             let version = shared
                 .and_then(|shared| shared.get("versions"))
                 .and_then(Value::as_array)
                 .and_then(|versions| {
                     versions
                         .iter()
-                        .find(|one| one.get("n").and_then(Value::as_i64) == Some(n))
+                        .find(|one| one.signed("n") == Some(n))
                 });
             let asks = note.get("asks").cloned().unwrap_or_else(|| json!({}));
             let language = str_of(&asks, "language");
             let mut place = String::new();
-            if let Some(ms) = note.get("ms").and_then(Value::as_f64) {
+            if let Some(ms) = note.number("ms") {
                 let frame = reviews::frame_now(project, version, ms);
-                let end_ms = note.get("endMs").and_then(Value::as_f64);
+                let end_ms = note.number("endMs");
                 let end = end_ms.map(|end| reviews::frame_now(project, version, end));
                 let shown_in = language.map(|code| crate::in_language::in_language(project, code));
                 let shown = on_screen(shown_in.as_ref().unwrap_or(project), frame)
@@ -1118,11 +1115,7 @@ pub fn fix_message(
                     )
                 });
             }
-            let layers: Vec<String> = asks
-                .get("layers")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+            let layers: Vec<String> = asks.items("layers").iter()
                 .take(LAYERS_MOST)
                 .map(|layer| layer_words(project, version, layer))
                 .collect();
@@ -1132,15 +1125,14 @@ pub fn fix_message(
                     layers.join(", ")
                 ));
             }
-            let pin = asks.get("pin").cloned().unwrap_or(Value::Null);
+            let pin = asks.value_or_null("pin");
             if let Some(words) = str_of(&pin, "words").filter(|words| !words.is_empty()) {
                 said.push(format!("said there: \"{words}\""));
             }
             if let Some(source) = str_of(&pin, "source").filter(|source| !source.is_empty()) {
                 said.push(format!(
                     "footage: {source}{}",
-                    pin.get("sourceMs")
-                        .and_then(Value::as_f64)
+                    pin.number("sourceMs")
                         .map_or_else(String::new, |ms| format!(" @{}s", fixed(ms / 1000.0, 2)))
                 ));
             } else if let Some(clip_id) = str_of(&pin, "clipId").filter(|id| !id.is_empty()) {
@@ -1204,19 +1196,14 @@ pub async fn box_stills(
         let Some(draw) = note.get("asks").and_then(draw_filter) else {
             continue;
         };
-        let (Some(id), Some(ms)) = (str_of(note, "id"), note.get("ms").and_then(Value::as_f64))
-        else {
+        let (Some(id), Some(ms)) = (str_of(note, "id"), note.number("ms")) else {
             continue;
         };
-        let n = note.get("version").and_then(Value::as_i64).unwrap_or(1);
+        let n = note.signed("version").unwrap_or(1);
         let Some(version) = shared
             .and_then(|shared| shared.get("versions"))
             .and_then(Value::as_array)
-            .and_then(|versions| {
-                versions
-                    .iter()
-                    .find(|one| one.get("n").and_then(Value::as_i64) == Some(n))
-            })
+            .and_then(|versions| versions.iter().find(|one| one.signed("n") == Some(n)))
         else {
             continue;
         };
@@ -1317,11 +1304,7 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
         .store
         .get(project)
         .map_or(30.0, |live| live.project.fps());
-    let versions: Vec<Value> = review
-        .get("versions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let versions: Vec<Value> = review.items("versions").iter()
         .filter(|one| one.get("n").is_some_and(Value::is_number) && one.get("deleted") != Some(&Value::Bool(true)))
         .map(|one| {
             let meta = one.get("meta").cloned().unwrap_or_else(|| json!({}));
@@ -1329,8 +1312,8 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
                 "n": one["n"],
                 "timeline": str_of(&meta, "timeline").unwrap_or_default(),
                 "path": "",
-                "fps": meta.get("fps").and_then(Value::as_f64).unwrap_or(fallback),
-                "durationMs": meta.get("durationMs").and_then(Value::as_f64).unwrap_or(0.0),
+                "fps": meta.number("fps").unwrap_or(fallback),
+                "durationMs": meta.number("durationMs").unwrap_or(0.0),
                 "clips": meta.get("clipMap").filter(|map| map.is_array()).cloned().unwrap_or_else(|| json!([])),
             })
         })
@@ -1343,7 +1326,7 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
         "reviewId": review_id,
         "url": url,
         "versions": versions,
-        "approved": row.get("approved").cloned().unwrap_or(Value::Null),
+        "approved": row.value_or_null("approved"),
     });
     reviews::update(app, |state| {
         let all = state.entry("shared").or_insert_with(|| json!({}));
@@ -1466,11 +1449,10 @@ fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize
                 project,
                 frame,
                 str_of(note, "clipId"),
-                note.get("sourceMs").and_then(Value::as_f64),
+                note.number("sourceMs"),
             );
             let end = note
-                .get("endFrame")
-                .and_then(Value::as_f64)
+                .number("endFrame")
                 .map(|end| now + (end as i64 - frame));
             (now, end, note)
         })
@@ -1516,7 +1498,7 @@ fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize
             if let Some(clip_id) = str_of(note, "clipId") {
                 let still = project.clips.iter().any(|clip| clip.id == clip_id);
                 let source = str_of(note, "source");
-                let source_ms = note.get("sourceMs").and_then(Value::as_f64);
+                let source_ms = note.number("sourceMs");
                 said.push(if still {
                     format!(
                         "on clip {clip_id}{}",
@@ -2019,13 +2001,13 @@ pub async fn feedback_answer(call: ToolCall) -> Answer {
         .ok_or_else(|| format!("no note {note} on this project's review"))?;
     let state = reviews::read(app);
     let latest = shared_of(&state, &call.project)
-        .and_then(|shared| shared.get("versions").and_then(Value::as_array).cloned())
+        .and_then(|shared| shared.array("versions").cloned())
         .map_or_else(
-            || own.get("version").and_then(Value::as_i64).unwrap_or(1),
+            || own.signed("version").unwrap_or(1),
             |versions| {
                 versions
                     .iter()
-                    .filter_map(|one| one.get("n").and_then(Value::as_i64))
+                    .filter_map(|one| one.signed("n"))
                     .fold(0, i64::max)
             },
         );
@@ -2103,12 +2085,12 @@ pub async fn done_feedback(app: &Arc<App>, project: &str) -> Result<String, Stri
     roots.sort_by(|a, b| number(a, "createdAt").total_cmp(&number(b, "createdAt")));
     let one = |note: &Value| {
         let id = str_of(note, "id").unwrap_or_default();
-        let at = match note.get("ms").and_then(Value::as_f64) {
+        let at = match note.number("ms") {
             None => "the whole video".to_owned(),
             Some(ms) => format!(
                 "{} on v{}",
                 review_clock(ms / 1000.0),
-                note.get("version").and_then(Value::as_i64).unwrap_or(1)
+                note.signed("version").unwrap_or(1)
             ),
         };
         let thread: String = threads
@@ -2214,10 +2196,8 @@ pub async fn pull(
                         .map_err(|failure| failure.message())?;
                     claimed.extend(
                         answer
-                            .get("claimed")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
+                            .items("claimed")
+                            .iter()
                             .filter_map(Value::as_str)
                             .map(str::to_owned),
                     );
@@ -2280,7 +2260,7 @@ pub async fn pull(
             for id in &ids {
                 if let Some(one) = notes.get_mut(id).and_then(Value::as_object_mut) {
                     one.insert("claimed".to_owned(), json!(at));
-                    let attempts = one.get("attempts").and_then(Value::as_u64).unwrap_or(0);
+                    let attempts = one.unsigned("attempts").unwrap_or(0);
                     one.insert("attempts".to_owned(), json!(attempts + 1));
                     if again {
                         one.remove("unfixed");
@@ -2530,11 +2510,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
             return Ok(());
         }
         job.project_in(&app)?;
-        let at = job
-            .args
-            .get("at")
-            .and_then(Value::as_u64)
-            .unwrap_or(job.started_ms);
+        let at = job.args.unsigned("at").unwrap_or(job.started_ms);
         if now_ms().saturating_sub(at) > FIX_TURN_MS {
             return Err(Resume::Gone(format!(
                 "its fix began more than {} hours ago",
@@ -2543,10 +2519,8 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
         }
         let ids: Vec<String> = job
             .args
-            .get("noteIds")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("noteIds")
+            .iter()
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
@@ -2619,7 +2593,7 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
         .map_err(|error| format!("the share crashed ({error}); this is a bug in Edit"))??;
     // The file it was made from, to check moments of: another export of the whole edit was made for that (#230).
     let file = reviews::newest_version(app, &project)
-        .and_then(|one| Some(one.get("path")?.as_str()?.to_owned()))
+        .and_then(|one| Some(one.string("path")?.to_owned()))
         .map_or_else(String::new, |path| {
             format!("\nThe file it was made from: {path} (check_sound with of \"review\" hears it, look_at_media with this path shows it).")
         });

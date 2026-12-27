@@ -2,6 +2,7 @@
 //! library. Only the manifest and files it names belong in the cloud.
 
 use super::{project_dir, read, Font, MANIFEST};
+use crate::fields::Fields as _;
 use crate::App;
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,15 +54,13 @@ fn manifest(dir: &Path) -> Result<Vec<u8>, String> {
 fn names(bytes: &[u8]) -> Result<BTreeSet<String>, String> {
     let body: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let list = body
-        .get("faces")
-        .and_then(serde_json::Value::as_array)
+        .array("faces")
         .filter(|v| !v.is_empty())
         .ok_or("missing font faces")?;
     list.iter()
         .map(|entry| {
             entry
-                .get("file")
-                .and_then(serde_json::Value::as_str)
+                .string("file")
                 .filter(|f| face(f))
                 .map(str::to_owned)
                 .ok_or_else(|| "invalid font face".to_owned())

@@ -6,13 +6,13 @@
 //! beside the project's media (`effect-sounds/`), put among them in place of the one made before: the clips playing
 //! it play the new sound.
 
+use crate::fields::Fields as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use edit_core::MediaKind;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::browser::{self, Opening, Page, Settling, Stuck, WAITS};
@@ -118,11 +118,11 @@ fn samples(
             unloaded: format!("{name}'s page didn't load in Chrome"),
         },
     )?;
-    if let Some(error) = done.get("error").and_then(Value::as_str) {
+    if let Some(error) = done.string("error") {
         return Err(error.to_owned());
     }
-    let length = done.get("length").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let count = done.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let length = done.unsigned("length").unwrap_or(0) as usize;
+    let count = done.unsigned("count").unwrap_or(0) as usize;
     let mut channels = Vec::with_capacity(count);
     for channel in 0..count {
         let mut samples: Vec<f32> = Vec::with_capacity(length);

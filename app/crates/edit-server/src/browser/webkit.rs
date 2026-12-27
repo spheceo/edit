@@ -22,6 +22,7 @@
 //! The helper: beside Edit's executable (`edit-webkit`, `../Resources/edit-webkit`), or a dev run's
 //! `app/target/webkit/edit-webkit`, built by `scripts/build-webkit.sh` when its sources are newer.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -213,13 +214,13 @@ impl WebKitPage {
                     let Ok(message) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
-                    if let Some(event) = message.get("event").and_then(Value::as_str) {
+                    if let Some(event) = message.string("event") {
                         if event == "load" {
                             loads.landed();
                         }
                         continue;
                     }
-                    if let Some(id) = message.get("id").and_then(Value::as_u64) {
+                    if let Some(id) = message.unsigned("id") {
                         let asker = pending.lock().get(&id).cloned();
                         if let Some(asker) = asker {
                             let _ = asker.send(message);
@@ -249,11 +250,7 @@ impl WebKitPage {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (answer, answered) = mpsc::channel();
         self.pending.lock().insert(id, answer);
-        let op = command
-            .get("op")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let op = command.text("op").to_owned();
         let mut message = command;
         if let Some(object) = message.as_object_mut() {
             object.insert("id".into(), json!(id));
@@ -288,7 +285,7 @@ impl WebKitPage {
                         continue;
                     }
                     done(&self.pending);
-                    if let Some(error) = message.get("error").and_then(Value::as_str) {
+                    if let Some(error) = message.string("error") {
                         return Err(AskError::Said(error.to_owned()));
                     }
                     return Ok(message);
@@ -313,9 +310,7 @@ impl WebKitPage {
     pub fn evaluate(&self, expression: &str, wait: Duration) -> Result<Value, String> {
         Ok(self
             .ask_one(json!({ "op": "eval", "expression": expression }), wait)?
-            .get("value")
-            .cloned()
-            .unwrap_or(Value::Null))
+            .value_or_null("value"))
     }
 
     /// The few DevTools commands effects send, answered as Chrome would.
@@ -336,8 +331,7 @@ impl WebKitPage {
             }
             "Page.captureScreenshot" => {
                 let clip = params.get("clip").cloned().unwrap_or_else(|| json!({}));
-                let number =
-                    |key: &str, or: f64| clip.get(key).and_then(Value::as_f64).unwrap_or(or);
+                let number = |key: &str, or: f64| clip.number(key).unwrap_or(or);
                 let answer = self.ask_one(
                     json!({
                         "op": "shot",
@@ -373,14 +367,14 @@ impl WebKitPage {
         mut landed: impl FnMut(Landed),
     ) -> Result<Value, String> {
         let answer = self.ask(command, Some(quiet), |message| {
-            let Some(index) = message.get("frame").and_then(Value::as_u64) else {
+            let Some(index) = message.unsigned("frame") else {
                 return true;
             };
-            let ms = |key: &str| message.get(key).and_then(Value::as_f64);
+            let ms = |key: &str| message.number(key);
             landed(Landed {
                 index,
-                bytes: message.get("bytes").and_then(Value::as_u64).unwrap_or(0),
-                alpha: message.get("alpha").and_then(Value::as_bool),
+                bytes: message.unsigned("bytes").unwrap_or(0),
+                alpha: message.boolean("alpha"),
                 times: FrameTimes {
                     seek_ms: ms("seek_ms"),
                     shot_ms: ms("shot_ms"),
@@ -439,7 +433,7 @@ impl WebKitPage {
             seek,
             landed,
         )?;
-        Ok(answer.get("restack").and_then(Value::as_bool) == Some(true))
+        Ok(answer.boolean("restack") == Some(true))
     }
 
     /// The chunk's H.264 MP4 made by the helper itself (a Mac's: VideoToolbox); `Ok(true)`: a frame of a plain chunk
@@ -468,15 +462,14 @@ impl WebKitPage {
             seek,
             landed,
         )?;
-        Ok(answer.get("restack").and_then(Value::as_bool) == Some(true))
+        Ok(answer.boolean("restack") == Some(true))
     }
 
     /// Whether the page leaves anything see-through now.
     pub fn probe_alpha(&self, wait: Duration) -> Result<bool, String> {
         Ok(self
             .ask_one(json!({ "op": "alpha" }), wait)?
-            .get("alpha")
-            .and_then(Value::as_bool)
+            .boolean("alpha")
             == Some(true))
     }
 

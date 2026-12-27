@@ -21,6 +21,7 @@
 //! Each video's reading is kept under `cache/style-references/<id>/`, so a second style from the same video never hears
 //! it again.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -611,18 +612,12 @@ fn rebuild(details: &Details, url: &str, lines: &[Line], marked: &Marked, voiced
 
 /// Opus's marks, held to the lines there are.
 fn marked_of(answer: &Value, count: usize) -> Result<Marked, String> {
-    let list = |field: &str| {
-        answer
-            .get(field)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
+    let list = |field: &str| answer.items(field).to_vec();
     let stretches = |field: &str| -> Vec<Stretch> {
         list(field)
             .iter()
             .filter_map(|one| {
-                let (from, to) = (one.get("from")?.as_i64()?, one.get("to")?.as_i64()?);
+                let (from, to) = (one.signed("from")?, one.signed("to")?);
                 let to = usize::try_from(to).ok()?.min(count);
                 let from = usize::try_from(from.max(1)).ok()?;
                 (from <= to).then(|| Stretch {
@@ -648,8 +643,8 @@ fn marked_of(answer: &Value, count: usize) -> Result<Marked, String> {
         voices: list("voices")
             .iter()
             .filter_map(|one| {
-                let voice = one.get("voice")?.as_str()?.to_owned();
-                Some((voice, one.get("who")?.as_str()?.trim().to_owned()))
+                let voice = one.string("voice")?.to_owned();
+                Some((voice, one.string("who")?.trim().to_owned()))
             })
             .collect(),
         narration,
@@ -728,15 +723,13 @@ async fn details_of(app: &App, id: &str) -> Result<Details, youtube::Unanswered>
     Ok(Details {
         title: or(&["title"], id),
         channel: or(&["channel", "uploader"], "a YouTube channel"),
-        seconds: info.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        seconds: info.number("duration").unwrap_or(0.0),
         chapters: info
-            .get("chapters")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("chapters")
+            .iter()
             .filter_map(|one| {
-                let at = one.get("start_time")?.as_f64()?;
-                Some((at, one.get("title")?.as_str()?.to_owned()))
+                let at = one.number("start_time")?;
+                Some((at, one.string("title")?.to_owned()))
             })
             .collect(),
         description: store::text(&info, "description").to_owned(),
@@ -1012,13 +1005,10 @@ async fn expanded(
                     continue;
                 }
             };
-        let number =
-            |video: &Value, field: &str| video.get(field).and_then(Value::as_f64).unwrap_or(0.0);
+        let number = |video: &Value, field: &str| video.number(field).unwrap_or(0.0);
         let mut long: Vec<&Value> = found
-            .get("videos")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("videos")
+            .iter()
             .filter(|video| (360.0..=LONGEST_S).contains(&number(video, "seconds")))
             .collect();
         long.sort_by(|a, b| number(b, "views").total_cmp(&number(a, "views")));

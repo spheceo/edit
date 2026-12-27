@@ -15,6 +15,7 @@
 //! than 200 is `Refused` in the relay's own words (`failure`), an answer
 //! that isn't JSON is `Invalid`.
 
+use crate::fields::Fields as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -112,12 +113,7 @@ pub fn failure(code: u16, body: &[u8], feature: &str) -> String {
     let text = String::from_utf8_lossy(body);
     let message = serde_json::from_str::<Value>(&text)
         .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+        .and_then(|value| value.owned_string("error"))
         .unwrap_or_else(|| text.chars().take(300).collect());
     if code == 404 && message == "not found" {
         return format!("Edit's relay doesn't do {feature} yet (it needs deploying).");

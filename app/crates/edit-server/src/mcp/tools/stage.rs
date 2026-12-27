@@ -9,6 +9,7 @@
 //! base_rev may be behind what the others saved since, and it's reviewed for what's in it alone.
 //! A stage whose operations were refused is kept whole: the next call gives `fixes` (plan.rs) and the rest runs as given.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
@@ -132,7 +133,7 @@ pub fn compact_report(text: &str) -> String {
         let Some(fields) = issue.as_object() else {
             return text.to_owned();
         };
-        let Some(kind) = fields.get("kind").and_then(Value::as_str) else {
+        let Some(kind) = fields.string("kind") else {
             return text.to_owned();
         };
         let key = format!(
@@ -160,14 +161,7 @@ pub fn compact_report(text: &str) -> String {
                 .collect();
             let table: Vec<Value> = rows
                 .iter()
-                .map(|row| {
-                    Value::Array(
-                        columns
-                            .iter()
-                            .map(|key| row.get(key).cloned().unwrap_or(Value::Null))
-                            .collect(),
-                    )
-                })
+                .map(|row| Value::Array(columns.iter().map(|key| row.value_or_null(key)).collect()))
                 .collect();
             Some(json!({ "common": common, "columns": columns, "rows": table }))
         })
@@ -318,11 +312,7 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
     let sounds = list(call.args.get("sounds"), "sounds")?;
     let mut ids = Vec::new();
     for sound in &sounds {
-        match sound
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        {
+        match sound.string("id").filter(|id| !id.is_empty()) {
             Some(id) => ids.push(id.to_owned()),
             None => return Err("Every sound needs its library id".into()),
         }
@@ -335,7 +325,7 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
     }
     let sources: HashSet<&str> = masks
         .iter()
-        .filter_map(|mask| mask.get("media_id").and_then(Value::as_str))
+        .filter_map(|mask| mask.string("media_id"))
         .collect();
     if sources.len() != masks.len() {
         return Err("Combine masks for each source into one list".into());
@@ -481,7 +471,7 @@ async fn run(
     let ids: Vec<String> = steps
         .iter()
         .filter(|(tool, _)| *tool == "add_from_library")
-        .filter_map(|(_, args)| args.get("id").and_then(Value::as_str).map(str::to_owned))
+        .filter_map(|(_, args)| args.owned_string("id"))
         .collect();
     if !ids.is_empty() {
         prepare_sounds(call, &ids).await?;
@@ -496,7 +486,7 @@ async fn run(
             let reported = match response.first() {
                 Some(Content::Text(report)) => serde_json::from_str::<Value>(report)
                     .ok()
-                    .and_then(|report| report.get("rev").and_then(Value::as_u64)),
+                    .and_then(|report| report.unsigned("rev")),
                 _ => None,
             };
             if !reported.is_some_and(|rev| still(call, section, rev)) {

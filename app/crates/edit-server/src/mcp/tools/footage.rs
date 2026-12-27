@@ -15,6 +15,7 @@
 //!
 //! Confirm candidate cuts at frame precision before interpolating a slowed clip.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -241,11 +242,11 @@ pub(crate) struct Footage {
 fn word_times(app: &App, path: &str) -> Option<Vec<(f64, f64)>> {
     let raw = std::fs::read(app.media.paths(path).transcript).ok()?;
     let value: Value = serde_json::from_slice(&raw).ok()?;
-    let words = value.get("words")?.as_array()?;
+    let words = value.array("words")?;
     Some(
         words
             .iter()
-            .filter_map(|word| Some((word.get("start")?.as_f64()?, word.get("end")?.as_f64()?)))
+            .filter_map(|word| Some((word.number("start")?, word.number("end")?)))
             .collect(),
     )
 }
@@ -586,8 +587,8 @@ fn listed(
 /// The tool's arguments as the clean reads them (clean.ts `CleanProjectArgs`).
 pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
     let mut out = Map::new();
-    let string = |name: &str| args.get(name).and_then(Value::as_str);
-    let number = |name: &str| args.get(name).and_then(Value::as_f64);
+    let string = |name: &str| args.string(name);
+    let number = |name: &str| args.number(name);
     if let Some(media) = string("media") {
         out.insert("media".to_owned(), json!(media));
     }
@@ -606,10 +607,7 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
     }
     if let Some(overrides) = listed(args.get("overrides"), |item| match item {
         Value::String(spec) => override_spec(spec).map(Some),
-        Value::Object(rec) => match (
-            rec.get("selector").and_then(Value::as_str),
-            rec.get("method").and_then(Value::as_str),
-        ) {
+        Value::Object(rec) => match (rec.string("selector"), rec.string("method")) {
             (Some(selector), Some(method)) => Ok(Some(json!([selector, clean_method(method)?]))),
             _ => Ok(None),
         },
@@ -620,21 +618,16 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
     if let Some(ranges) = listed(args.get("ranges"), |item| match item {
         Value::String(spec) => range_spec(spec).map(Some),
         Value::Object(rec) => {
-            let (Some(start), Some(method)) = (
-                rec.get("start").and_then(Value::as_f64),
-                rec.get("method").and_then(Value::as_str),
-            ) else {
+            let (Some(start), Some(method)) = (rec.number("start"), rec.string("method")) else {
                 return Ok(None);
             };
             let mut one = Map::new();
             one.insert("start".to_owned(), json!(start));
             one.insert(
                 "end".to_owned(),
-                rec.get("end")
-                    .and_then(Value::as_f64)
-                    .map_or(Value::Null, |end| json!(end)),
+                rec.number("end").map_or(Value::Null, |end| json!(end)),
             );
-            if let Some(selector) = rec.get("selector").and_then(Value::as_str) {
+            if let Some(selector) = rec.string("selector") {
                 one.insert("selector".to_owned(), json!(selector));
             }
             one.insert("method".to_owned(), json!(clean_method(method)?));
@@ -648,9 +641,8 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
         Value::String(spec) => region_spec(spec).map(Some),
         Value::Object(rec) => {
             let bbox = rec
-                .get("box")
-                .and_then(Value::as_array)
-                .or_else(|| rec.get("bbox").and_then(Value::as_array))
+                .array("box")
+                .or_else(|| rec.array("bbox"))
                 .filter(|bbox| bbox.len() == 4)
                 .and_then(|bbox| {
                     bbox.iter()
@@ -663,8 +655,8 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
                     .and_then(Value::as_f64)
                     .or_else(|| rec.get(b).and_then(Value::as_f64))
             };
-            let method = rec.get("method").and_then(Value::as_str);
-            let subs = rec.get("kind").and_then(Value::as_str) == Some("subs")
+            let method = rec.string("method");
+            let subs = rec.string("kind") == Some("subs")
                 || rec.get("subs") == Some(&Value::Bool(true))
                 || method.is_some_and(|method| method.eq_ignore_ascii_case("subs"));
             let mut one = Map::new();
@@ -678,7 +670,7 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
             if let Some(method) = method.filter(|method| !method.eq_ignore_ascii_case("subs")) {
                 one.insert("method".to_owned(), json!(clean_method(method)?));
             }
-            if let Some(id) = rec.get("id").and_then(Value::as_str) {
+            if let Some(id) = rec.string("id") {
                 one.insert("id".to_owned(), json!(id));
             }
             if subs {
@@ -804,7 +796,7 @@ fn running_line(app: &App, key: &str) -> String {
         .unwrap_or_default();
     let percent = job
         .as_ref()
-        .and_then(|job| job.args.get("percent").and_then(Value::as_f64))
+        .and_then(|job| job.args.number("percent"))
         .map_or_else(
             || js_round(now.as_ref().map_or(0.0, |now| now.fraction) * 100.0),
             js_round,

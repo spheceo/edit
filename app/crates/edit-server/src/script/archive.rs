@@ -29,6 +29,7 @@
 //! which no push names again. A `restoredFor` without `back` (nightly-139 or before) doesn't end the footage sweep's
 //! archive here, and the relay keeps that archive too.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -185,11 +186,7 @@ static LOCAL: Mutex<()> = Mutex::new(());
 fn change_local(data: &Path, id: &str, edit: impl FnOnce(&mut Map<String, Value>)) {
     let _one = LOCAL.lock();
     let mut all = Arc::unwrap_or_clone(read(&local_path(data)));
-    let mut local = all
-        .get(id)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let mut local = all.object(id).cloned().unwrap_or_default();
     edit(&mut local);
     all.insert(id.to_owned(), Value::Object(local));
     let _ = std::fs::create_dir_all(data.join("cloud"));
@@ -203,11 +200,11 @@ pub fn keep_states(data: &Path, rows: &[Value]) {
     let states: Map<String, Value> = rows
         .iter()
         .filter_map(|row| {
-            let id = row.get("scriptId")?.as_str()?;
+            let id = row.string("scriptId")?;
             (set(row.get("archived")) || set(row.get("restore"))).then(|| {
                 (
                     id.to_owned(),
-                    json!({"archived": row.get("archived").cloned().unwrap_or(Value::Null), "restore": row.get("restore").cloned().unwrap_or(Value::Null)}),
+                    json!({"archived": row.value_or_null("archived"), "restore": row.value_or_null("restore")}),
                 )
             })
         })
@@ -635,7 +632,7 @@ fn keep_result(
             diag::warn("script", &format!("{name}: its footage isn't back: {why}"));
             change_local(data, id, |local| {
                 failed(local, &why, AGAIN_MS, false);
-                let tries = local.get("tries").and_then(Value::as_u64).unwrap_or(0);
+                let tries = local.unsigned("tries").unwrap_or(0);
                 local.insert("tries".to_owned(), json!(tries + 1));
             });
             Ok(Kept::Done(why))

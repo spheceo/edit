@@ -8,6 +8,7 @@
 //! places, skills and teaching are library_tools.rs's; `effect_footage` and `effect_track` are effect_inputs.rs's.
 //! `make_sound` is effect_sound.rs's and `effect_beneath` effect_beneath.rs's work, answered here.
 //! Reference comparisons use project pixels and the same grid on both sides.
+use crate::fields::Fields as _;
 #[path = "effect_compare.rs"]
 mod compare;
 pub(crate) mod settings;
@@ -63,14 +64,11 @@ pub struct Call {
 
 impl Call {
     fn string(&self, name: &str) -> Option<&str> {
-        self.args.get(name).and_then(Value::as_str)
+        self.args.string(name)
     }
 
     fn number(&self, name: &str) -> Option<f64> {
-        self.args
-            .get(name)
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite())
+        self.args.number(name).filter(|value| value.is_finite())
     }
 
     fn flag(&self, name: &str) -> bool {
@@ -442,20 +440,19 @@ async fn read_motion(
 }
 
 fn motion_summary(answer: &Value, first: u64, last: u64) -> Option<(String, Vec<u64>)> {
-    let mut words = answer.get("motion")?.as_str()?.trim().to_owned();
+    let mut words = answer.string("motion")?.trim().to_owned();
     if words.is_empty() {
         return None;
     }
-    for problem in answer.get("problems")?.as_array()? {
+    for problem in answer.array("problems")? {
         words.push_str(&format!(
             "\nFrames {}. {}",
-            problem.get("frames")?.as_str()?,
-            problem.get("what")?.as_str()?
+            problem.string("frames")?,
+            problem.string("what")?
         ));
     }
     let mut picked: Vec<_> = answer
-        .get("frames")?
-        .as_array()?
+        .array("frames")?
         .iter()
         .filter_map(Value::as_u64)
         .filter(|n| (first..=last).contains(n))
@@ -642,8 +639,7 @@ async fn fetch_font(call: Call) -> Answer {
         .ok_or("family is required: its name on Google Fonts (\"Reenie Beanie\", \"Caveat\")")?;
     let weights: Vec<u32> = call
         .args
-        .get("weights")
-        .and_then(Value::as_array)
+        .array("weights")
         .map(|all| {
             all.iter()
                 .filter_map(Value::as_u64)
@@ -935,7 +931,7 @@ fn remove_files(dir: &Path, paths: &[String]) -> Result<Vec<String>, String> {
 
 async fn remove_effect_files(call: Call) -> Answer {
     let name = call.named()?;
-    let paths: Vec<String> = match call.args.get("paths").and_then(Value::as_array) {
+    let paths: Vec<String> = match call.args.array("paths") {
         Some(given) if !given.is_empty() && given.iter().all(Value::is_string) => given
             .iter()
             .filter_map(Value::as_str)
@@ -1048,8 +1044,7 @@ async fn restore_effect(call: Call) -> Answer {
     cloud_on(&call.app)?;
     let n = call
         .args
-        .get("version")
-        .and_then(Value::as_u64)
+        .unsigned("version")
         .filter(|n| *n >= 1)
         .ok_or("version is required: a version's number (effect_versions lists them)")?;
     let key = library::effect_key(&call.project, &name);

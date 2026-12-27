@@ -1,6 +1,7 @@
 //! The same spec path serves library inspection, import, editing, and teaching.
 //! Keep I/O off the async workers. Stage pictures and check all settings before
 //! publishing anything. The project gate also serialises cloud version saves.
+use crate::fields::Fields as _;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
@@ -50,7 +51,7 @@ pub(crate) fn managed(dir: &Path) -> bool {
         && fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|spec| spec.get("format").and_then(Value::as_str) == Some("edit.effect"))
+            .is_some_and(|spec| spec.string("format") == Some("edit.effect"))
 }
 
 /// A look can be a read of a different project, so never compile in that
@@ -81,8 +82,7 @@ fn resolve_pictures(
                 );
             }
             let id = fields
-                .get("media_id")
-                .and_then(Value::as_str)
+                .string("media_id")
                 .ok_or("media_id must be a project media ID")?;
             let time = fields
                 .get("time")
@@ -189,8 +189,8 @@ fn describe(
     staged: &BTreeSet<String>,
 ) -> Result<String, String> {
     let mut view = sheet.describe(
-        args.get("detail").and_then(Value::as_str) == Some("controls"),
-        args.get("field").and_then(Value::as_str),
+        args.string("detail") == Some("controls"),
+        args.string("field"),
     )?;
     let missing: serde_json::Map<String, Value> = sheet
         .media(false)?
@@ -230,10 +230,7 @@ fn edit(
         Ok(files) => files,
         Err(why) => return legacy(why),
     };
-    let detail = args
-        .get("detail")
-        .and_then(Value::as_str)
-        .unwrap_or("content");
+    let detail = args.string("detail").unwrap_or("content");
     if detail == "source" && !write {
         let source = files
             .get(PAGE)
@@ -288,8 +285,7 @@ fn edit(
     }
     if let Some(file) = sheet
         .values()
-        .get("screenshot")
-        .and_then(Value::as_str)
+        .string("screenshot")
         .filter(|_| sheet.pending())
     {
         let here = if added.contains(file) {

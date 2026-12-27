@@ -3,6 +3,7 @@
 //! Keep saved word and clip IDs so corrections and notes remain attached.
 use super::tidy::num;
 use super::{scripting, store, tidy, turns};
+use crate::fields::Fields as _;
 use crate::{transcribe, App};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -40,12 +41,7 @@ fn stretches(script: &Value) -> Vec<[f64; 2]> {
             joined.push([a, b]);
         }
     }
-    for span in script
-        .get("exact")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for span in script.items("exact") {
         let (Some(a), Some(b)) = (
             span.get(0).and_then(Value::as_f64),
             span.get(1).and_then(Value::as_f64),
@@ -127,7 +123,7 @@ fn retime(
             let at = (h.start * 1000.).round().max(lo);
             anchors.push((a, num(word, "startMs"), at));
             if let Some(heard) = h.speaker.as_ref() {
-                if let Some(voice) = word.get("speaker").and_then(Value::as_str) {
+                if let Some(voice) = word.string("speaker") {
                     *votes
                         .entry(heard.clone())
                         .or_default()
@@ -364,19 +360,8 @@ fn inherit(before: &[tidy::Clip], after: &mut [tidy::Clip], map: &Mapping<'_>) -
         let mut moved = target.clone();
         moved.body.insert("notes".into(), notes.clone());
         tidy::retime_notes(old, &mut moved, map.old, map.words);
-        let mut kept = target
-            .body
-            .get("notes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for note in moved
-            .body
-            .get("notes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        let mut kept = target.body.items("notes").to_vec();
+        for note in moved.body.items("notes").iter() {
             kept.retain(|n| {
                 (note.get("id").is_none() || n.get("id") != note.get("id"))
                     && !(first
@@ -858,12 +843,8 @@ async fn run(
     let clips =
         super::edits::check_clips(store::clips(&changed).to_vec(), num(&changed, "durationMs"))
             .map_err(|e| e.message)?;
-    let mut exact = changed
-        .get("exact")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let kept = changed.get("exactKeyterms").and_then(Value::as_array);
+    let mut exact = changed.items("exact").to_vec();
+    let kept = changed.array("exactKeyterms");
     let shared = terms
         .iter()
         .filter(|name| {
@@ -904,7 +885,7 @@ async fn run(
                 fields.insert("exactKeyterms".into(), json!(shared));
                 fields.insert("words".into(), json!(store::words(&changed)));
                 fields.insert("clips".into(), Value::Array(clips));
-                if let Some(labels) = changed.get("speakers").and_then(Value::as_object) {
+                if let Some(labels) = changed.object("speakers") {
                     let saved = fields.entry("speakers").or_insert_with(|| json!({}));
                     for (id, label) in labels {
                         store::object(saved)

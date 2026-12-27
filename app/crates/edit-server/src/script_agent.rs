@@ -23,6 +23,7 @@
 //! - a note (or a revision's message) that may ask for more of the case's footage on YouTube goes to the footage
 //!   search first (script/finder.rs), which builds or revises after.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,7 +67,7 @@ fn body_of(bytes: &Bytes) -> Option<Value> {
 
 /// The upload ids of the files attached to a message (or kept with a build to start).
 pub fn files_of(given: &Value) -> Vec<String> {
-    let files = given.get("files").and_then(Value::as_array);
+    let files = given.array("files");
     files
         .into_iter()
         .flatten()
@@ -93,7 +94,7 @@ pub async fn build_route(
         return bad(NOT_JSON).into_response();
     };
     let asked = Message {
-        kind: given.get("kind").and_then(Value::as_str).map(str::to_owned),
+        kind: given.owned_string("kind"),
         review: given.get("review") != Some(&json!(false)),
         files: files_of(&given),
         ..Message::new(store::text(&given, "note"))
@@ -112,7 +113,7 @@ async fn revise_route(
         return bad(NOT_JSON).into_response();
     };
     let asked = Message {
-        focus: given.get("focus").cloned().unwrap_or(Value::Null),
+        focus: given.value_or_null("focus"),
         files: files_of(&given),
         ..Message::new(store::text(&given, "request").trim())
     };
@@ -136,8 +137,7 @@ pub(crate) async fn follow_up(app: &Arc<App>, id: &str, asked: &Message) -> Resu
     let mut loaded = script_of(app, id)?;
     let targeted = asked
         .focus
-        .get("selected")
-        .and_then(Value::as_array)
+        .array("selected")
         .is_some_and(|ids| !ids.is_empty());
     if !targeted && !store::written(&loaded.2) {
         lanes::refresh(app).await;
@@ -380,7 +380,7 @@ fn revise_loaded(
     if request.is_empty() {
         return Err("Say what to change.".to_owned());
     }
-    let selected = asked.focus.get("selected").and_then(Value::as_array);
+    let selected = asked.focus.array("selected");
     let written = store::written(&script);
     if selected.into_iter().flatten().any(|clip| {
         !written
@@ -449,20 +449,18 @@ fn clips_hash(script: &Value) -> String {
 /// A revision is safe to reissue only against the script it was asked on.
 /// A save that landed just before a crash has already changed its revision.
 fn can_continue(kept: &Value, script: &Value, now: u64) -> bool {
-    let at = kept.get("at").and_then(Value::as_u64);
-    let revision = kept.get("revision").and_then(Value::as_u64);
+    let at = kept.unsigned("at");
+    let revision = kept.unsigned("revision");
     store::text(kept, "kind") == "revise"
         && !store::text(kept, "request").trim().is_empty()
         && store::text(kept, "request").chars().count() <= 8_000
         && at.is_some_and(|at| at <= now && now - at <= 6 * 3_600_000)
-        && kept
-            .get("attempts")
-            .and_then(Value::as_u64)
+        && kept.unsigned("attempts")
             .is_some_and(|n| n <= 2) // jobs.rs IN_A_ROW
         && revision.is_some()
-        && revision == script.get("revision").and_then(Value::as_u64)
-        && kept.get("channel").and_then(Value::as_str)
-            == script.get("channel").and_then(Value::as_str)
+        && revision == script.unsigned("revision")
+        && kept.string("channel")
+            == script.string("channel")
         && store::text(kept, "clipsHash") == clips_hash(script)
         && store::text(script, "status") == "ready"
         && !store::truthy(script.get("stoppedAt"))
@@ -479,13 +477,10 @@ fn run_revision(
 ) -> Result<Value, String> {
     let title = store::text(script, "title");
     let request = store::text(&kept, "request").to_owned();
-    let resumed = kept
-        .get("attempts")
-        .and_then(Value::as_u64)
-        .is_some_and(|n| n > 0);
+    let resumed = kept.unsigned("attempts").is_some_and(|n| n > 0);
     let revision = Revision {
         request: request.clone(),
-        focus: kept.get("focus").cloned().unwrap_or(Value::Null),
+        focus: kept.value_or_null("focus"),
         said: (!resumed).then_some(request),
         own: false,
     };
@@ -551,7 +546,7 @@ pub(crate) fn resume_revision(app: &Arc<App>, data: &Path, id: &str) -> bool {
     let Some(mut kept) = store::object(&mut status).remove("resume") else {
         return false;
     };
-    let Some(attempts) = kept.get("attempts").and_then(Value::as_u64) else {
+    let Some(attempts) = kept.unsigned("attempts") else {
         return false;
     };
     store::object(&mut kept).insert("attempts".into(), json!(attempts.saturating_add(1)));

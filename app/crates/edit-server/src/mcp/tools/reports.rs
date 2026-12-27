@@ -9,6 +9,7 @@
 //! - `addons`: what this channel could have and has. Setting one (`set_addon`) saves a library skill read again for the
 //!   turn, which comes with S6b's turn; it answers as pending until then.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -110,8 +111,7 @@ pub struct Problem {
 /// What one report says, or why not when it can't (agent_reports.ts `problemFrom`).
 pub fn problem_from(args: &Value) -> Result<Problem, String> {
     let field = |name: &str, most: usize| -> String {
-        args.get(name)
-            .and_then(Value::as_str)
+        args.string(name)
             .map(|said| said.trim().chars().take(most).collect())
             .unwrap_or_default()
     };
@@ -279,17 +279,13 @@ pub async fn set_ranges(call: ToolCall) -> Answer {
             .iter()
             .enumerate()
             .map(|(index, one)| {
-                let (Some(start), Some(end)) = (
-                    one.get("start").and_then(Value::as_f64),
-                    one.get("end").and_then(Value::as_f64),
-                ) else {
+                let (Some(start), Some(end)) = (one.number("start"), one.number("end")) else {
                     return Err(format!(
                         "ranges[{index}]: start and end are seconds on the timeline"
                     ));
                 };
                 let name = one
-                    .get("name")
-                    .and_then(Value::as_str)
+                    .string("name")
                     .filter(|name| !name.trim().is_empty())
                     .map_or_else(|| format!("Part {}", index + 1), str::to_owned);
                 #[allow(clippy::cast_possible_truncation)]

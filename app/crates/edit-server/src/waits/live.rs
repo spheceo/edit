@@ -208,10 +208,7 @@ impl Others for Live {
             if !error.is_empty() {
                 return Outcome::failed(error);
             }
-            let proposals = body
-                .get("proposals")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+            let proposals = body.array("proposals").map_or(0, Vec::len);
             let mut line = one_line(text(&job, "report"));
             if line.is_empty() {
                 line = format!("{title} done");
@@ -263,8 +260,7 @@ impl Others for Live {
                     .cloned()
                     .unwrap_or_default(),
                 state
-                    .get("notes")
-                    .and_then(Value::as_object)
+                    .object("notes")
                     .into_iter()
                     .flat_map(|rows| rows.values())
                     .filter(|n| n["project"] == id)
@@ -307,20 +303,17 @@ impl Others for Live {
             .map_err(|e| e.message())?;
         Ok(Some(CloudReview {
             url: string(&review, "url"),
-            versions: review
-                .get("versions")
-                .and_then(Value::as_array)
-                .map(|rows| {
-                    rows.iter()
-                        .filter_map(|v| {
-                            Some(Version {
-                                n: v.get("n")?.as_u64()?,
-                                deleted: v["deleted"] == true,
-                                meta: v["meta"].as_object().cloned().unwrap_or_default(),
-                            })
+            versions: review.array("versions").map(|rows| {
+                rows.iter()
+                    .filter_map(|v| {
+                        Some(Version {
+                            n: v.unsigned("n")?,
+                            deleted: v["deleted"] == true,
+                            meta: v["meta"].as_object().cloned().unwrap_or_default(),
                         })
-                        .collect()
-                }),
+                    })
+                    .collect()
+            }),
         }))
     }
 
@@ -342,7 +335,7 @@ impl Others for Live {
                     result.total = result.total.saturating_add(upload.total);
                     // Files for multiple languages upload in parallel.
                     result.left_ms = result.left_ms.max(upload.left_ms);
-                } else if let Some(key) = job.args.get("key").and_then(Value::as_str) {
+                } else if let Some(key) = job.args.string("key") {
                     missing.insert(key);
                 }
             }

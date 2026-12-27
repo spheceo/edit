@@ -19,6 +19,7 @@
 //! The file stays an array of plain objects, readable by hand, and is the same file the Bun server keeps: fields
 //! this server doesn't know are kept as they were read, and a row it can't read at all is written back untouched.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::Deref;
@@ -811,10 +812,7 @@ fn fresh(
         if !args.contains_key("same_count") {
             if let Some(count) = listed.args.get("same_count").filter(|one| one.is_number()) {
                 args.insert("same_count".to_owned(), count.clone());
-                args.insert(
-                    "same_why".to_owned(),
-                    listed.args.get("same_why").cloned().unwrap_or(Value::Null),
-                );
+                args.insert("same_why".to_owned(), listed.args.value_or_null("same_why"));
             }
         }
         if !args.contains_key("steps_seen") {
@@ -1626,7 +1624,7 @@ impl Inner {
         let _ = std::fs::remove_file(&path);
         let at = serde_json::from_str::<Value>(&text)
             .ok()
-            .and_then(|note| note.get("at").and_then(Value::as_f64))
+            .and_then(|note| note.number("at"))
             .unwrap_or(0.0);
         (now_ms() as f64 - at) < PLANNED_MS as f64
     }
@@ -1642,11 +1640,7 @@ impl Inner {
         if job.retry_at.is_some_and(|at| at > now) {
             return false;
         }
-        let bytes = job
-            .args
-            .get("room_bytes")
-            .and_then(Value::as_f64)
-            .filter(|bytes| *bytes > 0.0);
+        let bytes = job.args.number("room_bytes").filter(|bytes| *bytes > 0.0);
         let Some(bytes) = bytes else {
             return true;
         };
@@ -1724,11 +1718,7 @@ impl Inner {
                 if woken.get(&job.key).is_some_and(|(one, _)| *one == signal) {
                     continue;
                 }
-                let on = job
-                    .args
-                    .get("waiting_on")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                let on = job.args.owned_string("waiting_on");
                 let Some(said) = job.why.clone().or_else(|| on.clone()) else {
                     continue;
                 };
@@ -2348,7 +2338,7 @@ pub struct ChunkProgress {
 }
 
 pub fn chunk_progress(job: &Job, now: u64) -> Option<ChunkProgress> {
-    let number = |name: &str| job.args.get(name).and_then(Value::as_f64);
+    let number = |name: &str| job.args.number(name);
     let fraction = number("fraction")?;
     let moved = fraction - number("chunks_from").unwrap_or(0.0);
     let files = match (number("file_index"), number("file_count")) {

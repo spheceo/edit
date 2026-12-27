@@ -14,6 +14,7 @@
 //! A map site's picture of a place (satellite, aerial, a map's tiles) is refused unless the person asked for that kind
 //! (`map_allowed`, shared with `capture_evidence`): Edit's maps are edit-map's 3D city (map_source.ts).
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -525,12 +526,9 @@ pub fn person_said(entries: &[Value], words: &str) -> bool {
         return false;
     }
     entries.iter().any(|entry| {
-        let said = entry
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        entry.get("kind").and_then(Value::as_str) == Some("user")
-            && entry.get("by").and_then(Value::as_str) != Some("edit")
+        let said = entry.text("text");
+        entry.string("kind") == Some("user")
+            && entry.string("by") != Some("edit")
             && !said.starts_with("(Edit, automatically)")
             && squash(said).contains(&quote)
     })

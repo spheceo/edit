@@ -21,6 +21,7 @@
 //! failed (`GET /api/projects/{id}/languages`, the `languages` event) and starts one (`POST`, body `{language}`).
 //! The language's cached card text is shared by the edit and its earlier videos for the duration of that export.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -571,7 +572,7 @@ fn items(answer: &Value, list: &str) -> Vec<(usize, Value)> {
             items
                 .iter()
                 .filter_map(|item| {
-                    let n = usize::try_from(item.get("n").and_then(Value::as_u64)?).ok()?;
+                    let n = usize::try_from(item.unsigned("n")?).ok()?;
                     Some((n, item.clone()))
                 })
                 .collect()
@@ -1396,14 +1397,12 @@ async fn narrate(
     )
     .await?;
     Ok(answer
-        .get("lines")
-        .and_then(Value::as_array)
+        .array("lines")
         .map(|lines| {
             lines
                 .iter()
                 .filter_map(|line| {
-                    let cut_in =
-                        usize::try_from(line.get("cut_in").and_then(Value::as_u64)?).ok()?;
+                    let cut_in = usize::try_from(line.unsigned("cut_in")?).ok()?;
                     let words = nonblank(line.get("text"))?;
                     asked
                         .contains(&cut_in)

@@ -7,6 +7,7 @@
 //! A turn reads the review's notes (written by whoever holds the review link) or another project, never both: a note
 //! could steer it into handing another script to the reviewer.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -180,8 +181,7 @@ impl scoped::Session for Tools {
 
 /// An argument's words, None for none.
 fn filled<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
-    args.get(name)
-        .and_then(Value::as_str)
+    args.string(name)
         .map(str::trim)
         .filter(|text| !text.is_empty())
 }
@@ -355,10 +355,7 @@ async fn pictures(
 
 async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<Value>, String> {
     let queries: Vec<&str> = args
-        .get("queries")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .items("queries")
         .iter()
         .filter_map(Value::as_str)
         .map(str::trim)
@@ -474,7 +471,7 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
         );
     }
     let page = reviews::sheet(data, id);
-    if let Some(version) = page.approved.get("version").and_then(Value::as_i64) {
+    if let Some(version) = page.approved.signed("version") {
         return Ok(format!("v{version} of the script was approved, so its notes aren't fixed. Say so: the producer can take the approval back from Share."));
     }
     let had: HashSet<String> = session

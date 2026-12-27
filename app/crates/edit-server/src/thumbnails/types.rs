@@ -2,6 +2,7 @@
 //! JSON objects as the page and the drawing read them (design.rs checks and fills them in); the rest is typed, and
 //! whatever a newer Edit adds rides along untouched (`rest`).
 
+use crate::fields::Fields as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -77,13 +78,8 @@ fn earlier_shadows() -> [Map<String, Value>; 3] {
 }
 
 fn same_shadow(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
-    let text = |map: &Map<String, Value>| {
-        map.get("color")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_lowercase()
-    };
-    let number = |map: &Map<String, Value>, key: &str| map.get(key).and_then(Value::as_f64);
+    let text = |map: &Map<String, Value>| map.text("color").to_lowercase();
+    let number = |map: &Map<String, Value>, key: &str| map.number(key);
     text(a) == text(b)
         && ["opacity", "angle", "distance", "spread", "size"]
             .iter()

@@ -9,6 +9,7 @@
 //!   POST /api/projects/{id}/clean/detect   {media?, force?} → {items}
 //!   POST /api/projects/{id}/clean/remove   {…args} → {items}: the clean, held by the request (cancelled with it)
 
+use crate::fields::Fields as _;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -81,7 +82,7 @@ async fn verify(
     request: Request,
 ) -> ApiResult<Response> {
     let args = args_of(request).await?;
-    let media = args.get("media").and_then(Value::as_str).map(str::to_owned);
+    let media = args.owned_string("media");
     let items = blocking(move || clean::verify_project_media(&app, &id, media.as_deref()))
         .await?
         .map_err(bad)?;
@@ -131,12 +132,11 @@ async fn watermark(
 ) -> ApiResult<Response> {
     let args = args_of(request).await?;
     let media = args
-        .get("media")
-        .and_then(Value::as_str)
+        .string("media")
         .ok_or_else(|| bad("name one footage item with --media"))?;
     let span = serde_json::from_value(args.get("span").cloned().unwrap_or_default())
         .map_err(|_| bad("span must be [start, end] in seconds"))?;
-    let with_astra = args.get("astra").and_then(Value::as_bool).unwrap_or(false);
+    let with_astra = args.boolean("astra").unwrap_or(false);
     let overlays = args
         .get("overlays")
         .map(|v| serde_json::from_value(v.clone()))
@@ -159,8 +159,8 @@ async fn detect(
     }
     // Any body at all: one that isn't an object reads as none.
     let body: Map<String, Value> = args_of(request).await.unwrap_or_default();
-    let media = body.get("media").and_then(Value::as_str).map(str::to_owned);
-    let force = body.get("force").and_then(Value::as_bool) == Some(true);
+    let media = body.owned_string("media");
+    let force = body.boolean("force") == Some(true);
     let items = blocking(move || clean::detect_project_media(&app, &id, media.as_deref(), force))
         .await?
         .map_err(bad)?;

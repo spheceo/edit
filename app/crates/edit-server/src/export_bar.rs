@@ -14,6 +14,7 @@
 //! last export fetched back from the cloud so its unchanged chunks are copied, asked for once and alike at its start,
 //! as it starts rendering and when the disk runs out under it, with a margin of a tenth or a gigabyte.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,17 +87,17 @@ pub struct LastChunks {
 pub fn last_chunks(folder: &Path) -> Option<LastChunks> {
     let text = std::fs::read_to_string(folder.join("manifest-v1.json")).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
-    let output = PathBuf::from(value.get("output")?.as_str()?);
-    let size = value.get("size")?.as_u64()?;
-    let fps = value.get("fps")?.as_f64()?;
-    let listed = value.get("chunks")?.as_array()?;
+    let output = PathBuf::from(value.string("output")?);
+    let size = value.unsigned("size")?;
+    let fps = value.number("fps")?;
+    let listed = value.array("chunks")?;
     let chunks: Vec<(String, i64, i64)> = listed
         .iter()
         .filter_map(|one| {
             Some((
-                one.get("key")?.as_str()?.to_owned(),
-                one.get("at")?.as_i64()?,
-                one.get("frames")?.as_i64()?,
+                one.string("key")?.to_owned(),
+                one.signed("at")?,
+                one.signed("frames")?,
             ))
         })
         .collect();
@@ -121,16 +122,15 @@ pub struct ChunkPlan {
 pub fn read_plan(folder: &Path) -> Option<ChunkPlan> {
     let text = std::fs::read_to_string(folder.join("plan-v1.json")).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
-    let extension = value.get("extension")?.as_str()?.to_owned();
+    let extension = value.string("extension")?.to_owned();
     let chunks: Vec<(String, i64, i64)> = value
-        .get("chunks")?
-        .as_array()?
+        .array("chunks")?
         .iter()
         .filter_map(|one| {
             Some((
-                one.get("key")?.as_str()?.to_owned(),
-                one.get("start")?.as_i64()?,
-                one.get("end")?.as_i64()?,
+                one.string("key")?.to_owned(),
+                one.signed("start")?,
+                one.signed("end")?,
             ))
         })
         .collect();

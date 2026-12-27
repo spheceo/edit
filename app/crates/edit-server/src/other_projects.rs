@@ -7,6 +7,7 @@
 //! Read only. Never its review's notes: they're written by whoever holds its review link, and a note could steer the
 //! agent reading it.
 
+use crate::fields::Fields as _;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
@@ -105,10 +106,7 @@ fn all(app: &App, tests: bool) -> Vec<Other> {
                 channel: Some(store::text(&script, "channel"))
                     .filter(|one| !one.is_empty())
                     .map(str::to_owned),
-                updated: script
-                    .get("updatedAt")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default(),
+                updated: script.unsigned("updatedAt").unwrap_or_default(),
                 id,
             });
         }
@@ -271,7 +269,7 @@ struct Exchange {
 }
 
 fn at_of(value: &Value) -> u64 {
-    value.get("at").and_then(Value::as_u64).unwrap_or_default()
+    value.unsigned("at").unwrap_or_default()
 }
 
 /// An edit's chat: the person's own messages, never Edit's ("(Edit, automatically)").
@@ -279,7 +277,7 @@ fn edit_chat(app: &App, id: &str) -> Vec<Exchange> {
     let entries = std::fs::read(app.store.chat_path(id))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.get("entries").and_then(Value::as_array).cloned())
+        .and_then(|value| value.array("entries").cloned())
         .unwrap_or_default();
     let mut out: Vec<Exchange> = Vec::new();
     // Whether the last message is theirs: an answer to one of Edit's is no answer to theirs.
@@ -515,10 +513,8 @@ pub async fn pointed_at(app: &App, note: &str, own: &str) -> Result<Vec<(Other, 
     )
     .await?;
     let ids: Vec<&str> = answer
-        .get("ids")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("ids")
+        .iter()
         .filter_map(Value::as_str)
         .take(NOTE_PROJECTS)
         .collect();

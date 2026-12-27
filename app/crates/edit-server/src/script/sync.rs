@@ -6,6 +6,7 @@ use super::{
     tidy::{num, whole},
     versions,
 };
+use crate::fields::Fields as _;
 use crate::{script_handoff, script_layout, App};
 use edit_core::{Clip, ClipContent, Project, ScriptBlock, TrackKind};
 use serde_json::{json, Value};
@@ -355,15 +356,14 @@ fn from_edit(p: &Project, script: &Value, link: &Value) -> Result<Vec<Value>, St
             {
                 ensure_unchanged(c, kept)?;
                 store::object(c).insert("narration".into(), text.clone());
-                if let Some(mut notes) = c.get("notes").and_then(Value::as_array).cloned() {
+                if let Some(mut notes) = c.array("notes").cloned() {
                     for note in &mut notes {
                         let Some(anchor) = note.get("anchor") else {
                             continue;
                         };
                         let quote = store::text(anchor, "quote");
                         let near = anchor
-                            .get("start")
-                            .and_then(Value::as_u64)
+                            .unsigned("start")
                             .and_then(|n| usize::try_from(n).ok())
                             .filter(|n| *n <= 200_000);
                         if let Some(anchor) = super::blocks::note_anchor(script, c, quote, near) {

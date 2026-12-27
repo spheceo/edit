@@ -2,15 +2,13 @@
 //! shot's lead-in, leaving the cut and both sounds exactly where they were.
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 use super::common::{clip_from, clip_json};
+use crate::fields::Fields as _;
 use crate::mcp::registry::int_of;
 use edit_core::{ClipContent, Project, TrackKind};
 use serde_json::{json, Map, Value};
 
 pub(super) fn place(project: &mut Project, args: &Map<String, Value>) -> Result<Value, String> {
-    let kind = args
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or("transition needs kind")?;
+    let kind = args.string("kind").ok_or("transition needs kind")?;
     if kind != "open" {
         if let Some(why) = crate::checks::transitions::refused(project, kind) {
             return Err(why);

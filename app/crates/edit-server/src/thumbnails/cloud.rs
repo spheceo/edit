@@ -3,6 +3,7 @@
 //! and pushed behind (team_docs.rs). Pictures go to R2 under `edit/thumbnails/<id>/`, the team's overlays under
 //! `edit/thumbnails/assets/`.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,13 +23,13 @@ pub(super) async fn call(app: &App, kind: &str, path: &str, args: Value) -> Resu
 /// one beyond a stop's range is an old one, divided back to the stops it meant.
 pub fn with_stops(mut thumb: Thumbnail) -> Thumbnail {
     for layer in &mut thumb.design.layers {
-        if layer.get("kind").and_then(Value::as_str) != Some("image") {
+        if layer.string("kind") != Some("image") {
             continue;
         }
         let Some(adjust) = layer.get_mut("adjust").and_then(Value::as_object_mut) else {
             continue;
         };
-        if let Some(exposure) = adjust.get("exposure").and_then(Value::as_f64) {
+        if let Some(exposure) = adjust.number("exposure") {
             if exposure.abs() > 5.0 {
                 adjust.insert("exposure".into(), super::types::num(exposure / 50.0));
             }
@@ -52,7 +53,7 @@ impl Spec for ThumbnailsSpec {
         if found.is_null() {
             return Ok(None);
         }
-        let body = found.get("body").cloned().unwrap_or(Value::Null);
+        let body = found.value_or_null("body");
         let thumb: Thumbnail = serde_json::from_value(body)
             .map_err(|error| Failure::Said(format!("the cloud's thumbnail {id}: {error}")))?;
         Ok(Some(crate::team_docs::Fetched::new(
@@ -203,7 +204,7 @@ pub async fn team_assets(app: &App) -> Result<Vec<Value>, Failure> {
         .unwrap_or_default()
         .into_iter()
         .filter_map(|row| {
-            let mut body = row.get("body")?.as_object()?.clone();
+            let mut body = row.object("body")?.clone();
             body.insert("id".to_owned(), row.get("assetId")?.clone());
             Some(Value::Object(body))
         })

@@ -3,6 +3,7 @@
 //! saying what changed. Restoring one saves it as the script again, itself a new version. Kept beside the script
 //! (`versions/index.json` and `versions/<id>.json`, compact JSON), so they sync with it.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -21,7 +22,7 @@ pub fn snapshot_of(script: &Value) -> Value {
     json!({
         "clips": script.get("clips").cloned().unwrap_or_else(|| json!([])),
         "corrections": script.get("corrections").cloned().filter(Value::is_object).unwrap_or_else(|| json!({})),
-        "heading": script.get("heading").cloned().unwrap_or(Value::Null),
+        "heading": script.value_or_null("heading"),
     })
 }
 
@@ -60,28 +61,22 @@ pub fn read(dir: &Path, id: &str) -> Result<Value, String> {
         return Err("That version could not be read.".to_owned());
     }
     Ok(json!({
-        "clips": snapshot.get("clips").cloned().unwrap_or(Value::Null),
+        "clips": snapshot.value_or_null("clips"),
         "corrections": snapshot.get("corrections").cloned().filter(|one| !one.is_null()).unwrap_or_else(|| json!({})),
-        "heading": snapshot.get("heading").cloned().unwrap_or(Value::Null),
+        "heading": snapshot.value_or_null("heading"),
     }))
 }
 
 fn clips(snapshot: &Value) -> &[Value] {
-    snapshot
-        .get("clips")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    snapshot.items("clips")
 }
 
 fn is_cut_in(clip: &Value) -> bool {
-    clip.get("kind").and_then(Value::as_str) == Some("cut-in")
+    clip.string("kind") == Some("cut-in")
 }
 
 fn id_of(clip: &Value) -> String {
-    clip.get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned()
+    clip.text("id").to_owned()
 }
 
 fn ms(clip: &Value, field: &str) -> String {
@@ -117,24 +112,14 @@ pub fn summary(before: &Value, after: &Value) -> String {
             if !said.contains_key(&id) {
                 order.push(id.clone());
             }
-            said.insert(
-                id,
-                clip.get("narration")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            );
+            said.insert(id, clip.text("narration").to_owned());
         }
         (order, said)
     };
     let notes = |snapshot: &Value| -> usize {
         clips(snapshot)
             .iter()
-            .map(|clip| {
-                clip.get("notes")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len)
-            })
+            .map(|clip| clip.array("notes").map_or(0, Vec::len))
             .sum()
     };
     let (was_order, was) = footage(before);
@@ -215,16 +200,12 @@ pub fn summary(before: &Value, after: &Value) -> String {
         ));
     }
     let corrections = |snapshot: &Value| -> Map<String, Value> {
-        snapshot
-            .get("corrections")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default()
+        snapshot.object("corrections").cloned().unwrap_or_default()
     };
     if corrections(before) != corrections(after) {
         parts.push("spelling fixed".to_owned());
     }
-    let heading = |snapshot: &Value| snapshot.get("heading").cloned().unwrap_or(Value::Null);
+    let heading = |snapshot: &Value| snapshot.value_or_null("heading");
     if heading(before) != heading(after) {
         parts.push("heading changed".to_owned());
     }
@@ -321,7 +302,7 @@ pub fn carry_kept(dir: &Path, kept: &[Value]) {
     }
     versions.extend(back);
     versions.sort_by(|a, b| {
-        let at = |one: &Value| one.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+        let at = |one: &Value| one.number("at").unwrap_or(0.0);
         at(a).total_cmp(&at(b))
     });
     let _ = write_atomic(
@@ -355,11 +336,10 @@ fn record(
     }
     let merge = versions.last().is_some_and(|last| {
         restored.is_none()
-            && last.get("author").and_then(Value::as_str) == Some(author)
+            && last.string("author") == Some(author)
             && last.get("restored").is_none()
             && last
-                .get("at")
-                .and_then(Value::as_f64)
+                .number("at")
                 .is_some_and(|at| (now as f64) - at < MERGE_MS as f64)
     });
     let last_id = versions.last().map(id_of);
@@ -374,11 +354,7 @@ fn record(
             .unwrap_or_else(|| before.clone());
         let line = summary(&base, after);
         if let Some(last) = versions.last_mut().and_then(Value::as_object_mut) {
-            let id = last
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let id = last.text("id").to_owned();
             put(&id, after)?;
             last.insert("at".to_owned(), json!(now));
             last.insert("summary".to_owned(), json!(line));
@@ -415,7 +391,7 @@ fn record(
 
 /// The oldest versions past KEPT go; a Mac's version kept from an overtake ("kept") never does.
 fn trim(root: &Path, versions: &mut Vec<Value>) {
-    let kept_kind = |version: &Value| version.get("author").and_then(Value::as_str) == Some("kept");
+    let kept_kind = |version: &Value| version.string("author") == Some("kept");
     let mut over = versions
         .iter()
         .filter(|version| !kept_kind(version))

@@ -9,6 +9,7 @@
 //! The cleaned file's marker (`music removed`, house_rules.rs) says which source it is, what's cleaned and the
 //! crossfade each seam had before a brought-back piece set its own.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -63,8 +64,7 @@ pub fn cleaned_info(media: &Media) -> Option<Cleaned> {
         .note;
     let parsed: Value = serde_json::from_str(note).ok()?;
     let seams = parsed
-        .get("seams")
-        .and_then(Value::as_object)
+        .object("seams")
         .map(|seams| {
             seams
                 .iter()
@@ -614,12 +614,7 @@ async fn send_piece(
             let said = answer.text();
             let reason = serde_json::from_str::<Value>(&said)
                 .ok()
-                .and_then(|value| {
-                    value
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
+                .and_then(|value| value.owned_string("error"))
                 .unwrap_or_else(|| said.chars().take(300).collect());
             return Err(format!(
                 "music removal was refused ({}): {reason}",

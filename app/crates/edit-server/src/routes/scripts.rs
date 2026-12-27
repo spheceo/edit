@@ -14,6 +14,7 @@
 //!   POST /api/projects/{id}/research/{item}         {status, origin}: a found image kept, rejected or new again
 //!   GET  /api/projects/{id}/research/{item}/image   the found image (from the cloud the first time on another Mac)
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
 use axum::extract::{Path as UrlPath, RawQuery, Request, State};
@@ -288,15 +289,11 @@ async fn footage(
 ) -> ApiResult<Response> {
     live_or_404(&app, &id)?;
     let given = loose(request).await;
-    let file = given
-        .get("file")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let file = given.text("file").to_owned();
     may_write(&app, &id).await?.map_err(bad)?;
     if given.get("skip") == Some(&json!(true)) {
         project_script::skip_footage(&app, &id, &file).map_err(bad)?;
-    } else if let Some(url) = given.get("url").and_then(Value::as_str) {
+    } else if let Some(url) = given.string("url") {
         project_script::replace_footage(&app, &id, &file, url).map_err(bad)?;
     } else {
         return Err(bad("give url (another link) or skip: true"));
@@ -412,9 +409,9 @@ async fn research_image(
     live_or_404(&app, &id)?;
     let found = research::items(app.store.home(), &id)
         .into_iter()
-        .find(|own| own.get("id").and_then(Value::as_str) == Some(item.as_str()))
+        .find(|own| own.string("id") == Some(item.as_str()))
         .ok_or_else(|| not_found("no such found image"))?;
-    let file = std::path::PathBuf::from(found.get("file").and_then(Value::as_str).unwrap_or(""));
+    let file = std::path::PathBuf::from(found.text("file"));
     let path = crate::research_cloud::image(&app, &file)
         .await
         .map_err(crate::http::error::failed)?;

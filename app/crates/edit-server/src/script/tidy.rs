@@ -4,6 +4,7 @@
 //! `peaks.bin`). A clip's notes stay on the words they're about as it's split, joined or its edges move. Offsets into
 //! what a clip says are UTF-16 units, as the page counts them.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -67,10 +68,7 @@ impl Clip {
     }
 
     pub fn id(&self) -> &str {
-        self.body
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
+        self.body.text("id")
     }
 
     pub fn length(&self) -> f64 {
@@ -78,11 +76,7 @@ impl Clip {
     }
 
     fn notes(&self) -> Vec<Value> {
-        self.body
-            .get("notes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+        self.body.items("notes").to_vec()
     }
 
     /// The same clip over another range, under a new id and without its notes (a second piece is a new timestamp).
@@ -101,7 +95,7 @@ fn new_id() -> String {
 }
 
 pub(crate) fn num(value: &Value, field: &str) -> f64 {
-    value.get(field).and_then(Value::as_f64).unwrap_or(0.0)
+    value.number(field).unwrap_or(0.0)
 }
 
 /// A time as the script keeps it: whole milliseconds written whole.
@@ -132,10 +126,7 @@ pub fn words_of(script: &Value) -> Vec<Word> {
                     .to_owned(),
                 start: num(word, "startMs"),
                 end: num(word, "endMs"),
-                speaker: word
-                    .get("speaker")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                speaker: word.owned_string("speaker"),
             }
         })
         .collect()
@@ -256,7 +247,7 @@ pub(super) fn retime_notes(source: &Clip, clip: &mut Clip, old: &[Word], new: &[
             if quote.is_empty() {
                 return None;
             }
-            let at = usize::try_from(anchor.get("start")?.as_u64()?).ok()?;
+            let at = usize::try_from(anchor.unsigned("start")?).ok()?;
             let at = if before.get(at..at.checked_add(quote.len())?) == Some(&quote[..]) {
                 at
             } else {

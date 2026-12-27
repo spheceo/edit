@@ -2,6 +2,7 @@
 //! detections and clean settings alone. Optional logo calibration samples local keyframes.
 //! The two playable copies live in the preview cache, outside project sync.
 
+use crate::fields::Fields as _;
 mod astra;
 
 use crate::App;
@@ -181,8 +182,8 @@ fn compared_at(regions: &[Spanned], duration: f64) -> Vec<f64> {
 
 /// What a preview changed, before beside after, for the agent to see with its answer (#225).
 pub(crate) fn compare(made: &Value) -> Result<(edit_engine::render::RgbaImage, String), String> {
-    let text = |key: &str| made.get(key).and_then(Value::as_str).ok_or("no preview");
-    let number = |key: &str| made.get(key).and_then(Value::as_f64).ok_or("no preview");
+    let text = |key: &str| made.string(key).ok_or("no preview");
+    let number = |key: &str| made.number(key).ok_or("no preview");
     let (before, after) = (text("before")?, text("file")?);
     let regions: Vec<Spanned> = made
         .get("regions")

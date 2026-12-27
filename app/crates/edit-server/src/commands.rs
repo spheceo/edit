@@ -21,6 +21,7 @@
 //!       quietly as it starts).
 //!   --version
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -680,14 +681,11 @@ async fn support(args: Vec<String>) -> Result<(), String> {
     if let Some(project) = &project {
         // Not opened: GET /api/projects/{id} would change the owner's active project. The list honours their grants.
         let visible = request("/api/projects".to_owned(), None).await?;
-        let listed = visible
-            .get("projects")
-            .and_then(Value::as_array)
-            .is_some_and(|projects| {
-                projects
-                    .iter()
-                    .any(|one| one.get("id").and_then(Value::as_str) == Some(project.as_str()))
-            });
+        let listed = visible.array("projects").is_some_and(|projects| {
+            projects
+                .iter()
+                .any(|one| one.string("id") == Some(project.as_str()))
+        });
         if !listed {
             return Err(
                 "That project is not in the remote account's visible project list.".to_owned(),

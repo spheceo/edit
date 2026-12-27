@@ -7,6 +7,7 @@
 //!
 //! Language and channel marks are applied to a private copy, as in export.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -446,17 +447,13 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
     if let Some(every) = every {
         return dense_sheets(&call, &found, every).await;
     }
-    let given: Option<Vec<f64>> = call
-        .args
-        .get("times")
-        .and_then(Value::as_array)
-        .map(|times| {
-            times
-                .iter()
-                .filter_map(Value::as_f64)
-                .filter(|time| time.is_finite() && *time >= 0.0)
-                .collect()
-        });
+    let given: Option<Vec<f64>> = call.args.array("times").map(|times| {
+        times
+            .iter()
+            .filter_map(Value::as_f64)
+            .filter(|time| time.is_finite() && *time >= 0.0)
+            .collect()
+    });
     let frames: Vec<i64> = match given {
         Some(given) if !given.is_empty() => {
             if given.len() > 24 {
@@ -578,8 +575,7 @@ impl Zoom {
         }
         let n = |k: &str| {
             value
-                .get(k)
-                .and_then(Value::as_f64)
+                .number(k)
                 .map(|v| v.round() as u32)
                 .ok_or("zoom requires x, y, width and height in pixels")
         };
@@ -872,7 +868,7 @@ async fn study(call: &ToolCall, source: MediaFrames, start: f64, end: f64, count
         (0..shown_i)
             .map(|index| (first + index) as f64 / fps + 0.25 / fps)
             .collect()
-    } else if let Some(given) = call.args.get("times").and_then(Value::as_array) {
+    } else if let Some(given) = call.args.array("times") {
         let times: Vec<f64> = given
             .iter()
             .filter_map(Value::as_f64)

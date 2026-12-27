@@ -22,6 +22,7 @@
 //! an id that's the same every time it's asked (its file's short id), so `edit answer <p> <id> <value>` finds it.
 //! `/api/host/agents` is the agent's (routes/agent.rs).
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -85,7 +86,7 @@ fn pct(fraction: f64) -> String {
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
+    value.string(key)
 }
 
 fn one_space(text: &str) -> String {
@@ -265,11 +266,7 @@ fn import_of(app: &App, project: &Project) -> Value {
         return Value::Null;
     };
     let state = text(&job, "state").unwrap_or("").to_owned();
-    let files = job
-        .get("files")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let files = job.items("files").to_vec();
     let done = files
         .iter()
         .filter(|file| text(file, "state") == Some("done"))
@@ -278,7 +275,7 @@ fn import_of(app: &App, project: &Project) -> Value {
         .iter()
         .filter(|file| matches!(text(file, "state"), Some("downloading" | "cutting")))
         .collect();
-    let number = |file: &Value, key: &str| file.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    let number = |file: &Value, key: &str| file.number(key).unwrap_or(0.0);
     let bytes: f64 = fetching.iter().map(|file| number(file, "bytes")).sum();
     let of: f64 = fetching.iter().map(|file| number(file, "total")).sum();
     let error = text(&job, "error");
@@ -319,7 +316,7 @@ async fn holders_now(app: &Arc<App>) -> Holders {
         diag::warn("host", &format!("reading the cloud's locks: {error}"));
         return None;
     }
-    let rows = listed.get("projects")?.as_array()?;
+    let rows = listed.array("projects")?;
     Some(
         rows.iter()
             .filter_map(|row| {
@@ -376,8 +373,8 @@ fn renders_of(app: &App, id: &str, progress: &[Value]) -> Value {
     let rendering = running.first().map(|now| {
         let name = text(now, "name").unwrap_or("");
         let (drawn, frames) = (
-            now.get("done").and_then(Value::as_u64).unwrap_or(0),
-            now.get("total").and_then(Value::as_u64).unwrap_or(0),
+            now.unsigned("done").unwrap_or(0),
+            now.unsigned("total").unwrap_or(0),
         );
         let more = if running.len() > 1 {
             format!(" (then {} more)", running.len() - 1)
@@ -516,7 +513,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
         if state != "queued" && state != "running" {
             return None;
         }
-        let progress = row.get("progress").and_then(Value::as_f64).unwrap_or(0.0);
+        let progress = row.number("progress").unwrap_or(0.0);
         let line = if state == "queued" {
             text(&row, "waiting").unwrap_or("queued").to_owned()
         } else {
@@ -546,9 +543,9 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
     let line = running.then(|| {
         let status = crate::agent::slots::turn_status(app, id);
         crate::agent::slots::working_line(
-            status.get("since").and_then(Value::as_u64),
-            status.get("last").and_then(Value::as_str),
-            status.get("waiting").and_then(Value::as_bool) == Some(true),
+            status.unsigned("since"),
+            status.string("last"),
+            status.boolean("waiting") == Some(true),
             now_ms(),
         )
     });
@@ -612,8 +609,7 @@ pub fn in_flight(state: &Value) -> bool {
     let agent = state.get("agent");
     import.is_some_and(|import| text(import, "state") != Some("done"))
         || state
-            .get("questions")
-            .and_then(Value::as_array)
+            .array("questions")
             .is_some_and(|questions| !questions.is_empty())
         || agent.and_then(|agent| agent.get("running")) == Some(&Value::Bool(true))
         || agent
@@ -627,8 +623,7 @@ pub fn in_flight(state: &Value) -> bool {
             .get("renders")
             .is_some_and(|renders| !renders.is_null())
         || state
-            .get("library")
-            .and_then(Value::as_array)
+            .array("library")
             .is_some_and(|library| !library.is_empty())
         || state.get("export").is_some_and(|export| !export.is_null())
         || state.get("share").is_some_and(|share| !share.is_null())
@@ -806,8 +801,7 @@ pub fn note_project(app: &App, given: &str) -> ApiResult<Value> {
         .to_owned();
     let state = crate::reviews::read(app);
     let notes: Vec<&Value> = state
-        .get("notes")
-        .and_then(Value::as_object)
+        .object("notes")
         .map(|notes| notes.values().collect())
         .unwrap_or_default();
     let exact: Vec<&&Value> = notes
@@ -912,7 +906,7 @@ pub async fn review_project(app: &Arc<App>, link: &str) -> ApiResult<Value> {
             .map_or_else(|| otherwise.to_owned(), |live| live.project.name.clone())
     };
     let state = crate::reviews::read(app);
-    if let Some(shared) = state.get("shared").and_then(Value::as_object) {
+    if let Some(shared) = state.object("shared") {
         for (id, one) in shared {
             if text(one, "url").and_then(review_code).as_deref() == Some(code.as_str()) {
                 return Ok(json!({ "id": id, "name": name_of(id, id) }));
@@ -994,10 +988,8 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
     let view = crate::reviews::view(app, id).await;
     let state = crate::reviews::read(app);
     let notes: Vec<Value> = view
-        .get("notes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+        .items("notes")
+        .to_vec()
         .into_iter()
         .filter(|note| note.get("text").is_some_and(|one| !one.is_null()))
         .collect();
@@ -1005,7 +997,7 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
         .iter()
         .filter(|note| note.get("reply_to").is_none_or(Value::is_null))
         .map(|note| {
-            let frame = note.get("frame").and_then(Value::as_f64);
+            let frame = note.number("frame");
             let status = text(note, "status").unwrap_or("open");
             let fix = note.get("fix").filter(|fix| !fix.is_null());
             let unfixed = text(note, "unfixed");
@@ -1041,7 +1033,7 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
         match crate::edit_notes::list(app, id).await {
             Ok(rows) => {
                 for note in rows {
-                    let now = note.get("now").and_then(Value::as_f64);
+                    let now = note.number("now");
                     let key = format!("{APP_PREFIX}{}", text(&note, "id").unwrap_or_default());
                     let status = match text(&note, "status").unwrap_or("") {
                         "left" => format!("left open: {}", text(&note, "reason").unwrap_or("")),
@@ -1073,11 +1065,7 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
         }
     }
     out.sort_by(|a, b| {
-        let at = |note: &Value| {
-            note.get("at")
-                .and_then(Value::as_f64)
-                .unwrap_or(f64::INFINITY)
-        };
+        let at = |note: &Value| note.number("at").unwrap_or(f64::INFINITY);
         at(a).total_cmp(&at(b))
     });
     Ok(out)
@@ -1142,20 +1130,20 @@ fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
         "id": id,
         "short": short_id(&id),
         "title": title,
-        "channel": script.get("channel").cloned().unwrap_or(Value::Null),
-        "trello": script.get("trello").cloned().unwrap_or(Value::Null),
+        "channel": script.value_or_null("channel"),
+        "trello": script.value_or_null("trello"),
         "status": script_store::writing_state(script, building, failed),
-        "stage": script.get("stage").cloned().unwrap_or(Value::Null),
-        "revision": script.get("revision").and_then(Value::as_u64).unwrap_or(0),
+        "stage": script.value_or_null("stage"),
+        "revision": script.unsigned("revision").unwrap_or(0),
         "reviewUrl": review_text("url"),
         "reviewToken": review_text("token"),
         "reviewVersion": review_text("version"),
-        "proposalsCount": script.get("proposals").and_then(Value::as_array).map_or(0, Vec::len),
+        "proposalsCount": script.array("proposals").map_or(0, Vec::len),
         "building": building,
         "sharing": sharing,
         "importing": importing,
         "editProject": edit_project,
-        "updatedAt": script.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0),
+        "updatedAt": script.number("updatedAt").unwrap_or(0.0),
         "here": true,
         "holder": null,
     }))
@@ -1165,10 +1153,7 @@ fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
 fn cloud_row(raw: &Value) -> Option<Value> {
     let id = text(raw, "scriptId")?.to_owned();
     let empty = Map::new();
-    let summary = raw
-        .get("summary")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
+    let summary = raw.object("summary").unwrap_or(&empty);
     let from_summary = |key: &str| summary.get(key).cloned().filter(|one| !one.is_null());
     let holder = raw
         .get("lock")
@@ -1178,12 +1163,7 @@ fn cloud_row(raw: &Value) -> Option<Value> {
     let title = text(raw, "title")
         .filter(|title| !title.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            summary
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+        .or_else(|| summary.owned_string("title"))
         .unwrap_or_else(|| id.clone());
     Some(json!({
         "id": id,
@@ -1193,15 +1173,15 @@ fn cloud_row(raw: &Value) -> Option<Value> {
         "trello": from_summary("trello").filter(Value::is_string).unwrap_or(Value::Null),
         "status": from_summary("status").filter(Value::is_string).unwrap_or_else(|| json!("cloud")),
         "stage": from_summary("stage").filter(Value::is_string).unwrap_or(Value::Null),
-        "revision": raw.get("rev").and_then(Value::as_u64).unwrap_or(0),
+        "revision": raw.unsigned("rev").unwrap_or(0),
         "reviewUrl": from_summary("reviewUrl").filter(Value::is_string).unwrap_or(Value::Null),
         "reviewToken": null,
         "reviewVersion": from_summary("reviewVersion").filter(Value::is_number).unwrap_or(Value::Null),
-        "proposalsCount": summary.get("proposalsCount").and_then(Value::as_u64).unwrap_or(0),
+        "proposalsCount": summary.unsigned("proposalsCount").unwrap_or(0),
         "building": false,
         "sharing": null,
         "editProject": null,
-        "updatedAt": raw.get("updatedAt").and_then(Value::as_f64).or_else(|| summary.get("updatedAt").and_then(Value::as_f64)).unwrap_or(0.0),
+        "updatedAt": raw.number("updatedAt").or_else(|| summary.number("updatedAt")).unwrap_or(0.0),
         "here": false,
         "holder": holder,
     }))
@@ -1250,7 +1230,7 @@ pub async fn list_scripts(app: &Arc<App>, cloud: bool) -> ApiResult<Vec<Value>> 
         }
     }
     rows.sort_by(|a, b| {
-        let at = |row: &Value| row.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0);
+        let at = |row: &Value| row.number("updatedAt").unwrap_or(0.0);
         at(b).total_cmp(&at(a))
     });
     Ok(rows)
@@ -1540,7 +1520,7 @@ fn opening_of(clips: &[Value], applies: bool) -> bool {
     if runs.len() < 3 || runs.get(1).is_none_or(Vec::is_empty) {
         return false;
     }
-    let ms = |clip: &Value, key: &str| clip.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    let ms = |clip: &Value, key: &str| clip.number(key).unwrap_or(0.0);
     let later: Vec<&Value> = runs.iter().skip(2).flatten().copied().collect();
     runs.get(1).into_iter().flatten().all(|clip| {
         let (start, end) = (ms(clip, "startMs"), ms(clip, "endMs"));
@@ -1565,18 +1545,16 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
     let script = script_store::read(&dir)?;
     let title = text(&script, "title").unwrap_or("");
     let notes_of = |clip: &Value| -> Vec<Value> {
-        clip.get("notes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+        clip.items("notes")
+            .iter()
             .filter_map(|note| note.get("text").cloned())
             .collect()
     };
     let roles = purposes(&script);
     let parts = script_store::parts(&script);
     let words = script_store::words(&script);
-    let corrections = script.get("corrections").and_then(Value::as_object);
-    let ms = |value: &Value, key: &str| value.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    let corrections = script.object("corrections");
+    let ms = |value: &Value, key: &str| value.number(key).unwrap_or(0.0);
     let shown_word = |word: &Value| -> String {
         let id = text(word, "id").unwrap_or("");
         corrections
@@ -1586,18 +1564,14 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
             .unwrap_or("")
             .to_owned()
     };
-    let proposals = script
-        .get("proposals")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let proposals = script.items("proposals").to_vec();
     let mut cue = 0;
     let clips = script_store::clips(&script);
     let items: Vec<Value> = clips
         .iter()
         .enumerate()
         .map(|(index, clip)| {
-            let id = clip.get("id").cloned().unwrap_or(Value::Null);
+            let id = clip.value_or_null("id");
             if script_store::is_cut_in(clip) {
                 let role = roles
                     .get(cue)
@@ -1691,10 +1665,9 @@ fn known_script_notes(data: &Path) -> Vec<(Option<String>, Value)> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null);
-    let links = known.get("links").and_then(Value::as_object);
+    let links = known.object("links");
     known
-        .get("notes")
-        .and_then(Value::as_object)
+        .object("notes")
         .into_iter()
         .flat_map(Map::values)
         .map(|note| {
@@ -1716,7 +1689,7 @@ fn script_notes(data: &Path, id: &str) -> Vec<Value> {
         .map(|(_, note)| note)
         .collect();
     notes.sort_by(|a, b| {
-        let at = |note: &Value| note.get("createdAt").and_then(Value::as_f64).unwrap_or(0.0);
+        let at = |note: &Value| note.number("createdAt").unwrap_or(0.0);
         at(a).total_cmp(&at(b))
     });
     notes
@@ -1736,20 +1709,20 @@ pub async fn script_feedback(app: &Arc<App>, reference: &str) -> ApiResult<Value
         .filter(|note| note.get("parentId").is_none_or(Value::is_null) && !deleted(note))
         .map(|note| {
             let anchor = note.get("anchor").filter(|anchor| anchor.is_object());
-            let id = note.get("id").cloned().unwrap_or(Value::Null);
+            let id = note.value_or_null("id");
             json!({
                 "id": id,
-                "version": note.get("version").cloned().unwrap_or(Value::Null),
-                "author": note.get("author").cloned().unwrap_or(Value::Null),
-                "text": note.get("text").cloned().unwrap_or(Value::Null),
+                "version": note.value_or_null("version"),
+                "author": note.value_or_null("author"),
+                "text": note.value_or_null("text"),
                 "quote": anchor.and_then(|anchor| anchor.get("quote")).filter(|one| one.is_string()).cloned().unwrap_or(Value::Null),
                 "blockId": anchor.and_then(|anchor| anchor.get("blockId")).filter(|one| one.is_string()).cloned().unwrap_or(Value::Null),
-                "intent": note.get("intent").cloned().unwrap_or(Value::Null),
-                "replacement": note.get("replacement").cloned().unwrap_or(Value::Null),
-                "status": note.get("status").cloned().unwrap_or(Value::Null),
-                "fix": note.get("fixSummary").cloned().unwrap_or(Value::Null),
-                "createdAt": note.get("createdAt").cloned().unwrap_or(Value::Null),
-                "updatedAt": note.get("updatedAt").cloned().unwrap_or(Value::Null),
+                "intent": note.value_or_null("intent"),
+                "replacement": note.value_or_null("replacement"),
+                "status": note.value_or_null("status"),
+                "fix": note.value_or_null("fixSummary"),
+                "createdAt": note.value_or_null("createdAt"),
+                "updatedAt": note.value_or_null("updatedAt"),
                 "replies": all
                     .iter()
                     .filter(|reply| reply.get("parentId") == Some(&id) && !deleted(reply))

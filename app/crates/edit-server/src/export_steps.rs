@@ -14,6 +14,7 @@
 //! A pending request says when it's making a language version and lists graphics in timeline order when it waits
 //! for their renders. Frame counters give each render its own pace.
 
+use crate::fields::Fields as _;
 mod share;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -740,19 +741,10 @@ fn table_rows(app: &App) -> HashMap<String, Activity> {
         let mut row = Activity {
             id: job.project.clone(),
             name: live.project.name.clone(),
-            path: job
-                .args
-                .get("output")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
+            path: job.args.text("output").to_owned(),
             progress: 0.0,
             updated_ms: job.updated_ms,
-            note: job
-                .args
-                .get("note")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            note: job.args.owned_string("note"),
             ..Activity::default()
         };
         if job.state == State::Failed {

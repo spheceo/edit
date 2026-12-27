@@ -1,6 +1,7 @@
 //! Firecrawl Local is an optional, separately shipped executable. It runs with
 //! cloud services disabled and its own public-only check on every request.
 use super::{host_of, regex, Page};
+use crate::fields::Fields as _;
 use crate::{browser, config, process, research};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -182,8 +183,7 @@ pub(super) async fn read(url: &str) -> Result<Page, String> {
     let key = url.to_owned();
     let found = tokio::task::spawn_blocking(move || {
         let mut result = scrape(&binary, &key)?;
-        if result.get("success").and_then(Value::as_bool) != Some(true)
-            && result.get("code").and_then(Value::as_str) == Some("FETCH_FAILED")
+        if result.boolean("success") != Some(true) && result.string("code") == Some("FETCH_FAILED")
         {
             result = scrape(&binary, &key)?;
         }

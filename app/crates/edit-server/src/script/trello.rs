@@ -10,6 +10,7 @@
 //! A card says its channel: one remembered for its board/list on this machine (`<data>/trello-channels.json`), the
 //! channel whose Trello board it's on, or else the one channel a label of the card names.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -91,8 +92,7 @@ pub(crate) async fn trello(
 
 pub(crate) fn refusal(status: u16, value: &Value) -> String {
     value
-        .get("error")
-        .and_then(Value::as_str)
+        .string("error")
         .map_or_else(|| format!("Trello refused ({status})"), str::to_owned)
 }
 
@@ -205,8 +205,7 @@ impl Trello {
         let board = place_id(place.get("board"));
         let memory = self.memory(data);
         let entries: Vec<(String, Value)> = memory
-            .get("places")
-            .and_then(Value::as_object)
+            .object("places")
             .map(|all| {
                 all.iter()
                     .map(|(key, row)| (key.clone(), row.clone()))
@@ -290,9 +289,9 @@ impl Trello {
                     one.pointer("/trello/lanes")
                         .and_then(Value::as_array)
                         .is_some_and(|lanes| {
-                            lanes.iter().any(|lane| {
-                                lane.get("id").and_then(Value::as_str) == Some(list_id.as_str())
-                            })
+                            lanes
+                                .iter()
+                                .any(|lane| lane.string("id") == Some(list_id.as_str()))
                         })
                 })
                 .collect();
@@ -977,18 +976,12 @@ fn base_card(
     let mut card = Map::new();
     card.insert(
         "id".to_owned(),
-        json!(given
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or(fallback_id)),
+        json!(given.string("id").unwrap_or(fallback_id)),
     );
     card.insert("name".to_owned(), json!(name));
     card.insert(
         "url".to_owned(),
-        json!(given
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or(fallback_url)),
+        json!(given.string("url").unwrap_or(fallback_url)),
     );
     card.insert("labels".to_owned(), json!(labels));
     card.insert(
@@ -1025,7 +1018,7 @@ pub fn parse(
     compilation: bool,
     titles: &[String],
 ) -> Option<Value> {
-    let name = clip(given.get("name")?.as_str()?.trim(), 180);
+    let name = clip(given.string("name")?.trim(), 180);
     let labels = strings(given.get("labels"));
     if !compilation
         && labels
@@ -1092,14 +1085,7 @@ pub fn pasted_card(
     link: &str,
     titles: &[String],
 ) -> Value {
-    let name = clip(
-        value
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("Trello card")
-            .trim(),
-        180,
-    );
+    let name = clip(value.string("name").unwrap_or("Trello card").trim(), 180);
     let more: Vec<String> = ["attachmentLabels", "attachments", "checklists", "comments"]
         .iter()
         .flat_map(|field| strings(value.get(*field)))
@@ -1162,13 +1148,11 @@ pub async fn cards(app: &App, data: &Path, list: &str, titles: &[String]) -> Res
     .map_err(|(status, value)| refusal(status, &value))?;
     let compilation = list == "comp";
     let parsed: Vec<Value> = value
-        .get("cards")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice)
+        .items("cards")
         .iter()
         .filter_map(|card| parse(app, data, card, compilation, titles))
         .collect();
-    Ok(json!({"list": value.get("list").and_then(Value::as_str).unwrap_or(list), "cards": parsed}))
+    Ok(json!({"list": value.string("list").unwrap_or(list), "cards": parsed}))
 }
 
 const NOT_A_CARD: &str =
@@ -1251,7 +1235,7 @@ pub(crate) async fn card_of(app: &App, project: &str) -> Option<String> {
     let source = live.project.script.as_ref()?.source.as_deref()?;
     if let Some(id) = crate::project_script::script_of_source(source) {
         let script = crate::script_handoff::fetch_script(app, id).await.ok()?;
-        card_id(script.get("trello")?.as_str()?)
+        card_id(script.string("trello")?)
     } else if source.trim().contains(char::is_whitespace) {
         // A pasted script: a card in its words is where a reused case came from, not its own.
         None

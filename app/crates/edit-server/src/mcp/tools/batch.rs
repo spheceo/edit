@@ -4,6 +4,7 @@
 //! its whole answer kept and summed up at the end (#109). A free slot starts the next independent call
 //! immediately. Results go back in request order, with the images and files the individual tools kept.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeSet, VecDeque};
 
 use futures_util::stream::{self, StreamExt};
@@ -150,7 +151,7 @@ fn texts(content: &[Content]) -> Vec<String> {
 }
 
 pub async fn batch(call: ToolCall) -> Answer {
-    let Some(calls) = call.args.get("calls").and_then(Value::as_array) else {
+    let Some(calls) = call.args.array("calls") else {
         return Err("calls must be a list".into());
     };
     let keep_going = call.flag("keep_going").unwrap_or(false);

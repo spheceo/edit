@@ -18,6 +18,7 @@
 //!
 //! Everything still ends up in the cloud: what's here is a copy that can be ahead of it, never one kept only here.
 
+use crate::fields::Fields as _;
 use crate::http::uri::decode_segment as decode;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -333,7 +334,7 @@ impl<S: Spec> TeamDocs<S> {
         let rows = std::fs::read(dir.join(LIST))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|kept| kept.get("rows").and_then(Value::as_array).cloned());
+            .and_then(|kept| kept.array("rows").cloned());
         let mut ids = Vec::new();
         {
             let mut state = self.state.lock();
@@ -1396,7 +1397,7 @@ fn file_name(id: &str) -> String {
 }
 
 pub fn row_id(row: &Value) -> Option<&str> {
-    row.get("id").and_then(Value::as_str)
+    row.string("id")
 }
 
 fn row_rev(row: &Value) -> i64 {

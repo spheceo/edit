@@ -1,5 +1,6 @@
 //! Match the sources requested by directing notes with research already
 //! brought in and media actually used on the timeline (note_links.ts).
+use crate::fields::Fields as _;
 use std::{collections::HashSet, sync::LazyLock};
 
 use edit_core::{Project, ScriptBlock};
@@ -109,12 +110,9 @@ fn found_sources(project: &Project, saved: &Value) -> Vec<Found> {
         .map(|(key, item)| {
             let urls = ["url", "asked"]
                 .into_iter()
-                .filter_map(|field| item.get(field).and_then(Value::as_str));
+                .filter_map(|field| item.string(field));
             let mut sources: Vec<_> = urls.filter_map(source).collect();
-            let mut range = item
-                .get("start")
-                .and_then(Value::as_f64)
-                .zip(item.get("end").and_then(Value::as_f64));
+            let mut range = item.number("start").zip(item.number("end"));
             if let Some(mut parts) = key.strip_prefix("range:").map(|rest| rest.split(':')) {
                 if let (Some(id), Some(from), Some(to)) = (parts.next(), parts.next(), parts.next())
                 {
@@ -124,20 +122,16 @@ fn found_sources(project: &Project, saved: &Value) -> Vec<Found> {
             }
             let shown = ["media", "avatar"]
                 .into_iter()
-                .filter_map(|field| item.get(field).and_then(Value::as_str))
+                .filter_map(|field| item.string(field))
                 .any(|id| used.contains(id))
-                || item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| {
-                        let words: String = text.chars().take(40).collect();
-                        words.chars().count() >= 12
-                            && used.iter().any(|value| value.contains(&words))
-                    });
+                || item.string("text").is_some_and(|text| {
+                    let words: String = text.chars().take(40).collect();
+                    words.chars().count() >= 12 && used.iter().any(|value| value.contains(&words))
+                });
             Found {
                 sources,
                 range,
-                landed: item.get("url").and_then(Value::as_str).and_then(page_key),
+                landed: item.string("url").and_then(page_key),
                 shown,
             }
         })

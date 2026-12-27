@@ -23,6 +23,7 @@
 //! has drawn kept, and the next in line has its place until it's tried again. Every file here is read and written off the async workers.
 //! The route itself is the map effect's (S6c); these are its helpers.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -280,7 +281,7 @@ pub fn read(dir: &Path, path: &str, query: &str, now: u64) -> Option<Tile> {
         .and_then(|end| bytes.get(..end))
         .and_then(|head| serde_json::from_slice::<Value>(head).ok())
         .unwrap_or(Value::Null);
-    let expires = head.get("expires").and_then(Value::as_u64).unwrap_or(0);
+    let expires = head.unsigned("expires").unwrap_or(0);
     let Some(end) = end.filter(|_| expires > now) else {
         let _ = std::fs::remove_file(&file);
         return None;
@@ -289,11 +290,10 @@ pub fn read(dir: &Path, path: &str, query: &str, now: u64) -> Option<Tile> {
     Some(Tile {
         body: bytes.get(end + 1..).map(<[u8]>::to_vec).unwrap_or_default(),
         kind: head
-            .get("type")
-            .and_then(Value::as_str)
+            .string("type")
             .unwrap_or("application/octet-stream")
             .to_owned(),
-        etag: head.get("etag").and_then(Value::as_str).map(str::to_owned),
+        etag: head.owned_string("etag"),
         left: ((expires - now) / 1000).max(1),
     })
 }

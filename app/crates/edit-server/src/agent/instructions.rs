@@ -7,6 +7,7 @@
 //! skills (the longer parts, by name and when to read each), and, for a teacher, when to keep what it's taught
 //! (teaching.rs `keep_rule`, `DRAFT_RULE`); while the teaching can't be read, or nothing is taught yet, it's told so.
 
+use crate::fields::Fields as _;
 use serde_json::Value;
 
 use edit_core::Project;
@@ -40,7 +41,7 @@ pub fn rate_text(settings: &edit_core::Settings) -> String {
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
+    value.text(key)
 }
 
 /// "A & B", "A, B & C".
@@ -55,7 +56,7 @@ fn joined(names: &[String]) -> String {
 /// How a channel is named to its agent.
 pub(crate) fn channel_name(channel: &Value) -> String {
     let title = text(channel, "title");
-    if channel.get("masked").and_then(Value::as_bool) == Some(true) {
+    if channel.boolean("masked") == Some(true) {
         return format!("{title}, on YouTube");
     }
     if channel.get("youtubeId").is_none_or(Value::is_null) {
@@ -78,8 +79,7 @@ fn group_of(app: &App, key: &str, channel: Option<&Value>) -> Option<Value> {
     groups.into_iter().find(|group| {
         let mine = named == Some(text(group, "key"));
         let listed = group
-            .get("channels")
-            .and_then(Value::as_array)
+            .array("channels")
             .is_some_and(|list| list.iter().any(|one| one.as_str() == Some(key)));
         mine || listed
     })
@@ -147,21 +147,18 @@ fn channel_text(app: &App, project: &Project, key: &str) -> String {
         None => format!(" Its edit style, in the team's words: {}.", said(&style)),
         Some(group) => {
             let others: Vec<String> = group
-                .get("channels")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+                .items("channels")
+                .iter()
                 .filter_map(Value::as_str)
                 .filter(|one| *one != key)
                 .filter_map(|one| app.channels.channel_of(Some(one)))
-                .filter(|one| one.get("archived").and_then(Value::as_bool) != Some(true))
+                .filter(|one| one.boolean("archived") != Some(true))
                 .map(|one| {
-                    let compilations =
-                        if one.get("compilation").and_then(Value::as_bool) == Some(true) {
-                            " (compilations)"
-                        } else {
-                            ""
-                        };
+                    let compilations = if one.boolean("compilation") == Some(true) {
+                        " (compilations)"
+                    } else {
+                        ""
+                    };
                     format!("{}{compilations}", text(&one, "title"))
                 })
                 .collect();

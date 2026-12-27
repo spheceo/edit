@@ -3,6 +3,7 @@
 //! done with what changed (measured on the script's blocks, before and after), answered, or left open with why and let
 //! go. What goes back names places as the reviewer sees them, never by id. `done_brief` reads back those already fixed.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -44,20 +45,17 @@ pub fn feedback_schema() -> Value {
 }
 
 pub fn feedback_of(plan: &Value) -> Vec<Feedback> {
-    plan.get("feedback")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    plan.items("feedback")
         .iter()
         .filter_map(|one| {
             Some(Feedback {
-                id: one.get("id")?.as_str()?.trim().to_owned(),
+                id: one.string("id")?.trim().to_owned(),
                 outcome: match store::text(one, "outcome") {
                     "changed" => Outcome::Changed,
                     "answered" => Outcome::Answered,
                     _ => Outcome::Open,
                 },
-                said: one.get("said")?.as_str()?.to_owned(),
+                said: one.string("said")?.to_owned(),
             })
         })
         .collect()
@@ -76,7 +74,7 @@ fn quote(note: &Value) -> &str {
 
 /// What a suggestion puts in ("" deletes), else the composer's suggested words.
 fn wanted(note: &Value) -> Option<&str> {
-    if let Some(given) = note.get("replacement").and_then(Value::as_str) {
+    if let Some(given) = note.string("replacement") {
         return Some(given);
     }
     Some(store::text(note, "suggestion").trim()).filter(|given| !given.is_empty())
@@ -217,8 +215,7 @@ pub(super) fn done_brief(threads: &Replies<'_>, script: &Value, notes: &[Value])
                 quote => format!("on the words \"{quote}\"{place}"),
             };
             let version = note
-                .get("doneInVersion")
-                .and_then(Value::as_i64)
+                .signed("doneInVersion")
                 .map_or_else(String::new, |n| format!(", done in v{n}"));
             let done = match store::text(note, "fixSummary") {
                 "" => String::new(),
@@ -422,13 +419,7 @@ fn short(given: &str) -> String {
 
 /// Whether the script's cut or spelling changed (a revision is counted even when Claude made no edit).
 fn differs(before: &Value, after: &Value) -> bool {
-    let spelled = |script: &Value| {
-        script
-            .get("corrections")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default()
-    };
+    let spelled = |script: &Value| script.object("corrections").cloned().unwrap_or_default();
     before.get("clips") != after.get("clips") || spelled(before) != spelled(after)
 }
 

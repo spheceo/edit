@@ -9,6 +9,7 @@
 //! when that render changes (`made_from`). One still rendering, or whose code is on another computer, stays as the edit
 //! has it, said in the report's `left`.
 
+use crate::fields::Fields as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -190,7 +191,7 @@ fn words_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
 fn changed(files: &[(String, String)], changes: &Value) -> BTreeMap<String, String> {
     let mut edits: BTreeMap<String, String> = BTreeMap::new();
     for change in changes.as_array().into_iter().flatten() {
-        let field = |name: &str| change.get(name).and_then(Value::as_str);
+        let field = |name: &str| change.string(name);
         let (Some(file), Some(find), Some(replace)) =
             (field("file"), field("find"), field("replace"))
         else {

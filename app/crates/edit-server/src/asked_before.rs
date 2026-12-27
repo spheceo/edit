@@ -18,6 +18,7 @@
 //! The drafts are read from the cloud (`for_channels`, the lessons export's too) and kept `FRESH`. A draft waits at
 //! most `WAIT` for that read (1.5 s for 153 asks) and is saved either way, the read going on behind it for the next.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,7 +84,7 @@ pub struct AskedBefore {
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or_default()
+    value.text(key)
 }
 
 /// What was drafted and never kept on each of the channels' videos, newest first.
@@ -92,7 +93,7 @@ pub(crate) async fn for_channels(
     channels: &HashSet<String>,
 ) -> ApiResult<ByChannel> {
     let listed = crate::cloud_projects::list(app).await;
-    if let Some(error) = listed.get("error").and_then(Value::as_str) {
+    if let Some(error) = listed.string("error") {
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             format!("the projects couldn't be listed: {error}"),
@@ -107,10 +108,8 @@ pub(crate) async fn for_channels(
         .map(|one| one.key)
         .collect();
     let videos: Vec<(String, String, String)> = listed
-        .get("projects")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("projects")
+        .iter()
         .filter_map(|row| {
             let id = text(row, "id").to_owned();
             let channel = row.pointer("/summary/channel").and_then(Value::as_str)?;

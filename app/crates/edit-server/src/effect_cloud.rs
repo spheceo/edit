@@ -12,6 +12,7 @@
 //! Manual replacements use a new cloud object. When R2 loses a named render,
 //! its project's lock holder can redraw it at the original key, at most once an hour.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -506,7 +507,7 @@ pub fn sweep_renders(home: &Path, now: u64, dry_run: bool) -> (u64, u64) {
             .unwrap_or_default();
         let playing: BTreeSet<String> = items
             .iter()
-            .filter_map(|one| one.get("path").and_then(Value::as_str).map(str::to_owned))
+            .filter_map(|one| one.owned_string("path"))
             .collect();
         for entry in names.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -553,7 +554,7 @@ pub fn sweep_renders(home: &Path, now: u64, dry_run: bool) -> (u64, u64) {
             }
             let own = items
                 .iter()
-                .find(|one| one.get("effect").and_then(Value::as_str) == Some(effect.as_str()));
+                .find(|one| one.string("effect") == Some(effect.as_str()));
             if own.is_some_and(|own| own.get("cloud").is_none_or(Value::is_null)) {
                 continue;
             }

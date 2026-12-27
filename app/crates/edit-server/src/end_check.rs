@@ -1,5 +1,6 @@
 //! A person’s changed turn gets one background audit. An interrupted check
 //! keeps its original snapshot for the next turn, unless explicitly stopped.
+use crate::fields::Fields as _;
 use crate::{
     agent, checks, jobs,
     local::{Kind, Line},
@@ -206,15 +207,11 @@ pub fn attach(app: &Arc<App>) {
     );
 }
 fn issues(audit: &Value) -> impl Iterator<Item = &Value> {
-    audit
-        .get("issues")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    audit.items("issues").iter()
 }
 fn whole(issue: &Value) -> bool {
     WHOLE_EDIT.contains(&checks::kind_of(issue))
-        || (checks::place_of(issue).is_none() && issue.get("end").and_then(Value::as_i64).is_none())
+        || (checks::place_of(issue).is_none() && issue.signed("end").is_none())
 }
 fn select(audit: &Value, scope: &Value, prior: &Value) -> Vec<Value> {
     issues(audit)

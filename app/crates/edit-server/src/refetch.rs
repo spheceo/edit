@@ -47,6 +47,7 @@
 //! Downloads go where a script's import keeps them (`<home>/media/drive/`: `<file id>/`, `youtube/<id>/`,
 //! `posts/<hash>/`), so a file already here is used as it is and a Drive download carries on from what it kept.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,7 +59,7 @@ mod proxy;
 use edit_core::{Media, MediaKind};
 use edit_engine::media::Probe;
 use parking_lot::Mutex;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Map};
 use sha2::{Digest, Sha256};
 
 use crate::cloud_media::{self, Record};
@@ -1313,12 +1314,7 @@ pub fn heal_key(id: &str, source: &str) -> String {
 /// A live project's fetch a restart cut short (or one waiting to be tried again), carried on.
 pub fn resumers(app: &Arc<App>) -> Resumers {
     crate::jobs::Resumers::from([crate::jobs::handler(app, HEAL, |app, job| async move {
-        let Some(media) = job
-            .args
-            .get("media")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
+        let Some(media) = job.args.owned_string("media") else {
             return Err(Resume::Gone("no media kept".to_owned()));
         };
         if !may_heal_here(&app, &job.project) {
@@ -1376,7 +1372,7 @@ mod tests {
         assert!(!GOING.lock().contains_key("sha256:once"));
     }
 
-    fn media(value: Value) -> Media {
+    fn media(value: serde_json::Value) -> Media {
         serde_json::from_value(value).unwrap()
     }
 

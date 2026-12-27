@@ -1,5 +1,6 @@
 //! Review threads are grouped once per read. Each workspace still decides
 //! which notes are open, what counts as a fix and how to present a reply.
+use crate::fields::Fields as _;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -67,8 +68,7 @@ pub(crate) fn unavailable<T: Default>(error: String) -> T {
 
 pub(crate) fn all(state: &Value) -> impl Iterator<Item = &Value> {
     state
-        .get("notes")
-        .and_then(Value::as_object)
+        .object("notes")
         .into_iter()
         .flat_map(|notes| notes.values())
 }
@@ -88,11 +88,11 @@ impl<'a> Replies<'a> {
     pub(crate) fn new(notes: impl IntoIterator<Item = &'a Value>) -> Self {
         let mut result = Self::default();
         for note in notes {
-            if let Some(parent) = note.get("parentId").and_then(Value::as_str) {
+            if let Some(parent) = note.string("parentId") {
                 result.0.entry(parent).or_default().push(note);
             }
         }
-        let at = |note: &Value| note.get("createdAt").and_then(Value::as_f64).unwrap_or(0.);
+        let at = |note: &Value| note.number("createdAt").unwrap_or(0.);
         for thread in result.0.values_mut() {
             thread.sort_by(|a, b| at(a).total_cmp(&at(b)));
         }

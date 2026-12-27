@@ -6,6 +6,7 @@
 //! owner lets admins in ("Let admins access my computers", support.rs): the relay gives no address for the others, so
 //! a request to one says why, and each request made is in its owner's history.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -210,15 +211,11 @@ async fn devices(signed: &Signed) -> Result<Vec<Value>, String> {
         return Err(format!("/v1/devices/all answered {status}: {body}"));
     }
     let value: Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
-    Ok(value
-        .get("devices")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default())
+    Ok(value.items("devices").to_vec())
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
+    value.text(key)
 }
 
 /// The one computer `name` means: its machine id, its name, or a unique part of its name or email.
@@ -376,8 +373,7 @@ pub fn crash_summary(text: &str) -> Option<String> {
     .collect::<Vec<_>>()
     .join(" ");
     let why = body
-        .get("asi")
-        .and_then(Value::as_object)
+        .object("asi")
         .map(|asi| {
             asi.values()
                 .filter_map(Value::as_array)
@@ -387,14 +383,10 @@ pub fn crash_summary(text: &str) -> Option<String> {
                 .join("; ")
         })
         .unwrap_or_default();
-    let faulting = body
-        .get("faultingThread")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let images = body.get("usedImages").and_then(Value::as_array);
+    let faulting = body.unsigned("faultingThread").unwrap_or(0);
+    let images = body.array("usedImages");
     let frames: Vec<Value> = body
-        .get("threads")
-        .and_then(Value::as_array)
+        .array("threads")
         .and_then(|threads| threads.get(usize::try_from(faulting).unwrap_or(0)))
         .and_then(|thread| thread.get("frames"))
         .and_then(Value::as_array)
@@ -402,15 +394,14 @@ pub fn crash_summary(text: &str) -> Option<String> {
         .unwrap_or_default();
     let handled = frames
         .iter()
-        .position(|frame| frame.get("symbol").and_then(Value::as_str) == Some("_sigtramp"))
+        .position(|frame| frame.string("symbol") == Some("_sigtramp"))
         .map_or(0, |at| at + 1);
     let shown: Vec<String> = frames
         .iter()
         .skip(handled)
         .map(|frame| {
             let image = frame
-                .get("imageIndex")
-                .and_then(Value::as_u64)
+                .unsigned("imageIndex")
                 .and_then(|index| {
                     images
                         .and_then(|images| images.get(usize::try_from(index).unwrap_or(usize::MAX)))
@@ -427,16 +418,11 @@ pub fn crash_summary(text: &str) -> Option<String> {
         })
         .take(6)
         .map(|(frame, image)| {
-            let symbol = frame
-                .get("symbol")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    frame
-                        .get("imageOffset")
-                        .and_then(Value::as_u64)
-                        .map_or_else(|| "?".to_owned(), |offset| format!("+0x{offset:x}"))
-                });
+            let symbol = frame.owned_string("symbol").unwrap_or_else(|| {
+                frame
+                    .unsigned("imageOffset")
+                    .map_or_else(|| "?".to_owned(), |offset| format!("+0x{offset:x}"))
+            });
             format!("{symbol} in {}", image.as_deref().unwrap_or("?"))
         })
         .collect();
@@ -503,7 +489,7 @@ async fn run(asked: Asked) -> Result<(), String> {
                 let report = reports
                     .iter()
                     .find(|report| slug(&report.mac) == slug(field(&one, "name")));
-                let state = match one.get("online").and_then(Value::as_bool) {
+                let state = match one.boolean("online") {
                     Some(true) => "online ",
                     Some(false) => "offline",
                     None => "unknown",
@@ -512,7 +498,7 @@ async fn run(asked: Asked) -> Result<(), String> {
                 println!(
                     "{:<28} {state}  {:<10} {}{}{}",
                     field(&one, "name"),
-                    one.get("build").and_then(Value::as_str).unwrap_or("-"),
+                    one.string("build").unwrap_or("-"),
                     shut(&one).unwrap_or(field(&one, "hostname")),
                     if email.is_empty() {
                         String::new()
@@ -587,16 +573,14 @@ async fn run(asked: Asked) -> Result<(), String> {
             .await?;
             let data: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
             let lines: Vec<&str> = data
-                .get("lines")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+                .items("lines")
+                .iter()
                 .filter_map(Value::as_str)
                 .collect();
             println!("{}", lines.join("\n"));
             eprintln!(
                 "remote: {} matched ({} shown)",
-                data.get("matched").and_then(Value::as_u64).unwrap_or(0),
+                data.unsigned("matched").unwrap_or(0),
                 lines.len()
             );
         }
@@ -653,10 +637,7 @@ async fn run(asked: Asked) -> Result<(), String> {
             )
             .await?;
             let data: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            match (
-                data.get("output").and_then(Value::as_str),
-                data.get("detail").and_then(Value::as_str),
-            ) {
+            match (data.string("output"), data.string("detail")) {
                 (Some(output), _) => println!("{output}"),
                 (None, Some(detail)) => println!("{detail}"),
                 _ => println!("{text}"),

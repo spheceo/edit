@@ -5,6 +5,7 @@
 //! more, on its own, with the cast's people described (how they look, where they sit), and that answer decides whose
 //! lines they are. It's local: only the disputed voice's lines in the clip move, never the rest of either window.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -185,13 +186,10 @@ pub fn prompt_text(candidates: &[Candidate], lines: &[&WatchLine], start: f64) -
 
 /// The model's answer as line → person number (0 for nobody), when it answers most lines.
 pub fn answered(value: &Value, lines: usize, people: usize) -> Option<BTreeMap<usize, usize>> {
-    let list = value.get("lines")?.as_array()?;
+    let list = value.array("lines")?;
     let mut out = BTreeMap::new();
     for one in list {
-        let (Some(n), Some(who)) = (
-            one.get("n").and_then(Value::as_f64),
-            one.get("who").and_then(Value::as_f64),
-        ) else {
+        let (Some(n), Some(who)) = (one.number("n"), one.number("who")) else {
             continue;
         };
         if n < 0.0 || n >= lines as f64 || who < 0.0 || who > people as f64 {

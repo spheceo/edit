@@ -25,6 +25,7 @@
 //! Every file is read and written off the async workers. A presigned URL is
 //! a secret: no error or log line ever carries one.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -279,14 +280,8 @@ pub fn parse_head(answer: &Map<String, Value>) -> Option<Head> {
     }
     Some(Head {
         size: as_u64(answer.get("size")).unwrap_or(0),
-        etag: answer
-            .get("etag")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        content_type: answer
-            .get("contentType")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        etag: answer.owned_string("etag"),
+        content_type: answer.owned_string("contentType"),
     })
 }
 
@@ -741,18 +736,17 @@ impl std::error::Error for ConvexFailure {}
 /// Convex's `{status: "success", value}` / `{status: "error", errorMessage, errorData}`. A ConvexError's own
 /// message (`errorData.message`) is preferred.
 pub fn convex_value(answer: Value) -> Result<Value, ConvexFailure> {
-    let status = answer.get("status").and_then(Value::as_str);
+    let status = answer.string("status");
     match status {
-        Some("success") => Ok(answer.get("value").cloned().unwrap_or(Value::Null)),
+        Some("success") => Ok(answer.value_or_null("value")),
         Some("error") => {
-            let data = answer.get("errorData").cloned().unwrap_or(Value::Null);
+            let data = answer.value_or_null("errorData");
             let message = data
-                .get("message")
-                .and_then(Value::as_str)
-                .or_else(|| answer.get("errorMessage").and_then(Value::as_str))
+                .string("message")
+                .or_else(|| answer.string("errorMessage"))
                 .unwrap_or("unknown error")
                 .to_owned();
-            let code = data.get("code").and_then(Value::as_str).map(str::to_owned);
+            let code = data.owned_string("code");
             Err(ConvexFailure::function(&message, code, data))
         }
         _ => {
@@ -1035,9 +1029,7 @@ impl Cloud {
         let body = Value::Object(body);
         let answer = self.relay_json("r2/url", &body).await?;
         answer
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+            .owned_string("url")
             .ok_or_else(|| CloudError::lacking("the relay gave no URL"))
     }
 
@@ -1074,20 +1066,15 @@ impl Cloud {
                 None => json!({ "prefix": prefix }),
             };
             let answer = self.relay_json("r2/list", &body).await?;
-            for object in answer
-                .get("objects")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(key) = object.get("key").and_then(Value::as_str) {
+            for object in answer.items("objects") {
+                if let Some(key) = object.string("key") {
                     objects.push(CloudObject {
                         key: key.to_owned(),
                         size: as_u64(object.get("size")).unwrap_or(0),
                     });
                 }
             }
-            match answer.get("cursor").and_then(Value::as_str) {
+            match answer.string("cursor") {
                 Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
                 _ => return Ok(objects),
             }
@@ -1473,9 +1460,7 @@ impl Cloud {
             )
             .await?;
         created
-            .get("uploadId")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+            .owned_string("uploadId")
             .ok_or_else(|| CloudError::lacking("the relay gave no upload id"))
     }
 
@@ -1512,9 +1497,7 @@ impl Cloud {
                                 &json!({ "key": key, "method": "PUT" }),
                             )
                             .await?
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
+                            .owned_string("url")
                             .ok_or_else(|| CloudError::lacking("the relay gave no URL"))?
                         } else {
                             self.presign(key, Verb::Put, None, false).await?

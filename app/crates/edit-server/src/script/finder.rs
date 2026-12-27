@@ -27,6 +27,7 @@
 //! A message that brings a channel's script references to learn a style from comes here only once that's done
 //! (style_learn.rs), or when it wasn't one after all.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -356,15 +357,12 @@ async fn search_youtube(app: &App, query: &str) -> Result<Vec<Hit>, String> {
 /// The relay's answer as hits: those with no length (a live stream, a premiere) left out.
 pub fn data_api_hits(answer: &Value) -> Vec<Hit> {
     answer
-        .get("videos")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("videos")
+        .iter()
         .filter_map(|one| {
-            let seconds = one.get("durationSeconds").and_then(Value::as_f64)?;
+            let seconds = one.number("durationSeconds")?;
             let text = |field: &str| {
-                one.get(field)
-                    .and_then(Value::as_str)
+                one.string(field)
                     .filter(|text| !text.is_empty())
                     .map(str::to_owned)
             };
@@ -386,21 +384,11 @@ fn ytdlp_hits(found: &[Value]) -> Vec<Hit> {
     found
         .iter()
         .filter_map(|one| {
-            let seconds = one.get("duration").and_then(Value::as_f64)?;
+            let seconds = one.number("duration")?;
             Some(Hit {
-                id: one.get("id").and_then(Value::as_str)?.to_owned(),
-                title: one
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .chars()
-                    .take(180)
-                    .collect(),
-                channel: one
-                    .get("channel")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                id: one.string("id")?.to_owned(),
+                title: one.text("title").chars().take(180).collect(),
+                channel: one.text("channel").to_owned(),
                 duration_ms: (seconds * 1000.0).trunc(),
                 ..Hit::default()
             })
@@ -561,7 +549,7 @@ fn case_names(dir: &Path, script: &Value) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_to_string(dir.join("names.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|kept| kept.get("names").and_then(Value::as_array).cloned())
+        .and_then(|kept| kept.array("names").cloned())
         .unwrap_or_default()
         .iter()
         .filter_map(Value::as_str)
@@ -580,12 +568,7 @@ fn case_names(dir: &Path, script: &Value) -> Vec<String> {
 /// The case as the planner and each reader see it: its title, names, research and the footage it has.
 pub fn case_of(script: &Value, names: &[String], research: Option<&Value>) -> String {
     let parts = store::parts(script);
-    let duration = |value: &Value| {
-        value
-            .get("durationMs")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-    };
+    let duration = |value: &Value| value.number("durationMs").unwrap_or(0.0);
     let footage: Vec<String> = if parts.is_empty() {
         let own = store::text(script, "sourceUrl");
         vec![format!(
@@ -619,7 +602,7 @@ pub fn case_of(script: &Value, names: &[String], research: Option<&Value>) -> St
             .collect()
     };
     let articles: Vec<String> = research
-        .and_then(|found| found.get("articles").and_then(Value::as_array))
+        .and_then(|found| found.array("articles"))
         .into_iter()
         .flatten()
         .take(6)
@@ -732,12 +715,7 @@ async fn ask(app: &App, job: &Job, question: Question) -> Result<Value, String> 
 }
 
 fn text_field(value: &Value, field: &str) -> String {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_owned()
+    value.text(field).trim().to_owned()
 }
 
 async fn plan_for(
@@ -773,10 +751,8 @@ async fn plan_for(
     }
     let mut queries: Vec<String> = Vec::new();
     for query in answer
-        .get("queries")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("queries")
+        .iter()
         .filter_map(Value::as_str)
         .map(|query| query.trim().chars().take(150).collect::<String>())
         .filter(|query| !query.is_empty())
@@ -790,8 +766,7 @@ async fn plan_for(
     }
     queries.truncate(MAX_QUERIES);
     let asked = answer
-        .get("count")
-        .and_then(Value::as_f64)
+        .number("count")
         .filter(|count| count.is_finite())
         .map_or(DEFAULT_ADDS, |count| count.trunc().max(1.0) as usize);
     Ok(Plan {
@@ -960,19 +935,17 @@ async fn read_one(
     if !answer.is_object() {
         return Err("Claude did not answer in the expected shape.".to_owned());
     }
-    let verdict = match answer.get("verdict").and_then(Value::as_str) {
+    let verdict = match answer.string("verdict") {
         Some("add") => Verdict::Add,
         Some("maybe") => Verdict::Maybe,
         _ => Verdict::Skip,
     };
     let moments = answer
-        .get("moments")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("moments")
+        .iter()
         .filter_map(|one| {
-            let from = parse_time(one.get("from").and_then(Value::as_str)?)?;
-            let to = parse_time(one.get("to").and_then(Value::as_str)?)?;
+            let from = parse_time(one.string("from")?)?;
+            let to = parse_time(one.string("to")?)?;
             (to > from && from <= hit.duration_ms).then(|| Moment {
                 from_ms: from,
                 to_ms: to.min(hit.duration_ms),

@@ -16,6 +16,7 @@
 //! The tool (`watch_footage`) and `POST /api/projects/{id}/watch` `{force?, segments?}` answer the same report.
 //! One watch of a project at a time: a second waits for it, then answers from its cache.
 
+use crate::fields::Fields as _;
 pub mod bridges;
 pub mod cast;
 
@@ -614,7 +615,7 @@ pub fn other_keys(dir: &Path) -> Vec<String> {
     std::fs::read(dir.join("keys.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.get("keys").and_then(Value::as_array).cloned())
+        .and_then(|value| value.array("keys").cloned())
         .map(|keys| {
             keys.iter()
                 .filter_map(Value::as_str)

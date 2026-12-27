@@ -329,7 +329,7 @@ pub(super) fn check_transitions(view: &View, effects: &[&Clip], issues: &mut Vec
             .partition_point(|(_, to, _)| *to < fx.start)
             .saturating_sub(1);
         let stop = runs.partition_point(|(from, _, _)| *from <= fx.end() + 1);
-        let around = &runs[start..stop];
+        let around = runs.get(start..stop).unwrap_or_default();
         // A one- or two-frame gap or sliver between shots is still a glitch under a transition.
         if let Some((frame, _, _)) = around.iter().find(|(from, to, _)| {
             *from > 0 && *to < view.total && *from <= fx.end() && *to >= fx.start && to - from <= 2

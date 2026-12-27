@@ -2,6 +2,7 @@
 //! accumulated in milliseconds, rounded only at boundaries, so edits never drift
 //! a frame per clip. The derived project is local and never enters project sync.
 use super::{file, App};
+use crate::fields::Fields as _;
 use crate::http::error::{bad, failed, not_found, ApiError, ApiResult};
 use crate::script::{self, store};
 use crate::store::Live;
@@ -45,7 +46,7 @@ fn build(id: &str, script: &Value, path: &Path, mut probe: Probe) -> ApiResult<(
     if probe.width == 0 || probe.height == 0 {
         return Err(bad("its footage has no picture"));
     }
-    let rev = script.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    let rev = script.unsigned("revision").unwrap_or(0);
     let mut project = Project::new(
         id.to_owned(),
         id.to_owned(),
@@ -87,21 +88,14 @@ fn build(id: &str, script: &Value, path: &Path, mut probe: Probe) -> ApiResult<(
     let mut ms = 0.;
     let mut frame = 0_i64;
     let mut footage = false;
-    for clip in script
-        .get("clips")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for clip in script.items("clips") {
         let from = clip
-            .get("startMs")
-            .and_then(Value::as_f64)
+            .number("startMs")
             .ok_or_else(|| bad("missing clip start"))?;
         let to = clip
-            .get("endMs")
-            .and_then(Value::as_f64)
+            .number("endMs")
             .ok_or_else(|| bad("missing clip end"))?;
-        let gap = clip.get("kind").and_then(Value::as_str) == Some("cut-in");
+        let gap = clip.string("kind") == Some("cut-in");
         let start = frame;
         ms += (to - from).max(0.);
         frame = (ms * 30. / 1000.).round() as i64;
@@ -174,7 +168,7 @@ pub(crate) fn clock(app: &App, key: &str, rev: Option<u64>) -> ApiResult<Value> 
     if let Some(rev) = rev {
         return read_cuts(&file(app, key).with_extension("cuts.json"))
             .into_iter()
-            .find(|cut| cut.get("rev").and_then(Value::as_u64) == Some(rev))
+            .find(|cut| cut.unsigned("rev") == Some(rev))
             .ok_or_else(|| {
                 ApiError::new(
                     StatusCode::GONE,
@@ -211,17 +205,13 @@ fn prepare(app: &App, id: &str, prepare: bool) -> ApiResult<Option<String>> {
         return Ok(Some(key));
     }
     let script = app.script.read_for(app, &data, id)?;
-    if !script
-        .get("clips")
-        .and_then(Value::as_array)
-        .is_some_and(|clips| {
-            clips.iter().any(|clip| {
-                clip.get("kind").and_then(Value::as_str) != Some("cut-in")
-                    && clip["endMs"].as_f64().unwrap_or_default()
-                        > clip["startMs"].as_f64().unwrap_or_default()
-            })
+    if !script.array("clips").is_some_and(|clips| {
+        clips.iter().any(|clip| {
+            clip.string("kind") != Some("cut-in")
+                && clip["endMs"].as_f64().unwrap_or_default()
+                    > clip["startMs"].as_f64().unwrap_or_default()
         })
-    {
+    }) {
         return Err(bad("This script has no cut yet."));
     }
     let Some(video) = video else {
@@ -365,12 +355,7 @@ pub(crate) async fn waiting(
                 return Ok(None);
             }
             let script = app.script.read_for(&app, &script::data_of(&app), &id)?;
-            Ok(Some(
-                script
-                    .get("revision")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default(),
-            ))
+            Ok(Some(script.unsigned("revision").unwrap_or_default()))
         }
     })
     .await??;

@@ -7,6 +7,7 @@
 //! The work itself (`render`) is blocking; the agent's tool that cuts a slowed clip into a smoothed one, and its
 //! background job and swap-in, are S6a's (broll.ts `smoothSlowMotion`).
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -44,9 +45,9 @@ pub fn smoothed_info(media: &Media) -> Option<Smoothed> {
         .find(|marker| marker.name == SMOOTHED)
         .map(|marker| marker.note.as_str());
     if let Some(parsed) = note.and_then(|note| serde_json::from_str::<Value>(note).ok()) {
-        let of = parsed.get("of").and_then(Value::as_str);
-        let source_in = parsed.get("source_in").and_then(Value::as_f64);
-        let speed = parsed.get("speed").and_then(Value::as_f64);
+        let of = parsed.string("of");
+        let source_in = parsed.number("source_in");
+        let speed = parsed.number("speed");
         if let (Some(of), Some(source_in), Some(speed)) = (of, source_in, speed) {
             if source_in.is_finite() && speed > 0.0 && speed < 1.0 {
                 return Some(Smoothed {

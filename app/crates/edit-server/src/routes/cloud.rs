@@ -23,6 +23,7 @@
 //!   POST /api/projects/{id}/footage/pull[?force=1]   its originals brought here
 //!   POST /api/projects/{id}/footage/evict     its footage here let go
 
+use crate::fields::Fields as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -219,56 +220,40 @@ async fn reader(
 
 // Dec 18: Home lost the import progress, review stage and new-export indicator.
 fn importing(job: &Value) -> Option<Value> {
-    let state = job.get("state")?.as_str()?;
+    let state = job.string("state")?;
     if state == "done" {
         return None;
     }
-    let files = job
-        .get("files")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
+    let files = job.items("files");
     let mut ready = 0;
     let mut total = 0.0;
     let mut received = 0.0;
     for file in files {
-        let done = file.get("state").and_then(Value::as_str) == Some("done");
+        let done = file.string("state") == Some("done");
         ready += usize::from(done);
-        let size = file
-            .get("total")
-            .and_then(Value::as_f64)
-            .unwrap_or_default();
+        let size = file.number("total").unwrap_or_default();
         if size > 0.0 {
             total += size;
             received += if done {
                 size
             } else {
-                file.get("bytes")
-                    .and_then(Value::as_f64)
-                    .unwrap_or_default()
-                    .min(size)
+                file.number("bytes").unwrap_or_default().min(size)
             };
         }
     }
     // A private or missing recording can still carry a retry time. Its question takes
     // precedence over any automatic retry in the same batch.
     let waiting_on = match state {
-        "waiting"
-            if files
-                .iter()
-                .any(|f| f.get("state").and_then(Value::as_str) == Some("failed")) =>
-        {
-            Some("person")
-        }
-        "waiting" => job.get("waiting_on").and_then(Value::as_str).or_else(|| {
+        "waiting" if files.iter().any(|f| f.string("state") == Some("failed")) => Some("person"),
+        "waiting" => job.string("waiting_on").or_else(|| {
             files
                 .iter()
-                .find(|f| f.get("state").and_then(Value::as_str) == Some("waiting"))
+                .find(|f| f.string("state") == Some("waiting"))
                 .and_then(|f| f.get("why")?.as_str())
         }),
         // Older versions saved disk pressure as a terminal failure with only its message.
         "failed" => job
-            .get("error")
-            .and_then(Value::as_str)
+            .string("error")
             .and_then(crate::failure::surely_words)
             .filter(|kind| *kind == crate::failure::Kind::Room)
             .map(crate::failure::Kind::name),
@@ -304,18 +289,10 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
         let exported_new: std::collections::HashSet<String> = super::exports::exports_here(&app)
             .into_iter()
             .filter(|row| {
-                row.get("whole").and_then(Value::as_bool) == Some(true)
-                    && row
-                        .get("finished_ms")
-                        .and_then(Value::as_f64)
-                        .unwrap_or_default()
-                        > viewed as f64
+                row.boolean("whole") == Some(true)
+                    && row.number("finished_ms").unwrap_or_default() > viewed as f64
             })
-            .filter_map(|row| {
-                row.get("project")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
+            .filter_map(|row| row.owned_string("project"))
             .collect();
         let listed = app.exports.all_listed(&home);
         let mut out = Map::new();
@@ -330,9 +307,9 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
             let line = working.then(|| {
                 let status = crate::agent::slots::turn_status(&app, &summary.id);
                 crate::agent::slots::working_line(
-                    status.get("since").and_then(Value::as_u64),
-                    status.get("last").and_then(Value::as_str),
-                    status.get("waiting").and_then(Value::as_bool) == Some(true),
+                    status.unsigned("since"),
+                    status.string("last"),
+                    status.boolean("waiting") == Some(true),
                     at,
                 )
             });

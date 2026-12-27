@@ -12,6 +12,7 @@
 //! - A lasting lesson: a channel's script keeps it with its lane's tools; one with no tools or no channel sends it
 //!   beside its edits (`keep_lesson`).
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -252,11 +253,7 @@ fn said(words: &[Word], from: usize, to: usize) -> String {
 }
 
 fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    value.items(field)
 }
 
 /// " on "its words"", for a note anchored on some.
@@ -397,7 +394,7 @@ fn pointed(focus: &Value) -> bool {
 pub fn seen(script: &Value, focus: &Value) -> String {
     let mut lines = Vec::new();
     let clips = store::clips(script);
-    if let Some(playhead) = focus.get("playheadMs").and_then(Value::as_f64) {
+    if let Some(playhead) = focus.number("playheadMs") {
         let mut cursor = 0.0;
         for (index, clip) in clips.iter().enumerate() {
             let length = num(clip, "endMs") - num(clip, "startMs");
@@ -452,7 +449,7 @@ fn uuid() -> String {
 }
 
 fn given<'a>(edit: &'a Value, key: &str) -> Option<&'a str> {
-    edit.get(key).and_then(Value::as_str)
+    edit.string(key)
 }
 
 /// A footage time an edit gives; a blank one (a model filling every field) is none.
@@ -500,11 +497,7 @@ struct Work<'a> {
 }
 
 fn notes_in(clip: &Clip) -> Vec<Value> {
-    clip.body
-        .get("notes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+    clip.body.items("notes").to_vec()
 }
 
 fn set_notes(clip: &mut Clip, notes: Vec<Value>) {
@@ -512,10 +505,7 @@ fn set_notes(clip: &mut Clip, notes: Vec<Value>) {
 }
 
 fn narration_of(clip: &Clip) -> &str {
-    clip.body
-        .get("narration")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
+    clip.body.text("narration")
 }
 
 impl<'a> Work<'a> {
@@ -891,8 +881,7 @@ impl<'a> Work<'a> {
         let waiting = self.pending.get_mut(clip.id());
         let total = own.len() + waiting.as_ref().map_or(0, |notes| notes.len());
         let number = edit
-            .get("note")
-            .and_then(Value::as_u64)
+            .unsigned("note")
             .and_then(|number| usize::try_from(number).ok())
             .filter(|number| (1..=total).contains(number))
             .ok_or_else(|| {
@@ -1223,11 +1212,7 @@ pub fn apply(
 }
 
 fn corrections_of(script: &Value) -> Map<String, Value> {
-    script
-        .get("corrections")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
+    script.object("corrections").cloned().unwrap_or_default()
 }
 
 /// A compilation's edits keep it inside its pages (proposals counted as accepted), unless it was already outside them.

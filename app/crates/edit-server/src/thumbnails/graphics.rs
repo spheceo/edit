@@ -6,6 +6,7 @@
 //! the channel's Thumbnails lane (the house's place, `thumbnails`, for a thumbnail of no channel), and any of that
 //! lane's thumbnails uses it again.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -161,9 +162,7 @@ pub fn repoint(thumb: &mut Thumbnail, from: &str, to: &str) -> usize {
     );
     for design in designs {
         for layer in &mut design.layers {
-            if layer.get("kind").and_then(Value::as_str) == Some("image")
-                && layer.get("source").and_then(Value::as_str) == Some(from)
-            {
+            if layer.string("kind") == Some("image") && layer.string("source") == Some(from) {
                 if let Some(object) = layer.as_object_mut() {
                     object.insert("source".into(), json!(to));
                     moved += 1;
@@ -249,8 +248,7 @@ fn kept_in(app: &App, channel: &str, given: Option<&Value>) -> Result<(String, S
     }
     let group = app.channels.known_groups().into_iter().find(|group| {
         group
-            .get("channels")
-            .and_then(Value::as_array)
+            .array("channels")
             .is_some_and(|list| list.iter().any(|one| one.as_str() == Some(channel)))
     });
     let Some(group) = group else {
@@ -265,10 +263,9 @@ fn kept_in(app: &App, channel: &str, given: Option<&Value>) -> Result<(String, S
             "for this channel only".to_owned(),
         ));
     }
-    let key = group.get("key").and_then(Value::as_str).unwrap_or("");
+    let key = group.text("key");
     let name = group
-        .get("name")
-        .and_then(Value::as_str)
+        .string("name")
         .filter(|name| !name.is_empty())
         .unwrap_or(key);
     Ok((
@@ -306,7 +303,7 @@ pub async fn call(
     let (most_w, most_h) = render::GRAPHIC_MOST;
     match name {
         "make_graphic" => {
-            let code = args.get("code").and_then(Value::as_str).unwrap_or("");
+            let code = args.text("code");
             if code.trim().is_empty() {
                 return Err("code is the graphic's HTML.".to_owned());
             }
@@ -314,8 +311,7 @@ pub async fn call(
                 return Err("A graphic's code is at most 200,000 characters: draw it, don't embed pictures in it.".to_owned());
             }
             let label = args
-                .get("name")
-                .and_then(Value::as_str)
+                .string("name")
                 .map(str::trim)
                 .filter(|one| !one.is_empty())
                 .unwrap_or("graphic");
@@ -361,8 +357,7 @@ pub async fn call(
         "graphic_code" => code_of(app, &image(args.get("image"))?).await,
         "graphics" => {
             let words: Vec<String> = args
-                .get("query")
-                .and_then(Value::as_str)
+                .string("query")
                 .map(|query| {
                     query
                         .to_lowercase()
@@ -417,11 +412,7 @@ pub async fn call(
                 .join("\n"))
         }
         "use_graphic" => {
-            let wanted = args
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
+            let wanted = args.string("name").map(str::trim).unwrap_or("");
             if !valid_name(wanted) {
                 return Err("name is one the graphics tool lists.".to_owned());
             }
@@ -481,21 +472,13 @@ pub async fn call(
                 return Err("Teaching a graphic is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.".to_owned());
             }
             let found = image(args.get("image"))?;
-            let wanted = args
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
+            let wanted = args.string("name").map(str::trim).unwrap_or("");
             if !valid_name(wanted) {
                 return Err(
                     "name is lower-case letters, digits and hyphens (red-stamp).".to_owned(),
                 );
             }
-            let note = args
-                .get("note")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
+            let note = args.string("note").map(str::trim).unwrap_or("");
             if note.is_empty() || note.chars().count() > 160 {
                 return Err(
                     "note is a line on what it is and where it goes (at most 160 characters)."
@@ -520,8 +503,7 @@ pub async fn call(
             };
             let key = agent_library::own_key("template", &place, wanted);
             let text = |field: &str| {
-                args.get(field)
-                    .and_then(Value::as_str)
+                args.string(field)
                     .map(str::trim)
                     .filter(|one| !one.is_empty())
                     .map(str::to_owned)

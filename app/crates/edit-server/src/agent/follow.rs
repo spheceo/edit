@@ -3,6 +3,7 @@
 //! as it's written (an entry per text block, `delta` events between), thinking shown as on or off, each tool call as
 //! a row (running, then done or failed with its arguments and, for a teaching call, its answer).
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
@@ -116,14 +117,10 @@ pub fn on_message(
 ) -> Done {
     let mut done = Done::default();
     // A section's agent (sections.rs) works out of the chat: its row there is the call that started it.
-    if message
-        .get("parent_tool_use_id")
-        .and_then(Value::as_str)
-        .is_some()
-    {
+    if message.string("parent_tool_use_id").is_some() {
         return done;
     }
-    let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
+    let kind = message.text("type");
     match kind {
         "system" => system(chat, key, turn, message, now, &mut done),
         "stream_event" => stream(chat, key, turn, message, now, &mut done),
@@ -136,18 +133,16 @@ pub fn on_message(
                 .cloned()
                 .unwrap_or_default();
             for block in blocks {
-                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                if block.string("type") != Some("tool_use") {
                     continue;
                 }
-                let Some(use_id) = block.get("id").and_then(Value::as_str) else {
+                let Some(use_id) = block.string("id") else {
                     continue;
                 };
                 let (id, tool, _) = turn.by_use_id.get(use_id).cloned().unwrap_or_else(|| {
                     (
                         format!("claude-tool-{use_id}"),
-                        claude::tool_name(
-                            block.get("name").and_then(Value::as_str).unwrap_or("tool"),
-                        ),
+                        claude::tool_name(block.string("name").unwrap_or("tool")),
                         json!({}),
                     )
                 });
@@ -175,16 +170,16 @@ pub fn on_message(
                 return done;
             };
             for block in blocks {
-                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                if block.string("type") != Some("tool_result") {
                     continue;
                 }
-                let Some(use_id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                let Some(use_id) = block.string("tool_use_id") else {
                     continue;
                 };
                 let Some((id, tool, args)) = turn.by_use_id.get(use_id).cloned() else {
                     continue;
                 };
-                let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                let failed = block.boolean("is_error") == Some(true);
                 if !failed {
                     turn.succeeded += 1;
                 }
@@ -241,16 +236,12 @@ fn keeps_answer(tool: &str, args: &Value) -> bool {
         return true;
     }
     bare(tool) == "batch"
-        && args
-            .get("calls")
-            .and_then(Value::as_array)
-            .is_some_and(|calls| {
-                calls.iter().any(|call| {
-                    call.get("tool")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| TEACHING.contains(&bare(name).as_str()))
-                })
+        && args.array("calls").is_some_and(|calls| {
+            calls.iter().any(|call| {
+                call.string("tool")
+                    .is_some_and(|name| TEACHING.contains(&bare(name).as_str()))
             })
+        })
 }
 
 fn system(
@@ -261,21 +252,21 @@ fn system(
     now: u64,
     done: &mut Done,
 ) {
-    let subtype = message.get("subtype").and_then(Value::as_str).unwrap_or("");
+    let subtype = message.text("subtype");
     let compaction_id = |turn: &mut ClaudeTurn| {
         turn.compactions += 1;
         format!("claude-compact-{}-{}", turn.started, turn.compactions)
     };
     match subtype {
         "init" => {
-            if let Some(session) = message.get("session_id").and_then(Value::as_str) {
+            if let Some(session) = message.string("session_id") {
                 if chat.thread.as_deref() != Some(session) {
                     chat.thread = Some(session.to_owned());
                     done.save = true;
                 }
             }
         }
-        "status" if message.get("status").and_then(Value::as_str) == Some("compacting") => {
+        "status" if message.string("status") == Some("compacting") => {
             // Shown as it happens, then how much it took off.
             if !turn.compaction.as_ref().is_some_and(|one| one.open) {
                 let id = compaction_id(turn);
@@ -293,12 +284,11 @@ fn system(
         }
         "status"
             if turn.compaction.as_ref().is_some_and(|one| one.open)
-                && message.get("compact_result").and_then(Value::as_str) == Some("failed") =>
+                && message.string("compact_result") == Some("failed") =>
         {
             if let Some(compaction) = turn.compaction.take() {
                 let said = message
-                    .get("compact_error")
-                    .and_then(Value::as_str)
+                    .string("compact_error")
                     .map(|error| take_chars(error, 300))
                     .unwrap_or_default();
                 let entry = Entry::new(compaction.id, "compact", said).with_status("failed");
@@ -358,8 +348,8 @@ fn stream(
 ) {
     let empty = json!({});
     let event = message.get("event").unwrap_or(&empty);
-    let index = event.get("index").and_then(Value::as_i64).unwrap_or(-1);
-    match event.get("type").and_then(Value::as_str).unwrap_or("") {
+    let index = event.signed("index").unwrap_or(-1);
+    match event.text("type") {
         "message_start" => {
             turn.calls += 1;
             turn.blocks.clear();
@@ -385,11 +375,11 @@ fn stream(
         }
         "content_block_start" => {
             let block = event.get("content_block").unwrap_or(&empty);
-            match block.get("type").and_then(Value::as_str).unwrap_or("") {
+            match block.text("type") {
                 "text" => {
                     let id = format!("claude-{}-{}-{index}", turn.started, turn.calls);
                     turn.blocks.insert(index, ("text".into(), Some(id.clone())));
-                    let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                    let text = block.text("text");
                     done.events
                         .push(upsert(chat, key, Entry::new(id, "assistant", text), now));
                 }
@@ -399,13 +389,11 @@ fn stream(
                         .push(agent_event(key, "thinking", json!({ "active": true })));
                 }
                 "tool_use" => {
-                    let Some(use_id) = block.get("id").and_then(Value::as_str) else {
+                    let Some(use_id) = block.string("id") else {
                         return;
                     };
                     let id = format!("claude-tool-{use_id}");
-                    let tool = claude::tool_name(
-                        block.get("name").and_then(Value::as_str).unwrap_or("tool"),
-                    );
+                    let tool = claude::tool_name(block.string("name").unwrap_or("tool"));
                     turn.blocks.insert(index, ("tool".into(), Some(id.clone())));
                     turn.tools += 1;
                     turn.by_use_id
@@ -423,10 +411,10 @@ fn stream(
             let Some((kind, Some(id))) = turn.blocks.get(&index) else {
                 return;
             };
-            if kind != "text" || delta.get("type").and_then(Value::as_str) != Some("text_delta") {
+            if kind != "text" || delta.string("type") != Some("text_delta") {
                 return;
             }
-            let Some(text) = delta.get("text").and_then(Value::as_str) else {
+            let Some(text) = delta.string("text") else {
                 return;
             };
             if let Some(found) = chat.entries.iter_mut().find(|one| one.id == *id) {

@@ -14,6 +14,7 @@
 //! accessors: the page reads every field, and a field mamagi adds reaches
 //! it without a change here.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,7 +88,7 @@ pub fn own_place_of(key: &str) -> Option<String> {
 }
 
 fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    value.get(name).and_then(Value::as_str)
+    value.string(name)
 }
 
 /// A channel's key.
@@ -172,10 +173,8 @@ impl Channels {
             .iter()
             .filter_map(|group| {
                 let channels: Vec<Value> = group
-                    .get("channels")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
+                    .items("channels")
+                    .iter()
                     .filter(|key| key.as_str().is_some_and(|key| !put_away(key)))
                     .cloned()
                     .collect();
@@ -208,9 +207,9 @@ impl Channels {
                         groups
                             .iter()
                             .find(|group| {
-                                group.get("channels").and_then(Value::as_array).is_some_and(
-                                    |list| list.iter().any(|one| one.as_str() == Some(key)),
-                                )
+                                group.array("channels").is_some_and(|list| {
+                                    list.iter().any(|one| one.as_str() == Some(key))
+                                })
                             })
                             .map(|group| key_of(group).to_owned())
                     });
@@ -242,8 +241,7 @@ impl Channels {
                 .iter()
                 .find(|group| {
                     group
-                        .get("channels")
-                        .and_then(Value::as_array)
+                        .array("channels")
                         .is_some_and(|list| list.iter().any(|one| one.as_str() == Some(channel)))
                 })
                 .map(|group| key_of(group).to_owned())
@@ -261,10 +259,8 @@ impl Channels {
     pub fn group_name(&self, group: &Value) -> String {
         let kept = self.kept.lock();
         let listed: Vec<&str> = group
-            .get("channels")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("channels")
+            .iter()
             .filter_map(Value::as_str)
             .collect();
         let put_away = |key: &str| {
@@ -629,10 +625,7 @@ pub async fn create_channel_project(
     }
     let compilation = body.boolean("compilation")?;
     tokio::join!(refresh(app), crate::skills::refresh(app));
-    let channel_compilation = channel
-        .get("compilation")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let channel_compilation = channel.boolean("compilation").unwrap_or(false);
     let app = Arc::clone(app);
     let name = name.to_owned();
     let live = blocking(move || {
@@ -670,11 +663,11 @@ pub async fn create_channel_project(
 /// What one taught thing is, on a channel's page.
 fn taught_item(item: &Value) -> Value {
     json!({
-        "kind": item.get("kind").cloned().unwrap_or(Value::Null),
-        "key": item.get("key").cloned().unwrap_or(Value::Null),
-        "name": item.get("name").cloned().unwrap_or(Value::Null),
-        "note": item.get("note").cloned().unwrap_or(Value::Null),
-        "category": item.get("category").cloned().unwrap_or(Value::Null),
+        "kind": item.value_or_null("kind"),
+        "key": item.value_or_null("key"),
+        "name": item.value_or_null("name"),
+        "note": item.value_or_null("note"),
+        "category": item.value_or_null("category"),
     })
 }
 
@@ -771,7 +764,7 @@ pub async fn resolve(app: &App, url: &str) -> ApiResult<Value> {
         .map_err(|error| bad(error.to_string()))?;
     route.query_pairs_mut().append_pair("url", url);
     let found = relay_get(app, &relative(&route), "YouTube's channels").await?;
-    Ok(found.get("channel").cloned().unwrap_or(Value::Null))
+    Ok(found.value_or_null("channel"))
 }
 
 /// A URL's path and query, as a relay route.
@@ -824,10 +817,7 @@ pub fn trello_of(given: &Value) -> ApiResult<Value> {
     let refused = || {
         bad("trello is the board read from its link ({boardId, name, url, lanes}), or null for none")
     };
-    let lanes = given
-        .get("lanes")
-        .and_then(Value::as_array)
-        .ok_or_else(refused)?;
+    let lanes = given.array("lanes").ok_or_else(refused)?;
     let fine = trello_id(given.get("boardId"))
         && given.get("name").is_some_and(Value::is_string)
         && given.get("url").is_some_and(Value::is_string)

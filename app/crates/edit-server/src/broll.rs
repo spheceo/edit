@@ -17,6 +17,7 @@
 //! The Bun server's commentary and horror parts (the brand kit, `youtube_reference`, `tweet_reference`, the
 //! competitor rule) went with those styles and aren't here.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -153,13 +154,10 @@ pub async fn search(app: &App, query: &str, limit: u64) -> Result<Vec<Value>, St
                 .iter()
                 .filter(|entry| {
                     entry.get("id").is_some_and(Value::is_string)
-                        && !matches!(
-                            entry.get("live_status").and_then(Value::as_str),
-                            Some("is_live" | "is_upcoming")
-                        )
+                        && !matches!(entry.string("live_status"), Some("is_live" | "is_upcoming"))
                 })
                 .map(|entry| {
-                    let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let id = entry.text("id");
                     json!({
                         "id": id,
                         "url": format!("https://www.youtube.com/watch?v={id}"),
@@ -186,10 +184,10 @@ fn caption_lines(track: &Value) -> Vec<Value> {
                     let said: String = field(event, "segs")
                         .as_array()?
                         .iter()
-                        .filter_map(|seg| seg.get("utf8").and_then(Value::as_str))
+                        .filter_map(|seg| seg.string("utf8"))
                         .collect();
                     let said = said.trim();
-                    let at = event.get("tStartMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
+                    let at = event.number("tStartMs").unwrap_or(0.0) / 1000.0;
                     (!said.is_empty()).then(|| json!({ "at": at, "text": said }))
                 })
                 .collect()
@@ -389,12 +387,8 @@ pub async fn read_broll_source(call: ToolCall) -> Answer {
             lines
                 .iter()
                 .filter(|line| {
-                    let at = line.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-                    let said = line
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_lowercase();
+                    let at = line.number("at").unwrap_or(0.0);
+                    let said = line.text("text").to_lowercase();
                     at >= from
                         && at <= until
                         && (words.is_empty() || words.iter().any(|word| said.contains(word)))
@@ -437,14 +431,10 @@ pub fn is_post(url: &str) -> bool {
 
 /// A range as asked, checked: a post's whole video unless a range is given; a YouTube range at most 240 s.
 pub fn range_of(value: &Value) -> Result<Range, String> {
-    let url = value.get("url").and_then(Value::as_str).unwrap_or_default();
-    let purpose = value
-        .get("purpose")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    let start = value.get("start").and_then(Value::as_f64);
-    let end = value.get("end").and_then(Value::as_f64);
+    let url = value.text("url");
+    let purpose = value.string("purpose").map(str::trim).unwrap_or_default();
+    let start = value.number("start");
+    let end = value.number("end");
     if is_post(url) {
         let start = start
             .filter(|start| start.is_finite() && *start >= 0.0)
@@ -654,11 +644,10 @@ pub async fn record_broll_observations(call: ToolCall) -> Answer {
     let (app, project) = (Arc::clone(&call.app), call.project.clone());
     let found = live(&app, &project)?;
     for one in &observations {
-        let media = one.get("media").and_then(Value::as_str);
+        let media = one.string("media");
         let ok = media.is_some_and(|media| found.project.media(media).is_some())
             && one
-                .get("seen")
-                .and_then(Value::as_str)
+                .string("seen")
                 .is_some_and(|seen| !seen.trim().is_empty())
             && one.get("purpose").is_some_and(Value::is_string);
         if !ok {
@@ -667,11 +656,7 @@ pub async fn record_broll_observations(call: ToolCall) -> Answer {
     }
     blocking(move || {
         for one in observations {
-            let media = one
-                .get("media")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let media = one.text("media").to_owned();
             let mut kept = one.as_object().cloned().unwrap_or_default();
             kept.insert("at".to_owned(), json!(crate::files::now_ms()));
             keep(

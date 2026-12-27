@@ -9,13 +9,14 @@
 //! A look draws in Chrome (WebKit gives a page's errors without their words, which the agent fixes its code by);
 //! frames on demand draw as the render does, in WebKit where it's the render's (`render::webkit_draws`), else Chrome.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::{folder, Frame, ENTRY, FAST_ENTRY};
 use crate::browser::{self, Opening, Page, Stuck, WAITS};
@@ -613,14 +614,14 @@ pub fn look(
                     let shown = shown?;
                     use base64::Engine;
                     let picture = base64::engine::general_purpose::STANDARD
-                        .decode(shown.get("jpeg").and_then(Value::as_str).unwrap_or(""))
+                        .decode(shown.text("jpeg"))
                         .map_err(|error| format!("its still: {error}"))?;
                     stills.push(Still {
                         time,
                         picture,
                         mime: "image/jpeg",
                         cost,
-                        see_through: shown.get("clear").and_then(Value::as_bool).unwrap_or(false),
+                        see_through: shown.boolean("clear").unwrap_or(false),
                     });
                 }
             }

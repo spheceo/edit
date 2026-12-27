@@ -42,6 +42,7 @@
 //!
 //! Nothing here ever logs or prints a token.
 
+use crate::fields::Fields as _;
 pub mod who;
 
 use std::collections::HashSet;
@@ -252,11 +253,11 @@ struct Posted {
 
 impl Posted {
     fn text(&self, name: &str) -> Option<&str> {
-        self.value.get(name).and_then(Value::as_str)
+        self.value.string(name)
     }
 
     fn number(&self, name: &str) -> Option<f64> {
-        self.value.get(name).and_then(Value::as_f64)
+        self.value.number(name)
     }
 
     /// "the accounts site answered 503 (temporarily_unavailable)".
@@ -604,10 +605,9 @@ fn try_lock(home: &Path, tag: &str, stale_ms: u64) -> LockTry {
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok());
             let stale = held.as_ref().is_none_or(|held| {
                 let age = held
-                    .get("at")
-                    .and_then(Value::as_u64)
+                    .unsigned("at")
                     .map_or(u64::MAX, |at| now_ms().saturating_sub(at));
-                let pid = held.get("pid").and_then(Value::as_i64);
+                let pid = held.signed("pid");
                 let dead =
                     pid.is_some_and(|pid| pid != i64::from(std::process::id()) && !pid_alive(pid));
                 dead || age > stale_ms
@@ -628,7 +628,7 @@ fn release_lock(home: &Path, tag: &str) {
     let ours = std::fs::read_to_string(&path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .is_some_and(|held| held.get("tag").and_then(Value::as_str) == Some(tag));
+        .is_some_and(|held| held.string("tag") == Some(tag));
     if ours {
         let _ = std::fs::remove_file(&path);
     }
@@ -1049,28 +1049,22 @@ impl Accounts {
     /// Takes a token answer: the access token in memory, the new refresh token kept (before it's used: a rotated
     /// token lost here would sign the person out).
     async fn take(self: &Arc<Self>, value: &Map<String, Value>) -> Result<(), String> {
-        let (Some(access), Some(refresh)) = (
-            value.get("access_token").and_then(Value::as_str),
-            value.get("refresh_token").and_then(Value::as_str),
-        ) else {
+        let (Some(access), Some(refresh)) =
+            (value.string("access_token"), value.string("refresh_token"))
+        else {
             return Err("the accounts site's answer had no tokens".to_owned());
         };
         let seconds = value
-            .get("expires_in")
-            .and_then(Value::as_f64)
+            .number("expires_in")
             .filter(|seconds| *seconds > 0.0)
             .unwrap_or(3600.0);
         let home = self.home.clone();
         let kept = refresh.to_owned();
         blocking(move || keychain::set(&home, &kept)).await??;
         let found = claims(access);
-        let text = |name: &str| found.get(name).and_then(Value::as_str).map(str::to_owned);
-        let user = value
-            .get("user")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let from_user = |name: &str| user.get(name).and_then(Value::as_str).map(str::to_owned);
+        let text = |name: &str| found.owned_string(name);
+        let user = value.object("user").cloned().unwrap_or_default();
+        let from_user = |name: &str| user.owned_string(name);
         let now = now_ms();
         // Whole ms: a token's life is whole seconds, or a fraction of one the clock can't tell.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1086,8 +1080,7 @@ impl Accounts {
             state.access = Some(access.to_owned());
             state.expires = now + lasts;
             state.perms = found
-                .get("perms")
-                .and_then(Value::as_array)
+                .array("perms")
                 .map(|perms| {
                     perms
                         .iter()

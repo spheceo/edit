@@ -18,6 +18,7 @@
 //! A share answers at once when it's refused (no cloud, one going) or done within its first moments (300 ms for the
 //! Share button, 1.5 s for an export already made); else `{started: true}` and it runs on, its job saying how.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -352,7 +353,7 @@ async fn update_install(
         .unwrap_or_default();
     let said = serde_json::from_slice::<Value>(&bytes)
         .ok()
-        .and_then(|body| body.get("now").and_then(Value::as_bool))
+        .and_then(|body| body.boolean("now"))
         .unwrap_or(false);
     let restart = if asked || said {
         crate::update::at_once()

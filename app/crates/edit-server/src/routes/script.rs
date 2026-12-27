@@ -26,6 +26,7 @@
 //!   GET    /api/script/progress · claude · trello/{list} · POST trello/card · move · remember
 //!   POST   /api/scripts/preview                        {url}: a Doc's (or card's) script as it would import
 
+use crate::fields::Fields as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -226,8 +227,7 @@ async fn list(State(app): State<Arc<App>>) -> Response {
                 .map(|mut row| {
                     let id = store::text(&row, "id").to_owned();
                     let building = app.script.jobs.running(&id);
-                    let written = row.get("cutInCount").and_then(Value::as_f64).unwrap_or(0.0)
-                        > 0.0
+                    let written = row.number("cutInCount").unwrap_or(0.0) > 0.0
                         || row.get("builtAt").is_some_and(|at| !at.is_null());
                     let failed = row.get("runFailed").is_some_and(|failed| !failed.is_null());
                     let status = store::writing_status(
@@ -407,7 +407,7 @@ async fn prepare(
     if row.get("archived").is_some_and(|one| !one.is_null()) {
         return ok(ready);
     }
-    let remote = row.get("rev").and_then(Value::as_i64);
+    let remote = row.signed("rev");
     if remote != app.script.sync.rev_of(&data, &id) {
         app.script.sync.sync_soon();
         return conflict("A newer copy of this script is syncing. Try again in a moment.");
@@ -449,10 +449,7 @@ async fn prepare(
 }
 
 fn client_of(body: &Value) -> String {
-    body.get("client")
-        .and_then(Value::as_str)
-        .unwrap_or("page")
-        .to_owned()
+    body.string("client").unwrap_or("page").to_owned()
 }
 
 async fn open(
@@ -574,7 +571,7 @@ async fn note(
     bytes: Bytes,
 ) -> Response {
     with_body(app, id, headers, bytes, |_, data, id, body| {
-        let given = body.get("note").and_then(Value::as_str).unwrap_or("");
+        let given = body.text("note");
         Ok(json!({"note": store::write_note(&store::script_dir(data, id)?, given)?}))
     })
     .await
@@ -595,11 +592,7 @@ async fn clips(
 ) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         idle(app, id)?;
-        let given = body
-            .get("clips")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let given = body.items("clips").to_vec();
         let script = edits::save_clips(&app.script, data, id, revision(&body), given)?;
         Ok(app.script.detail(app, data, script))
     })
@@ -696,8 +689,7 @@ async fn proposals(
             ));
         }
         let ids: Vec<String> = body
-            .get("proposals")
-            .and_then(Value::as_array)
+            .array("proposals")
             .map(|all| {
                 all.iter()
                     .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
@@ -772,8 +764,7 @@ async fn restore(
 ) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         let links = body
-            .get("links")
-            .and_then(serde_json::Value::as_object)
+            .object("links")
             .into_iter()
             .flatten()
             .filter_map(|(start, url)| Some((start.clone(), url.as_str()?.trim().to_owned())))
@@ -911,9 +902,7 @@ async fn claude(State(_app): State<Arc<App>>) -> Response {
             return json!({"installed": true, "loggedIn": true, "subscription": null, "message": format!("Claude Code didn't answer: {}", said.trim())});
         };
         let logged_in = value.get("loggedIn") != Some(&json!(false));
-        let subscription = value
-            .get("subscriptionType")
-            .and_then(Value::as_str)
+        let subscription = value.string("subscriptionType")
             .filter(|kind| !kind.is_empty())
             .map(str::to_owned);
         let message = match (logged_in, &subscription) {
@@ -1024,7 +1013,7 @@ async fn preview(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) 
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let Some(url) = body.get("url").and_then(Value::as_str) else {
+    let Some(url) = body.string("url") else {
         return refused(crate::http::body::bad_shape(if body.get("url").is_some() {
             "url: invalid type: expected a string"
         } else {
@@ -1142,8 +1131,7 @@ async fn reuses(
         Err(response) => return *response,
     };
     let urls: Vec<String> = body
-        .get("urls")
-        .and_then(Value::as_array)
+        .array("urls")
         .map(|all| {
             all.iter()
                 .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
@@ -1449,7 +1437,7 @@ async fn review_check(
         &data,
         &note,
         &field_text(&body, "verdict"),
-        body.get("text").and_then(Value::as_str),
+        body.string("text"),
     )
     .await
     .map_or_else(said, |()| ok(json!({"ok": true})))
@@ -1467,8 +1455,7 @@ async fn videos_check(State(app): State<Arc<App>>, headers: HeaderMap, bytes: By
 }
 
 fn lines_of(body: &Value) -> Vec<String> {
-    body.get("lines")
-        .and_then(Value::as_array)
+    body.array("lines")
         .map(|all| {
             all.iter()
                 .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
@@ -1492,8 +1479,7 @@ async fn window_sources(State(app): State<Arc<App>>, headers: HeaderMap, bytes: 
         Err(response) => return *response,
     };
     let srcs: Vec<String> = body
-        .get("srcs")
-        .and_then(Value::as_array)
+        .array("srcs")
         .map(|all| {
             all.iter()
                 .filter_map(|one| one.as_str().map(str::to_owned))

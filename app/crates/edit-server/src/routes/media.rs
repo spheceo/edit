@@ -12,6 +12,7 @@
 //!   GET  /api/library?refresh=                          {sounds, guide}
 //!   POST /api/projects/{id}/library                    {sound, origin} → {media, project, rev}
 
+use crate::fields::Fields as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -542,10 +543,8 @@ async fn footage_ready(
 ) -> ApiResult<Response> {
     let waiting = query_param(&query.unwrap_or_default(), "waiting").as_deref() == Some("1");
     let result = readiness::readiness(&app, &id, waiting).await?;
-    app.blocks.wait_for_footage(
-        &id,
-        waiting && result.get("done").and_then(Value::as_bool) == Some(false),
-    );
+    app.blocks
+        .wait_for_footage(&id, waiting && result.boolean("done") == Some(false));
     Ok(json_text(StatusCode::OK, &result))
 }
 

@@ -19,6 +19,7 @@
 //! What's been taken in is kept on the thumbnail (`review`, which an older Edit keeps untouched), so a comment removed
 //! here doesn't come back and two computers don't bring the same note twice.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -104,11 +105,11 @@ pub fn drew(thumb: &Thumbnail, comment: &str) -> Option<String> {
 }
 
 fn text_of<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    value.get(name).and_then(Value::as_str)
+    value.string(name)
 }
 
 fn number(value: &Value, name: &str) -> f64 {
-    value.get(name).and_then(Value::as_f64).unwrap_or(0.0)
+    value.number(name).unwrap_or(0.0)
 }
 
 /// A mark's own point on the canvas (an arrow's end, the middle of a shape) and what it is in words.
@@ -140,13 +141,7 @@ fn mark_words(mark: &Value) -> (f64, f64, String) {
 
 /// Where a note's pin goes and what it draws.
 fn placed(note: &Value, waiting: usize) -> (f64, f64, String) {
-    let marks: Vec<(f64, f64, String)> = note
-        .get("marks")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(mark_words)
-        .collect();
+    let marks: Vec<(f64, f64, String)> = note.items("marks").iter().map(mark_words).collect();
     match marks.first() {
         Some((x, y, _)) => {
             let words: Vec<&str> = marks.iter().map(|(_, _, words)| words.as_str()).collect();
@@ -167,7 +162,7 @@ fn take_in(thumb: &mut Thumbnail, given: &Value) -> bool {
     let Some(mut review) = review_of(thumb) else {
         return false;
     };
-    let Some(all) = given.get("notes").and_then(Value::as_array) else {
+    let Some(all) = given.array("notes") else {
         return false;
     };
     let before = (review.clone(), thumb.comments.clone());
@@ -209,7 +204,7 @@ fn take_in(thumb: &mut Thumbnail, given: &Value) -> bool {
         let version = review
             .shares
             .iter()
-            .find(|one| Some(one.n) == note.get("version").and_then(Value::as_i64))
+            .find(|one| Some(one.n) == note.signed("version"))
             .and_then(|one| {
                 one.version.clone().or_else(|| {
                     thumb
@@ -439,10 +434,8 @@ pub async fn share(app: &Arc<App>, id: &str) -> Result<String, Failure> {
     let given = read(app, id).await?;
     // What the review has: its versions whose picture is still there, by the picture's key.
     let there: Vec<(i64, String)> = given
-        .get("versions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("versions")
+        .iter()
         .filter(|one| one.get("deleted") != Some(&Value::Bool(true)))
         .filter_map(|one| {
             let n = one.get("n").and_then(crate::team_docs::number)?;
@@ -450,10 +443,8 @@ pub async fn share(app: &Arc<App>, id: &str) -> Result<String, Failure> {
         })
         .collect();
     let mut newest = given
-        .get("versions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("versions")
+        .iter()
         .filter_map(|one| one.get("n").and_then(crate::team_docs::number))
         .max()
         .unwrap_or(0);
@@ -633,12 +624,7 @@ fn to_resolve<'a>(comment: &'a ThumbComment, note: &Value) -> Option<&'a super::
 /// The comments settled in Edit marked done on the review as it was `given`, fixed in its version `n`; then what's
 /// new there brought in.
 async fn carried(app: &Arc<App>, thumb: &Thumbnail, n: i64, given: Value) -> Result<(), Failure> {
-    for note in given
-        .get("notes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for note in given.items("notes") {
         let Some(id) = text_of(note, "noteId") else {
             continue;
         };

@@ -11,6 +11,7 @@
 //! Where it was sent up to is kept in `<home>/logs/shipped.json` (`{log: {ino, offset}, timings, crashes,
 //! crashesAt}`, the file's inode staying with it when it's set aside as `edit.log.1`…).
 
+use crate::fields::Fields as _;
 mod crash;
 
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -64,8 +65,8 @@ struct Shipped {
 fn mark_of(value: Option<&Value>) -> Option<Mark> {
     let value = value?;
     Some(Mark {
-        ino: value.get("ino")?.as_u64()?,
-        offset: value.get("offset")?.as_u64()?,
+        ino: value.unsigned("ino")?,
+        offset: value.unsigned("offset")?,
     })
 }
 
@@ -91,13 +92,11 @@ fn read_state(home: &Path) -> Shipped {
         log: mark_of(value.get("log")),
         timings: mark_of(value.get("timings")),
         crashes: value
-            .get("crashes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("crashes")
+            .iter()
             .filter_map(|name| name.as_str().map(str::to_owned))
             .collect(),
-        crashes_at: value.get("crashesAt").and_then(Value::as_u64),
+        crashes_at: value.unsigned("crashesAt"),
     }
 }
 
@@ -385,7 +384,7 @@ pub(crate) fn last_pid(home: &Path) -> Option<u32> {
     let value: Value =
         serde_json::from_slice(&std::fs::read(home.join("logs").join("running.json")).ok()?)
             .ok()?;
-    u32::try_from(value.get("pid").and_then(Value::as_u64)?).ok()
+    u32::try_from(value.unsigned("pid")?).ok()
 }
 
 /// The last run's mark (`logs/running.json`), still there when it didn't quit: read before this run writes its own
@@ -394,7 +393,7 @@ pub fn last_stop(home: &Path) -> Option<Stopped> {
     let value: Value =
         serde_json::from_slice(&std::fs::read(home.join("logs").join("running.json")).ok()?)
             .ok()?;
-    let pid = value.get("pid").and_then(Value::as_u64);
+    let pid = value.unsigned("pid");
     if pid.and_then(|pid| u32::try_from(pid).ok()) == Some(std::process::id()) {
         return None;
     }
@@ -407,12 +406,8 @@ pub fn last_stop(home: &Path) -> Option<Stopped> {
         .unwrap_or_default()
         .to_vec();
     Some(Stopped {
-        build: value
-            .get("build")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        started: value.get("started").and_then(Value::as_u64).unwrap_or(0),
+        build: value.text("build").to_owned(),
+        started: value.unsigned("started").unwrap_or(0),
         tail,
     })
 }

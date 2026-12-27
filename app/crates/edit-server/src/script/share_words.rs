@@ -2,6 +2,7 @@
 //! verified full transcript may populate the full-hearing slot. Captions
 //! and Apple transcripts go in the partial slot with exact speech spans.
 use super::{store, tidy::num};
+use crate::fields::Fields as _;
 use crate::{
     cloud_media,
     transcribe::{self, Transcript, Word},
@@ -28,10 +29,8 @@ fn own(
         }
     };
     let exact = script
-        .get("exact")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("exact")
+        .iter()
         .filter_map(|span| {
             let a = span.get(0)?.as_f64()?.max(offset);
             let b = span.get(1)?.as_f64()?.min(offset + length);
@@ -47,7 +46,7 @@ fn own(
         }
         let mid = (start + end) / 2.;
         let speaker = if !rough || exact.iter().any(|[a, b]| mid >= *a && mid < *b) {
-            word.get("speaker").and_then(Value::as_str).and_then(strip)
+            word.string("speaker").and_then(strip)
         } else {
             None
         };
@@ -83,22 +82,15 @@ fn own(
         .into();
         if !exact.is_empty() {
             out.keyterms = script
-                .get("exactKeyterms")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+                .items("exactKeyterms")
+                .iter()
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect();
         }
         out.rough = Some(first.into());
         out.heard = Some(exact);
     }
-    for (key, name) in script
-        .get("speakers")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
+    for (key, name) in script.object("speakers").into_iter().flatten() {
         if let Some(speaker) =
             strip(key).filter(|s| out.words.iter().any(|w| w.speaker.as_ref() == Some(s)))
         {
@@ -119,9 +111,7 @@ pub(crate) async fn share(app: &App, dir: &Path, script: &Value) {
         let part = parts.get(index).unwrap_or(script);
         let url = store::text(part, if parts.is_empty() { "sourceUrl" } else { "url" });
         let source = part
-            .get("mediaSource")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+            .owned_string("mediaSource")
             .or_else(|| super::sources::video_id(url).map(|id| format!("youtube:{id}")))
             .or_else(|| {
                 super::imports::drive_of(url)

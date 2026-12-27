@@ -27,6 +27,7 @@
 //!
 //! Claude's tools are served at /mcp/thumbnails/<token> (mcp/scoped.rs), for the turns on this Mac only.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, Request, State};
@@ -109,7 +110,7 @@ fn gateway(message: impl Into<String>) -> ApiError {
 }
 
 fn string_of<'a>(body: &'a Value, field: &str) -> Option<&'a str> {
-    body.get(field).and_then(Value::as_str)
+    body.string(field)
 }
 
 /// `String(value)` as the page's own words would show it.
@@ -188,10 +189,7 @@ async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
                 .get("summary")
                 .and_then(|summary| summary.get("channel"))
                 .and_then(Value::as_str);
-            let workspace = row
-                .get("workspace")
-                .and_then(Value::as_str)
-                .unwrap_or("interrogation");
+            let workspace = row.string("workspace").unwrap_or("interrogation");
             may_idea(workspace, channel, given.as_deref())
         })
         .collect();

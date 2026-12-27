@@ -1,6 +1,7 @@
 //! On a new build retry failed exports, ready shares and previously stranded clean imports.
 //! Take one per idle minute, shares first. Check the cloud without acquiring a lock,
 //! and never replace a newer request while waiting for those checks.
+use crate::fields::Fields as _;
 use crate::{
     config::current_build,
     exports, failure,
@@ -38,11 +39,7 @@ fn note(jobs: &Jobs, build: &str, now: u64) -> std::io::Result<()> {
     let last = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    if last
-        .as_ref()
-        .and_then(|v| v.get("build").and_then(Value::as_str))
-        == Some(build)
-    {
+    if last.as_ref().and_then(|v| v.string("build")) == Some(build) {
         return Ok(());
     }
     let rows = jobs.list();
@@ -126,7 +123,7 @@ async fn allowed(app: &App, j: &Job) -> Result<(), String> {
         if !share(j, now_ms()) {
             return Err("share expired".into());
         }
-        let target = j.args.get("into").and_then(Value::as_str).unwrap_or(id);
+        let target = j.args.string("into").unwrap_or(id);
         if target != id.as_str() {
             available(app, target).await?;
         }
@@ -146,8 +143,8 @@ async fn allowed(app: &App, j: &Job) -> Result<(), String> {
             .and_then(|v| v.get(0).and_then(Value::as_str))
             .unwrap_or(crate::in_language::ORIGINAL);
         let listed = app.exports.list(app.store.home(), id);
-        let chosen = reviews::shareable(&listed, j.args.get("path").and_then(Value::as_str), own)
-            .ok_or("export missing")?;
+        let chosen =
+            reviews::shareable(&listed, j.args.string("path"), own).ok_or("export missing")?;
         let live = app.store.get(id).ok_or("project gone")?;
         if chosen.timeline.as_deref()
             != Some(

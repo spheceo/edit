@@ -10,6 +10,7 @@
 //! and tokens. A stored chat's thread is OpenCode's session id, resumed with `--session`. Stopping interrupts the
 //! whole process group, as Claude Code's turns do.
 
+use crate::fields::Fields as _;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -448,12 +449,11 @@ impl Translator {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        let kind = event.text("type");
         let part = event.get("part").cloned().unwrap_or_else(|| json!({}));
         let session = event
-            .get("sessionID")
-            .and_then(Value::as_str)
-            .or_else(|| part.get("sessionID").and_then(Value::as_str));
+            .string("sessionID")
+            .or_else(|| part.string("sessionID"));
         if let Some(session) = session.filter(|one| self.session.as_deref() != Some(*one)) {
             self.session = Some(session.to_owned());
             if !self.init_sent {
@@ -467,11 +467,7 @@ impl Translator {
         }
         match kind {
             "step_start" => {
-                let id = part
-                    .get("messageID")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                let id = part.text("messageID").to_owned();
                 self.message = Some(id);
                 self.in_step = true;
                 self.block = 0;
@@ -491,7 +487,7 @@ impl Translator {
                 ));
             }
             "text" => {
-                let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                let text = part.text("text");
                 if !text.is_empty() {
                     let index = self.block;
                     self.block += 1;
@@ -517,10 +513,10 @@ impl Translator {
                     .and_then(Value::as_str)
                     .unwrap_or("open-code-tool")
                     .to_owned();
-                let raw = part.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                let raw = part.string("tool").unwrap_or("tool");
                 let tool = mapped_tool(raw);
                 let state = part.get("state").cloned().unwrap_or_else(|| json!({}));
-                let status = state.get("status").and_then(Value::as_str).unwrap_or("");
+                let status = state.text("status");
                 let failed = status == "error" || status == "failed";
                 let final_ = failed || status == "completed" || status == "success";
                 let args = state.get("input").cloned().unwrap_or_else(|| json!({}));
@@ -558,34 +554,24 @@ impl Translator {
                 self.steps += 1;
                 self.saw_step_finish = true;
                 self.in_step = false;
-                if let Some(cost) = part.get("cost").and_then(Value::as_f64) {
+                if let Some(cost) = part.number("cost") {
                     self.cost += cost;
                 }
                 if let Some(tokens) = part.get("tokens") {
-                    self.totals.input += tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
-                    self.totals.output += tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    self.totals.input += tokens.unsigned("input").unwrap_or(0);
+                    self.totals.output += tokens.unsigned("output").unwrap_or(0);
                     if let Some(cache) = tokens.get("cache") {
-                        self.totals.cache_read +=
-                            cache.get("read").and_then(Value::as_u64).unwrap_or(0);
-                        self.totals.cache_write +=
-                            cache.get("write").and_then(Value::as_u64).unwrap_or(0);
+                        self.totals.cache_read += cache.unsigned("read").unwrap_or(0);
+                        self.totals.cache_write += cache.unsigned("write").unwrap_or(0);
                     }
                 }
-                self.last_reason = part
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                self.last_reason = part.owned_string("reason");
             }
             "error" => {
                 let why = event
                     .get("error")
-                    .and_then(|error| {
-                        error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .or_else(|| error.as_str())
-                    })
-                    .or_else(|| event.get("message").and_then(Value::as_str))
+                    .and_then(|error| error.string("message").or_else(|| error.as_str()))
+                    .or_else(|| event.string("message"))
                     .unwrap_or("OpenCode reported an error");
                 self.error = Some(why.to_owned());
                 self.finished = true;
@@ -658,13 +644,13 @@ impl Translator {
 /// A tool call's words: OpenCode keeps its result under `output` (or `error` when it failed).
 fn tool_output(state: &Value, failed: bool) -> String {
     let field = if failed { "error" } else { "output" };
-    if let Some(text) = state.get(field).and_then(Value::as_str) {
+    if let Some(text) = state.string(field) {
         return text.to_owned();
     }
-    if let Some(text) = state.get("output").and_then(Value::as_str) {
+    if let Some(text) = state.string("output") {
         return text.to_owned();
     }
-    if let Some(text) = state.get("error").and_then(Value::as_str) {
+    if let Some(text) = state.string("error") {
         return text.to_owned();
     }
     String::new()

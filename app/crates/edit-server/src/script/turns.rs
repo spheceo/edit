@@ -16,6 +16,7 @@
 //! were, and one the Claude plan would hold is passed over at once and said, never waited hours for. Retry unfinished
 //! speaker checks reads them again.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -102,11 +103,7 @@ fn window_schema() -> Value {
 }
 
 fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    value.items(field)
 }
 
 fn kept_at(
@@ -332,11 +329,7 @@ fn exact_lines(words: &[Word], spans: &[[f64; 2]], voices: &Voices) -> Vec<Line>
 // Resolve window-local aliases only within the answer that defined them.
 // Unknown or out-of-window assignments never overwrite the existing cast.
 fn place_exact(script: &mut Value, lines: &[Line], start: usize, answer: &Value) {
-    let mut known = script
-        .get("speakers")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let mut known = script.object("speakers").cloned().unwrap_or_default();
     let mut aliases = HashMap::new();
     for person in list(answer, "newPeople") {
         let alias = store::text(person, "id");
@@ -375,8 +368,7 @@ fn place_exact(script: &mut Value, lines: &[Line], start: usize, answer: &Value)
     };
     for given in list(answer, "lines") {
         let Some(line) = given
-            .get("n")
-            .and_then(Value::as_u64)
+            .unsigned("n")
             .and_then(|n| usize::try_from(n).ok())
             .and_then(|n| n.checked_sub(start))
             .and_then(|n| lines.get(n))
@@ -696,7 +688,7 @@ async fn read(
         // This window's new people, as the cast's ids.
         let mut renamed: HashMap<String, String> = HashMap::new();
         for person in list(answer, "newPeople") {
-            let Some(id) = person.get("id").and_then(Value::as_str) else {
+            let Some(id) = person.string("id") else {
                 continue;
             };
             let taken: HashSet<String> = renamed.values().cloned().collect();
@@ -714,7 +706,7 @@ async fn read(
             })
         };
         let line_of = |given: &Value| {
-            let n = usize::try_from(given.get("n")?.as_u64()?).ok()?;
+            let n = usize::try_from(given.unsigned("n")?).ok()?;
             (n >= from && n < to).then_some(n)
         };
         for given in list(answer, "lines") {
@@ -946,7 +938,7 @@ pub async fn read_new(app: &App, dir: &Path, script: &mut Value, prior: usize) {
         .collect();
     read_turns(app, dir, script, &|_, _| {}).await;
     let same = store::words(script).len() == store::words(&saved).len();
-    let labels = script.get("speakers").cloned().unwrap_or(Value::Null);
+    let labels = script.value_or_null("speakers");
     let mut words = store::words(script).to_vec();
     if !same {
         return;
@@ -954,13 +946,9 @@ pub async fn read_new(app: &App, dir: &Path, script: &mut Value, prior: usize) {
     for (word, was) in words.iter_mut().zip(store::words(&saved)).take(prior) {
         word.clone_from(was);
     }
-    let mut speakers = saved
-        .get("speakers")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let mut speakers = saved.object("speakers").cloned().unwrap_or_default();
     for (word, tag) in words.iter_mut().skip(prior).zip(&tags) {
-        let Some(id) = word.get("speaker").and_then(Value::as_str) else {
+        let Some(id) = word.string("speaker") else {
             continue;
         };
         let id = id.to_owned();
@@ -1014,8 +1002,7 @@ pub async fn fix_spills(
         at = key;
     }
     let names: BTreeMap<String, String> = script
-        .get("speakers")
-        .and_then(Value::as_object)
+        .object("speakers")
         .into_iter()
         .flatten()
         .filter_map(|(id, name)| Some((id.clone(), name.as_str()?.to_owned())))

@@ -8,6 +8,7 @@
 //! against what was read (`alike`). One that differs, or a page whose elements change too often for this to be any
 //! quicker, and the render is drawn from screenshots, all of it (`SHOT`).
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Write;
@@ -101,7 +102,7 @@ fn ask(hand: &Hand<'_>, mail: &Mailbox<'_>, index: u64, again: bool) -> Result<S
         mail.address,
     );
     let said = crate::browser::answered(hand.page, &expression, time, *waits)?;
-    let word = |key: &str| said.get(key).and_then(Value::as_str).map(str::to_owned);
+    let word = |key: &str| said.owned_string(key);
     Ok(Said {
         same: !again && said.get("same") == Some(&Value::Bool(true)),
         dom: word("dom").ok_or_else(|| word("why").unwrap_or_default()),

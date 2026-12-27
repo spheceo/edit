@@ -12,6 +12,7 @@
 //! A narration hold (`<home>/narration-holds.json`): while it's on, Edit doesn't pay to voice the project's
 //! narration; a channel's `narration-approval` add-on holds every project it hasn't been told yes for.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -208,11 +209,8 @@ pub(crate) fn start_with(app: &Arc<App>, id: &str, recut: bool, prior: Option<&V
             saved
                 .and_then(|rows| {
                     rows.iter().find(|row| {
-                        row.get("file").and_then(Value::as_str) == Some(file.as_str())
-                            && matches!(
-                                row.get("state").and_then(Value::as_str),
-                                Some("waiting" | "failed")
-                            )
+                        row.string("file") == Some(file.as_str())
+                            && matches!(row.string("state"), Some("waiting" | "failed"))
                     })
                 })
                 .cloned()
@@ -326,7 +324,7 @@ pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> 
             .into_iter()
             .flatten()
             .filter(|one| one.get("state") == Some(&json!("failed")))
-            .filter_map(|one| one.get("file").and_then(Value::as_str).map(str::to_owned))
+            .filter_map(|one| one.owned_string("file"))
             .collect()
     } else {
         vec![file.to_owned()]
@@ -341,7 +339,7 @@ pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> 
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .find(|one| one.get("file").and_then(Value::as_str) == Some(file));
+            .find(|one| one.string("file") == Some(file));
         if named.is_some_and(|one| one.get("state") != Some(&json!("failed"))) {
             return Err("Edit is still bringing this in by itself: it comes in once the connection is back.".to_owned());
         }
@@ -366,8 +364,8 @@ pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> 
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .find(|entry| entry.get("file").and_then(Value::as_str) == Some(one))
-            .and_then(|entry| entry.get("name").and_then(Value::as_str))
+            .find(|entry| entry.string("file") == Some(one))
+            .and_then(|entry| entry.string("name"))
             .map_or_else(|| one.to_owned(), str::to_owned)
     };
     update_script(app, id, |edited| {

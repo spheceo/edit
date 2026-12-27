@@ -37,6 +37,7 @@
 //! Counted 30 s after the start, cleaned 10 minutes after, then hourly; one
 //! pass at a time, on the blocking pool.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -271,9 +272,7 @@ fn pending_uploads(home: &Path) -> Option<HashSet<String>> {
     let jobs: Vec<Value> = serde_json::from_str(&text).ok()?;
     let mut pending = HashSet::new();
     for job in jobs {
-        if job.get("kind").and_then(Value::as_str) != Some("upload")
-            || job.get("state").and_then(Value::as_str) == Some("done")
-        {
+        if job.string("kind") != Some("upload") || job.string("state") == Some("done") {
             continue;
         }
         for field in ["local", "file", "originalKey", "proxy"] {
@@ -295,11 +294,8 @@ fn clean_on_table(home: &Path) -> bool {
     match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str::<Vec<Value>>(&text).map_or(true, |jobs| {
             jobs.iter().any(|job| {
-                job.get("kind").and_then(Value::as_str) == Some("clean")
-                    && matches!(
-                        job.get("state").and_then(Value::as_str),
-                        Some("running" | "queued" | "waiting")
-                    )
+                job.string("kind") == Some("clean")
+                    && matches!(job.string("state"), Some("running" | "queued" | "waiting"))
             })
         }),
         Err(_) => path.exists(),
@@ -543,12 +539,8 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
             saved: mtime(&meta),
             ..UsedProject::default()
         };
-        let media = value
-            .get("media")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let local = value.get("local_media").and_then(Value::as_bool) == Some(true)
+        let media = value.items("media");
+        let local = value.boolean("local_media") == Some(true)
             || media.iter().any(|item| {
                 item.get("cloud")
                     .and_then(|cloud| cloud.get("proxy"))
@@ -556,19 +548,17 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
                     .is_some_and(|key| key.starts_with("edit/proxies/v720/"))
             });
         let playing: HashSet<_> = value
-            .get("clips")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("clips")
+            .iter()
             .filter_map(|clip| clip.get("media")?.as_str())
             .collect();
         let languages_dir = home.join("media").join(&id).join("languages");
         let mut latest = HashSet::new();
         for item in media.iter().rev() {
-            if item.get("kind").and_then(Value::as_str) != Some("video") {
+            if item.string("kind") != Some("video") {
                 continue;
             }
-            let Some(name) = item.get("name").and_then(Value::as_str) else {
+            let Some(name) = item.string("name") else {
                 continue;
             };
             let Some(group) = earlier::group(name) else {
@@ -576,7 +566,7 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
             };
             let path = text(&languages_dir.join(name));
             let original = earlier_original(item);
-            if original.is_none() && item.get("path").and_then(Value::as_str) != Some(&path) {
+            if original.is_none() && item.string("path") != Some(&path) {
                 continue;
             }
             project.earlier_video = true;
@@ -589,7 +579,7 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
             }
         }
         for item in media {
-            let item_path = item.get("path").and_then(Value::as_str);
+            let item_path = item.string("path");
             let here = item_path.map(|path| {
                 local_keys
                     .entry(path.to_owned())
@@ -612,8 +602,8 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
             });
             match item.get("cloud").filter(|cloud| cloud.is_object()) {
                 Some(cloud) => {
-                    let original = cloud.get("original").and_then(Value::as_str);
-                    let proxy = cloud.get("proxy").and_then(Value::as_str);
+                    let original = cloud.string("original");
+                    let proxy = cloud.string("proxy");
                     if let Some(proxy) = proxy.filter(|key| crate::cloud::valid_key(key)) {
                         let local = crate::cloud_media::local_path(cache, proxy);
                         let playback = crate::cloud_media::playback_path(proxy, 0);
@@ -623,11 +613,7 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
                             put(&mut out.key_projects, &key, &id);
                         }
                     }
-                    if item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| playing.contains(id))
-                    {
+                    if item.string("id").is_some_and(|id| playing.contains(id)) {
                         if let Some(key) = proxy.filter(|key| key.starts_with("edit/proxies/v720/"))
                         {
                             out.working_in_use.insert(key.to_owned());
@@ -644,7 +630,7 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
                     }
                     if let Some(original) = original {
                         if local
-                            && item.get("kind").and_then(Value::as_str) == Some("video")
+                            && item.string("kind") == Some("video")
                             && proxy.is_some_and(|key| {
                                 key == original || key.starts_with("edit/proxies/v720/")
                             })
@@ -655,7 +641,7 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
                             put(&mut out.proxies, original, proxy);
                         }
                     }
-                    if let Some(source) = cloud.get("source").and_then(Value::as_str) {
+                    if let Some(source) = cloud.string("source") {
                         put(
                             &mut out.chunk_projects,
                             &ledger::clean_chunks_folder(source),
@@ -820,7 +806,7 @@ fn done_edits(rows: &Value, now: u64) -> HashSet<String> {
         .into_iter()
         .flatten()
         .filter_map(|row| {
-            let at = row.get("at")?.as_f64()?;
+            let at = row.number("at")?;
             if row.get("done") != Some(&Value::Bool(true))
                 || at <= 0.0
                 || now.saturating_sub(at as u64) < LET_GO_MS
@@ -828,7 +814,7 @@ fn done_edits(rows: &Value, now: u64) -> HashSet<String> {
                 return None;
             }
             // A done script keeps its whole key (`script:<id>`), which no project's id looks like.
-            let key = row.get("key")?.as_str()?;
+            let key = row.string("key")?;
             if key.starts_with("script:") {
                 return Some(key.to_owned());
             }
@@ -1093,9 +1079,9 @@ fn whole_copy(expected: u64, remote: Option<u64>) -> bool {
 
 fn earlier_original(item: &Value) -> Option<(&str, u64)> {
     let cloud = item.get("cloud")?;
-    let source = cloud.get("source")?.as_str()?;
-    let key = cloud.get("original")?.as_str()?;
-    let bytes = cloud.get("size")?.as_u64()?;
+    let source = cloud.string("source")?;
+    let key = cloud.string("original")?;
+    let bytes = cloud.unsigned("size")?;
     earlier::exact_original(source, key).then_some((key, bytes))
 }
 
@@ -1184,24 +1170,24 @@ fn script_candidate(dir: &Path, relative: &str, now: u64) -> Option<(String, Opt
     let shared = read_rows(&dir.join("edit-shared.json"));
     if let Some(row) = shared
         .iter()
-        .find(|row| row.get("file").and_then(Value::as_str) == Some(relative))
+        .find(|row| row.string("file") == Some(relative))
     {
         if row.get("pending").is_some_and(|pending| pending != false) {
             return None;
         }
-        return Some((row.get("key")?.as_str()?.to_owned(), None));
+        return Some((row.string("key")?.to_owned(), None));
     }
     read_rows(&dir.join(".originals/held.json"))
         .into_iter()
         .find_map(|row| {
-            let used = row.get("usedAt").and_then(Value::as_u64);
-            if row.get("path").and_then(Value::as_str) == Some(relative)
-                && row.get("landed").and_then(Value::as_bool) == Some(true)
-                && row.get("up").and_then(Value::as_bool) == Some(true)
-                && row.get("piece").and_then(Value::as_bool) == Some(true)
+            let used = row.unsigned("usedAt");
+            if row.string("path") == Some(relative)
+                && row.boolean("landed") == Some(true)
+                && row.boolean("up") == Some(true)
+                && row.boolean("piece") == Some(true)
                 && used.is_none_or(|at| now.saturating_sub(at) > 3_600_000)
             {
-                Some((row.get("key")?.as_str()?.to_owned(), used))
+                Some((row.string("key")?.to_owned(), used))
             } else {
                 None
             }

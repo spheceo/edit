@@ -28,6 +28,7 @@
 //!   GET    /api/seen                    {on, seen};   POST {key, at?} → {ok}
 //!   GET    /api/later                   {entries};    POST {key, done | back}
 
+use crate::fields::Fields as _;
 use crate::http::uri::component as url_encode;
 use std::sync::Arc;
 
@@ -155,9 +156,9 @@ async fn board(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> ApiResul
     let found = channels::relay_get(&app, &path, "the Trello board").await?;
     Ok(ok(json!({
         "trello": {
-            "boardId": found.get("id").cloned().unwrap_or(Value::Null),
-            "name": found.get("name").cloned().unwrap_or(Value::Null),
-            "url": found.get("url").cloned().unwrap_or(Value::Null),
+            "boardId": found.value_or_null("id"),
+            "name": found.value_or_null("name"),
+            "url": found.value_or_null("url"),
             "lanes": found.get("lanes").cloned().unwrap_or_else(|| json!([])),
         }
     })))
@@ -255,7 +256,7 @@ async fn videos(
             format!("no channel {key}"),
         ));
     };
-    let Some(youtube) = channel.get("youtubeId").and_then(Value::as_str) else {
+    let Some(youtube) = channel.string("youtubeId") else {
         let why = if channel.get("masked") == Some(&Value::Bool(true)) {
             format!(
                 "{}'s videos aren't shown to your account.",
@@ -357,7 +358,7 @@ async fn read(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiResult
         ));
     };
     let own = key_of(&channel).to_owned();
-    let group = match channel.get("group").and_then(Value::as_str) {
+    let group = match channel.string("group") {
         Some(group_key) => {
             let listed = query(&app, "groups:listGroups", json!({ "archived": true })).await;
             let known = app.channels.known();
@@ -367,15 +368,13 @@ async fn read(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiResult
                     listed
                         .as_array()?
                         .iter()
-                        .find(|one| one.get("key").and_then(Value::as_str) == Some(group_key))
+                        .find(|one| one.string("key") == Some(group_key))
                         .cloned()
                 })
                 .map(|mut found| {
                     let kept: Vec<Value> = found
-                        .get("channels")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
+                        .items("channels")
+                        .iter()
                         .filter(|one| {
                             let key = one.as_str().unwrap_or_default();
                             key == own
@@ -396,11 +395,7 @@ async fn read(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiResult
     let taught = channels::taught_of(&app, &own).await?;
     let group = match group {
         Some(mut group) => {
-            let group_key = group
-                .get("key")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let group_key = group.text("key").to_owned();
             let taught = channels::taught_of(&app, &group_key).await?;
             if let Some(fields) = group.as_object_mut() {
                 fields.insert("taught".to_owned(), taught);
@@ -561,7 +556,7 @@ async fn read_group(State(app): State<Arc<App>>, Path(key): Path<String>) -> Api
         .and_then(|groups| {
             groups
                 .iter()
-                .find(|one| one.get("key").and_then(Value::as_str) == Some(key.as_str()))
+                .find(|one| one.string("key") == Some(key.as_str()))
         })
         .cloned()
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no group {key}")))?;
@@ -592,17 +587,15 @@ async fn make_group(State(app): State<Arc<App>>, request: Request) -> ApiResult<
     )
     .await?;
     let made: Vec<&str> = group
-        .get("channels")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("channels")
+        .iter()
         .filter_map(Value::as_str)
         .collect();
     diag::info(
         "channels",
         &format!(
             "group {} made of {}, from {from}'s style",
-            group.get("key").and_then(Value::as_str).unwrap_or_default(),
+            group.text("key"),
             made.join(", ")
         ),
     );
@@ -928,9 +921,7 @@ async fn seen(State(app): State<Arc<App>>) -> Response {
             let mut seen = Map::new();
             for row in rows.as_array().into_iter().flatten() {
                 if let (Some(key), Some(at)) = (
-                    row.get("key")
-                        .and_then(Value::as_str)
-                        .filter(|key| seen_key(key)),
+                    row.string("key").filter(|key| seen_key(key)),
                     row.get("at").filter(|at| at.is_number()),
                 ) {
                     seen.insert(key.to_owned(), at.clone());
@@ -957,7 +948,7 @@ fn record_activity(home: &std::path::Path, id: &str, at: u64) -> Result<(), Stri
         None => Map::new(),
         _ => return Err("Couldn't read the local project activity.".to_owned()),
     };
-    if times.get(id).and_then(Value::as_u64).unwrap_or(0) >= at {
+    if times.unsigned(id).unwrap_or(0) >= at {
         return Ok(());
     }
     times.insert(id.to_owned(), json!(at));
@@ -1050,7 +1041,7 @@ async fn later(State(app): State<Arc<App>>) -> ApiResult<Response> {
         .into_iter()
         .flatten()
         .filter_map(|row| {
-            let key = row.get("key").and_then(Value::as_str).filter(|key| later_key(key))?;
+            let key = row.string("key").filter(|key| later_key(key))?;
             let at = row.get("at").filter(|at| at.is_number())?;
             if row.get("done") != Some(&Value::Bool(true)) {
                 return None;

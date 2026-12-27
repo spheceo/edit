@@ -11,6 +11,7 @@
 //! - **Its moments** (`pick_missing`): Opus picks its five to eight strongest short ones once, kept as the part's
 //!   `highlights` (plan.rs lists them for the writer). A pick that fails is tried again before the next build.
 
+use crate::fields::Fields as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -35,11 +36,7 @@ const MOST_PARTS: usize = 40;
 const LINE_WORDS: usize = 25;
 
 fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    value.items(field)
 }
 
 fn title_of(reuse: &Value) -> String {
@@ -844,7 +841,7 @@ fn plain(text: &str) -> Vec<String> {
 /// be found.
 fn placed(numbered: &[Vec<&Word>], moment: &Value) -> Option<Value> {
     let line = |field: &str| {
-        let given = moment.get(field)?.as_f64()?.max(0.0);
+        let given = moment.number(field)?.max(0.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Some((given as usize).min(numbered.len().checked_sub(1)?))
     };

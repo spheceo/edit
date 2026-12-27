@@ -15,6 +15,7 @@
 //! Resolve names against latest reports before reading any cached chunks in this Edit home.
 //! What leaves through the tunnel goes through `diag::for_team`, as what's sent does (`through_the_door`).
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -378,9 +379,7 @@ async fn client_timings(request: axum::extract::Request) -> ApiResult<Response> 
         _ => Vec::new(),
     };
     for one in list.iter().take(40) {
-        let (Some(name), Some(Value::Array(samples))) =
-            (one.get("name").and_then(Value::as_str), one.get("ms"))
-        else {
+        let (Some(name), Some(Value::Array(samples))) = (one.string("name"), one.get("ms")) else {
             continue;
         };
         if !NAME.as_ref().is_some_and(|re| re.is_match(name)) {

@@ -12,6 +12,7 @@
 //!   targets a count can find (`off_target`). A channel's script is held to its shape alone: no em-dash rule, no
 //!   replayed-intro rule, no house flags, except `court-script`'s relaxed second half.
 
+use crate::fields::Fields as _;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -172,11 +173,7 @@ pub fn describe(label: &Value, hearings: usize) -> String {
 }
 
 fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    value.items(field)
 }
 
 /// The evidence: one line per speaker turn, each sentence led by the id of its first word.
@@ -214,8 +211,7 @@ pub fn evidence(script: &Value, research: Option<&Value>, case_names: &[String])
             recording = Some(here);
             // A courtroom case's link may start where the case does in that video.
             let hint = part
-                .get("url")
-                .and_then(Value::as_str)
+                .string("url")
                 .filter(|_| !compilation)
                 .and_then(crate::links::start_seconds)
                 .map(|seconds| seconds * 1000.)
@@ -240,10 +236,7 @@ pub fn evidence(script: &Value, research: Option<&Value>, case_names: &[String])
             ));
             turn = None;
         }
-        let speaker = word
-            .get("speaker")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let speaker = word.text("speaker");
         if turn != Some(speaker) {
             let letter = letters
                 .iter()
@@ -269,10 +262,7 @@ pub fn evidence(script: &Value, research: Option<&Value>, case_names: &[String])
     }
     close(&mut lines, last_shown);
     // Haiku's names where it gave them ("Detective", "Jane Doe (Suspect)").
-    let speakers = script
-        .get("speakers")
-        .and_then(Value::as_object)
-        .filter(|all| !all.is_empty());
+    let speakers = script.object("speakers").filter(|all| !all.is_empty());
     let legend: Vec<String> = letters
         .iter()
         .enumerate()
@@ -349,7 +339,7 @@ fn reused_line(reuse: &Value) -> String {
         title => title,
     };
     let mut line = format!("- {place}: \"{title}\" ({})", store::text(reuse, "url"));
-    if let Some(from) = reuse.get("scriptTitle").and_then(Value::as_str) {
+    if let Some(from) = reuse.string("scriptTitle") {
         line.push_str(&format!(
             ", a case of the channel's earlier compilation \"{from}\""
         ));
@@ -367,12 +357,12 @@ fn reused_footage(words: usize, parts: &[Value]) -> Option<String> {
         .iter()
         .enumerate()
         .filter_map(|(index, part)| {
-            let link = part.get("reuse")?.as_str()?;
+            let link = part.string("reuse")?;
             let moments: Vec<String> = list(part, "highlights")
                 .iter()
                 .filter_map(|moment| {
-                    let first = word_at(words, moment.get("firstWordId").and_then(Value::as_str))?;
-                    let last = word_at(words, moment.get("lastWordId").and_then(Value::as_str))?;
+                    let first = word_at(words, moment.string("firstWordId"))?;
+                    let last = word_at(words, moment.string("lastWordId"))?;
                     Some(format!(
                         "w{first}..w{last} [{}] \"{}\" ({})",
                         clock(num(moment, "startMs")),
@@ -521,7 +511,7 @@ pub fn item_clip(
             with_notes(script, clip, item.get("notes"), strict)
         }
         "clip" => {
-            let id = |name: &str| item.get(name).and_then(Value::as_str);
+            let id = |name: &str| item.string(name);
             let (first, last) = (
                 word_at(words.len(), id("firstWordId")),
                 word_at(words.len(), id("lastWordId")),
@@ -589,10 +579,7 @@ pub fn compile(
     strict: bool,
 ) -> Result<Compiled, Refusal> {
     let format = audit::format_of(script);
-    let items = plan
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or("The plan has no items.")?;
+    let items = plan.array("items").ok_or("The plan has no items.")?;
     if items.is_empty() || items.len() > 500 {
         return Err("A plan holds 1 to 500 items.".into());
     }

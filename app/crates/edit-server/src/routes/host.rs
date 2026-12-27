@@ -8,6 +8,7 @@
 //!   GET  /api/host/jobs          {jobs: [job + short]}
 //!   POST /api/host/jobs/cancel   {key} → {cancelled, ended, kept?}: the work stopped, not only its row crossed off
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
 use axum::extract::{RawQuery, Request, State};
@@ -60,7 +61,7 @@ fn busy(app: &App) -> Vec<String> {
         .progress()
         .iter()
         .filter(|one| one.get("queued") != Some(&json!(true)))
-        .filter_map(|one| one.get("id").and_then(Value::as_str).map(str::to_owned))
+        .filter_map(|one| one.owned_string("id"))
         .collect();
     scripts.extend(
         app.script
@@ -272,19 +273,12 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Api
     // The cloud's projects (Slice 5a): each one's lock and whether it's here, those only there too.
     if app.cloud_projects.on() {
         let listed = crate::cloud_projects::list(&app).await;
-        for item in listed
-            .get("projects")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+        for item in listed.items("projects") {
+            let id = item.text("id");
             if id.is_empty() {
                 continue;
             }
-            let at = rows
-                .iter()
-                .position(|row| row.get("id").and_then(Value::as_str) == Some(id));
+            let at = rows.iter().position(|row| row.string("id") == Some(id));
             let local = at.and_then(|at| rows.get(at)).cloned();
             let field = |name: &str| {
                 local
@@ -299,7 +293,7 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Api
                     .filter(|value| value.is_string())
                     .cloned()
             });
-            let updated = item.get("updated_ms").and_then(Value::as_u64).unwrap_or(0);
+            let updated = item.unsigned("updated_ms").unwrap_or(0);
             let modified = local
                 .as_ref()
                 .and_then(|row| row.get("modified_ms"))
@@ -321,7 +315,7 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Api
                 "channel": channel,
                 "cloud": true,
                 "here": local.is_some(),
-                "locked_by": item.get("holder").cloned().unwrap_or(Value::Null),
+                "locked_by": item.value_or_null("holder"),
                 "modified_ms": if modified == 0 { Value::Null } else { json!(modified) },
                 "edited_on": edited_on,
             });
@@ -336,9 +330,7 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Api
                 None => rows.push(row),
             }
         }
-        rows.sort_by_key(|row| {
-            std::cmp::Reverse(row.get("modified_ms").and_then(Value::as_u64).unwrap_or(0))
-        });
+        rows.sort_by_key(|row| std::cmp::Reverse(row.unsigned("modified_ms").unwrap_or(0)));
     }
     Ok(Json(json!({ "projects": rows })).into_response())
 }
@@ -483,8 +475,7 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> ApiResult<
         "turn" => {
             let chat = job
                 .args
-                .get("chat")
-                .and_then(Value::as_str)
+                .string("chat")
                 .filter(|chat| !chat.is_empty())
                 .unwrap_or(&job.project)
                 .to_owned();

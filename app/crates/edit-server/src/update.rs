@@ -24,6 +24,7 @@
 //! - Anywhere else (a release's folder: `edit`, `edit-server` or `edit-window`, and the tools): `edit-<target>.tar.gz`,
 //!   every program in it swapped in beside this one, the one running kept as `<name>.prev`.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -218,7 +219,7 @@ fn channel_for(home: &Path, build: &str) -> String {
     let set = std::fs::read(home.join("update.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| Some(value.get("channel")?.as_str()? == "stable"));
+        .and_then(|value| Some(value.string("channel")? == "stable"));
     let stable = set.unwrap_or_else(|| newer(build, BEFORE_STABLE));
     if stable { "stable" } else { "nightly" }.to_owned()
 }
@@ -317,23 +318,19 @@ pub fn latest_build(releases: &[Value], name: &str) -> Option<Value> {
         if release.get("draft") == Some(&Value::Bool(true)) {
             continue;
         }
-        let Some(published) = release.get("published_at").and_then(Value::as_str) else {
+        let Some(published) = release.string("published_at") else {
             continue;
         };
-        let has = release
-            .get("assets")
-            .and_then(Value::as_array)
-            .is_some_and(|assets| {
-                assets
-                    .iter()
-                    .any(|asset| asset.get("name").and_then(Value::as_str) == Some(name))
-            });
+        let has = release.array("assets").is_some_and(|assets| {
+            assets
+                .iter()
+                .any(|asset| asset.string("name") == Some(name))
+        });
         if !has {
             continue;
         }
         let later = newest.is_none_or(|kept| {
-            kept.get("published_at")
-                .and_then(Value::as_str)
+            kept.string("published_at")
                 .is_none_or(|kept| published > kept)
         });
         if later {
@@ -391,31 +388,23 @@ fn parse(body: &str) -> Result<Value, String> {
 
 /// `value` (a GitHub release) as an update, when it's ahead of this build.
 async fn offered(value: &Value, only_ahead: bool) -> Result<Option<Release>, String> {
-    let tag = value
-        .get("tag_name")
-        .and_then(Value::as_str)
-        .ok_or("a release without a tag")?;
+    let tag = value.string("tag_name").ok_or("a release without a tag")?;
     if only_ahead && !ahead(tag, version(), nightly()) {
         return Ok(None);
     }
     let name = asset_name();
-    let asset = value
-        .get("assets")
-        .and_then(Value::as_array)
-        .and_then(|assets| {
-            assets
-                .iter()
-                .find(|asset| asset.get("name").and_then(Value::as_str) == Some(name.as_str()))
-        });
+    let asset = value.array("assets").and_then(|assets| {
+        assets
+            .iter()
+            .find(|asset| asset.string("name") == Some(name.as_str()))
+    });
     let Some(asset) = asset else { return Ok(None) };
     let url = asset
-        .get("browser_download_url")
-        .and_then(Value::as_str)
+        .string("browser_download_url")
         .ok_or("an asset without a download link")?;
     // GitHub hashes uploads itself; the .sha256 beside the archive is the fallback.
     let digest = asset
-        .get("digest")
-        .and_then(Value::as_str)
+        .string("digest")
         .and_then(|digest| digest.strip_prefix("sha256:"));
     let sha256 = match digest {
         Some(digest) => digest.to_owned(),
@@ -431,7 +420,7 @@ async fn offered(value: &Value, only_ahead: bool) -> Result<Option<Release>, Str
     Ok(Some(Release {
         tag: tag.to_owned(),
         url: url.to_owned(),
-        size: asset.get("size").and_then(Value::as_u64).unwrap_or(0),
+        size: asset.unsigned("size").unwrap_or(0),
         sha256,
     }))
 }
@@ -562,8 +551,7 @@ async fn newest_stable(api: &str) -> Result<Option<String>, String> {
         return Err(format!("GitHub answered {code}: {}", body.trim()));
     }
     Ok(parse(&body)?
-        .get("tag_name")
-        .and_then(Value::as_str)
+        .string("tag_name")
         .filter(|tag| newer(tag, BEFORE_STABLE))
         .map(str::to_owned))
 }

@@ -2,6 +2,7 @@
 //! a toast in the focused page, then the most recently used system notifier.
 //! A notification counts once per unseen path, until any page focuses it.
 use super::{Notice, Window};
+use crate::fields::Fields as _;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -46,10 +47,10 @@ impl Viewer<'_> {
         let Ok(message) = serde_json::from_str::<Value>(text) else {
             return;
         };
-        if message.get("type").and_then(Value::as_str) != Some("attention") {
+        if message.string("type") != Some("attention") {
             return;
         }
-        let get = |key: &str| message.get(key).and_then(Value::as_bool) == Some(true);
+        let get = |key: &str| message.boolean(key) == Some(true);
         let mut state = self.window.viewers.lock();
         let Some(page) = state.pages.get_mut(&self.id) else {
             return;
@@ -57,7 +58,7 @@ impl Viewer<'_> {
         page.native = get("app");
         page.focused = get("focused");
         page.system = get("system");
-        if let Some(path) = message.get("path").and_then(Value::as_str) {
+        if let Some(path) = message.string("path") {
             path.clone_into(&mut page.path);
         }
         if page.focused {

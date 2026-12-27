@@ -22,6 +22,7 @@
 //!   POST /api/channels/{key}/watermark/preview the same with a picture's bytes, before it's uploaded
 //!   POST /api/channels/{key}/watermark         a picture's bytes → {channel}: uploaded as its watermark
 
+use crate::fields::Fields as _;
 use crate::http::uri::query_value as encode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -94,13 +95,12 @@ impl Look {
         let Some(value) = value.filter(|value| value.is_object()) else {
             return HOUSE_LOOK;
         };
-        let number =
-            |name: &str, house: f64| value.get(name).and_then(Value::as_f64).unwrap_or(house);
+        let number = |name: &str, house: f64| value.number(name).unwrap_or(house);
         Self {
             opacity: number("opacity", HOUSE_LOOK.opacity),
             size: number("size", HOUSE_LOOK.size),
             speed: number("speed", HOUSE_LOOK.speed),
-            motion: value.get("motion").and_then(Value::as_bool).unwrap_or(true),
+            motion: value.boolean("motion").unwrap_or(true),
         }
     }
 }
@@ -226,7 +226,7 @@ pub fn look_of(given: &Value) -> ApiResult<Option<Look>> {
     if given.is_null() {
         return Ok(None);
     }
-    let Some(motion) = given.get("motion").and_then(Value::as_bool) else {
+    let Some(motion) = given.boolean("motion") else {
         return Err(bad(
             "watermarkLook is {opacity, size, speed, motion}, or null for the house look",
         ));
@@ -236,7 +236,7 @@ pub fn look_of(given: &Value) -> ApiResult<Option<Look>> {
         ..HOUSE_LOOK
     };
     for (name, low, high) in LOOK_RANGE {
-        let number = given.get(name).and_then(Value::as_f64);
+        let number = given.number(name);
         let Some(number) =
             number.filter(|number| number.is_finite() && *number >= low && *number <= high)
         else {
@@ -263,23 +263,12 @@ pub fn mark_for(channel: &Value) -> Option<String> {
     {
         let picture = Picture::Upload {
             channel: key_of(channel).to_owned(),
-            sha256: upload
-                .get("sha256")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            ext: upload
-                .get("ext")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            sha256: upload.text("sha256").to_owned(),
+            ext: upload.text("ext").to_owned(),
         };
         return Some(mark_of(&picture, look.as_ref()));
     }
-    let id = channel
-        .get("watermark")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())?;
+    let id = channel.string("watermark").filter(|id| !id.is_empty())?;
     Some(mark_of(
         &Picture::Drive { id: id.to_owned() },
         look.as_ref(),
@@ -617,20 +606,15 @@ pub async fn pictures(app: &App, fresh: bool) -> Result<Vec<DrivePicture>, Strin
         let body = drive_get(app, &url, Duration::from_secs(30)).await?;
         let value: Value = serde_json::from_slice(&body)
             .map_err(|error| format!("Google Drive's answer: {error}"))?;
-        for file in value
-            .get("files")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let text = |name: &str| file.get(name).and_then(Value::as_str);
+        for file in value.items("files") {
+            let text = |name: &str| file.string(name);
             if text("mimeType").is_some_and(|kind| kind.starts_with("image/")) {
                 if let (Some(id), Some(name)) = (text("id"), text("name")) {
                     found.push(picture_of(id, name, text("md5Checksum")));
                 }
             }
         }
-        match value.get("nextPageToken").and_then(Value::as_str) {
+        match value.string("nextPageToken") {
             Some(next) => page = next.to_owned(),
             None => break,
         }
@@ -852,12 +836,7 @@ pub fn offer_for(
             && one.get("masked") != Some(&Value::Bool(true))
     };
     let by_name = |a: &Value, b: &Value| {
-        let name = |one: &Value| {
-            one.get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
+        let name = |one: &Value| one.text("name").to_owned();
         name(a).cmp(&name(b))
     };
     if let Some(key) = project_channel.filter(|key| !key.is_empty()) {
@@ -869,7 +848,7 @@ pub fn offer_for(
             let code = if one.get("watermarkUpload").is_some_and(Value::is_object) {
                 title_of(one).to_owned()
             } else {
-                let id = one.get("watermark").and_then(Value::as_str)?;
+                let id = one.string("watermark")?;
                 given.iter().find(|picture| picture.id == id)?.code.clone()
             };
             Some(json!({ "id": mark, "code": code, "name": title_of(one) }))
@@ -884,7 +863,7 @@ pub fn offer_for(
         others.sort_by(by_name);
         let linked: std::collections::HashSet<&str> = known
             .iter()
-            .filter_map(|one| one.get("watermark").and_then(Value::as_str))
+            .filter_map(|one| one.string("watermark"))
             .collect();
         let mut loose: Vec<Value> = given
             .iter()
@@ -909,7 +888,7 @@ pub fn offer_for(
     let linked: std::collections::HashMap<&str, &str> = known
         .iter()
         .filter(visible)
-        .filter_map(|one| Some((one.get("watermark").and_then(Value::as_str)?, title_of(one))))
+        .filter_map(|one| Some((one.string("watermark")?, title_of(one))))
         .collect();
     let mut named: Vec<Value> = given
         .iter()
@@ -923,10 +902,7 @@ pub fn offer_for(
     named.sort_by(by_name);
     let mut counts: Vec<(String, usize)> = Vec::new();
     for id in picked {
-        if named
-            .iter()
-            .any(|one| one.get("id").and_then(Value::as_str) == Some(id))
-        {
+        if named.iter().any(|one| one.string("id") == Some(id)) {
             match counts.iter_mut().find(|(one, _)| one == id) {
                 Some((_, count)) => *count += 1,
                 None => counts.push((id.clone(), 1)),
@@ -940,7 +916,7 @@ pub fn offer_for(
     let usual = most.or_else(|| {
         named
             .iter()
-            .filter_map(|one| one.get("id").and_then(Value::as_str))
+            .filter_map(|one| one.string("id"))
             .find(|id| linked.contains_key(id))
             .map(str::to_owned)
     });
@@ -952,12 +928,7 @@ pub fn share_watermarks(home: &Path) -> Vec<String> {
     std::fs::read_to_string(home.join("reviews.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| {
-            value
-                .get("shareWatermark")
-                .and_then(Value::as_object)
-                .cloned()
-        })
+        .and_then(|value| value.object("shareWatermark").cloned())
         .map(|picked| {
             picked
                 .values()

@@ -22,6 +22,7 @@
 //! in one pass. The script remains available if the hearing fails.
 //! The build log times evidence gathering and footage refinement alongside the model stages (asking.rs).
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -78,10 +79,7 @@ pub fn footage_path(dir: &Path, script: &Value) -> PathBuf {
 /// The footage's 20 ms peaks, kept beside the script once read; none when there's no footage here to read.
 pub async fn peaks_of(dir: &Path, script: &Value, job: &Job) -> Result<Vec<f32>, String> {
     // Kept from before footage was added (or another was put in its place), they're read again.
-    let duration = script
-        .get("durationMs")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let duration = script.number("durationMs").unwrap_or(0.0);
     let covers = |kept: &Vec<f32>| {
         #[allow(clippy::cast_precision_loss)]
         let length = kept.len() as f64 * tidy::PEAK_MS;
@@ -304,8 +302,7 @@ async fn bring_asked(
 /// Names for the voices, when the script has none: the script with them, or as it was.
 async fn named_voices(app: &App, dir: &Path, script: Value, job: &Job) -> Result<Value, String> {
     let has = script
-        .get("speakers")
-        .and_then(Value::as_object)
+        .object("speakers")
         .is_some_and(|names| !names.is_empty());
     if has {
         return Ok(script);
@@ -452,7 +449,7 @@ async fn build_once(
         .map_err(|error| failed(job, dir, error, None))?;
     job.check()?;
     let now = read(dir)?;
-    let duration = now.get("durationMs").and_then(Value::as_f64).unwrap_or(0.0);
+    let duration = now.number("durationMs").unwrap_or(0.0);
     let clips = edits::check_clips(built.clips, duration)
         .map_err(|error| failed(job, dir, error.message, Some(built.cost)))?;
     job.stage("Saving");
@@ -848,7 +845,7 @@ async fn turn(
     if now.get("revision") != script.get("revision") {
         return Err(failed(job, dir, CHANGED.to_owned(), Some(cost)));
     }
-    let duration = now.get("durationMs").and_then(Value::as_f64).unwrap_or(0.0);
+    let duration = now.number("durationMs").unwrap_or(0.0);
     let clips = edits::check_clips(done.clips, duration).map_err(|error| {
         let said = format!(
             "Claude's edits left the timeline unusable ({}), so nothing was applied. Ask again.",
@@ -940,12 +937,11 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
     let Some(status) = load(&dir.join("build.json")) else {
         return false;
     };
-    let at = saved.get("at").and_then(Value::as_u64).unwrap_or_default();
+    let at = saved.unsigned("at").unwrap_or_default();
     if status.get("resume").is_some()
         || status.get("running") != Some(&Value::Bool(true))
         || status
-            .get("startedAt")
-            .and_then(Value::as_u64)
+            .unsigned("startedAt")
             .is_none_or(|started| started > at)
         || crate::files::now_ms().saturating_sub(at) > 6 * 3600 * 1000
     {

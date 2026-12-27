@@ -9,6 +9,7 @@
 //! token only that grab knows. FFmpeg sends no Edit token, so the address itself is the key (http/host.rs lets it
 //! by). The proxy's address is a credential: never in a line.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -78,19 +79,15 @@ async fn info(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Info, String> {
     let json: Value = serde_json::from_str(&asked.stdout)
         .map_err(|error| format!("yt-dlp's details: {error}"))?;
     Ok(Info {
-        duration: json.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
-        formats: json
-            .get("formats")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
+        duration: json.number("duration").unwrap_or(0.0),
+        formats: json.items("formats").to_vec(),
         way: asked.way,
         proxy: asked.proxy,
     })
 }
 
 fn num(value: &Value, field: &str) -> f64 {
-    value.get(field).and_then(Value::as_f64).unwrap_or(0.0)
+    value.number(field).unwrap_or(0.0)
 }
 
 /// The video's storyboard and its picture stream, from yt-dlp's formats.
@@ -99,13 +96,9 @@ pub fn video_of(id: &str, info: Info) -> Video {
         .formats
         .iter()
         .filter(|one| {
-            one.get("format_id")
-                .and_then(Value::as_str)
+            one.string("format_id")
                 .is_some_and(|format| format.starts_with("sb"))
-                && one
-                    .get("fragments")
-                    .and_then(Value::as_array)
-                    .is_some_and(|list| !list.is_empty())
+                && one.array("fragments").is_some_and(|list| !list.is_empty())
                 && num(one, "width") > 0.0
         })
         .collect();
@@ -119,11 +112,7 @@ pub fn video_of(id: &str, info: Info) -> Video {
     let mut every = 0.0;
     if let Some(board) = board {
         let per = (num(board, "rows").max(1.0) * num(board, "columns").max(1.0)).max(1.0);
-        let fragments = board
-            .get("fragments")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let fragments = board.items("fragments").to_vec();
         let full = fragments
             .first()
             .and_then(|one| one.get("duration"))
@@ -132,18 +121,14 @@ pub fn video_of(id: &str, info: Info) -> Video {
         every = full / per;
         let mut start = 0.0;
         for one in &fragments {
-            let span = one.get("duration").and_then(Value::as_f64).unwrap_or(full);
+            let span = one.number("duration").unwrap_or(full);
             let tiles = if every > 0.0 {
                 (span / every).round().clamp(1.0, per) as usize
             } else {
                 1
             };
             sheets.push(Sheet {
-                url: one
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                url: one.text("url").to_owned(),
                 start,
                 tiles,
             });
@@ -155,14 +140,10 @@ pub fn video_of(id: &str, info: Info) -> Video {
         .iter()
         .filter(|one| {
             one.get("url").is_some_and(Value::is_string)
-                && one.get("protocol").and_then(Value::as_str) == Some("https")
+                && one.string("protocol") == Some("https")
+                && one.string("acodec").is_none_or(|codec| codec == "none")
                 && one
-                    .get("acodec")
-                    .and_then(Value::as_str)
-                    .is_none_or(|codec| codec == "none")
-                && one
-                    .get("vcodec")
-                    .and_then(Value::as_str)
+                    .string("vcodec")
                     .is_some_and(|codec| codec.starts_with("avc1"))
                 && num(one, "height") <= 1080.0
         })

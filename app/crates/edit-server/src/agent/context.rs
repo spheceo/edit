@@ -4,6 +4,7 @@
 //! Cached speech and the channel's teaching draft accompany the edit. Only a message taking notes consumes
 //! the team's queued comments and previously unreported effect code failures.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -30,7 +31,7 @@ fn clock(seconds: f64) -> String {
 /// One clip in a line: id, track, kind and name, where it is and what it plays.
 fn line(project: &Project, clip: &edit_core::Clip, fps: f64) -> String {
     let value = serde_json::to_value(clip).unwrap_or(Value::Null);
-    let kind = value.get("type").and_then(Value::as_str).unwrap_or("clip");
+    let kind = value.string("type").unwrap_or("clip");
     let track = project
         .track_label(&clip.track)
         .unwrap_or_default()
@@ -40,21 +41,17 @@ fn line(project: &Project, clip: &edit_core::Clip, fps: f64) -> String {
         what.push(format!("\"{name}\""));
     }
     if kind == "text" {
-        if let Some(text) = value.get("text").and_then(Value::as_str) {
+        if let Some(text) = value.string("text") {
             what.push(format!("\"{}\"", super::chat::take_chars(text, 80)));
         }
     }
     if matches!(kind, "video" | "audio") {
         if let Some(media) = value
-            .get("media")
-            .and_then(Value::as_str)
+            .string("media")
             .and_then(|id| project.media.iter().find(|one| one.id == id))
         {
-            let source_in = value
-                .get("source_in")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let speed = value.get("speed").and_then(Value::as_f64).unwrap_or(1.0);
+            let source_in = value.number("source_in").unwrap_or(0.0);
+            let speed = value.number("speed").unwrap_or(1.0);
             let faster = if (speed - 1.0).abs() > f64::EPSILON {
                 format!(", {speed}×")
             } else {

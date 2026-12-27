@@ -9,6 +9,7 @@
 //!   first hook unmarked, the person questioned not introduced, a prologue with no map, a bridge showing only the
 //!   room. How close is the channel's to set (`punch_in`, `room_share`), never past what's subtle.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -81,7 +82,7 @@ pub fn borders(media: &Media) -> Option<Borders> {
 
 fn load(file: &Path) -> Option<Borders> {
     let given: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-    let side = |name: &str| given.get(name).and_then(Value::as_f64).unwrap_or(0.0);
+    let side = |name: &str| given.number(name).unwrap_or(0.0);
     Some(Borders {
         left: side("left"),
         right: side("right"),

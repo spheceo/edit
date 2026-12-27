@@ -9,12 +9,13 @@
 //! group's (`for_place`, `nearness`): an edit made without a channel knows the global skill alone. A version read is
 //! held for an hour (`current`): a saved version never changes, so the cloud is asked only for what isn't held.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::agent_library::{self as library, Item, Version, GLOBAL};
 use crate::{addons, diag, App};
@@ -570,7 +571,7 @@ pub async fn save_skill(
     library::note_project(&mut args);
     let saved = app.cloud.mutation("edit:saveLibraryVersion", &args).await?;
     forget(app);
-    Ok(saved.get("n").and_then(Value::as_u64).unwrap_or(0))
+    Ok(saved.unsigned("n").unwrap_or(0))
 }
 
 /// What the agent is told when its save lost to someone else's since it read the lesson.

@@ -16,6 +16,7 @@
 //!
 //! A take Edit spoke is laid by the line it was spoken for, never by hearing it again: its words are the line's.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -452,7 +453,7 @@ pub fn unvoiced(project: &Project) -> bool {
     crate::project_script::laid_out(project)
         && narration_recovery(project)
             .iter()
-            .any(|line| line.get("state").and_then(Value::as_str) == Some("missing"))
+            .any(|line| line.string("state") == Some("missing"))
 }
 
 /// Media the script's narration already plays as voice-overs.
@@ -901,16 +902,10 @@ fn lines_to_speak(
     state
         .iter()
         .filter(|line| {
-            selected.is_none_or(|cards| {
-                line.get("clip")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| cards.contains(id))
-            })
+            selected.is_none_or(|cards| line.string("clip").is_some_and(|id| cards.contains(id)))
         })
-        .filter(|line| {
-            !missing_only || line.get("state").and_then(Value::as_str) == Some("missing")
-        })
-        .filter_map(|line| line.get("cut_in").and_then(Value::as_u64))
+        .filter(|line| !missing_only || line.string("state") == Some("missing"))
+        .filter_map(|line| line.unsigned("cut_in"))
         .filter_map(|number| usize::try_from(number).ok())
         .collect()
 }
@@ -1141,11 +1136,8 @@ pub fn voiced(app: &App, id: &str) {
     };
     let mut changed = false;
     for line in after.iter_mut() {
-        if line.get("step").and_then(Value::as_str) == Some("voiceover")
-            && matches!(
-                line.get("state").and_then(Value::as_str),
-                Some("failed" | "waiting")
-            )
+        if line.string("step") == Some("voiceover")
+            && matches!(line.string("state"), Some("failed" | "waiting"))
         {
             *line = json!({"step": "voiceover", "state": "done"});
             changed = true;

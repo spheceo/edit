@@ -6,6 +6,7 @@
 //! Script jobs save their restart data alongside the running status. Only the public
 //! status is returned to clients. Stopping or finishing a job removes the restart data.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -259,8 +260,7 @@ fn stage_in(jobs: &Mutex<HashMap<String, Running>>, id: &str, text: &str) {
     if job.status.get("running") != Some(&json!(true)) {
         return;
     }
-    let fresh =
-        job.status.get("stage").and_then(Value::as_str) != Some(text) && !text.contains('%');
+    let fresh = job.status.string("stage") != Some(text) && !text.contains('%');
     store::object(&mut job.status).insert("stage".to_owned(), json!(text));
     if fresh {
         diag::info(
@@ -310,8 +310,7 @@ impl Jobs {
             };
             if status.get("resume").is_some()
                 || status
-                    .get("startedAt")
-                    .and_then(Value::as_u64)
+                    .unsigned("startedAt")
                     .is_none_or(|at| at > listed.started_ms)
                 || (status.get("running") != Some(&Value::Bool(true))
                     && store::text(&status, "error") != INTERRUPTED)

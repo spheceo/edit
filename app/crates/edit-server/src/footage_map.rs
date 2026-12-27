@@ -8,6 +8,7 @@
 //!
 //! Not here yet: the team's machines (machines_line, S5b), so `where` is empty.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -165,19 +166,12 @@ fn held_now(app: &App) -> Value {
         let mut complete = saved.is_some();
         if let Some(saved) = &saved {
             let used: HashSet<&str> = saved
-                .get("clips")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|clip| clip.get("media").and_then(Value::as_str))
+                .items("clips")
+                .iter()
+                .filter_map(|clip| clip.string("media"))
                 .collect();
-            for media in saved
-                .get("media")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if media.get("kind").and_then(Value::as_str) == Some("image") {
+            for media in saved.items("media") {
+                if media.string("kind") == Some("image") {
                     continue;
                 }
                 let cloud = media.get("cloud");
@@ -197,10 +191,7 @@ fn held_now(app: &App) -> Value {
                 if let Some(proxy) = proxy.filter(|proxy| Some(*proxy) != original) {
                     add(Some(local_path(&cache, proxy)));
                 }
-                let path = media
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let path = media.text("path");
                 if !here
                     && !path.starts_with("http")
                     && !path.starts_with("/api/")
@@ -208,7 +199,7 @@ fn held_now(app: &App) -> Value {
                 {
                     here = add(Some(PathBuf::from(path)));
                 }
-                let id = media.get("id").and_then(Value::as_str).unwrap_or_default();
+                let id = media.text("id");
                 if !here && used.contains(id) {
                     complete = false;
                 }
@@ -426,7 +417,7 @@ pub fn evict(app: &App, id: &str) -> Value {
     json!({
         "freed": done.get("bytes").cloned().unwrap_or(json!(0)),
         "files": done.get("files").cloned().unwrap_or(json!(0)),
-        "kept": done.get("kept").cloned().unwrap_or(Value::Null),
+        "kept": done.value_or_null("kept"),
         "held": done.get("held").cloned().unwrap_or(json!([])),
     })
 }

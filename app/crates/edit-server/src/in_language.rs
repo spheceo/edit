@@ -7,6 +7,7 @@
 //! Worked on the project's JSON, as the TypeScript works on its object, so every field it doesn't touch is kept as
 //! it was.
 
+use crate::fields::Fields as _;
 use edit_core::Project;
 use serde_json::{Map, Value};
 
@@ -71,14 +72,14 @@ pub fn path_in(path: &str, code: Option<&str>) -> String {
 }
 
 fn kind(clip: &Map<String, Value>) -> &str {
-    clip.get("type").and_then(Value::as_str).unwrap_or("")
+    clip.text("type")
 }
 
 /// What a clip says now (a text clip's words and label, a voice-over's take); `None`: nothing to translate.
 fn says_now(clip: &Map<String, Value>) -> Option<String> {
     match kind(clip) {
         "text" => {
-            let text = clip.get("text").and_then(Value::as_str).unwrap_or("");
+            let text = clip.text("text");
             let label = clip
                 .get("style")
                 .and_then(|style| style.get("label"))
@@ -90,7 +91,7 @@ fn says_now(clip: &Map<String, Value>) -> Option<String> {
                 None => text.to_owned(),
             })
         }
-        "audio" => clip.get("media").and_then(Value::as_str).map(str::to_owned),
+        "audio" => clip.owned_string("media"),
         _ => None,
     }
 }
@@ -101,7 +102,7 @@ fn made_from(clip: &Map<String, Value>, media: Option<&Value>) -> Option<String>
     if said.is_some() || kind(clip) != "video" {
         return said;
     }
-    let own = clip.get("media").and_then(Value::as_str).unwrap_or("");
+    let own = clip.text("media");
     match media
         .and_then(|media| media.get("effect"))
         .and_then(Value::as_str)
@@ -126,15 +127,10 @@ pub fn in_language(project: &Project, code: &str) -> Project {
         return project.clone();
     };
     let media: Map<String, Value> = value
-        .get("media")
-        .and_then(Value::as_array)
+        .array("media")
         .map(|list| {
             list.iter()
-                .filter_map(|one| {
-                    one.get("id")
-                        .and_then(Value::as_str)
-                        .map(|id| (id.to_owned(), one.clone()))
-                })
+                .filter_map(|one| one.string("id").map(|id| (id.to_owned(), one.clone())))
                 .collect()
         })
         .unwrap_or_default();
@@ -152,29 +148,27 @@ pub fn in_language(project: &Project, code: &str) -> Project {
         let Some(clip) = clip.as_object_mut() else {
             continue;
         };
-        let id = clip.get("id").and_then(Value::as_str).unwrap_or("");
-        let Some(entry) = entries.get(id).and_then(Value::as_object) else {
+        let id = clip.text("id");
+        let Some(entry) = entries.object(id) else {
             continue;
         };
         let own_media = (kind(clip) == "video")
-            .then(|| clip.get("media").and_then(Value::as_str))
+            .then(|| clip.string("media"))
             .flatten()
             .and_then(|id| media.get(id));
-        let from = entry.get("from").and_then(Value::as_str);
+        let from = entry.string("from");
         if from.is_none() || from.map(str::to_owned) != made_from(clip, own_media) {
             continue;
         }
-        let text = entry.get("text").and_then(Value::as_str);
+        let text = entry.string("text");
         let take = entry
-            .get("media")
-            .and_then(Value::as_str)
+            .string("media")
             .filter(|take| media.contains_key(*take));
         match kind(clip) {
             "text" => {
-                if let (Some(label), Some(Value::Object(style))) = (
-                    entry.get("label").and_then(Value::as_str),
-                    clip.get_mut("style"),
-                ) {
+                if let (Some(label), Some(Value::Object(style))) =
+                    (entry.string("label"), clip.get_mut("style"))
+                {
                     if let Some(Value::Object(said)) = style.get_mut("label") {
                         said.insert("text".to_owned(), Value::String(label.to_owned()));
                     }
@@ -192,10 +186,10 @@ pub fn in_language(project: &Project, code: &str) -> Project {
                     }
                     _ => {}
                 }
-                let shift = entry.get("shift").and_then(Value::as_f64).unwrap_or(0.0);
+                let shift = entry.number("shift").unwrap_or(0.0);
                 if shift != 0.0 {
                     if let Some(Value::Object(transform)) = clip.get_mut("transform") {
-                        let x = transform.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                        let x = transform.number("x").unwrap_or(0.0);
                         transform.insert("x".to_owned(), Value::from(x + shift));
                     }
                     if let Some(Value::Array(keys)) =

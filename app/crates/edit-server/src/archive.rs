@@ -25,6 +25,7 @@
 //! The same job brings back what a live project's cloud lost, when someone
 //! gives a link for it or presses Retry: those sources only.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -200,7 +201,7 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
         .map_err(|failure| failure.message())?;
     let here = archived(app.store.home());
     for row in rows.as_array().into_iter().flatten() {
-        let Some(id) = row.get("projectId").and_then(Value::as_str) else {
+        let Some(id) = row.string("projectId") else {
             continue;
         };
         know(app, id, row.get("footageCleared"));
@@ -339,10 +340,7 @@ pub async fn footage_state(app: &App, id: &str) -> Result<Option<String>, String
 }
 
 fn finished(job: &Value) -> bool {
-    matches!(
-        job.get("state").and_then(Value::as_str),
-        Some("done" | "failed")
-    )
+    matches!(job.string("state"), Some("done" | "failed"))
 }
 
 /// A single lock covers admission, progress and the final status. Publishing a
@@ -627,8 +625,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
         job.project_in(&app)?;
         let replacements: BTreeMap<String, String> = job
             .args
-            .get("replacements")
-            .and_then(Value::as_object)
+            .object("replacements")
             .into_iter()
             .flatten()
             .filter_map(|(source, url)| Some((source.clone(), url.as_str()?.to_owned())))

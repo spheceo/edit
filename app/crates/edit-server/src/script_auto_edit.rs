@@ -4,6 +4,7 @@
 //! (`<home>/script-auto-edits.json`), so a restart carries the queue on; with `start`, its first message goes once the
 //! edit's own import is in (agent/first_prompt.rs); with `hold`, its narration is held for approval first.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -65,7 +66,7 @@ pub fn queue(app: &Arc<App>, id: &str, given: &Value) {
         entry.insert("hold".to_owned(), json!(true));
     }
     for key in ["prompt", "card"] {
-        if let Some(text) = given.get(key).and_then(Value::as_str) {
+        if let Some(text) = given.string(key) {
             entry.insert(key.to_owned(), json!(text));
         }
     }
@@ -123,8 +124,7 @@ async fn settle_one(app: &Arc<App>, id: &str) {
     let hold = queued.get("hold") == Some(&Value::Bool(true));
     let prompt = (queued.get("start") == Some(&Value::Bool(true))).then(|| {
         queued
-            .get("prompt")
-            .and_then(Value::as_str)
+            .string("prompt")
             .unwrap_or(crate::agent::first_prompt::START)
     });
     let asked = json!({ "hold": hold, "prompt": prompt });

@@ -5,12 +5,12 @@
 //!
 //! Articles share the public page reader with Script mode.
 
+use crate::fields::Fields as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::Method;
-use serde_json::Value;
 
 use super::types::Source;
 use super::youtube::{self, NoWords};
@@ -40,13 +40,7 @@ pub async fn video(app: &App, id: &str) -> Result<Video, String> {
         )
         .await
         .map_err(|error| error.message().to_owned())?;
-    let text = |field: &str| {
-        found
-            .get(field)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    };
+    let text = |field: &str| found.text(field).to_owned();
     Ok(Video {
         source: Source::Youtube {
             url: format!("https://www.youtube.com/watch?v={id}"),
@@ -55,15 +49,9 @@ pub async fn video(app: &App, id: &str) -> Result<Video, String> {
             channel: text("channel"),
             views: found.get("views").and_then(crate::team_docs::number),
             outlier: text("outlier"),
-            published_at: found
-                .get("publishedAt")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            duration_seconds: found.get("durationSeconds").and_then(Value::as_f64),
-            thumbnail: found
-                .get("thumbnail")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            published_at: found.owned_string("publishedAt"),
+            duration_seconds: found.number("durationSeconds"),
+            thumbnail: found.owned_string("thumbnail"),
         },
         description: text("description"),
     })

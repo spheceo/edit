@@ -17,6 +17,7 @@
 //! A project's playback heartbeat expires after 12 s. A buffering play keeps the CPU idle but lets fills run.
 //! The next minute's proxies get first choice of fill slots.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -253,12 +254,8 @@ fn meta_of(folder: &Path) -> Option<Meta> {
     let text = std::fs::read_to_string(folder.join("meta.json")).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
     Some(Meta {
-        size: value.get("size")?.as_u64()?,
-        kind: value
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("video/mp4")
-            .to_owned(),
+        size: value.unsigned("size")?,
+        kind: value.string("type").unwrap_or("video/mp4").to_owned(),
     })
 }
 

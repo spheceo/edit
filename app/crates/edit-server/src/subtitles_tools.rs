@@ -7,6 +7,7 @@
 //! `repack_subtitles` with `interrogation` subtitles the whole span the plain way, then each stretch again the
 //! interrogation way: people talking over each other stacked, each speaker's lines under their face on a moving camera.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
@@ -226,25 +227,20 @@ pub async fn set_segments(call: ToolCall) -> Answer {
     for item in list {
         let at = |key: &str| -> Result<i64, String> {
             let seconds = item
-                .get(key)
-                .and_then(Value::as_f64)
+                .number(key)
                 .ok_or_else(|| format!("each segment needs {key} (seconds)"))?;
             Ok(frame_of(seconds, fps).clamp(0, total.max(0)))
         };
         let start = at("start")?;
         let end = at("end")?;
-        let kind = match item.get("kind").and_then(Value::as_str) {
+        let kind = match item.string("kind") {
             Some("footage") => SegmentKind::Footage,
             Some("captioned") => SegmentKind::Captioned,
             Some("narration") => SegmentKind::Narration,
             Some("other") => SegmentKind::Other,
             _ => return Err("kind is footage, captioned, narration or other".into()),
         };
-        let note = item
-            .get("note")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let note = item.text("note").to_owned();
         given.push(Segment {
             start,
             end,

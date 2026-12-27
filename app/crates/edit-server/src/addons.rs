@@ -6,6 +6,7 @@
 //! Until the lessons are read (signed out, or not yet), nothing is set anywhere and every project runs its style's
 //! own list.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -464,7 +465,7 @@ pub fn parse(name: &str, text: &str) -> Result<(bool, Map<String, Value>), Strin
                 .map_or("undefined".to_owned(), Value::to_string)
         ));
     }
-    let Some(on) = fields.get("on").and_then(Value::as_bool) else {
+    let Some(on) = fields.boolean("on") else {
         return Err("on isn't true or false".to_owned());
     };
     // A setting Edit has since dropped (muted-words' `list`, Dec 2026) is left out, not the whole item with it.

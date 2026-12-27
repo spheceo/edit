@@ -10,6 +10,7 @@
 //! flashbacks, varied transitions, dated case openings, people named in full); a courtroom compilation has none. One
 //! line each, said as the team's notes say it.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -150,7 +151,7 @@ const BLOCK_MOST_MS: f64 = 200_000.0;
 const BLOCK_LEAST_MS: f64 = 45_000.0;
 
 fn num(value: &Value, field: &str) -> f64 {
-    value.get(field).and_then(Value::as_f64).unwrap_or(0.0)
+    value.number(field).unwrap_or(0.0)
 }
 
 fn not_people(word: &str) -> bool {
@@ -306,8 +307,7 @@ fn has_date(text: &str) -> bool {
 /// The people the footage names, by full name: the transcript's speakers and named suspects.
 fn people(script: &Value) -> Vec<Vec<String>> {
     let mut given: Vec<String> = script
-        .get("speakers")
-        .and_then(Value::as_object)
+        .object("speakers")
         .map(|all| {
             all.values()
                 .filter_map(|one| one.as_str().map(str::to_owned))
@@ -316,8 +316,7 @@ fn people(script: &Value) -> Vec<Vec<String>> {
         .unwrap_or_default();
     given.extend(
         script
-            .get("suspects")
-            .and_then(Value::as_array)
+            .array("suspects")
             .map(|all| {
                 all.iter()
                     .filter_map(|one| one.as_str().map(str::to_owned))
@@ -1234,8 +1233,7 @@ pub fn heading(script: &Value) -> String {
         ""
     };
     let suspects: Vec<String> = script
-        .get("suspects")
-        .and_then(Value::as_array)
+        .array("suspects")
         .map(|all| {
             all.iter()
                 .filter_map(|one| one.as_str().map(str::to_owned))
@@ -1426,11 +1424,7 @@ pub fn with_mute_notes(script: &mut Value) -> usize {
             .iter()
             .filter(|(at, _)| *at >= start - 50.0 && *at < end)
             .collect();
-        let mut notes = clip
-            .get("notes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let mut notes = clip.items("notes").to_vec();
         let asked = notes.iter().any(|note| {
             store::text(note, "text")
                 .to_lowercase()

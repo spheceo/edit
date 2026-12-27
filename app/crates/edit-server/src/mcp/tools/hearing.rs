@@ -5,6 +5,7 @@
 //! heard over a stretch of a file from its loudness and transcript (`listen`).
 //! A transcript hit also carries a warning when the cached picture shows the uploader's own text.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +23,7 @@ use crate::App;
 
 /// serde_json's `as_f64`.
 fn number(call: &ToolCall, name: &str) -> Option<f64> {
-    call.args.get(name).and_then(Value::as_f64)
+    call.args.number(name)
 }
 
 /// A number as Rust's `{}` prints an f64 (JS `display`).
@@ -577,7 +578,7 @@ pub async fn find_in_footage(call: ToolCall) -> Answer {
     if phrases.is_empty() || phrases.len() > 60 {
         return Err("give 1 to 60 phrases".into());
     }
-    let unsigned = |name: &str| call.args.get(name).and_then(Value::as_u64);
+    let unsigned = |name: &str| call.args.unsigned(name);
     let limit = usize::try_from(unsigned("limit").unwrap_or(4).clamp(1, 12)).unwrap_or(4);
     let context = usize::try_from(unsigned("context").unwrap_or(8).min(40)).unwrap_or(8);
     let app = Arc::clone(&call.app);

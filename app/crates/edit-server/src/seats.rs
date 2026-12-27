@@ -9,6 +9,7 @@
 //! `cuts_of`: where a file cuts from one picture to another, from the same frames (`cuts-v1.json`). A camera that
 //! moves has no seats: moving_seats.rs.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -486,18 +487,15 @@ pub fn people_schema(people: &[String]) -> Value {
 /// The people in an answer whose box is a real box, as shares of the picture.
 pub fn boxes(answer: &Value) -> Vec<(String, crate::faces::Face)> {
     answer
-        .get("people")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("people")
+        .iter()
         .filter_map(|person| {
             let sides: Vec<f64> = person
-                .get("face")?
-                .as_array()?
+                .array("face")?
                 .iter()
                 .filter_map(Value::as_f64)
                 .collect();
-            let name = person.get("name")?.as_str()?.to_owned();
+            let name = person.string("name")?.to_owned();
             Some((name, crate::faces::box_shares(&sides)?))
         })
         .collect()

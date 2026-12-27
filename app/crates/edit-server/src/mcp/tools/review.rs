@@ -7,6 +7,7 @@
 //! `finish_edit` puts one-sided speech in both ears (ears.rs) and does the house words (house_pass.rs) and
 //! the gunfire (gunfire_pass.rs) first.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashSet};
 
 use edit_core::{Clip, ClipContent, MediaKind, Project, ScriptBlock};
@@ -28,11 +29,7 @@ pub const BUDGET: usize = 36_000;
 /// An audit narrowed to what a plan changed (`span`): the issues there, the rest counted by kind
 /// (edit_tools.ts `scopedAudit`).
 pub fn scoped_audit(audit: &Value, span: Option<(i64, i64)>, fps: f64) -> Value {
-    let issues = audit
-        .get("issues")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let issues = audit.items("issues").to_vec();
     let margin = round(fps * 2.0);
     let near = |issue: &Value| -> bool {
         let Some((from, to)) = span else {
@@ -40,7 +37,7 @@ pub fn scoped_audit(audit: &Value, span: Option<(i64, i64)>, fps: f64) -> Value 
         };
         let points: Vec<i64> = ["at", "start", "end", "frame"]
             .iter()
-            .filter_map(|key| issue.get(*key).and_then(Value::as_i64))
+            .filter_map(|key| issue.signed(key))
             .collect();
         let (Some(low), Some(high)) = (points.iter().min(), points.iter().max()) else {
             return false;
@@ -50,11 +47,7 @@ pub fn scoped_audit(audit: &Value, span: Option<(i64, i64)>, fps: f64) -> Value 
     let here: Vec<Value> = issues.iter().filter(|issue| near(issue)).cloned().collect();
     let mut elsewhere: BTreeMap<String, u64> = BTreeMap::new();
     for issue in issues.iter().filter(|issue| !near(issue)) {
-        let kind = issue
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let kind = issue.text("kind").to_owned();
         *elsewhere.entry(kind).or_default() += 1;
     }
     let mut out = audit.clone();
@@ -151,7 +144,7 @@ pub async fn build(
             .filter(|n| !n.get("status").is_some_and(|s| s == "done"))
             .filter_map(|n| {
                 Some(json!({
-                    "id":format!("app:{}",n.get("id")?.as_str()?),
+                    "id":format!("app:{}",n.string("id")?),
                     "status":n.get("status"),"frame":n.get("now"),"end_frame":n.get("nowEnd"),
                     "text":n.get("text"),"by":n.pointer("/by/name")
                 }))
@@ -239,11 +232,7 @@ pub fn format(brief: &Value) -> String {
         ("required_intro_sounds", "Required intro sounds"),
         ("open_notes", "Open notes"),
     ] {
-        if let Some(items) = brief
-            .get(key)
-            .and_then(Value::as_array)
-            .filter(|items| !items.is_empty())
-        {
+        if let Some(items) = brief.array(key).filter(|items| !items.is_empty()) {
             lines.push(format!("\n## {title}"));
             for item in items {
                 let mut item = item.clone();
@@ -262,12 +251,7 @@ pub fn format(brief: &Value) -> String {
         .map(|skills| {
             skills
                 .iter()
-                .filter(|skill| {
-                    skill
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| !text.is_empty())
-                })
+                .filter(|skill| skill.string("text").is_some_and(|text| !text.is_empty()))
                 .collect()
         })
         .unwrap_or_default();
@@ -278,16 +262,10 @@ pub fn format(brief: &Value) -> String {
             lines.push(String::new());
             lines.push(format!(
                 "### {} ({})",
-                skill.get("name").and_then(Value::as_str).unwrap_or(""),
-                skill.get("scope").and_then(Value::as_str).unwrap_or("")
+                skill.text("name"),
+                skill.text("scope")
             ));
-            lines.push(
-                skill
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            );
+            lines.push(skill.text("text").to_owned());
         }
     }
     lines.push(String::new());
@@ -405,10 +383,10 @@ fn context_for(
     let sections = edit_core::sections(project);
     let sections_json = serde_json::to_value(&sections).unwrap_or(Value::Null);
     let span_of = |key: &str| -> Option<(i64, i64)> {
-        let at = sections_json.get(key)?.as_array()?;
+        let at = sections_json.array(key)?;
         Some((at.first()?.as_i64()?, at.get(1)?.as_i64()?))
     };
-    let span = match args.get("section").and_then(Value::as_str) {
+    let span = match args.string("section") {
         Some("intro") => span_of("intro"),
         Some("outro") => span_of("outro"),
         Some("story") => Some((
@@ -418,16 +396,14 @@ fn context_for(
         _ => None,
     };
     let from = args
-        .get("start")
-        .and_then(Value::as_f64)
+        .number("start")
         .map(|seconds| round(seconds * fps))
         .or(span.map(|(start, _)| start));
     let to = args
-        .get("end")
-        .and_then(Value::as_f64)
+        .number("end")
         .map(|seconds| round(seconds * fps))
         .or(span.map(|(_, end)| end));
-    let ids: Option<Vec<String>> = args.get("clip_ids").and_then(Value::as_array).map(|ids| {
+    let ids: Option<Vec<String>> = args.array("clip_ids").map(|ids| {
         ids.iter()
             .filter_map(Value::as_str)
             .map(str::to_owned)
@@ -624,15 +600,13 @@ fn context_for(
     let audit_shown = if narrowed {
         let mut narrowed_audit = full_audit.clone();
         let issues: Vec<Value> = full_audit
-            .get("issues")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+            .items("issues")
+            .to_vec()
             .into_iter()
             .filter(|issue| {
                 ["at", "start"]
                     .iter()
-                    .find_map(|key| issue.get(*key).and_then(Value::as_i64))
+                    .find_map(|key| issue.signed(key))
                     .is_none_or(|at| inside(at, at + 1))
             })
             .collect();
@@ -647,7 +621,7 @@ fn context_for(
     } else {
         full_audit
     };
-    comments.sort_by_key(|comment| comment.get("at").and_then(Value::as_i64).unwrap_or(0));
+    comments.sort_by_key(|comment| comment.signed("at").unwrap_or(0));
     let mut context = json!({
         "rev": found.rev,
         "id": project.id,

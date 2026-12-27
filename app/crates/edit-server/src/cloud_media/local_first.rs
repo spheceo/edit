@@ -9,6 +9,7 @@
 //! up. Nothing is ever sent to a master's key while `master_coming`. A master
 //! that can't be made leaves the recording as the original, under its own key.
 use super::{local_path, masters, remember_local_original, Upload};
+use crate::fields::Fields as _;
 use crate::{
     import::{Made, Preparation, Progress},
     App,
@@ -552,9 +553,7 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
     use crate::jobs::Resume;
     let text = |field: &str| {
         job.args
-            .get(field)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
+            .owned_string(field)
             .ok_or_else(|| Resume::Gone("not a working copy".to_owned()))
     };
     let working = text("working")?;

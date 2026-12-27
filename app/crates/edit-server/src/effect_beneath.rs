@@ -22,6 +22,7 @@
 //! marks keyed by Bun's older key versions taken as they are (Bun's are adopted only while its render holds); made
 //! again before a single frame of an effect is drawn for a look (`drawFramesNow`).
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -77,18 +78,14 @@ pub struct Region {
 pub fn regions(dir: &Path) -> Option<Vec<Region>> {
     let parsed: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join(BENEATH_REGION)).ok()?).ok()?;
-    let list: Vec<&Value> = match parsed.get("regions").and_then(Value::as_array) {
+    let list: Vec<&Value> = match parsed.array("regions") {
         Some(all) => all.iter().collect(),
         None => vec![&parsed],
     };
     let found: Vec<Region> = list
         .into_iter()
         .filter_map(|one| {
-            let number = |key: &str| {
-                one.get(key)
-                    .and_then(Value::as_f64)
-                    .filter(|value| value.is_finite())
-            };
+            let number = |key: &str| one.number(key).filter(|value| value.is_finite());
             Some(Region {
                 x: number("x")?,
                 y: number("y")?,
@@ -106,13 +103,13 @@ fn overlaps(a: Region, b: Region) -> bool {
 
 /// Whether an adjustment clip (as JSON) is only a static regional blur, an identity grade beside it.
 fn pure_blur(clip: &Value) -> bool {
-    if clip.get("type").and_then(Value::as_str) != Some("adjustment") {
+    if clip.string("type") != Some("adjustment") {
         return false;
     }
     let Some(blur) = clip.get("blur").filter(|blur| blur.is_object()) else {
         return false;
     };
-    if blur.get("radius").and_then(Value::as_f64).unwrap_or(0.0) <= 0.0 {
+    if blur.number("radius").unwrap_or(0.0) <= 0.0 {
         return false;
     }
     if ["shake", "glitch"]
@@ -121,14 +118,10 @@ fn pure_blur(clip: &Value) -> bool {
     {
         return false;
     }
-    if clip
-        .get("keyframes")
-        .and_then(Value::as_object)
-        .is_some_and(|all| {
-            all.keys()
-                .any(|path| path == "blur" || path.starts_with("blur."))
-        })
-    {
+    if clip.object("keyframes").is_some_and(|all| {
+        all.keys()
+            .any(|path| path == "blur" || path.starts_with("blur."))
+    }) {
         return false;
     }
     let grade = clip.get("grade");
@@ -195,7 +188,7 @@ fn clips_read<'a>(
                 return true;
             }
             let blur = json.get("blur").unwrap_or(&Value::Null);
-            let number = |key: &str| blur.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            let number = |key: &str| blur.number(key).unwrap_or(0.0);
             let (width, height) = (number("width"), number("height"));
             if width == 0.0 || height == 0.0 {
                 return true;
@@ -505,9 +498,7 @@ fn own_mark(app: &App, project: &str, name: &str, text: &str, key: &str) {
 fn said_key(text: Option<&str>) -> Option<String> {
     serde_json::from_str::<Value>(text?)
         .ok()?
-        .get("key")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+        .owned_string("key")
 }
 
 /// Whether a mark says its video was made over a graphic still on its clear picture.
@@ -524,7 +515,7 @@ fn mark_holds(app: &App, project: &str, name: &str, text: Option<&str>, key: &st
     let Ok(parsed) = serde_json::from_str::<Value>(text) else {
         return false;
     };
-    if parsed.get("key").and_then(Value::as_str) == Some(key) {
+    if parsed.string("key") == Some(key) {
         return true;
     }
     let cache = app.store.cache_dir();
@@ -533,10 +524,10 @@ fn mark_holds(app: &App, project: &str, name: &str, text: Option<&str>, key: &st
     let mark = sha256_hex(text);
     let taken = adopted
         .get(&id)
-        .filter(|taken| taken.get("mark").and_then(Value::as_str) == Some(mark.as_str()));
+        .filter(|taken| taken.string("mark") == Some(mark.as_str()));
     if let Some(taken) = taken {
-        if taken.get("v").and_then(Value::as_u64) == Some(KEY_VERSION) {
-            return taken.get("key").and_then(Value::as_str) == Some(key);
+        if taken.unsigned("v") == Some(KEY_VERSION) {
+            return taken.string("key") == Some(key);
         }
     }
     if taken.is_some() || !renders_its_code(app, project, name) {

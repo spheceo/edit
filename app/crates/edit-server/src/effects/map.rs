@@ -14,6 +14,7 @@
 //! Existing map pages with the original canvas roof glow use the shared coverage blur at serve time.
 //! The exact drawing block is recognized so other Canvas2D shadows keep their old rendering path.
 
+use crate::fields::Fields as _;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -319,7 +320,7 @@ async fn relay_json(app: &App, route: &str) -> Result<Value, String> {
 /// Where a place is, from Google's geocoding through the relay: lat, lon and its full address.
 async fn geocode(app: &App, place: &str) -> Result<Option<Value>, String> {
     let found = relay_json(app, &format!("/v1/geocode?address={}", urlencode(place))).await?;
-    let status = found.get("status").and_then(Value::as_str);
+    let status = found.string("status");
     if status == Some("ZERO_RESULTS") {
         return Err(format!(
             "couldn't find \"{place}\" on the map; try a fuller address"
@@ -328,7 +329,7 @@ async fn geocode(app: &App, place: &str) -> Result<Option<Value>, String> {
     if status != Some("OK") {
         let said = ["error_message", "error", "status"]
             .iter()
-            .find_map(|key| found.get(*key).and_then(Value::as_str))
+            .find_map(|key| found.string(key))
             .unwrap_or("no answer");
         return Err(format!("the map search failed: {said}"));
     }
@@ -341,31 +342,25 @@ async fn geocode(app: &App, place: &str) -> Result<Option<Value>, String> {
         .pointer("/geometry/location/lng")
         .and_then(Value::as_f64)
         .ok_or("no longitude")?;
-    let address = first
-        .get("formatted_address")
-        .and_then(Value::as_str)
-        .unwrap_or(place);
+    let address = first.string("formatted_address").unwrap_or(place);
     Ok(Some(json!([lat, lng, address])))
 }
 
 /// The first building's outer ring in a destinations answer: the place itself if it is a building, else the building
 /// that holds it.
 pub fn outline_in(found: &Value) -> Option<Vec<[f64; 2]>> {
-    let destination = found.get("destinations")?.as_array()?.first()?;
-    let mut places = vec![destination.get("primary").cloned().unwrap_or(Value::Null)];
-    if let Some(containing) = destination
-        .get("containingPlaces")
-        .and_then(Value::as_array)
-    {
+    let destination = found.array("destinations")?.first()?;
+    let mut places = vec![destination.value_or_null("primary")];
+    if let Some(containing) = destination.array("containingPlaces") {
         places.extend(containing.iter().cloned());
     }
     for place in places {
-        if place.get("structureType").and_then(Value::as_str) != Some("BUILDING") {
+        if place.string("structureType") != Some("BUILDING") {
             continue;
         }
-        let polygon = place.get("displayPolygon").cloned().unwrap_or(Value::Null);
+        let polygon = place.value_or_null("displayPolygon");
         let coordinates = polygon.get("coordinates");
-        let ring = match polygon.get("type").and_then(Value::as_str) {
+        let ring = match polygon.string("type") {
             Some("Polygon") => coordinates.and_then(|all| all.get(0)),
             Some("MultiPolygon") => coordinates
                 .and_then(|all| all.get(0))

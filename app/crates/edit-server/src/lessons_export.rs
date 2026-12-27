@@ -20,6 +20,7 @@
 //! cloud has lost is left out and named (`missing`), where it's listed too. Its waits end by themselves: the
 //! cloud's downloads by their own limits, GitHub's by `CODE_WAIT`.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -90,7 +91,7 @@ async fn export_route(State(app): State<Arc<App>>, request: Request) -> ApiResul
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or_default()
+    value.text(key)
 }
 
 /// A name as a folder's: lower-case letters and digits joined by hyphens.
@@ -116,10 +117,8 @@ fn broken(error: std::io::Error) -> ApiError {
 /// Lessons and effects the in-app agent has: not put away, nor the group's where the channel has its own.
 fn in_use(taught: &Value, field: &str) -> Vec<Value> {
     taught
-        .get(field)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items(field)
+        .iter()
         .filter(|one| {
             one.get("archived") != Some(&Value::Bool(true))
                 && one.get("shadowed") != Some(&Value::Bool(true))
@@ -323,7 +322,7 @@ fn skill(
         .filter(|one| !text(one, "reason").trim().is_empty())
         .map(|one| {
             let who = text(one, "changed_by");
-            let at = one.get("changed_ms").and_then(Value::as_f64).unwrap_or(0.0);
+            let at = one.number("changed_ms").unwrap_or(0.0);
             format!(
                 "## {} ({}{})\n\n{}",
                 text(one, "name"),

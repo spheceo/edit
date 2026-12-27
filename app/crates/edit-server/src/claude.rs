@@ -13,6 +13,7 @@
 //! `EDIT_CLAUDE` names the binary outright (a dev setup, the trials); tests give each server its own
 //! (`agent::Agents::use_claude`), so the whole stdin/stdout loop runs against a stand-in script.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -189,18 +190,15 @@ pub fn check(binary: Option<PathBuf>) -> Value {
     out.insert("provider".into(), json!("claude"));
     out.insert("path".into(), json!(binary.to_string_lossy()));
     out.insert("version".into(), json!(version));
-    if let Some(email) = said.get("email").and_then(Value::as_str) {
+    if let Some(email) = said.string("email") {
         out.insert("email".into(), json!(email));
     }
-    if let Some(subscription) = said.get("subscriptionType").and_then(Value::as_str) {
+    if let Some(subscription) = said.string("subscriptionType") {
         out.insert("plan".into(), json!(plan_name(subscription)));
-    } else if matches!(
-        said.get("authMethod").and_then(Value::as_str),
-        Some("api_key" | "apiKey")
-    ) {
+    } else if matches!(said.string("authMethod"), Some("api_key" | "apiKey")) {
         out.insert("plan".into(), json!("API key"));
     }
-    if said.get("loggedIn").and_then(Value::as_bool) != Some(true) {
+    if said.boolean("loggedIn") != Some(true) {
         out.insert("ready".into(), json!(false));
         out.insert("state".into(), json!("logged_out"));
         out.insert(
@@ -255,23 +253,18 @@ pub fn busy_model(error: &str) -> bool {
 
 /// A finished run's error, or `None` when it succeeded.
 pub fn result_error(result: &Value) -> Option<String> {
-    let subtype = result.get("subtype").and_then(Value::as_str);
-    if subtype == Some("success") && result.get("is_error").and_then(Value::as_bool) != Some(true) {
+    let subtype = result.string("subtype");
+    if subtype == Some("success") && result.boolean("is_error") != Some(true) {
         return None;
     }
     let errors: Vec<&str> = result
-        .get("errors")
-        .and_then(Value::as_array)
+        .array("errors")
         .map(|errors| errors.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     if !errors.is_empty() {
         return Some(errors.join("; "));
     }
-    if let Some(said) = result
-        .get("result")
-        .and_then(Value::as_str)
-        .filter(|said| !said.is_empty())
-    {
+    if let Some(said) = result.string("result").filter(|said| !said.is_empty()) {
         return Some(said.to_owned());
     }
     if subtype == Some("error_max_turns") {
@@ -294,7 +287,7 @@ pub fn result_text(content: &Value) -> String {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
             .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+            .filter(|block| block.string("type") == Some("text"))
             .map(|block| match block.get("text") {
                 Some(Value::String(text)) => text.clone(),
                 Some(Value::Null) | None => String::new(),
@@ -311,9 +304,9 @@ pub fn result_text(content: &Value) -> String {
 pub fn catalog(models: &[Value]) -> Vec<Value> {
     models
         .iter()
-        .filter(|model| model.get("value").and_then(Value::as_str) != Some("default"))
+        .filter(|model| model.string("value") != Some("default"))
         .map(|model| {
-            let value = model.get("value").and_then(Value::as_str).unwrap_or("");
+            let value = model.text("value");
             let efforts = efforts_of(model);
             let default_effort = if efforts.iter().any(|one| one == DEFAULT_EFFORT) {
                 DEFAULT_EFFORT.to_owned()
@@ -323,7 +316,7 @@ pub fn catalog(models: &[Value]) -> Vec<Value> {
             json!({
                 "id": value,
                 "name": display_name(model),
-                "description": model.get("description").and_then(Value::as_str).unwrap_or(""),
+                "description": model.text("description"),
                 "default_effort": default_effort,
                 "efforts": efforts,
                 "is_default": value == DEFAULT_MODEL,
@@ -335,22 +328,20 @@ pub fn catalog(models: &[Value]) -> Vec<Value> {
 /// A model's name as Claude Code says it, or its alias.
 pub fn display_name(model: &Value) -> String {
     model
-        .get("displayName")
-        .and_then(Value::as_str)
+        .string("displayName")
         .filter(|name| !name.is_empty())
-        .or_else(|| model.get("value").and_then(Value::as_str))
+        .or_else(|| model.string("value"))
         .unwrap_or("")
         .to_owned()
 }
 
 /// The thinking levels a model of Claude Code's takes ([] when it takes none).
 pub fn efforts_of(model: &Value) -> Vec<String> {
-    if model.get("supportsEffort").and_then(Value::as_bool) != Some(true) {
+    if model.boolean("supportsEffort") != Some(true) {
         return Vec::new();
     }
     model
-        .get("supportedEffortLevels")
-        .and_then(Value::as_array)
+        .array("supportedEffortLevels")
         .map(|levels| {
             levels
                 .iter()
@@ -654,14 +645,13 @@ impl Session {
                 return Err(format!("Claude Code didn't answer in {} s", time.as_secs()));
             }
         };
-        if response.get("subtype").and_then(Value::as_str) == Some("error") {
+        if response.string("subtype") == Some("error") {
             return Err(response
-                .get("error")
-                .and_then(Value::as_str)
+                .string("error")
                 .unwrap_or("Claude Code refused the request")
                 .to_owned());
         }
-        Ok(response.get("response").cloned().unwrap_or(Value::Null))
+        Ok(response.value_or_null("response"))
     }
 
     /// Asks it to stop the turn under way (it ends with a result).
@@ -722,20 +712,16 @@ async fn read_messages(
             // Not a message (a warning printed to stdout).
             continue;
         };
-        match message.get("type").and_then(Value::as_str) {
+        match message.string("type") {
             Some("control_response") => {
-                let response = message.get("response").cloned().unwrap_or(Value::Null);
-                let id = response
-                    .get("request_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                let response = message.value_or_null("response");
+                let id = response.text("request_id").to_owned();
                 if let Some(answer) = waiting.lock().remove(&id) {
                     let _ = answer.send(response);
                 }
             }
             Some("control_request") => {
-                let id = message.get("request_id").cloned().unwrap_or(Value::Null);
+                let id = message.value_or_null("request_id");
                 let refusal = json!({
                     "type": "control_response",
                     "response": { "subtype": "error", "request_id": id, "error": "Edit grants nothing during a turn" },
@@ -784,11 +770,7 @@ pub async fn list_models(
         });
     session.close();
     let answer = answer?;
-    Ok(answer
-        .get("models")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default())
+    Ok(answer.items("models").to_vec())
 }
 
 /// What a run ended with.
@@ -842,16 +824,11 @@ pub async fn run_turn(
             return ran;
         };
         let Some(message) = next else { break };
-        if message.get("type").and_then(Value::as_str) == Some("system")
-            && message.get("subtype").and_then(Value::as_str) == Some("init")
-        {
-            ran.session = message
-                .get("session_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        if message.string("type") == Some("system") && message.string("subtype") == Some("init") {
+            ran.session = message.owned_string("session_id");
         }
         on_message(&message);
-        if message.get("type").and_then(Value::as_str) == Some("result") {
+        if message.string("type") == Some("result") {
             ran.error = result_error(&message);
             ran.result = Some(message);
             break;
@@ -919,11 +896,7 @@ pub async fn ask(
         }),
         (None, Some(result)) => Ok(match result.get("structured_output") {
             Some(shaped) if !shaped.is_null() => shaped.to_string(),
-            _ => result
-                .get("result")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
+            _ => result.text("result").to_owned(),
         }),
         (None, None) => Err("Claude Code ended without an answer".to_owned()),
     };

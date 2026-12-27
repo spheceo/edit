@@ -10,6 +10,7 @@
 //! its `drive` job as soon as Drive gives it, asked first after a cut (a restart, a dropped line), so an upload Drive
 //! finished isn't sent again nor made a second file, and one part-way carries on from what Drive has.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -209,17 +210,14 @@ impl Session {
     fn of(value: Option<&Value>) -> Option<Self> {
         let value = value?;
         Some(Self {
-            uri: value.get("uri")?.as_str()?.to_owned(),
-            size: value.get("size")?.as_u64()?,
+            uri: value.string("uri")?.to_owned(),
+            size: value.unsigned("size")?,
             // Bun's fs.statSync.mtimeMs includes fractional milliseconds.
             mtime_ms: value
                 .get("mtime_ms")?
                 .as_f64()
                 .filter(|ms| *ms >= 0. && ms.is_finite())? as u64,
-            replacing: value
-                .get("replacing")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            replacing: value.owned_string("replacing"),
         })
     }
 }
@@ -617,7 +615,7 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
     let saved = app
         .jobs
         .get(&key)
-        .filter(|job| job.args.get("path").and_then(Value::as_str) == Some(path))
+        .filter(|job| job.args.string("path") == Some(path))
         .and_then(|job| Session::of(job.args.get("session")));
     let mut args = Map::new();
     args.insert("path".to_owned(), json!(path));
@@ -714,8 +712,7 @@ pub fn resumers(app: &Arc<App>) -> crate::jobs::Resumers {
     crate::jobs::Resumers::from([crate::jobs::handler(app, "drive", |app, job| async move {
         let path = job
             .args
-            .get("path")
-            .and_then(Value::as_str)
+            .string("path")
             .ok_or_else(|| Resume::Gone("the Drive job has no path".into()))?;
         if uploading(Some(&job.project)) {
             return Ok(());
@@ -760,7 +757,7 @@ pub fn answer_exists(code: u16, body: &str) -> Result<bool, String> {
         404 => Ok(false),
         200 => Ok(!serde_json::from_str::<Value>(body)
             .ok()
-            .and_then(|value| value.get("trashed").and_then(Value::as_bool))
+            .and_then(|value| value.boolean("trashed"))
             .unwrap_or(false)),
         _ => Err(drive_error(code, body)),
     }

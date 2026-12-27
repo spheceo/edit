@@ -4,6 +4,7 @@
 //! tells a crash apart (`remote_cli::crash_summary` reads it): the program and its version, the system's version, the
 //! exception, each thread's frames and the names of the code they're in. A field not named here never leaves.
 
+use crate::fields::Fields as _;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -135,7 +136,7 @@ pub fn for_team(text: &str) -> Option<String> {
             Value::Object(picked(termination, &["namespace", "code", "indicator"])),
         );
     }
-    if let Some(threads) = body.get("threads").and_then(Value::as_array) {
+    if let Some(threads) = body.array("threads") {
         let threads: Vec<Value> = threads
             .iter()
             .map(|thread| {
@@ -152,7 +153,7 @@ pub fn for_team(text: &str) -> Option<String> {
     if let Some(last) = body.get("lastExceptionBacktrace") {
         out.insert("lastExceptionBacktrace".to_owned(), frames(last));
     }
-    if let Some(images) = body.get("usedImages").and_then(Value::as_array) {
+    if let Some(images) = body.array("usedImages") {
         let images: Vec<Value> = images.iter().map(image).collect();
         out.insert("usedImages".to_owned(), Value::Array(images));
     }
@@ -165,11 +166,7 @@ pub fn for_team(text: &str) -> Option<String> {
 
 /// Code loaded in the program: its name, never where it is. Edit's own with its build's id, which finds its symbols.
 fn image(from: &Value) -> Value {
-    let text = |name: &str| {
-        from.get(name)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-    };
+    let text = |name: &str| from.string(name).filter(|text| !text.is_empty());
     let name = text("name")
         .or_else(|| text("path"))
         .and_then(|name| name.rsplit('/').next())

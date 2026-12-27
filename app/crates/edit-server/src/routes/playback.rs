@@ -17,6 +17,7 @@
 //!   GET  /api/projects/{id}/storyboard                ?v=<stamp>: {state: "making"} | {state: "ready", …board}
 //!   GET  /api/projects/{id}/storyboard/{n}            `<n>.jpg?v=<stamp>`: sheet n
 
+use crate::fields::Fields as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -144,7 +145,7 @@ async fn ask(
         .unwrap_or_default();
     let frame = serde_json::from_slice::<Value>(&bytes)
         .ok()
-        .and_then(|body| body.get("frame").and_then(Value::as_f64));
+        .and_then(|body| body.number("frame"));
     if writer {
         if let Some(status) = playback::cut::waiting(&app, &id, viewer, Some(frame)).await? {
             return Ok(Json(status).into_response());
@@ -399,7 +400,7 @@ async fn warm(
         .await
         .unwrap_or_default();
     let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
-    if let Some(frame) = body.get("frame").and_then(Value::as_f64) {
+    if let Some(frame) = body.number("frame") {
         crate::routes::media::readiness::warm(&app, id.clone(), frame);
         let (worker, project) = (Arc::clone(&app), id.clone());
         tokio::spawn(async move {
@@ -410,15 +411,9 @@ async fn warm(
             }
         });
     }
-    if let Some(playing) = body.get("playing").and_then(Value::as_bool) {
-        let holding = body
-            .get("holding")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let frame = body
-            .get("frame")
-            .and_then(Value::as_f64)
-            .unwrap_or_default();
+    if let Some(playing) = body.boolean("playing") {
+        let holding = body.boolean("holding").unwrap_or(false);
+        let frame = body.number("frame").unwrap_or_default();
         let blocks = Arc::clone(&app.blocks);
         let soon = blocking({
             let id = id.clone();

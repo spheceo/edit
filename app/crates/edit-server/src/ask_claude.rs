@@ -10,6 +10,7 @@
 //! Tests never run Claude: `Asks::stand_in` answers in its place (ai_claude.ts `standIn`), per app. The agent's own
 //! turns (agent.ts, claude.ts: the plan's limit, usage, the live trace) are the agent panel's (Slice 6b), not here.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -274,10 +275,7 @@ async fn ask_patiently(app: &App, question: &Question, waits: [u64; 2]) -> Resul
         {
             return Ok(structured.to_string());
         }
-        let text = result
-            .get("result")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let text = result.text("result");
         if text.is_empty() {
             return Err(format!(
                 "{}: Claude Code ended without an answer",

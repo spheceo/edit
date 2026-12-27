@@ -10,6 +10,7 @@
 //! A script copy becomes a restorable version of its original. Preserve its
 //! folder under kept/ for recovery and record the cloud delete before moving it.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -202,10 +203,7 @@ fn fold_scripts(app: &App) -> usize {
         if kept.exists() || std::fs::create_dir_all(data.join("kept")).is_err() {
             continue;
         }
-        let at = copy
-            .get("updatedAt")
-            .and_then(Value::as_u64)
-            .unwrap_or_else(now_ms);
+        let at = copy.unsigned("updatedAt").unwrap_or_else(now_ms);
         let line = format!("A conflicted copy from {}, kept here", day(at));
         // A failed deletion should not create the same version on every restart.
         let saved = versions::list(&target).iter().any(|entry| {

@@ -20,6 +20,7 @@ use super::{
     with_mark, Arc, AtomicBool, Duration, ExportOptions, Failure, Instant, Mark, Mutex, Ordering,
     Path, PathBuf, Project, Sizes, Value, VecDeque,
 };
+use crate::fields::Fields as _;
 use crate::{cloud_media::local_first::any_coming, App};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
@@ -179,10 +180,10 @@ pub fn watch(app: &Arc<App>) {
             let Ok(said) = serde_json::from_str::<Value>(&event.text) else {
                 continue;
             };
-            if said.get("event").and_then(Value::as_str) != Some("status") {
+            if said.string("event") != Some("status") {
                 continue;
             }
-            let Some(project) = said.get("project").and_then(Value::as_str) else {
+            let Some(project) = said.string("project") else {
                 continue;
             };
             // A sub-agent's turns (`<project>~review`) are the project's.

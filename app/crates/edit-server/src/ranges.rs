@@ -13,6 +13,7 @@
 //! Left for later slices: the agent's `set_ranges` tool (marking cut-ins), and waiting for the edit's graphics first
 //! (S6c's renders).
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -731,12 +732,7 @@ fn run_batch(
                     frames: ranges.iter().map(|range| range.end - range.start).sum(),
                     whole: false,
                     start: ranges.first().map(|range| range.start),
-                    format: kept
-                        .options
-                        .get("format")
-                        .and_then(Value::as_str)
-                        .unwrap_or("h264")
-                        .to_owned(),
+                    format: kept.options.string("format").unwrap_or("h264").to_owned(),
                     fresh_fps: None,
                     subtitles: None,
                     timeline: None,

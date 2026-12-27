@@ -16,6 +16,7 @@
 //! group unless it's said to be this channel's alone (`Channels::kept_in`). None of the edit's house comes through, not
 //! even its global skill.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
 use regex::Regex;
@@ -179,10 +180,8 @@ fn group_text(app: &App, channel: &str, word: &str) -> String {
     };
     let compiles = |one: &Value| one.get("compilation") == Some(&Value::Bool(true));
     let others: Vec<String> = group
-        .get("channels")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("channels")
+        .iter()
         .filter_map(Value::as_str)
         .filter(|key| *key != channel)
         .filter_map(|key| app.channels.channel_of(Some(key)))
@@ -677,8 +676,7 @@ fn name_arg(args: &Value, what: &str) -> Result<String, String> {
 }
 
 fn filled<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
-    args.get(name)
-        .and_then(Value::as_str)
+    args.string(name)
         .map(str::trim)
         .filter(|said| !said.is_empty())
 }
@@ -1062,10 +1060,7 @@ async fn style_of(app: &App, channel: &str, lane: &str) -> Result<Vec<Item>, Str
 }
 
 fn field<'a>(channel: &'a Value, name: &str) -> &'a str {
-    channel
-        .get(name)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
+    channel.text(name)
 }
 
 /// The channel the words name: its key, its @handle or its title.
@@ -1117,8 +1112,7 @@ pub async fn other_channels(
         .filter(|one| field(one, "key") != mine)
         .collect();
     let asked = args
-        .get("channel")
-        .and_then(Value::as_str)
+        .string("channel")
         .map(str::trim)
         .filter(|one| !one.is_empty());
     let Some(asked) = asked else {
@@ -1215,8 +1209,7 @@ pub async fn other_channels(
     let (place, words) = app.channels.kept_in(mine, lane, args.get("for"))?;
     let mine_now = style_of(app, mine, lane).await?;
     let settled = args
-        .get("settled")
-        .and_then(Value::as_str)
+        .string("settled")
         .is_some_and(|said| !said.trim().is_empty())
         && bring != "all";
     let here = skills::memories(app, &skills::places_of(mine, lane));

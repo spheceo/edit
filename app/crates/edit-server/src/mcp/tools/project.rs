@@ -2,6 +2,7 @@
 //! above a shot, packing tracks down, clips a plan left overlapping moved onto their own track, JSON merge patches of
 //! clips, gaps and closing them, and what a clip plays.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 
 use edit_core::{Clip, ClipContent, MediaKind, Project, Track, TrackKind};
@@ -306,8 +307,7 @@ pub fn merge(target: &mut Value, patch: &Value) {
 pub fn merge_clip(clip: &mut Value, patch: &Value) {
     merge(clip, patch);
     let caption = clip
-        .get("name")
-        .and_then(Value::as_str)
+        .string("name")
         .is_some_and(|name| name.starts_with(CAPTION_PREFIX));
     if caption {
         if let Some(style) = clip.get_mut("style").and_then(Value::as_object_mut) {
@@ -321,13 +321,10 @@ pub fn touches_people(patch: &Value) -> bool {
     if patch.get("name").is_some_and(|name| !name.is_null()) {
         return true;
     }
-    patch
-        .get("style")
-        .and_then(Value::as_object)
-        .is_some_and(|style| {
-            style.get("label").is_some_and(|one| !one.is_null())
-                || style.get("color").is_some_and(|one| !one.is_null())
-        })
+    patch.object("style").is_some_and(|style| {
+        style.get("label").is_some_and(|one| !one.is_null())
+            || style.get("color").is_some_and(|one| !one.is_null())
+    })
 }
 
 /// What a clip plays of its media (which, from where, how fast, how long).

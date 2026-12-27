@@ -7,6 +7,7 @@
 //!
 //! `use_web` points the search at a test's own server.
 
+use crate::fields::Fields as _;
 mod reader;
 
 use std::path::Path;
@@ -404,7 +405,7 @@ pub async fn add_article(
     std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
     let mut all: Vec<Value> = research::articles(home, project)
         .into_iter()
-        .filter(|known| known.get("url").and_then(Value::as_str) != Some(url))
+        .filter(|known| known.string("url") != Some(url))
         .collect();
     all.push(article.clone());
     let text = serde_json::to_string_pretty(&all).map_err(|error| error.to_string())?;
@@ -440,8 +441,7 @@ pub fn reject(home: &Path, project: &str, ids: &[String]) -> Result<usize, Strin
     let mut count = 0;
     for id in ids {
         let new = research::items(home, project).iter().any(|item| {
-            item.get("id").and_then(Value::as_str) == Some(id.as_str())
-                && item.get("status").and_then(Value::as_str) == Some("new")
+            item.string("id") == Some(id.as_str()) && item.string("status") == Some("new")
         });
         if new {
             research::update(home, project, id, |item| {
@@ -643,11 +643,8 @@ pub async fn tied_to_case(
     if words.is_empty() {
         return None;
     }
-    let page = item.get("page").and_then(Value::as_str).unwrap_or_default();
-    let title = item
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let page = item.text("page");
+    let title = item.text("title");
     if article_urls.iter().any(|url| url == page) {
         return Some((true, "from a saved article".to_owned()));
     }

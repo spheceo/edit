@@ -17,6 +17,7 @@
 //! Spans are written by a thread of their own, at most once a second (or at once past 2,000 waiting), so a span's
 //! end never waits on the disk.
 
+use crate::fields::Fields as _;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -495,7 +496,7 @@ impl Span {
     pub fn add(&self, name: &str, by: f64) -> &Self {
         let mut state = self.0.state.lock();
         let attrs = state.attrs.get_or_insert_with(Map::new);
-        let was = attrs.get(name).and_then(Value::as_f64).unwrap_or(0.0);
+        let was = attrs.number(name).unwrap_or(0.0);
         let now = was + by;
         attrs.insert(
             name.to_owned(),

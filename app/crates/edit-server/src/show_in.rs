@@ -11,6 +11,7 @@
 //! On Linux there's no Dock: anything but `dock` puts the icon in the desktop's tray (StatusNotifierItem over D-Bus,
 //! ksni), and it's this server's own. A desktop with no tray shows nothing; one that starts later gets the icon then.
 
+use crate::fields::Fields as _;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -44,7 +45,7 @@ pub fn read(home: &Path) -> &'static str {
     std::fs::read(home.join("show_in.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.get("show_in").and_then(Value::as_str).and_then(place))
+        .and_then(|value| value.string("show_in").and_then(place))
         .unwrap_or(DEFAULT)
 }
 

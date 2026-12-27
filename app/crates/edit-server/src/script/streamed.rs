@@ -9,6 +9,7 @@
 //! whole (`note_drive`, asked by storage.rs's rounds). Until Dec 25 it never was: a script made from Drive videos kept
 //! every one on the computer that imported it for good, as the only copy (31 GB for one script).
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -143,7 +144,7 @@ pub(crate) fn with_shared_keys(dir: &Path, mut script: Value) -> Value {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let Some(videos) = manifest.get("videos").and_then(Value::as_array) else {
+    let Some(videos) = manifest.array("videos") else {
         return script;
     };
     for part in candidates {
@@ -285,13 +286,7 @@ fn unnoted(dir: &Path) -> Vec<FromDrive> {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     };
-    let list = |value: &Value, field: &str| -> Vec<Value> {
-        value
-            .get(field)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
+    let list = |value: &Value, field: &str| -> Vec<Value> { value.items(field).to_vec() };
     let videos = list(&read("compilation/videos.json"), "videos");
     let recordings = list(&read("drive/manifest.json"), "recordings");
     let compiled =
@@ -500,7 +495,7 @@ pub async fn own_copy(app: &App, id: &str) -> Option<String> {
     if record.get("originalReady") != Some(&json!(true)) {
         return None;
     }
-    let key = record.get("originalKey")?.as_str()?;
+    let key = record.string("originalKey")?;
     app.cloud
         .presign(key, Verb::Get, Some(READ_SECONDS), false)
         .await
@@ -521,10 +516,7 @@ pub async fn from_youtube(
         .query("edit:getMedia", &json!({"source": source}))
         .await
         .map_err(|failure| failure.message())?;
-    let known_key = record
-        .get("originalKey")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let known_key = record.owned_string("originalKey");
     if record.get("originalReady") == Some(&json!(true)) {
         if let Some(key) = &known_key {
             let url = app
@@ -537,10 +529,9 @@ pub async fn from_youtube(
                 source,
                 key: key.clone(),
                 name: record
-                    .get("name")
-                    .and_then(Value::as_str)
+                    .string("name")
                     .map_or_else(|| format!("{id}.mp4"), str::to_owned),
-                size: record.get("size").and_then(Value::as_u64).unwrap_or(0),
+                size: record.unsigned("size").unwrap_or(0),
                 url,
                 here: None,
             });

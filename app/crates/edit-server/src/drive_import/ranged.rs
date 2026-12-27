@@ -3,6 +3,7 @@
 //! journal written after sync_data can advance the restart point. Verify Drive's MD5
 //! before the caller publishes the file, even on the single-connection path.
 use super::{drive_error, signed, through, App, API};
+use crate::fields::Fields as _;
 use futures_util::{stream, StreamExt};
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
@@ -183,18 +184,13 @@ async fn metadata(app: &App, id: &str) -> Result<Remote, String> {
         return Err("The Google Drive file has no bytes".into());
     }
     let md5 = meta
-        .get("md5Checksum")
-        .and_then(Value::as_str)
+        .string("md5Checksum")
         .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
         .map(str::to_ascii_lowercase);
     Ok(Remote {
         size,
         md5,
-        version: meta
-            .get("version")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        version: meta.text("version").to_owned(),
     })
 }
 

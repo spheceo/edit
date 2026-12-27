@@ -8,6 +8,7 @@
 //! file or folder by its id (`?usp=sharing` and the like left off), a Doc or Trello card by theirs, any other link
 //! without its fragment, `www.` or trailing slash. Two starts in one long video (`t=`) stay two cases.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -258,12 +259,7 @@ pub(super) async fn probe(app: &App, url: &str) -> Result<Details, String> {
     {
         Ok(answer) => {
             let video = read(&answer.stdout)?;
-            if video
-                .get("age_limit")
-                .and_then(Value::as_f64)
-                .unwrap_or_default()
-                < 18.
-            {
+            if video.number("age_limit").unwrap_or_default() < 18. {
                 return Ok(details(&video));
             }
         }

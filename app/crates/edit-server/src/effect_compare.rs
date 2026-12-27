@@ -9,6 +9,7 @@ use super::{
     blocking, effects, error_lines, house_line, image, look, ready_line, text, told_of_webgl,
     Answer, Call, Content, EFFECT_FRAMES_MOST,
 };
+use crate::fields::Fields as _;
 use edit_core::MediaKind;
 use edit_engine::render::{self, RgbaImage};
 use serde_json::Value;
@@ -45,8 +46,7 @@ fn filters(grid: bool, zoom: Option<&Value>, w: u32, h: u32, size: u32) -> Resul
     }
     if let Some(z) = zoom.filter(|z| !z.is_null()) {
         let n = |k: &str| {
-            z.get(k)
-                .and_then(Value::as_f64)
+            z.number(k)
                 .map(|v| v.round() as u32)
                 .ok_or("zoom needs x, y, width and height")
         };
@@ -55,7 +55,7 @@ fn filters(grid: bool, zoom: Option<&Value>, w: u32, h: u32, size: u32) -> Resul
         // Check the requested size before rounding, just as regionOf did.
         if ["width", "height"]
             .iter()
-            .any(|key| z.get(*key).and_then(Value::as_f64).is_some_and(|v| v < 16.))
+            .any(|key| z.number(key).is_some_and(|v| v < 16.))
         {
             return Err("zoom needs at least 16 by 16 pixels".into());
         }
@@ -156,10 +156,7 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
     let fps = p.fps();
     let beside = call.args.get("beside").filter(|v| !v.is_null());
     let reference = if let Some(v) = beside {
-        let id = v
-            .get("media_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let id = v.text("media_id");
         let media = p.media(id).cloned().ok_or_else(|| {
             format!("beside.media_id: no media {id} (the reference's, from look_at_media)")
         })?;
@@ -205,10 +202,8 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
     } else {
         let moments = call
             .args
-            .get("times")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("times")
+            .iter()
             .filter_map(Value::as_f64)
             .filter(|v| *v >= 0.)
             .collect::<Vec<_>>();

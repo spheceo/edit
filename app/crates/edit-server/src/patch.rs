@@ -6,6 +6,7 @@
 //! distinct string ids, the items put (added or changed), the ids removed,
 //! and the new order when it moved.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
@@ -55,14 +56,14 @@ pub fn empty(patch: &Value) -> bool {
 /// What a patch changes, one name each: `<field>`, `<list>:<id>`, `<list>:order`.
 pub fn touched(patch: &Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    if let Some(set) = patch.get("set").and_then(Value::as_object) {
+    if let Some(set) = patch.object("set") {
         out.extend(
             set.keys()
                 .filter(|key| !SHARED.contains(&key.as_str()))
                 .cloned(),
         );
     }
-    if let Some(unset) = patch.get("unset").and_then(Value::as_array) {
+    if let Some(unset) = patch.array("unset") {
         out.extend(
             unset
                 .iter()
@@ -71,14 +72,9 @@ pub fn touched(patch: &Value) -> BTreeSet<String> {
                 .map(str::to_owned),
         );
     }
-    if let Some(lists) = patch.get("lists").and_then(Value::as_object) {
+    if let Some(lists) = patch.object("lists") {
         for (key, list) in lists {
-            for item in list
-                .get("put")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            for item in list.items("put") {
                 let id = match item.get("id") {
                     Some(Value::String(id)) => id.clone(),
                     Some(other) => other.to_string(),
@@ -86,12 +82,7 @@ pub fn touched(patch: &Value) -> BTreeSet<String> {
                 };
                 out.insert(format!("{key}:{id}"));
             }
-            for id in list
-                .get("remove")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            for id in list.items("remove") {
                 if let Some(id) = id.as_str() {
                     out.insert(format!("{key}:{id}"));
                 }
@@ -105,7 +96,7 @@ pub fn touched(patch: &Value) -> BTreeSet<String> {
 }
 
 fn id_of(item: &Value) -> Option<&str> {
-    item.get("id").and_then(Value::as_str)
+    item.string("id")
 }
 
 /// A list whose items all have distinct string ids.

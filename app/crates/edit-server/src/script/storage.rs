@@ -28,6 +28,7 @@
 //! script.json aren't scripts: one is cleared once nothing can need it (untouched a day, not a script the cloud has,
 //! nothing at work on it, no project's media inside it), and the rest are said once.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -134,8 +135,8 @@ pub fn shared(dir: &Path) -> HashMap<String, String> {
                 .filter(|entry| !store::truthy(entry.get("pending")))
                 .filter_map(|entry| {
                     Some((
-                        entry.get("file")?.as_str()?.to_owned(),
-                        entry.get("key")?.as_str()?.to_owned(),
+                        entry.string("file")?.to_owned(),
+                        entry.string("key")?.to_owned(),
                     ))
                 })
                 .collect()
@@ -178,7 +179,7 @@ fn weigh(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<Weighe
         Some(row) => row,
         None => store::read(&dir).map_err(|error| error.message)?,
     };
-    let updated = row.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0) as u64;
+    let updated = row.number("updatedAt").unwrap_or(0.0) as u64;
     let mut out = Weighed {
         title: store::text(&row, "title").to_owned(),
         updated,
@@ -491,7 +492,7 @@ async fn from_drive(
         .await
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
-    let one = listed.get("recordings")?.as_array()?.get(index)?;
+    let one = listed.array("recordings")?.get(index)?;
     let drive_id = store::text(one, "id").to_owned();
     if drive_id.is_empty() {
         return None;
@@ -505,8 +506,7 @@ async fn from_drive(
             .and_then(|key| crate::cloud_media::hash_folder_of_key(key))
     };
     let known = one
-        .get("size")
-        .and_then(Value::as_u64)
+        .unsigned("size")
         .filter(|size| *size > 0)
         .or_else(|| {
             app.script
@@ -591,10 +591,7 @@ pub(crate) async fn remake_preview(app: &Arc<App>, data: &Path, id: &str) -> Res
                     .is_some_and(|(p, d)| p.starts_with(d))
         });
     if let Some(source) = original.filter(|_| store::parts(&script).len() <= 1) {
-        let duration = script
-            .get("durationMs")
-            .and_then(Value::as_f64)
-            .unwrap_or_default();
+        let duration = script.number("durationMs").unwrap_or_default();
         if duration <= 0. {
             return Err("the recording has no length to check it by".into());
         }
@@ -1096,7 +1093,7 @@ fn take_links(script: &mut Value, given: &[(String, String)]) {
     };
     let mut took = false;
     for part in &mut parts {
-        let start = part.get("startMs").and_then(Value::as_f64).unwrap_or(0.0);
+        let start = part.number("startMs").unwrap_or(0.0);
         let Some((_, url)) = given.iter().find(|(slot, _)| *slot == archive::slot(start)) else {
             continue;
         };
@@ -1233,10 +1230,8 @@ fn left_out(kept: Option<&Value>, script: &Value) -> HashSet<String> {
     );
     out.extend(
         script
-            .get("missing")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("missing")
+            .iter()
             .map(|one| match one {
                 Value::String(id) => id.clone(),
                 _ => store::text(one, "id").to_owned(),
@@ -1318,10 +1313,7 @@ fn plans_of(script: &Value, dir: &Path) -> Vec<Plan> {
     let title = store::text(script, "title");
     let parts = store::parts(script);
     let found: Vec<(String, Option<String>, f64, f64)> = if parts.is_empty() {
-        let duration = script
-            .get("durationMs")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+        let duration = script.number("durationMs").unwrap_or(0.0);
         vec![(title.to_owned(), own(), 0.0, duration)]
     } else {
         parts
@@ -1337,7 +1329,7 @@ fn plans_of(script: &Value, dir: &Path) -> Vec<Plan> {
                     "" => None,
                     url => Some(url.to_owned()),
                 };
-                let number = |field: &str| part.get(field).and_then(Value::as_f64).unwrap_or(0.0);
+                let number = |field: &str| part.number(field).unwrap_or(0.0);
                 (named, url, number("startMs"), number("durationMs"))
             })
             .collect()
@@ -1456,7 +1448,7 @@ fn kept_copy(dir: &Path, origin: &Origin) -> (Option<PathBuf>, Vec<String>) {
             let copies = dir.join(".originals").join(format!("youtube-{video}"));
             let here = entries
                 .iter()
-                .filter_map(|one| one.get("file").and_then(Value::as_str))
+                .filter_map(|one| one.string("file"))
                 .map(|file| dir.join(file))
                 .chain(
                     std::fs::read_dir(&copies)
@@ -1806,7 +1798,7 @@ pub fn round(
                         .row_of(&dir)
                         .or_else(|| store::read(&dir).ok())
                 })
-                .and_then(|row| row.get("updatedAt").and_then(Value::as_f64))
+                .and_then(|row| row.number("updatedAt"))
                 .unwrap_or(0.0);
             (at, id)
         })
@@ -1879,14 +1871,9 @@ fn used_by_projects(data: &Path, projects: &Path) -> Option<HashSet<String>> {
             continue;
         }
         let project: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-        for item in project
-            .get("media")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice)
-        {
+        for item in project.items("media") {
             if let Some(rest) = item
-                .get("path")
-                .and_then(Value::as_str)
+                .string("path")
                 .and_then(|path| path.strip_prefix(&root))
             {
                 if let Some(id) = rest.split('/').next() {

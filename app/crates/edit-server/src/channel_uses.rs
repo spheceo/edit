@@ -8,6 +8,7 @@
 //! this project's media (the same file in the cloud), or copies an effect's folder whose files are on this computer.
 //! `library` kind sound finds them too.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -46,8 +47,8 @@ pub async fn channel_projects(app: &App, channel: &str) -> Option<Vec<(String, S
         listed
             .iter()
             .filter_map(|item| {
-                let id = item.get("projectId")?.as_str()?;
-                let name = item.get("name")?.as_str()?;
+                let id = item.string("projectId")?;
+                let name = item.string("name")?;
                 let summary = item.get("summary");
                 let theirs = summary
                     .and_then(|one| one.get("channel"))
@@ -57,7 +58,7 @@ pub async fn channel_projects(app: &App, channel: &str) -> Option<Vec<(String, S
                     (
                         id.to_owned(),
                         name.to_owned(),
-                        item.get("updatedAt").and_then(Value::as_u64).unwrap_or(0),
+                        item.unsigned("updatedAt").unwrap_or(0),
                     )
                 })
             })
@@ -513,11 +514,8 @@ async fn bring_effect(
 
 pub async fn channel_uses(call: Call) -> Answer {
     let (app, project, args) = (&call.app, call.project.as_str(), &call.args);
-    let effect = args.get("kind").and_then(Value::as_str) == Some("effect");
-    let query = args
-        .get("query")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let effect = args.string("kind") == Some("effect");
+    let query = args.text("query");
     let words: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
@@ -533,11 +531,7 @@ pub async fn channel_uses(call: Call) -> Answer {
             String::new()
         }
     );
-    if let Some(wanted) = args
-        .get("bring")
-        .and_then(Value::as_str)
-        .filter(|one| !one.is_empty())
-    {
+    if let Some(wanted) = args.string("bring").filter(|one| !one.is_empty()) {
         if effect {
             let (edit, name) = effect_named(app, &edits, wanted).ok_or_else(|| {
                 format!("no effect \"{wanted}\" with its files on this computer in {read}: channel_uses with kind effect and words lists them by name")

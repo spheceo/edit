@@ -8,6 +8,7 @@
 //! test.json changed (inode, size, mtime in ns), and keeps the rows in `scripts-index.json` (`{v: 1, entries}`, the
 //! Bun server's own) so a start skips parsing unchanged multi-MB scripts.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -241,8 +242,7 @@ pub fn part_links(dir: &Path, script: &Value) -> Option<Vec<String>> {
             let skipped = strings(videos.get("skipped"));
             let missing = strings(videos.get("missing"));
             videos
-                .get("videos")
-                .and_then(Value::as_array)?
+                .array("videos")?
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| {
@@ -260,8 +260,7 @@ pub fn part_links(dir: &Path, script: &Value) -> Option<Vec<String>> {
             let skipped = strings(manifest.get("skipped"));
             let missing = strings(manifest.get("missing"));
             manifest
-                .get("recordings")
-                .and_then(Value::as_array)?
+                .array("recordings")?
                 .iter()
                 .filter(|recording| {
                     let id = text(recording, "id").to_owned();
@@ -297,11 +296,11 @@ pub fn object(value: &mut Value) -> &mut Map<String, Value> {
 
 /// A field's text ("" when it isn't text).
 pub fn text<'a>(value: &'a Value, field: &str) -> &'a str {
-    value.get(field).and_then(Value::as_str).unwrap_or("")
+    value.text(field)
 }
 
 fn number(value: &Value, field: &str) -> Option<f64> {
-    value.get(field).and_then(Value::as_f64)
+    value.number(field)
 }
 
 /// Whether a JSON value is "truthy" as JavaScript reads it.
@@ -316,28 +315,19 @@ pub fn truthy(value: Option<&Value>) -> bool {
 }
 
 pub fn clips(script: &Value) -> &[Value] {
-    script
-        .get("clips")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    script.items("clips")
 }
 
 pub fn parts(script: &Value) -> &[Value] {
-    script
-        .get("parts")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    script.items("parts")
 }
 
 pub fn words(script: &Value) -> &[Value] {
-    script
-        .get("words")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    script.items("words")
 }
 
 pub fn is_cut_in(clip: &Value) -> bool {
-    clip.get("kind").and_then(Value::as_str) == Some("cut-in")
+    clip.string("kind") == Some("cut-in")
 }
 
 /// Whether the script itself is written: it has its narration cards (or a build saved it). A compilation's source
@@ -416,9 +406,8 @@ pub fn run_failed(dir: &Path) -> Option<Value> {
         .iter()
         .rev()
         .find(|turn| text(turn, "role") == "editor")?;
-    (last.get("failed").and_then(Value::as_bool) == Some(true)).then(|| {
-        json!({"at": last.get("at").cloned().unwrap_or(Value::Null), "error": last.get("text").cloned().unwrap_or(Value::Null)})
-    })
+    (last.boolean("failed") == Some(true))
+        .then(|| json!({"at": last.value_or_null("at"), "error": last.value_or_null("text")}))
 }
 
 /// A file still being made (a download, an encode): never synced, and never left to the cloud. A preview piece is
@@ -460,7 +449,7 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
         copy(name);
     }
     // Kept short: the cloud refuses a summary over 64 KB.
-    if let Some(error) = script.get("error").and_then(Value::as_str) {
+    if let Some(error) = script.string("error") {
         if error.encode_utf16().count() > 2000 {
             row.insert("error".to_owned(), json!(crate::diag::gist(error, 2000)));
         }
@@ -470,25 +459,18 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     row.insert("cutInCount".to_owned(), json!(cut_ins));
     row.insert("building".to_owned(), json!(false));
     if truthy(script.get("decision")) {
-        row.insert(
-            "decision".to_owned(),
-            script.get("decision").cloned().unwrap_or(Value::Null),
-        );
+        row.insert("decision".to_owned(), script.value_or_null("decision"));
     }
     if script
-        .get("missing")
-        .and_then(Value::as_array)
+        .array("missing")
         .is_some_and(|missing| !missing.is_empty())
     {
-        row.insert(
-            "missing".to_owned(),
-            script.get("missing").cloned().unwrap_or(Value::Null),
-        );
+        row.insert("missing".to_owned(), script.value_or_null("missing"));
     }
     if truthy(script.get("dismissedAt")) {
         row.insert(
             "dismissedAt".to_owned(),
-            script.get("dismissedAt").cloned().unwrap_or(Value::Null),
+            script.value_or_null("dismissedAt"),
         );
     }
     if truthy(script.get("firstBuild")) {
@@ -507,10 +489,7 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     }
     row.insert(
         "compilation".to_owned(),
-        json!(script
-            .get("compilation")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)),
+        json!(script.boolean("compilation").unwrap_or(false)),
     );
     if let Some(dir) = dir {
         row.insert(
@@ -536,10 +515,7 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     );
     for name in ["channel", "trello", "createdBy"] {
         if truthy(script.get(name)) {
-            row.insert(
-                name.to_owned(),
-                script.get(name).cloned().unwrap_or(Value::Null),
-            );
+            row.insert(name.to_owned(), script.value_or_null(name));
         }
     }
     if let Some(dir) = dir {
@@ -563,11 +539,8 @@ pub fn read_test(dir: &Path) -> (bool, bool) {
     let Some(kept) = read_json(&dir.join(TEST_FILE)) else {
         return (false, false);
     };
-    let test = kept.get("test").and_then(Value::as_bool) == Some(true);
-    (
-        test,
-        test && kept.get("shown").and_then(Value::as_bool) == Some(true),
-    )
+    let test = kept.boolean("test") == Some(true);
+    (test, test && kept.boolean("shown") == Some(true))
 }
 
 /// Marks it (or, `test` false, clears the mark: kept as a file saying so, so the clearing syncs too).
@@ -588,7 +561,7 @@ pub fn write_test(dir: &Path, test: bool, shown: bool) -> ApiResult<()> {
 
 pub fn read_note(dir: &Path) -> String {
     read_json(&dir.join(NOTE_FILE))
-        .and_then(|kept| kept.get("note").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|kept| kept.owned_string("note"))
         .unwrap_or_default()
 }
 
@@ -686,10 +659,10 @@ impl Lists {
         let Some(raw) = read_json(&index_path(data)) else {
             return;
         };
-        if raw.get("v").and_then(Value::as_u64) != Some(INDEX_VERSION) {
+        if raw.unsigned("v") != Some(INDEX_VERSION) {
             return;
         }
-        let Some(entries) = raw.get("entries").and_then(Value::as_object) else {
+        let Some(entries) = raw.object("entries") else {
             return;
         };
         let root = scripts_root(data);
@@ -698,7 +671,7 @@ impl Lists {
             let Ok(entry) = serde_json::from_value::<Listed>(entry.clone()) else {
                 continue;
             };
-            if entry.row.get("id").and_then(Value::as_str).is_none() {
+            if entry.row.string("id").is_none() {
                 continue;
             }
             listed.entry(root.join(name)).or_insert(entry);

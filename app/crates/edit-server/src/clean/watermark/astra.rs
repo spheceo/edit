@@ -62,31 +62,21 @@ struct Trial {
 // error checks as a direct result. An audio-only view or metadata isn't proof.
 fn viewed_frames(result: &Value) -> bool {
     fn images(response: &Value) -> bool {
-        response.get("isError").and_then(Value::as_bool) != Some(true)
+        response.boolean("isError") != Some(true)
             && response
-                .get("content")
-                .and_then(Value::as_array)
-                .is_some_and(|parts| {
-                    parts
-                        .iter()
-                        .any(|p| p.get("type").and_then(Value::as_str) == Some("image"))
-                })
+                .array("content")
+                .is_some_and(|parts| parts.iter().any(|p| p.string("type") == Some("image")))
     }
     if images(result) {
         return true;
     }
-    let Some([part]) = result
-        .get("content")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-    else {
+    let Some([part]) = result.array("content").map(Vec::as_slice) else {
         return false;
     };
-    result.get("isError").and_then(Value::as_bool) != Some(true)
-        && part.get("type").and_then(Value::as_str) == Some("text")
+    result.boolean("isError") != Some(true)
+        && part.string("type") == Some("text")
         && part
-            .get("text")
-            .and_then(Value::as_str)
+            .string("text")
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
             .is_some_and(|inner| images(&inner))
 }
@@ -143,7 +133,7 @@ impl Trial {
     }
 
     async fn sample(&self, args: &Value, audio: bool) -> Result<Value, String> {
-        let after = match args.get("version").and_then(Value::as_str) {
+        let after = match args.string("version") {
             Some("before") => false,
             Some("after") => true,
             _ => return Err("Choose before or after.".into()),
@@ -157,14 +147,8 @@ impl Trial {
         .to_str()
         .ok_or("Invalid excerpt path")?;
         let (time, flags) = if audio {
-            let t = args
-                .get("start")
-                .and_then(Value::as_f64)
-                .ok_or("Missing start")?;
-            let end = args
-                .get("end")
-                .and_then(Value::as_f64)
-                .ok_or("Missing end")?;
+            let t = args.number("start").ok_or("Missing start")?;
+            let end = args.number("end").ok_or("Missing end")?;
             if t < 0. || end > self.info.duration + 1e-6 || end <= t || end - t > 8. {
                 return Err("Replay up to eight seconds within the excerpt.".into());
             }
@@ -183,10 +167,7 @@ impl Trial {
             ];
             (t, flags)
         } else {
-            let n = args
-                .get("frame")
-                .and_then(Value::as_u64)
-                .ok_or("Missing frame number")?;
+            let n = args.unsigned("frame").ok_or("Missing frame number")?;
             let t = n as f64 / self.info.fps;
             if t >= self.info.duration {
                 return Err("Frame outside this excerpt".into());
@@ -204,7 +185,7 @@ impl Trial {
             ]
             .map(str::to_owned)
             .into();
-            if args.get("detail").and_then(Value::as_bool) == Some(true) {
+            if args.boolean("detail") == Some(true) {
                 let [x, y, r, b] = result.ok_or("Detail is available after repair")?.bbox;
                 let (x, y) = (x.saturating_sub(48), y.saturating_sub(48));
                 let (w, h) = (
@@ -270,7 +251,7 @@ impl media::Tools for Trial {
             // Use the exact same guide contract as an ordinary Edit chat.
             let guides = crate::mcp::registry::declared()
                 .iter()
-                .find(|t| t.get("name").and_then(Value::as_str) == Some("preview_overlays"))
+                .find(|t| t.string("name") == Some("preview_overlays"))
                 .and_then(|t| t.pointer("/inputSchema/properties/guides"));
             vec![
                 json!({"type":"function","name":"overlay_map","description":"Read Edit's detected logo and subtitle bounds in source pixels and approximate spans in excerpt seconds.",
@@ -309,12 +290,8 @@ impl media::Tools for Trial {
                 }
                 "repair_overlays" if self.scan.is_some() => self.overlays(args).await,
                 "repair_watermark" if self.scan.is_none() => {
-                    self.clean(
-                        args.get("corner")
-                            .and_then(Value::as_str)
-                            .ok_or("Identify the corner")?,
-                    )
-                    .await
+                    self.clean(args.string("corner").ok_or("Identify the corner")?)
+                        .await
                 }
                 "inspect_frame" => self.sample(&args, false).await,
                 "listen" => self.sample(&args, true).await,
@@ -341,11 +318,11 @@ impl media::Tools for Trial {
         let Some(item) = params.get("item") else {
             return;
         };
-        let Some(name) = item.get("tool").and_then(Value::as_str) else {
+        let Some(name) = item.string("tool") else {
             return;
         };
-        let ok = item.get("status").and_then(Value::as_str) == Some("completed")
-            && item.get("success").and_then(Value::as_bool) != Some(false)
+        let ok = item.string("status") == Some("completed")
+            && item.boolean("success") != Some(false)
             && item.pointer("/result/isError").and_then(Value::as_bool) != Some(true);
         crate::diag::info(
             "watermark",
@@ -354,7 +331,7 @@ impl media::Tools for Trial {
         let mut audit = self.audit.lock();
         audit.viewed |= ok
             && name == "video_understanding.video_view"
-            && item.get("server").and_then(Value::as_str) == Some("codex_apps")
+            && item.string("server") == Some("codex_apps")
             && item.get("result").is_some_and(viewed_frames);
         let mut call = serde_json::Map::new();
         call.insert("tool".into(), json!(name));
@@ -409,7 +386,7 @@ pub(super) async fn run(
     let turn = async {
         session.send(&ask).await?;
         while let Some(event) = session.next().await {
-            if event.get("type").and_then(Value::as_str) == Some("result") {
+            if event.string("type") == Some("result") {
                 if let Some(error) = codex::result_error(&event) {
                     return Err(error);
                 }

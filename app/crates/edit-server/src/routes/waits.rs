@@ -6,6 +6,7 @@
 //!   POST   /api/watches                 {what, …, notify, until} → the watch + title (this machine's command only)
 //!   DELETE /api/watches/{id}            {removed} (this machine's command only)
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -227,8 +228,7 @@ async fn add(State(app): State<Arc<App>>, request: Request) -> ApiResult<Respons
     let spec = spec_from(&given)?;
     let now = now_ms();
     let until = given
-        .get("until")
-        .and_then(Value::as_f64)
+        .number("until")
         .filter(|until| *until > now as f64)
         .map(|until| until as u64);
     let notify = given.get("notify") == Some(&Value::Bool(true));

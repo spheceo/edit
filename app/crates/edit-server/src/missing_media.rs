@@ -23,6 +23,7 @@
 //!
 //! Script placeholders are filled in place by project_script::refill.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -740,7 +741,7 @@ fn after_retry(app: &App, id: &str) -> Option<Value> {
     let before = app
         .jobs
         .get(&key_of(id))
-        .and_then(|job| job.args.get("tries").and_then(Value::as_u64));
+        .and_then(|job| job.args.unsigned("tries"));
     let now = state(app, id, false)?;
     let project = app
         .store

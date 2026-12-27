@@ -3,6 +3,7 @@
 //! out takes the house's defaults, so "a REC overlay" or "white caption, black box" is a short ask. Then its undo
 //! timeline, its versions and its comments, each a change on the thumbnail made in place.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
@@ -50,19 +51,19 @@ fn color(value: Option<&Value>, fallback: &str, what: &str) -> Result<String, St
 }
 
 fn obj<'a>(value: &'a Value, key: &str) -> Option<&'a Obj> {
-    value.get(key).and_then(Value::as_object)
+    value.object(key)
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
+    value.string(key)
 }
 
 fn float(value: &Value, key: &str) -> Option<f64> {
-    value.get(key).and_then(Value::as_f64)
+    value.number(key)
 }
 
 fn flag(value: &Value, key: &str) -> Option<bool> {
-    value.get(key).and_then(Value::as_bool)
+    value.boolean(key)
 }
 
 fn put(out: &mut Obj, key: &str, value: Value) {
@@ -842,12 +843,7 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
         }
     };
     let mut layers = design.layers.clone();
-    for change in args
-        .get("changes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for change in args.items("changes") {
         let wanted = change.get("id");
         let at = layers
             .iter()
@@ -866,8 +862,7 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
         }
     }
     let removed: Vec<String> = args
-        .get("remove")
-        .and_then(Value::as_array)
+        .array("remove")
         .map(|list| {
             list.iter()
                 .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
@@ -880,12 +875,7 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
         }
     }
     layers.retain(|one| !removed.iter().any(|id| text(one, "id") == Some(id)));
-    for one in args
-        .get("add")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for one in args.items("add") {
         let mut layer = layer_of(one, None, sources)?;
         let id = text(&layer, "id").unwrap_or("").to_owned();
         if layers.iter().any(|other| text(other, "id") == Some(&id)) {
@@ -895,7 +885,7 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
         }
         layers.push(layer);
     }
-    if let Some(order) = args.get("order").and_then(Value::as_array) {
+    if let Some(order) = args.array("order") {
         let order: Vec<&str> = order.iter().filter_map(Value::as_str).collect();
         if order.len() != layers.len()
             || layers

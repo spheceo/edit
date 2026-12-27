@@ -8,6 +8,7 @@
 //! in that file, read only to undo: read whole, 303 MB of these files (61
 //! projects, Dec 25) held 2.7 GB for as long as the server ran.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -179,12 +180,7 @@ impl Changes {
             let Some(undo) = undo.pointer("/lists/clips") else {
                 continue;
             };
-            let listed = |name: &str| {
-                undo.get(name)
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-            };
+            let listed = |name: &str| undo.items(name).iter();
             let mut touched: std::collections::BTreeMap<String, Option<edit_core::Clip>> =
                 std::collections::BTreeMap::new();
             for gone in listed("remove").filter_map(Value::as_str) {
@@ -471,16 +467,10 @@ pub fn undo(store: &Store, id: &str, which: Undo, origin: &str) -> Result<String
 /// A forward patch as a line: what it added, changed and removed.
 fn summary(forward: &Value) -> String {
     let mut parts = Vec::new();
-    if let Some(lists) = forward.get("lists").and_then(Value::as_object) {
+    if let Some(lists) = forward.object("lists") {
         for (name, list) in lists {
-            let put = list
-                .get("put")
-                .and_then(Value::as_array)
-                .map_or(&[][..], Vec::as_slice);
-            let removed = list
-                .get("remove")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+            let put = list.items("put");
+            let removed = list.array("remove").map_or(0, Vec::len);
             let mut bits = Vec::new();
             if !put.is_empty() {
                 bits.push(format!("{} added or changed", put.len()));
@@ -495,10 +485,7 @@ fn summary(forward: &Value) -> String {
                 continue;
             }
             let ids = if !put.is_empty() && put.len() <= 3 {
-                let ids: Vec<&str> = put
-                    .iter()
-                    .filter_map(|item| item.get("id").and_then(Value::as_str))
-                    .collect();
+                let ids: Vec<&str> = put.iter().filter_map(|item| item.string("id")).collect();
                 format!(" ({})", ids.join(", "))
             } else {
                 String::new()
@@ -507,16 +494,13 @@ fn summary(forward: &Value) -> String {
         }
     }
     let mut fields: Vec<String> = forward
-        .get("set")
-        .and_then(Value::as_object)
+        .object("set")
         .map(|set| set.keys().cloned().collect())
         .unwrap_or_default();
     fields.extend(
         forward
-            .get("unset")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("unset")
+            .iter()
             .filter_map(Value::as_str)
             .map(str::to_owned),
     );
@@ -531,8 +515,8 @@ fn summary(forward: &Value) -> String {
 }
 
 fn clip_span(clip: &Value) -> Option<(i64, i64)> {
-    let start = clip.get("start")?.as_i64()?;
-    let duration = clip.get("duration")?.as_i64()?;
+    let start = clip.signed("start")?;
+    let duration = clip.signed("duration")?;
     Some((start, start.saturating_add(duration)))
 }
 
@@ -542,11 +526,9 @@ fn clips_changed(before: &Value, forward: &Value) -> (Vec<String>, Vec<(i64, i64
         return (Vec::new(), Vec::new());
     };
     let was: HashMap<&str, &Value> = before
-        .get("clips")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|clip| Some((clip.get("id")?.as_str()?, clip)))
+        .items("clips")
+        .iter()
+        .filter_map(|clip| Some((clip.string("id")?, clip)))
         .collect();
     let unmoved = |clip: &Value| {
         let mut clip = clip.clone();
@@ -556,13 +538,8 @@ fn clips_changed(before: &Value, forward: &Value) -> (Vec<String>, Vec<(i64, i64
         clip
     };
     let (mut clips, mut spans) = (Vec::new(), Vec::new());
-    for item in list
-        .get("put")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(id) = item.get("id").and_then(Value::as_str) else {
+    for item in list.items("put") {
+        let Some(id) = item.string("id") else {
             continue;
         };
         if was.get(id).is_some_and(|old| unmoved(old) == unmoved(item)) {
@@ -571,13 +548,7 @@ fn clips_changed(before: &Value, forward: &Value) -> (Vec<String>, Vec<(i64, i64
         clips.push(id.to_owned());
         spans.extend(clip_span(item));
     }
-    for removed in list
-        .get("remove")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
+    for removed in list.items("remove").iter().filter_map(Value::as_str) {
         spans.extend(was.get(removed).and_then(|old| clip_span(old)));
     }
     (clips, spans)
@@ -586,10 +557,8 @@ fn clips_changed(before: &Value, forward: &Value) -> (Vec<String>, Vec<(i64, i64
 /// The tracks a forward patch adds.
 fn tracks_added(before: &Value, forward: &Value) -> Vec<String> {
     let was: BTreeSet<&str> = before
-        .get("tracks")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("tracks")
+        .iter()
         .filter_map(|track| track.get("id")?.as_str())
         .collect();
     forward

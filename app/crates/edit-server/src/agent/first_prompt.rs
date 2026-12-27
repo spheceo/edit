@@ -8,9 +8,9 @@
 //! project paused before it started.
 //! Manual requests and tools remain available so the team can teach the channel.
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
-use serde_json::Value;
 
 use crate::local::read_first_prompts as read;
 use crate::{diag, App};
@@ -25,7 +25,7 @@ pub fn waiting_all(app: &App) -> Vec<(String, u64, Option<String>)> {
     let mut out: Vec<(String, u64, Option<String>)> = read(app.store.home())
         .into_iter()
         .map(|(project, given)| {
-            let at = given.get("at").and_then(Value::as_u64).unwrap_or(0);
+            let at = given.unsigned("at").unwrap_or(0);
             let why = held.get(&project).filter(|why| !why.is_empty()).cloned();
             (project, at, why)
         })
@@ -56,7 +56,7 @@ fn importing(app: &App, project: &str) -> bool {
     let script = app
         .project_scripts
         .get(project)
-        .is_some_and(|job| job.get("state").and_then(serde_json::Value::as_str) != Some("done"));
+        .is_some_and(|job| job.string("state") != Some("done"));
     durable
         || script
         || app
@@ -105,12 +105,8 @@ pub async fn send_ready(app: &Arc<App>) {
     let mut order: Vec<(String, String, u64)> = waiting
         .into_iter()
         .filter_map(|(project, given)| {
-            let text = given.get("text")?.as_str()?.to_owned();
-            Some((
-                project,
-                text,
-                given.get("at").and_then(Value::as_u64).unwrap_or(0),
-            ))
+            let text = given.string("text")?.to_owned();
+            Some((project, text, given.unsigned("at").unwrap_or(0)))
         })
         .collect();
     order.sort_by_key(|(_, _, at)| *at);

@@ -13,6 +13,7 @@
 //! minute" (503). Signed out, every route says notes need the cloud (400). Sending notes to the agent and settling
 //! them (`take`, `done`, `left`, `reopen`) are the agent's (Slice 6).
 
+use crate::fields::Fields as _;
 use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
@@ -124,17 +125,14 @@ fn placed(project: Option<&Project>, note: Value) -> Value {
     let Value::Object(mut note) = note else {
         return note;
     };
-    let frame = note.get("frame").and_then(Value::as_f64).unwrap_or(0.0) as i64;
-    let end = note
-        .get("endFrame")
-        .and_then(Value::as_f64)
-        .map(|end| end as i64);
+    let frame = note.number("frame").unwrap_or(0.0) as i64;
+    let end = note.number("endFrame").map(|end| end as i64);
     let now = project.map_or(frame, |project| {
         frame_now(
             project,
             frame,
-            note.get("clipId").and_then(Value::as_str),
-            note.get("sourceMs").and_then(Value::as_f64),
+            note.string("clipId"),
+            note.number("sourceMs"),
         )
     });
     note.insert("now".to_owned(), json!(now));

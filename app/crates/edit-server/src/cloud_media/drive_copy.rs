@@ -7,6 +7,7 @@
 //! were tried again under their Drive names every half hour for a day, with
 //! 30 GB kept on the disk for them.
 use super::{drive_id_ok, get_record, local_path, ready_original, upload_later, Upload};
+use crate::fields::Fields as _;
 use crate::{cloud::valid_key, App};
 use serde_json::{json, Value};
 use std::{
@@ -231,8 +232,8 @@ pub(super) async fn attempt(app: &Arc<App>, upload: &Upload, job: &str) -> Resul
         let answer = app.cloud.relay_json("jobs/status", &request).await;
         clock.tick(began.elapsed(), Duration::ZERO);
         if let Ok(status) = answer {
-            let sent = status.get("bytes").and_then(Value::as_u64);
-            match status.get("status").and_then(Value::as_str) {
+            let sent = status.unsigned("bytes");
+            match status.string("status") {
                 Some("complete") => {
                     if sent.is_some_and(|n| n != 0 && n != upload.size) {
                         return Err("the relay copied a different Drive recording".into());

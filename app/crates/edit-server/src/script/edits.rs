@@ -3,6 +3,7 @@
 //! and starting over. Each is refused with "This script changed. Reload it." when the script moved on since the
 //! revision the page saw.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -21,7 +22,7 @@ fn has_control(text: &str) -> bool {
 }
 
 fn number(value: &Value, field: &str) -> Option<f64> {
-    value.get(field).and_then(Value::as_f64)
+    value.number(field)
 }
 
 /// Timeline items stay in the order given (a hook plays footage from anywhere); refused when one is malformed.
@@ -31,7 +32,7 @@ pub fn check_clips(clips: Vec<Value>, duration_ms: f64) -> ApiResult<Vec<Value>>
     }
     let mut seen = HashSet::new();
     for clip in &clips {
-        let id = clip.get("id").and_then(Value::as_str);
+        let id = clip.string("id");
         let bad_id = id.is_none_or(|id| {
             id.is_empty()
                 || id.encode_utf16().count() > 80
@@ -53,17 +54,14 @@ pub fn check_clips(clips: Vec<Value>, duration_ms: f64) -> ApiResult<Vec<Value>>
         if bad_id || bad_range {
             return Err(bad("A clip has invalid boundaries."));
         }
-        let notes = clip
-            .get("notes")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
+        let notes = clip.items("notes");
         let bad_note = |note: &Value| {
-            let text = note.get("text").and_then(Value::as_str);
-            let id = note.get("id").and_then(Value::as_str);
+            let text = note.string("text");
+            let id = note.string("id");
             let anchor_bad = note.get("anchor").is_some_and(|anchor| {
                 let start = number(anchor, "start").unwrap_or(f64::NAN);
                 let end = number(anchor, "end").unwrap_or(f64::NAN);
-                let quote = anchor.get("quote").and_then(Value::as_str).unwrap_or("");
+                let quote = anchor.text("quote");
                 start >= end
                     || end > 200_000.0
                     || start.is_nan()
@@ -120,11 +118,7 @@ pub fn settle(clips: &[Value], proposals: &[Value]) -> Vec<Value> {
 }
 
 fn proposals(script: &Value) -> Vec<Value> {
-    script
-        .get("proposals")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+    script.items("proposals").to_vec()
 }
 
 fn fields(script: &mut Value) -> &mut Map<String, Value> {
@@ -137,7 +131,7 @@ fn revision_of(script: &Value) -> f64 {
 
 /// Moves a script's revision on and stamps the change.
 pub fn bump(script: &mut Value) {
-    let revision = script.get("revision").and_then(Value::as_i64).unwrap_or(0) + 1;
+    let revision = script.signed("revision").unwrap_or(0) + 1;
     let fields = fields(script);
     fields.insert("revision".to_owned(), json!(revision));
     fields.insert("updatedAt".to_owned(), json!(now_ms()));
@@ -219,11 +213,7 @@ pub fn correct_word(
             if given.chars().count() > 200 {
                 return Err(bad("Keep the word under 200 characters."));
             }
-            let mut corrections = script
-                .get("corrections")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let mut corrections = script.object("corrections").cloned().unwrap_or_default();
             if given.is_empty() || given == found {
                 corrections.remove(word);
             } else {
@@ -299,22 +289,17 @@ pub fn restore_version(
     let at = versions::list(&dir)
         .iter()
         .find(|item| text(item, "id") == version)
-        .and_then(|item| item.get("at").and_then(Value::as_u64))
+        .and_then(|item| item.unsigned("at"))
         .unwrap_or(0);
     let before = script.clone();
-    let clips = snapshot
-        .get("clips")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let clips = snapshot.items("clips").to_vec();
     let clips = check_clips(clips, duration(&script))?;
     let words: HashSet<String> = store::words(&script)
         .iter()
         .map(|word| text(word, "id").to_owned())
         .collect();
     let corrections: Map<String, Value> = snapshot
-        .get("corrections")
-        .and_then(Value::as_object)
+        .object("corrections")
         .map(|all| {
             all.iter()
                 .filter(|(word, _)| words.contains(*word))
@@ -387,16 +372,8 @@ pub fn resolve_proposals(
                     let cue = fields(cue);
                     cue.insert("narration".to_owned(), after);
                     // Its notes for the editor, on the words it brings, come with it.
-                    if let Some(notes) = proposal
-                        .get("notes")
-                        .and_then(Value::as_array)
-                        .filter(|notes| !notes.is_empty())
-                    {
-                        let mut all = cue
-                            .get("notes")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
+                    if let Some(notes) = proposal.array("notes").filter(|notes| !notes.is_empty()) {
+                        let mut all = cue.items("notes").to_vec();
                         all.extend(notes.iter().cloned());
                         cue.insert("notes".to_owned(), Value::Array(all));
                     }

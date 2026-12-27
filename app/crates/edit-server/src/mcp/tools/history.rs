@@ -2,7 +2,7 @@
 //! as the reader sees it, and `undo_changes`, chosen changes (or everything after a revision) taken back as one new
 //! change, through S1's change log (`crate::changes`). Versions kept aside (`kept`) aren't kept by this server yet.
 
-use serde_json::Value;
+use crate::fields::Fields as _;
 
 use crate::changes::{self, Change, Undo};
 use crate::mcp::registry::{int_of, text, Answer, Caller, ToolCall};
@@ -69,7 +69,7 @@ pub async fn edit_history(call: ToolCall) -> Answer {
 }
 
 pub async fn undo_changes(call: ToolCall) -> Answer {
-    let revs: Option<Vec<u64>> = call.args.get("revs").and_then(Value::as_array).map(|revs| {
+    let revs: Option<Vec<u64>> = call.args.array("revs").map(|revs| {
         revs.iter()
             .filter_map(int_of)
             .filter_map(|rev| u64::try_from(rev).ok())

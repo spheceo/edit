@@ -1,6 +1,7 @@
 //! Reuse a previous archive only when its identity matches the engine manifest.
 //! Never write to a missing user path or alter the manifest to arrange reuse.
 use super::{App, ExportRecord};
+use crate::fields::Fields as _;
 use edit_engine::chunks::Manifest;
 use std::{
     path::{Path, PathBuf},
@@ -37,10 +38,9 @@ fn matches(record: &ExportRecord, id: &str, prior: &Manifest) -> Option<String> 
         .or_else(|| {
             let stamp = record.rest.get("localExportIdentity")?;
             stamp
-                .get("mtime")?
-                .as_u64()?
+                .unsigned("mtime")?
                 .checked_mul(1_000_000_000)?
-                .checked_add(stamp.get("mtimeNs")?.as_u64()?)
+                .checked_add(stamp.unsigned("mtimeNs")?)
         })?;
     (stamp == prior.modified_ns).then(|| key.to_owned())
 }

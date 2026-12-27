@@ -29,6 +29,7 @@
 //! Every function here reads or writes files (or the Keychain): callers run
 //! them on a blocking thread.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
@@ -266,7 +267,7 @@ pub fn remove_if(home: &Path, expected: &str) -> Result<bool, String> {
         Some(store) => {
             let mut values = read_file_store(&store);
             let key = account(home);
-            if values.get(&key).and_then(Value::as_str) != Some(expected) {
+            if values.string(&key) != Some(expected) {
                 return Ok(false);
             }
             values.remove(&key);

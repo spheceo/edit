@@ -1,6 +1,7 @@
 //! A team document holds a conversation and the lease on its current turn.
 //! The document supplies its picture type, access rule, history limit and
 //! notification title. Recheck access on every optimistic cloud retry.
+use crate::fields::Fields as _;
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -138,11 +139,7 @@ pub trait Conversation: Doc {
 type Notice<T> = Arc<Mutex<Option<<T as Conversation>::Name>>>;
 
 pub(crate) fn text_of(value: &Value, field: &str) -> String {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned()
+    value.text(field).to_owned()
 }
 
 impl<S: Spec> TeamDocs<S>
@@ -270,13 +267,7 @@ where
         if crate::files::now_ms().saturating_sub(job.updated_ms) > TURN_RESUME_MS {
             return Ok(None);
         }
-        let field = |key: &str| {
-            job.args
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        };
+        let field = |key: &str| job.args.text(key).to_owned();
         let holder = field("holder");
         let by = field("by");
         let started_at = job.args.get("startedAt").and_then(number).unwrap_or(0);
@@ -437,8 +428,7 @@ where
                         *named.lock() = Some(doc.name_for_notice());
                     }
                     let tools = ending
-                        .get("tools")
-                        .and_then(Value::as_array)
+                        .array("tools")
                         .filter(|tools| !tools.is_empty())
                         .cloned();
                     *doc.run() = Some(Run {
@@ -449,14 +439,13 @@ where
                         started_at,
                         ended_at: Some(ended_at),
                         error: ending
-                            .get("error")
-                            .and_then(Value::as_str)
+                            .string("error")
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned),
                         tools: tools.clone(),
                         ..Run::default()
                     });
-                    if ending.get("interrupted").and_then(Value::as_bool) != Some(true) {
+                    if ending.boolean("interrupted") != Some(true) {
                         doc.append(Turn {
                             role: "claude".to_owned(),
                             text: text_of(&ending, "text"),

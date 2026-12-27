@@ -13,6 +13,7 @@
 //! - A long case's transcript is taken whole: past ~120k tokens the window Claude Code compacts at grows with it.
 //! - Each model attempt logs its script, stage, queue and run times, calls, cache usage and API price.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -123,7 +124,7 @@ impl Overthought {
                 false
             }
             "user" => {
-                let synthetic = message.get("isSynthetic").and_then(Value::as_bool) == Some(true);
+                let synthetic = message.boolean("isSynthetic") == Some(true);
                 let limit = message
                     .pointer("/message/content")
                     .and_then(Value::as_array)
@@ -334,7 +335,7 @@ impl Calls {
             for block in blocks.iter().filter(|block| {
                 matches!(store::text(block, "type"), "tool_use" | "server_tool_use")
             }) {
-                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                if let Some(id) = block.string("id") {
                     self.tools.insert(id.to_owned());
                 }
             }
@@ -471,13 +472,9 @@ async fn ask_now(
         );
     })?;
     let result = ran.result.unwrap_or(Value::Null);
-    let reported = result.get("total_cost_usd").and_then(Value::as_f64);
+    let reported = result.number("total_cost_usd");
     let total = reported.unwrap_or(0.0);
-    let session = result
-        .get("session_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or(ran.session);
+    let session = result.owned_string("session_id").or(ran.session);
     let cost = {
         let failed = if ran.error.is_some() { " (failed)" } else { "" };
         let (home, label, took, session) = (

@@ -15,6 +15,7 @@
 //! turn waited on is that message's own, queued behind another or not.
 //! `connect` links waits to the same live state as the project, script and review routes.
 
+use crate::fields::Fields as _;
 mod live;
 
 use std::collections::{HashMap, HashSet};
@@ -454,9 +455,9 @@ pub fn turn_now(app: &App, project: &str, since: Option<u64>, send: Option<&str>
     if view.running {
         let status = crate::agent::slots::turn_status(app, project);
         let line = crate::agent::slots::working_line(
-            status.get("since").and_then(Value::as_u64),
-            status.get("last").and_then(Value::as_str),
-            status.get("waiting").and_then(Value::as_bool) == Some(true),
+            status.unsigned("since"),
+            status.string("last"),
+            status.boolean("waiting") == Some(true),
             now_ms(),
         );
         return Outcome::pending(format!("the agent is {line}"));
@@ -583,8 +584,7 @@ fn progress_of(job: &Job) -> (Option<f64>, Option<jobs::ChunkProgress>) {
     let now = jobs::chunk_progress(job, now_ms());
     let share = job
         .args
-        .get("percent")
-        .and_then(Value::as_f64)
+        .number("percent")
         .map(|percent| percent / 100.0)
         .or_else(|| now.as_ref().map(|now| now.fraction));
     (share, now)
@@ -1273,7 +1273,7 @@ fn check_clean(app: &App, spec: &Spec, project: &str) -> Outcome {
 /// A removal whose row ended well, by what it left: the footage cleaned and what was skipped, the ones still queued
 /// behind it, or one that never began and why. A bare "done" read as cleaned when nothing was (#240).
 fn removal_said(job: &Job) -> Outcome {
-    let list = |name: &str| job.args.get(name).and_then(Value::as_array);
+    let list = |name: &str| job.args.array(name);
     let data = json!({ "job": job.key });
     let queued = list("queue").map_or(0, Vec::len);
     if queued > 0 {
@@ -1289,7 +1289,7 @@ fn removal_said(job: &Job) -> Outcome {
     if let Some(crossed) = last.filter(|one| own.is_some() && one.get("ticket") != own) {
         let ran =
             list("ended").is_some_and(|ended| ended.iter().any(|one| one.get("ticket") == own));
-        if let (true, Some(why)) = (ran, crossed.get("error").and_then(Value::as_str)) {
+        if let (true, Some(why)) = (ran, crossed.string("error")) {
             return Outcome::failed(format!(
                 "the last removal asked for never started, nothing was changed: {why}"
             ))
@@ -1299,7 +1299,7 @@ fn removal_said(job: &Job) -> Outcome {
     let said = match list("items") {
         None => "the removal is done".to_owned(),
         Some(items) => {
-            let of = |one: &Value, name: &str| one.get(name).cloned().unwrap_or(Value::Null);
+            let of = |one: &Value, name: &str| one.value_or_null(name);
             let (cleaned, as_is): (Vec<&Value>, Vec<&Value>) = items
                 .iter()
                 .partition(|one| of(one, "cleanedMediaId") != of(one, "originalMediaId"));
@@ -1478,14 +1478,13 @@ fn number(value: Option<&Value>) -> Option<f64> {
 
 /// A wait's spec from a request's query or body; `Err` says what it needs.
 pub fn spec_of(given: &Map<String, Value>) -> Result<Spec, String> {
-    let what = given.get("what").and_then(Value::as_str).unwrap_or("");
+    let what = given.text("what");
     if !WHATS.contains(&what) {
         return Err(format!("wait for one of: {}", WHATS.join(", ")));
     }
     let text = |name: &str| {
         given
-            .get(name)
-            .and_then(Value::as_str)
+            .string(name)
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
@@ -1513,10 +1512,7 @@ pub fn spec_of(given: &Map<String, Value>) -> Result<Spec, String> {
         Some(value) => number(Some(value)).filter(|idle| idle.is_finite() && *idle >= 0.0),
     };
     let open = matches!(given.get("open"), Some(Value::Bool(true)))
-        || matches!(
-            given.get("open").and_then(Value::as_str),
-            Some("1" | "true")
-        );
+        || matches!(given.string("open"), Some("1" | "true"));
     Ok(Spec {
         what: what.to_owned(),
         project,

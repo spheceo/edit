@@ -9,6 +9,7 @@
 //! `AT_ONCE` at a time across every caller, and the same one asked twice at once is asked once. Without an answer the
 //! words stay as they were: subtitles never fail for it. Each wait ends with the question's own timeout.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -171,14 +172,14 @@ fn meeting(
 }
 
 fn read_cuts(value: &Value) -> Vec<Cut> {
-    let cuts = value.get("cuts").and_then(Value::as_array);
+    let cuts = value.array("cuts");
     cuts.into_iter()
         .flatten()
         .filter_map(|cut| {
             Some(Cut {
-                line: usize::try_from(cut.get("line")?.as_u64()?).ok()?,
-                first: cut.get("first")?.as_str()?.to_owned(),
-                second: cut.get("second")?.as_str()?.to_owned(),
+                line: usize::try_from(cut.unsigned("line")?).ok()?,
+                first: cut.string("first")?.to_owned(),
+                second: cut.string("second")?.to_owned(),
             })
         })
         .collect()

@@ -12,6 +12,7 @@
 //! the whole encode.
 //! Dec 18: The Rust port still called ffprobe to inspect cloud masters after
 //! Edit stopped shipping it. Read the same fields with the engine probe.
+use crate::fields::Fields as _;
 pub(super) mod checkpoints;
 
 use crate::import::{Preparation, Progress};
@@ -152,16 +153,8 @@ struct Audio {
 }
 fn inspect(path: &Path) -> Result<Info, String> {
     let info = edit_engine::probe::info(path)?.to_json(&path.to_string_lossy());
-    let streams = info
-        .get("streams")
-        .and_then(Value::as_array)
-        .ok_or("no streams")?;
-    let kind = |stream: &Value| {
-        stream
-            .get("codec_type")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
+    let streams = info.array("streams").ok_or("no streams")?;
+    let kind = |stream: &Value| stream.owned_string("codec_type");
     let video = streams
         .iter()
         .find(|s| {
@@ -171,12 +164,7 @@ fn inspect(path: &Path) -> Result<Info, String> {
                     != Some(1)
         })
         .ok_or("no picture")?;
-    let ratio = |name| {
-        video
-            .get(name)
-            .and_then(Value::as_str)
-            .and_then(Rate::parse)
-    };
+    let ratio = |name| video.string(name).and_then(Rate::parse);
     let rate = ratio("r_frame_rate").ok_or("missing frame rate")?;
     let length = number(video, "duration")
         .or_else(|| number(info.get("format")?, "duration"))
@@ -186,10 +174,8 @@ fn inspect(path: &Path) -> Result<Info, String> {
     let width = (number(video, "width").ok_or("missing width")? * pixel).round() as u32;
     let height = number(video, "height").ok_or("missing height")? as u32;
     let turn = video
-        .get("side_data_list")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("side_data_list")
+        .iter()
         .find_map(|side| number(side, "rotation"))
         .or_else(|| number(video.get("tags")?, "rotate"))
         .unwrap_or(0.);
@@ -202,16 +188,16 @@ fn inspect(path: &Path) -> Result<Info, String> {
         .iter()
         .find(|s| kind(s).as_deref() == Some("audio"))
         .map(|a| Audio {
-            aac: a.get("codec_name").and_then(Value::as_str) == Some("aac"),
+            aac: a.string("codec_name") == Some("aac"),
             seconds: number(a, "duration").unwrap_or(length),
             offset: number(a, "start_time").unwrap_or(0.)
                 - number(video, "start_time").unwrap_or(0.),
             hz: number(a, "sample_rate").unwrap_or(48000.),
         });
     Ok(Info {
-        hevc: video.get("codec_name").and_then(Value::as_str) == Some("hevc"),
-        h264: video.get("codec_name").and_then(Value::as_str) == Some("h264"),
-        plain: video.get("pix_fmt").and_then(Value::as_str) == Some("yuv420p"),
+        hevc: video.string("codec_name") == Some("hevc"),
+        h264: video.string("codec_name") == Some("h264"),
+        plain: video.string("pix_fmt") == Some("yuv420p"),
         shown,
         upright: turn == 0. && (pixel - 1.).abs() < 1e-9,
         rate,

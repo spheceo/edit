@@ -16,6 +16,7 @@
 //! turn runs with no shell and no `view_image` (`without_shell`): effects are still written with `apply_patch`, read
 //! back with `effect_settings` and seen with `look_at_effect`. A turn that can have neither doesn't start.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -149,11 +150,9 @@ pub(super) fn without_shell(config: &Value) -> Value {
 /// doesn't know would be ignored.
 pub(super) fn can_go_without(list: &Value) -> bool {
     let known: Vec<&str> = list
-        .get("data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|one| one.get("name").and_then(Value::as_str))
+        .items("data")
+        .iter()
+        .filter_map(|one| one.string("name"))
         .collect();
     READERS.iter().all(|name| known.contains(name))
 }

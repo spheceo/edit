@@ -40,6 +40,7 @@
 //! Keep the cache filename for cloud transfer. Refit both old OCR boxes and
 //! partial caption outlines while inheriting the user's cleanup settings.
 
+use crate::fields::Fields as _;
 pub(crate) mod prepare;
 mod reuse;
 mod room;
@@ -161,10 +162,7 @@ fn obj(value: Value) -> Map<String, Value> {
 }
 
 fn arr<'a>(map: &'a Map<String, Value>, key: &str) -> &'a [Value] {
-    map.get(key)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+    map.items(key)
 }
 
 fn strings(map: &Map<String, Value>, key: &str) -> Vec<String> {
@@ -175,15 +173,15 @@ fn strings(map: &Map<String, Value>, key: &str) -> Vec<String> {
 }
 
 fn arg_str(args: &Args, key: &str) -> Option<String> {
-    args.get(key).and_then(Value::as_str).map(str::to_owned)
+    args.owned_string(key)
 }
 
 fn arg_f64(args: &Args, key: &str) -> Option<f64> {
-    args.get(key).and_then(Value::as_f64)
+    args.number(key)
 }
 
 fn arg_true(args: &Args, key: &str) -> bool {
-    args.get(key).and_then(Value::as_bool) == Some(true)
+    args.boolean(key) == Some(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -290,21 +288,11 @@ fn range_overrides(options: &Options) -> Vec<RangeOverride> {
         .iter()
         .filter_map(|range| {
             Some(RangeOverride {
-                start: range.get("start")?.as_f64()?,
+                start: range.number("start")?,
                 // `end` (infinity) is written as null.
-                end: range
-                    .get("end")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(f64::INFINITY),
-                selector: range
-                    .get("selector")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                method: range
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("auto")
-                    .to_owned(),
+                end: range.number("end").unwrap_or(f64::INFINITY),
+                selector: range.owned_string("selector"),
+                method: range.string("method").unwrap_or("auto").to_owned(),
             })
         })
         .collect()
@@ -323,14 +311,13 @@ fn regions(options: &Options) -> Vec<(Region, Value)> {
         .iter()
         .map(|one| {
             let region = Region {
-                id: one.get("id").and_then(Value::as_str).map(str::to_owned),
+                id: one.owned_string("id"),
                 bbox: one
-                    .get("bbox")
-                    .and_then(Value::as_array)
+                    .array("bbox")
                     .map(|values| values.iter().filter_map(Value::as_f64).collect())
                     .unwrap_or_default(),
-                start: one.get("start").and_then(Value::as_f64),
-                end: one.get("end").and_then(Value::as_f64),
+                start: one.number("start"),
+                end: one.number("end"),
             };
             (region, one.clone())
         })
@@ -492,12 +479,8 @@ pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
                 "custom_regions".to_owned(),
                 joined(arr(prev, "custom_regions"), arr(next, "add")),
             );
-            let mut smooth = prev
-                .get("smooth")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            if let Some(more) = next.get("smooth").and_then(Value::as_object) {
+            let mut smooth = prev.object("smooth").cloned().unwrap_or_default();
+            if let Some(more) = next.object("smooth") {
                 smooth.extend(more.clone());
             }
             out.insert("smooth".to_owned(), Value::Object(smooth));
@@ -2308,11 +2291,7 @@ pub fn frame_reappears(
 
 /// `options`' method for `one` at `t`, enough for the post-clean check.
 fn clean_method_at(options: &Options, one: &Det, t: f64) -> String {
-    let mut method = options
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("auto")
-        .to_owned();
+    let mut method = options.string("method").unwrap_or("auto").to_owned();
     for (selector, given) in overrides(options) {
         if detection_matches(one, &selector) {
             method = given;
@@ -2332,7 +2311,7 @@ fn clean_method_at(options: &Options, one: &Det, t: f64) -> String {
 
 /// The detections `options` still removes somewhere.
 fn removed_detections<'a>(options: &Options, detections: &'a [Det]) -> Vec<&'a Det> {
-    if options.get("method").and_then(Value::as_str) == Some("keep") {
+    if options.string("method") == Some("keep") {
         return Vec::new();
     }
     let only = strings(options, "only");
@@ -3055,7 +3034,7 @@ impl Run<'_> {
         self.app
             .jobs
             .get(&self.key)
-            .filter(|job| job.args.get("run").and_then(Value::as_str) == Some(self.id.as_str()))
+            .filter(|job| job.args.string("run") == Some(self.id.as_str()))
     }
 
     fn mine(&self) -> bool {
@@ -3099,11 +3078,7 @@ impl Run<'_> {
 }
 
 fn options_of(plan: &Map<String, Value>, id: &str) -> Options {
-    let mut options = plan
-        .get(id)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let mut options = plan.object(id).cloned().unwrap_or_default();
     normalize_methods(&mut options);
     options
 }
@@ -3139,10 +3114,10 @@ fn forget_unmatched(settings: &mut Options, asked: &Options, unmatched: &[usize]
 }
 
 fn guide_name(guide: &Value) -> String {
-    let time = |key: &str| guide.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    let time = |key: &str| guide.number(key).unwrap_or(0.0);
     format!(
         "the {} guide at {}–{} s",
-        guide.get("kind").and_then(Value::as_str).unwrap_or("mark"),
+        guide.string("kind").unwrap_or("mark"),
         to_fixed(time("start"), 2),
         to_fixed(time("end"), 2),
     )
@@ -3247,8 +3222,8 @@ fn unsure_notes(
     let guides = arr(asked, "guides");
     let guided = |one: &engine::Unsure| {
         guides.iter().any(|guide| {
-            let at = |key: &str| guide.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-            let bounds = guide.get("bounds").and_then(Value::as_array);
+            let at = |key: &str| guide.number(key).unwrap_or(0.0);
+            let bounds = guide.array("bounds");
             let [l, t, r, b] = place(one.bbox);
             at("start") < one.end
                 && at("end") > one.start
@@ -3429,9 +3404,10 @@ pub fn clean_project_media(
         }
         let app = weak.upgrade()?;
         // The project's clean queue is the person's too: stopping the clean stops what waited behind it.
-        let mine = app.jobs.get(&asked_key).is_some_and(|job| {
-            job.args.get("run").and_then(Value::as_str) == Some(asked_run.as_str())
-        });
+        let mine = app
+            .jobs
+            .get(&asked_key)
+            .is_some_and(|job| job.args.string("run") == Some(asked_run.as_str()));
         if mine {
             app.jobs.patch(&asked_key, obj(json!({"queue": []})));
         }
@@ -3972,11 +3948,11 @@ fn ended_of(job: Option<&Job>) -> Vec<Value> {
     let Some(job) = job else {
         return Vec::new();
     };
-    if let Some(ended) = job.args.get("ended").and_then(Value::as_array) {
+    if let Some(ended) = job.args.array("ended") {
         return ended.clone();
     }
     match job.args.get("previous") {
-        Some(previous) if previous.get("ticket").and_then(Value::as_str).is_some() => {
+        Some(previous) if previous.string("ticket").is_some() => {
             vec![previous.clone()]
         }
         _ => Vec::new(),
@@ -3989,11 +3965,7 @@ fn ended_list(records: Vec<Value>) -> Vec<Value> {
     let unique: Vec<Value> = records
         .into_iter()
         .filter(|one| {
-            let ticket = one
-                .get("ticket")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let ticket = one.text("ticket").to_owned();
             seen.insert(ticket)
         })
         .collect();
@@ -4033,12 +4005,10 @@ pub fn drain_clean_queue(app: &Arc<App>, project_id: &str) {
     };
     let rest: Vec<Value> = queue.get(1..).unwrap_or(&[]).to_vec();
     // How each run that ended here went, newest last, so every `--wait` still reading finds its own.
-    let own: Vec<Value> = match job.as_ref().and_then(|job| {
-        job.args
-            .get("ticket")
-            .and_then(Value::as_str)
-            .map(|ticket| (job, ticket))
-    }) {
+    let own: Vec<Value> = match job
+        .as_ref()
+        .and_then(|job| job.args.string("ticket").map(|ticket| (job, ticket)))
+    {
         Some((job, ticket)) => {
             let mut one = obj(json!({"ticket": ticket}));
             if let Some(items) = job.args.get("items").filter(|items| items.is_array()) {
@@ -4059,24 +4029,15 @@ pub fn drain_clean_queue(app: &Arc<App>, project_id: &str) {
         None => Vec::new(),
     };
     let older = job.as_ref().is_some_and(|job| {
-        !job.args.contains_key("ended")
-            && job.args.get("skipped").and_then(Value::as_bool) == Some(true)
+        !job.args.contains_key("ended") && job.args.boolean("skipped") == Some(true)
     });
     let previous = if older {
         ended_list(own.into_iter().chain(ended_of(job.as_ref())).collect())
     } else {
         ended_list(ended_of(job.as_ref()).into_iter().chain(own).collect())
     };
-    let ticket = next
-        .get("ticket")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let request = next
-        .get("request")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let ticket = next.text("ticket").to_owned();
+    let request = next.object("request").cloned().unwrap_or_default();
     let app = Arc::clone(app);
     let project = project_id.to_owned();
     spawn_begun(project_id, move |begun| {
@@ -4109,7 +4070,7 @@ pub fn drain_clean_queue(app: &Arc<App>, project_id: &str) {
         let Some(row) = app.jobs.get(&key) else {
             return;
         };
-        if row.live() || row.args.get("run").and_then(Value::as_str) == Some(ticket.as_str()) {
+        if row.live() || row.args.string("run") == Some(ticket.as_str()) {
             return;
         }
         let crossed = match &result {
@@ -4181,12 +4142,8 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
         .store
         .get(&job.project)
         .ok_or_else(|| Resume::Gone("the project is gone".to_owned()))?;
-    let ticket = job
-        .args
-        .get("ticket")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let request = job.args.get("request").and_then(Value::as_object).cloned();
+    let ticket = job.args.owned_string("ticket");
+    let request = job.args.object("request").cloned();
     let (Some(ticket), Some(request)) = (ticket, request) else {
         return Err(Resume::Gone("its caller (`/clean/remove`'s request, or an Edit before Dec 5) ended with the restart; asked again, it reuses every chunk it made".to_owned()));
     };
@@ -4198,12 +4155,7 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
         ));
     }
     let carried = Carried {
-        plan: job
-            .args
-            .get("plan")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default(),
+        plan: job.args.object("plan").cloned().unwrap_or_default(),
         items: arr(&job.args, "items")
             .iter()
             .filter_map(|one| Item::deserialize(one).ok())
@@ -4211,8 +4163,7 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
         done: strings(&job.args, "done"),
         passes: job
             .args
-            .get("passes")
-            .and_then(Value::as_object)
+            .object("passes")
             .map(|all| {
                 all.iter()
                     .filter_map(|(id, count)| Some((id.clone(), count.as_u64()?)))
@@ -4241,9 +4192,7 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
             // Ended before its run took the row over: never left running under its ticket. One out of room again waits.
             let row = app.jobs.get(&key);
             if row.is_some_and(|row| {
-                row.live()
-                    && !row.asleep()
-                    && row.args.get("ticket").and_then(Value::as_str) == Some(ticket.as_str())
+                row.live() && !row.asleep() && row.args.string("ticket") == Some(ticket.as_str())
             }) {
                 app.jobs.settle(&key, State::Failed, Some(&error), None);
                 drain_clean_queue(&app, &project);

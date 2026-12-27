@@ -22,6 +22,7 @@
 //!
 //! Review fixes and their automatic follow-ups use tighter tool, call and spending limits (review_guard).
 
+use crate::fields::Fields as _;
 pub mod chat;
 pub mod context;
 pub mod disk;
@@ -199,25 +200,13 @@ struct Pending {
 impl Pending {
     fn read(value: &Value) -> Option<Self> {
         Some(Self {
-            text: value.get("text")?.as_str()?.to_owned(),
-            user: value.get("user")?.as_str()?.to_owned(),
-            model: value
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            effort: value
-                .get("effort")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            continued: value
-                .get("continued")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            retried: value
-                .get("retried")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            until: value.get("until").and_then(Value::as_u64),
+            text: value.string("text")?.to_owned(),
+            user: value.string("user")?.to_owned(),
+            model: value.owned_string("model"),
+            effort: value.owned_string("effort"),
+            continued: value.boolean("continued").unwrap_or(false),
+            retried: value.boolean("retried").unwrap_or(false),
+            until: value.unsigned("until"),
         })
     }
 }
@@ -392,10 +381,9 @@ impl Agents {
             }
         }
         if let Some(value) = read_json(&dir.join("claude-models.json")) {
-            if let (Some(fetched_ms), Some(models)) = (
-                value.get("fetched_ms").and_then(Value::as_u64),
-                value.get("models").and_then(Value::as_array),
-            ) {
+            if let (Some(fetched_ms), Some(models)) =
+                (value.unsigned("fetched_ms"), value.array("models"))
+            {
                 state.catalog = Some(Catalog {
                     fetched_ms,
                     models: models.clone(),
@@ -1050,7 +1038,7 @@ async fn optional_provider_status(app: &Arc<App>, provider: &'static str) -> Val
     let ready_for = app.agent.timing().ready_for;
     if let Some((at, cached)) = app.agent.provider_status.lock().get(provider).cloned() {
         let age = at.elapsed();
-        let fresh = if cached.get("ready").and_then(Value::as_bool) == Some(true) {
+        let fresh = if cached.boolean("ready") == Some(true) {
             age < ready_for
         } else {
             age < Duration::from_secs(10)
@@ -1088,10 +1076,7 @@ async fn optional_provider_status(app: &Arc<App>, provider: &'static str) -> Val
 /// Claude Code's own readiness: `{provider, ready, state, error?, support?}`.
 async fn claude_status(app: &Arc<App>) -> Value {
     let support = app.agent.support.status();
-    let phase = support
-        .get("phase")
-        .and_then(Value::as_str)
-        .unwrap_or("idle");
+    let phase = support.string("phase").unwrap_or("idle");
     if ["updating", "checking", "signing_in", "needs_login", "error"].contains(&phase) {
         return json!({ "provider": "claude", "ready": false, "state": phase, "error": support.get("error"), "support": support });
     }
@@ -1105,13 +1090,13 @@ async fn claude_status(app: &Arc<App>) -> Value {
     let status = tokio::task::spawn_blocking(move || claude::check(found))
         .await
         .unwrap_or_else(|_| json!({ "provider": "claude", "ready": false, "state": "missing" }));
-    if status.get("ready").and_then(Value::as_bool) == Some(true) {
+    if status.boolean("ready") == Some(true) {
         app.agent.state.lock().ready = Some((Instant::now(), status.clone()));
-    } else if status.get("state").and_then(Value::as_str) == Some("logged_out") {
+    } else if status.string("state") == Some("logged_out") {
         // Signed out since setup last passed: setup says so, so the panel offers Sign in.
         app.agent.support.authentication_failed(app);
         let setup = app.agent.support.status();
-        if setup.get("phase").and_then(Value::as_str) == Some("needs_login") {
+        if setup.string("phase") == Some("needs_login") {
             return json!({ "provider": "claude", "ready": false, "state": "needs_login", "error": setup.get("error"), "support": setup });
         }
     }
@@ -1189,10 +1174,10 @@ pub async fn models(app: &Arc<App>, refresh: bool) -> Result<Value, String> {
         optional_provider_status(app, "opencode"),
         optional_provider_status(app, "codex"),
     );
-    if opencode.get("ready").and_then(Value::as_bool) == Some(true) {
+    if opencode.boolean("ready") == Some(true) {
         rows.extend(models::opencode_rows());
     }
-    if codex.get("ready").and_then(Value::as_bool) == Some(true) {
+    if codex.boolean("ready") == Some(true) {
         rows.extend(models::codex_rows());
     }
     Ok(json!({
@@ -2208,7 +2193,7 @@ async fn read_turn(
     let mut result: Option<Value> = None;
     let mut tools_missing = false;
     while let Some(message) = session.next().await {
-        if message.get("type").and_then(Value::as_str) == Some("result") {
+        if message.string("type") == Some("result") {
             result = Some(message.clone());
         }
         if retry_tools
@@ -2327,22 +2312,14 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
             if error.is_none() {
                 app.agent.support.turn_worked(&app);
             }
-            let spent = match result.get("total_cost_usd").and_then(Value::as_f64) {
+            let spent = match result.number("total_cost_usd") {
                 Some(total) => {
                     let model = result
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
+                        .owned_string("model")
                         .unwrap_or_else(|| app.agent.turn_model(key));
                     let label = format!("edit chat {model}");
-                    let ms = result
-                        .get("duration_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let session_id = result
-                        .get("session_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    let ms = result.unsigned("duration_ms").unwrap_or(0);
+                    let session_id = result.owned_string("session_id");
                     let home = app.store.home().to_path_buf();
                     tokio::task::spawn_blocking(move || {
                         plan::record(&home, &label, total, now_ms(), ms, session_id.as_deref())
@@ -2774,8 +2751,7 @@ async fn follow_translated(app: Arc<App>, mut run: TranslatedTurn, session: Runn
             error = claude::result_error(result);
             // Codex reports zero when it doesn't supply a price.
             let spent = result
-                .get("total_cost_usd")
-                .and_then(Value::as_f64)
+                .number("total_cost_usd")
                 .filter(|v| !codex || *v > 0.0);
             {
                 let mut state = app.agent.state.lock();
@@ -3842,8 +3818,7 @@ pub fn shutdown(app: &Arc<App>, said: Option<&str>) {
 /// The chat a turn job was running in.
 fn chat_of_job(job: &Job) -> String {
     job.args
-        .get("chat")
-        .and_then(Value::as_str)
+        .string("chat")
         .map_or_else(|| job.project.clone(), str::to_owned)
 }
 
@@ -4017,17 +3992,14 @@ pub async fn ask(
     let mut images = Vec::new();
     for item in input {
         match (
-            item.get("type").and_then(Value::as_str),
-            item.get("text").and_then(Value::as_str),
-            item.get("data").and_then(Value::as_str),
+            item.string("type"),
+            item.string("text"),
+            item.string("data"),
         ) {
             (Some("text"), Some(text), _) => texts.push(text.to_owned()),
             (Some("image"), _, Some(data)) => images.push((
                 data.to_owned(),
-                item.get("mime")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image/jpeg")
-                    .to_owned(),
+                item.string("mime").unwrap_or("image/jpeg").to_owned(),
             )),
             _ => {
                 return Err(format!(

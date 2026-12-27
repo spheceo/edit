@@ -11,6 +11,7 @@
 //! Footage cleared from the cloud is brought back once (archive.rs) and the export tried again. A failed part fails
 //! the language so an export or a share can't present the English fallback as a finished translation.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 use edit_core::{Clip, ClipContent, InLanguage, Media, MediaKind, Project};
 use parking_lot::Mutex;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::effects::ready;
@@ -172,22 +173,11 @@ async fn every_project(app: &Arc<App>) -> Vec<(String, String, f64)> {
         rows.insert(one.id, (one.modified_ms, one.name, seconds));
     }
     let cloud = crate::cloud_projects::list(app).await;
-    for item in cloud
-        .get("projects")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let (Some(id), Some(name)) = (
-            item.get("id").and_then(Value::as_str),
-            item.get("name").and_then(Value::as_str),
-        ) else {
+    for item in cloud.items("projects") {
+        let (Some(id), Some(name)) = (item.string("id"), item.string("name")) else {
             continue;
         };
-        let at = item
-            .get("updated_ms")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0) as u64;
+        let at = item.number("updated_ms").unwrap_or(0.0) as u64;
         let number = |name: &str| item.get("summary")?.get(name)?.as_f64();
         let seconds = length(number("durationFrames"), number("fps"));
         rows.entry(id.to_owned())
@@ -227,7 +217,7 @@ async fn retitled(
     let listed = crate::channels::list(app, true).await.ok()?;
     let ours: Vec<&str> = listed
         .iter()
-        .filter_map(|one| one.get("youtubeId").and_then(Value::as_str))
+        .filter_map(|one| one.string("youtubeId"))
         .collect();
     if ours.is_empty() {
         return None;

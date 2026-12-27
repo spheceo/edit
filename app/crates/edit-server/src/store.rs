@@ -23,6 +23,7 @@
 //! Callers run these on a blocking thread (`App::blocking`): they read and
 //! write files.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -409,7 +410,7 @@ impl Store {
         std::fs::read_to_string(self.rev_path(id))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|kept| kept.get("rev").and_then(Value::as_u64))
+            .and_then(|kept| kept.unsigned("rev"))
             .unwrap_or(0)
     }
 
@@ -620,7 +621,7 @@ impl Store {
                 let name = std::fs::read_to_string(path)
                     .ok()
                     .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                    .and_then(|value| value.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .and_then(|value| value.owned_string("name"))
                     .unwrap_or_else(|| id.to_owned());
                 let summary = ProjectSummary {
                     id: id.to_owned(),

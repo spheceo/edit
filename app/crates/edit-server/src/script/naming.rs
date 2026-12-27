@@ -2,6 +2,7 @@
 //! alone when no name is stated, and lists the suspects. A joined case is named recording by recording, since the same
 //! voice label in two recordings is two people. Names already there (the producer's, or an earlier run's) win.
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
@@ -91,11 +92,7 @@ fn plain(text: &str) -> String {
 }
 
 fn strings<'a>(value: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    value.items(field).iter()
 }
 
 /// Labels by speaker id, unique (a second "Officer" is "Officer 2"), and the suspects named.
@@ -143,11 +140,7 @@ pub async fn name_voices(
 ) -> Result<(Map<String, Value>, Option<Vec<String>>), String> {
     let words = tidy::words_of(script);
     let parts = store::parts(script);
-    let mut speakers = script
-        .get("speakers")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let mut speakers = script.object("speakers").cloned().unwrap_or_default();
     let groups: Vec<(&str, Vec<&Word>)> = if parts.len() > 1 {
         let mut groups: Vec<(&str, Vec<&Word>)> = parts
             .iter()

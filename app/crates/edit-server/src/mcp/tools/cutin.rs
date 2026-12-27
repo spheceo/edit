@@ -2,6 +2,7 @@
 //! cut-in in one save (or one plan operation), then start optical flow only after it saves.
 //! A replacement keeps the breath either side of the voice and one continuous push across shots.
 
+use crate::fields::Fields as _;
 use edit_core::{ClipColor, Media, MediaKind, Project, ScriptBlock, SectionKind, TrackKind};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -430,19 +431,15 @@ fn check_story(project: &Project, intro_end: i64, placed: &[Value]) -> Result<()
         };
         let seconds = round(
             issue
-                .get("which_plays_at_seconds")
-                .and_then(Value::as_f64)
+                .number("which_plays_at_seconds")
                 .unwrap_or_default()
                 .floor(),
         );
         said.push(format!(
             "shot {} ({}) shows {}, which only plays at {}:{:02}",
             i + 1,
-            shot.get("name").and_then(Value::as_str).unwrap_or_default(),
-            issue
-                .get("shows")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
+            shot.text("name"),
+            issue.text("shows"),
             seconds / 60,
             seconds % 60
         ));

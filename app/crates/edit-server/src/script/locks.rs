@@ -6,6 +6,7 @@
 //! the lock call or can't be reached, scripts sync as they did: pushed, the overtaken one kept in its versions.
 //! The tokens held are kept in `<home>/script/cloud/locks.json` (`{id: token}`), so a restart takes them back.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -386,8 +387,8 @@ async fn acquire(app: &Arc<App>, id: &str, holder: &str, force: bool) {
             return;
         }
     };
-    if answer.get("acquired").and_then(Value::as_bool) == Some(true) {
-        if let Some(token) = answer.get("token").and_then(Value::as_str) {
+    if answer.boolean("acquired") == Some(true) {
+        if let Some(token) = answer.string("token") {
             locks.with(id, |lock| {
                 lock.state = State::Held;
                 lock.token = Some(token.to_owned());
@@ -398,11 +399,7 @@ async fn acquire(app: &Arc<App>, id: &str, holder: &str, force: bool) {
             return;
         }
     }
-    let by = answer
-        .get("heldBy")
-        .and_then(Value::as_str)
-        .unwrap_or("Someone")
-        .to_owned();
+    let by = answer.string("heldBy").unwrap_or("Someone").to_owned();
     if by == holder {
         locks.with(id, |lock| lock.state = State::None);
         return;
@@ -461,7 +458,7 @@ async fn renew(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
             return Ok(());
         }
     };
-    if answer.get("renewed").and_then(Value::as_bool) == Some(true) {
+    if answer.boolean("renewed") == Some(true) {
         let now = locks.now();
         locks.with(id, |lock| {
             lock.renewed_at = Some(now);
@@ -470,10 +467,9 @@ async fn renew(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
         });
         return Ok(());
     }
-    let until = answer.get("until").and_then(Value::as_f64).unwrap_or(0.0);
+    let until = answer.number("until").unwrap_or(0.0);
     let by = answer
-        .get("heldBy")
-        .and_then(Value::as_str)
+        .string("heldBy")
         .filter(|_| until > crate::files::now_ms() as f64)
         .map(str::to_owned);
     if let Some(by) = by.filter(|by| by != holder) {

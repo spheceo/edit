@@ -6,6 +6,7 @@
 //! source's resolution holds (sharpness.rs), a box blur over a moving picture moving with it (checks/blurs.rs), and a
 //! sound that plays only a silent stretch of its file named (checks/sounds.rs).
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -137,7 +138,7 @@ pub async fn get_project(call: ToolCall) -> Answer {
 }
 
 fn kind_of_fields(fields: &Map<String, Value>) -> TrackKind {
-    if fields.get("type").and_then(Value::as_str) == Some("audio") {
+    if fields.string("type") == Some("audio") {
         TrackKind::Audio
     } else {
         TrackKind::Video
@@ -146,7 +147,7 @@ fn kind_of_fields(fields: &Map<String, Value>) -> TrackKind {
 
 /// A clip added (addClip): its track picked when not given, its length its media's when left out.
 pub async fn add_clip(call: ToolCall) -> Answer {
-    let Some(given) = call.args.get("clip").and_then(Value::as_object).cloned() else {
+    let Some(given) = call.args.object("clip").cloned() else {
         return Err("clip must be an object".into());
     };
     let (after, (id, sound, bound, capped)) = save(&call, |project| {
@@ -161,19 +162,12 @@ pub async fn add_clip(call: ToolCall) -> Answer {
                 .unwrap_or(fallback)
         };
         if !fields.contains_key("duration") {
-            let media = fields
-                .get("media")
-                .and_then(Value::as_str)
-                .and_then(|id| project.media(id));
+            let media = fields.string("media").and_then(|id| project.media(id));
             let speed = fields
-                .get("speed")
-                .and_then(Value::as_f64)
+                .number("speed")
                 .filter(|speed| *speed > 0.0)
                 .unwrap_or(1.0);
-            let from = fields
-                .get("source_in")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+            let from = fields.number("source_in").unwrap_or(0.0);
             let frames = media
                 .filter(|media| media.kind != MediaKind::Image && media.duration > from)
                 .map_or(0, |media| {
@@ -184,7 +178,7 @@ pub async fn add_clip(call: ToolCall) -> Answer {
             }
             fields.insert("duration".to_owned(), json!(frames));
         }
-        match fields.get("track").and_then(Value::as_str) {
+        match fields.string("track") {
             Some("new") => {
                 let track = project.add_track(kind);
                 fields.insert("track".to_owned(), Value::String(track));
@@ -194,7 +188,7 @@ pub async fn add_clip(call: ToolCall) -> Answer {
                 let start = number(&fields, "start", 0);
                 let end = start + number(&fields, "duration", 1);
                 let parent = (kind == TrackKind::Video)
-                    .then(|| fields.get("parent").and_then(Value::as_str))
+                    .then(|| fields.string("parent"))
                     .flatten()
                     .and_then(|parent| project.clip(parent))
                     .filter(|parent| matches!(parent.content, ClipContent::Video { .. }))
@@ -320,7 +314,7 @@ pub async fn update_clip(call: ToolCall) -> Answer {
     let Some(clip_id) = call.string("clip_id").map(str::to_owned) else {
         return Err("clip_id is required".into());
     };
-    let patch = call.args.get("patch").cloned().unwrap_or(Value::Null);
+    let patch = call.args.value_or_null("patch");
     let id = clip_id.clone();
     let (after, capped) = save(&call, |project| {
         let current = project
@@ -330,7 +324,7 @@ pub async fn update_clip(call: ToolCall) -> Answer {
         let before: HashMap<String, Option<String>> =
             HashMap::from([(id.clone(), play_key(&current))]);
         let mut asked = patch.clone();
-        if asked.get("track").and_then(Value::as_str) == Some("new") {
+        if asked.string("track") == Some("new") {
             let kind = super::project::kind_of(&current);
             let track = project.add_track(kind);
             if let Some(fields) = asked.as_object_mut() {
@@ -1008,8 +1002,7 @@ pub async fn still_frame(call: ToolCall) -> Answer {
         None => None,
         Some(crop) => {
             let side = |key: &str| {
-                crop.get(key)
-                    .and_then(Value::as_f64)
+                crop.number(key)
                     .filter(|value| value.is_finite())
                     .map(|value| value.round())
             };
@@ -1261,13 +1254,10 @@ pub fn edit_markers(project: &mut Project, args: &Value) -> Result<Value, String
     let mut added = Vec::new();
     let mut removed = 0;
     let none = Vec::new();
-    let removes = args
-        .get("remove")
-        .and_then(Value::as_array)
-        .unwrap_or(&none);
+    let removes = args.array("remove").unwrap_or(&none);
     for (index, raw) in removes.iter().enumerate() {
-        let name = raw.get("name").and_then(Value::as_str);
-        let media = raw.get("media").and_then(Value::as_str);
+        let name = raw.string("name");
+        let media = raw.string("media");
         let frame = raw.get("frame").and_then(crate::mcp::registry::int_of);
         if name.is_none() && media.is_none() && frame.is_none() {
             return Err(format!("remove {}: give name, media or frame", index + 1));
@@ -1296,35 +1286,24 @@ pub fn edit_markers(project: &mut Project, args: &Value) -> Result<Value, String
             }
         }
     }
-    let adds = args.get("add").and_then(Value::as_array).unwrap_or(&none);
+    let adds = args.array("add").unwrap_or(&none);
     for (index, raw) in adds.iter().enumerate() {
         let fail = |what: &str| format!("add {}: {what}", index + 1);
-        let name = raw
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
+        let name = raw.text("name").trim().to_owned();
         if name.is_empty() {
             return Err(fail("name is required (\"door slam\")"));
         }
-        let note = raw
-            .get("note")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
+        let note = raw.text("note").trim().to_owned();
         let mut on_media: Option<(String, f64)> = None;
-        if let Some(media) = raw.get("media").and_then(Value::as_str) {
+        if let Some(media) = raw.string("media") {
             let time = raw
-                .get("time")
-                .and_then(Value::as_f64)
+                .number("time")
                 .filter(|time| time.is_finite() && *time >= 0.0);
             let Some(time) = time else {
                 return Err(fail("time (source seconds) is required with media"));
             };
             on_media = Some((media.to_owned(), time));
-        } else if let Some(clip_id) = raw.get("clip").and_then(Value::as_str) {
+        } else if let Some(clip_id) = raw.string("clip") {
             let Some(frame) = raw.get("frame").and_then(crate::mcp::registry::int_of) else {
                 return Err(fail("frame (timeline) is required with clip"));
             };

@@ -6,6 +6,7 @@
 //! on with that nothing has written to for two hours goes, and a deleted project's folder with it. Nothing outside
 //! those folders is touched: the person's own Claude Code sessions are theirs.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,12 +51,7 @@ pub fn threads(home: &Path) -> HashSet<String> {
         let thread = std::fs::read_to_string(entry.path())
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|value| {
-                value
-                    .get("thread")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
+            .and_then(|value| value.owned_string("thread"));
         if let Some(thread) = thread.filter(|one| !one.is_empty()) {
             out.insert(thread);
         }

@@ -17,6 +17,7 @@
 //! Turn scopes carry the source project through an async tool call. The
 //! lessons and add-ons read for a turn are held in skills.rs.
 
+use crate::fields::Fields as _;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -441,13 +442,9 @@ pub async fn save_if(
         crate::skills::forget(app);
     }
     let n = saved
-        .get("n")
-        .and_then(Value::as_u64)
+        .unsigned("n")
         .ok_or("edit:saveLibraryVersion said no version")?;
-    Ok(Some((
-        n,
-        saved.get("made").and_then(Value::as_bool).unwrap_or(true),
-    )))
+    Ok(Some((n, saved.boolean("made").unwrap_or(true))))
 }
 
 /// Whether a version's file path stays inside its folder.

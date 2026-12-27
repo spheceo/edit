@@ -14,6 +14,7 @@
 //! - **The queue** (`<home>/teaching-queue.json`): a lesson remembered while what's taught can't be read yet is kept
 //!   here and saved once it reads, with its id as the version's source so it's never saved twice.
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -140,11 +141,8 @@ pub fn change_lesson(
     let mut out = text.to_owned();
     let mut added = Vec::new();
     for (at, one) in changes.iter().enumerate() {
-        let old = one
-            .get("old")
-            .and_then(Value::as_str)
-            .filter(|old| !old.is_empty());
-        let next = one.get("new").and_then(Value::as_str);
+        let old = one.string("old").filter(|old| !old.is_empty());
+        let next = one.string("new");
         let (Some(old), Some(next)) = (old, next) else {
             return Err(format!(
                 "change {} is {{old: words in {name}, new: what they become (\"\" takes them out)}}",
@@ -498,11 +496,7 @@ pub fn quotes(text: &str, line: &str) -> bool {
 }
 
 fn field(one: &Value, name: &str) -> String {
-    one.get(name)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_owned()
+    one.text(name).trim().to_owned()
 }
 
 /// The lessons taught already that `text`, kept as `name` for `reason`, contradicts, and where it reaches past the
@@ -587,15 +581,11 @@ pub async fn review(
         .iter()
         .map(|one| (one.name.as_str(), one.text.as_str()))
         .collect();
-    let listed = answer
-        .get("conflicts")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let listed = answer.items("conflicts").to_vec();
     let found: Vec<Problem> = listed
         .iter()
         .filter_map(|one| {
-            let skill = one.get("skill").and_then(Value::as_str)?;
+            let skill = one.string("skill")?;
             let line = field(one, "line");
             (by_name.contains_key(skill) && !line.is_empty()).then(|| Problem {
                 kind: "conflict".to_owned(),
@@ -632,13 +622,11 @@ pub async fn review(
     };
     let changed_whole = whole.unwrap_or(text);
     let scope: Vec<Problem> = answer
-        .get("scope_problems")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+        .items("scope_problems")
+        .to_vec()
         .iter()
         .filter_map(|one| {
-            let kind = one.get("kind").and_then(Value::as_str)?;
+            let kind = one.string("kind")?;
             if kind != "broader-than-reason" && kind != "override-beyond-reason" {
                 return None;
             }
@@ -826,10 +814,9 @@ pub fn read_draft(home: &Path, project: &str) -> Draft {
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .map(|value| Draft {
-            saved_at: value.get("savedAt").and_then(Value::as_u64).unwrap_or(0),
+            saved_at: value.unsigned("savedAt").unwrap_or(0),
             lessons: value
-                .get("lessons")
-                .and_then(Value::as_array)
+                .array("lessons")
                 .map(|all| {
                     all.iter()
                         .filter_map(|one| serde_json::from_value(one.clone()).ok())
@@ -837,8 +824,7 @@ pub fn read_draft(home: &Path, project: &str) -> Draft {
                 })
                 .unwrap_or_default(),
             effects: value
-                .get("effects")
-                .and_then(Value::as_array)
+                .array("effects")
                 .map(|all| {
                     all.iter()
                         .filter_map(|one| serde_json::from_value(one.clone()).ok())
@@ -1226,7 +1212,7 @@ pub async fn flush_queue(app: &Arc<App>) -> bool {
                     "teaching",
                     &format!(
                         "queued lesson {} reached the cloud",
-                        due.args.get("skill").and_then(Value::as_str).unwrap_or("?")
+                        due.args.string("skill").unwrap_or("?")
                     ),
                 );
             }

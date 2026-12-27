@@ -10,6 +10,7 @@
 //!
 //! Subtitles spell a name that was heard one letter off as the case does (`spelled_as_the_case`).
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -102,7 +103,7 @@ fn digest(title: &str, given: &[Source]) -> String {
 }
 
 fn texts(value: &Value, key: &str) -> Vec<String> {
-    let list = value.get(key).and_then(Value::as_array);
+    let list = value.array(key);
     let list = list.into_iter().flatten();
     list.filter_map(|one| one.as_str().map(str::to_owned))
         .collect()
@@ -172,7 +173,7 @@ pub async fn names_for(
     let listed = || {
         crate::seats::read(path)
             .filter(|value| {
-                value.get("hash").and_then(Value::as_str) == Some(hash.as_str())
+                value.string("hash") == Some(hash.as_str())
                     && value.get("names").is_some_and(Value::is_array)
             })
             .map(|value| texts(&value, "names"))

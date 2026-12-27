@@ -6,6 +6,7 @@
 //! Here a chat goes up after each push of its project, when its file changed since it last went, and after each of
 //! the agent's saves (agent/mod.rs calls `push_soon`); the chat's pictures go up as they're shown (agent/pictures.rs).
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -27,7 +28,7 @@ pub fn chat_key(project: &str) -> String {
 pub fn saved_at_of(text: &str) -> f64 {
     serde_json::from_str::<Value>(text)
         .ok()
-        .and_then(|value| value.get("savedAt").and_then(Value::as_f64))
+        .and_then(|value| value.number("savedAt"))
         .unwrap_or(0.0)
 }
 

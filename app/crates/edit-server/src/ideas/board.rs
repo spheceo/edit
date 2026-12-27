@@ -3,6 +3,7 @@
 //! already have a video, the titles the team approved, where a sent card is now, the cards waiting on changes, and an
 //! idea's card written as the board writes one (Titles, Thumbnail Guide, Case).
 
+use crate::fields::Fields as _;
 pub use crate::http::uri::component as encode;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -137,11 +138,7 @@ pub async fn lanes(app: &App, at: &Where) -> Result<Vec<Value>, Failure> {
 }
 
 fn list_of(value: &Value, field: &str) -> Vec<Value> {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+    value.items(field).to_vec()
 }
 
 /// The cards anywhere on the board that already have these videos, by video id.
@@ -168,11 +165,7 @@ pub async fn duplicates(
             Duration::from_secs(60),
         )
         .await?;
-    Ok(found
-        .get("found")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default())
+    Ok(found.object("found").cloned().unwrap_or_default())
 }
 
 /// An approved title: `{id, title, list, url, cover}`.
@@ -199,17 +192,13 @@ pub async fn approved(app: &App, at: &Where) -> Result<Vec<Approved>, Failure> {
         .map(|one| Approved {
             title: text(one, "title"),
             url: text(one, "url"),
-            cover: one.get("cover").and_then(Value::as_str).map(str::to_owned),
+            cover: one.owned_string("cover"),
         })
         .collect())
 }
 
 fn text(value: &Value, field: &str) -> String {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned()
+    value.text(field).to_owned()
 }
 
 /// Where each sent card is now: `{cardId: {list, closed, approved, changes, missing}}`.
@@ -248,11 +237,7 @@ pub async fn where_cards(
         60,
     )
     .await?;
-    Ok(found
-        .get("places")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default())
+    Ok(found.object("places").cloned().unwrap_or_default())
 }
 
 /// The lanes' cards waiting on changes, with their comments.

@@ -4,6 +4,7 @@
 //! --model --effort`, the app's menu), kept a day in `<home>/agent/claude-models.json`, beside the OpenCode and Codex
 //! models an edit chat offers; and what each chat's latest turn ran on and spent (`<home>/agent/turns-used.json`).
 
+use crate::fields::Fields as _;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -113,9 +114,7 @@ impl ModelChoice {
         let defaults = Self::default();
         let revision = REVISION_MODELS
             .iter()
-            .find(|model| {
-                given.get("revision").and_then(Value::as_str).map(current) == Some(model.id)
-            })
+            .find(|model| given.string("revision").map(current) == Some(model.id))
             .map_or(defaults.revision, |model| model.id.to_owned());
         let level = |value: Option<&Value>, fallback: String| {
             value
@@ -129,8 +128,7 @@ impl ModelChoice {
             defaults.edit_effort,
         );
         let picks: Vec<(String, String)> = given
-            .get("projects")
-            .and_then(Value::as_object)
+            .object("projects")
             .map(|projects| {
                 projects
                     .iter()
@@ -247,23 +245,12 @@ pub struct ModelRow {
 pub fn rows(models: &[Value]) -> Vec<ModelRow> {
     models
         .iter()
-        .filter(|model| model.get("value").and_then(Value::as_str) != Some("default"))
+        .filter(|model| model.string("value") != Some("default"))
         .map(|model| ModelRow {
-            alias: model
-                .get("value")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            resolved: model
-                .get("resolvedModel")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            alias: model.text("value").to_owned(),
+            resolved: model.owned_string("resolvedModel"),
             name: claude::display_name(model),
-            description: model
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
+            description: model.text("description").to_owned(),
             efforts: claude::efforts_of(model),
         })
         .collect()
@@ -323,10 +310,9 @@ fn base(model: &str) -> &str {
 /// The row `model` names: its alias or the id it resolves to.
 pub fn find<'a>(models: &'a [Value], model: &str) -> Option<&'a Value> {
     let want = base(model);
-    models.iter().find(|one| {
-        one.get("value").and_then(Value::as_str) == Some(want)
-            || one.get("resolvedModel").and_then(Value::as_str) == Some(want)
-    })
+    models
+        .iter()
+        .find(|one| one.string("value") == Some(want) || one.string("resolvedModel") == Some(want))
 }
 
 /// "opus (claude-opus-5-6), sonnet (claude-sonnet-5-6), and 9 older ones by id": the names a turn takes.
@@ -468,17 +454,13 @@ impl Used {
             .into_iter()
             .filter_map(|row| {
                 Some(TurnUse {
-                    chat: row.get("chat")?.as_str()?.to_owned(),
-                    project: row
-                        .get("project")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    model: row.get("model")?.as_str()?.to_owned(),
-                    effort: row.get("effort").and_then(Value::as_str).map(str::to_owned),
-                    spent_usd: row.get("spent_usd").and_then(Value::as_f64),
-                    started: row.get("started").and_then(Value::as_u64).unwrap_or(0),
-                    ended: row.get("ended").and_then(Value::as_u64),
+                    chat: row.string("chat")?.to_owned(),
+                    project: row.text("project").to_owned(),
+                    model: row.string("model")?.to_owned(),
+                    effort: row.owned_string("effort"),
+                    spent_usd: row.number("spent_usd"),
+                    started: row.unsigned("started").unwrap_or(0),
+                    ended: row.unsigned("ended"),
                 })
             })
             .collect();
@@ -558,7 +540,7 @@ impl Used {
 pub fn use_json(row: &TurnUse) -> Value {
     let mut value = serde_json::to_value(row).unwrap_or(Value::Null);
     if let Some(fields) = value.as_object_mut() {
-        if let Some(number) = fields.get("spent_usd").and_then(Value::as_f64) {
+        if let Some(number) = fields.number("spent_usd") {
             fields.insert("spent_usd".to_owned(), super::chat::js_number(number));
         }
     }

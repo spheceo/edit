@@ -19,6 +19,7 @@
 //! its file beside the project and the cloud's copy (chat_sync.rs mirrors every save); a project neither here nor in
 //! the cloud is said to be on the machine that edits it. Nothing here opens a project, takes its lock or starts work.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
@@ -102,14 +103,11 @@ pub fn routes() -> Router<Arc<App>> {
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
+    value.string(key)
 }
 
 fn at_of(value: &Value) -> u64 {
-    value
-        .get("at")
-        .and_then(Value::as_f64)
-        .map_or(0, |at| at.max(0.0) as u64)
+    value.number("at").map_or(0, |at| at.max(0.0) as u64)
 }
 
 /// Text cut to `most` characters, saying how many more there were.
@@ -145,10 +143,8 @@ fn bare(tool: &str) -> &str {
 pub fn entries_of(text: &str) -> Result<Vec<Value>, String> {
     let kept: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     Ok(kept
-        .get("entries")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("entries")
+        .iter()
         .filter(|one| {
             one.get("id").is_some_and(Value::is_string)
                 && one.get("kind").is_some_and(Value::is_string)
@@ -158,10 +154,7 @@ pub fn entries_of(text: &str) -> Result<Vec<Value>, String> {
             entry.insert("id".to_owned(), one["id"].clone());
             entry.insert("kind".to_owned(), one["kind"].clone());
             entry.insert("text".to_owned(), json!(text_of_entry(one)));
-            entry.insert(
-                "at".to_owned(),
-                json!(one.get("at").and_then(Value::as_f64).unwrap_or(0.0)),
-            );
+            entry.insert("at".to_owned(), json!(one.number("at").unwrap_or(0.0)));
             for key in ["tool", "status", "detail", "result", "by"] {
                 if let Some(value) = one.get(key).filter(|value| value.is_string()) {
                     entry.insert(key.to_owned(), value.clone());
@@ -268,7 +261,7 @@ pub fn described(tool: &str, args: &Value) -> (String, String, Option<String>) {
     };
     match tool {
         "remember" | "forget" => {
-            let change = args.get("change").and_then(Value::as_array);
+            let change = args.array("change");
             let what = if tool == "forget" {
                 "forgotten".to_owned()
             } else if let Some(change) = change.filter(|change| !change.is_empty()) {
@@ -330,16 +323,8 @@ pub fn described(tool: &str, args: &Value) -> (String, String, Option<String>) {
             None,
         ),
         "draft_teaching" => {
-            let lessons = args
-                .get("lessons")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let pieces = args
-                .get("effects")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let lessons = args.items("lessons").to_vec();
+            let pieces = args.items("effects").to_vec();
             let mut parts: Vec<String> = lessons
                 .iter()
                 .map(|one| {
@@ -390,10 +375,8 @@ pub fn described(tool: &str, args: &Value) -> (String, String, Option<String>) {
         "teach_drafted" => {
             let mut named = names(args.get("names"));
             let repeats = args
-                .get("repeats")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+                .items("repeats")
+                .iter()
                 .filter_map(|one| text(one, "name"));
             named.extend(repeats.map(str::to_owned));
             if named.is_empty() {
@@ -481,11 +464,7 @@ pub fn teaching_calls(entries: &[Value], since: u64) -> Vec<Value> {
         if tool != "batch" {
             continue;
         }
-        let calls = parsed(text(one, "detail"))
-            .get("calls")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let calls = parsed(text(one, "detail")).items("calls").to_vec();
         for (at, inner) in calls.iter().enumerate() {
             let name = bare(text(inner, "tool").unwrap_or(""));
             if !TEACHING_TOOLS.contains(&name) {
@@ -527,10 +506,8 @@ async fn project_row(app: &Arc<App>, id: &str) -> ApiResult<Value> {
     if app.cloud_projects.on() {
         let listed = crate::cloud_projects::list(app).await;
         if let Some(row) = listed
-            .get("projects")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("projects")
+            .iter()
             .find(|row| text(row, "id") == Some(id))
         {
             let channel = row
@@ -545,7 +522,7 @@ async fn project_row(app: &Arc<App>, id: &str) -> ApiResult<Value> {
                 "name": row.get("name").filter(|name| name.is_string()).cloned().unwrap_or_else(|| json!(id)),
                 "channel": channel,
                 "here": false,
-                "locked_by": row.get("holder").cloned().unwrap_or(Value::Null),
+                "locked_by": row.value_or_null("holder"),
             }));
         }
     }
@@ -664,9 +641,8 @@ pub async fn read_chat(
         let held_at = entries
             .iter()
             .map(|one| {
-                one.get("updated")
-                    .and_then(Value::as_f64)
-                    .unwrap_or_else(|| one.get("at").and_then(Value::as_f64).unwrap_or(0.0))
+                one.number("updated")
+                    .unwrap_or_else(|| one.number("at").unwrap_or(0.0))
             })
             .fold(0.0, f64::max);
         if found
@@ -727,7 +703,7 @@ pub(crate) async fn try_read_draft(app: &Arc<App>, id: &str) -> ApiResult<Draft>
     let saved_at = |text: &str| {
         serde_json::from_str::<Value>(text)
             .ok()
-            .and_then(|value| value.get("savedAt").and_then(Value::as_f64))
+            .and_then(|value| value.number("savedAt"))
             .unwrap_or(0.0)
     };
     match newer(app, &local, &format!("edit/drafts/{id}.json"), saved_at, id).await? {
@@ -899,7 +875,7 @@ pub async fn taught_to(app: &Arc<App>, channel_key: &str) -> ApiResult<Value> {
         json!({ "key": group_key, "channels": channels })
     });
     Ok(json!({
-        "channel": { "key": key, "title": channel.get("title").cloned().unwrap_or(Value::Null), "handle": channel.get("handle").cloned().unwrap_or(Value::Null) },
+        "channel": { "key": key, "title": channel.value_or_null("title"), "handle": channel.value_or_null("handle") },
         "group": group,
         "lessons": lessons,
         "effects": effects,
@@ -1143,8 +1119,7 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
     let mut lines: Vec<(u64, String)> = Vec::new();
     let state = crate::reviews::read(app);
     for note in state
-        .get("notes")
-        .and_then(Value::as_object)
+        .object("notes")
         .into_iter()
         .flat_map(|notes| notes.values())
     {
@@ -1154,7 +1129,7 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
         {
             continue;
         }
-        let created = note.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
+        let created = note.unsigned("createdAt").unwrap_or(0);
         let fixed = note
             .get("fix")
             .and_then(|fix| fix.get("at"))
@@ -1186,8 +1161,8 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
         match crate::edit_notes::list(app, id).await {
             Ok(rows) => {
                 for note in rows {
-                    let at = note.get("at").and_then(Value::as_u64).unwrap_or(0);
-                    let updated = note.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+                    let at = note.unsigned("at").unwrap_or(0);
+                    let updated = note.unsigned("updatedAt").unwrap_or(0);
                     if at < since && updated < since {
                         continue;
                     }
@@ -1343,27 +1318,21 @@ pub fn check_prompt(
         })
         .collect();
     let lessons: Vec<&Value> = taught
-        .get("lessons")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("lessons")
+        .iter()
         .filter(|one| active_edit(one))
         .collect();
     let put_away: Vec<&str> = taught
-        .get("lessons")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("lessons")
+        .iter()
         .filter(|one| {
             text(one, "lane") == Some("edit") && one.get("archived") == Some(&Value::Bool(true))
         })
         .filter_map(|one| text(one, "name"))
         .collect();
     let pieces: Vec<String> = taught
-        .get("effects")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("effects")
+        .iter()
         .filter(|one| text(one, "lane") == Some("edit"))
         .map(|one| {
             format!(
@@ -1495,10 +1464,8 @@ fn active_edit(lesson: &Value) -> bool {
 /// written left out.
 pub fn kept_findings(answer: &Value, lessons: &[&Value]) -> Vec<Value> {
     answer
-        .get("findings")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("findings")
+        .iter()
         .filter_map(|one| {
             let status = text(one, "status").filter(|status| STATUSES.contains(status))?;
             let instruction = words(one.get("instruction"))?;
@@ -1543,20 +1510,13 @@ static INTRO_SOUNDS: LazyLock<Option<Regex>> =
 /// effect/sound/template); intro sounds a lesson requires.
 pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
     let pieces: Vec<&Value> = taught
-        .get("effects")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("effects")
+        .iter()
         .filter(|one| text(one, "lane") == Some("edit"))
         .collect();
     let mut out: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for lesson in taught
-        .get("lessons")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for lesson in taught.items("lessons") {
         let Some(body) = text(lesson, "text").filter(|_| active_edit(lesson)) else {
             continue;
         };
@@ -1637,11 +1597,7 @@ pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
                 .iter()
                 .any(|one| one.get("archived") == Some(&Value::Bool(true)));
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let changed = lesson
-                .get("changed_ms")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                .max(0.0) as u64;
+            let changed = lesson.number("changed_ms").unwrap_or(0.0).max(0.0) as u64;
             out.push(json!({
                 "status": "clashes",
                 "instruction": line,
@@ -1783,8 +1739,7 @@ async fn project_check_route(
 ) -> ApiResult<Response> {
     let given = loose(request).await;
     let since = given
-        .get("since")
-        .and_then(Value::as_f64)
+        .number("since")
         .filter(|since| *since > 0.0)
         .map_or(0, |since| since as u64);
     let (project, from, _, entries) = read_chat(&app, &id, true).await?;
@@ -1828,10 +1783,8 @@ async fn project_check_route(
         .map_err(failed)?;
     let references = missing_effect_findings(&taught);
     let lessons: Vec<&Value> = taught
-        .get("lessons")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("lessons")
+        .iter()
         .filter(|one| text(one, "lane") == Some("edit"))
         .collect();
     let model: Vec<Value> = kept_findings(&answer, &lessons)
@@ -1885,15 +1838,10 @@ async fn add_lesson_route(
     };
     if explicit.is_none() {
         let taught = taught_to(&app, &channel).await?;
-        let taken = taught
-            .get("lessons")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|one| {
-                text(one, "name") == Some(name.as_str())
-                    && one.get("archived") != Some(&Value::Bool(true))
-            });
+        let taken = taught.items("lessons").iter().any(|one| {
+            text(one, "name") == Some(name.as_str())
+                && one.get("archived") != Some(&Value::Bool(true))
+        });
         if taken {
             return Err(bad(format!(
                 "{name} is already a lesson of this channel: give name to choose another, or change that one"

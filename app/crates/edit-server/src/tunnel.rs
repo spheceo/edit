@@ -23,6 +23,7 @@
 //! One Edit per computer holds the tunnel of a relay: a lock in `~/.edit-tunnels` names the holder, and the default
 //! home's Edit (prod) comes before `~/.edit-dev`'s, which comes before any other (a trial's, a test's).
 
+use crate::fields::Fields as _;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -497,8 +498,8 @@ async fn ask(app: &Arc<App>) -> Result<(String, String), String> {
         )
         .await
         .map_err(|error| error.message().to_owned())?;
-    let hostname = answer.get("hostname").and_then(Value::as_str);
-    let token = answer.get("token").and_then(Value::as_str);
+    let hostname = answer.string("hostname");
+    let token = answer.string("token");
     let (Some(hostname), Some(token)) = (hostname, token.filter(|token| !token.is_empty())) else {
         return Err("the relay's answer had no tunnel".to_owned());
     };
@@ -626,7 +627,7 @@ async fn ready_connections(app: &App, port: u16) -> u64 {
         .await
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|body| body.get("readyConnections").and_then(Value::as_u64))
+        .and_then(|body| body.unsigned("readyConnections"))
         .unwrap_or(0)
 }
 
@@ -696,24 +697,22 @@ fn end_leftover(home: &Path) {
         return;
     };
     let Some(pid) = saved
-        .get("pid")
-        .and_then(Value::as_u64)
+        .unsigned("pid")
         .and_then(|n| u32::try_from(n).ok())
         .filter(|pid| *pid > 1 && *pid <= i32::MAX as u32)
     else {
         return;
     };
     let Some(metrics) = saved
-        .get("metrics")
-        .and_then(Value::as_u64)
+        .unsigned("metrics")
         .and_then(|n| u16::try_from(n).ok())
     else {
         return;
     };
-    let Some(program) = saved.get("program").and_then(Value::as_str) else {
+    let Some(program) = saved.string("program") else {
         return;
     };
-    let Some(expected) = saved.get("fingerprint").and_then(Value::as_str) else {
+    let Some(expected) = saved.string("fingerprint") else {
         return;
     };
     #[cfg(target_os = "linux")]
@@ -967,9 +966,9 @@ pub fn alive(pid: u32) -> bool {
 
 fn read_lock(file: &Path) -> Option<(u32, u64)> {
     let value: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-    let pid = u32::try_from(value.get("pid")?.as_u64()?).ok()?;
-    value.get("home")?.as_str()?;
-    Some((pid, value.get("rank")?.as_u64()?))
+    let pid = u32::try_from(value.unsigned("pid")?).ok()?;
+    value.string("home")?;
+    Some((pid, value.unsigned("rank")?))
 }
 
 /// Whether this Edit holds the computer's tunnel for its relay now: free, or held by an Edit that's gone or comes
@@ -1056,26 +1055,16 @@ fn unsigned(bytes: Vec<u8>) -> Vec<u8> {
 /// The RSA signing keys of a JWKS document.
 pub fn parse_jwks(value: &Value) -> Vec<Jwk> {
     value
-        .get("keys")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|key| key.get("kty").and_then(Value::as_str) == Some("RSA"))
-        .filter(|key| {
-            key.get("alg")
-                .and_then(Value::as_str)
-                .is_none_or(|alg| alg == "RS256")
-        })
-        .filter(|key| {
-            key.get("use")
-                .and_then(Value::as_str)
-                .is_none_or(|used| used == "sig")
-        })
+        .items("keys")
+        .iter()
+        .filter(|key| key.string("kty") == Some("RSA"))
+        .filter(|key| key.string("alg").is_none_or(|alg| alg == "RS256"))
+        .filter(|key| key.string("use").is_none_or(|used| used == "sig"))
         .filter_map(|key| {
             Some(Jwk {
-                kid: key.get("kid").and_then(Value::as_str).map(str::to_owned),
-                n: unsigned(unbase64(key.get("n")?.as_str()?)?),
-                e: unsigned(unbase64(key.get("e")?.as_str()?)?),
+                kid: key.owned_string("kid"),
+                n: unsigned(unbase64(key.string("n")?)?),
+                e: unsigned(unbase64(key.string("e")?)?),
             })
         })
         .collect()
@@ -1108,11 +1097,11 @@ pub fn verify(
     let header: Value = unbase64(head)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or_else(|| bad("its header isn't JSON"))?;
-    if header.get("alg").and_then(Value::as_str) != Some("RS256") {
+    if header.string("alg") != Some("RS256") {
         return Err(bad("not signed with RS256"));
     }
     let signature = unbase64(signature).ok_or_else(|| bad("its signature isn't base64url"))?;
-    let kid = header.get("kid").and_then(Value::as_str);
+    let kid = header.string("kid");
     let candidates: Vec<&Jwk> = keys
         .iter()
         .filter(|key| kid.is_none() || key.kid.as_deref() == kid)
@@ -1139,7 +1128,7 @@ pub fn verify(
     let payload: Map<String, Value> = unbase64(body)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or_else(|| bad("its payload isn't a JSON object"))?;
-    if payload.get("iss").and_then(Value::as_str) != Some(issuer) {
+    if payload.string("iss") != Some(issuer) {
         return Err(bad("another issuer's"));
     }
     let heard = match payload.get("aud") {
@@ -1162,8 +1151,7 @@ pub fn verify(
     }
     let text = |name: &str| {
         payload
-            .get(name)
-            .and_then(Value::as_str)
+            .string(name)
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
@@ -1172,8 +1160,7 @@ pub fn verify(
         None | Some(Value::Null) => None,
         Some(bot) => {
             let said = |name: &str| {
-                bot.get(name)
-                    .and_then(Value::as_str)
+                bot.string(name)
                     .filter(|text| !text.is_empty())
                     .map(str::to_owned)
             };
@@ -1572,7 +1559,7 @@ async fn answer(
                 .clone()
                 .or_else(|| who.email.clone())
                 .unwrap_or_else(|| "Admin".to_owned());
-            let action = body.get("do").and_then(Value::as_str).unwrap_or("");
+            let action = body.text("do");
             if let Some(guest) = guest {
                 let what = crate::support::use_of_action(action);
                 if let Err(why) = crate::support::let_in(app, guest, Some(what)).await {
@@ -1716,20 +1703,14 @@ fn hold_asked(app: &App, body: &Map<String, Value>) -> Result<(), String> {
 }
 
 async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response {
-    let action = body.get("do").and_then(Value::as_str).unwrap_or("");
+    let action = body.text("do");
     let tell = |text: &str| {
         app.store
             .events
             .emit_value(&json!({ "type": "remote-say", "by": by, "text": text }));
     };
     let ok = |detail: &str| answered(json!({ "ok": true, "detail": detail }));
-    let text = |name: &str| {
-        body.get(name)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_owned()
-    };
+    let text = |name: &str| body.string(name).map(str::trim).unwrap_or("").to_owned();
     let done: Result<Response, String> = async {
         match action {
             "unstick" => {
@@ -1816,15 +1797,11 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
                 Ok(ok("opened"))
             }
             "sh" => {
-                let command = body
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                let command = body.text("command").to_owned();
                 if command.trim().is_empty() {
                     return Ok(refuse(StatusCode::BAD_REQUEST, "sh needs command"));
                 }
-                let seconds = body.get("seconds").and_then(Value::as_f64).unwrap_or(60.0);
+                let seconds = body.number("seconds").unwrap_or(60.0);
                 diag::info("tunnel", &format!("admin {by}: ran a command"));
                 let (code, output) = run_shell(command, seconds).await;
                 Ok(answered(

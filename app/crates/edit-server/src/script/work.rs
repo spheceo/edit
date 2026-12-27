@@ -11,6 +11,7 @@
 //!
 //! Rough transcripts are split into speaking turns. Scribe turns are checked for words assigned to a neighbour.
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -197,7 +198,7 @@ pub(super) async fn complete_now(
                 .to_owned(),
         );
     }
-    let revision = script.get("revision").cloned().unwrap_or(Value::Null);
+    let revision = script.value_or_null("revision");
     let before = store::words(&script).len();
     // Only fetch the preview when a recording has no completed hearing.
     let data = super::data_of(app);
@@ -336,10 +337,7 @@ pub(super) async fn complete_now(
         recovered.retain(|word| super::tidy::num(word, "startMs") < offset + length);
         if !parts.is_empty() {
             for word in &mut recovered {
-                if let Some(speaker) = word
-                    .get("speaker")
-                    .and_then(Value::as_str)
-                    .map(|s| format!("{}:{s}", index + 1))
+                if let Some(speaker) = word.string("speaker").map(|s| format!("{}:{s}", index + 1))
                 {
                     store::object(word).insert("speaker".into(), json!(speaker));
                 }
@@ -375,7 +373,7 @@ pub(super) async fn complete_now(
     let gate = app.script.save_lock(dir);
     let _held = gate.lock();
     let fresh = store::read(dir).map_err(|error| error.message)?;
-    if fresh.get("revision").cloned().unwrap_or(Value::Null) != revision
+    if fresh.value_or_null("revision") != revision
         || store::words(&fresh) != store::words(&script)
         || fresh.get("channel") != script.get("channel")
     {
@@ -440,21 +438,18 @@ pub(super) async fn speakers_now(
     dir: &Path,
 ) -> Result<(String, f64), String> {
     let script = store::read(dir).map_err(|error| error.message)?;
-    let revision = script.get("revision").cloned().unwrap_or(Value::Null);
+    let revision = script.value_or_null("revision");
     job.stage("Reading who says each line");
     let mut checked = script.clone();
     let result = if store::truthy(script.get("rough"))
         || speaker_check(dir).is_some()
         || dir.join("turns").is_dir()
-        || script
-            .get("notes")
-            .and_then(Value::as_array)
-            .is_some_and(|notes| {
-                notes
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|note| note.starts_with("Who says each line"))
-            })
+        || script.array("notes").is_some_and(|notes| {
+            notes
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|note| note.starts_with("Who says each line"))
+        })
         || store::words(&script)
             .iter()
             .all(|w| store::text(w, "speaker").is_empty())
@@ -475,12 +470,9 @@ pub(super) async fn speakers_now(
             .iter()
             .map(|word| crate::transcribe::Word {
                 text: store::text(word, "text").to_owned(),
-                start: word.get("startMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0,
-                end: word.get("endMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0,
-                speaker: word
-                    .get("speaker")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                start: word.number("startMs").unwrap_or(0.0) / 1000.0,
+                end: word.number("endMs").unwrap_or(0.0) / 1000.0,
+                speaker: word.owned_string("speaker"),
                 confidence: None,
             })
             .collect();
@@ -502,7 +494,7 @@ pub(super) async fn speakers_now(
     let gate = app.script.save_lock(dir);
     let _held = gate.lock();
     let fresh = store::read(dir).map_err(|e| e.message)?;
-    if fresh.get("revision").cloned().unwrap_or(Value::Null) != revision
+    if fresh.value_or_null("revision") != revision
         || store::words(&fresh) != store::words(&script)
         || fresh.get("channel") != script.get("channel")
     {

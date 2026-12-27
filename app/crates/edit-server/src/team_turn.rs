@@ -4,6 +4,7 @@
 //! recorded on a live turn the page shows while it goes. Busy or overloaded, or the connection to Anthropic lost for
 //! a moment, it's asked twice more (20 s, then 60 s apart) before the run fails; stopped, it ends at once.
 
+use crate::fields::Fields as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,22 +120,22 @@ impl Live {
 
     /// One message of the stream onto the turn: words and tools as they start, each tool's answer settling it.
     pub fn note(&mut self, message: &Value) {
-        let kind = message.get("type").and_then(Value::as_str);
+        let kind = message.string("type");
         let content = message
             .pointer("/message/content")
             .and_then(Value::as_array);
         match (kind, content) {
             (Some("assistant"), Some(blocks)) => {
                 for block in blocks {
-                    match block.get("type").and_then(Value::as_str) {
+                    match block.string("type") {
                         Some("text") => {
-                            self.said(block.get("text").and_then(Value::as_str).unwrap_or(""));
+                            self.said(block.text("text"));
                         }
                         Some("tool_use") => {
-                            let Some(id) = block.get("id").and_then(Value::as_str) else {
+                            let Some(id) = block.string("id") else {
                                 continue;
                             };
-                            let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                            let name = block.text("name");
                             self.tool(Call {
                                 id: id.to_owned(),
                                 tool: tool_name(name),
@@ -148,14 +149,14 @@ impl Live {
             }
             (Some("user"), Some(blocks)) => {
                 for block in blocks {
-                    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    if block.string("type") != Some("tool_result") {
                         continue;
                     }
-                    let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                    let Some(id) = block.string("tool_use_id") else {
                         continue;
                     };
                     let text = claude::result_text(block.get("content").unwrap_or(&Value::Null));
-                    let error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let error = block.boolean("is_error") == Some(true);
                     self.tool(Call {
                         id: id.to_owned(),
                         tool: String::new(),
@@ -188,7 +189,7 @@ pub fn input_detail(input: &Value) -> Option<String> {
     let object = input.as_object()?;
     let prompt = ["prompt", "text", "title"]
         .iter()
-        .find_map(|key| object.get(*key).and_then(Value::as_str))
+        .find_map(|key| object.string(key))
         .unwrap_or("");
     let line = prompt.trim().lines().next().unwrap_or("").trim();
     (!line.is_empty()).then(|| clipped(line))
@@ -419,10 +420,7 @@ pub async fn ask(
     );
     let result = ran.result.unwrap_or(Value::Null);
     Ok(Answer {
-        text: result
-            .get("result")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        text: result.owned_string("result"),
         session: ran.session,
     })
 }

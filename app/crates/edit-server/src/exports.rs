@@ -40,6 +40,7 @@
 //! wait keeps the request in jobs.json until the rendered timeline replaces it. `begin` itself refuses an edit with a graphic
 //! never rendered (`undrawn`), so none goes out with a clear picture in its place whoever starts it.
 
+use crate::fields::Fields as _;
 pub use crate::http::uri::component as encode;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -994,7 +995,7 @@ pub fn snapshot_file(home: &Path, id: &str) -> PathBuf {
 
 /// The project an export a restart cut short was started with, if it was kept: only the file Edit keeps for it.
 fn resume_snapshot(home: &Path, id: &str, args: &Map<String, Value>) -> Option<Project> {
-    let path = args.get("snapshot").and_then(Value::as_str)?;
+    let path = args.string("snapshot")?;
     if Path::new(path) != snapshot_file(home, id) {
         return None;
     }
@@ -1003,7 +1004,7 @@ fn resume_snapshot(home: &Path, id: &str, args: &Map<String, Value>) -> Option<P
 
 /// A kept timeline the last run left for an export its share carries on: removed. One this run wrote stays.
 fn drop_left_snapshot(app: &App, id: &str, args: &Map<String, Value>) {
-    let Some(path) = args.get("snapshot").and_then(Value::as_str) else {
+    let Some(path) = args.string("snapshot") else {
         return;
     };
     if Path::new(path) != snapshot_file(app.store.home(), id) {
@@ -1415,14 +1416,10 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
         return;
     };
     let phase = extra
-        .get("phase")
-        .and_then(Value::as_str)
+        .string("phase")
         .filter(|phase| !phase.is_empty())
         .map(str::to_owned);
-    let error = extra
-        .get("error")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let error = extra.owned_string("error");
     let by_agent = running.by_agent;
     let (name, output, note, seconds, started_ms, share, made) = (
         running.name.clone(),
@@ -1614,8 +1611,7 @@ pub fn request(job: &Job) -> Result<(ExportOptions, PathBuf, Extra), String> {
     let options = options_of(job.args.get("options"))?;
     let output = job
         .args
-        .get("output")
-        .and_then(Value::as_str)
+        .string("output")
         .filter(|s| !s.is_empty())
         .ok_or("missing export path")?;
     let mut extra: Extra = serde_json::from_value(
@@ -2352,7 +2348,7 @@ pub fn cancel_waiting(app: &App, id: &str) -> bool {
     // While its row is still there: the next export's timeline is written to the same file.
     let _ = std::fs::remove_file(snapshot_file(app.store.home(), id));
     app.jobs.end(&key);
-    let output = job.args.get("output").and_then(Value::as_str);
+    let output = job.args.string("output");
     let output = Path::new(output.unwrap_or_default());
     say_unstarted(app, id, output, "cancelled", None);
     true
@@ -3712,19 +3708,13 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
     let options = options_of(job.args.get("options")).map_err(Resume::from)?;
     let output = job
         .args
-        .get("output")
-        .and_then(Value::as_str)
+        .string("output")
         .map_or_else(|| default_export_path(home, &live.project), PathBuf::from);
     crate::drives::require_blocking(&output).map_err(Resume::from)?;
-    let text = |name: &str| {
-        job.args
-            .get(name)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
+    let text = |name: &str| job.args.owned_string(name);
     let flag = |name: &str| job.args.get(name) == Some(&Value::Bool(true));
     let extra = Extra {
-        drive: job.args.get("drive").and_then(Value::as_bool),
+        drive: job.args.boolean("drive"),
         keep_local: flag("keepLocal"),
         saved: flag("saved"),
         replace: flag("replace"),
@@ -3964,7 +3954,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                     .map(|_| ())
                     .map_err(Resume::from);
             }
-            let mark = match job.args.get("watermark").and_then(Value::as_str) {
+            let mark = match job.args.string("watermark") {
                 Some(mark) => Some(resolve_mark(&app, mark).await?),
                 None => None,
             };

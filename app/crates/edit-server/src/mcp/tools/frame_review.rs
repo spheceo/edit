@@ -1,6 +1,7 @@
 //! Read the public Frame.io print page in a temporary Chrome profile. Translate
 //! timecodes at the asset's own frame rate before finding timeline clips.
 use super::common::{blocking, live};
+use crate::fields::Fields as _;
 use crate::mcp::registry::{text, Answer, ToolCall};
 use edit_core::Project;
 use regex::Regex;
@@ -74,10 +75,9 @@ fn placed(page: &str, project: &Project) -> Result<Vec<Value>, String> {
                     .into_iter()
                     .map(|c| {
                         let v = super::common::clip_json(c);
-                        let kind = v.get("type").and_then(Value::as_str).unwrap_or("clip");
+                        let kind = v.string("type").unwrap_or("clip");
                         let name = v
-                            .get("text")
-                            .and_then(Value::as_str)
+                            .string("text")
                             .or(c.name.as_deref())
                             .or_else(|| v.get("media")?.as_str())
                             .unwrap_or("")

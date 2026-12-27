@@ -9,6 +9,7 @@
 //!
 //! Issues are `{kind, clip?, start|at, …, fix}`, in the timeline's order, at most 25 of a kind with the rest counted.
 
+use crate::fields::Fields as _;
 pub mod blurs;
 pub mod content;
 mod faces;
@@ -75,11 +76,11 @@ pub struct Found {
 pub fn place_of(issue: &Value) -> Option<i64> {
     ["at", "start", "frame"]
         .iter()
-        .find_map(|key| issue.get(*key).and_then(Value::as_i64))
+        .find_map(|key| issue.signed(key))
 }
 
 pub fn kind_of(issue: &Value) -> &str {
-    issue.get("kind").and_then(Value::as_str).unwrap_or("")
+    issue.text("kind")
 }
 
 /// The checks that read only the project: what a plan's unsaved copy and a test can ask without an app.
@@ -141,14 +142,10 @@ fn run(app: &Arc<App>, project: &Project, heard: &Heard, live: Option<&Live>) ->
     };
     if let Some(wanted) = crate::take_voice::channel_voice(app, project) {
         for row in crate::take_voice::cut_in_voices(project, Some(&wanted)) {
-            if row.get("mismatch").and_then(Value::as_bool) != Some(true) {
+            if row.boolean("mismatch") != Some(true) {
                 continue;
             }
-            if let Some(clip) = row
-                .get("clip")
-                .and_then(Value::as_str)
-                .and_then(|id| project.clip(id))
-            {
+            if let Some(clip) = row.string("clip").and_then(|id| project.clip(id)) {
                 let number = row.get("cut_in").unwrap_or(&Value::Null);
                 found.issues.push(json!({
                     "kind":"voice_mismatch","cut_in":number,"clip":clip.id,
@@ -332,7 +329,7 @@ pub fn group_alike(issues: &[Value]) -> Vec<Value> {
         let extra = issues
             .iter()
             .find(|one| is_count(one) && kind_of(one) == kind_of(issue) && whole(kind_of(one)))
-            .and_then(|one| one.get("more").and_then(Value::as_u64))
+            .and_then(|one| one.unsigned("more"))
             .and_then(|more| usize::try_from(more).ok())
             .unwrap_or(0);
         let all = |field: &str| -> Vec<Value> {
@@ -534,7 +531,7 @@ fn missing_sounds(project: &Project, intros: &[(i64, i64)], required: &[Value]) 
     required
         .iter()
         .filter_map(|sound| {
-            let text = |key: &str| sound.get(key).and_then(Value::as_str);
+            let text = |key: &str| sound.string(key);
             if text("media_id").is_some_and(|id| used.contains(id))
                 || text("sha256").is_some_and(|hash| hashes.contains(hash))
             {

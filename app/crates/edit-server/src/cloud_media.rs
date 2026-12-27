@@ -33,6 +33,7 @@
 //! original here. The upload queue sends the original and working copy after
 //! the project has accepted its new footage.
 
+use crate::fields::Fields as _;
 pub(crate) mod drive_copy;
 pub(crate) mod local_first;
 mod masters;
@@ -1379,7 +1380,7 @@ pub fn note_originals_going_up(app: &App) {
         if !job.live() {
             continue;
         }
-        let original = job.args.get("originalKey").and_then(Value::as_str);
+        let original = job.args.string("originalKey");
         let goes = job.args.get("uploadOriginal") == Some(&Value::Bool(true));
         if let (true, Some(key)) = (goes, original) {
             app.cloud.going_up(key);
@@ -3813,7 +3814,7 @@ pub fn analysis_held(dir: &Path) -> (usize, bool) {
     let shared = read_shared(dir);
     let held = files
         .iter()
-        .all(|(name, path)| shared.get(name).and_then(Value::as_str) == Some(stamp(path).as_str()));
+        .all(|(name, path)| shared.string(name) == Some(stamp(path).as_str()));
     (files.len(), held)
 }
 
@@ -3835,7 +3836,7 @@ fn keys_in(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get("keys").and_then(Value::as_array).cloned())
+        .and_then(|value| value.array("keys").cloned())
         .unwrap_or_default()
         .into_iter()
         .filter_map(|key| key.as_str().map(str::to_owned))
@@ -3966,7 +3967,7 @@ pub async fn share_analysis(app: &Arc<App>, id: &str) -> usize {
         }
         for (name, path) in files {
             let now = stamp(&path);
-            if shared.get(&name).and_then(Value::as_str) == Some(now.as_str()) {
+            if shared.string(&name) == Some(now.as_str()) {
                 continue;
             }
             match app
@@ -4168,21 +4169,17 @@ pub(crate) async fn shared_words(
         .then_some((text, value))
     }
     let heard = |value: &Value| -> f64 {
-        value
-            .get("heard")
-            .and_then(Value::as_array)
-            .map_or(f64::INFINITY, |stretches| {
-                stretches
-                    .iter()
-                    .filter_map(|pair| Some(pair.get(1)?.as_f64()? - pair.get(0)?.as_f64()?))
-                    .sum()
-            })
+        value.array("heard").map_or(f64::INFINITY, |stretches| {
+            stretches
+                .iter()
+                .filter_map(|pair| Some(pair.get(1)?.as_f64()? - pair.get(0)?.as_f64()?))
+                .sum()
+        })
     };
     let whole = one(app, format!("{prefix}{WHOLE}"), scratch).await;
     if let Some((text, value)) = &whole {
         let scribe = value
-            .get("model")
-            .and_then(Value::as_str)
+            .string("model")
             .is_some_and(|model| model.starts_with("scribe"));
         if value.get("heard").is_none() && scribe {
             return Some((text.clone(), WHOLE));

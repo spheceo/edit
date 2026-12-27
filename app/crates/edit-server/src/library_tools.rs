@@ -17,6 +17,7 @@
 //! The teaching draft holds lessons for any of the channel's lanes, and effects: an edit lesson is kept as `remember`
 //! keeps one, another lane's (script, ideas, thumbnails) as that lane's own agent does (lanes.rs).
 
+use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,7 +52,7 @@ fn signed(value: f64, places: usize) -> String {
 }
 
 fn string<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
-    args.get(name).and_then(Value::as_str)
+    args.string(name)
 }
 
 fn filled<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
@@ -170,7 +171,7 @@ pub fn library_name(value: Option<&Value>, what: &str) -> Result<String, String>
 }
 
 fn version_arg(args: &Value) -> Option<u64> {
-    args.get("version").and_then(Value::as_u64)
+    args.unsigned("version")
 }
 
 // ── What of an effect's folder is kept (effect_kept.ts) ──
@@ -191,20 +192,16 @@ pub fn given(dir: &Path) -> serde_json::Map<String, Value> {
 
 /// What a file handed says to another project: only what's expected there.
 fn shareable(path: &str, said: &Value) -> Value {
-    let kind = said
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if path.ends_with(".levels.js") {
-                "levels".to_owned()
-            } else if path.ends_with(".wave.js") {
-                "wave".to_owned()
-            } else {
-                "picture".to_owned()
-            }
-        });
-    let number = |name: &str| said.get(name).and_then(Value::as_f64);
+    let kind = said.owned_string("kind").unwrap_or_else(|| {
+        if path.ends_with(".levels.js") {
+            "levels".to_owned()
+        } else if path.ends_with(".wave.js") {
+            "wave".to_owned()
+        } else {
+            "picture".to_owned()
+        }
+    });
+    let number = |name: &str| said.number(name);
     let seconds = number("seconds")
         .or_else(|| Some(number("end")? - number("start")?))
         .unwrap_or(0.0);
@@ -1476,11 +1473,8 @@ pub async fn use_from_library(call: Call) -> Answer {
         let shapes: Vec<String> = footage
             .iter()
             .map(|(path, one)| {
-                let seconds = one.get("seconds").and_then(Value::as_f64).unwrap_or(0.0);
-                let size = match (
-                    one.get("width").and_then(Value::as_f64),
-                    one.get("height").and_then(Value::as_f64),
-                ) {
+                let seconds = one.number("seconds").unwrap_or(0.0);
+                let size = match (one.number("width"), one.number("height")) {
                     (Some(width), Some(height)) => format!(" {width}x{height}"),
                     _ => String::new(),
                 };
@@ -1609,7 +1603,7 @@ async fn template_base(
     if let Some(group) = app.channels.group_of(&channel) {
         let parent = crate::channels::lane_key(crate::channels::key_of(&group), "edit");
         if place == parent {
-            if let Some(channels) = group.get("channels").and_then(Value::as_array) {
+            if let Some(channels) = group.array("channels") {
                 related.extend(
                     channels
                         .iter()
@@ -2068,8 +2062,7 @@ pub async fn remember_edit_lesson(
     let mut intro_names: Option<Vec<String>> = None;
     if intro_given {
         let given = args
-            .get("intro_sounds")
-            .and_then(Value::as_array)
+            .array("intro_sounds")
             .filter(|all| all.iter().all(Value::is_string))
             .ok_or("intro_sounds is a list of library sound names")?;
         let mut names: Vec<String> = Vec::new();
@@ -2317,8 +2310,7 @@ pub async fn draft_teaching(call: Call) -> Answer {
     place_here(app, project).await;
     // Read behind the drafting.
     let before = args
-        .get("lessons")
-        .and_then(Value::as_array)
+        .array("lessons")
         .filter(|all| !all.is_empty())
         .map(|_| asked_before::begin(app, &channel));
     let now_ms = crate::files::now_ms();
@@ -2417,7 +2409,7 @@ pub async fn draft_teaching(call: Call) -> Answer {
     }
     for given in list(args.get("effects"), "effects")? {
         let name = library_name(given.get("name"), "an effect's name")?;
-        let kind = if given.get("kind").and_then(Value::as_str) == Some("sound") {
+        let kind = if given.string("kind") == Some("sound") {
             "sound"
         } else {
             "effect"
@@ -2444,8 +2436,8 @@ pub async fn draft_teaching(call: Call) -> Answer {
             at: now_ms,
             as_: as_name,
             for_: for_of(given.get("for"))?,
-            base_version: given.get("base_version").and_then(Value::as_u64),
-            allow_override: given.get("allow_override").and_then(Value::as_bool),
+            base_version: given.unsigned("base_version"),
+            allow_override: given.boolean("allow_override"),
             asked: None,
         };
         let at = now.effects.iter().position(|one| one.name == name);

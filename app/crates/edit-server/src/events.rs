@@ -13,6 +13,7 @@
 //!   page's events are said on it as they happen (`attach`, waits.ts
 //!   `fromStore`): exports, agent turns, locks, the sign-in.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -527,11 +528,10 @@ impl Bridge {
     fn heard(&mut self, app: &App, event: &Value) {
         let feed = &app.feed;
         let id = event
-            .get("id")
-            .and_then(Value::as_str)
-            .or_else(|| event.get("project").and_then(Value::as_str))
+            .string("id")
+            .or_else(|| event.string("project"))
             .map(str::to_owned);
-        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+        match event.text("type") {
             "export" => {
                 let Some(id) = id else {
                     return;
@@ -542,13 +542,12 @@ impl Bridge {
                 let now = format!("{state}:{waiting}");
                 let was = self.last_export.insert(id.clone(), now.clone());
                 if state == "running" {
-                    let share = event.get("progress").and_then(Value::as_f64).unwrap_or(0.0);
+                    let share = event.number("progress").unwrap_or(0.0);
                     if !was.is_some_and(|was| was.starts_with("running")) {
                         feed.publish_about("export", "exporting", Some(&id), Severity::Info, None);
                     }
                     let phase = event
-                        .get("phase")
-                        .and_then(Value::as_str)
+                        .string("phase")
                         .map_or_else(String::new, |phase| format!(" · {phase}"));
                     feed.progress(
                         "export",
@@ -582,7 +581,7 @@ impl Bridge {
                         );
                     }
                     "done" => {
-                        let path = event.get("path").cloned().unwrap_or(Value::Null);
+                        let path = event.value_or_null("path");
                         feed.publish_about(
                             "export",
                             &format!("export done: {}", words(event.get("path"))),
@@ -620,7 +619,7 @@ impl Bridge {
                 let Some(id) = id.filter(|id| !id.is_empty()) else {
                     return;
                 };
-                if event.get("event").and_then(Value::as_str) != Some("status") {
+                if event.string("event") != Some("status") {
                     return;
                 }
                 if event.get("running") == Some(&Value::Bool(true)) {
@@ -655,17 +654,14 @@ impl Bridge {
                 let Some(id) = id else {
                     return;
                 };
-                let status = event.get("status").cloned().unwrap_or(Value::Null);
-                let Some(lock) = status.get("lock").and_then(Value::as_str) else {
+                let status = event.value_or_null("status");
+                let Some(lock) = status.string("lock") else {
                     return;
                 };
                 let holder = if lock == "held" {
                     Some("this machine".to_owned())
                 } else {
-                    status
-                        .get("holder")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
+                    status.owned_string("holder")
                 };
                 let Some(was) = self.last_holder.get(&id).cloned() else {
                     self.last_holder.insert(id, holder);
@@ -711,7 +707,7 @@ impl Bridge {
                 }
             }
             "account" => {
-                let account = event.get("account").cloned().unwrap_or(Value::Null);
+                let account = event.value_or_null("account");
                 let now = account.get("signed_in") == Some(&Value::Bool(true));
                 if self.signed_in.is_some_and(|was| was != now) {
                     let text = if now {
@@ -721,7 +717,7 @@ impl Bridge {
                             .unwrap_or("?");
                         format!("signed in as {email}")
                     } else {
-                        match account.get("problem").and_then(Value::as_str) {
+                        match account.string("problem") {
                             Some(problem) if !problem.is_empty() => {
                                 format!("signed out: {problem}")
                             }

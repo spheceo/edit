@@ -6,6 +6,7 @@
 //! What a page does with an effect is said here once: loaded and waited for as long as it's getting anywhere
 //! (`load`), a moment drawn (`seek`) and shot (`shot`), as effects.ts and frame_capture.ts did.
 
+use crate::fields::Fields as _;
 pub mod capture;
 pub mod chrome;
 pub mod evidence;
@@ -329,7 +330,7 @@ impl Page {
             Self::Chrome(page) => {
                 let seen = page.loads.count();
                 let answer = page.call("Page.navigate", json!({ "url": url }), wait)?;
-                if let Some(error) = answer.get("errorText").and_then(Value::as_str) {
+                if let Some(error) = answer.string("errorText") {
                     return Err(format!("Chrome couldn't load the page ({error})"));
                 }
                 // The page's own wait (`settle`) is what counts: a load that never fires is waited out there.
@@ -359,8 +360,7 @@ impl Page {
             wait,
         )?;
         let data = answer
-            .get("data")
-            .and_then(Value::as_str)
+            .string("data")
             .ok_or_else(|| format!("{} drew nothing", self.engine()))?;
         base64::engine::general_purpose::STANDARD
             .decode(data)
@@ -415,8 +415,7 @@ pub fn said(page: &Page) -> Result<Said, String> {
     )?;
     let list = |key: &str| -> Vec<String> {
         value
-            .get(key)
-            .and_then(Value::as_array)
+            .array(key)
             .map(|all| {
                 all.iter()
                     .filter_map(Value::as_str)
@@ -491,14 +490,14 @@ pub fn load(
         },
     )?;
     Ok(Loaded {
-        duration: done.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        duration: done.number("duration").unwrap_or(0.0),
         typing: done
             .get("typing")
             .and_then(|typing| serde_json::from_value(typing.clone()).ok())
             .unwrap_or_default(),
-        seek: done.get("seek").and_then(Value::as_bool).unwrap_or(false),
+        seek: done.boolean("seek").unwrap_or(false),
         ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        longest: done.get("longest").and_then(Value::as_f64).unwrap_or(0.0),
+        longest: done.number("longest").unwrap_or(0.0),
     })
 }
 
@@ -536,7 +535,7 @@ pub fn settle(page: &Page, poll: &str, waits: Waits, said: &Settling<'_>) -> Res
                 .and_then(Value::as_array)
                 .and_then(|all| {
                     all.iter()
-                        .find(|one| one.get("name").and_then(Value::as_str) == Some("TaskDuration"))
+                        .find(|one| one.string("name") == Some("TaskDuration"))
                 })
                 .and_then(|one| one.get("value"))
                 .and_then(Value::as_f64);
@@ -569,8 +568,7 @@ pub fn settle(page: &Page, poll: &str, waits: Waits, said: &Settling<'_>) -> Res
         if let Some(state) = state.filter(|state| !state.is_null()) {
             seen = true;
             errors = state
-                .get("errors")
-                .and_then(Value::as_array)
+                .array("errors")
                 .map(|all| {
                     all.iter()
                         .filter_map(Value::as_str)
@@ -579,19 +577,15 @@ pub fn settle(page: &Page, poll: &str, waits: Waits, said: &Settling<'_>) -> Res
                 })
                 .unwrap_or_default();
             // A video WebKit has no decoder for (its shim says so): drawn in Chrome, not waited on.
-            if let Some(media) = state.get("unplayable").and_then(Value::as_str) {
+            if let Some(media) = state.string("unplayable") {
                 return Err(format!("{} can't play {media} here", page.engine()));
             }
             if let Some(done) = state.get("done").filter(|done| !done.is_null()) {
                 return Ok(done.clone());
             }
             let blocked = now.duration_since(asked) > Duration::from_secs(1);
-            let unheard = state.get("unheard").and_then(Value::as_f64).unwrap_or(0.0) > 0.0;
-            let quiet = state
-                .get("quiet")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                .max(0.0);
+            let unheard = state.number("unheard").unwrap_or(0.0) > 0.0;
+            let quiet = state.number("quiet").unwrap_or(0.0).max(0.0);
             let last = if blocked || unheard {
                 now
             } else {
@@ -679,7 +673,7 @@ pub fn answered(page: &Page, expression: &str, time: f64, waits: Waits) -> Resul
         }
         Err(error) => return Err(error),
     };
-    if let Some(error) = answer.get("error").and_then(Value::as_str) {
+    if let Some(error) = answer.string("error") {
         return Err(format!(
             "its page threw at {time:.2} s: {}",
             crate::effects::first_lines(error)

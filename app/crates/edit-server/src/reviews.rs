@@ -30,6 +30,7 @@
 //!
 //! Review copies reuse matching export chunks and carry chapters and timed speaker transcripts, and the edit's timeline
 //! for the page to draw (`timeline.rs`).
+use crate::fields::Fields as _;
 mod ahead;
 mod copy;
 pub mod timeline;
@@ -199,8 +200,7 @@ impl Reviews {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| {
-                        let percent =
-                            event.get("progress").and_then(Value::as_f64).unwrap_or(0.) * 100.;
+                        let percent = event.number("progress").unwrap_or(0.) * 100.;
                         format!("exporting {}%", percent.round())
                     })
             }
@@ -327,11 +327,11 @@ fn versions_of(shared: Option<&Value>) -> Vec<Value> {
 }
 
 fn n_of(version: &Value) -> i64 {
-    version.get("n").and_then(Value::as_i64).unwrap_or(0)
+    version.signed("n").unwrap_or(0)
 }
 
 fn text_of<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    value.get(name).and_then(Value::as_str)
+    value.string(name)
 }
 
 /// The newest version shared of the project.
@@ -366,7 +366,7 @@ pub fn on_latest(state: &Value, project: &str) -> usize {
     notes_of(state)
         .filter(|note| {
             text_of(note, "project") == Some(project)
-                && note.get("version").and_then(Value::as_i64) == Some(latest)
+                && note.signed("version") == Some(latest)
                 && is_root(note)
                 && note.get("fromApp") != Some(&Value::Bool(true))
         })
@@ -464,7 +464,7 @@ pub fn share_now(
     let target = match published {
         Some(published) => {
             let mut target = json!({
-                "version": published.get("version").cloned().unwrap_or(Value::Null),
+                "version": published.value_or_null("version"),
                 "replace": replace,
             });
             if published.get("unchanged") == Some(&Value::Bool(true)) {
@@ -491,16 +491,8 @@ pub fn share_now(
         "target": target,
     });
     if let Some(published) = published {
-        put(
-            &mut share,
-            "version",
-            published.get("version").cloned().unwrap_or(Value::Null),
-        );
-        put(
-            &mut share,
-            "url",
-            published.get("url").cloned().unwrap_or(Value::Null),
-        );
+        put(&mut share, "version", published.value_or_null("version"));
+        put(&mut share, "url", published.value_or_null("url"));
     }
     if let Some(failed) = job.args.get("languageFailures") {
         put(&mut share, "languageFailures", failed.clone());
@@ -526,11 +518,7 @@ pub fn frame_now(project: &Project, version: Option<&Value>, ms: f64) -> i64 {
     let Some(version) = version else {
         return at;
     };
-    let clips = version
-        .get("clips")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let clips = version.items("clips").to_vec();
     // The topmost picture there on the export (the last listed of those under it).
     for entry in clips.iter().rev() {
         let (Some(id), Some(start), Some(duration)) = (
@@ -554,10 +542,8 @@ pub fn frame_now(project: &Project, version: Option<&Value>, ms: f64) -> i64 {
 fn bands_now(project: &Project, fix: &Value) -> Value {
     let ranges = fix.get("ranges").cloned().unwrap_or_else(|| json!([]));
     let mut spans: Vec<(i64, i64)> = fix
-        .get("clips")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("clips")
+        .iter()
         .filter_map(Value::as_str)
         .filter_map(|id| project.clips.iter().find(|clip| clip.id == id))
         .map(|clip| (clip.start, clip.end()))
@@ -620,7 +606,7 @@ pub async fn view(app: &Arc<App>, id: &str) -> Value {
         .filter(|note| text_of(note, "project") == Some(id))
         .collect();
     notes.sort_by(|a, b| {
-        let at = |note: &Value| note.get("ms").and_then(Value::as_f64).unwrap_or(0.0);
+        let at = |note: &Value| note.number("ms").unwrap_or(0.0);
         at(a).total_cmp(&at(b))
     });
     let edit_now = live
@@ -643,9 +629,9 @@ pub async fn view(app: &Arc<App>, id: &str) -> Value {
     let versions = versions_of(shared);
     let review = shared.map(|shared| {
         json!({
-            "url": if versions.is_empty() { Value::Null } else { shared.get("url").cloned().unwrap_or(Value::Null) },
-            "versions": versions.iter().map(|one| json!({ "n": n_of(one), "path": one.get("path").cloned().unwrap_or(Value::Null) })).collect::<Vec<_>>(),
-            "approved": shared.get("approved").cloned().unwrap_or(Value::Null),
+            "url": if versions.is_empty() { Value::Null } else { shared.value_or_null("url") },
+            "versions": versions.iter().map(|one| json!({ "n": n_of(one), "path": one.value_or_null("path") })).collect::<Vec<_>>(),
+            "approved": shared.value_or_null("approved"),
         })
     });
     let next = shared.map(|_| {
@@ -658,33 +644,33 @@ pub async fn view(app: &Arc<App>, id: &str) -> Value {
     let notes: Vec<Value> = notes
         .into_iter()
         .map(|note| {
-            let number = note.get("version").and_then(Value::as_i64);
+            let number = note.signed("version");
             let version = versions.iter().find(|one| Some(n_of(one)) == number);
-            let frame = match (&live, note.get("ms").and_then(Value::as_f64)) {
+            let frame = match (&live, note.number("ms")) {
                 (Some(live), Some(ms)) => json!(frame_now(&live.project, version, ms)),
                 _ => Value::Null,
             };
             let fix = note.get("fix").filter(|fix| fix.is_object()).map(|fix| {
                 json!({
-                    "summary": fix.get("summary").cloned().unwrap_or(Value::Null),
+                    "summary": fix.value_or_null("summary"),
                     "ranges": match &live {
                         Some(live) => bands_now(&live.project, fix),
-                        None => fix.get("ranges").cloned().unwrap_or(Value::Null),
+                        None => fix.value_or_null("ranges"),
                     },
                 })
             });
             json!({
-                "id": note.get("id").cloned().unwrap_or(Value::Null),
-                "version": note.get("version").cloned().unwrap_or(Value::Null),
-                "author": note.get("author").cloned().unwrap_or(Value::Null),
-                "text": note.get("text").cloned().unwrap_or(Value::Null),
-                "status": note.get("status").cloned().unwrap_or(Value::Null),
+                "id": note.value_or_null("id"),
+                "version": note.value_or_null("version"),
+                "author": note.value_or_null("author"),
+                "text": note.value_or_null("text"),
+                "status": note.value_or_null("status"),
                 "resolved": text_of(note, "status") == Some("done"),
-                "reply_to": note.get("parentId").cloned().unwrap_or(Value::Null),
+                "reply_to": note.value_or_null("parentId"),
                 "from_app": note.get("fromApp") == Some(&Value::Bool(true)),
                 "frame": frame,
                 "fix": fix,
-                "unfixed": note.get("unfixed").cloned().unwrap_or(Value::Null),
+                "unfixed": note.value_or_null("unfixed"),
                 "fixing": note.get("claimed").is_some() && note.get("fix").is_none() && note.get("unfixed").is_none(),
             })
         })
@@ -870,15 +856,10 @@ async fn inspection(
                 && audit.get("picture_check_pending").is_some()
         })
         .await?;
-        if let Some(files) = audit.get("source_text_unchecked").and_then(Value::as_array) {
+        if let Some(files) = audit.array("source_text_unchecked") {
             lines.push(format!("Source text still unchecked in {} file(s). Let the picture check finish or inspect the footage.",files.len()));
         }
-        for issue in audit
-            .get("issues")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for issue in audit.items("issues") {
             let label = match checks::kind_of(issue) {
                 "transition_without_cut" => "Transition without a cut",
                 "transition_glitch" => "Stray frame or gap in a transition",
@@ -1116,10 +1097,8 @@ fn one(name: &str, value: Value) -> Map<String, Value> {
 /// The languages a share goes up in, the version's own first.
 fn languages_in(args: &Map<String, Value>) -> Vec<String> {
     let mut asked: Vec<String> = args
-        .get("languages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .items("languages")
+        .iter()
         .filter_map(|code| code.as_str().map(str::to_owned))
         .collect();
     if asked.is_empty() {
@@ -1143,8 +1122,7 @@ fn with_language(
     value: Value,
 ) -> Result<Map<String, Value>, String> {
     let mut kept = args_of(app, project)?
-        .get(name)
-        .and_then(Value::as_object)
+        .object(name)
         .cloned()
         .unwrap_or_default();
     kept.insert(code.to_owned(), value);
@@ -1238,7 +1216,7 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
     match &ran {
         Ok(published) => {
             let failed = share_job(app, project).and_then(|job| {
-                let failed = job.args.get("languageFailures")?.as_object()?;
+                let failed = job.args.object("languageFailures")?;
                 Some(
                     failed
                         .values()
@@ -1332,8 +1310,7 @@ async fn run_share_steps(app: &Arc<App>, project: &str) -> Result<Published, Str
     if first.contains_key("export") && !first.contains_key("path") {
         let languages = languages_in(&first);
         let mut failed = first
-            .get("languageFailures")
-            .and_then(Value::as_object)
+            .object("languageFailures")
             .cloned()
             .unwrap_or_default();
         let already_failed = failed.len();
@@ -1427,8 +1404,7 @@ fn snapshot_path(app: &App, project: &str) -> PathBuf {
 /// The edit a share took, as it kept it.
 fn kept_edit(app: &App, project: &str, args: &Map<String, Value>) -> Option<Project> {
     let own = snapshot_path(app, project);
-    args.get("snapshot")
-        .and_then(Value::as_str)
+    args.string("snapshot")
         .filter(|path| Path::new(path) == own)
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice::<Project>(&bytes).ok())
@@ -1442,11 +1418,7 @@ fn export_asked(
     edit: &Project,
 ) -> Result<(edit_engine::export::ExportOptions, Option<String>), String> {
     let export = args.get("export").cloned().unwrap_or_else(|| json!({}));
-    let mut asked = export
-        .get("options")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let mut asked = export.object("options").cloned().unwrap_or_default();
     for (name, value) in REVIEW_EXPORT {
         asked.insert(name.to_owned(), json!(value));
     }
@@ -1622,8 +1594,7 @@ async fn export_step(
                 return Err("no such project".to_owned());
             };
             if args
-                .get("inspected")
-                .and_then(Value::as_u64)
+                .unsigned("inspected")
                 .is_some_and(|hash| hash != crate::wyhash::hash(live.json.as_bytes()))
             {
                 if let Some(Sharing::Check { message, .. }) =
@@ -1958,7 +1929,7 @@ fn begin_ahead(
     );
     let replace = args.get("replace") == Some(&Value::Bool(true));
     let latest = replace.then(|| newest_version(app, project)).flatten();
-    let share = args.get("id").and_then(Value::as_str).unwrap_or_default();
+    let share = args.text("id");
     let (_, prefix, assets) = folders_of(project, &made, latest.as_ref(), replace, share);
     let work = app.store.home().join("cache").join("reviews").join(project);
     std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
@@ -2100,10 +2071,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     if let Some(published) = args.get("published") {
         return Ok(Published {
             url: text_of(published, "url").unwrap_or_default().to_owned(),
-            version: published
-                .get("version")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
+            version: published.signed("version").unwrap_or(0),
             replaced: published.get("replaced") == Some(&Value::Bool(true)),
             unchanged: published.get("unchanged") == Some(&Value::Bool(true)),
         });
@@ -2118,11 +2086,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let own = languages.first().cloned().unwrap_or_default();
     let others: Vec<String> = languages.into_iter().skip(1).collect();
     // The review the version goes on: another project's when it's shared into one, else its own.
-    let source = args
-        .get("into")
-        .and_then(Value::as_str)
-        .unwrap_or(project)
-        .to_owned();
+    let source = args.string("into").unwrap_or(project).to_owned();
     let Some(chosen) = shareable(&listed, path.as_deref(), &own).or_else(|| {
         // An archived export (its file in the cloud only) is fetched back below.
         listed
@@ -2222,7 +2186,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let stop = app.reviews.stop_of(project);
     // The review link keeps its video and poster keys. Everything referenced
     // through metadata can change atomically, including same-size downloads.
-    let share_id = args.get("id").and_then(Value::as_str).unwrap_or_default();
+    let share_id = args.text("id");
     let (timeline, prefix, assets) =
         folders_of(project, &made_of, latest.as_ref(), replace, share_id);
     let full_key = full_key_of(&assets, &chosen.path);
@@ -2339,16 +2303,13 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let duration_ms = (chosen.frames as f64 / fps * 1000.0).round() as i64;
     // When the video's edit was taken: as the share noted it, else now when the export is the edit as it is now, else
     // unknown, and no note is marked by it.
-    let carries = args
-        .get("takenAt")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| {
-            if chosen.timeline.as_deref() == Some(exports::timeline_hash(&live.project).as_str()) {
-                now_ms()
-            } else {
-                0
-            }
-        });
+    let carries = args.unsigned("takenAt").unwrap_or_else(|| {
+        if chosen.timeline.as_deref() == Some(exports::timeline_hash(&live.project).as_str()) {
+            now_ms()
+        } else {
+            0
+        }
+    });
     let hand = Hand {
         project: project.to_owned(),
         source: source.clone(),
@@ -2484,7 +2445,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             let (Some(review_id), Some(url), Some(version)) = (
                 text_of(&answer, "reviewId"),
                 text_of(&answer, "url"),
-                answer.get("version").and_then(Value::as_i64),
+                answer.signed("version"),
             ) else {
                 return Err("the cloud didn't say which review it published to".to_owned());
             };
@@ -2718,7 +2679,7 @@ async fn published_before(app: &App, project: &str, id: &str) -> Option<(String,
         .query("reviews:get", &json!({ "sourceId": project }))
         .await
         .ok()?;
-    let found = review.get("versions")?.as_array()?.iter().find(|one| {
+    let found = review.array("versions")?.iter().find(|one| {
         one.get("n").is_some_and(Value::is_i64)
             && one.get("deleted") != Some(&Value::Bool(true))
             && one
@@ -3107,8 +3068,7 @@ async fn probe_json(path: &Path) -> Option<Value> {
 
 fn stream_of<'a>(probe: &'a Value, kind: &str) -> Option<&'a Value> {
     probe
-        .get("streams")?
-        .as_array()?
+        .array("streams")?
         .iter()
         .find(|one| text_of(one, "codec_type") == Some(kind))
 }
@@ -3259,9 +3219,9 @@ async fn probe_fields(path: &Path) -> Map<String, Value> {
         out.insert(
             "video".to_owned(),
             json!({
-                "width": video.get("width").cloned().unwrap_or(Value::Null),
-                "height": video.get("height").cloned().unwrap_or(Value::Null),
-                "codec": video.get("codec_name").cloned().unwrap_or(Value::Null),
+                "width": video.value_or_null("width"),
+                "height": video.value_or_null("height"),
+                "codec": video.value_or_null("codec_name"),
                 "bitRate": positive(video.get("bit_rate")),
             }),
         );
@@ -3270,9 +3230,9 @@ async fn probe_fields(path: &Path) -> Map<String, Value> {
         out.insert(
             "audio".to_owned(),
             json!({
-                "codec": audio.get("codec_name").cloned().unwrap_or(Value::Null),
+                "codec": audio.value_or_null("codec_name"),
                 "sampleRate": positive(audio.get("sample_rate")),
-                "channels": audio.get("channels").cloned().unwrap_or(Value::Null),
+                "channels": audio.value_or_null("channels"),
             }),
         );
     }
@@ -3539,9 +3499,7 @@ pub async fn full_behind(
     if let Some(prior) = app
         .jobs
         .get(&jobs::key_of("full", project, key))
-        .filter(|job| {
-            job.live() && job.args.get("path").and_then(Value::as_str) == Some(path.as_str())
-        })
+        .filter(|job| job.live() && job.args.string("path") == Some(path.as_str()))
     {
         for field in ["bytes", "modifiedNs", "up"] {
             if let Some(value) = prior.args.get(field) {
@@ -3549,10 +3507,9 @@ pub async fn full_behind(
             }
         }
     }
-    let expected = args.get("bytes").and_then(Value::as_u64);
+    let expected = args.unsigned("bytes");
     let stamp = args
-        .get("modifiedNs")
-        .and_then(Value::as_str)
+        .string("modifiedNs")
         .and_then(|v| v.parse::<u64>().ok());
     let job = app
         .jobs
@@ -3600,8 +3557,7 @@ pub async fn full_behind(
                 && stamp.is_none_or(|stamp| {
                     record
                         .rest
-                        .get("archiveModifiedNs")
-                        .and_then(Value::as_str)
+                        .string("archiveModifiedNs")
                         .is_none_or(|saved| saved.parse::<u64>().ok() == Some(stamp))
                 })
         });
@@ -3848,7 +3804,7 @@ async fn language_full(
         .query("reviews:get", &json!({ "sourceId": source }))
         .await
         .map_err(|error| error.message())?;
-    let versions = review.get("versions").and_then(Value::as_array);
+    let versions = review.array("versions");
     let languages = versions
         .into_iter()
         .flatten()
@@ -3906,17 +3862,12 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
             Ok(())
         }),
         crate::jobs::handler(app, "full", |app, job| async move {
-            let text = |name: &str| {
-                job.args
-                    .get(name)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            };
+            let text = |name: &str| job.args.owned_string(name);
             let (Some(name), Some(path), Some(key)) = (text("name"), text("path"), text("key"))
             else {
                 return Err(Resume::Gone("no file kept".to_owned()));
             };
-            let version = job.args.get("version").and_then(Value::as_i64);
+            let version = job.args.signed("version");
             let source = text("sourceId").unwrap_or_else(|| job.project.clone());
             let full = Full {
                 language: text("language"),
@@ -3999,8 +3950,7 @@ pub fn heard(
         note.insert("reviewId".to_owned(), json!(review));
         note.insert("project".to_owned(), json!(project));
         let version = one
-            .get("version")
-            .and_then(Value::as_i64)
+            .signed("version")
             .or_else(|| {
                 was.as_ref()
                     .and_then(|was| was.get("version"))
@@ -4151,11 +4101,7 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
             .query("reviews:changes", &json!({ "cursor": cursor }))
             .await
             .map_err(|error| error.message())?;
-        let given = answer
-            .get("notes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let given = answer.items("notes").to_vec();
         if given.is_empty()
             && answer.get("more") != Some(&Value::Bool(true))
             && answer
@@ -4210,12 +4156,7 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
             .iter()
             .filter_map(|row| text_of(row, "reviewId"))
             .collect();
-        for (project, was) in before
-            .get("shared")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-        {
+        for (project, was) in before.object("shared").into_iter().flatten() {
             let review = text_of(was, "reviewId").unwrap_or_default();
             let still = shared_of(&read(app), project)
                 .and_then(|now| text_of(now, "reviewId"))
@@ -4258,8 +4199,8 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
         let Some(was) = shared_of(&read(app), project).cloned() else {
             continue;
         };
-        let approved = row.get("approved").cloned().unwrap_or(Value::Null);
-        let version = |value: &Value| value.get("version").and_then(Value::as_i64);
+        let approved = row.value_or_null("approved");
+        let version = |value: &Value| value.signed("version");
         if was.get("approved").and_then(version) == version(&approved) {
             continue;
         }
@@ -4301,12 +4242,7 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
         .collect();
     let mut found = Vec::new();
     let state = read(app);
-    for (project, shared) in state
-        .get("shared")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
+    for (project, shared) in state.object("shared").into_iter().flatten() {
         if shared
             .get("approved")
             .is_some_and(|approved| !approved.is_null())
@@ -4333,10 +4269,8 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
         };
         let known = read(app);
         let missed: Vec<Value> = review
-            .get("notes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .items("notes")
+            .iter()
             .filter(|one| {
                 let id = text_of(one, "noteId");
                 id.is_some_and(|id| known.get("notes").and_then(|notes| notes.get(id)).is_none())
@@ -4505,7 +4439,7 @@ pub async fn approve(app: &Arc<App>, project: &str) -> Result<Value, String> {
         )
         .await
         .map_err(|error| error.message())?;
-    let approved = answer.get("approved").cloned().unwrap_or(Value::Null);
+    let approved = answer.value_or_null("approved");
     update(app, |state| {
         if let Some(shared) = state
             .get_mut("shared")
@@ -4700,11 +4634,7 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
             .mutation("reviews:remove", &json!({ "sourceId": project }))
             .await
             .map_err(|error| error.message())?;
-        let mut keys: Vec<String> = answer
-            .get("keys")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+        let mut keys: Vec<String> = answer.items("keys").iter()
             .filter_map(Value::as_str)
             .filter(|key| key.starts_with(&prefix))
             .map(str::to_owned)
@@ -4727,7 +4657,7 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
         forget(app, project);
         let _ = std::fs::remove_dir_all(app.store.home().join("cache").join("reviews").join(project));
         let removed = answer.get("removed") == Some(&Value::Bool(true));
-        let count = |name: &str| answer.get(name).and_then(Value::as_u64).unwrap_or(0);
+        let count = |name: &str| answer.unsigned(name).unwrap_or(0);
         let name = app.store.get(project).map_or_else(|| project.to_owned(), |live| live.project.name.clone());
         crate::diag::info(
             "review",
@@ -4847,12 +4777,7 @@ pub async fn review_target(app: &App, input: &str) -> Result<String, String> {
         Some(code) => token(url).as_ref() == Some(code),
         None => review == Some(text),
     };
-    for (project, shared) in read(app)
-        .get("shared")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
+    for (project, shared) in read(app).object("shared").into_iter().flatten() {
         if matches(
             text_of(shared, "url").unwrap_or_default(),
             text_of(shared, "reviewId"),

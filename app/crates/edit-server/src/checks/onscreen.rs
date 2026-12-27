@@ -669,17 +669,18 @@ pub(crate) fn showings<'a>(
     // A long edit can have thousands of unrelated words. Compare only against showings still open.
     let mut active: Vec<usize> = Vec::new();
     for (time, lines) in reads {
-        active.retain(|i| time - out[*i].to <= SAME_SHOWING);
+        active.retain(|&i| out.get(i).is_some_and(|one| time - one.to <= SAME_SHOWING));
         for line in lines {
             let word = letters(&line.t);
             if word.chars().count() < 3 || camera_stamp(line) || overlap(line.b, view) < 0.3 {
                 continue;
             }
-            let same = active.iter().rev().find(|i| {
-                let one = &out[**i];
-                overlap(one.area, line.b) > 0.5 && alike(&letters(&one.text), &word)
+            let same = active.iter().rev().copied().find(|&i| {
+                out.get(i).is_some_and(|one| {
+                    overlap(one.area, line.b) > 0.5 && alike(&letters(&one.text), &word)
+                })
             });
-            match same.map(|i| &mut out[*i]) {
+            match same.and_then(|i| out.get_mut(i)) {
                 Some(one) => {
                     if line.t.len() > one.text.len() {
                         one.text.clone_from(&line.t);

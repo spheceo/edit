@@ -6,6 +6,7 @@
 //! eaten the backslash of three `\s` in them, which made every "s" a space while the phrase's lines were measured:
 //! they're `\s` again here).
 
+use crate::fields::Fields as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -299,7 +300,7 @@ fn in_chrome(
     };
     // Chrome's own user agent without "Headless": X answers a HeadlessChrome one with a 403.
     let version = call("Browser.getVersion", json!({}), None)?;
-    if let Some(agent) = version.get("userAgent").and_then(Value::as_str) {
+    if let Some(agent) = version.string("userAgent") {
         let plain = headless_free(agent);
         call(
             "Network.setUserAgentOverride",
@@ -314,8 +315,7 @@ fn in_chrome(
             None,
         )?;
         let data = answer
-            .get("data")
-            .and_then(Value::as_str)
+            .string("data")
             .ok_or("Chrome returned no screenshot")?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
@@ -356,7 +356,7 @@ fn in_chrome(
                     error.chars().take(200).collect::<String>()
                 )
             })?;
-        if let Some(error) = drawn.get("error").and_then(Value::as_str) {
+        if let Some(error) = drawn.string("error") {
             return Err(error.to_owned());
         }
         let (width, height) = (number(&drawn, "width"), number(&drawn, "height"));
@@ -392,7 +392,7 @@ fn in_chrome(
     let archived = parsed.host_str() == Some("web.archive.org");
     let seen = page.loads.count();
     let navigation = call("Page.navigate", json!({ "url": url }), None)?;
-    if let Some(error) = navigation.get("errorText").and_then(Value::as_str) {
+    if let Some(error) = navigation.string("errorText") {
         return Err(format!("the source page did not load: {error}"));
     }
     let wait = if archived {
@@ -427,7 +427,7 @@ fn in_chrome(
     if data.is_null() {
         return Err("the source page could not be read".to_owned());
     }
-    if let Some(error) = data.get("error").and_then(Value::as_str) {
+    if let Some(error) = data.string("error") {
         return Err(error.to_owned());
     }
     std::thread::sleep(Duration::from_millis(500));
@@ -460,8 +460,7 @@ fn in_chrome(
     let found = rects(data.get("lines"));
     let column = column_of(data.get("column"));
     let page_height = data
-        .get("pageHeight")
-        .and_then(Value::as_f64)
+        .number("pageHeight")
         .filter(|height| *height > 0.0)
         .unwrap_or(1400.0);
     let around = match column {
@@ -479,16 +478,8 @@ fn in_chrome(
     shot(clip, whole.is_some() || around.is_some())?;
     Ok(Capture {
         path: path.to_string_lossy().into_owned(),
-        url: data
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or(url)
-            .to_owned(),
-        title: data
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        url: data.string("url").unwrap_or(url).to_owned(),
+        title: data.text("title").to_owned(),
         width: clip.width,
         height: clip.height,
         lines: (!found.is_empty()).then(|| lines_in(&found, clip)),
@@ -511,21 +502,21 @@ fn headless_free(agent: &str) -> String {
 }
 
 fn number(value: &Value, key: &str) -> f64 {
-    value.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+    value.number(key).unwrap_or(0.0)
 }
 
 fn rect_of(value: &Value) -> Option<Rect> {
     Some(Rect {
-        x: value.get("x")?.as_f64()?,
-        y: value.get("y")?.as_f64()?,
-        width: value.get("width")?.as_f64()?,
-        height: value.get("height")?.as_f64()?,
+        x: value.number("x")?,
+        y: value.number("y")?,
+        width: value.number("width")?,
+        height: value.number("height")?,
     })
 }
 
 fn column_of(value: Option<&Value>) -> Option<(f64, f64)> {
     let value = value?;
-    Some((value.get("left")?.as_f64()?, value.get("right")?.as_f64()?))
+    Some((value.number("left")?, value.number("right")?))
 }
 
 #[cfg(test)]

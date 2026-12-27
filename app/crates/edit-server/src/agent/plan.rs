@@ -4,6 +4,7 @@
 //! day, at API prices (`<home>/claude-usage.json`, each session's running total in `<home>/claude-sessions.json` so a
 //! resumed session's carried-over total isn't counted twice).
 
+use crate::fields::Fields as _;
 use std::path::Path;
 
 use regex::Regex;
@@ -405,12 +406,7 @@ pub(super) fn interval(days: &Map<String, Value>, from: u64, to: u64) -> f64 {
     }
     let mut total = 0.;
     for day in days.values() {
-        for sample in day
-            .get("times")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for sample in day.items("times") {
             let (Some(end), Some(cost)) = (
                 sample.get(0).and_then(Value::as_u64),
                 sample.get(1).and_then(Value::as_f64),
@@ -435,13 +431,20 @@ pub(super) fn interval(days: &Map<String, Value>, from: u64, to: u64) -> f64 {
 pub fn days_kept(home: &Path) -> Vec<Value> {
     let mut days: Vec<_> = read_usage(home).into_iter().collect();
     days.sort_by(|a, b| a.0.cmp(&b.0));
-    days.into_iter().map(|(day,data)| {
-        let mut rows: Vec<_>=data.get("calls").and_then(Value::as_object).into_iter().flatten()
-            .filter_map(|(key,value)|Some((key,value.get(0)?.as_f64()?,value.get(1)?.as_u64()?)))
-            .collect();
-        rows.sort_by(|a,b| b.1.total_cmp(&a.1));
-        json!({"day":day,"rows":rows,"limits":data.get("limits").and_then(Value::as_u64).unwrap_or_default()})
-    }).collect()
+    days.into_iter()
+        .map(|(day, data)| {
+            let mut rows: Vec<_> = data
+                .object("calls")
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| {
+                    Some((key, value.get(0)?.as_f64()?, value.get(1)?.as_u64()?))
+                })
+                .collect();
+            rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+            json!({"day":day,"rows":rows,"limits":data.unsigned("limits").unwrap_or_default()})
+        })
+        .collect()
 }
 
 /// Records one Claude call's cost (dollars at API prices) under `label` (blocking: two small files in `home`).
@@ -518,7 +521,7 @@ pub fn limit_hit(home: &Path, now: u64) {
         .entry(day_of(now))
         .or_insert_with(|| json!({ "calls": {}, "limits": 0 }));
     if let Some(day) = day.as_object_mut() {
-        let limits = day.get("limits").and_then(Value::as_u64).unwrap_or(0) + 1;
+        let limits = day.unsigned("limits").unwrap_or(0) + 1;
         day.insert("limits".to_owned(), json!(limits));
     }
     keep_days(&mut days);

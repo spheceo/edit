@@ -9,6 +9,7 @@
 //! The other edits' names are read in the background, kept a quarter of an hour by channel; until then none is known
 //! and nothing waits.
 
+use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -628,7 +629,7 @@ pub fn research(app: &App, project: &str) -> String {
     let mut out = crate::names::known(app, project);
     for article in crate::research::articles(app.store.home(), project) {
         for key in ["title", "text"] {
-            let text = article.get(key).and_then(Value::as_str);
+            let text = article.string(key);
             out.extend(text.map(str::to_owned));
         }
     }

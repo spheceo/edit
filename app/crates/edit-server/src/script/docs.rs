@@ -4,6 +4,7 @@
 //! with the person's Edit sign-in. A full export is remembered as the script's Doc (`docExport`); a draft
 //! ("(DRAFT) …") is not.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -118,9 +119,7 @@ async fn folder(app: &App) -> Result<String, String> {
         json_body(&json!({"name": FOLDER, "mimeType": FOLDER_MIME})),
     )
     .await?;
-    made.get("id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    made.owned_string("id")
         .ok_or_else(|| "Google made no folder.".to_owned())
 }
 
@@ -187,9 +186,7 @@ pub async fn export_doc(
             Some((format!("multipart/related; boundary={boundary}"), body)),
         )
         .await?;
-        let doc = made
-            .get("id")
-            .and_then(Value::as_str)
+        let doc = made.string("id")
             .ok_or("Google made no Doc.")?
             .to_owned();
         // Anyone with the link can edit; nobody can find it by searching, as Repack shares.
@@ -202,9 +199,9 @@ pub async fn export_doc(
         .await?;
         Ok::<Value, String>(doc_file(
             &doc,
-            made.get("name").and_then(Value::as_str).unwrap_or(&title),
+            made.string("name").unwrap_or(&title),
             draft,
-            made.get("createdTime").and_then(Value::as_str),
+            made.string("createdTime"),
             false,
         ))
     }
@@ -275,9 +272,7 @@ pub async fn list_docs(app: &App, id: &str) -> Result<Value, String> {
     )
     .await?;
     Ok(json!(found
-        .get("files")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice)
+        .items("files")
         .iter()
         .map(|file| doc_file(
             store::text(file, "id"),
@@ -285,7 +280,7 @@ pub async fn list_docs(app: &App, id: &str) -> Result<Value, String> {
             file.pointer(&format!("/appProperties/{KIND_PROPERTY}"))
                 .and_then(Value::as_str)
                 == Some("draft"),
-            file.get("createdTime").and_then(Value::as_str),
+            file.string("createdTime"),
             file.get("trashed") == Some(&json!(true)),
         ))
         .collect::<Vec<_>>()))
@@ -340,14 +335,11 @@ pub async fn doc_comments(
         .pointer(&format!("/appProperties/{SCRIPT_PROPERTY}"))
         .and_then(Value::as_str)
         == Some(id)
-        && file
-            .get("parents")
-            .and_then(Value::as_array)
-            .is_some_and(|parents| {
-                parents
-                    .iter()
-                    .any(|one| one.as_str() == Some(home.as_str()))
-            });
+        && file.array("parents").is_some_and(|parents| {
+            parents
+                .iter()
+                .any(|one| one.as_str() == Some(home.as_str()))
+        });
     if !ours {
         return Err("That Doc is not one of this script's exports.".to_owned());
     }
@@ -363,13 +355,7 @@ pub async fn doc_comments(
             path.push_str(&format!("&pageToken={}", encode(&page)));
         }
         let found = google(app, Method::GET, &path, None).await?;
-        comments.extend(
-            found
-                .get("comments")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        );
+        comments.extend(found.items("comments").to_vec());
         page = store::text(&found, "nextPageToken").to_owned();
         if page.is_empty() || comments.len() >= 2000 {
             break;

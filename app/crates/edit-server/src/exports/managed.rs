@@ -8,6 +8,7 @@
 //! A record with neither, from before they were kept, counts as saved, unless the retention stamp it was given
 //! (retention.rs) still fits its file in one of Edit's export folders.
 
+use crate::fields::Fields as _;
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
@@ -82,7 +83,7 @@ fn seconds(meta: &std::fs::Metadata) -> u64 {
 }
 
 fn same(was: &Value, now: &Value) -> bool {
-    let number = |of: &Value, name: &str| of.get(name).and_then(Value::as_u64);
+    let number = |of: &Value, name: &str| of.unsigned(name);
     if was.get("drive") != Some(&Value::Bool(true)) {
         return was == now;
     }

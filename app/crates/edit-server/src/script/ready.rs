@@ -18,6 +18,7 @@
 //!
 //! A script written before this has no `check` and is left as it was: ready once written.
 
+use crate::fields::Fields as _;
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
@@ -64,9 +65,7 @@ fn blocker(kind: &str, source: Option<u64>, reason: &str) -> Value {
 
 /// The blockers an answer gives, or what's wrong with them.
 pub fn blockers_in(answer: &Value, script: &Value) -> Result<Vec<Value>, String> {
-    let given = answer
-        .get("blockers")
-        .and_then(Value::as_array)
+    let given = answer.array("blockers")
         .ok_or("Give blockers: what still keeps the script from being ready to edit, or [] when nothing does.")?;
     let last = brief(script).len() as u64;
     given
@@ -97,10 +96,7 @@ pub fn blockers_in(answer: &Value, script: &Value) -> Result<Vec<Value>, String>
 // ------------------------------------------------------------------------------------------------- the brief
 
 fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    value.items(field)
 }
 
 /// What a new compilation is asked to cover: its links, then the cases named without one.
@@ -131,7 +127,7 @@ fn brief(script: &Value) -> Vec<Value> {
 
 /// The input a recording is of: as it says, else the one with its link.
 pub fn source_of(script: &Value, part: &Value) -> Option<u64> {
-    if let Some(source) = part.get("source").and_then(Value::as_u64) {
+    if let Some(source) = part.unsigned("source") {
         return Some(source);
     }
     let inputs = brief(script);
@@ -159,7 +155,7 @@ pub fn claim(script: &Value, parts: &[Value], part: &Value) -> Option<u64> {
         let coming = |source: u64| {
             list(script, "missing")
                 .iter()
-                .any(|one| one.get("source").and_then(Value::as_u64) == Some(source))
+                .any(|one| one.unsigned("source") == Some(source))
         };
         list(script, "brief")
             .iter()
@@ -193,7 +189,7 @@ pub fn leave(script: &mut Value, source: u64) {
     let still = |field: &str| {
         list(script, field)
             .iter()
-            .any(|one| one.get("source").and_then(Value::as_u64) == Some(source))
+            .any(|one| one.unsigned("source") == Some(source))
     };
     if still("missing") || still("parts") {
         return;
@@ -424,8 +420,7 @@ pub fn asks(script: &Value) -> String {
         .iter()
         .map(|one| {
             let source = one
-                .get("source")
-                .and_then(Value::as_u64)
+                .unsigned("source")
                 .map_or_else(String::new, |source| format!(" (source {source})"));
             format!("- {}{source}: {}", text(one, "type"), text(one, "reason"))
         })
@@ -455,10 +450,7 @@ pub fn set(script: &mut Value, blockers: Vec<Value>, pending: bool) {
             let fields = store::object(&mut one);
             fields.remove("seen");
             if let Some(gap) = gap {
-                fields.insert(
-                    "seen".to_owned(),
-                    gap.get("type").cloned().unwrap_or(Value::Null),
-                );
+                fields.insert("seen".to_owned(), gap.value_or_null("type"));
             }
             one
         })
@@ -536,10 +528,7 @@ pub fn of(script: &Value) -> Option<Value> {
         "attention"
     };
     row.insert("state".to_owned(), json!(state));
-    row.insert(
-        "at".to_owned(),
-        check.get("at").cloned().unwrap_or(Value::Null),
-    );
+    row.insert("at".to_owned(), check.value_or_null("at"));
     row.insert("reasons".to_owned(), json!(why(&open)));
     Some(Value::Object(row))
 }
@@ -550,7 +539,7 @@ pub fn shown(row: &Value, now: u64) -> Value {
         return Value::Null;
     };
     let mut state = state.clone();
-    let at = state.get("at").and_then(Value::as_u64).unwrap_or(0);
+    let at = state.unsigned("at").unwrap_or(0);
     if text(&state, "state") == "writing" && now.saturating_sub(at) > PENDING_MS {
         let mut why = list(&state, "reasons").to_vec();
         why.push(json!(CUT_OFF));

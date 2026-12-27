@@ -1,5 +1,6 @@
 // Guest review text is untrusted. Once read, the project stays restricted
 // through retries, subagents and automatic follow-ups until a new team turn.
+use crate::fields::Fields as _;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -119,16 +120,14 @@ impl Guard {
             return Ok(());
         };
         let given = |v: &Value| {
-            v.get("url")
-                .and_then(Value::as_str)
+            v.string("url")
                 .and_then(link)
                 .is_some_and(|key| turn.links.contains(&key))
         };
         let blocked = match tool {
             // A media id belongs to this edit. A path opens an arbitrary local file.
             "look_at_media" => args
-                .get("path")
-                .and_then(Value::as_str)
+                .string("path")
                 .is_some_and(|path| !path.trim().is_empty()),
             // An unattended guest turn cannot teach future projects. A team member
             // may explicitly request a lesson from past notes using pull_feedback.
@@ -137,13 +136,11 @@ impl Guard {
             }
             "import_link" | "read_youtube" => !given(args),
             "channel_videos" => !args
-                .get("channel")
-                .and_then(Value::as_str)
+                .string("channel")
                 .and_then(link)
                 .is_some_and(|key| turn.links.contains(&key)),
             "import_broll" => !args
-                .get("ranges")
-                .and_then(Value::as_array)
+                .array("ranges")
                 .is_some_and(|ranges| !ranges.is_empty() && ranges.iter().all(given)),
             "list_projects"
             | "search_web"
@@ -175,20 +172,17 @@ impl Guard {
             _ => false,
         };
         if blocked
-            || args
-                .get("project_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| {
-                    if id.is_empty() || id == project {
-                        return false;
-                    }
-                    // Only the team member can name another edit. A project
-                    // ID introduced in a guest note grants no read permission.
-                    !(turn.team_started
-                        && turn.references.contains(id)
-                        && super::READ_ELSEWHERE.contains(&tool)
-                        && store.is_some_and(|store| same_channel(store, project, id)))
-                })
+            || args.string("project_id").is_some_and(|id| {
+                if id.is_empty() || id == project {
+                    return false;
+                }
+                // Only the team member can name another edit. A project
+                // ID introduced in a guest note grants no read permission.
+                !(turn.team_started
+                    && turn.references.contains(id)
+                    && super::READ_ELSEWHERE.contains(&tool)
+                    && store.is_some_and(|store| same_channel(store, project, id)))
+            })
         {
             return Err(format!("{tool} isn't available while fixing review notes. Only edit this video. Mark requests outside it feedback_unfixed for the team to decide."));
         }

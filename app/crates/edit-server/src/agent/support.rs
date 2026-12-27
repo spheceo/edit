@@ -4,6 +4,7 @@
 //! checking, signing_in, ready, needs_login or error. A turn waits while one runs; once it ends ready, the messages
 //! waiting for a sign-in go (`agent::resume_after_login`).
 
+use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -152,17 +153,13 @@ impl Support {
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         {
-            inner.build = saved
-                .get("build")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            inner.stored = saved.get("stored").and_then(Value::as_bool) == Some(true);
-            inner.unverified = saved.get("unverified").and_then(Value::as_bool) == Some(true);
+            inner.build = saved.owned_string("build");
+            inner.stored = saved.boolean("stored") == Some(true);
+            inner.unverified = saved.boolean("unverified") == Some(true);
             if let Some(state) = saved.get("state") {
-                let phase = state.get("phase").and_then(Value::as_str).unwrap_or("idle");
+                let phase = state.string("phase").unwrap_or("idle");
                 if PHASES.contains(&phase) {
-                    let text =
-                        |key: &str| state.get(key).and_then(Value::as_str).map(str::to_owned);
+                    let text = |key: &str| state.owned_string(key);
                     inner.status = Status {
                         phase: phase.to_owned(),
                         message: text("message").unwrap_or_default(),
@@ -170,7 +167,7 @@ impl Support {
                         url: None,
                         path: text("path"),
                         version: text("version"),
-                        checked_at: state.get("checkedAt").and_then(Value::as_u64),
+                        checked_at: state.unsigned("checkedAt"),
                         checks: Vec::new(),
                     };
                 }
@@ -634,8 +631,7 @@ impl Support {
             .chain(trimmed.lines().rev())
             .find_map(|line| {
                 serde_json::from_str::<Value>(line).ok().filter(|value| {
-                    value.get("type").and_then(Value::as_str) == Some("result")
-                        || value.get("subtype").is_some()
+                    value.string("type") == Some("result") || value.get("subtype").is_some()
                 })
             });
         let error = match &result {
@@ -744,11 +740,8 @@ impl Support {
         let status: Value = serde_json::from_str(auth.trim()).unwrap_or(Value::Null);
         self.check(
             "Saved sign-in",
-            status.get("loggedIn").and_then(Value::as_bool) == Some(true),
-            status
-                .get("authMethod")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown"),
+            status.boolean("loggedIn") == Some(true),
+            status.string("authMethod").unwrap_or("unknown"),
         );
         let (ok, auth_failed, error) = self.probe(&binary, cancel, claude::environment()).await;
         if ok {

@@ -3,6 +3,7 @@
 //! write is hidden from them: not listed, not opened, no agent work on it. A channel's script (Edit V2) is the
 //! channel's alone: the channel given is all it takes to make, see and write it.
 
+use crate::fields::Fields as _;
 use std::collections::HashSet;
 
 use serde_json::Value;
@@ -26,13 +27,13 @@ pub fn has(id: &str, given: Option<&HashSet<String>>) -> bool {
 }
 
 fn text<'a>(script: &'a Value, field: &str) -> Option<&'a str> {
-    script.get(field).and_then(Value::as_str)
+    script.string(field)
 }
 
 /// The kind of work a script (or its row) is.
 pub fn work_of(script: &Value) -> &'static str {
     let kind = text(script, "kind").unwrap_or("interrogation");
-    if script.get("compilation").and_then(Value::as_bool) == Some(true) {
+    if script.boolean("compilation") == Some(true) {
         return match kind {
             "courtroom" => COURTROOM_COMPILATION,
             "foia" => FOIA_COMPILATION,

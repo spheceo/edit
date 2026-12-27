@@ -109,10 +109,7 @@ pub const CANT_MAKE: &str =
 
 /// A style as projects name it (`bodycam`).
 pub fn style_name(style: Style) -> String {
-    serde_json::to_value(style)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "bodycam".to_owned())
+    style.name().to_owned()
 }
 
 /// Whether work names a channel (Edit V2's); none and "" are no channel's (V1).
@@ -178,9 +175,11 @@ pub fn may_work(shape: &Shape, given: Option<&HashSet<String>>) -> bool {
 
 /// Whether they may start a project of `style` (a subtitled video starts as one too).
 pub fn may_start(style: Style, given: Option<&HashSet<String>>) -> bool {
-    given.is_none_or(|given| {
-        given.contains(&format!("edit.{}", style_name(style))) || given.contains("video.subtitles")
-    })
+    style != Style::Shorts
+        && given.is_none_or(|given| {
+            given.contains(&format!("edit.{}", style_name(style)))
+                || given.contains("video.subtitles")
+        })
 }
 
 /// Whether they may make a full edit of `style` (a script import, a script).
@@ -239,7 +238,7 @@ mod tests {
     #[test]
     fn nobody_signed_in_may_do_everything() {
         assert!(may_work(&shape(Style::Courtroom, Some("x")), None));
-        assert!(may_start(Style::Shorts, None));
+        assert!(!may_start(Style::Shorts, None));
         assert!(refusal_of(&Shape::default(), &Shape::default(), None).is_none());
     }
 

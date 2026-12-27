@@ -12,9 +12,7 @@
 //!
 //! Channels and groups are kept as mamagi sends them (JSON), read through
 //! accessors: the page reads every field, and a field mamagi adds reaches
-//! it without a change here. Add-ons (addons.ts) aren't here yet: every
-//! channel makes long-form edits from a case's footage, as one with none set
-//! does (MIGRATION.md).
+//! it without a change here.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,11 +45,10 @@ const ADDON_PREFIX: &str = "addon-";
 pub const MOVE_ORIGIN: &str = "ui-home";
 
 /// The styles and how they're named (model.ts `STYLES`), with their narrators (styles.ts `VOICES`).
-const STYLES: [(&str, &str, Option<&str>); 4] = [
+const STYLES: [(&str, &str, Option<&str>); 3] = [
     ("bodycam", "Bodycam", Some(HOUSE_VOICE)),
     ("interrogation", "Interrogation", None),
     ("courtroom", "Courtroom", Some("vVj9i7yXuhHiV9JHF0kj")),
-    ("shorts", "Shorts", None),
 ];
 
 /// A lane's place in the library.
@@ -113,10 +110,7 @@ pub fn masked(channel: &Value) -> bool {
 /// The style a channel's edits are made in: the one set on its page, else its narration's (the editor's recording
 /// an interrogation, a voice bodycam).
 pub fn style_of(channel: &Value) -> Style {
-    let set = channel
-        .get("style")
-        .filter(|style| !style.is_null())
-        .and_then(|style| serde_json::from_value::<Style>(style.clone()).ok());
+    let set = text(channel, "style").and_then(creation_style);
     set.unwrap_or_else(|| {
         let recorded = channel
             .get("narration")
@@ -596,45 +590,18 @@ pub async fn token_carries(app: &App, keys: &[String]) -> bool {
     !missing()
 }
 
-/// Dec 18: The port stopped offering the forms set by the channel's Shorts add-on.
-pub fn with_made(mut channel: Value) -> Value {
-    let forms = crate::addons::forms_of(key_of(&channel));
-    if let Some(fields) = channel.as_object_mut().filter(|_| forms != ["long"]) {
-        fields.insert("forms".to_owned(), json!(forms));
-    }
-    channel
+/// Saved edits can still use retired styles. Only active styles can start a new edit.
+pub fn creation_style(name: &str) -> Option<Style> {
+    Style::named(name).filter(|_| known_style(name))
 }
 
-/// Dec 18: The port ignored the Shorts add-on when choosing the frame of a new edit.
-pub fn frame_of(channel: &Value, form: Option<&str>, given: Settings) -> ApiResult<Settings> {
-    let forms = crate::addons::forms_of(key_of(channel));
+/// Older clients sent a form with both creation requests. Never silently change the requested format.
+pub fn check_form(form: Option<&Value>) -> Result<(), &'static str> {
     match form {
-        Some("short") if !forms.contains(&"short") => {
-            return Err(bad(format!(
-                "{} doesn't make Shorts: its edits are long form.",
-                title_of(channel)
-            )))
-        }
-        Some("long") if !forms.contains(&"long") => {
-            return Err(bad(format!("{} makes Shorts only.", title_of(channel))));
-        }
-        None | Some("long" | "short") => {}
-        Some(_) => return Err(bad("form is \"long\" or \"short\"")),
+        None | Some(Value::Null) => Ok(()),
+        Some(value) if value == "long" => Ok(()),
+        _ => Err("Only long-form edits can be started."),
     }
-    if forms == ["long"] {
-        return Ok(given);
-    }
-    let (width, height) = if form == Some("short") || forms == ["short"] {
-        (1080, 1920)
-    } else {
-        let wide = Settings::default();
-        (wide.width, wide.height)
-    };
-    Ok(Settings {
-        width,
-        height,
-        ..given
-    })
 }
 
 /// `POST /api/projects` with a channel: made with no channel, then given it in a save held to the kinds rule on
@@ -661,9 +628,7 @@ pub async fn create_channel_project(
         return Err(ApiError::new(StatusCode::FORBIDDEN, NOT_GIVEN));
     }
     let compilation = body.boolean("compilation")?;
-    let form = body.string("form")?;
     tokio::join!(refresh(app), crate::skills::refresh(app));
-    let frame = frame_of(&channel, form.as_deref(), settings)?;
     let channel_compilation = channel
         .get("compilation")
         .and_then(Value::as_bool)
@@ -673,7 +638,7 @@ pub async fn create_channel_project(
     let live = blocking(move || {
         let made = app
             .store
-            .create_as(&name, style, frame, !person)
+            .create_as(&name, style, settings, !person)
             .map_err(bad)?;
         let id = made.project.id.clone();
         let given = kinds::starting_on(&channel_key, || {
@@ -1152,57 +1117,19 @@ pub async fn prepare_edit(app: &Arc<App>, id: &str, choice: Option<Value>) -> Ap
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn new_edit_follows_channel_forms() {
-        let key = "frame-of-test";
-        let channel = json!({"key": key, "title": "Test"});
-        let given = Settings {
-            width: 100,
-            height: 100,
-            fps: 24,
-            ntsc: true,
-        };
-        assert!(with_made(channel.clone()).get("forms").is_none());
-        assert_eq!(frame_of(&channel, None, given).unwrap().width, 100);
-        assert!(frame_of(&channel, Some("short"), given).is_err());
-
-        let place = crate::addons::lane_key(key, "edit");
-        for (setting, forms) in [
-            ("short", json!(["short"])),
-            ("both", json!(["long", "short"])),
-        ] {
-            crate::addons::index()
-                .write()
-                .at
-                .entry(place.clone())
-                .or_default()
-                .insert(
-                    "short-form".into(),
-                    crate::addons::Item {
-                        on: true,
-                        settings: json!({"forms": setting}).as_object().unwrap().clone(),
-                        from: "channel",
-                        key: place.clone(),
-                        latest: None,
-                    },
-                );
-            assert_eq!(with_made(channel.clone())["forms"], forms);
-            let short = frame_of(&channel, Some("short"), given).unwrap();
-            assert_eq!(
-                (short.width, short.height, short.fps, short.ntsc),
-                (1080, 1920, 24, true)
-            );
-            let default = frame_of(&channel, None, given).unwrap();
-            assert_eq!(default.width, if setting == "short" { 1080 } else { 1920 });
-            assert_eq!(
-                frame_of(&channel, Some("long"), given).is_ok(),
-                setting == "both"
-            );
-        }
-        crate::addons::index().write().at.remove(&place);
-    }
-
     use super::*;
+
+    #[test]
+    fn old_channel_settings_never_select_a_retired_style() {
+        assert_eq!(
+            style_of(&json!({"style":"shorts","narration":{"kind":"recorded"}})),
+            Style::Interrogation
+        );
+        assert_eq!(creation_style("shorts"), None);
+        assert!(check_form(None).is_ok());
+        assert!(check_form(Some(&json!("long"))).is_ok());
+        assert!(check_form(Some(&json!("short"))).is_err());
+    }
 
     #[test]
     fn lanes_and_places() {

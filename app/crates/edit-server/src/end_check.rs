@@ -103,12 +103,6 @@ const FIXABLE: &[&str] = &[
     "viewer_over_cut",
     "intro_uncaptioned",
     "intro_required_sound_missing",
-    "short_length",
-    "short_unfilled",
-    "short_subject_off",
-    "short_unsubtitled",
-    "short_no_music",
-    "short_music_stops",
     "face_overused",
     "countdown_late",
     "end_new_picture",
@@ -121,10 +115,6 @@ const WHOLE_EDIT: &[&str] = &[
     "end_new_picture",
     "intro_uncaptioned",
     "intro_required_sound_missing",
-    "short_length",
-    "short_unsubtitled",
-    "short_no_music",
-    "short_music_stops",
     "blur_off_shot",
     "teaser_wide",
     "intro_long",
@@ -438,9 +428,9 @@ async fn check(
 #[test]
 fn changed_span_or_new_whole_edit_findings_only() {
     use serde_json::json;
-    let audit = json!({"issues":[{"kind":"text_on_face","at":120},{"kind":"repeated_broll","at":120},{"kind":"cut_mid_word","at":800},{"kind":"short_length"},{"kind":"intro_uncaptioned"}]});
+    let audit = json!({"issues":[{"kind":"text_on_face","at":120},{"kind":"repeated_broll","at":120},{"kind":"cut_mid_word","at":800},{"kind":"intro_long"},{"kind":"intro_uncaptioned"}]});
     let scope = scoped_audit(&audit, Some((110, 140)), 30.);
-    let prior = json!({"issues":[{"kind":"short_length"}]});
+    let prior = json!({"issues":[{"kind":"intro_long"}]});
     assert_eq!(
         select(&audit, &scope, &prior)
             .iter()

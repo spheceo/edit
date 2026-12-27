@@ -689,6 +689,7 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
 
 /// Makes an Edit project from script `id` and starts its import: the project's id.
 pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<String, String> {
+    crate::channels::check_form(asked.get("form"))?;
     if !store::id_ok(id) {
         return Err("no such script".to_owned());
     }
@@ -743,15 +744,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     if channel.is_none() && !crate::kinds::may_edit(style, granted.as_deref()) {
         return Err(crate::kinds::CANT_MAKE.to_owned());
     }
-    let frame = match &channel {
-        Some(channel) => crate::channels::frame_of(
-            channel,
-            asked.get("form").and_then(Value::as_str),
-            Settings::default(),
-        )
-        .map_err(|error| error.message)?,
-        None => Settings::default(),
-    };
+    let frame = Settings::default();
     let mut given = given;
     if let Ok(dir) = store::script_dir(&data, id) {
         if dir.join("script.json").is_file() && !app.script.working(id) {

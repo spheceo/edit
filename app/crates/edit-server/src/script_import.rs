@@ -2025,9 +2025,9 @@ pub(crate) async fn widen_range(
 
 // ------------------------------------------------------------------------------------------------- what follows
 
-/// Who narrates the project's video: never anyone on a Short, its channel's narrator, else its style's.
+/// Existing Shorts keep their silent narration. Other edits use the channel, then the style.
 pub fn narration_of(app: &App, project: &Project) -> &'static str {
-    if crate::addons::has(project, "short-form") {
+    if project.style == Style::Shorts {
         return "none";
     }
     let channel = app.channels.channel_of(project.channel.as_deref());
@@ -2043,7 +2043,6 @@ pub fn narration_of(app: &App, project: &Project) -> &'static str {
     }
     match project.style {
         Style::Bodycam => "house",
-        Style::Shorts => "none",
         _ => "recording",
     }
 }

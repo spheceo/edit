@@ -32,7 +32,7 @@ const BUILDER: &str = include_str!("sections_builder.txt");
 
 /// What a section's agent can't use: what moves time or tracks under the others, reaches past this edit, or is done
 /// once for the whole of it.
-const KEPT_BACK: [&str; 37] = [
+const KEPT_BACK: [&str; 36] = [
     "add_cut_in",
     "add_subtitles",
     "archive_in_library",
@@ -46,7 +46,6 @@ const KEPT_BACK: [&str; 37] = [
     "feedback_reopen",
     "feedback_unfixed",
     "finish_edit",
-    "import_music",
     "insert_compilation_case",
     "level_footage",
     "new_chat",

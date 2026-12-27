@@ -86,7 +86,6 @@ export const STYLES: { value: Style; label: string }[] = [
   { value: "bodycam", label: "Bodycam" },
   { value: "interrogation", label: "Interrogation" },
   { value: "courtroom", label: "Courtroom" },
-  { value: "shorts", label: "Shorts" },
 ];
 
 /**
@@ -99,7 +98,7 @@ export const NARRATION: Record<Style, "house" | "recording" | "none"> = {
   bodycam: "house",
   interrogation: "recording",
   courtroom: "recording",
-  // A Short is the footage's own sound: no narrator.
+  // Legacy edits keep their original audio and format.
   shorts: "none",
 };
 

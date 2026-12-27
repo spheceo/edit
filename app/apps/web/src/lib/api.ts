@@ -260,8 +260,7 @@ export interface BackgroundLine {
 export const api = {
   projects: () => request<{ projects: ProjectSummary[] }>("GET", "/api/projects"),
   /** Home's New project: a person's (`byPerson`). */
-  /** On a channel, its frame is the server's to decide (its add-ons), from `form` where it offers both; no frame is sent. */
-  createProject: (body: { name: string; style?: Style; channel?: string; compilation?: boolean; form?: "long" | "short"; width?: number; height?: number; fps?: number }, machine?: Machine) =>
+  createProject: (body: { name: string; style?: Exclude<Style, "shorts">; channel?: string; compilation?: boolean; width?: number; height?: number; fps?: number }, machine?: Machine) =>
     request<Live>("POST", "/api/projects", { ...body, ...byPerson() }, machine),
   project: (id: string, machine?: Machine) => request<Live>("GET", `/api/projects/${id}`, undefined, machine),
   saveProject: (id: string, baseRev: number, project: Project, origin: string) =>
@@ -459,7 +458,7 @@ export const api = {
   /** script mode's scripts in the cloud, newest first, each with the project made from it here. */
   scriptRows: (machine?: Machine) => request<{ scripts: ScriptRow[] }>("GET", "/api/script/handoff", undefined, machine),
   /** Makes an Edit project from a script and starts its import: the channel's (V2) when one is given, else the script's own channel's while V2 is on. `prompt`: its agent's first message, sent once the import is in. */
-  importScript: (id: string, made: { channel?: string; compilation?: boolean; form?: "long" | "short"; prompt?: string } = {}, machine?: Machine) => request<{ project: string }>("POST", `/api/script/handoff/${id}/import`, made, machine),
+  importScript: (id: string, made: { channel?: string; compilation?: boolean; prompt?: string } = {}, machine?: Machine) => request<{ project: string }>("POST", `/api/script/handoff/${id}/import`, made, machine),
 };
 
 /** The first message of an edit that starts by itself once its import is in (the server's agent/first_prompt.rs). */

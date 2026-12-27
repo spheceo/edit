@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { isCard } from "@edit/types/cards";
 import { api, ApiError, START_EDITING, type ScriptRow } from "../lib/api";
-import { loadChannels, useChannels, type Channel, type Form } from "../lib/channels";
+import { loadChannels, useChannels } from "../lib/channels";
 import { selected, switchMachine } from "../lib/devices";
 import { hasImportLinks, importPaste } from "../lib/import-input";
 import { useEditor } from "../lib/store";
@@ -35,9 +35,6 @@ const DRIVE = /drive\.google\.com/i;
 const LINK = /https?:\/\/\S+/gi;
 const RECORDING_FILE = /\.(wav|mp3|m4a|aac|aiff|flac)$/i;
 
-/** The forms a channel's new edits take: long form alone unless its add-on says (its row's `forms`). */
-const formsOf = (channel: Channel | null): Form[] => channel?.forms ?? ["long"];
-
 /** One source of a script to write, as Script mode checked it: a video or a reused case. */
 type Source = { url: string; title: string; durationMs: number | null; reuse: boolean; earlier?: string; problem: string | null; warning?: string | null; again?: boolean };
 
@@ -56,8 +53,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const [pickedKey, setPickedKey] = useState<string | null>(null);
   const channelKey = channelOf(channels, pickedKey);
   const [compilation, setCompilation] = useState<boolean | null>(null);
-  /** A channel's new edit as a Short rather than long form, where its add-on offers both. */
-  const [form, setForm] = useState<Form>("long");
+
   const [sources, setSources] = useState<Source[] | null>(null);
   const [reading, setReading] = useState(false);
   /** The first pasted Trello card's place, remembered with the channel once created (#104). */
@@ -94,12 +90,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const unpicked = channel === null;
   const pickedScript = (scripts ?? []).find((one) => one.id === scriptId) ?? null;
   const listed = !writing && pickedScript !== null;
-  // What a channel's work can be is its channel's, from its add-ons (Sphe, Nov 21: "because of the add-on it literally
-  // changes the ui and allows you two paths"): a choice shows only where the channel offers two, and the one thing it
-  // makes is made without asking. Its edits: long form, Shorts (`short-form`), or either; the server sets the frame.
-  const forms = formsOf(channel);
-  /** The form asked for, sent only where the channel offers both. */
-  const asked = !writing && channel !== null && forms.length > 1 ? { form } : {};
 
   // A fresh dialog each time.
   useEffect(() => {
@@ -118,7 +108,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     // Start with the idea's channel when turning it into a script.
     setPickedKey(start?.channel ?? null);
     setCompilation(null);
-    setForm("long");
     setQuery("");
     setScriptId(null);
     typedTitle.current = start !== null;
@@ -357,7 +346,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
           openEdit(pickedScript.project);
           return;
         }
-        const { project } = await api.importScript(pickedScript.id, { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}), ...asked }, machine);
+        const { project } = await api.importScript(pickedScript.id, { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}) }, machine);
         if (autoStart) {
           // The edit workflow starts once its footage is in, as a pasted Doc's does.
           await begin(project, `${START_EDITING}${extra ? `\n\n${extra}` : ""}`, "open");
@@ -392,7 +381,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         name: title.trim(),
         channel: channel.key,
         ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}),
-        ...asked,
       }, machine);
       let recordingError: string | undefined;
       if (recording !== null) {
@@ -434,7 +422,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const pickChannel = (key: string) => {
     setPickedKey(key);
     setCompilation(null);
-    setForm("long");
     // A script of another channel is no longer one of the list's.
     if (pickedScript?.channel && pickedScript.channel !== key) setScriptId(null);
   };
@@ -626,17 +613,9 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         <>
           {picker}
           {!writing && channel !== null && !existingEdit && (
-            <>
-              <Option on={compilation ?? channel.compilation} onChange={setCompilation} title={`${channel.title} ${channel.compilation ? "makes compilations" : "makes one case a video"}; this one can differ`}>
-                Compilation
-              </Option>
-              {/* Only on a channel that makes both; its one form is made without asking. */}
-              {forms.length > 1 && (
-                <Option on={form === "short"} onChange={(on) => setForm(on ? "short" : "long")} title="A 9:16 Short rather than long form">
-                  Short form
-                </Option>
-              )}
-            </>
+            <Option on={compilation ?? channel.compilation} onChange={setCompilation} title={`${channel.title} ${channel.compilation ? "makes compilations" : "makes one case a video"}; this one can differ`}>
+              Compilation
+            </Option>
           )}
           {canAutoStart && (
             <Option on={autoStart} onChange={setAutoStart} title={writing ? "Starts writing once the footage is in" : "Starts editing once the footage is in"}>

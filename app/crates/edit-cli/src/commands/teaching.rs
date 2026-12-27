@@ -1382,20 +1382,7 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
         .filter(|text| !text.is_empty())
         .unwrap_or("none")
         .to_owned();
-    let forms: Vec<String> = if channel.get("forms").is_null() {
-        vec!["long".to_owned()]
-    } else {
-        channel.get("forms").arr().iter().map(J::cell).collect()
-    };
-    let makes: Vec<String> = forms
-        .iter()
-        .map(|one| {
-            if one == "short" {
-                "Shorts".to_owned()
-            } else {
-                "long form".to_owned()
-            }
-        })
+    let makes: Vec<String> = std::iter::once("long form".to_owned())
         .chain(
             channel
                 .get("scripts")

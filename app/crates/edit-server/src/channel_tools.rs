@@ -17,12 +17,11 @@ use serde_json::{Map, Value};
 
 use crate::agent_library as library;
 use crate::mcp::registry::{text, Answer, ToolCall};
-use crate::mcp::tools::reports::frame_words;
 use crate::{addons, skills, App};
 
 const NO_CHANNEL: &str = "This project isn't a channel's, so it has no add-ons: they're set on a channel. Say so to the person: an edit made for a channel (New edit, Channel) has them.";
 
-fn channel_here(app: &App, project: &str) -> Result<(String, Arc<edit_core::Project>), String> {
+fn channel_here(app: &App, project: &str) -> Result<String, String> {
     let live = app.store.get(project).ok_or("project vanished")?;
     let channel = live
         .project
@@ -30,7 +29,7 @@ fn channel_here(app: &App, project: &str) -> Result<(String, Arc<edit_core::Proj
         .clone()
         .filter(|channel| !channel.is_empty())
         .ok_or(NO_CHANNEL)?;
-    Ok((channel, live.project))
+    Ok(channel)
 }
 
 fn name_of(given: Option<&Value>) -> Result<&'static str, String> {
@@ -70,25 +69,14 @@ fn starts_line(name: &str, on: bool) -> String {
     let Some(own) = addons::built_in(name) else {
         return String::new();
     };
-    let tools = if own.tools.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " {} {} in your tools from your next turn (each turn lists them again), not this one.",
-            own.tools.join(" and "),
-            if own.tools.len() > 1 { "are" } else { "is" }
-        )
-    };
     match own.trigger {
         "made" if own.lane == "script" => {
             "It shapes every script made in this channel from now on; scripts already made stay what they are.".to_owned()
         }
-        "made" => format!("It shapes every project made in this channel from now on; projects already made keep their frame.{tools}"),
-        "import" => format!("It runs from the next import of footage here.{tools}"),
-        "change" => format!("It runs from your next change: what it finds is in that change's answer.{tools}"),
-        "turn-end" => format!("It runs from the end of this turn.{tools}"),
-        _ if own.tools.is_empty() => "It holds inside your tools from your next call.".to_owned(),
-        _ => tools.trim().to_owned(),
+        "import" => "It runs from the next import of footage here.".to_owned(),
+        "change" => "It runs from your next change: what it finds is in that change's answer.".to_owned(),
+        "turn-end" => "It runs from the end of this turn.".to_owned(),
+        _ => "It holds inside your tools from your next call.".to_owned(),
     }
 }
 
@@ -100,7 +88,7 @@ async fn fresh(app: &Arc<App>) {
 /// `set_addon`: one add-on switched on or off for the channel, its settings merged over what's set.
 pub async fn set_addon(call: ToolCall) -> Answer {
     let app = &call.app;
-    let (channel, project) = channel_here(app, &call.project)?;
+    let channel = channel_here(app, &call.project)?;
     if !library::enabled(app) {
         return Err("The library needs this computer signed in to Edit: nothing is kept or shared signed out".into());
     }
@@ -228,23 +216,11 @@ pub async fn set_addon(call: ToolCall) -> Answer {
     let shadowed = now
         .as_ref()
         .is_some_and(|now| now.key != key && now.from == "channel");
-    let holds_here = own.lane == "script" || addons::has(&project, name);
     let mut said = format!(
         "{} Kept as {skill} (version {n}){where_said}. {}",
         addons::summary(name, on, &settings),
         starts_line(name, on)
     );
-    if on && !holds_here && !shadowed && now.as_ref().is_some_and(|now| now.on) {
-        said.push_str(&format!(
-            " It doesn't run on this project, though: it's for {}, and this one is {}.",
-            frame_words(name),
-            if addons::form_of(&project) == "long" {
-                "a long one"
-            } else {
-                "a Short"
-            }
-        ));
-    }
     if let Some(now) = now.filter(|_| shadowed) {
         said.push_str(&format!(
             " This channel's own setting still wins here ({}): set it with for: \"channel\" to change it for this channel.",
@@ -299,6 +275,6 @@ mod tests {
             starts_line("anything", false),
             "It stops from the next time it would have run."
         );
-        assert!(skill_of("shorts").starts_with(addons::ADDON_PREFIX));
+        assert!(skill_of("muted-words").starts_with(addons::ADDON_PREFIX));
     }
 }

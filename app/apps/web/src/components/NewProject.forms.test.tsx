@@ -1,9 +1,5 @@
 // @vitest-environment happy-dom
-// New edit on a channel: what it offers comes from the channel's add-ons (Sphe, Nov 21: "when you create a project
-// in this channel because of the add-on it literally changes the ui and allows you two paths, short form or long
-// form"). Short form can be turned on only where the channel's `short-form` says "both" (the server's
-// channels.ts `withMade` gives the row its `forms`); a channel making Shorts alone, or nothing set, shows nothing. The
-// page sends the form picked and never a frame: the server sets it.
+// Older servers can still include form choices on channels. New projects ignore them.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -122,72 +118,27 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-describe("New edit on a channel: long form or short form", () => {
-  it("a channel with nothing set shows no choice, and sends no frame and no form", async () => {
-    await newEdit("ch-ted");
+describe("Creating edits from channels with old settings", () => {
+  it.each(["ch-ted", "ch-shorts", "ch-both"])("sends no form or frame for %s", async (channel) => {
+    await newEdit(channel);
     expect(has("Short form")).toBe(false);
+    expect(has("Compilation")).toBe(true);
     await create();
-    expect(mocks.createProject).toHaveBeenCalledWith({ name: "Suspect Chase", channel: "ch-ted" }, null);
+    expect(mocks.createProject).toHaveBeenCalledWith({ name: "Suspect Chase", channel }, null);
   });
 
-  it("a channel making Shorts alone shows no choice either: the server makes the Short", async () => {
-    await newEdit("ch-shorts");
-    expect(has("Short form")).toBe(false);
-    await create();
-    expect(mocks.createProject).toHaveBeenCalledWith({ name: "Suspect Chase", channel: "ch-shorts" }, null);
-  });
-
-  it('a channel set to "both" offers Short form, off, and sends the one picked', async () => {
-    await newEdit("ch-both");
-    expect(findButton("Short form").getAttribute("aria-checked")).toBe("false");
-    await create();
-    expect(mocks.createProject).toHaveBeenLastCalledWith({ name: "Suspect Chase", channel: "ch-both", form: "long" }, null);
-    act(() => root?.unmount());
-    document.body.innerHTML = "";
-    await newEdit("ch-both");
-    await act(async () => {
-      findButton("Short form").click();
-    });
-    expect(findButton("Short form").getAttribute("aria-checked")).toBe("true");
-    await create();
-    expect(mocks.createProject).toHaveBeenLastCalledWith({ name: "Suspect Chase", channel: "ch-both", form: "short" }, null);
-  });
-
-  it("goes when another channel is picked, and the choice starts over at long form", async () => {
-    await newEdit("ch-both");
-    await act(async () => {
-      findButton("Short form").click();
-    });
-    await act(async () => {
-      findButton(/Snax Dirt/).click();
-    });
-    await act(async () => {
-      findButton(/Inspector Ted/).click();
-    });
-    expect(has("Short form")).toBe(false);
-    await act(async () => {
-      findButton(/Inspector Ted/).click();
-    });
-    await act(async () => {
-      findButton(/Snax Dirt/).click();
-    });
-    expect(findButton("Short form").getAttribute("aria-checked")).toBe("false");
-  });
-
-  it("an edit from a script on that channel sends the form too", async () => {
+  it("imports a script without a form", async () => {
     mocks.scriptRows.mockResolvedValue({ scripts: [{ id: "s-1", title: "The Chase", built: true, channel: "ch-both", project: null, style: null, compilation: false, durationMs: 60_000, updatedAt: 1, createdBy: null, handoff: null }] });
     await newEdit("ch-both");
     await flush();
     await act(async () => {
       findButton(/The Chase/).click();
     });
-    await act(async () => {
-      findButton("Short form").click();
-    });
+    expect(has("Short form")).toBe(false);
     await act(async () => {
       findButton("Start the edit").click();
     });
     await flush();
-    expect(mocks.importScript).toHaveBeenCalledWith("s-1", { channel: "ch-both", form: "short" }, null);
+    expect(mocks.importScript).toHaveBeenCalledWith("s-1", { channel: "ch-both" }, null);
   });
 });

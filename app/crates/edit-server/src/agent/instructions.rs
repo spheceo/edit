@@ -193,49 +193,6 @@ fn channel_text(app: &App, project: &Project, key: &str) -> String {
     )
 }
 
-/// When an add-on runs, as the agent reads it.
-fn when_of(own: &crate::addons::BuiltIn) -> String {
-    let when = match own.trigger {
-        "made" if own.lane == "script" => "when a script is made in this channel",
-        "made" => "when a project is made in this channel",
-        "import" => "when footage is imported",
-        "change" => "after each change you make, in that change's answer",
-        "turn-end" => "when your turn ends",
-        _ => "inside your tools",
-    };
-    if own.tools.is_empty() {
-        when.to_owned()
-    } else {
-        format!("{when}; gives you {}", own.tools.join(", "))
-    }
-}
-
-fn settings_text(settings: &serde_json::Map<String, Value>) -> String {
-    settings
-        .iter()
-        .map(|(key, value)| {
-            let said = match value {
-                Value::Array(list) => {
-                    let joined = list
-                        .iter()
-                        .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    if joined.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        joined
-                    }
-                }
-                Value::String(said) => said.clone(),
-                other => other.to_string(),
-            };
-            format!("{key} {said}")
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
 /// A channel's add-ons as its agent is told them: only once the channel has an item.
 fn addons_text(app: &App, project: &Project, key: &str) -> String {
     let items = crate::addons::items_at(key, "edit");
@@ -264,10 +221,13 @@ fn addons_text(app: &App, project: &Project, key: &str) -> String {
         } else {
             ""
         };
-        let said: Vec<String> = [place.to_owned(), settings_text(&item.settings)]
-            .into_iter()
-            .filter(|one| !one.is_empty())
-            .collect();
+        let said: Vec<String> = [
+            place.to_owned(),
+            crate::addons::settings_text(&item.settings),
+        ]
+        .into_iter()
+        .filter(|one| !one.is_empty())
+        .collect();
         let said = if said.is_empty() {
             String::new()
         } else {
@@ -277,7 +237,7 @@ fn addons_text(app: &App, project: &Project, key: &str) -> String {
             "- {}{said}: {} Runs {}.",
             own.title,
             own.description,
-            when_of(own)
+            crate::addons::when_of(own)
         ));
     }
     format!(

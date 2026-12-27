@@ -6,7 +6,7 @@
 //! The page's ⌘Z stays the page's own.
 //!
 //!   GET    /api/projects                      {projects: [summary]}
-//!   POST   /api/projects                      {name, style?, width?, height?, fps?, person?, channel?, form?, compilation?} → {rev, project}
+//!   POST   /api/projects                      {name, style?, width?, height?, fps?, person?, channel?, compilation?} → {rev, project}
 //!   GET    /api/projects/{id}                 {rev, project}
 //!   PUT    /api/projects/{id}                 {base_rev?, project | patch, origin?} → {rev}; 409 {error: "conflict", rev, project}
 //!   POST   /api/projects/{id}/patch           {base_rev?, patch, origin?} → as PUT
@@ -51,18 +51,8 @@ async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
     Ok(Json(json!({ "projects": projects })).into_response())
 }
 
-/// The frame a style starts at: a Short is 9:16 unless asked otherwise.
-fn settings_for(style: Style, body: &Body) -> ApiResult<Settings> {
-    let base = if style == Style::Shorts {
-        Settings {
-            width: 1080,
-            height: 1920,
-            fps: 30,
-            ntsc: false,
-        }
-    } else {
-        Settings::default()
-    };
+fn settings_for(body: &Body) -> ApiResult<Settings> {
+    let base = Settings::default();
     Ok(Settings {
         width: body.u32("width")?.unwrap_or(base.width),
         height: body.u32("height")?.unwrap_or(base.height),
@@ -78,7 +68,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
     let style = match body.value("style")? {
         None => Style::Bodycam,
         Some(Value::String(text)) => {
-            serde_json::from_value(Value::String(text.clone())).map_err(|_| unknown_style(&text))?
+            crate::channels::creation_style(&text).ok_or_else(|| unknown_style(&text))?
         }
         Some(other) => {
             let said = match &other {
@@ -88,10 +78,11 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
             return Err(unknown_style(&said));
         }
     };
-    let settings = settings_for(style, &body)?;
+    crate::channels::check_form(body.value("form")?.as_ref()).map_err(bad)?;
+    let settings = settings_for(&body)?;
     // A test project unless a person started it (Home's New project says so), or it came through remote control.
     let person = body.boolean("person")?.unwrap_or(from_afar);
-    // A channel supplies the style and default format (channels.rs).
+    // A channel supplies the style (channels.rs).
     if let Some(channel) = body.string("channel")? {
         let made =
             crate::channels::create_channel_project(&app, &body, &name, &channel, settings, person);
@@ -117,7 +108,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
 
 fn unknown_style(given: &str) -> ApiError {
     bad_shape(format!(
-        "style: unknown variant `{given}`, expected one of `bodycam`, `interrogation`, `courtroom`, `shorts`"
+        "style: unknown variant `{given}`, expected one of `bodycam`, `interrogation`, `courtroom`"
     ))
 }
 

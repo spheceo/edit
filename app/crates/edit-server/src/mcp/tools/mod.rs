@@ -4,7 +4,7 @@
 //! the footage's own tools (`footage`: `clean_detect`, `preview_overlays`, `clean_footage`, `set_loudness`, `level_footage`,
 //! `smooth_slow_motion`), the report, log, export-range and add-on tools (`reports`), S6c's effect tools
 //! (`effect_tools::dispatch`, the library and teaching ones in `library_tools`), the channel tools (`channel_tools`),
-//! speaker captions and region tracking (`speaker_captions`), `reframe` (`reframe`), `extend_clip` (`word_cuts`),
+//! speaker captions and region tracking (`speaker_captions`), `extend_clip` (`word_cuts`),
 //! S7b's script, voice-over, research and `reset_edit` tools (`script`), the review's feedback and sharing
 //! (`feedback`), what finished work is checked with (`results`: `find_leftover_text`, `check_sound`), and watching the
 //! footage (`watch`, `camera_clock`).
@@ -192,8 +192,6 @@ pub fn table() -> HashMap<&'static str, Registered> {
         handler!(crate::gunfire_pass::lower_gunfire),
     );
     add("add_subtitles", handler!(crate::captions::add_subtitles));
-    // reframe.ts and edit_tools.ts's extend_clip (S6a-4)
-    add("reframe", handler!(crate::reframe::reframe_tool));
     add("extend_clip", handler!(crate::word_cuts::extend_clip));
     // captions_tools.ts's speaker captions (S6a-4)
     add(
@@ -242,8 +240,6 @@ pub fn table() -> HashMap<&'static str, Registered> {
     );
     // links.ts: a pasted link brought in whole
     add("import_link", handler!(crate::links::import_link));
-    // shorts.ts: a Short's song
-    add("import_music", handler!(crate::short_music::import_music));
     // uploads.ts: a dropped file's words
     add("read_upload", handler!(crate::upload_words::read_upload));
     add("case_files", handler!(crate::case_files::case_files));

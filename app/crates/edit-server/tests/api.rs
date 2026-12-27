@@ -222,19 +222,44 @@ async fn projects_are_made_read_and_listed() {
         .join(format!("{id}.json"))
         .is_file());
 
-    // A Short is 9:16 unless asked otherwise; a person's project is no test.
-    let short = client
+    // Older clients must not create an unintended edit. A regular portrait project still works.
+    for (path, args, status) in [
+        (
+            "/api/projects",
+            json!({"name": "Old", "style": "shorts"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/projects",
+            json!({"name": "Old", "form": "short"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/script/handoff/archived/import",
+            json!({"form": "short"}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let answer = client.post(path, args).await;
+        assert_eq!(answer.status, status, "{}", answer.text());
+        if status == StatusCode::BAD_REQUEST {
+            assert!(answer.text().contains("long-form"), "{}", answer.text());
+        }
+    }
+    let portrait = client
         .post(
             "/api/projects",
-            json!({ "name": "S", "style": "shorts", "person": true }),
+            json!({
+                "name": "Portrait", "width": 1080, "height": 1920, "person": true, "form": "long"
+            }),
         )
         .await
         .json();
     assert_eq!(
-        short["project"]["settings"],
+        portrait["project"]["settings"],
         json!({ "width": 1080, "height": 1920, "fps": 30 })
     );
-    assert!(short["project"].get("origin").is_none());
+    assert!(portrait["project"].get("origin").is_none());
 
     // Refused as axum refused them.
     let wrong = client
@@ -243,7 +268,7 @@ async fn projects_are_made_read_and_listed() {
     assert_eq!(wrong.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         wrong.text(),
-        "Failed to deserialize the JSON body into the target type: style: unknown variant `musical`, expected one of `bodycam`, `interrogation`, `courtroom`, `shorts`"
+        "Failed to deserialize the JSON body into the target type: style: unknown variant `musical`, expected one of `bodycam`, `interrogation`, `courtroom`"
     );
     let unnamed = client.post("/api/projects", json!({})).await;
     assert_eq!(
@@ -295,6 +320,33 @@ async fn projects_are_made_read_and_listed() {
     assert_eq!(row["short"].as_str().unwrap().len(), 5);
     assert_eq!(row["here"], true);
     assert_eq!(row["cloud"], false);
+}
+
+#[tokio::test]
+async fn a_saved_short_still_opens_and_saves_at_its_original_size() {
+    let home = Home::new();
+    let projects = home.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let settings = json!({"width":1080, "height":1920, "fps":30});
+    let project = json!({"version":1, "id":"p-legacy", "name":"Saved", "style":"shorts",
+        "settings":settings, "next_id":9, "tracks":[{"id":"v1","kind":"video"}], "clips":[]});
+    std::fs::write(projects.join("p-legacy.json"), project.to_string()).unwrap();
+    let client = Client::open(&home);
+    let path = "/api/projects/p-legacy";
+    let mut saved = client.get(path).await.json();
+    assert_eq!(saved["project"]["style"], "shorts");
+    saved["project"]["name"] = json!("Renamed");
+    let result = client
+        .put(
+            path,
+            json!({"base_rev":saved["rev"],"project":saved["project"]}),
+        )
+        .await;
+    assert_eq!(result.status, StatusCode::OK, "{}", result.text());
+    let read = client.get(path).await.json();
+    assert_eq!(read["project"]["name"], "Renamed");
+    assert_eq!(read["project"]["style"], "shorts");
+    assert_eq!(read["project"]["settings"], settings);
 }
 
 #[tokio::test]

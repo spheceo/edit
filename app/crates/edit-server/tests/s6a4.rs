@@ -1,4 +1,4 @@
-//! Slice 6a-4: speaker captions, framing, extend_clip and the library and teaching tools, over MCP on a temporary
+//! Slice 6a-4: speaker captions, tracking, extend_clip and the library and teaching tools, over MCP on a temporary
 //! home. A mock relay hears the footage's words and keeps a channel's library in memory as Convex would; a stand-in
 //! for Claude says who speaks in each still and checks lessons; face detections are seeded in the media's cache, so
 //! nothing calls a real service. Tests that need FFmpeg skip without it.
@@ -657,7 +657,7 @@ async fn nothing_said_is_nothing_captioned() {
 // ── Tracking and framing ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_blur_follows_a_box_and_a_short_follows_its_subject() {
+async fn a_blur_follows_a_box() {
     let home = Home::new();
     let Some((client, _world, id, _media, path, _dir)) = heard_footage(&home, 4).await else {
         eprintln!("skipped: no FFmpeg");
@@ -715,53 +715,6 @@ async fn a_blur_follows_a_box_and_a_short_follows_its_subject() {
     )
     .await;
     assert!(said.contains("purpose is one of"), "{said}");
-
-    // Landscape: reframe is a Short's.
-    let said = refused(&client, &id, "reframe", json!({})).await;
-    assert!(said.contains("9:16"), "{said}");
-    client
-        .app
-        .store
-        .update(&id, "test", |project| {
-            project.settings.width = 1080;
-            project.settings.height = 1920;
-            Ok(())
-        })
-        .unwrap();
-    let said = ok(&client, &id, "reframe", json!({})).await;
-    assert!(said.contains("filled ×"), "{said}");
-    assert!(said.contains("faces in 100% of it"), "{said}");
-    let after = project(&client, &id).await;
-    let footage = after["clips"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|clip| clip["type"] == "video")
-        .unwrap();
-    // A 4:3 picture fitted to 1080 wide, filled to 1920 tall: 1920 / 810.
-    let scale = footage["transform"]["scale"].as_f64().unwrap();
-    assert!((scale - 1920.0 / 810.0).abs() < 0.01, "{footage}");
-    // The biggest face, on the left of the picture, is brought to the middle: the picture moves right.
-    assert!(
-        footage["transform"]["x"].as_f64().unwrap() > 0.0,
-        "{footage}"
-    );
-    let said = ok(
-        &client,
-        &id,
-        "reframe",
-        json!({ "centres": [{ "time": 0.5, "x": 0.5 }] }),
-    )
-    .await;
-    assert!(said.contains("your 1 centre"), "{said}");
-    let said = refused(
-        &client,
-        &id,
-        "reframe",
-        json!({ "centres": [{ "time": 0.5, "x": 2 }] }),
-    )
-    .await;
-    assert!(said.contains("each of centres"), "{said}");
 }
 
 // ── extend_clip ──

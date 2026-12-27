@@ -243,8 +243,7 @@ pub fn issues(view: &View, heard: &Heard, teasers: &[(i64, i64)], arrest: bool) 
     let mut issues = callouts_off(view, &all);
     issues.extend(off_script(view, heard));
     issues.extend(script_order(view));
-    // A Short is its source cut down: its own narration plays in it.
-    if !crate::addons::has(view.project, "short-form") {
+    if view.project.style != edit_core::Style::Shorts {
         issues.extend(narration_in_footage(view, heard));
     }
     issues.extend(footage_ahead(view, intro_end));

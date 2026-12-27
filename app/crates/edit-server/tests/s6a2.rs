@@ -690,11 +690,13 @@ async fn the_captions_and_subtitles_say_they_are_not_here_yet() {
     let home = Home::new();
     let client = Client::open(&home);
     let id = client.new_project("Pending").await;
-    // Speaker captions and framing are S6a-4's now: each answers for itself.
+    // Speaker captions still answer on a project without footage.
     let said = refused(&client, &id, "caption_speakers", json!({})).await;
     assert!(said.contains("No speech"), "{said}");
-    let said = refused(&client, &id, "reframe", json!({})).await;
-    assert!(said.contains("9:16"), "{said}");
+    for name in ["reframe", "import_music"] {
+        let said = refused(&client, &id, name, json!({})).await;
+        assert!(said.contains("unknown tool"), "{said}");
+    }
     // Watching footage is S6a-5's now: with no footage it says so.
     let said = refused(&client, &id, "watch_footage", json!({})).await;
     assert_eq!(said, "there is no footage with sound to watch");

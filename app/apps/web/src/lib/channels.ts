@@ -60,15 +60,7 @@ export interface Channel {
   /** Its group's key, or null. */
   group?: string | null;
   at: number;
-  /**
-   * What New project offers on it, from its add-ons (Nov 21; the server's channels.ts `withMade`): the forms its new
-   * edits take. Missing: long form alone.
-   */
-  forms?: Form[];
 }
-
-/** A new edit's form on a channel: 16:9 long form, or a 9:16 Short. */
-export type Form = "long" | "short";
 
 /** A Trello board as Edit read it from a pasted link: `lanes` are the lists its ideas are sent to. */
 export interface Trello {
@@ -152,10 +144,7 @@ export function groupTitle(group: Group, channels: Channel[]): string {
 }
 
 /** One channel changed: in the list at once. */
-function keep(given: Channel): Channel {
-  // What New project offers on it comes with the list (`forms`), not with a change to it: kept from there.
-  const was = useChannels.getState().channels?.find((one) => one.key === given.key);
-  const channel: Channel = { ...given, ...(was?.forms !== undefined && given.forms === undefined ? { forms: was.forms } : {}) };
+function keep(channel: Channel): Channel {
   useChannels.setState((now) => ({ channels: [channel, ...(now.channels ?? []).filter((one) => one.key !== channel.key)] }));
   return channel;
 }
@@ -233,10 +222,10 @@ export function compact(count: number | null | undefined): string | null {
   return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(count);
 }
 
-/** Who narrates, in a word or two. */
-/** The kind of video a channel makes, as its edits are made (the server's channels.ts `styleOf`): its own, else its narration's. */
-export const channelStyle = (channel: Pick<Channel, "style" | "narration">): Style => channel.style ?? (channel.narration?.kind === "recorded" ? "interrogation" : "bodycam");
+/** The server uses the channel's active style, falling back to its narration. */
+export const channelStyle = (channel: Pick<Channel, "style" | "narration">): Style => channel.style && channel.style !== "shorts" ? channel.style : (channel.narration?.kind === "recorded" ? "interrogation" : "bodycam");
 
+/** Who narrates, in a word or two. */
 export const narrationLabel = (narration: Narration | null) => (narration === null ? null : narration.kind === "recorded" ? "Recorded by the editor" : narration.name);
 
 /**

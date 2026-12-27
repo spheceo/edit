@@ -159,7 +159,6 @@ impl Guard {
             | "add_article"
             | "collect_images"
             | "import_media"
-            | "import_music"
             | "share_for_review"
             | "export"
             | "reset_edit"

@@ -5,7 +5,6 @@ mod framing;
 mod levels;
 mod onscreen;
 mod scan;
-mod shorts;
 mod words;
 
 use std::sync::Arc;

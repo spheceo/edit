@@ -710,9 +710,6 @@ function Narrator({ channel, className }: { channel: Channel; className?: string
   );
 }
 
-/** The kinds of video a channel can make (a Short is its add-on's, not a kind). */
-const CHANNEL_STYLES = STYLES.filter((one) => one.value !== "shorts");
-
 /**
  * The kind of video it makes, which its edits follow (Sphe, Nov 27: Sam's Compilations, narrated by a voice, was
  * edited as bodycam): its narration's until a teacher picks one.
@@ -720,7 +717,7 @@ const CHANNEL_STYLES = STYLES.filter((one) => one.value !== "shorts");
 function Kind({ channel }: { channel: Channel }) {
   const teacher = useChannels((state) => state.teacher);
   const style = channelStyle(channel);
-  const label = CHANNEL_STYLES.find((one) => one.value === style)?.label ?? style;
+  const label = STYLES.find((one) => one.value === style)?.label ?? style;
   return (
     <div className="flex items-center justify-between gap-3">
       <span>
@@ -728,7 +725,7 @@ function Kind({ channel }: { channel: Channel }) {
         <span className="block text-[12px] text-faint">How its edits are made</span>
       </span>
       {teacher ? (
-        <Select value={style} options={CHANNEL_STYLES} onChange={(picked) => change(channel, "kind of video", { style: picked })} className="h-7 shrink-0 justify-end px-2 text-[13px] hover:bg-hover" />
+        <Select value={style} options={STYLES} onChange={(picked) => change(channel, "kind of video", { style: picked })} className="h-7 shrink-0 justify-end px-2 text-[13px] hover:bg-hover" />
       ) : (
         <span className="text-[13px] text-muted">{label}</span>
       )}

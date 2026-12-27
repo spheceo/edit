@@ -5,7 +5,7 @@
 //! `Mcp-Session-Id` of each outside client (the newest 500, so its saves say who made them), protocol versions
 //! 2024-11-05 … 2025-11-25, `?project=` pinning a connection to one project and `?by=edit` for Edit's own agent, the
 //! tool list (`registry`), the `edit_project` prompt, and the preamble every tool call shares (which project it
-//! works on, add-on gating, media swapped for what replaced it, pictures kept as files, long tools run once). The
+//! works on, media swapped for what replaced it, pictures kept as files, long tools run once). The
 //! tools themselves are `tools`; the per-token servers of script mode, Ideas and Thumbnails are `scoped`.
 //! Tool arguments are owned by their call. Update old media ids in place, and keep each image once,
 //! at the tool that drew it, even when its answer is part of a batch.
@@ -496,15 +496,7 @@ pub async fn dispatch(
             })
         }
         "ping" => json!({}),
-        "tools/list" => {
-            let tools = match scope.as_deref() {
-                None => registry::all_tools(),
-                Some(scope) => {
-                    registry::tools_for(app.store.get(scope).map(|live| live.project).as_deref())
-                }
-            };
-            json!({ "tools": tools })
-        }
+        "tools/list" => json!({ "tools": registry::all_tools() }),
         "prompts/list" => json!({ "prompts": prompts() }),
         "prompts/get" => {
             let name = given.get("name").and_then(Value::as_str).unwrap_or("");
@@ -725,10 +717,6 @@ pub async fn call(
         return Err(format!("unknown tool {name}").into());
     };
     let live = app.store.get(&project);
-    if let Some(refused) = registry::withheld(live.as_ref().map(|live| live.project.as_ref()), name)
-    {
-        return Err(refused.into());
-    }
     // An id of media since replaced: the media that took its place, said.
     let (given, swapped) = match &live {
         Some(live) => with_successors(&live.project, args),

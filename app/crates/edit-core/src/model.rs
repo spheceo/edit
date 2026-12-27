@@ -296,7 +296,7 @@ pub enum Style {
     Bodycam,
     Interrogation,
     Courtroom,
-    /// A 9:16 YouTube Short: 45–60 s of one video's highlights, reframed.
+    // Stored in existing projects. No longer offered when creating an edit.
     Shorts,
 }
 

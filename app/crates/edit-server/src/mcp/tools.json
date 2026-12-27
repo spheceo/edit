@@ -3347,7 +3347,7 @@
     "name": "track_region"
   },
   {
-    "description": "Export the project (default: the whole edit as an MP4, H.264 + AAC, at the project's size). Progress shows in the UI. Options as the export dialog: format, range (frames [start, end)), shape (vertical = 9:16 for Shorts/Reels, filled per fill: blur | crop | black), size (short side px), quality or target_mb, loudness (LUFS, e.g. -14 for YouTube), chapters. A whole subtitled video is then uploaded to the team's Subtitles folder on Drive (drive false: not; drive true: any whole video export, a normal edit to Render); its link becomes the project's drive.url. Never export the whole edit to check part of it: check_sound and render_frame show what would export, and a file of those seconds alone takes a range, with check: true.",
+    "description": "Export the project (default: the whole edit as an MP4, H.264 + AAC, at the project's size). Progress shows in the UI. Options as the export dialog: format, range (frames [start, end)), shape (vertical = 9:16, filled per fill: blur | crop | black), size (short side px), quality or target_mb, loudness (LUFS, e.g. -14 for YouTube), chapters. A whole subtitled video is then uploaded to the team's Subtitles folder on Drive (drive false: not; drive true: any whole video export, a normal edit to Render); its link becomes the project's drive.url. Never export the whole edit to check part of it: check_sound and render_frame show what would export, and a file of those seconds alone takes a range, with check: true.",
     "inputSchema": {
       "properties": {
         "options": {
@@ -3851,73 +3851,6 @@
         }
       }
     }
-  },
-  {
-    "description": "Fill a 9:16 Short's frame with its 16:9 footage and keyframe each clip's x so the subject stays in the middle. It sets each clip's scale (fill) and x and replaces its x/y/scale keyframes, so punch-ins go on after it (scale keyframes at or above the fill scale it answers). Where it says no face was seen (a redaction blur, a back turned, a car), look at the frames and run it again for that clip with centres: where the subject is across the source picture (0 left, 1 right) from each time on.",
-    "inputSchema": {
-      "properties": {
-        "clip_ids": {
-          "description": "The footage clips; all landscape footage when left out.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "centres": {
-          "description": "Where to look instead of the faces: [{time: timeline seconds, x: 0\u20131 across the source picture}], each held until the next (eased moves between).",
-          "items": {
-            "type": "object",
-            "properties": {
-              "time": {
-                "type": "number"
-              },
-              "x": {
-                "type": "number"
-              }
-            }
-          },
-          "type": "array"
-        },
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
-    "name": "reframe"
-  },
-  {
-    "description": "Import a song from its YouTube link and lay it under the whole Short, levelled under the speech. Cut the Short first: the song runs to the end of the timeline. place false only imports it.",
-    "inputSchema": {
-      "properties": {
-        "url": {
-          "description": "The song's YouTube link.",
-          "type": "string"
-        },
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "from": {
-          "description": "Seconds into the song to start (a stretch without singing). Default 0.",
-          "type": "number"
-        },
-        "under_speech": {
-          "description": "LU under the footage's speech (default 20, a bed).",
-          "type": "number"
-        },
-        "place": {
-          "description": "false: import only.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "url"
-      ],
-      "type": "object"
-    },
-    "name": "import_music"
   },
   {
     "description": "Add a cut-in the script doesn't have at a cut, ready for generate_voiceover. Then cover it and give it its transitions as any cut-in.",
@@ -4881,7 +4814,7 @@
     "name": "addons"
   },
   {
-    "description": "Switch one of this channel's add-ons on or off, with its settings, when the person asks for something that should hold for every video here. Such as \"every video here is a Short\", \"mute these words too\", or \"this channel's scripts are commentaries\". Kept like a lesson: for the group (every channel in it) by default, for this channel alone when for says so. Settings merge: each one given is set, the others stay as they were, and one given as null goes back to its default. The answer says from when it holds (your next change, the next import, the end of this turn, the next project made); a tool it gives is yours from your next turn. Switched off with on: false, never put away with archive_in_library. A teacher's to do.",
+    "description": "Switch one of this channel's add-ons on or off, with its settings, when the person asks for something that should hold for every video here. Such as \"mute these words too\", or \"this channel's scripts are commentaries\". Kept like a lesson: for the group (every channel in it) by default, for this channel alone when for says so. Settings merge: each one given is set, the others stay as they were, and one given as null goes back to its default. The answer says from when it holds (your next change, the next import, the end of this turn, the next project made); a tool it gives is yours from your next turn. Switched off with on: false, never put away with archive_in_library. A teacher's to do.",
     "inputSchema": {
       "properties": {
         "name": {

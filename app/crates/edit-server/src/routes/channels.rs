@@ -111,9 +111,8 @@ async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
         channels::token_carries(&fresh, &keys).await;
     });
     crate::skills::refresh(&app).await;
-    let shown: Vec<Value> = listed.into_iter().map(channels::with_made).collect();
     Ok(ok(json!({
-        "channels": shown,
+        "channels": listed,
         "groups": app.channels.known_groups(),
         "teacher": channels::teacher(&app),
     })))
@@ -412,7 +411,7 @@ async fn read(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiResult
     };
     tokio::join!(channels::refresh(&app), crate::skills::refresh(&app));
     Ok(ok(json!({
-        "channel": channels::with_made(channel),
+        "channel": channel,
         "taught": taught,
         "group": group,
         "addons": crate::addons::names_on(&own),

@@ -19,7 +19,6 @@ pub mod onscreen;
 pub mod picture;
 pub mod reading;
 pub mod scan;
-pub mod shorts;
 pub mod sounds;
 pub mod speech;
 #[cfg(test)]
@@ -95,7 +94,7 @@ pub fn of_project(project: &Project, heard: &Heard) -> Vec<Value> {
         .collect();
     let mut issues = picture::basics(&view);
     issues.extend(crate::sharpness::zoom_past_source_issues(project));
-    if !has("short-form") {
+    if project.style != edit_core::Style::Shorts {
         let any_transition = crate::addons::setting(project, "transitions", "kinds")
             .and_then(|kinds| kinds.as_array().map(Vec::is_empty))
             .unwrap_or(true);
@@ -123,9 +122,6 @@ pub fn of_project(project: &Project, heard: &Heard) -> Vec<Value> {
 pub fn of_files(view: &View, files: &onscreen::Files) -> Vec<Value> {
     let has = |name: &str| crate::addons::has(view.project, name);
     let mut issues = onscreen::issues(view, files, has("held-broll"));
-    if has("short-form") {
-        issues.extend(shorts::issues(view, files));
-    }
     issues.extend(blurs::issues(view, files));
     issues.extend(faces::issues(view, files));
     issues

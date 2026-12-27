@@ -1,17 +1,15 @@
 //! The MCP tools' declarations and who answers each (mcp/registry.ts): the tools as `tools.json` declares them
 //! (names, descriptions, schemas, the very file the Bun server reads), the 15 kept loaded upfront (`CORE_TOOLS`; every
 //! other one carries `_meta["anthropic/alwaysLoad"]: false` so Claude Code defers its schema behind ToolSearch), the
-//! tools an add-on gives (`withheld`), and the handler each tool name runs (`crate::mcp::tools`).
+//! handler each tool name runs (`crate::mcp::tools`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
-use edit_core::Project;
 use serde_json::{json, Map, Value};
 
-use crate::addons;
 pub use crate::effect_tools::{image, text, Content};
 use crate::App;
 
@@ -258,68 +256,9 @@ fn with_meta(tool: &Value) -> Value {
     tool
 }
 
-/// Every declared tool, add-on tools included: what an unscoped client sees on `/mcp` (`allTools`). Each call is still
-/// checked against its project's add-ons (`withheld`).
+/// The edit tools advertised on the project and unscoped endpoints.
 pub fn all_tools() -> Vec<Value> {
     declared().iter().map(with_meta).collect()
-}
-
-/// The tools a scoped connection lists (`toolsFor`): an add-on's tools only on a channel's project that has it.
-pub fn tools_for(project: Option<&Project>) -> Vec<Value> {
-    let given: BTreeSet<&str> = match project {
-        Some(project)
-            if project
-                .channel
-                .as_deref()
-                .is_some_and(|one| !one.is_empty()) =>
-        {
-            addons::given_by()
-                .iter()
-                .filter(|(_, by)| by.iter().any(|name| addons::has(project, name)))
-                .map(|(tool, _)| *tool)
-                .collect()
-        }
-        _ => BTreeSet::new(),
-    };
-    let addon_tools = addons::addon_tools();
-    declared()
-        .iter()
-        .filter(|tool| {
-            let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-            !addon_tools.contains(&name) || given.contains(name)
-        })
-        .map(with_meta)
-        .collect()
-}
-
-/// Why a channel's project can't call `name`, a tool only an add-on gives (one it doesn't have), or None.
-pub fn withheld(project: Option<&Project>, name: &str) -> Option<String> {
-    let project = project?;
-    let channel = project.channel.as_deref().filter(|one| !one.is_empty())?;
-    let by = addons::given_by().get(name)?;
-    if by.iter().any(|one| addons::has(project, one)) {
-        return None;
-    }
-    let said = by
-        .iter()
-        .map(|one| addons::title_of(one))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    let set_here = by
-        .iter()
-        .any(|one| addons::item_of(channel, one).is_some_and(|item| item.on));
-    let long = addons::form_of(project) == "long";
-    Some(if set_here {
-        format!(
-            "{name} comes with this channel's {said} add-on, which is on here for its {} only: this project is {}.",
-            if long { "Shorts" } else { "long videos" },
-            if long { "a long one" } else { "a Short" }
-        )
-    } else {
-        format!(
-            "{name} comes with this channel's {said} add-on, which isn't on here. If the person wants it for every video here, set_addon switches it on (a teacher's to do), and {name} is yours from your next turn."
-        )
-    })
 }
 
 /// The registered handlers, by tool name.

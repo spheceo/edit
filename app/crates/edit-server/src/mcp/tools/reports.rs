@@ -338,60 +338,6 @@ pub async fn set_ranges(call: ToolCall) -> Answer {
     )))
 }
 
-/// When each one runs, as the agent reads it.
-pub(crate) fn when_of(name: &str) -> String {
-    let Some(own) = addons::built_in(name) else {
-        return String::new();
-    };
-    let when = match own.trigger {
-        "made" if own.lane == "script" => "when a script is made in this channel",
-        "made" => "when a project is made in this channel",
-        "import" => "when footage is imported",
-        "change" => "after each change you make, in that change's answer",
-        "turn-end" => "when your turn ends",
-        _ => "inside your tools",
-    };
-    if own.tools.is_empty() {
-        when.to_owned()
-    } else {
-        format!("{when}; gives you {}", own.tools.join(", "))
-    }
-}
-
-pub(crate) fn settings_text(settings: &serde_json::Map<String, Value>) -> String {
-    settings
-        .iter()
-        .map(|(key, value)| {
-            let said = match value {
-                Value::Array(list) => {
-                    let joined = list
-                        .iter()
-                        .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    if joined.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        joined
-                    }
-                }
-                Value::String(said) => said.clone(),
-                other => other.to_string(),
-            };
-            format!("{key} {said}")
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-pub(crate) fn frame_words(name: &str) -> &'static str {
-    match addons::built_in(name).map(|own| own.form) {
-        Some("short") => "Shorts",
-        Some("long") => "long videos",
-        _ => "every frame",
-    }
-}
-
 /// `addons`: every add-on this channel could have (its edits' first, then its scripts'), on or off, where that comes
 /// from, and its settings.
 pub async fn list_addons(call: ToolCall) -> Answer {
@@ -423,7 +369,6 @@ pub async fn list_addons(call: ToolCall) -> Answer {
             Some(name.to_owned())
         }
     };
-    let forms = addons::forms_of(&channel);
     let mut all = addons::of_channel(&channel, "edit");
     all.extend(addons::of_channel(&channel, "script"));
     let lines: Vec<String> = all
@@ -432,7 +377,6 @@ pub async fn list_addons(call: ToolCall) -> Answer {
         .filter_map(|one| {
             let own = addons::built_in(one.name)?;
             let for_scripts = own.lane == "script";
-            let never = !for_scripts && own.form != "any" && !forms.contains(&own.form);
             let takes: Vec<String> = own
                 .settings
                 .iter()
@@ -445,19 +389,7 @@ pub async fn list_addons(call: ToolCall) -> Answer {
                 _ if grouped => "set for this channel only",
                 _ => "set for this channel",
             };
-            let state = if never && one.on {
-                format!(
-                    "Never runs here: it's for {}, and this channel makes only {}",
-                    frame_words(one.name),
-                    if forms.first() == Some(&"short") {
-                        "Shorts"
-                    } else {
-                        "long videos"
-                    }
-                )
-            } else {
-                format!("{} here ({whence})", if one.on { "On" } else { "Off" })
-            };
+            let state = format!("{} here ({whence})", if one.on { "On" } else { "Off" });
             let mut line = format!(
                 "- {} ({}{}): {} Runs {}. {state}",
                 one.name,
@@ -468,24 +400,17 @@ pub async fn list_addons(call: ToolCall) -> Answer {
                     ""
                 },
                 own.description,
-                when_of(one.name)
+                addons::when_of(own)
             );
             if !one.settings.is_empty() {
-                line.push_str(&format!(", with {}", settings_text(&one.settings)));
+                line.push_str(&format!(", with {}", addons::settings_text(&one.settings)));
             }
             line.push('.');
             if !takes.is_empty() {
                 line.push_str(&format!(" Takes {}.", takes.join("; ")));
             }
-            if differs && !never {
-                line.push_str(&if one.on {
-                    format!(
-                        " This project doesn't run it: it's for {}.",
-                        frame_words(one.name)
-                    )
-                } else {
-                    " This project runs it all the same: it was made with another kind of video's add-ons, and keeps them.".to_owned()
-                });
+            if differs {
+                line.push_str(" This project keeps the defaults of the style it was made in.");
             }
             Some(line)
         })

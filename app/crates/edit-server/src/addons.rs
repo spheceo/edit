@@ -1,12 +1,12 @@
 //! Add-ons (addons.ts): Edit's own code that checks, fixes or shapes an edit, by name, switched on per channel. A
 //! project made without a channel has its style's add-ons; a channel's project starts from its style's list, then
 //! what's set on the channel or its group (a skill item `addon-<name>` at the lane's place, read with the lessons:
-//! `crate::skills`), then only those that fit its frame.
+//! `crate::skills`).
 //!
 //! Until the lessons are read (signed out, or not yet), nothing is set anywhere and every project runs its style's
-//! own list, as the Bun server does.
+//! own list.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use edit_core::{Project, Style};
@@ -50,17 +50,28 @@ pub struct BuiltIn {
     pub lane: &'static str,
     /// made, import, change, turn-end, tool.
     pub trigger: &'static str,
-    /// long, short, any.
-    pub form: &'static str,
     pub settings: &'static [Setting],
-    pub tools: &'static [&'static str],
     pub styles: &'static [Style],
-    /// Settings for a V1 style, where they aren't the defaults.
-    pub style_settings: fn(Style) -> Option<Value>,
 }
 
-fn none(_: Style) -> Option<Value> {
-    None
+/// When an add-on runs, as the agent reads it.
+pub fn when_of(own: &BuiltIn) -> &'static str {
+    match own.trigger {
+        "made" if own.lane == "script" => "when a script is made in this channel",
+        "made" => "when a project is made in this channel",
+        "import" => "when footage is imported",
+        "change" => "after each change you make, in that change's answer",
+        "turn-end" => "when your turn ends",
+        _ => "inside your tools",
+    }
+}
+
+pub fn settings_text(settings: &Map<String, Value>) -> String {
+    settings
+        .iter()
+        .map(|(key, value)| format!("{key} {}", said_value(value)))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn between(value: &Value, low: f64, high: f64, whole: bool) -> bool {
@@ -128,13 +139,6 @@ const MUTED: &[Setting] = &[
     },
 ];
 
-const SHORT_FORM: &[Setting] = &[Setting {
-    key: "forms",
-    default: || json!("short"),
-    words: "\"short\" (every project is a Short) or \"both\" (New project offers long or Short)",
-    check: |value| matches!(value.as_str(), Some("short" | "both")),
-}];
-
 const TRANSITIONS: &[Setting] = &[Setting {
     key: "kinds",
     default: || json!([]),
@@ -149,29 +153,29 @@ const TRANSITIONS: &[Setting] = &[Setting {
     },
 }];
 
-use Style::{Bodycam, Courtroom, Interrogation, Shorts};
+use Style::{Bodycam, Courtroom, Interrogation};
 
 /// Every add-on, in addons.ts's order.
 pub const CATALOGUE: &[BuiltIn] = &[
-    BuiltIn { name: "bodycam-intro", title: "Bodycam intro checks", description: "Says when the intro's teasers run past 40 seconds, or the intro doesn't end on the arrest (only for an edit not cut from a script).", lane: "edit", trigger: "change", form: "long", settings: &[], tools: &[], styles: &[Bodycam], style_settings: none },
-    BuiltIn { name: "windows-screens", title: "Windows screen checks", description: "Says when the cut-ins have too few Windows screens (one for every six, or at least the channel's least), or a screen has fewer than three windows on it.", lane: "edit", trigger: "change", form: "long", settings: WINDOWS, tools: &[], styles: &[Bodycam], style_settings: none },
-    BuiltIn { name: "intro-captions", title: "Intro captions check", description: "Says when the intro's lines are plain subtitles instead of the speakers' captions.", lane: "edit", trigger: "change", form: "long", settings: &[], tools: &[], styles: &[Bodycam, Interrogation], style_settings: none },
-    BuiltIn { name: "held-broll", title: "Held B-roll", description: "A fixed camera (a hearing, an interview room) is held and pushed in on, not cut up: says when its footage is cut up, and doesn't ask for long shots to be broken up.", lane: "edit", trigger: "change", form: "long", settings: &[], tools: &[], styles: &[Courtroom, Interrogation], style_settings: none },
-    BuiltIn { name: "interrogation-music", title: "Interrogation music", description: "Music beds may run up to 90 seconds over a section and the same song carry across bridges (said only from six uses, not three); says when a drone or pulsing bed plays under a bridge's narration.", lane: "edit", trigger: "change", form: "long", settings: &[], tools: &[], styles: &[Interrogation], style_settings: none },
-    BuiltIn { name: "interrogation-structure", title: "Interrogation structure checks", description: "Says when the tape's start isn't felt (a riser, a hit, the music cut), the countdown is late, the video ends on a new picture after the last page, the teasers or the room are held too wide, the first hook comes in unmarked, the person questioned isn't introduced by name, or a bridge shows only the room.", lane: "edit", trigger: "change", form: "long", settings: STRUCTURE, tools: &[], styles: &[Interrogation], style_settings: none },
-    BuiltIn { name: "courtroom-text", title: "Courtroom text", description: "Words on screen big enough to read on a phone, and subtitles white whoever speaks: says when they aren't, and keeps unlabelled subtitles white.", lane: "edit", trigger: "change", form: "long", settings: COURTROOM_TEXT, tools: &[], styles: &[Courtroom], style_settings: none },
-    BuiltIn { name: "case-research", title: "Research the case after import", description: "When the footage is in, the agent researches the case (articles, photos) before editing.", lane: "edit", trigger: "import", form: "long", settings: &[], tools: &[], styles: &[Bodycam, Interrogation, Courtroom], style_settings: none },
-    BuiltIn { name: "end-check", title: "Check when a turn ends", description: "When a turn that changed the edit ends, Edit runs the edit's checks again where it changed, in the background; if something there is still wrong, the agent is started again with what was found, to fix it and say what it changed. Nothing shows when nothing is.", lane: "edit", trigger: "turn-end", form: "any", settings: &[], tools: &[], styles: &[], style_settings: none },
-    BuiltIn { name: "muted-words", title: "Extra muted words", description: "More words muted in the sound and starred on screen than the house's own list.", lane: "edit", trigger: "turn-end", form: "any", settings: MUTED, tools: &[], styles: &[], style_settings: none },
-    BuiltIn { name: "short-form", title: "Shorts", description: "9:16 Shorts: the whole source cut to a minute, reframed on the subject, with a Short's checks.", lane: "edit", trigger: "made", form: "short", settings: SHORT_FORM, tools: &["reframe"], styles: &[Shorts], style_settings: |style| (style == Shorts).then(|| json!({"forms": "short"})) },
-    BuiltIn { name: "court-script", title: "Courtroom script", description: "A script made in this channel is a courtroom case: the Doc's running time and total clip length, and court clip names.", lane: "script", trigger: "made", form: "any", settings: &[], tools: &[], styles: &[Courtroom], style_settings: none },
-    BuiltIn { name: "transitions", title: "The channel's transitions", description: "Cut-ins go in and out only on the channel's own transitions: another kind (a glitch, a flash, a shutter) is refused when it's placed and said when it's in a graphic, and the same one every time is never asked to be varied.", lane: "edit", trigger: "change", form: "any", settings: TRANSITIONS, tools: &[], styles: &[], style_settings: none },
-    BuiltIn { name: "narration-approval", title: "Narration waits for a yes", description: "Edit never pays to voice a project's narration until the person has seen the lines: the agent drafts them, ends its turn and asks, and voices them once they say yes.", lane: "edit", trigger: "tool", form: "any", settings: &[], tools: &[], styles: &[], style_settings: none },
+    BuiltIn { name: "bodycam-intro", title: "Bodycam intro checks", description: "Says when the intro's teasers run past 40 seconds, or the intro doesn't end on the arrest (only for an edit not cut from a script).", lane: "edit", trigger: "change", settings: &[], styles: &[Bodycam] },
+    BuiltIn { name: "windows-screens", title: "Windows screen checks", description: "Says when the cut-ins have too few Windows screens (one for every six, or at least the channel's least), or a screen has fewer than three windows on it.", lane: "edit", trigger: "change", settings: WINDOWS, styles: &[Bodycam] },
+    BuiltIn { name: "intro-captions", title: "Intro captions check", description: "Says when the intro's lines are plain subtitles instead of the speakers' captions.", lane: "edit", trigger: "change", settings: &[], styles: &[Bodycam, Interrogation] },
+    BuiltIn { name: "held-broll", title: "Held B-roll", description: "A fixed camera (a hearing, an interview room) is held and pushed in on, not cut up: says when its footage is cut up, and doesn't ask for long shots to be broken up.", lane: "edit", trigger: "change", settings: &[], styles: &[Courtroom, Interrogation] },
+    BuiltIn { name: "interrogation-music", title: "Interrogation music", description: "Music beds may run up to 90 seconds over a section and the same song carry across bridges (said only from six uses, not three); says when a drone or pulsing bed plays under a bridge's narration.", lane: "edit", trigger: "change", settings: &[], styles: &[Interrogation] },
+    BuiltIn { name: "interrogation-structure", title: "Interrogation structure checks", description: "Says when the tape's start isn't felt (a riser, a hit, the music cut), the countdown is late, the video ends on a new picture after the last page, the teasers or the room are held too wide, the first hook comes in unmarked, the person questioned isn't introduced by name, or a bridge shows only the room.", lane: "edit", trigger: "change", settings: STRUCTURE, styles: &[Interrogation] },
+    BuiltIn { name: "courtroom-text", title: "Courtroom text", description: "Words on screen big enough to read on a phone, and subtitles white whoever speaks: says when they aren't, and keeps unlabelled subtitles white.", lane: "edit", trigger: "change", settings: COURTROOM_TEXT, styles: &[Courtroom] },
+    BuiltIn { name: "case-research", title: "Research the case after import", description: "When the footage is in, the agent researches the case (articles, photos) before editing.", lane: "edit", trigger: "import", settings: &[], styles: &[Bodycam, Interrogation, Courtroom] },
+    BuiltIn { name: "end-check", title: "Check when a turn ends", description: "When a turn that changed the edit ends, Edit runs the edit's checks again where it changed, in the background; if something there is still wrong, the agent is started again with what was found, to fix it and say what it changed. Nothing shows when nothing is.", lane: "edit", trigger: "turn-end", settings: &[], styles: &[] },
+    BuiltIn { name: "muted-words", title: "Extra muted words", description: "More words muted in the sound and starred on screen than the house's own list.", lane: "edit", trigger: "turn-end", settings: MUTED, styles: &[] },
+    BuiltIn { name: "court-script", title: "Courtroom script", description: "A script made in this channel is a courtroom case: the Doc's running time and total clip length, and court clip names.", lane: "script", trigger: "made", settings: &[], styles: &[Courtroom] },
+    BuiltIn { name: "transitions", title: "The channel's transitions", description: "Cut-ins go in and out only on the channel's own transitions: another kind (a glitch, a flash, a shutter) is refused when it's placed and said when it's in a graphic, and the same one every time is never asked to be varied.", lane: "edit", trigger: "change", settings: TRANSITIONS, styles: &[] },
+    BuiltIn { name: "narration-approval", title: "Narration waits for a yes", description: "Edit never pays to voice a project's narration until the person has seen the lines: the agent drafts them, ends its turn and asks, and voices them once they say yes.", lane: "edit", trigger: "tool", settings: &[], styles: &[] },
 ];
 
 /// Add-ons Edit has taken out with their styles (commentary's and horror's, Dec 2026): a channel's item for one is
 /// passed over without a word, not said as unreadable on every read of the lessons.
-pub const RETIRED: [&str; 7] = [
+pub const RETIRED: [&str; 8] = [
+    "short-form",
     "essay-checks",
     "horror-look",
     "no-competitor-footage",
@@ -188,42 +192,6 @@ pub const NOT_YET: [&str; 0] = [];
 /// The add-on called `name`.
 pub fn built_in(name: &str) -> Option<&'static BuiltIn> {
     CATALOGUE.iter().find(|one| one.name == name)
-}
-
-pub fn title_of(name: &str) -> &'static str {
-    built_in(name).map_or("", |one| one.title)
-}
-
-/// The add-ons that give each tool.
-pub fn given_by() -> &'static BTreeMap<&'static str, Vec<&'static str>> {
-    static GIVEN: OnceLock<BTreeMap<&'static str, Vec<&'static str>>> = OnceLock::new();
-    GIVEN.get_or_init(|| {
-        let mut given: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
-        for one in CATALOGUE {
-            for tool in one.tools {
-                given.entry(tool).or_default().push(one.name);
-            }
-        }
-        given
-    })
-}
-
-/// Tools offered only when a project's add-ons give them.
-pub fn addon_tools() -> Vec<&'static str> {
-    given_by().keys().copied().collect()
-}
-
-/// "long" (16:9 and wider) or "short" (taller than wide).
-pub fn form_of(project: &Project) -> &'static str {
-    if project.settings.height > project.settings.width {
-        "short"
-    } else {
-        "long"
-    }
-}
-
-fn fits(form: &str, project: &Project) -> bool {
-    form == "any" || form == form_of(project)
 }
 
 /// What's set on a channel's place for an add-on.
@@ -294,16 +262,11 @@ pub fn item_of(channel: &str, name: &str) -> Option<Item> {
     items_at(channel, lane).remove(name)
 }
 
-fn defaults(one: &BuiltIn, style: Style) -> Map<String, Value> {
-    let mut settings: Map<String, Value> = one
-        .settings
+fn defaults(one: &BuiltIn) -> Map<String, Value> {
+    one.settings
         .iter()
         .map(|setting| (setting.key.to_owned(), (setting.default)()))
-        .collect();
-    if let Some(Value::Object(own)) = (one.style_settings)(style) {
-        settings.extend(own);
-    }
-    settings
+        .collect()
 }
 
 /// An add-on as it stands on a channel.
@@ -323,7 +286,7 @@ pub fn lane(channel: &str, which: &str, style: Style) -> Vec<Effective> {
         .iter()
         .filter(|one| one.lane == which)
         .map(|one| {
-            let mut settings = defaults(one, style);
+            let mut settings = defaults(one);
             match items.get(one.name) {
                 None => Effective {
                     name: one.name,
@@ -362,23 +325,15 @@ pub fn of_channel(channel: &str, which: &str) -> Vec<Effective> {
 
 /// Dec 18: The channel page lost the titles of its active, explicitly set add-ons in the port.
 pub fn names_on(channel: &str) -> Value {
-    let forms = forms_of(channel);
     let titles = |lane| -> Vec<_> {
         of_channel(channel, lane)
             .into_iter()
             .filter(|item| item.on && item.from != "default")
             .filter_map(|item| built_in(item.name))
-            .filter(|item| item.form == "any" || forms.contains(&item.form))
             .map(|item| item.title)
             .collect()
     };
     json!({"edit": titles("edit"), "script": titles("script")})
-}
-
-fn makes_shorts(channel: &str) -> bool {
-    items_at(channel, "edit")
-        .get("short-form")
-        .is_some_and(|item| item.on)
 }
 
 /// The add-on as it holds on this project; None when it doesn't.
@@ -389,19 +344,12 @@ pub fn holding(project: &Project, name: &str) -> Option<Effective> {
             name: own.name,
             on: true,
             from: "default",
-            settings: defaults(own, project.style),
+            settings: defaults(own),
         });
     };
-    let found = lane(channel, own.lane, project.style)
+    lane(channel, own.lane, project.style)
         .into_iter()
-        .find(|one| one.name == name)?;
-    if !found.on {
-        return None;
-    }
-    if makes_shorts(channel) && !fits(own.form, project) {
-        return None;
-    }
-    Some(found)
+        .find(|one| one.name == name && one.on)
 }
 
 /// Whether a project has an add-on.
@@ -412,34 +360,6 @@ pub fn has(project: &Project, name: &str) -> bool {
 /// An add-on's setting on this project; None when it doesn't have it.
 pub fn setting(project: &Project, name: &str, key: &str) -> Option<Value> {
     holding(project, name)?.settings.get(key).cloned()
-}
-
-/// The forms a new edit on a channel can take.
-pub fn forms_of(channel: &str) -> Vec<&'static str> {
-    let made = |asked: &str| -> &'static str {
-        let items = items_at(channel, "edit");
-        let Some(set) = items.get("short-form").filter(|item| item.on) else {
-            return "long";
-        };
-        let forms = set
-            .settings
-            .get("forms")
-            .and_then(Value::as_str)
-            .unwrap_or("short");
-        if forms == "short" || asked == "short" {
-            "short"
-        } else {
-            "long"
-        }
-    };
-    if made("short") == "long" {
-        return vec!["long"];
-    }
-    if made("long") == "short" {
-        vec!["short"]
-    } else {
-        vec!["long", "short"]
-    }
 }
 
 /// `given` as an add-on's settings, or why not.
@@ -496,10 +416,7 @@ fn said_value(value: &Value) -> String {
 /// The line the person reads.
 pub fn summary(name: &str, on: bool, settings: &Map<String, Value>) -> String {
     let own = built_in(name);
-    let set: Vec<String> = settings
-        .iter()
-        .map(|(key, value)| format!("{key} {}", said_value(value)))
-        .collect();
+    let set = settings_text(settings);
     format!(
         "{} is {} here{}: {}",
         own.map_or(name, |one| one.title),
@@ -507,7 +424,7 @@ pub fn summary(name: &str, on: bool, settings: &Map<String, Value>) -> String {
         if set.is_empty() {
             String::new()
         } else {
-            format!(" ({})", set.join("; "))
+            format!(" ({set})")
         },
         own.map_or("", |one| one.description)
     )
@@ -566,7 +483,7 @@ pub fn parse(name: &str, text: &str) -> Result<(bool, Map<String, Value>), Strin
 #[cfg(test)]
 mod tests {
     #[test]
-    fn channel_addon_names_exclude_defaults_and_unused_forms() {
+    fn channel_addon_names_exclude_defaults_and_retired_items() {
         let key = "addon-names-test";
         let place = lane_key(key, "edit");
         assert_eq!(names_on(key), json!({"edit": [], "script": []}));
@@ -586,7 +503,10 @@ mod tests {
             })
             .collect();
         index().write().at.insert(place.clone(), items);
-        assert_eq!(names_on(key), json!({"edit": ["Shorts"], "script": []}));
+        assert_eq!(
+            names_on(key),
+            json!({"edit": ["Research the case after import"], "script": []})
+        );
         index().write().at.remove(&place);
     }
 

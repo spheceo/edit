@@ -1,8 +1,9 @@
 //! The web UI inside the binary (`embed-web`, MIGRATION.md S10): every file of the built UI (`apps/web/dist`, or
 //! `EDIT_WEB_DIST`) as an `include_bytes!` in `$OUT_DIR/web.rs`, sorted by path for http/assets.rs to look up. Without
 //! the feature the table is empty. Nightlies ship the UI separately and dev reads it from disk.
-//! On Linux Btrfs, compress debug sections at the final link. This keeps line numbers in Rust backtraces
-//! while avoiding hundreds of MB of writes per server or test binary on a copy-on-write filesystem.
+
+#[path = "../debug_link.rs"]
+mod debug_link;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -13,17 +14,7 @@ fn main() {
     let Some(out) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
         fail("no OUT_DIR");
     };
-    if std::env::var("PROFILE").as_deref() == Ok("debug")
-        && std::env::var("TARGET").as_deref() == Ok("x86_64-unknown-linux-gnu")
-        && std::env::var("HOST").as_deref() == Ok("x86_64-unknown-linux-gnu")
-        && std::process::Command::new("stat")
-            .args(["-f", "-c", "%T", "."])
-            .current_dir(&out)
-            .output()
-            .is_ok_and(|out| out.status.success() && out.stdout == b"btrfs\n")
-    {
-        println!("cargo:rustc-link-arg=-Wl,--compress-debug-sections=zlib");
-    }
+    debug_link::compress_on_btrfs();
     let mut table = String::from("&[\n");
     if std::env::var_os("CARGO_FEATURE_EMBED_WEB").is_some() {
         let dist = match std::env::var_os("EDIT_WEB_DIST") {

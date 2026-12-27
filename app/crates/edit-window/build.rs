@@ -1,4 +1,8 @@
+#[path = "../debug_link.rs"]
+mod debug_link;
+
 fn main() {
+    debug_link::compress_on_btrfs();
     // The page's calls into the window (src/preview.rs, src/notices.rs): allowed by name in capabilities/page.json.
     let manifest = tauri_build::AppManifest::new().commands(&[
         "preview_open",

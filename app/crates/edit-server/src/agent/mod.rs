@@ -1773,7 +1773,7 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
         .queue
         .as_ref()
         .and_then(|(_, item)| item.send_id.clone());
-    match claude_turn(app, key, &turn, current, guard, send_id).await {
+    match start_turn(app, key, &turn, current, guard, send_id).await {
         Ok(()) => Ok(None),
         Err(said) => {
             if claude::sign_in_problem(&said) && wait_for_login(app, key, current, &text, false) {
@@ -1819,8 +1819,9 @@ async fn workshop(app: &Arc<App>, project: &str) -> PathBuf {
     real
 }
 
-/// A turn on Claude Code (agent.ts `claudeTurn`): the chat's session resumed, Edit's MCP server its only tools.
-async fn claude_turn(
+/// Every model starts with the same saved entry, attachments, generation and
+/// tool snapshot. A provider switch must never carry a foreign session id.
+async fn start_turn(
     app: &Arc<App>,
     key: &str,
     turn: &Turn,
@@ -1854,172 +1855,320 @@ async fn claude_turn(
         }
         upsert(app, key, entry);
     }
-    save(app, key);
-    let fallback = app.agent.turn_model(key);
-    let model = {
+    let (model, provider) = {
         let mut state = app.agent.state.lock();
+        let fallback = state.choice.project_model(&project).id;
         let chat = chat_mut(&mut state, app, key);
-        if turn.model.is_some() {
-            chat.model.clone_from(&turn.model);
+        if chat.generation != generation || !chat.running || chat.halted {
+            return Err("Stopped.".into());
         }
-        chat.model.clone().unwrap_or_else(|| fallback.clone())
-    };
-    if opencode::is_model(&model) {
-        drop(guard);
-        return opencode_turn(app, key, turn, generation, model, given, context).await;
-    }
-    if codex::is_model(&model) {
-        drop(guard);
-        return codex_turn(app, key, turn, generation, model, given, context).await;
-    }
-    {
-        let mut state = app.agent.state.lock();
-        let chat = chat_mut(&mut state, app, key);
-        if chat.provider.as_deref() != Some("claude") {
+        let model = turn
+            .model
+            .clone()
+            .or_else(|| chat.model.clone())
+            .unwrap_or_else(|| fallback.into());
+        let provider = if opencode::is_model(&model) {
+            "opencode"
+        } else if codex::is_model(&model) {
+            "codex"
+        } else {
+            "claude"
+        };
+        let switched = chat.provider.as_deref() != Some(provider);
+        if switched {
             chat.thread = None;
-            chat.model.clone_from(&turn.model);
-            chat.effort.clone_from(&turn.effort);
-            chat.provider = Some("claude".to_owned());
+            chat.provider = Some(provider.into());
         }
-    }
-    save(app, key);
-    // Claude Code's setup finishes before a new run starts; the chat's slot isn't held through it.
-    if app.agent.support.busy() {
-        drop(guard);
-        app.agent.support.settled().await;
-    } else {
-        drop(guard);
-    }
-    if !still_on(app, key, generation) {
-        return Err("Stopped.".to_owned());
-    }
-    if app.agent.support.phase() == "needs_login" {
-        return Err("Claude authentication_error: sign-in required".to_owned());
-    }
-    // The plan is known to be used up for this turn's model: the message waits for the reset, not asked into it.
-    if app.agent.limit.until_for(&model, now_ms()).is_some() {
-        if hold_for_plan(
-            app,
-            key,
-            generation,
-            &format!("{}{context}", turn.text),
-            false,
-            None,
-        )
-        .await
-        {
-            return Ok(());
-        }
-        return Err(plan_used_up(app));
-    }
-    let found = binary(app)
-        .await
-        .ok_or_else(|| "Claude Code isn't installed. Choose Set up Claude.".to_owned())?;
-    let code = workshop(app, &project).await;
-    let choice = app.agent.choice();
-    let (model, effort, thread, old_tools, entries) = {
-        let mut state = app.agent.state.lock();
-        let chat = chat_mut(&mut state, app, key);
-        if turn.model.is_some() {
+        if switched || turn.model.is_some() {
             chat.model.clone_from(&turn.model);
         }
-        if turn.effort.is_some() {
+        if provider == "codex" {
+            chat.effort = Some(codex::EFFORT.into());
+        } else if switched || turn.effort.is_some() {
             chat.effort.clone_from(&turn.effort);
         }
-        (
-            chat.model.clone().unwrap_or(fallback),
-            chat.effort.clone().unwrap_or(choice.edit_effort.clone()),
-            chat.thread.clone(),
-            chat.tools.clone(),
-            chat.entries.clone(),
-        )
+        (model, provider)
     };
-    let mut options = claude::base(&found, &code);
-    options.model = Some(model.clone());
-    // Only the project's file tools, ToolSearch (for deferred edit tools) and Edit's MCP tools.
-    let mut tools: Vec<String> = FILE_TOOLS.iter().map(|one| (*one).to_owned()).collect();
-    tools.push("ToolSearch".to_owned());
-    options.tools = Some(tools);
-    let dir = code.to_string_lossy().into_owned();
-    options.allowed_tools = vec![
-        "mcp__edit".to_owned(),
-        "ToolSearch".to_owned(),
-        format!("Read(/{dir}/**)"),
-        format!("Edit(/{dir}/**)"),
-        format!("Write(/{dir}/**)"),
-    ];
-    options.permission_mode = Some("dontAsk".to_owned());
-    // `by=edit`: its calls are Edit's own agent's, told apart from an outside client's.
-    let mut server = json!({
-        "type": "http",
-        "url": format!("http://127.0.0.1:{}/mcp?project={project}&by=edit", app.port()),
-        "alwaysLoad": true,
-    });
-    if let (Some(token), Some(fields)) = (app.api_token.as_deref(), server.as_object_mut()) {
-        fields.insert("headers".into(), json!({ "X-Edit-Token": token }));
-    }
-    options.mcp_servers.insert("edit".to_owned(), server);
-    // The channel's lessons and add-ons as they are now (each read at most once a while, and never waited on long).
-    tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
-    let instructions = instructions::agent_instructions(app, &live.project);
-    if sections::OFFERED {
-        sections::offer(&mut options, &instructions);
-    } else {
-        options.system_prompt = Some(instructions);
-    }
-    options.include_partial_messages = true;
-    // Compact at Claude Code's 400k window, and non-core MCP schemas deferred behind ToolSearch.
-    options.set_env(
-        "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-        claude::EDIT_COMPACT_WINDOW.to_string(),
-    );
-    options.set_env("ENABLE_TOOL_SEARCH", "true");
-    if claude::EFFORTS.contains(&effort.as_str()) {
-        options.effort = Some(effort.clone());
-    }
-    options.resume.clone_from(&thread);
-    let updated = record_turn(
-        app,
-        key,
-        generation,
-        &model,
-        options.effort.clone(),
-        thread.is_some(),
-        old_tools.as_ref(),
-    );
-    if !still_on(app, key, generation) {
-        return Err("Stopped.".to_owned());
-    }
-    {
-        let mut state = app.agent.state.lock();
-        chat_mut(&mut state, app, key).provider = Some("claude".to_owned());
-    }
     save(app, key);
-    crate::turn_end::started(app, project_of(key));
-    emit(
-        app,
-        vec![agent_event(key, "status", json!({ "running": true }))],
+    // Stop and Steer must be able to acquire the chat while setup finishes.
+    drop(guard);
+    if !still_on(app, key, generation) {
+        return Err("Stopped.".into());
+    }
+    let found = match provider {
+        "opencode" => app
+            .agent
+            .binary_opencode()
+            .await
+            .ok_or(opencode::NOT_INSTALLED)?,
+        "codex" => app.agent.binary_codex().await.ok_or(codex::NOT_INSTALLED)?,
+        _ => {
+            if app.agent.support.busy() {
+                app.agent.support.settled().await;
+            }
+            if !still_on(app, key, generation) {
+                return Err("Stopped.".to_owned());
+            }
+            if app.agent.support.phase() == "needs_login" {
+                return Err("Claude authentication_error: sign-in required".to_owned());
+            }
+            // The plan is known to be used up for this turn's model: the message waits for the reset, not asked into it.
+            if app.agent.limit.until_for(&model, now_ms()).is_some() {
+                if hold_for_plan(
+                    app,
+                    key,
+                    generation,
+                    &format!("{}{context}", turn.text),
+                    false,
+                    None,
+                )
+                .await
+                {
+                    return Ok(());
+                }
+                return Err(plan_used_up(app));
+            }
+
+            binary(app)
+                .await
+                .ok_or("Claude Code isn't installed. Choose Set up Claude.")?
+        }
+    };
+    let code = workshop(app, &project).await;
+    tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
+    let instructions = instructions::agent_instructions_for(app, &live.project, provider);
+    let mcp_url = format!(
+        "http://127.0.0.1:{}/mcp?project={project}&by=edit",
+        app.port()
     );
+    let (effort, thread) = {
+        let mut state = app.agent.state.lock();
+        let default = state.choice.edit_effort.clone();
+        let chat = chat_mut(&mut state, app, key);
+        if chat.generation != generation || !chat.running || chat.halted {
+            return Err("Stopped.".into());
+        }
+        (chat.effort.clone().unwrap_or(default), chat.thread.clone())
+    };
+    let resumed = thread.is_some();
+    let mut scratch = None;
+    let options = match provider {
+        "opencode" | "codex" => {
+            let codex = provider == "codex";
+            let cache = app.store.cache_dir();
+            let media = app.store.uploads_dir(&project);
+            let shown = cache.join(crate::mcp::TOOL_PICTURES).join(&project);
+            let (kept, images, files) =
+                crate::blocking(move || files_for_turn(&cache, &media, &shown, given, codex))
+                    .await??;
+            scratch = kept;
+            if codex {
+                let mut options = codex::Options::base(
+                    &found,
+                    &code,
+                    codex::API_MODEL,
+                    &instructions,
+                    &mcp_url,
+                    app.api_token.as_deref(),
+                );
+                options.resume = thread;
+                options.images = images;
+                options.files = files;
+                Provider::Codex(options)
+            } else {
+                let (config, dir) =
+                    write_opencode_config(app, &project, &instructions, &mcp_url).await?;
+                let selector = opencode::selector(&model, &effort);
+                let mut options = opencode::Options::base(&found, &code, &config, &dir, &selector);
+                options.resume = thread;
+                options.files = images;
+                Provider::OpenCode(options)
+            }
+        }
+        _ => {
+            let mut options = claude::base(&found, &code);
+            options.model = Some(model.clone());
+            // Only the project's file tools, ToolSearch (for deferred edit tools) and Edit's MCP tools.
+            let mut tools: Vec<String> = FILE_TOOLS.iter().map(|one| (*one).to_owned()).collect();
+            tools.push("ToolSearch".to_owned());
+            options.tools = Some(tools);
+            let dir = code.to_string_lossy().into_owned();
+            options.allowed_tools = vec![
+                "mcp__edit".to_owned(),
+                "ToolSearch".to_owned(),
+                format!("Read(/{dir}/**)"),
+                format!("Edit(/{dir}/**)"),
+                format!("Write(/{dir}/**)"),
+            ];
+            options.permission_mode = Some("dontAsk".to_owned());
+            // `by=edit`: its calls are Edit's own agent's, told apart from an outside client's.
+            let mut server = json!({
+                "type": "http",
+                "url": mcp_url,
+                "alwaysLoad": true,
+            });
+            if let (Some(token), Some(fields)) = (app.api_token.as_deref(), server.as_object_mut())
+            {
+                fields.insert("headers".into(), json!({ "X-Edit-Token": token }));
+            }
+            options.mcp_servers.insert("edit".to_owned(), server);
+            if sections::OFFERED {
+                sections::offer(&mut options, &instructions);
+            } else {
+                options.system_prompt = Some(instructions);
+            }
+            options.include_partial_messages = true;
+            // Compact at Claude Code's 400k window, and non-core MCP schemas deferred behind ToolSearch.
+            options.set_env(
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                claude::EDIT_COMPACT_WINDOW.to_string(),
+            );
+            options.set_env("ENABLE_TOOL_SEARCH", "true");
+            if claude::EFFORTS.contains(&effort.as_str()) {
+                options.effort = Some(effort.clone());
+            }
+            options.resume = thread;
+
+            let pictures = given.into_iter().map(|one| (one.data, one.mime)).collect();
+            Provider::Claude(Box::new(options), pictures)
+        }
+    };
+    let effort = match &options {
+        Provider::Claude(options, _) => options.effort.clone(),
+        _ => Some(effort),
+    };
+    let (entries, updated) = record_turn(app, key, generation, &model, effort, resumed)?;
+    save(app, key);
+    if matches!(options, Provider::Claude(..)) {
+        crate::turn_end::started(app, &project);
+        emit(
+            app,
+            vec![agent_event(key, "status", json!({ "running": true }))],
+        );
+    }
     if !updated.is_empty() {
         diag::info!(
             "agent",
             "{key}: told the resumed session what changed in the tools"
         );
     }
-    let prompt = turn_prompt(
-        app,
-        key,
-        &turn.text,
-        &context,
-        &updated,
-        thread.is_some(),
-        &entries,
-    );
-    let pictures: Vec<(String, String)> = given
-        .iter()
-        .map(|one| (one.data.clone(), one.mime.clone()))
-        .collect();
-    run_claude(app, key, generation, prompt, options, 0, pictures).await
+    let text = turn_prompt(app, key, &turn.text, &context, &updated, resumed, &entries);
+    let run = Follow {
+        key: key.to_owned(),
+        generation,
+        text,
+        options,
+        attempt: 0,
+        _scratch: scratch,
+        model,
+    };
+    let session = run.start(app).await?;
+    tokio::spawn(follow_session(Arc::clone(app), run, session));
+    Ok(())
+}
+
+#[test]
+fn pictures_follow_the_turn_and_codex_only_reads_project_folders() {
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path();
+    let media = cache.join("media");
+    let shown = cache.join("shown");
+    std::fs::create_dir(&media).unwrap();
+    let files = |pictures, codex| files_for_turn(cache, &media, &shown, pictures, codex);
+    let (nothing, images, access) = files(vec![], false).unwrap();
+    assert!(nothing.is_none() && images.is_empty() && access.is_none());
+    for codex in [false, true] {
+        let picture = |mime: &str, data: &str| pictures::Picture {
+            media: "m".into(),
+            data: data.into(),
+            mime: mime.into(),
+        };
+        let first = || picture("image/jpeg", "YQ==");
+        let (scratch, images, access) =
+            files(vec![first(), picture("image/png", "Yg==")], codex).unwrap();
+        assert_eq!(std::fs::read(&images[0]).unwrap(), b"a");
+        assert!(images[1].ends_with("picture-2.png"));
+        assert_eq!(access.is_some(), codex);
+        if let Some(access) = access {
+            assert_eq!(
+                access.scratch,
+                scratch.as_ref().unwrap().path().canonicalize().unwrap()
+            );
+            assert_eq!(
+                access.read,
+                [media.canonicalize().unwrap(), shown.canonicalize().unwrap()]
+            );
+        }
+        drop(scratch);
+        assert!(!images[0].exists());
+        let count = || std::fs::read_dir(cache).unwrap().count();
+        let before = count();
+        assert!(files(vec![first(), picture("image/png", "?")], codex).is_err());
+        assert_eq!(count(), before);
+    }
+    let (scratch, _, access) = files(vec![], true).unwrap();
+    assert!(scratch.is_some() && access.is_some());
+}
+
+type TurnFiles = (
+    Option<crate::effects::Scratch>,
+    Vec<PathBuf>,
+    Option<codex::confine::Files>,
+);
+
+/// OpenCode needs a directory only for pictures. Codex always uses one
+/// as its writable sandbox, with read access to this project's files.
+fn files_for_turn(
+    cache: &Path,
+    media: &Path,
+    shown: &Path,
+    given: Vec<pictures::Picture>,
+    codex: bool,
+) -> Result<TurnFiles, String> {
+    use base64::Engine as _;
+    if !codex && given.is_empty() {
+        return Ok((None, Vec::new(), None));
+    }
+    let (name, prefix) = if codex {
+        ("Codex", "codex-")
+    } else {
+        ("OpenCode", "opencode-")
+    };
+    let scratch = crate::effects::Scratch::new(cache, prefix)
+        .map_err(|error| format!("a folder for {name}'s temporary files: {error}"))?;
+    let mut images = Vec::with_capacity(given.len());
+    for (at, picture) in given.into_iter().enumerate() {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(picture.data)
+            .map_err(|error| format!("an attached picture for {name}: {error}"))?;
+        let extension = if picture.mime.contains("png") {
+            "png"
+        } else {
+            "jpg"
+        };
+        let path = scratch
+            .path()
+            .join(format!("picture-{}.{extension}", at + 1));
+        std::fs::write(&path, bytes)
+            .map_err(|error| format!("an attached picture for {name}: {error}"))?;
+        images.push(path);
+    }
+    let files = if codex {
+        let _ = std::fs::create_dir_all(shown);
+        Some(codex::confine::Files {
+            read: [media, shown]
+                .iter()
+                .filter_map(|folder| folder.canonicalize().ok())
+                .collect(),
+            scratch: scratch
+                .path()
+                .canonicalize()
+                .map_err(|error| format!("a folder for Codex's temporary files: {error}"))?,
+        })
+    } else {
+        None
+    };
+    Ok((Some(scratch), images, files))
 }
 
 /// One accounting record and tool snapshot per turn, whatever speaks the protocol.
@@ -2030,36 +2179,33 @@ fn record_turn(
     model: &str,
     effort: Option<String>,
     resumed: bool,
-    old_tools: Option<&ToolSchema>,
-) -> String {
-    {
-        let mut state = app.agent.state.lock();
-        state.used.note_turn(
-            TurnUse {
-                chat: key.to_owned(),
-                project: project_of(key).to_owned(),
-                model: model.to_owned(),
-                effort,
-                spent_usd: None,
-                started: now_ms(),
-                ended: None,
-            },
-            generation,
-        );
-        app.agent.save_used(&state);
-    }
-    // A resumed session keeps the tool schemas it read: tell it once what this build changed.
+) -> Result<(Vec<Entry>, String), String> {
     let tools_now = ToolSchema::current();
-    let updated = match (resumed, old_tools) {
+    let mut state = app.agent.state.lock();
+    let chat = chat_mut(&mut state, app, key);
+    if chat.generation != generation || !chat.running || chat.halted || chat.dropped {
+        return Err("Stopped.".into());
+    }
+    let updated = match (resumed, chat.tools.as_ref()) {
         (true, Some(before)) => before.changes(&tools_now),
         _ => String::new(),
     };
-    {
-        let mut state = app.agent.state.lock();
-        let chat = chat_mut(&mut state, app, key);
-        chat.tools = Some(tools_now);
-    }
-    updated
+    chat.tools = Some(tools_now);
+    let entries = chat.entries.clone();
+    state.used.note_turn(
+        TurnUse {
+            chat: key.to_owned(),
+            project: project_of(key).to_owned(),
+            model: model.to_owned(),
+            effort,
+            spent_usd: None,
+            started: now_ms(),
+            ended: None,
+        },
+        generation,
+    );
+    app.agent.save_used(&state);
+    Ok((entries, updated))
 }
 
 fn turn_prompt(
@@ -2099,54 +2245,162 @@ fn turn_prompt(
     prompt
 }
 
-/// Starts the turn's Claude Code and follows it in the background.
-fn run_claude<'a>(
-    app: &'a Arc<App>,
-    key: &'a str,
-    generation: u64,
-    text: String,
-    options: claude::Options,
-    attempt: u32,
-    pictures: Vec<(String, String)>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-    Box::pin(async move {
-        let session = claude::Session::start(&options)
-            .map_err(|error| format!("Claude Code couldn't start: {error}"))?;
-        session
-            .send(&claude::user_message(&text, &pictures))
-            .await
-            .inspect_err(|_| session.close())?;
-        app.agent
-            .state
-            .lock()
-            .queries
-            .insert(key.to_owned(), Running::Claude(Arc::clone(&session)));
-        let follow = Follow {
-            key: key.to_owned(),
-            generation,
-            text,
-            options,
-            attempt,
-            pictures,
-        };
-        tokio::spawn(follow_claude(Arc::clone(app), follow, Arc::clone(&session)));
-        // Stop can arrive while it starts.
-        if !still_on(app, key, generation) {
-            let grace = app.agent.timing().stop_grace;
-            let _ = session.interrupt(grace).await;
-        }
-        Ok(())
+/// Writes the project's OpenCode config: Edit's instructions, its MCP server and the tool permissions.
+async fn write_opencode_config(
+    app: &Arc<App>,
+    project: &str,
+    system: &str,
+    url: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let root = app.agent.dir().join("opencode").join(project);
+    let config_dir = root.join("config");
+    let config_path = root.join("opencode.json");
+    let text =
+        serde_json::to_string_pretty(&opencode::config(system, url, app.api_token.as_deref()))
+            .map_err(|error| format!("OpenCode's config: {error}"))?;
+    crate::blocking(move || {
+        std::fs::create_dir_all(&config_dir)
+            .map_err(|error| format!("OpenCode's config folder: {error}"))?;
+        crate::files::write_atomic(&config_path, text.as_bytes())
+            .map_err(|error| format!("OpenCode's config: {error}"))?;
+        Ok::<_, String>((config_path, config_dir))
     })
+    .await?
 }
 
-/// What a turn's follower needs to start it again.
+/// Only process startup, prompts, permissions, attachments and session identifiers
+/// depend on the provider. Every turn has one owner, one retry loop and one ending.
+enum Provider {
+    Claude(Box<claude::Options>, Vec<(String, String)>),
+    OpenCode(opencode::Options),
+    Codex(codex::Options),
+}
+
+impl Provider {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Claude(..) => "Claude Code",
+            Self::OpenCode(_) => "OpenCode",
+            Self::Codex(_) => "Codex",
+        }
+    }
+
+    async fn start(&self, text: &str) -> Result<Running, String> {
+        match self {
+            Self::Claude(options, pictures) => {
+                let session = claude::Session::start(options)
+                    .map_err(|error| format!("Claude Code couldn't start: {error}"))?;
+                session
+                    .send(&claude::user_message(text, pictures))
+                    .await
+                    .inspect_err(|_| session.close())?;
+                Ok(Running::Claude(session))
+            }
+            Self::OpenCode(options) => {
+                let session = opencode::Session::start(options)
+                    .map_err(|error| format!("OpenCode couldn't start: {error}"))?;
+                let text = text.to_owned();
+                let sender = Arc::clone(&session);
+                tokio::spawn(async move {
+                    let sent =
+                        tokio::time::timeout(Duration::from_secs(60), sender.send(&text)).await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        sender.close();
+                    }
+                });
+                Ok(Running::OpenCode(session))
+            }
+            Self::Codex(options) => {
+                let session = codex::Session::start(options)
+                    .map_err(|error| format!("Codex couldn't start: {error}"))?;
+                let text = text.to_owned();
+                let sender = Arc::clone(&session);
+                tokio::spawn(async move {
+                    if tokio::time::timeout(Duration::from_secs(90), sender.send(&text))
+                        .await
+                        .is_err()
+                    {
+                        sender.fail("Codex didn't start in time.");
+                    }
+                });
+                Ok(Running::Codex(session))
+            }
+        }
+    }
+
+    fn clear_resume(&mut self) -> bool {
+        match self {
+            Self::Claude(options, _) => options.resume.take().is_some(),
+            Self::OpenCode(options) => options.resume.take().is_some(),
+            Self::Codex(options) => options.resume.take().is_some(),
+        }
+    }
+}
+
+fn conversation_missing(codex: bool, message: &str) -> bool {
+    let lower = message.to_lowercase();
+    let contains = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let subject =
+        lower.contains("session") || (codex && contains(&["thread", "rollout", "conversation"]));
+    let missing = contains(&["not found", "does not exist", "unknown", "no such"])
+        || (codex && contains(&["could not find", "failed to read", "no rollout"]));
+    (subject && missing)
+        || lower.contains("no conversation found")
+        || (codex && lower.contains("no rollout found"))
+}
+
+#[cfg(test)]
+#[test]
+fn only_codex_promotes_thread_or_rollout_errors_to_a_fresh_conversation() {
+    for codex in [true, false] {
+        assert!(conversation_missing(codex, "Unknown session"));
+        assert!(conversation_missing(codex, "No conversation found"));
+        assert_eq!(conversation_missing(codex, "Failed to read rollout"), codex);
+        assert_eq!(conversation_missing(codex, "Thread not found"), codex);
+        assert!(!conversation_missing(codex, "File not found"));
+    }
+}
+
 struct Follow {
     key: String,
     generation: u64,
     text: String,
-    options: claude::Options,
+    options: Provider,
     attempt: u32,
-    pictures: Vec<(String, String)>,
+    // Keep the same files alive until the last attempt ends.
+    _scratch: Option<crate::effects::Scratch>,
+    model: String,
+}
+
+impl Follow {
+    async fn start(&self, app: &Arc<App>) -> Result<Running, String> {
+        if !still_on(app, &self.key, self.generation) {
+            return Err("Stopped.".into());
+        }
+        let session = self.options.start(&self.text).await?;
+        let stopping = {
+            let mut state = app.agent.state.lock();
+            let chat = chat_mut(&mut state, app, &self.key);
+            if chat.generation != self.generation || !chat.running || chat.dropped {
+                // Stop may already have let the next turn start. Never hide its process.
+                drop(state);
+                session.close();
+                session.finish();
+                return Err("Stopped.".into());
+            }
+            let halted = chat.halted;
+            state.queries.insert(self.key.clone(), session.clone());
+            halted
+        };
+        if stopping {
+            let grace = app.agent.timing().stop_grace;
+            let stop = session.clone();
+            tokio::spawn(async move {
+                let _ = stop.interrupt(grace).await;
+            });
+        }
+        Ok(session)
+    }
 }
 
 /// Providers translate their events before this point. Only publish events
@@ -2227,723 +2481,195 @@ fn current_ending(app: &App, key: &str, generation: u64, error: &mut Option<Stri
     true
 }
 
-async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>) {
-    let key = run.key.as_str();
-    let (turn, result, stderr, tools_missing) = read_turn(
-        &app,
-        key,
-        run.generation,
-        Running::Claude(session),
-        run.attempt < EDIT_TOOLS_RETRIES,
-    )
-    .await;
-    if tools_missing {
-        diag::warn!(
+async fn follow_session(app: Arc<App>, mut run: Follow, mut session: Running) {
+    let claude = matches!(run.options, Provider::Claude(..));
+    let codex = matches!(run.options, Provider::Codex(_));
+    let provider = run.options.name();
+    loop {
+        let key = run.key.as_str();
+        let (turn, result, stderr, tools_missing) = read_turn(
+            &app,
+            key,
+            run.generation,
+            session,
+            claude && run.attempt < EDIT_TOOLS_RETRIES,
+        )
+        .await;
+        if tools_missing {
+            diag::warn!(
             "agent",
             "{key}: Edit's tools didn't connect for this turn; starting it again ({} of {EDIT_TOOLS_RETRIES})",
             run.attempt + 1
         );
-        tokio::time::sleep(app.agent.timing().edit_tools_wait).await;
-        let on = {
-            let mut state = app.agent.state.lock();
-            let chat = chat_mut(&mut state, &app, key);
-            chat.generation == run.generation && !chat.halted && chat.running
-        };
-        if !on {
-            return;
-        }
-        match run_claude(
-            &app,
-            key,
-            run.generation,
-            run.text.clone(),
-            run.options.clone(),
-            run.attempt + 1,
-            run.pictures.clone(),
-        )
-        .await
-        {
-            Ok(()) => return,
-            Err(error) => return turn_ended(&app, key, Some(error)),
-        }
-    }
-    let mut error: Option<String>;
-    match &result {
-        Some(result) => {
-            error = claude::result_error(result);
-            // The chat's own turn ran the plan out: Edit's other Claude work waits for the reset too.
-            if let Some(said) = error.as_deref().filter(|said| plan::is_limit(said)) {
-                let offset = plan::offset_for(said).await;
-                app.agent.limit.note(said, now_ms(), offset);
-            }
-            if error.is_none() {
-                app.agent.support.turn_worked(&app);
-            }
-            let spent = match result.number("total_cost_usd") {
-                Some(total) => {
-                    let model = result
-                        .owned_string("model")
-                        .unwrap_or_else(|| app.agent.turn_model(key));
-                    let label = format!("edit chat {model}");
-                    let ms = result.unsigned("duration_ms").unwrap_or(0);
-                    let session_id = result.owned_string("session_id");
-                    let home = app.store.home().to_path_buf();
-                    crate::spawn_blocking(move || {
-                        plan::record(&home, &label, total, now_ms(), ms, session_id.as_deref())
-                    })
-                    .await
-                    .ok()
-                }
-                None => None,
-            };
-            {
-                let mut state = app.agent.state.lock();
-                if state.used.note_end(key, spent, now_ms()) {
-                    app.agent.save_used(&state);
-                }
-            }
-            let usage = result.get("usage");
-            let tokens = |name: &str| {
-                usage
-                    .and_then(|usage| usage.get(name))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            };
-            let read = tokens("input_tokens")
-                + tokens("cache_creation_input_tokens")
-                + tokens("cache_read_input_tokens");
-            let cost =
-                spent.map_or_else(String::new, |spent| format!("; ${spent:.2} at API prices"));
-            diag::info!(
-                "agent",
-                "{key}: the Claude turn took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
-                diag::human(f64::from(u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX))),
-                turn.calls,
-                turn.tools,
-                tokens("cache_read_input_tokens"),
-                tokens("output_tokens"),
-            );
-        }
-        None => {
-            {
-                let mut state = app.agent.state.lock();
-                if state.used.note_end(key, None, now_ms()) {
-                    app.agent.save_used(&state);
-                }
-            }
-            if !stderr.is_empty() {
-                diag::warn!(
-                    "agent",
-                    "{key}: Claude Code ended without a result: {}",
-                    diag::gist(&stderr, 300)
-                );
-            }
-            error = Some(
-                "Claude Code stopped before the turn finished; send your message again.".to_owned(),
-            );
-        }
-    }
-    if let Some(said) = error.clone() {
-        if claude::sign_in_problem(&said)
-            && wait_for_login(&app, key, run.generation, &run.text, turn.tools > 0)
-        {
-            return;
-        }
-        // The plan ran out: the message goes again at the reset, said plainly.
-        if plan::is_limit(&said) {
-            if hold_for_plan(
-                &app,
-                key,
-                run.generation,
-                &run.text,
-                turn.tools > 0,
-                Some(&said),
-            )
-            .await
-            {
-                return;
-            }
-            let ending = {
-                let mut state = app.agent.state.lock();
-                let chat = chat_mut(&mut state, &app, key);
-                chat.generation == run.generation && chat.running && !chat.halted
-            };
-            if ending {
-                error = Some(plan_used_up(&app));
-            }
-        }
-    }
-    if !current_ending(&app, key, run.generation, &mut error) {
-        return;
-    }
-    if let Some(said) = error.clone() {
-        let gone = said.to_lowercase().contains("no conversation found");
-        let fresh = run.options.resume.is_some();
-        if gone || (fresh && turn.calls == 0 && chat::stuck_conversation(&said)) {
-            {
-                let mut state = app.agent.state.lock();
-                chat_mut(&mut state, &app, key).thread = None;
-            }
-            save(&app, key);
-            if fresh && turn.calls == 0 {
-                diag::warn(
-                    "agent",
-                    &if gone {
-                        format!(
-                            "{key}: Claude Code no longer has the conversation; starting a new one"
-                        )
-                    } else {
-                        format!(
-                            "{key}: Claude refused to go on with the conversation ({}); starting a new one",
-                            chat::take_chars(&said, 200)
-                        )
-                    },
-                );
-                let mut options = run.options.clone();
-                options.resume = None;
-                let entries = {
-                    let mut state = app.agent.state.lock();
-                    chat_mut(&mut state, &app, key).entries.clone()
-                };
-                let brief = chat::handoff_brief(
-                    app.store
-                        .get(project_of(key))
-                        .map(|live| live.project)
-                        .as_deref(),
-                );
-                let prompt = chat::fresh_prompt(&entries, &run.text, &brief);
-                match run_claude(
-                    &app,
-                    key,
-                    run.generation,
-                    prompt,
-                    options,
-                    0,
-                    run.pictures.clone(),
-                )
-                .await
-                {
-                    Ok(()) => return,
-                    Err(failed) => error = Some(failed),
-                }
-            } else {
-                error = Some("The earlier conversation couldn't be picked up again; send your message again to start a new one.".to_owned());
-            }
-        }
-    }
-    turn_ended(&app, key, error);
-}
+            tokio::time::sleep(app.agent.timing().edit_tools_wait).await;
 
-/// A turn on OpenCode (a model whose id is OpenCode's): the project's generated OpenCode config, Edit's MCP server
-/// as its only tool server, the chat's OpenCode session resumed, and its translated events followed like Claude's.
-#[allow(clippy::too_many_arguments)]
-async fn opencode_turn(
-    app: &Arc<App>,
-    key: &str,
-    turn: &Turn,
-    generation: u64,
-    model: String,
-    given: Vec<pictures::Picture>,
-    context: String,
-) -> Result<(), String> {
-    let project = project_of(key).to_owned();
-    let live = app
-        .store
-        .get(&project)
-        .ok_or_else(|| "no such project".to_owned())?;
-    let choice = app.agent.choice();
-    let (effort, thread, old_tools, entries) = {
-        let mut state = app.agent.state.lock();
-        let chat = chat_mut(&mut state, app, key);
-        if chat.provider.as_deref() != Some("opencode") {
-            chat.thread = None;
-            chat.model.clone_from(&turn.model);
-            chat.effort.clone_from(&turn.effort);
-            chat.provider = Some("opencode".to_owned());
-        } else if turn.model.is_some() {
-            chat.model.clone_from(&turn.model);
-        }
-        if turn.effort.is_some() {
-            chat.effort.clone_from(&turn.effort);
-        }
-        (
-            chat.effort
-                .clone()
-                .unwrap_or_else(|| choice.edit_effort.clone()),
-            chat.thread.clone(),
-            chat.tools.clone(),
-            chat.entries.clone(),
-        )
-    };
-    save(app, key);
-    if !still_on(app, key, generation) {
-        return Err("Stopped.".to_owned());
-    }
-    let found = app
-        .agent
-        .binary_opencode()
-        .await
-        .ok_or_else(|| opencode::NOT_INSTALLED.to_owned())?;
-    let code = workshop(app, &project).await;
-    tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
-    let system = instructions::agent_instructions_for(app, &live.project, "opencode");
-    let (config_path, config_dir) = write_opencode_config(app, &project, &system).await?;
-    let selector = opencode::selector(&model, &effort);
-    let mut options = opencode::Options::base(&found, &code, &config_path, &config_dir, &selector);
-    options.resume = thread.clone();
-    let scratch = if given.is_empty() {
-        None
-    } else {
-        let cache = app.store.cache_dir();
-        let (scratch, files) = crate::blocking(move || {
-            use base64::Engine as _;
-            let scratch = crate::effects::Scratch::new(&cache, "opencode-")
-                .map_err(|error| format!("a folder for OpenCode's pictures: {error}"))?;
-            let mut files = Vec::new();
-            for (at, picture) in given.iter().enumerate() {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(picture.data.as_bytes())
-                    .map_err(|error| format!("an attached picture for OpenCode: {error}"))?;
-                let extension = if picture.mime.contains("png") {
-                    "png"
+            run.attempt += 1;
+        } else {
+            let mut error = result.as_ref().and_then(claude::result_error);
+            let spent = if let Some(result) = &result {
+                let spent = if claude {
+                    // The chat's own turn ran the plan out: Edit's other Claude work waits for the reset too.
+                    if let Some(said) = error.as_deref().filter(|said| plan::is_limit(said)) {
+                        let offset = plan::offset_for(said).await;
+                        app.agent.limit.note(said, now_ms(), offset);
+                    }
+                    if error.is_none() {
+                        app.agent.support.turn_worked(&app);
+                    }
+                    match result.number("total_cost_usd") {
+                        Some(total) => {
+                            let model = result
+                                .owned_string("model")
+                                .unwrap_or_else(|| run.model.clone());
+                            let label = format!("edit chat {model}");
+                            let ms = result.unsigned("duration_ms").unwrap_or(0);
+                            let session_id = result.owned_string("session_id");
+                            let home = app.store.home().to_path_buf();
+                            crate::spawn_blocking(move || {
+                                plan::record(
+                                    &home,
+                                    &label,
+                                    total,
+                                    now_ms(),
+                                    ms,
+                                    session_id.as_deref(),
+                                )
+                            })
+                            .await
+                            .ok()
+                        }
+                        None => None,
+                    }
                 } else {
-                    "jpg"
+                    // Codex reports zero when no price is available.
+                    result
+                        .number("total_cost_usd")
+                        .filter(|v| !codex || *v > 0.)
                 };
-                let path = scratch
-                    .path()
-                    .join(format!("picture-{}.{extension}", at + 1));
-                std::fs::write(&path, bytes)
-                    .map_err(|error| format!("an attached picture for OpenCode: {error}"))?;
-                files.push(path);
-            }
-            Ok::<_, String>((scratch, files))
-        })
-        .await??;
-        options.files = files;
-        Some(scratch)
-    };
-    let updated = record_turn(
-        app,
-        key,
-        generation,
-        &model,
-        Some(effort),
-        thread.is_some(),
-        old_tools.as_ref(),
-    );
-    save(app, key);
-    let prompt = turn_prompt(
-        app,
-        key,
-        &turn.text,
-        &context,
-        &updated,
-        thread.is_some(),
-        &entries,
-    );
-    run_translated(
-        app,
-        key,
-        generation,
-        prompt,
-        Translated::OpenCode(options),
-        scratch,
-        model,
-    )
-}
-
-/// Writes the project's OpenCode config: Edit's instructions, its MCP server and the tool permissions.
-async fn write_opencode_config(
-    app: &Arc<App>,
-    project: &str,
-    system: &str,
-) -> Result<(PathBuf, PathBuf), String> {
-    let root = app.agent.dir().join("opencode").join(project);
-    let config_dir = root.join("config");
-    let config_path = root.join("opencode.json");
-    let url = format!(
-        "http://127.0.0.1:{}/mcp?project={project}&by=edit",
-        app.port()
-    );
-    let text =
-        serde_json::to_string_pretty(&opencode::config(system, &url, app.api_token.as_deref()))
-            .map_err(|error| format!("OpenCode's config: {error}"))?;
-    crate::blocking(move || {
-        std::fs::create_dir_all(&config_dir)
-            .map_err(|error| format!("OpenCode's config folder: {error}"))?;
-        crate::files::write_atomic(&config_path, text.as_bytes())
-            .map_err(|error| format!("OpenCode's config: {error}"))?;
-        Ok::<_, String>((config_path, config_dir))
-    })
-    .await?
-}
-
-/// What an OpenCode turn's follower needs to start it again.
-/// OpenCode and Codex have different startup and resume protocols. Both
-/// translate output to the same conversation events before Edit reads them.
-enum Translated {
-    OpenCode(opencode::Options),
-    Codex(codex::Options),
-}
-
-impl Translated {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::OpenCode(_) => "OpenCode",
-            Self::Codex(_) => "Codex",
-        }
-    }
-
-    fn start(&self, text: String) -> Result<Running, String> {
-        match self {
-            Self::OpenCode(options) => {
-                let session = opencode::Session::start(options)
-                    .map_err(|error| format!("OpenCode couldn't start: {error}"))?;
-                let sender = Arc::clone(&session);
-                tokio::spawn(async move {
-                    let sent =
-                        tokio::time::timeout(Duration::from_secs(60), sender.send(&text)).await;
-                    if !matches!(sent, Ok(Ok(()))) {
-                        sender.close();
-                    }
-                });
-                Ok(Running::OpenCode(session))
-            }
-            Self::Codex(options) => {
-                let session = codex::Session::start(options)
-                    .map_err(|error| format!("Codex couldn't start: {error}"))?;
-                let sender = Arc::clone(&session);
-                tokio::spawn(async move {
-                    if tokio::time::timeout(Duration::from_secs(90), sender.send(&text))
-                        .await
-                        .is_err()
-                    {
-                        sender.fail("Codex didn't start in time.");
-                    }
-                });
-                Ok(Running::Codex(session))
-            }
-        }
-    }
-
-    fn clear_resume(&mut self) -> bool {
-        match self {
-            Self::OpenCode(options) => options.resume.take().is_some(),
-            Self::Codex(options) => options.resume.take().is_some(),
-        }
-    }
-}
-
-fn conversation_missing(codex: bool, message: &str) -> bool {
-    let lower = message.to_lowercase();
-    let contains = |words: &[&str]| words.iter().any(|word| lower.contains(word));
-    let subject =
-        lower.contains("session") || (codex && contains(&["thread", "rollout", "conversation"]));
-    let missing = contains(&["not found", "does not exist", "unknown", "no such"])
-        || (codex && contains(&["could not find", "failed to read", "no rollout"]));
-    (subject && missing)
-        || lower.contains("no conversation found")
-        || (codex && lower.contains("no rollout found"))
-}
-
-#[cfg(test)]
-#[test]
-fn only_codex_promotes_thread_or_rollout_errors_to_a_fresh_conversation() {
-    for codex in [true, false] {
-        assert!(conversation_missing(codex, "Unknown session"));
-        assert!(conversation_missing(codex, "No conversation found"));
-        assert_eq!(conversation_missing(codex, "Failed to read rollout"), codex);
-        assert_eq!(conversation_missing(codex, "Thread not found"), codex);
-        assert!(!conversation_missing(codex, "File not found"));
-    }
-}
-
-struct TranslatedTurn {
-    key: String,
-    generation: u64,
-    text: String,
-    options: Translated,
-    scratch: Option<crate::effects::Scratch>,
-    model: String,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_translated(
-    app: &Arc<App>,
-    key: &str,
-    generation: u64,
-    text: String,
-    options: Translated,
-    scratch: Option<crate::effects::Scratch>,
-    model: String,
-) -> Result<(), String> {
-    let session = options.start(text.clone())?;
-    app.agent
-        .state
-        .lock()
-        .queries
-        .insert(key.to_owned(), session.clone());
-    let follow = TranslatedTurn {
-        key: key.to_owned(),
-        generation,
-        text,
-        options,
-        scratch,
-        model,
-    };
-    tokio::spawn(follow_translated(Arc::clone(app), follow, session.clone()));
-    if !still_on(app, key, generation) {
-        let grace = app.agent.timing().stop_grace;
-        tokio::spawn(async move {
-            let _ = session.interrupt(grace).await;
-        });
-    }
-    Ok(())
-}
-
-async fn follow_translated(app: Arc<App>, mut run: TranslatedTurn, session: Running) {
-    let key = run.key.clone();
-    let provider = run.options.name();
-    let codex = matches!(run.options, Translated::Codex(_));
-    let (turn, result, stderr, _) = read_turn(&app, &key, run.generation, session, false).await;
-    let mut error: Option<String>;
-    match &result {
-        Some(result) => {
-            error = claude::result_error(result);
-            // Codex reports zero when it doesn't supply a price.
-            let spent = result
-                .number("total_cost_usd")
-                .filter(|v| !codex || *v > 0.0);
-            {
-                let mut state = app.agent.state.lock();
-                if state.used.note_end(&key, spent, now_ms()) {
-                    app.agent.save_used(&state);
-                }
-            }
-            let usage = result.get("usage");
-            let tokens = |name: &str| {
-                usage
-                    .and_then(|usage| usage.get(name))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            };
-            let read = tokens("input_tokens")
-                + tokens("cache_creation_input_tokens")
-                + tokens("cache_read_input_tokens");
-            let cost =
-                spent.map_or_else(String::new, |spent| format!("; ${spent:.2} at API prices"));
-            diag::info!(
+                let usage = result.get("usage");
+                let tokens = |name: &str| {
+                    usage
+                        .and_then(|usage| usage.get(name))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                };
+                let read = tokens("input_tokens")
+                    + tokens("cache_creation_input_tokens")
+                    + tokens("cache_read_input_tokens");
+                let cost =
+                    spent.map_or_else(String::new, |spent| format!("; ${spent:.2} at API prices"));
+                diag::info!(
                 "agent",
                 "{key}: the {provider} turn ({}) took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
-                run.model,
-                diag::human(f64::from(
-                    u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX)
-                )),
+                run.model,diag::human(f64::from(u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX))),
                 turn.calls,
                 turn.tools,
                 tokens("cache_read_input_tokens"),
                 tokens("output_tokens"),
             );
-        }
-        None => {
+
+                spent
+            } else {
+                if !stderr.is_empty() {
+                    diag::warn!(
+                        "agent",
+                        "{key}: {provider} ended without a result: {}",
+                        diag::gist(&stderr, 300)
+                    );
+                }
+                error = Some(if claude {
+                    "Claude Code stopped before the turn finished; send your message again."
+                        .to_owned()
+                } else {
+                    format!("{provider} stopped before the turn finished. Send your message again.")
+                });
+                None
+            };
             {
                 let mut state = app.agent.state.lock();
-                if state.used.note_end(&key, None, now_ms()) {
+                if state.used.note_end(key, run.generation, spent, now_ms()) {
                     app.agent.save_used(&state);
                 }
             }
-            if !stderr.is_empty() {
-                diag::warn!(
-                    "agent",
-                    "{key}: {provider} ended without a result: {}",
-                    diag::gist(&stderr, 300)
-                );
-            }
-            error = Some(format!(
-                "{provider} stopped before the turn finished. Send your message again."
-            ));
-        }
-    }
-    if !current_ending(&app, &key, run.generation, &mut error) {
-        return;
-    }
-    if let Some(said) = error.clone() {
-        let gone = conversation_missing(codex, &said);
-        let fresh = run.options.clear_resume();
-        if gone || (fresh && turn.calls == 0 && chat::stuck_conversation(&said)) {
-            {
-                let mut state = app.agent.state.lock();
-                chat_mut(&mut state, &app, &key).thread = None;
-            }
-            save(&app, &key);
-            if fresh && turn.calls == 0 {
-                diag::warn!(
-                    "agent",
-                    "{key}: {provider} no longer has the conversation; starting a new one"
-                );
-                let entries = {
-                    let mut state = app.agent.state.lock();
-                    chat_mut(&mut state, &app, &key).entries.clone()
-                };
-                let brief = chat::handoff_brief(
-                    app.store
-                        .get(project_of(&key))
-                        .map(|live| live.project)
-                        .as_deref(),
-                );
-                let prompt = chat::fresh_prompt(&entries, &run.text, &brief);
-                match run_translated(
-                    &app,
-                    &key,
-                    run.generation,
-                    prompt,
-                    run.options,
-                    run.scratch,
-                    run.model,
-                ) {
-                    Ok(()) => return,
-                    Err(failed) => error = Some(failed),
+            if let Some(said) = error.clone().filter(|_| claude) {
+                if claude::sign_in_problem(&said)
+                    && wait_for_login(&app, key, run.generation, &run.text, turn.tools > 0)
+                {
+                    return;
                 }
-            } else {
-                error = Some("The earlier conversation couldn't be picked up again; send your message again to start a new one.".to_owned());
+                // The plan ran out: the message goes again at the reset, said plainly.
+                if plan::is_limit(&said) {
+                    if hold_for_plan(
+                        &app,
+                        key,
+                        run.generation,
+                        &run.text,
+                        turn.tools > 0,
+                        Some(&said),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    if still_on(&app, key, run.generation) {
+                        error = Some(plan_used_up(&app));
+                    }
+                }
             }
-        }
-    }
-    turn_ended(&app, &key, error);
-}
 
-/// A turn on Codex (the model whose id is Codex's): Edit's MCP server as the thread's only configured MCP server,
-/// Codex's app server in the project's effects folder and held to the project's files, the chat's Codex thread
-/// resumed, and its translated notifications followed like Claude's.
-#[allow(clippy::too_many_arguments)]
-async fn codex_turn(
-    app: &Arc<App>,
-    key: &str,
-    turn: &Turn,
-    generation: u64,
-    model: String,
-    given: Vec<pictures::Picture>,
-    context: String,
-) -> Result<(), String> {
-    let project = project_of(key).to_owned();
-    let live = app
-        .store
-        .get(&project)
-        .ok_or_else(|| "no such project".to_owned())?;
-    let (thread, old_tools, entries) = {
-        let mut state = app.agent.state.lock();
-        let chat = chat_mut(&mut state, app, key);
-        if chat.provider.as_deref() != Some("codex") {
-            chat.thread = None;
-            chat.model.clone_from(&turn.model);
-            chat.provider = Some("codex".to_owned());
-        } else if turn.model.is_some() {
-            chat.model.clone_from(&turn.model);
-        }
-        chat.effort = Some(codex::EFFORT.to_owned());
-        (
-            chat.thread.clone(),
-            chat.tools.clone(),
-            chat.entries.clone(),
-        )
-    };
-    save(app, key);
-    if !still_on(app, key, generation) {
-        return Err("Stopped.".to_owned());
-    }
-    let found = app
-        .agent
-        .binary_codex()
-        .await
-        .ok_or_else(|| codex::NOT_INSTALLED.to_owned())?;
-    let code = workshop(app, &project).await;
-    tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
-    let system = instructions::agent_instructions_for(app, &live.project, "codex");
-    let mcp_url = format!(
-        "http://127.0.0.1:{}/mcp?project={project}&by=edit",
-        app.port()
-    );
-    let mut options = codex::Options::base(
-        &found,
-        &code,
-        codex::API_MODEL,
-        &system,
-        &mcp_url,
-        app.api_token.as_deref(),
-    );
-    options.resume = thread.clone();
-    let scratch = {
-        let cache = app.store.cache_dir();
-        let shown = cache.join(crate::mcp::TOOL_PICTURES).join(&project);
-        let media = app.store.uploads_dir(&project);
-        let (scratch, images, files) = crate::blocking(move || {
-            use base64::Engine as _;
-            let scratch = crate::effects::Scratch::new(&cache, "codex-")
-                .map_err(|error| format!("a folder for Codex's temporary files: {error}"))?;
-            let mut images = Vec::new();
-            for (at, picture) in given.iter().enumerate() {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(picture.data.as_bytes())
-                    .map_err(|error| format!("an attached picture for Codex: {error}"))?;
-                let extension = if picture.mime.contains("png") {
-                    "png"
-                } else {
-                    "jpg"
-                };
-                let path = scratch
-                    .path()
-                    .join(format!("picture-{}.{extension}", at + 1));
-                std::fs::write(&path, bytes)
-                    .map_err(|error| format!("an attached picture for Codex: {error}"))?;
-                images.push(path);
+            if !current_ending(&app, key, run.generation, &mut error) {
+                return;
             }
-            // There before the turn, so what its tools show is readable as soon as it's kept.
-            let _ = std::fs::create_dir_all(&shown);
-            let files = codex::confine::Files {
-                read: [media, shown]
-                    .iter()
-                    .filter_map(|folder| folder.canonicalize().ok())
-                    .collect(),
-                scratch: scratch
-                    .path()
-                    .canonicalize()
-                    .map_err(|error| format!("a folder for Codex's temporary files: {error}"))?,
+            let Some(said) = error.as_deref() else {
+                return turn_ended(&app, key, None);
             };
-            Ok::<_, String>((scratch, images, files))
-        })
-        .await??;
-        options.images = images;
-        options.files = Some(files);
-        Some(scratch)
-    };
-    let updated = record_turn(
-        app,
-        key,
-        generation,
-        &model,
-        Some(codex::EFFORT.to_owned()),
-        thread.is_some(),
-        old_tools.as_ref(),
-    );
-    save(app, key);
-    let prompt = turn_prompt(
-        app,
-        key,
-        &turn.text,
-        &context,
-        &updated,
-        thread.is_some(),
-        &entries,
-    );
-    run_translated(
-        app,
-        key,
-        generation,
-        prompt,
-        Translated::Codex(options),
-        scratch,
-        model,
-    )
+            let gone = if claude {
+                said.to_lowercase().contains("no conversation found")
+            } else {
+                conversation_missing(codex, said)
+            };
+            let resumed = run.options.clear_resume();
+            if !(gone || (resumed && turn.calls == 0 && chat::stuck_conversation(said))) {
+                return turn_ended(&app, key, error);
+            }
+            let entries = {
+                let mut state = app.agent.state.lock();
+                let chat = chat_mut(&mut state, &app, key);
+                if chat.generation != run.generation || !chat.running {
+                    return;
+                }
+                chat.thread = None;
+                chat.entries.clone()
+            };
+            save(&app, key);
+            // A tool may already have changed the project. Never replay it.
+            if !resumed || turn.calls != 0 || turn.tools != 0 {
+                return turn_ended(&app,key,Some("The earlier conversation couldn't be picked up again; send your message again to start a new one.".to_owned()));
+            }
+            diag::warn!(
+                "agent",
+                "{key}: {provider} could not resume the conversation; starting a new one"
+            );
+            let brief = chat::handoff_brief(
+                app.store
+                    .get(project_of(key))
+                    .map(|live| live.project)
+                    .as_deref(),
+            );
+            run.text = chat::fresh_prompt(&entries, &run.text, &brief);
+            run.attempt = 0;
+        }
+        match run.start(&app).await {
+            Ok(next) => session = next,
+            Err(err) => {
+                let mut error = Some(err);
+                if current_ending(&app, key, run.generation, &mut error) {
+                    turn_ended(&app, key, error);
+                }
+                return;
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------- a turn's end

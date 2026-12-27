@@ -511,7 +511,10 @@ impl Used {
     }
 
     /// A turn's run ended: what it spent, added to its retries'.
-    pub fn note_end(&mut self, chat: &str, spent: Option<f64>, now: u64) -> bool {
+    pub fn note_end(&mut self, chat: &str, generation: u64, spent: Option<f64>, now: u64) -> bool {
+        if self.generations.get(chat) != Some(&generation) {
+            return false;
+        }
         let Some(row) = self.rows.iter_mut().find(|one| one.chat == chat) else {
             return false;
         };
@@ -686,13 +689,15 @@ mod tests {
             ended: None,
         };
         used.note_turn(row("opus", 1), 7);
-        used.note_end("p", Some(0.5), 2);
+        used.note_end("p", 7, Some(0.5), 2);
         used.note_turn(row("opus", 3), 7);
-        used.note_end("p", Some(0.25), 4);
+        used.note_end("p", 7, Some(0.25), 4);
         let turn = used.turn_of("p").unwrap();
         assert_eq!(turn.spent_usd, Some(0.75));
         assert_eq!(turn.started, 1);
         used.note_turn(row("opus", 5), 8);
+        assert!(!used.note_end("p", 7, Some(37.), 6));
+        assert_eq!(used.turn_of("p").unwrap().ended, None);
         assert_eq!(used.turn_of("p").unwrap().spent_usd, None);
         let back = Used::read(&used.text());
         assert_eq!(back.rows, used.rows);

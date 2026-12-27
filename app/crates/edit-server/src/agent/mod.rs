@@ -254,16 +254,37 @@ impl Running {
         }
     }
 
-    fn is_claude(&self, session: &Arc<claude::Session>) -> bool {
-        matches!(self, Self::Claude(one) if Arc::ptr_eq(one, session))
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Claude(a), Self::Claude(b)) => Arc::ptr_eq(a, b),
+            (Self::OpenCode(a), Self::OpenCode(b)) => Arc::ptr_eq(a, b),
+            (Self::Codex(a), Self::Codex(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
-    fn is_opencode(&self, session: &Arc<opencode::Session>) -> bool {
-        matches!(self, Self::OpenCode(one) if Arc::ptr_eq(one, session))
+    async fn next(&self) -> Option<Value> {
+        match self {
+            Self::Claude(s) => s.next().await,
+            Self::OpenCode(s) => s.next().await,
+            Self::Codex(s) => s.next().await,
+        }
     }
 
-    fn is_codex(&self, session: &Arc<codex::Session>) -> bool {
-        matches!(self, Self::Codex(one) if Arc::ptr_eq(one, session))
+    fn finish(self) -> String {
+        let stderr = match &self {
+            Self::Claude(s) => s.stderr(),
+            Self::OpenCode(s) => s.process.stderr(),
+            Self::Codex(s) => s.process.stderr(),
+        };
+        tokio::spawn(async move {
+            match self {
+                Self::Claude(s) => s.finish().await,
+                Self::OpenCode(s) => s.process.finish().await,
+                Self::Codex(s) => s.process.finish().await,
+            }
+        });
+        stderr
     }
 }
 
@@ -322,18 +343,9 @@ pub struct Agents {
     state: Mutex<State>,
     sending: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     timing: RwLock<Timing>,
-    /// The `claude` to run, named outright (tests' stand-ins); else `EDIT_CLAUDE`, then where it's installed.
-    claude: RwLock<Option<PathBuf>>,
-    /// The binary last found, and when.
-    found: Mutex<Option<(Instant, PathBuf)>>,
-    /// The `opencode` to run, named outright (tests' stand-ins); else `EDIT_OPENCODE`, then where it's installed.
-    opencode: RwLock<Option<PathBuf>>,
-    /// The OpenCode binary last found, and when.
-    found_opencode: Mutex<Option<(Instant, PathBuf)>>,
-    /// The `codex` to run, named outright (tests' stand-ins); else `EDIT_CODEX`, then where it's installed.
-    codex: RwLock<Option<PathBuf>>,
-    /// The Codex binary last found, and when.
-    found_codex: Mutex<Option<(Instant, PathBuf)>>,
+    claude: crate::provider_process::Binary,
+    opencode: crate::provider_process::Binary,
+    codex: crate::provider_process::Binary,
     /// Optional providers' status as the agent panel reads it, cached briefly by provider.
     provider_status: Mutex<HashMap<&'static str, (Instant, Value)>>,
     pub limit: plan::Limit,
@@ -418,12 +430,9 @@ impl Agents {
             checks: Default::default(),
             sending: Mutex::default(),
             timing: RwLock::new(Timing::default()),
-            claude: RwLock::new(None),
-            found: Mutex::new(None),
-            opencode: RwLock::new(None),
-            found_opencode: Mutex::new(None),
-            codex: RwLock::new(None),
-            found_codex: Mutex::new(None),
+            claude: Default::default(),
+            opencode: Default::default(),
+            codex: Default::default(),
             provider_status: Mutex::new(HashMap::new()),
             limit: plan::Limit::default(),
             disk: disk::Writer::default(),
@@ -432,8 +441,7 @@ impl Agents {
 
     /// Runs `binary` as Claude Code (tests' stand-in); `None`: the installed one.
     pub fn use_claude(&self, binary: Option<PathBuf>) {
-        *self.claude.write() = binary;
-        *self.found.lock() = None;
+        self.claude.set(binary);
         let mut state = self.state.lock();
         state.ready = None;
         state.catalog = None;
@@ -441,52 +449,24 @@ impl Agents {
 
     /// Runs `binary` as OpenCode (tests' stand-in); `None`: the installed one.
     pub fn use_opencode(&self, binary: Option<PathBuf>) {
-        *self.opencode.write() = binary;
-        *self.found_opencode.lock() = None;
+        self.opencode.set(binary);
         self.provider_status.lock().remove("opencode");
     }
 
     /// Runs `binary` as Codex (tests' stand-in); `None`: the installed one.
     pub fn use_codex(&self, binary: Option<PathBuf>) {
-        *self.codex.write() = binary;
-        *self.found_codex.lock() = None;
+        self.codex.set(binary);
         self.provider_status.lock().remove("codex");
     }
 
     /// The `opencode` to run: the one named for this server, else found.
     pub async fn binary_opencode(&self) -> Option<PathBuf> {
-        if let Some((at, path)) = self.found_opencode.lock().clone() {
-            if at.elapsed() < Duration::from_secs(300) {
-                return Some(path);
-            }
-        }
-        let given = self.opencode.read().clone();
-        let found = tokio::task::spawn_blocking(move || opencode::find(given.as_deref()))
-            .await
-            .ok()
-            .flatten();
-        if let Some(path) = &found {
-            *self.found_opencode.lock() = Some((Instant::now(), path.clone()));
-        }
-        found
+        self.opencode.get(opencode::find).await
     }
 
     /// The `codex` to run: the one named for this server, else found.
     pub async fn binary_codex(&self) -> Option<PathBuf> {
-        if let Some((at, path)) = self.found_codex.lock().clone() {
-            if at.elapsed() < Duration::from_secs(300) {
-                return Some(path);
-            }
-        }
-        let given = self.codex.read().clone();
-        let found = tokio::task::spawn_blocking(move || codex::find(given.as_deref()))
-            .await
-            .ok()
-            .flatten();
-        if let Some(path) = &found {
-            *self.found_codex.lock() = Some((Instant::now(), path.clone()));
-        }
-        found
+        self.codex.get(codex::find).await
     }
 
     pub fn timing(&self) -> Timing {
@@ -1048,20 +1028,7 @@ pub fn model_name(app: &App, key: &str) -> String {
 
 /// The `claude` to run: the one named for this server, else found (blocking work off the async workers).
 pub async fn binary(app: &App) -> Option<PathBuf> {
-    if let Some((at, path)) = app.agent.found.lock().clone() {
-        if at.elapsed() < Duration::from_secs(300) {
-            return Some(path);
-        }
-    }
-    let given = app.agent.claude.read().clone();
-    let found = tokio::task::spawn_blocking(move || claude::find(given.as_deref()))
-        .await
-        .ok()
-        .flatten();
-    if let Some(path) = &found {
-        *app.agent.found.lock() = Some((Instant::now(), path.clone()));
-    }
-    found
+    app.agent.claude.get(claude::find).await
 }
 
 /// Whether Claude Code is installed and signed in, plus each optional CLI provider's readiness for the model menu.
@@ -2056,34 +2023,16 @@ async fn claude_turn(
     if claude::EFFORTS.contains(&effort.as_str()) {
         options.effort = Some(effort.clone());
     }
-    {
-        let mut state = app.agent.state.lock();
-        state.used.note_turn(
-            TurnUse {
-                chat: key.to_owned(),
-                project: project.clone(),
-                model: model.clone(),
-                effort: options.effort.clone(),
-                spent_usd: None,
-                started: now_ms(),
-                ended: None,
-            },
-            generation,
-        );
-        app.agent.save_used(&state);
-    }
     options.resume.clone_from(&thread);
-    // A resumed session keeps the tool schemas it read: tell it once what this build changed.
-    let tools_now = ToolSchema::current();
-    let updated = match (&thread, &old_tools) {
-        (Some(_), Some(before)) => before.changes(&tools_now),
-        _ => String::new(),
-    };
-    {
-        let mut state = app.agent.state.lock();
-        let chat = chat_mut(&mut state, app, key);
-        chat.tools = Some(tools_now);
-    }
+    let updated = record_turn(
+        app,
+        key,
+        generation,
+        &model,
+        options.effort.clone(),
+        thread.is_some(),
+        old_tools.as_ref(),
+    );
     if !still_on(app, key, generation) {
         return Err("Stopped.".to_owned());
     }
@@ -2103,15 +2052,83 @@ async fn claude_turn(
             &format!("{key}: told the resumed session what changed in the tools"),
         );
     }
-    let mut prompt = if updated.is_empty() {
-        format!("{}{context}", turn.text)
-    } else {
-        format!("{updated}\n\n{}{context}", turn.text)
+    let prompt = turn_prompt(
+        app,
+        key,
+        &turn.text,
+        &context,
+        &updated,
+        thread.is_some(),
+        &entries,
+    );
+    let pictures: Vec<(String, String)> = given
+        .iter()
+        .map(|one| (one.data.clone(), one.mime.clone()))
+        .collect();
+    run_claude(app, key, generation, prompt, options, 0, pictures).await
+}
+
+/// One accounting record and tool snapshot per turn, whatever speaks the protocol.
+fn record_turn(
+    app: &App,
+    key: &str,
+    generation: u64,
+    model: &str,
+    effort: Option<String>,
+    resumed: bool,
+    old_tools: Option<&ToolSchema>,
+) -> String {
+    {
+        let mut state = app.agent.state.lock();
+        state.used.note_turn(
+            TurnUse {
+                chat: key.to_owned(),
+                project: project_of(key).to_owned(),
+                model: model.to_owned(),
+                effort,
+                spent_usd: None,
+                started: now_ms(),
+                ended: None,
+            },
+            generation,
+        );
+        app.agent.save_used(&state);
+    }
+    // A resumed session keeps the tool schemas it read: tell it once what this build changed.
+    let tools_now = ToolSchema::current();
+    let updated = match (resumed, old_tools) {
+        (true, Some(before)) => before.changes(&tools_now),
+        _ => String::new(),
     };
-    // A chat whose Claude thread didn't come over: don't start blind.
-    if thread.is_none() {
-        let brief =
-            chat::handoff_brief(app.store.get(&project).map(|live| live.project).as_deref());
+    {
+        let mut state = app.agent.state.lock();
+        let chat = chat_mut(&mut state, app, key);
+        chat.tools = Some(tools_now);
+    }
+    updated
+}
+
+fn turn_prompt(
+    app: &App,
+    key: &str,
+    text: &str,
+    context: &str,
+    updated: &str,
+    resumed: bool,
+    entries: &[Entry],
+) -> String {
+    let mut prompt = if updated.is_empty() {
+        format!("{text}{context}")
+    } else {
+        format!("{updated}\n\n{text}{context}")
+    };
+    if !resumed {
+        let brief = chat::handoff_brief(
+            app.store
+                .get(project_of(key))
+                .map(|live| live.project)
+                .as_deref(),
+        );
         let own = entries.iter().rposition(|one| one.kind == "user");
         let before = own.unwrap_or(entries.len().saturating_sub(1));
         let prior = entries
@@ -2119,17 +2136,13 @@ async fn claude_turn(
             .take(before)
             .any(|one| matches!(one.kind.as_str(), "user" | "assistant" | "tool"));
         if prior {
-            prompt = chat::fresh_prompt(&entries, &prompt, &brief);
+            prompt = chat::fresh_prompt(entries, &prompt, &brief);
         } else if !brief.is_empty() {
             prompt =
                 format!("(Edit, automatically) Where the edit stands now:\n{brief}\n\n{prompt}");
         }
     }
-    let pictures: Vec<(String, String)> = given
-        .iter()
-        .map(|one| (one.data.clone(), one.mime.clone()))
-        .collect();
-    run_claude(app, key, generation, prompt, options, 0, pictures).await
+    prompt
 }
 
 /// Starts the turn's Claude Code and follows it in the background.
@@ -2182,9 +2195,15 @@ struct Follow {
     pictures: Vec<(String, String)>,
 }
 
-/// Reads a turn's messages until its result, then ends the turn.
-async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>) {
-    let key = run.key.as_str();
+/// Providers translate their events before this point. Only publish events
+/// from the current generation and unregister the exact session that finished.
+async fn read_turn(
+    app: &Arc<App>,
+    key: &str,
+    generation: u64,
+    session: Running,
+    retry_tools: bool,
+) -> (ClaudeTurn, Option<Value>, String, bool) {
     let mut turn = ClaudeTurn::new(now_ms());
     let mut result: Option<Value> = None;
     let mut tools_missing = false;
@@ -2192,7 +2211,7 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
         if message.get("type").and_then(Value::as_str) == Some("result") {
             result = Some(message.clone());
         }
-        if run.attempt < EDIT_TOOLS_RETRIES
+        if retry_tools
             && (chat::edit_tools_failed(&message)
                 || chat::edit_tool_missing(&message, turn.succeeded))
         {
@@ -2202,8 +2221,8 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
         }
         let done = {
             let mut state = app.agent.state.lock();
-            let chat = chat_mut(&mut state, &app, key);
-            if chat.generation != run.generation {
+            let chat = chat_mut(&mut state, app, key);
+            if chat.generation != generation {
                 None
             } else {
                 chat.heard = Instant::now();
@@ -2211,15 +2230,15 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
             }
         };
         if let Some(done) = done {
-            emit(&app, done.events);
+            emit(app, done.events);
             if let Some(line) = done.log {
                 diag::info("agent", &line);
             }
             if done.save {
-                save(&app, key);
+                save(app, key);
             }
             if let Some(id) = done.pictures {
-                let (app, key) = (Arc::clone(&app), key.to_owned());
+                let (app, key) = (Arc::clone(app), key.to_owned());
                 tokio::spawn(async move { pictures::show(&app, &key, &id).await });
             }
         }
@@ -2232,17 +2251,38 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
         if state
             .queries
             .get(key)
-            .is_some_and(|running| running.is_claude(&session))
+            .is_some_and(|running| running.same(&session))
         {
             state.queries.remove(key);
         }
     }
-    let stderr = session.stderr();
-    // Its input closed and its exit waited for in the background: the turn ends now.
-    tokio::spawn({
-        let session = Arc::clone(&session);
-        async move { session.finish().await }
-    });
+    (turn, result, session.finish(), tools_missing)
+}
+
+/// A replacement turn owns its own ending. Steering suppresses the ordinary Stop error.
+fn current_ending(app: &App, key: &str, generation: u64, error: &mut Option<String>) -> bool {
+    let mut state = app.agent.state.lock();
+    let steering = state.steering.contains(key);
+    let chat = chat_mut(&mut state, app, key);
+    if chat.generation != generation || !chat.running {
+        return false;
+    }
+    if chat.halted && error.is_some() {
+        *error = (!steering).then(|| "Stopped.".to_owned());
+    }
+    true
+}
+
+async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>) {
+    let key = run.key.as_str();
+    let (turn, result, stderr, tools_missing) = read_turn(
+        &app,
+        key,
+        run.generation,
+        Running::Claude(session),
+        run.attempt < EDIT_TOOLS_RETRIES,
+    )
+    .await;
     if tools_missing {
         diag::warn(
             "agent",
@@ -2393,26 +2433,8 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
             }
         }
     }
-    let (on, halted, steering) = {
-        let mut state = app.agent.state.lock();
-        let steering = state.steering.contains(key);
-        let chat = chat_mut(&mut state, &app, key);
-        (
-            chat.generation == run.generation && chat.running,
-            chat.halted,
-            steering,
-        )
-    };
-    if !on {
+    if !current_ending(&app, key, run.generation, &mut error) {
         return;
-    }
-    // Stopped to steer: the queued message that follows says it all.
-    if halted && error.is_some() {
-        error = if steering {
-            None
-        } else {
-            Some("Stopped.".to_owned())
-        };
     }
     if let Some(said) = error.clone() {
         let gone = said.to_lowercase().contains("no conversation found");
@@ -2561,56 +2583,33 @@ async fn opencode_turn(
         options.files = files;
         Some(scratch)
     };
-    {
-        let mut state = app.agent.state.lock();
-        state.used.note_turn(
-            TurnUse {
-                chat: key.to_owned(),
-                project: project.clone(),
-                model: model.clone(),
-                effort: Some(effort.clone()),
-                spent_usd: None,
-                started: now_ms(),
-                ended: None,
-            },
-            generation,
-        );
-        app.agent.save_used(&state);
-    }
-    let tools_now = ToolSchema::current();
-    let updated = match (&thread, &old_tools) {
-        (Some(_), Some(before)) => before.changes(&tools_now),
-        _ => String::new(),
-    };
-    {
-        let mut state = app.agent.state.lock();
-        let chat = chat_mut(&mut state, app, key);
-        chat.tools = Some(tools_now);
-    }
+    let updated = record_turn(
+        app,
+        key,
+        generation,
+        &model,
+        Some(effort),
+        thread.is_some(),
+        old_tools.as_ref(),
+    );
     save(app, key);
-    let mut prompt = if updated.is_empty() {
-        format!("{}{context}", turn.text)
-    } else {
-        format!("{updated}\n\n{}{context}", turn.text)
-    };
-    if thread.is_none() {
-        let brief =
-            chat::handoff_brief(app.store.get(&project).map(|live| live.project).as_deref());
-        let own = entries.iter().rposition(|one| one.kind == "user");
-        let before = own.unwrap_or(entries.len().saturating_sub(1));
-        let prior = entries
-            .iter()
-            .take(before)
-            .any(|one| matches!(one.kind.as_str(), "user" | "assistant" | "tool"));
-        if prior {
-            prompt = chat::fresh_prompt(&entries, &prompt, &brief);
-        } else if !brief.is_empty() {
-            prompt =
-                format!("(Edit, automatically) Where the edit stands now:\n{brief}\n\n{prompt}");
-        }
-    }
-    run_opencode(
-        app, key, generation, prompt, options, scratch, model, effort,
+    let prompt = turn_prompt(
+        app,
+        key,
+        &turn.text,
+        &context,
+        &updated,
+        thread.is_some(),
+        &entries,
+    );
+    run_translated(
+        app,
+        key,
+        generation,
+        prompt,
+        Translated::OpenCode(options),
+        scratch,
+        model,
     )
 }
 
@@ -2642,59 +2641,119 @@ async fn write_opencode_config(
 }
 
 /// What an OpenCode turn's follower needs to start it again.
-struct OpencodeFollow {
+/// OpenCode and Codex have different startup and resume protocols. Both
+/// translate output to the same conversation events before Edit reads them.
+enum Translated {
+    OpenCode(opencode::Options),
+    Codex(codex::Options),
+}
+
+impl Translated {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::OpenCode(_) => "OpenCode",
+            Self::Codex(_) => "Codex",
+        }
+    }
+
+    fn start(&self, text: String) -> Result<Running, String> {
+        match self {
+            Self::OpenCode(options) => {
+                let session = opencode::Session::start(options)
+                    .map_err(|error| format!("OpenCode couldn't start: {error}"))?;
+                let sender = Arc::clone(&session);
+                tokio::spawn(async move {
+                    let sent =
+                        tokio::time::timeout(Duration::from_secs(60), sender.send(&text)).await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        sender.close();
+                    }
+                });
+                Ok(Running::OpenCode(session))
+            }
+            Self::Codex(options) => {
+                let session = codex::Session::start(options)
+                    .map_err(|error| format!("Codex couldn't start: {error}"))?;
+                let sender = Arc::clone(&session);
+                tokio::spawn(async move {
+                    if tokio::time::timeout(Duration::from_secs(90), sender.send(&text))
+                        .await
+                        .is_err()
+                    {
+                        sender.fail("Codex didn't start in time.");
+                    }
+                });
+                Ok(Running::Codex(session))
+            }
+        }
+    }
+
+    fn clear_resume(&mut self) -> bool {
+        match self {
+            Self::OpenCode(options) => options.resume.take().is_some(),
+            Self::Codex(options) => options.resume.take().is_some(),
+        }
+    }
+}
+
+fn conversation_missing(codex: bool, message: &str) -> bool {
+    let lower = message.to_lowercase();
+    let contains = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let subject =
+        lower.contains("session") || (codex && contains(&["thread", "rollout", "conversation"]));
+    let missing = contains(&["not found", "does not exist", "unknown", "no such"])
+        || (codex && contains(&["could not find", "failed to read", "no rollout"]));
+    (subject && missing)
+        || lower.contains("no conversation found")
+        || (codex && lower.contains("no rollout found"))
+}
+
+#[cfg(test)]
+#[test]
+fn only_codex_promotes_thread_or_rollout_errors_to_a_fresh_conversation() {
+    for codex in [true, false] {
+        assert!(conversation_missing(codex, "Unknown session"));
+        assert!(conversation_missing(codex, "No conversation found"));
+        assert_eq!(conversation_missing(codex, "Failed to read rollout"), codex);
+        assert_eq!(conversation_missing(codex, "Thread not found"), codex);
+        assert!(!conversation_missing(codex, "File not found"));
+    }
+}
+
+struct TranslatedTurn {
     key: String,
     generation: u64,
     text: String,
-    options: opencode::Options,
+    options: Translated,
     scratch: Option<crate::effects::Scratch>,
     model: String,
-    effort: String,
 }
 
-/// Starts an OpenCode turn, sends its prompt and follows it in the background.
 #[allow(clippy::too_many_arguments)]
-fn run_opencode(
+fn run_translated(
     app: &Arc<App>,
     key: &str,
     generation: u64,
     text: String,
-    options: opencode::Options,
+    options: Translated,
     scratch: Option<crate::effects::Scratch>,
     model: String,
-    effort: String,
 ) -> Result<(), String> {
-    let session = opencode::Session::start(&options)
-        .map_err(|error| format!("OpenCode couldn't start: {error}"))?;
-    {
-        let session = Arc::clone(&session);
-        let text = text.clone();
-        tokio::spawn(async move {
-            let sent = tokio::time::timeout(Duration::from_secs(60), session.send(&text)).await;
-            if !matches!(sent, Ok(Ok(()))) {
-                session.close();
-            }
-        });
-    }
+    let session = options.start(text.clone())?;
     app.agent
         .state
         .lock()
         .queries
-        .insert(key.to_owned(), Running::OpenCode(Arc::clone(&session)));
-    let follow = OpencodeFollow {
+        .insert(key.to_owned(), session.clone());
+    let follow = TranslatedTurn {
         key: key.to_owned(),
         generation,
         text,
         options,
         scratch,
         model,
-        effort,
     };
-    tokio::spawn(follow_opencode(
-        Arc::clone(app),
-        follow,
-        Arc::clone(&session),
-    ));
+    tokio::spawn(follow_translated(Arc::clone(app), follow, session.clone()));
     if !still_on(app, key, generation) {
         let grace = app.agent.timing().stop_grace;
         tokio::spawn(async move {
@@ -2704,68 +2763,20 @@ fn run_opencode(
     Ok(())
 }
 
-/// Reads an OpenCode turn's translated messages until its result, then ends the turn.
-async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<opencode::Session>) {
+async fn follow_translated(app: Arc<App>, mut run: TranslatedTurn, session: Running) {
     let key = run.key.clone();
-    let mut turn = ClaudeTurn::new(now_ms());
-    let mut result: Option<Value> = None;
-    while let Some(message) = session.next().await {
-        if message.get("type").and_then(Value::as_str) == Some("result") {
-            result = Some(message.clone());
-        }
-        let done = {
-            let mut state = app.agent.state.lock();
-            let chat = chat_mut(&mut state, &app, &key);
-            if chat.generation != run.generation {
-                None
-            } else {
-                chat.heard = Instant::now();
-                Some(follow::on_message(
-                    chat,
-                    &key,
-                    &mut turn,
-                    &message,
-                    now_ms(),
-                ))
-            }
-        };
-        if let Some(done) = done {
-            emit(&app, done.events);
-            if let Some(line) = done.log {
-                diag::info("agent", &line);
-            }
-            if done.save {
-                save(&app, &key);
-            }
-            if let Some(id) = done.pictures {
-                let (app, key) = (Arc::clone(&app), key.clone());
-                tokio::spawn(async move { pictures::show(&app, &key, &id).await });
-            }
-        }
-        if result.is_some() {
-            break;
-        }
-    }
-    {
-        let mut state = app.agent.state.lock();
-        if state
-            .queries
-            .get(&key)
-            .is_some_and(|running| running.is_opencode(&session))
-        {
-            state.queries.remove(&key);
-        }
-    }
-    let stderr = session.stderr();
-    tokio::spawn({
-        let session = Arc::clone(&session);
-        async move { session.finish().await }
-    });
+    let provider = run.options.name();
+    let codex = matches!(run.options, Translated::Codex(_));
+    let (turn, result, stderr, _) = read_turn(&app, &key, run.generation, session, false).await;
     let mut error: Option<String>;
     match &result {
         Some(result) => {
-            error = opencode::result_error(result);
-            let spent = result.get("total_cost_usd").and_then(Value::as_f64);
+            error = claude::result_error(result);
+            // Codex reports zero when it doesn't supply a price.
+            let spent = result
+                .get("total_cost_usd")
+                .and_then(Value::as_f64)
+                .filter(|v| !codex || *v > 0.0);
             {
                 let mut state = app.agent.state.lock();
                 if state.used.note_end(&key, spent, now_ms()) {
@@ -2787,7 +2798,7 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
             diag::info(
                 "agent",
                 &format!(
-                    "{key}: the OpenCode turn ({}) took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
+                    "{key}: the {provider} turn ({}) took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
                     run.model,
                     diag::human(f64::from(
                         u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX)
@@ -2810,45 +2821,22 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
                 diag::warn(
                     "agent",
                     &format!(
-                        "{key}: OpenCode ended without a result: {}",
+                        "{key}: {provider} ended without a result: {}",
                         diag::gist(&stderr, 300)
                     ),
                 );
             }
-            error = Some(
-                "OpenCode stopped before the turn finished; send your message again.".to_owned(),
-            );
+            error = Some(format!(
+                "{provider} stopped before the turn finished. Send your message again."
+            ));
         }
     }
-    let (on, halted, steering) = {
-        let mut state = app.agent.state.lock();
-        let steering = state.steering.contains(&key);
-        let chat = chat_mut(&mut state, &app, &key);
-        (
-            chat.generation == run.generation && chat.running,
-            chat.halted,
-            steering,
-        )
-    };
-    if !on {
+    if !current_ending(&app, &key, run.generation, &mut error) {
         return;
     }
-    if halted && error.is_some() {
-        error = if steering {
-            None
-        } else {
-            Some("Stopped.".to_owned())
-        };
-    }
     if let Some(said) = error.clone() {
-        let lower = said.to_lowercase();
-        let gone = (lower.contains("session")
-            && (lower.contains("not found")
-                || lower.contains("does not exist")
-                || lower.contains("unknown")
-                || lower.contains("no such")))
-            || lower.contains("no conversation found");
-        let fresh = run.options.resume.is_some();
+        let gone = conversation_missing(codex, &said);
+        let fresh = run.options.clear_resume();
         if gone || (fresh && turn.calls == 0 && chat::stuck_conversation(&said)) {
             {
                 let mut state = app.agent.state.lock();
@@ -2858,10 +2846,10 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
             if fresh && turn.calls == 0 {
                 diag::warn(
                     "agent",
-                    &format!("{key}: OpenCode no longer has the conversation; starting a new one"),
+                    &format!(
+                        "{key}: {provider} no longer has the conversation; starting a new one"
+                    ),
                 );
-                let mut options = run.options.clone();
-                options.resume = None;
                 let entries = {
                     let mut state = app.agent.state.lock();
                     chat_mut(&mut state, &app, &key).entries.clone()
@@ -2873,15 +2861,14 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
                         .as_deref(),
                 );
                 let prompt = chat::fresh_prompt(&entries, &run.text, &brief);
-                match run_opencode(
+                match run_translated(
                     &app,
                     &key,
                     run.generation,
                     prompt,
-                    options,
-                    run.scratch.take(),
-                    run.model.clone(),
-                    run.effort.clone(),
+                    run.options,
+                    run.scratch,
+                    run.model,
                 ) {
                     Ok(()) => return,
                     Err(failed) => error = Some(failed),
@@ -2999,310 +2986,34 @@ async fn codex_turn(
         options.files = Some(files);
         Some(scratch)
     };
-    {
-        let mut state = app.agent.state.lock();
-        state.used.note_turn(
-            TurnUse {
-                chat: key.to_owned(),
-                project: project.clone(),
-                model: model.clone(),
-                effort: Some(codex::EFFORT.to_owned()),
-                spent_usd: None,
-                started: now_ms(),
-                ended: None,
-            },
-            generation,
-        );
-        app.agent.save_used(&state);
-    }
-    let tools_now = ToolSchema::current();
-    let updated = match (&thread, &old_tools) {
-        (Some(_), Some(before)) => before.changes(&tools_now),
-        _ => String::new(),
-    };
-    {
-        let mut state = app.agent.state.lock();
-        let chat = chat_mut(&mut state, app, key);
-        chat.tools = Some(tools_now);
-    }
-    save(app, key);
-    let mut prompt = if updated.is_empty() {
-        format!("{}{context}", turn.text)
-    } else {
-        format!("{updated}\n\n{}{context}", turn.text)
-    };
-    if thread.is_none() {
-        let brief =
-            chat::handoff_brief(app.store.get(&project).map(|live| live.project).as_deref());
-        let own = entries.iter().rposition(|one| one.kind == "user");
-        let before = own.unwrap_or(entries.len().saturating_sub(1));
-        let prior = entries
-            .iter()
-            .take(before)
-            .any(|one| matches!(one.kind.as_str(), "user" | "assistant" | "tool"));
-        if prior {
-            prompt = chat::fresh_prompt(&entries, &prompt, &brief);
-        } else if !brief.is_empty() {
-            prompt =
-                format!("(Edit, automatically) Where the edit stands now:\n{brief}\n\n{prompt}");
-        }
-    }
-    run_codex(app, key, generation, prompt, options, scratch, model)
-}
-
-/// What a Codex turn's follower needs to start it again.
-struct CodexFollow {
-    key: String,
-    generation: u64,
-    text: String,
-    options: codex::Options,
-    scratch: Option<crate::effects::Scratch>,
-    model: String,
-}
-
-/// Starts a Codex turn, sends its prompt and follows it in the background.
-#[allow(clippy::too_many_arguments)]
-fn run_codex(
-    app: &Arc<App>,
-    key: &str,
-    generation: u64,
-    text: String,
-    options: codex::Options,
-    scratch: Option<crate::effects::Scratch>,
-    model: String,
-) -> Result<(), String> {
-    let session = codex::Session::start(&options)
-        .map_err(|error| format!("Codex couldn't start: {error}"))?;
-    {
-        let session = Arc::clone(&session);
-        let text = text.clone();
-        tokio::spawn(async move {
-            let sent = tokio::time::timeout(Duration::from_secs(90), session.send(&text)).await;
-            match sent {
-                Ok(Ok(())) | Ok(Err(_)) => {}
-                Err(_) => session.fail("Codex didn't start in time."),
-            }
-        });
-    }
-    app.agent
-        .state
-        .lock()
-        .queries
-        .insert(key.to_owned(), Running::Codex(Arc::clone(&session)));
-    let follow = CodexFollow {
-        key: key.to_owned(),
+    let updated = record_turn(
+        app,
+        key,
         generation,
-        text,
-        options,
+        &model,
+        Some(codex::EFFORT.to_owned()),
+        thread.is_some(),
+        old_tools.as_ref(),
+    );
+    save(app, key);
+    let prompt = turn_prompt(
+        app,
+        key,
+        &turn.text,
+        &context,
+        &updated,
+        thread.is_some(),
+        &entries,
+    );
+    run_translated(
+        app,
+        key,
+        generation,
+        prompt,
+        Translated::Codex(options),
         scratch,
         model,
-    };
-    tokio::spawn(follow_codex(Arc::clone(app), follow, Arc::clone(&session)));
-    if !still_on(app, key, generation) {
-        let grace = app.agent.timing().stop_grace;
-        tokio::spawn(async move {
-            let _ = session.interrupt(grace).await;
-        });
-    }
-    Ok(())
-}
-
-/// Reads a Codex turn's translated messages until its result, then ends the turn.
-async fn follow_codex(app: Arc<App>, mut run: CodexFollow, session: Arc<codex::Session>) {
-    let key = run.key.clone();
-    let mut turn = ClaudeTurn::new(now_ms());
-    let mut result: Option<Value> = None;
-    while let Some(message) = session.next().await {
-        if message.get("type").and_then(Value::as_str) == Some("result") {
-            result = Some(message.clone());
-        }
-        let done = {
-            let mut state = app.agent.state.lock();
-            let chat = chat_mut(&mut state, &app, &key);
-            if chat.generation != run.generation {
-                None
-            } else {
-                chat.heard = Instant::now();
-                Some(follow::on_message(
-                    chat,
-                    &key,
-                    &mut turn,
-                    &message,
-                    now_ms(),
-                ))
-            }
-        };
-        if let Some(done) = done {
-            emit(&app, done.events);
-            if let Some(line) = done.log {
-                diag::info("agent", &line);
-            }
-            if done.save {
-                save(&app, &key);
-            }
-            if let Some(id) = done.pictures {
-                let (app, key) = (Arc::clone(&app), key.clone());
-                tokio::spawn(async move { pictures::show(&app, &key, &id).await });
-            }
-        }
-        if result.is_some() {
-            break;
-        }
-    }
-    {
-        let mut state = app.agent.state.lock();
-        if state
-            .queries
-            .get(&key)
-            .is_some_and(|running| running.is_codex(&session))
-        {
-            state.queries.remove(&key);
-        }
-    }
-    let stderr = session.stderr();
-    tokio::spawn({
-        let session = Arc::clone(&session);
-        async move { session.finish().await }
-    });
-    let mut error: Option<String>;
-    match &result {
-        Some(result) => {
-            error = codex::result_error(result);
-            let spent = result
-                .get("total_cost_usd")
-                .and_then(Value::as_f64)
-                .filter(|spent| *spent > 0.0);
-            {
-                let mut state = app.agent.state.lock();
-                if state.used.note_end(&key, spent, now_ms()) {
-                    app.agent.save_used(&state);
-                }
-            }
-            let usage = result.get("usage");
-            let tokens = |name: &str| {
-                usage
-                    .and_then(|usage| usage.get(name))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            };
-            let read = tokens("input_tokens")
-                + tokens("cache_creation_input_tokens")
-                + tokens("cache_read_input_tokens");
-            let cost =
-                spent.map_or_else(String::new, |spent| format!("; ${spent:.2} at API prices"));
-            diag::info(
-                "agent",
-                &format!(
-                    "{key}: the Codex turn ({}) took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
-                    run.model,
-                    diag::human(f64::from(
-                        u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX)
-                    )),
-                    turn.calls,
-                    turn.tools,
-                    tokens("cache_read_input_tokens"),
-                    tokens("output_tokens"),
-                ),
-            );
-        }
-        None => {
-            {
-                let mut state = app.agent.state.lock();
-                if state.used.note_end(&key, None, now_ms()) {
-                    app.agent.save_used(&state);
-                }
-            }
-            if !stderr.is_empty() {
-                diag::warn(
-                    "agent",
-                    &format!(
-                        "{key}: Codex ended without a result: {}",
-                        diag::gist(&stderr, 300)
-                    ),
-                );
-            }
-            error =
-                Some("Codex stopped before the turn finished; send your message again.".to_owned());
-        }
-    }
-    let (on, halted, steering) = {
-        let mut state = app.agent.state.lock();
-        let steering = state.steering.contains(&key);
-        let chat = chat_mut(&mut state, &app, &key);
-        (
-            chat.generation == run.generation && chat.running,
-            chat.halted,
-            steering,
-        )
-    };
-    if !on {
-        return;
-    }
-    if halted && error.is_some() {
-        error = if steering {
-            None
-        } else {
-            Some("Stopped.".to_owned())
-        };
-    }
-    if let Some(said) = error.clone() {
-        let lower = said.to_lowercase();
-        let gone = ((lower.contains("thread")
-            || lower.contains("session")
-            || lower.contains("rollout")
-            || lower.contains("conversation"))
-            && (lower.contains("not found")
-                || lower.contains("does not exist")
-                || lower.contains("unknown")
-                || lower.contains("no such")
-                || lower.contains("could not find")
-                || lower.contains("failed to read")
-                || lower.contains("no rollout")))
-            || lower.contains("no conversation found")
-            || lower.contains("no rollout found");
-        let fresh = run.options.resume.is_some();
-        if gone || (fresh && turn.calls == 0 && chat::stuck_conversation(&said)) {
-            {
-                let mut state = app.agent.state.lock();
-                chat_mut(&mut state, &app, &key).thread = None;
-            }
-            save(&app, &key);
-            if fresh && turn.calls == 0 {
-                diag::warn(
-                    "agent",
-                    &format!("{key}: Codex no longer has the conversation; starting a new one"),
-                );
-                let mut options = run.options.clone();
-                options.resume = None;
-                let entries = {
-                    let mut state = app.agent.state.lock();
-                    chat_mut(&mut state, &app, &key).entries.clone()
-                };
-                let brief = chat::handoff_brief(
-                    app.store
-                        .get(project_of(&key))
-                        .map(|live| live.project)
-                        .as_deref(),
-                );
-                let prompt = chat::fresh_prompt(&entries, &run.text, &brief);
-                match run_codex(
-                    &app,
-                    &key,
-                    run.generation,
-                    prompt,
-                    options,
-                    run.scratch.take(),
-                    run.model.clone(),
-                ) {
-                    Ok(()) => return,
-                    Err(failed) => error = Some(failed),
-                }
-            } else {
-                error = Some("The earlier conversation couldn't be picked up again; send your message again to start a new one.".to_owned());
-            }
-        }
-    }
-    turn_ended(&app, &key, error);
+    )
 }
 
 // ------------------------------------------------------------------------------------------- a turn's end

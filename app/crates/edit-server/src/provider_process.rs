@@ -1,18 +1,82 @@
 //! Child processes used by the agent providers. Each provider owns its protocol,
 //! credentials and permissions. This module owns pipes, time limits and cleanup.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 pub const CHECK: Duration = Duration::from_secs(20);
 const STDERR_KEPT: usize = 8 * 1024;
 const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// An explicit binary is exclusive. Never fall back to a real account when
+/// the named program (including a test stand-in) is missing.
+pub(crate) fn find(
+    given: Option<&Path>,
+    candidates: fn() -> Vec<PathBuf>,
+    runs: fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    match given {
+        Some(path) => runs(path).then(|| path.to_owned()),
+        None => candidates().into_iter().find(|path| runs(path)),
+    }
+}
+
+pub fn runs(binary: &Path) -> bool {
+    binary.is_file() && run_check(binary, &["--version"], CHECK).0 == Some(0)
+}
+
+/// Simultaneous turns share one successful lookup per provider. Replacement
+/// also replaces its lock, so a late check cannot populate the new cache.
+#[derive(Default)]
+pub(crate) struct Binary(Mutex<Arc<Installation>>);
+
+#[derive(Default)]
+struct Installation {
+    given: Option<PathBuf>,
+    found: tokio::sync::Mutex<Option<(Instant, PathBuf)>>,
+}
+
+impl Binary {
+    pub fn set(&self, given: Option<PathBuf>) {
+        *self.0.lock() = Arc::new(Installation {
+            given,
+            ..Installation::default()
+        });
+    }
+
+    pub fn invalidate(&self) {
+        let mut old = self.0.lock();
+        *old = Arc::new(Installation {
+            given: old.given.clone(),
+            ..Installation::default()
+        });
+    }
+
+    pub async fn get(&self, lookup: fn(Option<&Path>) -> Option<PathBuf>) -> Option<PathBuf> {
+        let selected = self.0.lock().clone();
+        let mut cache = selected.found.lock().await;
+        if let Some((_, path)) = cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
+        {
+            return Some(path.clone());
+        }
+        let given = selected.given.clone();
+        let path = tokio::task::spawn_blocking(move || lookup(given.as_deref()))
+            .await
+            .ok()
+            .flatten()?;
+        *cache = Some((Instant::now(), path.clone()));
+        Some(path)
+    }
+}
 
 pub fn run_check(binary: &Path, args: &[&str], time: Duration) -> (Option<i32>, String) {
     check(std::process::Command::new(binary), args, time)
@@ -46,6 +110,69 @@ pub(crate) fn check(
     }
     let out = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
     (status.and_then(|status| status.code()), out)
+}
+
+/// Common fields of the result consumed by the chat. Each translator counts
+/// the events in its own protocol, including which tokens were cached.
+#[derive(Default)]
+pub(crate) struct Totals {
+    model: String,
+    started_ms: u64,
+    pub calls: u32,
+    pub last_text: String,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+impl Totals {
+    pub fn new(model: String) -> Self {
+        Self {
+            model,
+            started_ms: crate::files::now_ms(),
+            ..Self::default()
+        }
+    }
+
+    pub fn result(
+        &self,
+        session: Option<String>,
+        elapsed_ms: u64,
+        turns: u32,
+        cost: f64,
+        reason: &str,
+        error: Option<String>,
+    ) -> Value {
+        let duration = if elapsed_ms > 0 {
+            elapsed_ms
+        } else {
+            crate::files::now_ms().saturating_sub(self.started_ms)
+        };
+        let mut out = json!({
+            "type": "result",
+            "subtype": if error.is_some() { "error_during_execution" } else { "success" },
+            "is_error": error.is_some(),
+            "duration_ms": duration,
+            "duration_api_ms": duration,
+            "num_turns": turns.max(self.calls),
+            "result": self.last_text,
+            "session_id": session,
+            "total_cost_usd": cost,
+            "model": self.model,
+            "stop_reason": reason,
+            "usage": {
+                "input_tokens": self.input,
+                "output_tokens": self.output,
+                "cache_read_input_tokens": self.cache_read,
+                "cache_creation_input_tokens": self.cache_write,
+            },
+        });
+        if let (Some(error), Some(fields)) = (error, out.as_object_mut()) {
+            fields.insert("errors".into(), json!([error]));
+        }
+        out
+    }
 }
 
 pub(crate) struct Process {
@@ -191,6 +318,35 @@ impl Drop for Process {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn simultaneous_turns_share_a_lookup_but_never_another_installations_result() {
+        use std::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn lookup(given: Option<&Path>) -> Option<PathBuf> {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            given.map(Path::to_owned)
+        }
+        let binary = Binary::default();
+        binary.set(Some("first".into()));
+        let (first, other) = tokio::join!(binary.get(lookup), binary.get(lookup));
+        assert_eq!(first, Some("first".into()));
+        assert_eq!(other, first);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        binary.invalidate();
+        assert_eq!(binary.get(lookup).await, first);
+        binary.set(Some("second".into()));
+        assert_eq!(binary.get(lookup).await, Some("second".into()));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            find(
+                Some(Path::new("missing")),
+                || vec!["real".into()],
+                |p| p == Path::new("real")
+            ),
+            None
+        );
+    }
 
     fn shell(script: &str) -> Command {
         let mut command = Command::new("sh");

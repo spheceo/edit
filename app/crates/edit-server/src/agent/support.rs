@@ -700,7 +700,7 @@ impl Support {
                 Ok((code, out)) => self.check(name, code == Some(0), &out),
                 Err(error) => self.check(name, false, &error),
             }
-            *app.agent.found.lock() = None;
+            app.agent.claude.invalidate();
             found = super::binary(app).await;
         }
         let Some(binary) = found else {

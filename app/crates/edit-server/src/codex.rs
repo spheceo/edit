@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::provider_process::Process;
+use crate::provider_process::{Process, Totals};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -80,19 +80,11 @@ pub fn candidates() -> Vec<PathBuf> {
     out
 }
 
-/// Whether `binary --version` runs and succeeds (blocking).
-pub fn runs(binary: &Path) -> bool {
-    binary.is_file() && run_check(binary, &["--version"], CHECK).0 == Some(0)
-}
-
-pub use crate::provider_process::run_check;
+pub use crate::provider_process::{run_check, runs};
 
 /// The user's `codex` (blocking), or `given` when it's named outright (a test's stand-in, `EDIT_CODEX`).
 pub fn find(given: Option<&Path>) -> Option<PathBuf> {
-    if let Some(given) = given {
-        return runs(given).then(|| given.to_path_buf());
-    }
-    candidates().into_iter().find(|path| runs(path))
+    crate::provider_process::find(given, candidates, runs)
 }
 
 /// The CLI's status as the agent panel reads it: `{provider, ready, state, path?, version?, error?}`.
@@ -188,7 +180,7 @@ type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Stri
 pub struct Session {
     options: Options,
     media: Option<Arc<dyn media::Tools>>,
-    process: Process,
+    pub(crate) process: Process,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     sender: mpsc::UnboundedSender<Value>,
     pending: Mutex<std::collections::VecDeque<Value>>,
@@ -504,7 +496,7 @@ impl Session {
         if self.finished.swap(true, Ordering::AcqRel) {
             return None;
         }
-        let stderr = self.stderr();
+        let stderr = self.process.stderr();
         let interrupted = self.interrupted.load(Ordering::Acquire);
         let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let messages = self.translator.lock().finish(interrupted, &stderr, elapsed);
@@ -530,20 +522,8 @@ impl Session {
         Ok(())
     }
 
-    pub async fn end_input(&self) {
-        self.process.end_input().await;
-    }
-
     pub fn close(&self) {
         self.process.close();
-    }
-
-    pub async fn finish(&self) {
-        self.process.finish().await;
-    }
-
-    pub fn stderr(&self) -> String {
-        self.process.stderr()
     }
 }
 
@@ -749,19 +729,12 @@ struct ItemState {
 
 /// Codex app server notifications as the Claude Code stream-json messages follow::on_message understands.
 struct Translator {
-    model: String,
-    started_ms: u64,
+    totals: Totals,
     thread_id: Arc<Mutex<Option<String>>>,
     init_sent: bool,
     response_open: bool,
     block: i64,
-    calls: u32,
     items: HashMap<String, ItemState>,
-    last_text: String,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
     last_error: Option<String>,
     finished: bool,
 }
@@ -769,19 +742,12 @@ struct Translator {
 impl Translator {
     fn new(model: String, thread_id: Arc<Mutex<Option<String>>>) -> Self {
         Self {
-            model,
-            started_ms: now_ms(),
+            totals: Totals::new(model),
             thread_id,
             init_sent: false,
             response_open: false,
             block: 0,
-            calls: 0,
             items: HashMap::new(),
-            last_text: String::new(),
-            input: 0,
-            output: 0,
-            cache_read: 0,
-            cache_write: 0,
             last_error: None,
             finished: false,
         }
@@ -811,7 +777,7 @@ impl Translator {
             return;
         }
         self.response_open = true;
-        self.calls += 1;
+        self.totals.calls += 1;
         out.push(self.stream(0, json!({ "type": "message_start", "message": {} })));
     }
 
@@ -955,13 +921,13 @@ impl Translator {
                         .get("cachedInputTokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    self.input += input.saturating_sub(cached);
-                    self.output += usage
+                    self.totals.input += input.saturating_sub(cached);
+                    self.totals.output += usage
                         .get("outputTokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    self.cache_read += cached;
-                    self.cache_write += usage
+                    self.totals.cache_read += cached;
+                    self.totals.cache_write += usage
                         .get("cacheWriteInputTokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
@@ -1103,7 +1069,7 @@ impl Translator {
                     ));
                 }
                 if !final_text.is_empty() {
-                    self.last_text = final_text.to_owned();
+                    self.totals.last_text = final_text.to_owned();
                 }
                 out.push(self.stream(
                     index,
@@ -1205,42 +1171,15 @@ impl Translator {
     }
 
     fn result(&self, error: Option<String>, elapsed_ms: u64) -> Value {
-        let session = self.thread_id.lock().clone();
-        let duration = if elapsed_ms > 0 {
-            elapsed_ms
-        } else {
-            now_ms().saturating_sub(self.started_ms)
-        };
-        let subtype = if error.is_some() {
-            "error_during_execution"
-        } else {
-            "success"
-        };
-        let mut out = json!({
-            "type": "result",
-            "subtype": subtype,
-            "is_error": error.is_some(),
-            "duration_ms": duration,
-            "duration_api_ms": duration,
-            "num_turns": self.calls,
-            "result": self.last_text,
-            "session_id": session,
-            "total_cost_usd": 0.0,
-            "model": self.model,
-            "stop_reason": if error.is_some() { "error" } else { "stop" },
-            "usage": {
-                "input_tokens": self.input,
-                "output_tokens": self.output,
-                "cache_read_input_tokens": self.cache_read,
-                "cache_creation_input_tokens": self.cache_write,
-            },
-        });
-        if let Some(error) = error {
-            if let Some(fields) = out.as_object_mut() {
-                fields.insert("errors".into(), json!([error]));
-            }
-        }
-        out
+        let reason = if error.is_some() { "error" } else { "stop" };
+        self.totals.result(
+            self.thread_id.lock().clone(),
+            elapsed_ms,
+            self.totals.calls,
+            0.0,
+            reason,
+            error,
+        )
     }
 }
 

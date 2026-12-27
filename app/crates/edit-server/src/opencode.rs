@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::provider_process::Process;
+use crate::provider_process::{Process, Totals};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -100,19 +100,11 @@ pub fn candidates() -> Vec<PathBuf> {
     out
 }
 
-/// Whether `binary --version` runs and succeeds (blocking).
-pub fn runs(binary: &Path) -> bool {
-    binary.is_file() && run_check(binary, &["--version"], CHECK).0 == Some(0)
-}
-
-pub use crate::provider_process::run_check;
+pub use crate::provider_process::{run_check, runs};
 
 /// The user's `opencode` (blocking), or `given` when it's named outright (a test's stand-in, `EDIT_OPENCODE`).
 pub fn find(given: Option<&Path>) -> Option<PathBuf> {
-    if let Some(given) = given {
-        return runs(given).then(|| given.to_path_buf());
-    }
-    candidates().into_iter().find(|path| runs(path))
+    crate::provider_process::find(given, candidates, runs)
 }
 
 /// The CLI's status as the agent panel reads it: `{provider, ready, state, path?, version?, error?}`.
@@ -258,7 +250,7 @@ impl Options {
 /// One running OpenCode process: its stdin (the prompt), stdout events translated as Claude Code messages, and its
 /// process group for stopping.
 pub struct Session {
-    process: Process,
+    pub(crate) process: Process,
     lines: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     pending: Mutex<VecDeque<Value>>,
     translator: Mutex<Translator>,
@@ -344,7 +336,7 @@ impl Session {
             return None;
         }
         let failed = self.process.exit_failure().await;
-        let stderr = self.stderr();
+        let stderr = self.process.stderr();
         let interrupted = self.interrupted.load(Ordering::Acquire);
         let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let messages =
@@ -364,20 +356,8 @@ impl Session {
         Ok(())
     }
 
-    pub async fn end_input(&self) {
-        self.process.end_input().await;
-    }
-
     pub fn close(&self) {
         self.process.close();
-    }
-
-    pub async fn finish(&self) {
-        self.process.finish().await;
-    }
-
-    pub fn stderr(&self) -> String {
-        self.process.stderr()
     }
 }
 
@@ -424,20 +404,13 @@ pub fn mapped_tool(name: &str) -> String {
 
 /// `opencode run --format json`'s events as the Claude Code stream-json messages follow::on_message understands.
 struct Translator {
-    model: String,
-    started_ms: u64,
+    totals: Totals,
     session: Option<String>,
     init_sent: bool,
     message: Option<String>,
     block: i64,
-    calls: u32,
     steps: u32,
-    last_text: String,
     cost: f64,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
     saw_step_finish: bool,
     /// A step began and hasn't finished: the run isn't done, whatever the steps before it said.
     in_step: bool,
@@ -450,20 +423,13 @@ struct Translator {
 impl Translator {
     fn new(model: String) -> Self {
         Self {
-            model,
-            started_ms: now_ms(),
+            totals: Totals::new(model),
             session: None,
             init_sent: false,
             message: None,
             block: 0,
-            calls: 0,
             steps: 0,
-            last_text: String::new(),
             cost: 0.0,
-            input: 0,
-            output: 0,
-            cache_read: 0,
-            cache_write: 0,
             saw_step_finish: false,
             in_step: false,
             last_reason: None,
@@ -509,7 +475,7 @@ impl Translator {
                 self.message = Some(id);
                 self.in_step = true;
                 self.block = 0;
-                self.calls += 1;
+                self.totals.calls += 1;
                 out.push(self.stream(0, json!({ "type": "message_start", "message": {} })));
             }
             "reasoning" => {
@@ -541,7 +507,7 @@ impl Translator {
                         index,
                         json!({ "type": "content_block_stop", "index": index }),
                     ));
-                    self.last_text = text.to_owned();
+                    self.totals.last_text = text.to_owned();
                 }
             }
             "tool_use" => {
@@ -596,11 +562,13 @@ impl Translator {
                     self.cost += cost;
                 }
                 if let Some(tokens) = part.get("tokens") {
-                    self.input += tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
-                    self.output += tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    self.totals.input += tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
+                    self.totals.output += tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
                     if let Some(cache) = tokens.get("cache") {
-                        self.cache_read += cache.get("read").and_then(Value::as_u64).unwrap_or(0);
-                        self.cache_write += cache.get("write").and_then(Value::as_u64).unwrap_or(0);
+                        self.totals.cache_read +=
+                            cache.get("read").and_then(Value::as_u64).unwrap_or(0);
+                        self.totals.cache_write +=
+                            cache.get("write").and_then(Value::as_u64).unwrap_or(0);
                     }
                 }
                 self.last_reason = part
@@ -676,42 +644,14 @@ impl Translator {
     }
 
     fn result(&self, error: Option<String>, elapsed_ms: u64) -> Value {
-        let session = self.session.clone();
-        let duration = if elapsed_ms > 0 {
-            elapsed_ms
-        } else {
-            now_ms().saturating_sub(self.started_ms)
-        };
-        let subtype = if error.is_some() {
-            "error_during_execution"
-        } else {
-            "success"
-        };
-        let mut out = json!({
-            "type": "result",
-            "subtype": subtype,
-            "is_error": error.is_some(),
-            "duration_ms": duration,
-            "duration_api_ms": duration,
-            "num_turns": self.steps.max(self.calls),
-            "result": self.last_text,
-            "session_id": session,
-            "total_cost_usd": self.cost,
-            "model": self.model,
-            "stop_reason": self.last_reason.clone().unwrap_or_else(|| "stop".to_owned()),
-            "usage": {
-                "input_tokens": self.input,
-                "output_tokens": self.output,
-                "cache_read_input_tokens": self.cache_read,
-                "cache_creation_input_tokens": self.cache_write,
-            },
-        });
-        if let Some(error) = error {
-            if let Some(fields) = out.as_object_mut() {
-                fields.insert("errors".into(), json!([error]));
-            }
-        }
-        out
+        self.totals.result(
+            self.session.clone(),
+            elapsed_ms,
+            self.steps,
+            self.cost,
+            self.last_reason.as_deref().unwrap_or("stop"),
+            error,
+        )
     }
 }
 

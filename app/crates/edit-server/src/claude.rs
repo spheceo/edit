@@ -143,10 +143,7 @@ pub fn runs(binary: &Path) -> bool {
 
 /// The user's `claude` (blocking), or `given` when it's named outright (a test's stand-in, `EDIT_CLAUDE`).
 pub fn find(given: Option<&Path>) -> Option<PathBuf> {
-    if let Some(given) = given {
-        return runs(given).then(|| given.to_path_buf());
-    }
-    candidates().into_iter().find(|path| runs(path))
+    crate::provider_process::find(given, candidates, runs)
 }
 
 /// "max" → "Claude Max".

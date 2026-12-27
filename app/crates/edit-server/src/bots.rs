@@ -478,6 +478,7 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "update": crate::update_paused::standing(&app),
         "restarts": true,
         "frees": true,
+        "frees_one": true,
         "teaches": true,
         "working": working,
     }))
@@ -564,7 +565,21 @@ async fn space(State(app): State<Arc<App>>) -> ApiResult<Response> {
 }
 
 /// Settings > Storage's Free up space, by its rules (cache_cleanup/by_hand.rs): never work, and never the only copy.
-async fn free_space(State(app): State<Arc<App>>) -> ApiResult<Response> {
+/// With `project`, that one's alone, however lately it was worked on, as `edit cache clean <project>` does it: a queue
+/// of videos on a small disk makes room for the next as each is finished (#267).
+async fn free_space(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+    if let Some(project) = Body::read(request).await?.string("project")? {
+        live_or_404(&app, &project)?;
+        let let_go = blocking(move || {
+            let mut said = crate::footage_map::evict(&app, &project);
+            if let Some(said) = said.as_object_mut() {
+                let free = crate::cache_cleanup::free_bytes(&app.store.cache_dir());
+                said.insert("free".to_owned(), json!(free));
+            }
+            said
+        });
+        return Ok(Json(let_go.await?).into_response());
+    }
     let freed = crate::cache_cleanup::by_hand::free_up(&app, false)
         .await
         .map_err(failed)?;

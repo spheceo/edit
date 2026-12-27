@@ -389,6 +389,14 @@ describe("its tools", () => {
     expect(await use("computer_storage", { computer: "mini" })).toEqual({ computer: "Mac mini", free_gb: 6.2, total_gb: 245, edit_holds_gb: 90, could_free_gb: 41.3, projects: [{ work: "edit:p1", name: "A", state: "idle", why: "opened 9 days ago", gb: 30 }] });
     expect(asked.some((one) => one.method === "POST" && one.path === "/api/bots/space")).toBe(false);
     expect(await use("computer_storage", { computer: "mini", free_up: true })).toEqual({ computer: "Mac mini", freed_gb: 41.3, free_gb: 47.5 });
+    // One finished edit alone, on an Edit that knows how: an older one would free everything.
+    const one = { computer: "mini", free_up: true, work: `edit:${PROJECT}` };
+    expect((await use("computer_storage", one)).refused).toContain("too old to free up one edit");
+    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), frees: true, frees_one: true });
+    answers["POST /api/bots/space"] = () => ({ freed: 20e9, files: 40, free: 26.2e9, kept: "2 of its files stay: 2 not uploaded yet", held: [] });
+    expect(await use("computer_storage", one)).toEqual({ computer: "Mac mini", work: `edit:${PROJECT}`, freed_gb: 20, free_gb: 26.2, kept: "2 of its files stay: 2 not uploaded yet" });
+    expect(asked.at(-1)).toMatchObject({ path: "/api/bots/space", body: { project: PROJECT } });
+    expect((await use("computer_storage", { ...one, free_up: false })).refused).toContain("free_up: true");
     expect((await use("computer_storage", { computer: "book" })).refused).toContain("too old");
   });
 

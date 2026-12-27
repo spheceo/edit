@@ -29,7 +29,7 @@
   const STALL = Number(new URL(document.currentScript?.src ?? location.href).searchParams.get("stall")) || 30000;
 
   // The longest one frame waits while tiles keep coming: under the time Edit gives its seek, so it's this that says why.
-  // A look has 45 s; a render, which nobody sits waiting for, says a longer one (render.rs `MAP_FRAME`).
+  // Edit supplies the same budget for a look and a render (look.rs page_waits).
   const PATIENCE = Number(here.searchParams.get("patience")) || 45000;
 
   // The tiles' links are paths on the relay (/v1/3dtiles/…): brought under the

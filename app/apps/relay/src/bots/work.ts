@@ -325,7 +325,8 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
     const agent = inner(row, "agent");
     const doing = [
       ...(agent?.running === true ? [text(agent, "line") ?? "the agent is working"] : []),
-      ...["import", "export", "renders"].map((key) => text(inner(row, key), "line")),
+      ...["import", "export"].map((key) => text(inner(row, key), "line")),
+      text(row, "renders") ?? text(inner(row, "renders"), "line"),
       text(row, "share"),
       text(inner(agent, "first"), "why") === null ? null : `the first message ${text(inner(agent, "first"), "why")}`,
     ].filter((one): one is string => one !== null && one !== "imported");

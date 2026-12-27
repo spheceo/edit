@@ -548,7 +548,7 @@ impl Capture<'_> {
             let there: u64 = {
                 let read = self.render.pieces.lock();
                 (0..round.pieces.count())
-                    .filter(|index| read.contains(&round.pieces.path(*index)))
+                    .filter(|index| read.contains_key(&round.pieces.path(*index)))
                     .map(|index| round.pieces.range(index))
                     .map(|range| range.end - range.start)
                     .sum()
@@ -575,7 +575,10 @@ impl Capture<'_> {
                     );
                     std::fs::write(&doubted, []).map_err(|e| e.to_string())?;
                     round.pieces.drop_taken();
-                    self.render.pieces.lock().clear();
+                    self.render.start_over(
+                        self.render.drawn.load(Ordering::Acquire),
+                        &format!("rechecking the saved pictures after a mismatch ({why})"),
+                    );
                     base = None;
                 }
                 Came::Apart(why) => {
@@ -725,7 +728,10 @@ impl Capture<'_> {
         let joining = Instant::now();
         if let Err(error) = pieces.join(self.app, self.out) {
             // A piece missing or broken after all is read and drawn again, not trusted from memory.
-            self.render.pieces.lock().clear();
+            self.render.start_over(
+                self.render.drawn.load(Ordering::Acquire),
+                "checking the saved pieces again after joining failed",
+            );
             if error == "render chunks used different encoder setups" {
                 let _ = std::fs::remove_dir_all(&pieces.dir);
                 return Err(format!("ffmpeg: {error}"));
@@ -937,12 +943,12 @@ impl Hand<'_> {
         let frames = range.end - range.start;
         // Each piece is read once, not again every time the render takes another turn.
         let path = pieces.path(index);
-        if of.render.pieces.lock().contains(&path) {
+        if of.render.pieces.lock().contains_key(&path) {
             return Ok(Made::There);
         }
         if pieces.kept(index) {
             of.render.drawn.fetch_add(frames, Ordering::AcqRel);
-            of.render.pieces.lock().insert(path);
+            of.render.pieces.lock().insert(path, frames);
             return Ok(Made::There);
         }
         if round.named {
@@ -954,7 +960,7 @@ impl Hand<'_> {
                 Taken::Wrong(why) => return Ok(Made::Wrong(why)),
                 Taken::Whole => {
                     of.render.drawn.fetch_add(frames, Ordering::AcqRel);
-                    of.render.pieces.lock().insert(path);
+                    of.render.pieces.lock().insert(path, frames);
                     return Ok(Made::Taken);
                 }
             }
@@ -1003,7 +1009,7 @@ impl Hand<'_> {
         let _ = prints::keep(&pieces.names(index), &names);
         let path = pieces.path(index);
         std::fs::rename(partial, &path).map_err(|e| e.to_string())?;
-        of.render.pieces.lock().insert(path);
+        of.render.pieces.lock().insert(path, frames);
         self.last.set(Some(index));
         Ok(made)
     }

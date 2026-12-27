@@ -34,7 +34,7 @@ pub mod prints;
 mod replace;
 mod turns;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -44,7 +44,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use super::{folder, look, Frame, ENTRY, FAST_ENTRY};
-use crate::browser::{self, Opening, Page, Stuck, WAITS};
+use crate::browser::{self, Opening, Page, Stuck};
 use crate::cloud_media::RenderUpload;
 use crate::effect_cloud::{self, names_render};
 use crate::events::Severity;
@@ -101,6 +101,8 @@ pub struct Running {
     pub project: String,
     pub name: String,
     pub key: String,
+    run_id: String,
+    reason: &'static str,
     upload: RenderUpload,
     cancelled: AtomicBool,
     pub drawn: AtomicU64,
@@ -116,7 +118,7 @@ pub struct Running {
     /// Frames its spare pages drew (`hands`).
     shared: AtomicU64,
     /// The finished pieces read and found whole while this Edit ran.
-    pieces: Mutex<HashSet<PathBuf>>,
+    pieces: Mutex<HashMap<PathBuf, u64>>,
     /// Times it started over from its first frame, and why the last time.
     starts_over: Mutex<(u32, String)>,
     /// The card's encoder refused it once with pieces made.
@@ -140,6 +142,86 @@ pub struct Pace {
 }
 
 impl Running {
+    fn new(
+        project: &str,
+        name: &str,
+        key: &str,
+        upload: RenderUpload,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            project: project.to_owned(),
+            name: name.to_owned(),
+            key: key.to_owned(),
+            run_id: crate::transcribe::uuid(),
+            reason,
+            upload,
+            cancelled: AtomicBool::new(false),
+            drawn: AtomicU64::new(0),
+            typing: Mutex::new(Vec::new()),
+            frames: AtomicU64::new(0),
+            engine: Mutex::new(""),
+            placing: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+            holding: Mutex::new(""),
+            shared: AtomicU64::new(0),
+            limit: Mutex::default(),
+            pieces: Mutex::default(),
+            starts_over: Mutex::default(),
+            card_refused: AtomicBool::new(false),
+            webkit_broke: AtomicU64::new(0),
+            in_chrome: AtomicBool::new(false),
+            short: Mutex::default(),
+        }
+    }
+
+    /// A page can give back an unfinished piece when another render needs
+    /// its slot. Count only verified, published frames as done. Keep the live
+    /// frame count separately so a slow first piece still shows activity.
+    fn saved(&self, pace: &Pace) -> u64 {
+        if *self.engine.lock() == "Edit's compositor" {
+            return pace.drawn;
+        }
+        self.pieces.lock().values().sum::<u64>().min(pace.frames)
+    }
+
+    pub(crate) fn progress(&self, now: u64) -> Value {
+        let pace = self.pace();
+        let done = self.saved(&pace);
+        let state = if self.placing.load(Ordering::Acquire) {
+            "placing"
+        } else if !self.at_work() {
+            "waiting its turn"
+        } else {
+            match self.held() {
+                "" => "drawing",
+                other => other,
+            }
+        };
+        let round = |v: f64| (v * 10.).round() / 10.;
+        let mut row = json!({
+            "what":"render", "name":self.name, "state":state, "run_id":self.run_id,
+            "version":self.key, "reason": self.reason,
+            "done":done,"total":pace.frames,"unit":"frames",
+            "percent": if pace.frames>0 {round(done as f64 * 100. / pace.frames as f64)} else {0.},
+            "at":now,
+        });
+        if pace.drawn > done {
+            row["in_progress"] = json!(pace.drawn - done);
+        }
+        if let Some(fps) = pace.fps {
+            row["per_second"] = json!(round(fps));
+        }
+        if let Some(left) = pace.left_s {
+            row["eta_seconds"] = json!(left);
+        }
+        let (times, why) = self.started_over();
+        if times > 0 {
+            row["started_over"] = json!({"times":times,"why":why});
+        }
+        row
+    }
+
     /// Its frames up to `lost` are drawn again from the first: said in the log, and counted (stalls.rs tells of one
     /// that keeps doing it).
     fn start_over(&self, lost: u64, why: &str) {
@@ -150,6 +232,7 @@ impl Running {
             over.0
         };
         self.pieces.lock().clear();
+        self.drawn.store(0, Ordering::Release);
         crate::diag::warn(
             "effects",
             &format!(
@@ -261,14 +344,10 @@ fn id(project: &str, name: &str, key: &str) -> String {
 /// connection or browser startup must never send the agent off to rewrite a working effect.
 fn code_failure(said: &str) -> bool {
     !crate::export_bar::out_of_space(said)
+        && !look::retry_tiles(said)
         && ![
             "could not reach Edit's relay",
-            "asked for and unanswered",
-            "map's tiles didn't finish",
             "Edit's server didn't answer",
-            "tiles stopped coming",
-            "tiles didn't come",
-            "map's tiles failed",
             "this computer's browser has no WebGL",
             // Cesium's words when a map can't have the graphics card.
             "supports WebGL, but initialization failed",
@@ -277,7 +356,6 @@ fn code_failure(said: &str) -> bool {
             "map's tiles were refused",
             "Google refused the map's key",
             "Google's map quota",
-            "Google ended the map's session",
             "Google answered",
             "Too many open files",
             "WebKit didn't start",
@@ -465,11 +543,9 @@ impl Renders {
                     return Some(format!("{NO_ROOM}: {short}"));
                 }
             }
-            if !running.started.load(Ordering::Acquire) {
-                let (drawn, frames) = (
-                    running.drawn.load(Ordering::Acquire),
-                    running.frames.load(Ordering::Acquire),
-                );
+            let pace = running.pace();
+            let (drawn, frames) = (running.saved(&pace), pace.frames);
+            if !running.at_work() {
                 return Some(if frames > 0 && drawn > 0 {
                     format!(
                         "waiting behind another effect's render, {drawn} of {frames} frames drawn"
@@ -478,8 +554,7 @@ impl Renders {
                     "waiting behind another effect's render".to_owned()
                 });
             }
-            let frames = running.frames.load(Ordering::Acquire);
-            let holding = *running.holding.lock();
+            let holding = running.held();
             if frames == 0 {
                 return Some(if holding.is_empty() {
                     "preparing (opening its pages and reading what it needs)".to_owned()
@@ -492,10 +567,7 @@ impl Renders {
             } else {
                 format!(" ({holding})")
             };
-            return Some(format!(
-                "rendering, {} of {frames} frames{holding}",
-                running.drawn.load(Ordering::Acquire)
-            ));
+            return Some(format!("rendering, {drawn} of {frames} frames{holding}"));
         }
         let failed = self.failed.lock();
         let (said, at) = failed.get(&id(project, name, key))?;
@@ -710,7 +782,14 @@ pub async fn start_renders(
         } else {
             RenderUpload::New
         };
-        queue_render(app, project, &one.name, &current.key, upload);
+        let reason = if force {
+            "redraw requested"
+        } else if one.media.effect_key.is_some() {
+            "effect inputs or project settings changed"
+        } else {
+            "no current render on the timeline"
+        };
+        queue_render(app, project, &one.name, &current.key, upload, reason);
         started.push(one.name.clone());
     }
     let mut answer =
@@ -756,7 +835,14 @@ pub fn renders_dir(app: &App, project: &str) -> PathBuf {
 
 /// Starts effect `name`'s render of code `key` (one at a time: it waits its turn), unless one is under way.
 pub fn render_now(app: &Arc<App>, project: &str, name: &str, key: &str) -> Option<Arc<Running>> {
-    queue_render(app, project, name, key, RenderUpload::New)
+    queue_render(
+        app,
+        project,
+        name,
+        key,
+        RenderUpload::New,
+        "render requested for a copy",
+    )
 }
 
 /// Keep the existing lease while finding and queuing the code for the lost render.
@@ -785,7 +871,7 @@ pub(crate) async fn repair_missing(app: &Arc<App>, project: &str, name: &str, ke
             crate::diag::warn("effects", &format!("{project}: cannot redraw {key} until the code for {name} version {source} is here"));
             return;
         };
-        queue_render(&app, &project, &name, &effect.key, RenderUpload::Restore(key));
+        queue_render(&app, &project, &name, &effect.key, RenderUpload::Restore(key), "restoring a missing render");
     }).await;
 }
 
@@ -795,6 +881,7 @@ fn queue_render(
     name: &str,
     key: &str,
     upload: RenderUpload,
+    reason: &'static str,
 ) -> Option<Arc<Running>> {
     let renders = &app.effects.renders;
     if renders.stopped() {
@@ -808,28 +895,7 @@ fn queue_render(
         if let Some(running) = all.get(&id(project, name, key)) {
             return Some(Arc::clone(running));
         }
-        let running = Arc::new(Running {
-            project: project.to_owned(),
-            name: name.to_owned(),
-            key: key.to_owned(),
-            upload,
-            cancelled: AtomicBool::new(false),
-            drawn: AtomicU64::new(0),
-            typing: Mutex::new(Vec::new()),
-            frames: AtomicU64::new(0),
-            engine: Mutex::new(""),
-            placing: AtomicBool::new(false),
-            started: AtomicBool::new(false),
-            holding: Mutex::new(""),
-            shared: AtomicU64::new(0),
-            limit: Mutex::default(),
-            pieces: Mutex::default(),
-            starts_over: Mutex::default(),
-            card_refused: AtomicBool::new(false),
-            webkit_broke: AtomicU64::new(0),
-            in_chrome: AtomicBool::new(false),
-            short: Mutex::default(),
-        });
+        let running = Arc::new(Running::new(project, name, key, upload, reason));
         all.insert(id(project, name, key), Arc::clone(&running));
         running
     };
@@ -1048,10 +1114,8 @@ const ROOM_MOST: Duration = Duration::from_secs(2 * 60 * 60);
 /// Not enough room on the disk: the frames it has drawn are kept (it stays pinned), and it goes on by itself once there
 /// is, or ends when it's cancelled. It failed before, and was drawn on only when somebody asked (#245).
 async fn wait_for_room(app: &Arc<App>, render: &Arc<Running>, why: String) -> Result<(), Ended> {
-    let (drawn, frames) = (
-        render.drawn.load(Ordering::Acquire),
-        render.frames.load(Ordering::Acquire),
-    );
+    let pace = render.pace();
+    let (drawn, frames) = (render.saved(&pace), pace.frames);
     let kept = if drawn > 0 {
         format!(" The {drawn} of {frames} frames it has drawn are kept.")
     } else {
@@ -1108,6 +1172,9 @@ async fn wait_for_room(app: &Arc<App>, render: &Arc<Running>, why: String) -> Re
 
 fn retry_draw(error: &str) -> bool {
     !code_failure(error)
+        && !error.contains("Google refused the map's key")
+        && !error.contains("Google's map quota")
+        && !error.contains("map's tiles were refused")
         && !crate::export_bar::out_of_space(error)
         && !error.contains(NO_SPACE)
         && !error.contains("drawing limit")
@@ -1139,14 +1206,7 @@ async fn draw_turn(
         let render = Arc::clone(render);
         let ticket = Arc::clone(ticket);
         tokio::task::spawn_blocking(move || {
-            if app
-                .effects
-                .code_now(&app.store, &render.project, &render.name, true)
-                .as_deref()
-                != Some(render.key.as_str())
-            {
-                return Err(Ended::Outdated);
-            }
+            current(&app, &render)?;
             Ok(draw(&app, &render, &ticket, software))
         })
         .await
@@ -1565,14 +1625,6 @@ const CARD_WAIT: Duration = Duration::from_secs(10 * 60);
 const NO_WEBKIT: &str = "WebKit didn't start";
 /// There's no browser, or no place on the card, for a spare page now.
 const NO_PLACE: &str = "no place for another page now";
-/// How long a map's frame may take while its tiles keep coming (`map.js?`'s `patience`), and its seek a little more. A
-/// slow line brings a wide view's tiles in over a minute; none coming for 30 s still ends it.
-const MAP_FRAME: Duration = Duration::from_secs(170);
-const MAP_WAITS: browser::Waits = browser::Waits {
-    seek: Duration::from_secs(180),
-    ..WAITS
-};
-
 /// Draws the render's page in WebKit (`webkit`) or Chrome and makes its video at `out`.
 #[allow(
     clippy::too_many_arguments,
@@ -1620,14 +1672,10 @@ fn in_browser(
         return Err(NO_WEBKIT.to_owned());
     }
     *render.engine.lock() = page.engine();
-    let map = folder(&app.store, &render.project, &render.name).is_ok_and(|dir| look::is_map(&dir));
-    let (waits, patience) = if map {
-        (MAP_WAITS, format!("&patience={}", MAP_FRAME.as_millis()))
-    } else {
-        (WAITS, String::new())
-    };
-    // WebGL's pictures have no names, and one asked for again was wrong: all of it is drawn.
     let dir = folder(&app.store, &render.project, &render.name)?;
+    let map = look::is_map(&dir);
+    let (waits, patience) = look::page_waits(map);
+    // WebGL's pictures have no names, and one asked for again was wrong: all of it is drawn.
     let base = (!map && !render.replacing() && chunks::needs_no_card(&dir))
         .then(|| prints::base(&app.effects, &app.store, &render.project, &dir, frame));
     let named = if map {
@@ -2165,19 +2213,16 @@ pub fn render_line(app: &App, project: &str, name: &str) -> Option<String> {
 pub fn under_way(app: &App) -> Vec<Value> {
     app.effects
         .renders
-        .running
-        .lock()
-        .values()
-        .map(|running| {
-            let pace = running.pace();
+        .all()
+        .into_iter()
+        .filter(|r| !r.cancelled())
+        .map(|r| {
+            let pace = r.pace();
+            let saved = r.saved(&pace);
             json!({
-                "project": running.project,
-                "effect": running.name,
-                "engine": *running.engine.lock(),
-                "drawn": running.drawn.load(Ordering::Acquire),
-                "frames": running.frames.load(Ordering::Acquire),
-                "holding": *running.holding.lock(),
-                "eta_s": pace.left_s,
+                "project": r.project, "effect": r.name, "engine": *r.engine.lock(),
+                "drawn": saved, "frames": pace.frames, "holding": r.held(), "eta_s": pace.left_s,
+                "run_id": r.run_id, "version": r.key, "reason": r.reason,
             })
         })
         .collect()
@@ -2240,6 +2285,29 @@ mod tests {
         assert_eq!(renders.projects_for_cleanup(), Some(vec!["p1".into()]));
         let _update = renders.running.lock();
         assert!(renders.projects_for_cleanup().is_none());
+    }
+
+    #[test]
+    fn status_counts_verified_frames_once_and_separates_runs_and_restarts() {
+        let make = || Running::new("p", "cutin", "v1", RenderUpload::New, "first render");
+        let running = make();
+        running.frames.store(14049, Ordering::Release);
+        running.pieces.lock().insert("chunk".into(), 3000);
+        running.drawn.store(3300, Ordering::Release);
+        let first = running.progress(1);
+        assert_eq!(first["done"], 3000);
+        assert_eq!(first["in_progress"], 300);
+        running.drawn.store(3000, Ordering::Release);
+        let yielded = running.progress(2);
+        assert_eq!(yielded["done"], first["done"]);
+        assert_eq!(yielded["run_id"], first["run_id"]);
+        assert_ne!(make().progress(2)["run_id"], first["run_id"]);
+        running.start_over(3000, "encoder changed");
+        let after = running.progress(3);
+        assert_eq!(after["done"], 0);
+        assert!(after.get("in_progress").is_none());
+        assert_eq!(after["started_over"]["why"], "encoder changed");
+        assert_eq!(after["version"], "v1");
     }
 
     #[test]

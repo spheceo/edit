@@ -29,6 +29,7 @@ pub const PROFILE: &str = "edit-effect-";
 /// An effect's page loaded in a kept page, ready, and what it said while it loaded.
 #[derive(Clone, Debug, Default)]
 pub struct Warm {
+    map: bool,
     /// The version of the page it is (its code's, its address's): another is loaded afresh.
     pub version: String,
     pub duration: f64,
@@ -312,7 +313,18 @@ pub fn in_page<T>(
             Err(error) => {
                 warm = None;
                 let gone = page.as_ref().is_none_or(Page::closed);
-                if !gone || attempt >= 1 {
+                if retry_tiles(&error) {
+                    if attempt >= 1 {
+                        break Err(format!(
+                            "The map still could not load after a retry. {error}"
+                        ));
+                    }
+                    crate::diag::warn(
+                        "maps",
+                        &format!("{owner}: {error}. Retrying on a fresh page."),
+                    );
+                    drop(page.take());
+                } else if !gone || attempt >= 1 {
                     break Err(error);
                 }
                 attempt += 1;
@@ -403,6 +415,36 @@ fn missed_since<'a>(
     move || app.effects.served.misses_since(project, name, since)
 }
 
+pub(super) fn page_waits(map: bool) -> (browser::Waits, &'static str) {
+    // The relay can hold requests for 100s during a quota backoff. A moving
+    // map gets the same time to finish in a look, an on-demand frame and an
+    // export. The page still stops on 30s with no tiles and no known hold.
+    if map {
+        (
+            browser::Waits {
+                seek: Duration::from_secs(180),
+                ..WAITS
+            },
+            "&patience=170000",
+        )
+    } else {
+        (WAITS, "")
+    }
+}
+
+pub(super) fn retry_tiles(error: &str) -> bool {
+    [
+        "asked for and unanswered",
+        "map's tiles didn't finish",
+        "tiles stopped coming",
+        "tiles didn't come",
+        "map's tiles failed",
+        "Google ended the map's session",
+    ]
+    .iter()
+    .any(|reason| error.contains(reason))
+}
+
 /// Loads effect `name`'s page in `page` (a render's address, `?<purpose>=<token>`), nothing behind it.
 fn load_page(
     app: &Arc<App>,
@@ -411,10 +453,12 @@ fn load_page(
     name: &str,
     purpose: &str,
     version: &str,
+    map: bool,
 ) -> Result<Warm, String> {
     let token = token();
+    let (waits, patience) = page_waits(map);
     let url = format!(
-        "http://{}{}{ENTRY}?{purpose}={token}",
+        "http://{}{}{ENTRY}?{purpose}={token}{patience}",
         page_host(app),
         app.effects.address_of(project, name)
     );
@@ -428,11 +472,12 @@ fn load_page(
             name,
             missed: &missed,
         },
-        WAITS,
+        waits,
     )?;
     browser::see_through(page)?;
     let said = browser::said(page)?;
     Ok(Warm {
+        map,
         version: version.to_owned(),
         duration: loaded.duration,
         typing: loaded.typing,
@@ -513,7 +558,7 @@ pub fn look(
                 }
                 None => {
                     let began = Instant::now();
-                    let warm = load_page(app, page, project, name, "look", &version)?;
+                    let warm = load_page(app, page, project, name, "look", &version, is_map(&dir))?;
                     ready = Some((u64::try_from(began.elapsed().as_millis()).unwrap_or(0), 0.0));
                     warm
                 }
@@ -546,7 +591,7 @@ pub fn look(
                     )?;
                         0.0
                     };
-                    browser::seek(page, time, WAITS)?;
+                    browser::seek(page, time, page_waits(warm.map).0)?;
                     let scale = if side > 0 {
                         (f64::from(side) / f64::from(frame.width.max(frame.height))).min(1.0)
                     } else {
@@ -681,10 +726,11 @@ pub fn draw_frames(
             webkit,
             super::render::needs_card(&dir),
             |page, _, held| {
+                files.clear();
                 let warm = match held.filter(|held| held.version == version) {
                     Some(warm) => warm,
                     None => {
-                        let warm = load_page(app, page, project, name, "render", &version)?;
+                        let warm = load_page(app, page, project, name, "render", &version, map)?;
                         if let Some(rejected) = warm
                             .errors
                             .iter()
@@ -700,7 +746,7 @@ pub fn draw_frames(
                 };
                 for &index in &wanted {
                     let time = index as f64 / frame.fps;
-                    browser::seek(page, time, WAITS)?;
+                    browser::seek(page, time, page_waits(warm.map).0)?;
                     let png = page
                         .shot(frame.width, frame.height, 1.0, Duration::from_secs(60))
                         .map_err(|_| format!("it drew nothing at {time:.2} s"))?;
@@ -981,6 +1027,23 @@ mod tests {
             ["drawing", "cpu", "recent"]
         );
         assert!(kept.iter().any(|slot| slot.owner == "drawing" && slot.busy));
+    }
+
+    #[test]
+    fn preview_and_export_wait_for_the_same_tiles_and_retry_transient_failures_only() {
+        let (map, patience) = page_waits(true);
+        assert!(map.seek.as_secs() > 170 && patience == "&patience=170000");
+        assert_eq!(page_waits(false).0.seek, WAITS.seek);
+        assert!(retry_tiles("its page threw: the map's tiles didn't finish loading in 45 s, 48 asked for and unanswered"));
+        assert!(retry_tiles("the map's tiles stopped coming"));
+        assert!(retry_tiles("Google ended the map's session"));
+        for error in [
+            "Google refused the map's key",
+            "Google's map quota is used up for now",
+            "TypeError",
+        ] {
+            assert!(!retry_tiles(error));
+        }
     }
 
     #[test]

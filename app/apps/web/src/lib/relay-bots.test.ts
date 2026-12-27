@@ -422,8 +422,13 @@ describe("its tools", () => {
   });
 
   it("give what a render has done, how fast and what's left", async () => {
-    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ progress: [{ what: "render", name: "map", done: 300, total: 900, unit: "frames", percent: 33, per_second: 10, eta_seconds: 60, at: clock }] });
-    expect((await use("get_status", { work: `edit:${PROJECT}` })).progress).toEqual([{ what: "render", name: "map", done: 300, total: 900, unit: "frames", percent: 33, per_second: 10, eta_seconds: 60, at: new Date(clock).toISOString() }]);
+    const saved = { what: "render", name: "map", done: 300, total: 900, unit: "frames", percent: 33, per_second: 10, eta_seconds: 60,
+      run_id: "run-1", version: "v1", in_progress: 12, started_over: { times: 1, why: "encoder changed" } };
+    const line = "rendering the map effect · 300 of 900 frames";
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({ renders: line, progress: [{ ...saved, at: clock }] });
+    expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({
+      state: "working", doing: [line], progress: [{ ...saved, at: new Date(clock).toISOString() }],
+    });
   });
 
   it("see and free a computer's disk space, and only when asked", async () => {

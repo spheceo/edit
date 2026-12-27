@@ -368,24 +368,24 @@ fn rendered_there(held_here: bool, effect_key: Option<&str>) -> bool {
 }
 
 /// What its effects' renders are doing, in a line: one rendering, and those not rendered that nothing renders.
-fn renders_of(app: &App, id: &str) -> Value {
-    let running: Vec<Value> = crate::effects::render::under_way(app)
-        .into_iter()
-        .filter(|one| text(one, "project") == Some(id))
+fn renders_of(app: &App, id: &str, progress: &[Value]) -> Value {
+    let running: Vec<_> = progress
+        .iter()
+        .filter(|row| row["what"] == "render")
         .collect();
     let rendering = running.first().map(|now| {
-        let name = text(now, "effect").unwrap_or("");
+        let name = text(now, "name").unwrap_or("");
         let (drawn, frames) = (
-            now.get("drawn").and_then(Value::as_u64).unwrap_or(0),
-            now.get("frames").and_then(Value::as_u64).unwrap_or(0),
+            now.get("done").and_then(Value::as_u64).unwrap_or(0),
+            now.get("total").and_then(Value::as_u64).unwrap_or(0),
         );
         let more = if running.len() > 1 {
             format!(" (then {} more)", running.len() - 1)
         } else {
             String::new()
         };
-        let holding = match text(now, "holding") {
-            Some(why) if !why.is_empty() => format!(" ({why})"),
+        let holding = match text(now, "state") {
+            Some(why) if why != "drawing" => format!(" ({why})"),
             _ => String::new(),
         };
         if frames > 0 {
@@ -444,47 +444,15 @@ fn renders_of(app: &App, id: &str) -> Value {
 /// computer's own pace on this work so far, absent until it has one.
 fn progress_of(app: &App, id: &str) -> Vec<Value> {
     let now = now_ms();
-    let round = |value: f64| (value * 10.0).round() / 10.0;
     let mut renders: Vec<_> = app
         .effects
         .renders
         .all()
         .into_iter()
-        .filter(|one| one.project == id)
+        .filter(|r| r.project == id && !r.cancelled())
         .collect();
-    renders.sort_by_key(|one| (!one.at_work(), one.name.clone()));
-    let mut out: Vec<Value> = renders
-        .iter()
-        .map(|one| {
-            let pace = one.pace();
-            let mut row = json!({
-                "what": "render",
-                "name": one.name,
-                "state": if one.at_work() { one.held() } else { "waiting its turn" },
-                "done": pace.drawn,
-                "total": pace.frames,
-                "unit": "frames",
-                "percent": if pace.frames > 0 { round(pace.drawn as f64 * 100.0 / pace.frames as f64) } else { 0.0 },
-                "at": now,
-            });
-            if let Some(row) = row.as_object_mut() {
-                if row["state"] == "" {
-                    row.insert("state".into(), json!("drawing"));
-                }
-                if let Some(fps) = pace.fps {
-                    row.insert("per_second".into(), json!(round(fps)));
-                }
-                if let Some(left) = pace.left_s {
-                    row.insert("eta_seconds".into(), json!(left));
-                }
-                let (times, why) = one.started_over();
-                if times > 0 {
-                    row.insert("started_over".into(), json!({ "times": times, "why": why }));
-                }
-            }
-            row
-        })
-        .collect();
+    renders.sort_by_key(|r| (!r.at_work(), r.name.clone(), r.key.clone()));
+    let mut out: Vec<Value> = renders.iter().map(|r| r.progress(now)).collect();
     if let Some(export) = app
         .exports
         .now(id)
@@ -493,7 +461,7 @@ fn progress_of(app: &App, id: &str) -> Vec<Value> {
         out.push(json!({
             "what": "export",
             "state": export.waiting.clone().or(export.phase.clone()).unwrap_or_else(|| export.state.to_owned()),
-            "percent": round(export.progress * 100.0),
+            "percent": round_tenth(export.progress * 100.0),
             "eta_seconds": export.eta_s,
             "at": export.updated_ms,
         }));
@@ -502,7 +470,7 @@ fn progress_of(app: &App, id: &str) -> Vec<Value> {
         out.push(json!({
             "what": "clean",
             "state": label,
-            "percent": share.map(|share| round(share * 100.0)),
+            "percent": share.map(|share| round_tenth(share * 100.0)),
             "eta_seconds": left,
             "at": now,
         }));
@@ -594,6 +562,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
         });
         json!({ "at": at, "why": why })
     });
+    let progress = progress_of(app, id);
     Some(json!({
         "id": id,
         "short": short_id(id),
@@ -610,8 +579,8 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
             "asks": app.agent.asks(id).map(|(asks, _)| asks),
         },
         "lock": lock_of(id, holders),
-        "renders": renders_of(app, id),
-        "progress": progress_of(app, id),
+        "renders": renders_of(app, id, &progress),
+        "progress": progress,
         "library": [],
         "export": exporting,
         "share": share,
@@ -685,7 +654,12 @@ pub async fn in_flight_all(app: &Arc<App>) -> ApiResult<Vec<Value>> {
         for (id, _, _) in crate::agent::first_prompt::waiting_all(&worker) {
             add(&id);
         }
-        for id in worker.exports.running() {
+        for id in worker
+            .exports
+            .running()
+            .into_iter()
+            .chain(worker.effects.renders.busy_projects())
+        {
             add(&id);
         }
         let summaries = worker.store.visible();

@@ -421,6 +421,59 @@ async fn map_tiles_are_forwarded_to_the_relay() {
 const FAST_SCENE: &str = r#"{"width": 2, "height": 2, "fps": 1, "duration": 1, "background": [0.0, 0.0, 1.0, 1.0],
   "layers": [{"kind": "solid", "color": [1.0, 0.0, 0.0, 1.0], "from": 0.5}]}"#;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_preview_draws_live_unless_the_finished_render_was_requested() {
+    if !gpu() || common::ffmpeg().is_none() {
+        return;
+    }
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = project(&client, "Preview", 320, 180, false).await;
+    let dir = folder(&client, &id, "title-card");
+    std::fs::write(dir.join("scene.json"), FAST_SCENE).unwrap();
+    placed(&client, &id, "title-card", 30).await;
+    let app = &client.app;
+    let preview = |args| {
+        edit_server::mcp::call(
+            app,
+            "render_frame",
+            args,
+            Some(id.clone()),
+            edit_server::mcp::Caller::in_app(),
+        )
+    };
+    let has_picture = |answer: &[Content]| {
+        answer
+            .iter()
+            .any(|part| matches!(part, Content::Image { data, .. } if !data.is_empty()))
+    };
+    // A viewer waiting on footage holds back the background render, never a live look.
+    app.blocks
+        .set_timing(|t| t.viewer_rest = Duration::from_secs(60));
+    client.app.blocks.note_viewer_miss();
+    let live = preview(json!({"frame": 5})).await.unwrap();
+    assert!(
+        words(&live).contains("LIVE: title-card"),
+        "{}",
+        words(&live)
+    );
+    assert!(has_picture(&live));
+    let need = app.effects.needed(&app.store, &id).pop().unwrap();
+    assert!(app
+        .effects
+        .renders
+        .running(&id, &need.name, &need.current.unwrap().key)
+        .is_none());
+
+    app.blocks.set_timing(|t| t.viewer_rest = Duration::ZERO);
+    let rendered = preview(json!({"frame": 20, "wait_for_effects": true}))
+        .await
+        .unwrap();
+    assert!(!words(&rendered).contains("LIVE:"), "{}", words(&rendered));
+    assert!(media_of(&client, &id, "title-card").effect_key.is_some());
+    assert!(has_picture(&rendered));
+}
+
 /// An effect of text and solids is drawn by Edit's compositor: live in `/frame/{n}` before its render, then rendered
 /// and placed by the render route, its frames then the render's. The routes' refusals and the effect tools with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

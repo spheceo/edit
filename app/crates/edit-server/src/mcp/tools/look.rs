@@ -2,7 +2,8 @@
 //! (`contact_sheet`), and a media file's frames (`look_at_media`: evenly spaced, the moments asked, every frame of a
 //! stretch, or each at full size). Each picture is drawn by the engine in this process, ahead of the UI's renders, its
 //! coded effects drawn live from their code where their renders aren't of it yet (effects/live.rs), and sent as a JPEG
-//! for the model (`encode_for_agent`).
+//! for the model (`encode_for_agent`). A single frame uses the same live path as a sheet. Only an explicit
+//! `wait_for_effects` starts and waits for the whole render before drawing.
 //!
 //! Language and channel marks are applied to a private copy, as in export.
 
@@ -171,14 +172,8 @@ async fn wait_effects(call: &ToolCall, project: &Project, frames: &[i64]) -> Res
         .collect();
     let app = call.app.clone();
     let id = call.project.clone();
-    const EFFECT_WAIT: Duration = Duration::from_secs(20);
     const REQUESTED_EFFECT_WAIT: Duration = Duration::from_secs(600);
-    let deadline = Instant::now()
-        + if call.flag("wait_for_effects") == Some(true) {
-            REQUESTED_EFFECT_WAIT
-        } else {
-            EFFECT_WAIT
-        };
+    let deadline = Instant::now() + REQUESTED_EFFECT_WAIT;
     let Ok(pending) = tokio::time::timeout_at(
         deadline,
         blocking(move || Ok(app.effects.needed(&app.store, &id))),
@@ -213,14 +208,13 @@ async fn wait_effects(call: &ToolCall, project: &Project, frames: &[i64]) -> Res
 }
 
 pub async fn render_frame(call: ToolCall) -> Answer {
-    let found = live(&call.app, &call.project)?;
+    let mut found = live(&call.app, &call.project)?;
     let fps = found.project.fps();
     let frame = call
         .int("frame")
         .or_else(|| call.number("time").map(|time| floor(time * fps)))
         .unwrap_or(0);
-    let mut found = found;
-    if found.project.media.iter().any(|m| m.effect.is_some()) {
+    if call.flag("wait_for_effects") == Some(true) {
         wait_effects(&call, &found.project, &[frame]).await?;
         found = live(&call.app, &call.project)?;
     }

@@ -3833,6 +3833,18 @@ async fn footage_is_pulled_here_held_and_let_go() {
         assert!(evicted.get(field).is_some(), "{evicted}");
     }
 
+    // The same for a bot, which names the one edit to free up (#267).
+    let freed = client
+        .post("/api/bots/space", json!({ "project": id }))
+        .await;
+    assert_eq!(freed.status, StatusCode::OK, "{}", freed.text());
+    let freed = freed.json();
+    assert!(freed["freed"].is_u64() && freed["free"].is_u64(), "{freed}");
+    let unknown = client
+        .post("/api/bots/space", json!({ "project": "p1-404" }))
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text());
+
     let nowhere = client
         .post("/api/projects/p1-404/footage/pull", json!({}))
         .await;
@@ -5073,6 +5085,113 @@ async fn script_import_resumes_after_disk_pressure_without_repeating_finished_wo
     }
     assert!(saw_encode);
     app.jobs.stop();
+}
+
+/// A clean whose copy the disk has no room for waits, what's asked meanwhile behind it, and both end by themselves once
+/// there is room (#276).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_clean_out_of_room_waits_and_goes_on_by_itself() {
+    use edit_server::{clean, jobs::State as JobState};
+    use std::sync::atomic::Ordering;
+    let _turn = SERIAL.lock().await;
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let (base, _world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let id = client.new_project("Out of room").await;
+    app.cloud_projects.adopt(&id);
+    let input = video(home.path(), "source.mp4", 3, 13);
+    let (worker, project) = (Arc::clone(&app), id.clone());
+    let added = tokio::task::spawn_blocking(move || {
+        let paths = [input.to_string_lossy().into_owned()];
+        edit_server::import::import_paths(&worker, &project, &paths, true, "script")
+            .unwrap()
+            .added
+    })
+    .await
+    .unwrap();
+    let key = format!("clean:{id}");
+    let row = || app.jobs.get(&key).unwrap();
+    let ask = |bbox: Value| {
+        json!({
+            "media": added[0], "only": ["boxes"], "method": "smooth", "encoder": "sw-x264",
+            "add": [{ "bbox": bbox }],
+        })
+    };
+    let route = format!("/api/projects/{id}/clean/start");
+    // The clean itself fits; the cleaned copy's import finds no room.
+    app.cloud_media.keep_free.store(u64::MAX, Ordering::Relaxed);
+    let first = client
+        .post(&route, ask(json!([0.05, 0.55, 0.3, 0.72])))
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    until("the clean waits for room", || {
+        row().state != JobState::Running
+    })
+    .await;
+    let waiting = row();
+    assert_eq!(waiting.state, JobState::Waiting, "{waiting:?}");
+    assert!(waiting.retry_at.is_some(), "{waiting:?}");
+    let step = waiting.step.unwrap();
+    assert!(
+        step.contains("not enough disk space") && step.contains("goes on by itself"),
+        "{step}"
+    );
+    let second = client
+        .post(&route, ask(json!([0.6, 0.1, 0.9, 0.3])))
+        .await
+        .json();
+    assert_eq!(second["queued"], true, "{second}");
+    assert_eq!(row().state, JobState::Waiting);
+
+    // Tried again with the disk still full, it waits again, and so does the one behind it.
+    app.jobs.resume(clean::resumers(&app)).await;
+    assert!(app.jobs.wake_now(&key, "tried anyway in the test"));
+    app.jobs.wake(None).await;
+    until("the clean waits for room again", || {
+        let row = row();
+        assert_ne!(row.state, JobState::Failed, "{row:?}");
+        row.asleep() && row.retry_at > waiting.retry_at && app.cleans.running(&key) == 0
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let again = row();
+    assert!(again.asleep(), "{again:?}");
+    assert_eq!(again.args["ticket"], first.json()["ticket"], "{again:?}");
+    assert_eq!(
+        again.args["queue"].as_array().unwrap().len(),
+        1,
+        "{again:?}"
+    );
+
+    app.cloud_media.keep_free.store(0, Ordering::Relaxed);
+    assert!(app.jobs.wake_now(&key, "space freed in the test"));
+    app.jobs.wake(None).await;
+    until("both cleans end", || {
+        let row = row();
+        assert_ne!(row.state, JobState::Failed, "{row:?}");
+        row.state == JobState::Done && row.args["ticket"] == second["ticket"]
+    })
+    .await;
+    let ended = row();
+    assert_eq!(
+        ended.args["ended"][0]["ticket"],
+        first.json()["ticket"],
+        "{ended:?}"
+    );
+    let edit = project_of(&client, &id).unwrap();
+    let played = edit
+        .media
+        .iter()
+        .find(|one| one.cleaned_from.as_deref() == Some(added[0].as_str()))
+        .unwrap();
+    assert!(edit
+        .clips
+        .iter()
+        .any(|clip| clip.media_id() == Some(played.id.as_str())));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

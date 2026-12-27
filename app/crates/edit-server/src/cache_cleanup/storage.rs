@@ -127,6 +127,14 @@ pub(crate) fn room_to_go_on(app: &App, bytes: u64) -> bool {
     false
 }
 
+/// The bytes a waiting job asks `room_to_go_on` for, to go on once `short` more than now is free.
+pub(crate) fn with_room_for(app: &App, short: u64) -> u64 {
+    super::free_bytes(&app.store.cache_dir())
+        .saturating_add(short)
+        .saturating_sub(crate::cloud_media::claimed_bytes(app))
+        .saturating_sub(work_floor(crate::memory::total_memory()))
+}
+
 /// If the write fits, cleaning towards 15 GB can continue in the background.
 /// If it does not, wait for a pass and recheck both claims and free space.
 pub(crate) fn admit(

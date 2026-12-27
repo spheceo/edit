@@ -143,7 +143,7 @@ async fn ask(app: &Arc<App>, guest: &Guest, what: &str) -> Result<(), Refused> {
         .token_when_ready()
         .await
         .ok_or(Refused::Unknown)?;
-    let machine = tokio::task::spawn_blocking(crate::accounts::machine_id)
+    let machine = crate::spawn_blocking(crate::accounts::machine_id)
         .await
         .unwrap_or_default();
     let question = json!({
@@ -315,7 +315,7 @@ fn write_later(app: &App, all: &[Later]) {
     }
     let text = serde_json::to_vec(all).unwrap_or_default();
     if let Err(error) = crate::files::write_atomic(&file, &text) {
-        diag::warn("support", &format!("what an admin asked for: {error}"));
+        diag::warn!("support", "what an admin asked for: {error}");
     }
 }
 
@@ -380,10 +380,7 @@ async fn stop_agent(app: &Arc<App>, agent: &str) {
         }
         Some(("scripts", id)) => {
             if let Err(error) = crate::script::recovery::stop(app, id) {
-                diag::warn(
-                    "support",
-                    &format!("stopping what an admin started: {error}"),
-                );
+                diag::warn!("support", "stopping what an admin started: {error}");
             }
         }
         Some(("ideas", id)) => {

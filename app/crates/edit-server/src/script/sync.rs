@@ -1003,10 +1003,7 @@ impl Narration {
             if let Err(error) =
                 crate::voiceover::revoice_for(app, &p.id, at + 1, Some(text), true, Some(&p)).await
             {
-                crate::diag::warn(
-                    "script",
-                    &format!("{}: updating cut-in {}: {error}", p.id, at + 1),
-                );
+                crate::diag::warn!("script", "{}: updating cut-in {}: {error}", p.id, at + 1);
             }
         }
         if !self.added.is_empty() {
@@ -1017,10 +1014,7 @@ impl Narration {
                 crate::voiceover::generate_for(app, &self.project, true, Some((&p, &self.added)))
                     .await
             {
-                crate::diag::warn(
-                    "script",
-                    &format!("{}: voicing added cut-ins: {error}", self.project),
-                );
+                crate::diag::warn!("script", "{}: voicing added cut-ins: {error}", self.project);
             }
         }
     }
@@ -1031,7 +1025,7 @@ pub(super) fn start(app: &Arc<App>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(30)).await;
         let Some(app) = weak.upgrade() else { return };
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             for project in app.store.visible() {
                 if let Some(id) = project
                     .script_source

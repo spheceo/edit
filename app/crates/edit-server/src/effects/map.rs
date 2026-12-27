@@ -155,14 +155,13 @@ async fn cesium_file(cache: &Path, path: &str) -> Result<Option<PathBuf>, String
             }
             let bytes = got.bytes().await.map_err(|error| error.to_string())?;
             let local = local.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 if let Some(parent) = local.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 crate::files::write_atomic(&local, &bytes)
             })
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
             .map_err(|error| error.to_string())
         }
         .await;
@@ -202,7 +201,7 @@ pub async fn serve(
             let local = match cesium_file(&app.store.cache_dir(), &path).await {
                 Ok(local) => local,
                 Err(error) => {
-                    crate::diag::warn("effects", &format!("map library {path}: {error}"));
+                    crate::diag::warn!("effects", "map library {path}: {error}");
                     return Some(answer(
                         StatusCode::BAD_GATEWAY,
                         json!({ "error": format!("couldn't fetch the map library ({error})") }),

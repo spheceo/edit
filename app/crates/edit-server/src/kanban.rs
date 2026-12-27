@@ -106,7 +106,7 @@ pub async fn answer(
     .await
     .map_err(|(status, value)| {
         let why = trello::refusal(status, &value);
-        crate::diag::warn("kanban", &format!("{name} was refused ({status})"));
+        crate::diag::warn!("kanban", "{name} was refused ({status})");
         why
     })?;
     Ok(vec![Content::Text(said.to_string())])

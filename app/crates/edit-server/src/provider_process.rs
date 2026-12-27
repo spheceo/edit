@@ -69,10 +69,7 @@ impl Binary {
             return Some(path.clone());
         }
         let given = selected.given.clone();
-        let path = tokio::task::spawn_blocking(move || lookup(given.as_deref()))
-            .await
-            .ok()
-            .flatten()?;
+        let path = crate::blocking_option(move || lookup(given.as_deref())).await?;
         *cache = Some((Instant::now(), path.clone()));
         Some(path)
     }

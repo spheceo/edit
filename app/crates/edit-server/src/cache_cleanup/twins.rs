@@ -165,10 +165,7 @@ fn pass(ledger: &Ledger, cache: &Path, now: u64, go_on: &dyn Fn() -> bool) -> Op
                     .map_err(|error| error.to_string())
             });
         if let Err(error) = kept {
-            crate::diag::warn(
-                "cache",
-                &format!("keeping which files are the same: {error}"),
-            );
+            crate::diag::warn!("cache", "keeping which files are the same: {error}");
         }
         ledger.set_twins(rooms(&ledger.all(), &known));
     }

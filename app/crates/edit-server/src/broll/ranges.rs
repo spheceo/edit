@@ -143,12 +143,10 @@ async fn from_youtube(app: &App, id: &str, args: &[&str]) -> Result<(), String> 
             let at = left.max(Duration::from_secs(10 * 60));
             return Err(later(crate::files::now_ms() + at.as_millis() as u64));
         };
-        crate::diag::warn(
+        crate::diag::warn!(
             "youtube",
-            &format!(
-                "{id}: a B-roll range was refused; asking again in {} s",
-                wait.as_secs()
-            ),
+            "{id}: a B-roll range was refused; asking again in {} s",
+            wait.as_secs()
         );
         tokio::time::sleep(wait).await;
     }

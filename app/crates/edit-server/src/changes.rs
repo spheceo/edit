@@ -284,7 +284,7 @@ impl Changes {
             }
         });
         if let Err(error) = written {
-            crate::diag::warn("changes", &format!("{id}: keeping a change: {error}"));
+            crate::diag::warn!("changes", "{id}: keeping a change: {error}");
         }
     }
 }

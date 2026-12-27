@@ -108,9 +108,9 @@ pub async fn pull(app: &Arc<App>, project: &str, loaded: bool) -> Result<(), Str
         pull_chat(app, project, loaded)
     );
     if let Err(error) = draft {
-        crate::diag::warn(
+        crate::diag::warn!(
             "teaching",
-            &format!("{project}: reading the teaching draft from the cloud: {error}"),
+            "{project}: reading the teaching draft from the cloud: {error}"
         );
     }
     chat
@@ -129,7 +129,7 @@ async fn pull_chat(app: &Arc<App>, project: &str, loaded: bool) -> Result<(), St
         Ok(()) => {
             let (temp, dest) = (temp.clone(), dest.clone());
             let (app, project) = (Arc::clone(app), project.to_owned());
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 let cloud = std::fs::read_to_string(&temp).unwrap_or_default();
                 let local = std::fs::read_to_string(&dest).unwrap_or_default();
                 // A chat may have loaded while the cloud download was in flight.
@@ -150,8 +150,7 @@ async fn pull_chat(app: &Arc<App>, project: &str, loaded: bool) -> Result<(), St
                 }
                 Ok(())
             })
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
         }
     };
     let _ = std::fs::remove_file(&temp);

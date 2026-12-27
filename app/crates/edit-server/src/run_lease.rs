@@ -99,7 +99,7 @@ impl Running {
                 ..Ending::stopped()
             }
         } else {
-            diag::warn(area, &format!("{id}: turn failed: {error}"));
+            diag::warn!(area, "{id}: turn failed: {error}");
             Ending::failed(&error, &error)
         }
     }
@@ -231,10 +231,7 @@ impl Runs {
             && ending.state == "stopped"
         {
             self.forget(id, running);
-            diag::info(
-                self.area,
-                &format!("{id}: Edit is stopping. The turn will resume."),
-            );
+            diag::info!(self.area, "{id}: Edit is stopping. The turn will resume.");
             return false;
         }
         let key = self.key(id);
@@ -288,7 +285,7 @@ impl Runs {
         }
         if job.args.get("ending").is_none() {
             let carried = carry_on.await.unwrap_or_else(|error| {
-                diag::warn(self.area, &format!("{id}: resuming after restart: {error}"));
+                diag::warn!(self.area, "{id}: resuming after restart: {error}");
                 false
             });
             if carried || !current() {
@@ -429,7 +426,7 @@ pub fn renewing(
             app.jobs.touch(&key);
             drop(app);
             if let Err(error) = renew().await {
-                diag::warn(area, &format!("{key}: renewing its lease: {error}"));
+                diag::warn!(area, "{key}: renewing its lease: {error}");
             }
         }
     }))
@@ -486,9 +483,9 @@ pub fn land(
         match outcome {
             Ok(landed) => {
                 if !landed {
-                    diag::info(
+                    diag::info!(
                         area,
-                        &format!("{key}: how it ended had nowhere to go (deleted, or a newer run); dropped"),
+                        "{key}: how it ended had nowhere to go (deleted, or a newer run); dropped"
                     );
                 }
                 app.jobs.end(&key);
@@ -503,15 +500,12 @@ pub fn land(
                         Some(&format!("how it ended never reached the cloud: {message}")),
                         None,
                     );
-                    diag::warn(
-                        area,
-                        &format!("{key}: how it ended never reached the cloud after {attempt} tries: {message}"),
-                    );
+                    diag::warn!(area, "{key}: how it ended never reached the cloud after {attempt} tries: {message}");
                     return false;
                 }
-                diag::warn(
+                diag::warn!(
                     area,
-                    &format!("{key}: saving how it ended (try {attempt}): {message}; trying again"),
+                    "{key}: saving how it ended (try {attempt}): {message}; trying again"
                 );
                 let token = TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 LANDING.lock().insert(landing.clone(), token);

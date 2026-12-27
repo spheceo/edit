@@ -172,7 +172,7 @@ pub(crate) async fn record(app: &App, label: &str, elapsed: u64, run: &claude::R
     } else {
         label.to_owned()
     };
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         if limit {
             plan::limit_hit(&home, now);
         }
@@ -193,14 +193,13 @@ async fn ask_patiently(app: &App, question: &Question, waits: [u64; 2]) -> Resul
             .ok_or(claude::NOT_INSTALLED)?;
         let cache = app.store.cache_dir();
         let q = question.clone();
-        let (folder, prompt) = tokio::task::spawn_blocking(move || {
+        let (folder, prompt) = crate::blocking(move || {
             let folder = crate::effects::Scratch::new(&cache, "claude-")
                 .map_err(|e| format!("a folder for Claude's question: {e}"))?;
             let prompt = prompt_with_images(&q, folder.path())?;
             Ok::<_, String>((folder, prompt))
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         let mut options = claude::base(&binary, folder.path());
         options.persist_session = false;
         options.system_prompt = Some(if question.system.is_empty() {
@@ -251,13 +250,11 @@ async fn ask_patiently(app: &App, question: &Question, waits: [u64; 2]) -> Resul
                 .filter(|_| crate::team_turn::explain(&error).again)
             {
                 attempts += 1;
-                diag::warn(
+                diag::warn!(
                     "claude",
-                    &format!(
-                        "{}: retrying after a temporary failure in {} s",
-                        question.label,
-                        ms / 1000
-                    ),
+                    "{}: retrying after a temporary failure in {} s",
+                    question.label,
+                    ms / 1000
                 );
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 continue;

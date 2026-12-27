@@ -11,7 +11,6 @@
 use crate::fields::Fields as _;
 use std::sync::Arc;
 
-
 use crate::local::read_first_prompts as read;
 use crate::{diag, App};
 
@@ -38,10 +37,7 @@ fn forget(app: &App, project: &str) {
     app.scheduler.memory_wait(project, false);
     app.agent.state.lock().first_held.remove(project);
     if let Err(error) = crate::local::forget_first_prompt(app.store.home(), project) {
-        diag::warn(
-            "agent",
-            &format!("forgetting {project}'s first message: {error}"),
-        );
+        diag::warn!("agent", "forgetting {project}'s first message: {error}");
     }
 }
 
@@ -99,7 +95,7 @@ pub async fn send_ready(app: &Arc<App>) {
     }
     let _sending = Sending(Arc::clone(app));
     let home = app.store.home().to_path_buf();
-    let waiting = tokio::task::spawn_blocking(move || read(&home))
+    let waiting = crate::spawn_blocking(move || read(&home))
         .await
         .unwrap_or_default();
     let mut order: Vec<(String, String, u64)> = waiting
@@ -114,7 +110,7 @@ pub async fn send_ready(app: &Arc<App>) {
         let Some(live) = app.store.get(&project) else {
             // The project went: its message goes with it.
             let (app, project) = (Arc::clone(app), project.clone());
-            let _ = tokio::task::spawn_blocking(move || forget(&app, &project)).await;
+            let _ = crate::spawn_blocking(move || forget(&app, &project)).await;
             continue;
         };
         crate::clean::prepare::voicing(app, &live.project);
@@ -169,22 +165,18 @@ pub async fn send_ready(app: &Arc<App>) {
         drop(slot);
         match sent {
             Ok(()) => {
-                diag::info(
+                diag::info!(
                     "agent",
-                    &format!(
-                        "{}: its import is done, so its first message went to the agent",
-                        live.project.name
-                    ),
+                    "{}: its import is done, so its first message went to the agent",
+                    live.project.name
                 );
                 let (app, project) = (Arc::clone(app), project.clone());
-                let _ = tokio::task::spawn_blocking(move || forget(&app, &project)).await;
+                let _ = crate::spawn_blocking(move || forget(&app, &project)).await;
             }
-            Err(error) => diag::warn(
+            Err(error) => diag::warn!(
                 "agent",
-                &format!(
-                    "{}: sending its first message: {error}; trying again",
-                    live.project.name
-                ),
+                "{}: sending its first message: {error}; trying again",
+                live.project.name
             ),
         }
     }
@@ -206,7 +198,7 @@ pub fn start(app: &Arc<App>) {
             }
             // On its own task: a look that breaks is said, and the next still comes.
             if let Err(error) = tokio::spawn(async move { send_ready(&app).await }).await {
-                diag::error("agent", &format!("sending the first messages: {error}"));
+                diag::error!("agent", "sending the first messages: {error}");
             }
         }
     });

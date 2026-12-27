@@ -233,12 +233,10 @@ pub async fn proxy_url(app: &App) -> String {
             url
         }
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "youtube",
-                &format!(
-                    "asking the relay for the YouTube proxy: {}",
-                    error.message()
-                ),
+                "asking the relay for the YouTube proxy: {}",
+                error.message()
             );
             String::new()
         }
@@ -534,13 +532,11 @@ async fn ask_with(
             let accepted = answered(&asked);
             if !accepted {
                 last = error_line(&asked.stderr, &proxy);
-                diag::warn(
+                diag::warn!(
                     "youtube",
-                    &format!(
-                        "{}: yt-dlp failed ({way:?}, exit {}): {last}",
-                        diag::scrub(target),
-                        asked.code
-                    ),
+                    "{}: yt-dlp failed ({way:?}, exit {}): {last}",
+                    diag::scrub(target),
+                    asked.code
                 );
             }
             if !accepted && !refreshed {
@@ -589,22 +585,20 @@ async fn ask_with(
             turned_away_by(error);
         }
         if let Some(next) = queue.get(at + 1) {
-            diag::warn(
+            diag::warn!(
                 "ideas",
-                &format!(
-                    "{}: YouTube didn't answer{}; asking {}",
-                    diag::scrub(target),
-                    if *way == Way::Proxy {
-                        " through the proxy"
-                    } else {
-                        " straight from this computer"
-                    },
-                    if *next == Way::Proxy {
-                        "through the proxy from another address"
-                    } else {
-                        "straight"
-                    }
-                ),
+                "{}: YouTube didn't answer{}; asking {}",
+                diag::scrub(target),
+                if *way == Way::Proxy {
+                    " through the proxy"
+                } else {
+                    " straight from this computer"
+                },
+                if *next == Way::Proxy {
+                    "through the proxy from another address"
+                } else {
+                    "straight"
+                }
             );
             if let Some(stop) = stop {
                 stop.rest(1000).await.map_err(|_| Unanswered::stopped())?;
@@ -639,7 +633,7 @@ pub(crate) async fn with_way_in(home: &Path, last: String) -> String {
         return last;
     }
     let home = home.to_path_buf();
-    let on = tokio::task::spawn_blocking(move || crate::youtube_auth::is_on(&home)).await;
+    let on = crate::spawn_blocking(move || crate::youtube_auth::is_on(&home)).await;
     if on.unwrap_or(true) {
         return last;
     }
@@ -660,10 +654,7 @@ async fn signed_in(
     last: String,
 ) -> Result<Asked, Unanswered> {
     let folder = home.to_path_buf();
-    let cookies = tokio::task::spawn_blocking(move || crate::youtube_auth::cookies(&folder))
-        .await
-        .ok()
-        .flatten();
+    let cookies = crate::blocking_option(move || crate::youtube_auth::cookies(&folder)).await;
     let Some(cookies) = cookies else {
         return Err(Unanswered {
             message: with_way_in(home, last).await,
@@ -680,23 +671,19 @@ async fn signed_in(
     };
     let asked = asked_once(binary, &cookies.args, args, url, stop, Way::Straight, "").await?;
     if answered(&asked) {
-        diag::info(
+        diag::info!(
             "youtube",
-            &format!(
-                "{}: every way met YouTube's bot check; it was answered with Chrome's sign-in",
-                diag::scrub(target)
-            ),
+            "{}: every way met YouTube's bot check; it was answered with Chrome's sign-in",
+            diag::scrub(target)
         );
         return Ok(asked);
     }
     let said = error_line(&asked.stderr, "");
-    diag::warn(
+    diag::warn!(
         "youtube",
-        &format!(
-            "{}: Chrome's sign-in wasn't answered either (exit {}): {said}",
-            diag::scrub(target),
-            asked.code
-        ),
+        "{}: Chrome's sign-in wasn't answered either (exit {}): {said}",
+        diag::scrub(target),
+        asked.code
     );
     Err(Unanswered {
         gone: gone(last_error(&asked.stderr)),
@@ -1034,21 +1021,19 @@ async fn read(
             "cues-v1.json"
         };
         let _ = crate::files::write_atomic(&dir.join(name), words.serialize().as_bytes());
-        diag::info(
+        diag::info!(
             "ideas",
-            &format!(
-                "{id}: YouTube captions ({}){}",
-                if *timed {
-                    "word-timed"
-                } else {
-                    "timed by the line"
-                },
-                if asked.way == Way::Proxy {
-                    ", through the proxy"
-                } else {
-                    ""
-                }
-            ),
+            "{id}: YouTube captions ({}){}",
+            if *timed {
+                "word-timed"
+            } else {
+                "timed by the line"
+            },
+            if asked.way == Way::Proxy {
+                ", through the proxy"
+            } else {
+                ""
+            }
         );
     }
     if chosen.as_ref().is_none_or(|(timed, _)| !timed) {
@@ -1095,10 +1080,7 @@ async fn words_with(
         match result {
             Ok(words) => words,
             Err(error) => {
-                diag::warn(
-                    "ideas",
-                    &format!("{id}: hearing it in place of captions: {error}"),
-                );
+                diag::warn!("ideas", "{id}: hearing it in place of captions: {error}");
                 None
             }
         }
@@ -1151,7 +1133,7 @@ async fn hear_sound(app: &App, id: &str) -> Result<Option<Transcript>, String> {
     let path = crate::script::sources::fetch_sound(app, id, sound.path(), false).await?;
     use crate::script::speech;
     let audio = path.clone();
-    let apple_length = tokio::task::spawn_blocking(move || {
+    let apple_length = crate::blocking(move || {
         speech::helper()?;
         let duration = edit_engine::probe::info(&audio)
             .ok()
@@ -1159,8 +1141,7 @@ async fn hear_sound(app: &App, id: &str) -> Result<Option<Transcript>, String> {
             .unwrap_or_default();
         Some(duration * 1000.)
     })
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     if let Some(length_ms) = apple_length {
         speech::hear(&path, &target, length_ms, None).await?;
     } else {

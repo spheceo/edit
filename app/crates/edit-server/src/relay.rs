@@ -285,12 +285,10 @@ impl Relay {
                 let most = self.unchecked_wait_ms.load(Ordering::Acquire);
                 if now.saturating_sub(warned) >= most {
                     self.unchecked_warned_at.store(now, Ordering::Release);
-                    diag::warn(
+                    diag::warn!(
                         "relay",
-                        &format!(
-                            "{route}: the relay couldn't check the sign-in; asking again for up to {} s",
-                            most / 1000
-                        ),
+                        "{route}: the relay couldn't check the sign-in; asking again for up to {} s",
+                        most / 1000
                     );
                 }
             }

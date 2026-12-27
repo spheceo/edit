@@ -164,7 +164,7 @@ async fn search_fallback<F: std::future::Future<Output = Result<Vec<Found>, Stri
     match fallback().await {
         Ok(rows) => Ok(rows),
         Err(error) => {
-            crate::diag::warn("research", &format!("searching with Claude: {error}"));
+            crate::diag::warn!("research", "searching with Claude: {error}");
             primary
         }
     }

@@ -18,6 +18,7 @@
 //! keeps one, another lane's (script, ideas, thumbnails) as that lane's own agent does (lanes.rs).
 
 use crate::fields::Fields as _;
+use crate::tool_work as blocking;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,14 +58,6 @@ fn string<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
 
 fn filled<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
     string(args, name).filter(|value| !value.trim().is_empty())
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    crate::spawn_blocking(work)
-        .await
-        .map_err(|error| format!("it crashed ({error}); this is a bug in Edit"))?
 }
 
 fn project_of(app: &App, id: &str) -> Result<Arc<edit_core::Project>, String> {
@@ -450,9 +443,10 @@ pub async fn refresh_cloud_fonts(app: &Arc<App>) -> Vec<fonts::Font> {
                     )
                     .await
                     {
-                        crate::diag::warn(
+                        crate::diag::warn!(
                             "effects",
-                            &format!("The library's font {} wasn't read: {error}", item.name),
+                            "The library's font {} wasn't read: {error}",
+                            item.name
                         );
                         continue;
                     }
@@ -465,10 +459,7 @@ pub async fn refresh_cloud_fonts(app: &Arc<App>) -> Vec<fonts::Font> {
             next
         }
         Err(error) => {
-            crate::diag::warn(
-                "effects",
-                &format!("The library's fonts weren't read: {error}"),
-            );
+            crate::diag::warn!("effects", "The library's fonts weren't read: {error}");
             app.effects.cloud_fonts.read().clone()
         }
     }
@@ -1639,7 +1630,7 @@ async fn snapshot(
     let kept = effects::Scratch::new(&app.store.cache_dir(), "library-effect-save")
         .map_err(|error| error.to_string())?;
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         let _guard = guard;
         let files = needed(&dir, entry, &also)?;
         for path in &files.keep {
@@ -1651,8 +1642,7 @@ async fn snapshot(
         }
         Ok((kept, files))
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 pub async fn save_to_library(call: Call) -> Answer {

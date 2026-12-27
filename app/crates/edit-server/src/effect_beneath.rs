@@ -635,7 +635,7 @@ pub async fn beneath(
         .await
         .map_err(|error| error.to_string())?;
     let (app, project, name) = (Arc::clone(app), project.to_owned(), name.to_owned());
-    tokio::task::spawn_blocking(move || beneath_now(&app, &project, &name, for_render))
+    crate::spawn_blocking(move || beneath_now(&app, &project, &name, for_render))
         .await
         .map_err(|error| format!("it crashed ({error}); this is a bug in Edit"))?
 }
@@ -647,7 +647,7 @@ pub async fn beneath(
 pub async fn keep(app: &Arc<App>, project: &str, only: Option<&str>, redraw: bool) {
     let names = {
         let (app, project, only) = (Arc::clone(app), project.to_owned(), only.map(str::to_owned));
-        tokio::task::spawn_blocking(move || -> Vec<String> {
+        crate::spawn_blocking(move || -> Vec<String> {
             let Some(live) = app.store.get(&project) else {
                 return Vec::new();
             };
@@ -678,7 +678,7 @@ pub async fn keep(app: &Arc<App>, project: &str, only: Option<&str>, redraw: boo
         }
         let waits = {
             let (app, project, name) = (Arc::clone(app), project.to_owned(), name.clone());
-            tokio::task::spawn_blocking(move || !below_not_drawn(&app, &project, &name).is_empty())
+            crate::spawn_blocking(move || !below_not_drawn(&app, &project, &name).is_empty())
                 .await
                 .unwrap_or(true)
         };
@@ -686,10 +686,7 @@ pub async fn keep(app: &Arc<App>, project: &str, only: Option<&str>, redraw: boo
             continue;
         }
         if let Err(error) = beneath(app, project, &name, !redraw).await {
-            crate::diag::warn(
-                "effects",
-                &format!("{project}: what's beneath {name}: {error}"),
-            );
+            crate::diag::warn!("effects", "{project}: what's beneath {name}: {error}");
         }
     }
 }

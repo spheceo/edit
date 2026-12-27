@@ -377,10 +377,7 @@ fn video(
             }
             Err(error) => {
                 room(app, 0)?;
-                crate::diag::warn(
-                    "masters",
-                    &format!("{}: keeping the original: {error}", item.name),
-                );
+                crate::diag::warn!("masters", "{}: keeping the original: {error}", item.name);
                 if !local && !has_working {
                     if goal.is_none() {
                         return Err(format!("the working copy could not be made: {error}"));
@@ -472,21 +469,19 @@ fn video(
     };
     uploads.retain(|upload| upload.upload_original || upload.proxy.is_some());
     item.path = super::playback_path(&proxy, app.port());
-    crate::diag::info(
+    crate::diag::info!(
         "import",
-        &format!(
-            "{}: {:.0} min of footage ready in {:.1} s ({})",
-            item.name,
-            item.probe.duration / 60.0,
-            began.elapsed().as_secs_f64(),
-            if made {
-                "as a master"
-            } else if coming.is_some() {
-                "as it came, its master to come"
-            } else {
-                "as it came"
-            }
-        ),
+        "{}: {:.0} min of footage ready in {:.1} s ({})",
+        item.name,
+        item.probe.duration / 60.0,
+        began.elapsed().as_secs_f64(),
+        if made {
+            "as a master"
+        } else if coming.is_some() {
+            "as it came, its master to come"
+        } else {
+            "as it came"
+        }
     );
     Ok(Prepared {
         local_video: local,
@@ -577,7 +572,7 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
         let _slot = app.cloud_media.working_slot.lock().await;
         let worker = Arc::clone(&app);
         let job = key.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::blocking(move || {
             room(&worker, 0)?;
             let hash = super::sha256_file(&worker, &input)?;
             if source
@@ -653,7 +648,6 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
             Ok(())
         })
         .await
-        .map_err(|e| e.to_string())
         .and_then(|r| r);
         match result {
             Ok(()) => app.jobs.end(&key),
@@ -740,9 +734,8 @@ pub(super) fn make_master(
     tokio::spawn(async move {
         let _slot = app.cloud_media.working_slot.lock().await;
         let (worker, job) = (Arc::clone(&app), key.clone());
-        let done = tokio::task::spawn_blocking(move || coming.make(&worker, &job))
+        let done = crate::blocking(move || coming.make(&worker, &job))
             .await
-            .map_err(|e| e.to_string())
             .and_then(|made| made);
         match done {
             Ok(()) => app.jobs.end(&key),
@@ -785,10 +778,7 @@ impl Coming {
                 }
                 Ok(false) => return self.keep_recording(app, job, &from),
                 Err(error) => {
-                    crate::diag::warn(
-                        "masters",
-                        &format!("{}: keeping the original: {error}", self.name),
-                    );
+                    crate::diag::warn!("masters", "{}: keeping the original: {error}", self.name);
                     return self.keep_recording(app, job, &from);
                 }
             }

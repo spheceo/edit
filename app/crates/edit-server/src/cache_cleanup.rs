@@ -486,10 +486,7 @@ pub(crate) fn retire_earlier_after_translation(app: &crate::App, id: &str, code:
         }
         if let Err(error) = std::fs::remove_file(&file) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                crate::diag::warn(
-                    "cache",
-                    &format!("couldn't remove {}: {error}", file.display()),
-                );
+                crate::diag::warn!("cache", "couldn't remove {}: {error}", file.display());
             }
         } else {
             app.media.evicted(&text(&file));
@@ -528,9 +525,9 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .filter(|value| !value.is_null());
         let Some(value) = value else {
-            crate::diag::warn(
+            crate::diag::warn!(
                 "cache",
-                &format!("{name} won't read, so nothing it might use is cleaned"),
+                "{name} won't read, so nothing it might use is cleaned"
             );
             return None;
         };
@@ -1523,7 +1520,7 @@ impl Pass<'_> {
             std::fs::remove_file(path)
         };
         if let Err(error) = removed {
-            crate::diag::warn("cache", &format!("couldn't remove {shown}: {error}"));
+            crate::diag::warn!("cache", "couldn't remove {shown}: {error}");
             self.why
                 .insert(shown, format!("couldn't be removed: {error}"));
             return;
@@ -2295,14 +2292,15 @@ impl Cleaner {
             }
         }
         if started.elapsed() >= Duration::from_secs(1) {
-            crate::diag::info("cache", &format!(
-                "counted in {} ms, read projects in {} ms, swept leftovers in {} ms, evicted and updated the ledger in {} ms ({} ms asking R2)",
-                indexed.as_millis(),
-                (surveyed - indexed).as_millis(),
-                (swept - surveyed).as_millis(),
-                (started.elapsed() - swept).as_millis(),
-                confirm_elapsed.as_millis(),
-            ));
+            crate::diag::info!(
+                "cache",
+            "counted in {} ms, read projects in {} ms, swept leftovers in {} ms, evicted and updated the ledger in {} ms ({} ms asking R2)",
+            indexed.as_millis(),
+            (surveyed - indexed).as_millis(),
+            (swept - surveyed).as_millis(),
+            (started.elapsed() - swept).as_millis(),
+            confirm_elapsed.as_millis(),
+        );
         }
         (report, entries, why)
     }
@@ -2547,19 +2545,17 @@ impl Cleaner {
                 });
             }
         }
-        crate::diag::info(
+        crate::diag::info!(
             "cache",
-            &format!(
-                "cleaned by hand{}{}: {:.2} GB in {files} files",
-                ask.project
-                    .as_deref()
-                    .map(|id| format!(" ({id})"))
-                    .unwrap_or_default(),
-                ask.older_than_ms
-                    .map(|ms| format!(" (not opened in {} h)", (ms as f64 / 3_600_000.0).round()))
-                    .unwrap_or_default(),
-                bytes as f64 / 1e9
-            ),
+            "cleaned by hand{}{}: {:.2} GB in {files} files",
+            ask.project
+                .as_deref()
+                .map(|id| format!(" ({id})"))
+                .unwrap_or_default(),
+            ask.older_than_ms
+                .map(|ms| format!(" (not opened in {} h)", (ms as f64 / 3_600_000.0).round()))
+                .unwrap_or_default(),
+            bytes as f64 / 1e9
         );
         json!({
             "files": files,

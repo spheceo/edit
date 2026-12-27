@@ -759,8 +759,7 @@ fn context_for(
 pub async fn get_edit_context(call: ToolCall) -> Answer {
     let app = std::sync::Arc::clone(&call.app);
     let id = call.project.clone();
-    let _ = tokio::task::spawn_blocking(move || crate::script::sync::catch_up_comments(&app, &id))
-        .await;
+    let _ = crate::spawn_blocking(move || crate::script::sync::catch_up_comments(&app, &id)).await;
     let found = live(&call.app, &call.project)?;
     call.app.mcp.show_agent(&found, true);
     // The first time, the timeline's footage is looked at for subtitles of its own.

@@ -395,9 +395,8 @@ pub(crate) async fn waiting(
         let result = async {
             restore(&app, &id).await?;
             let app = app.clone();
-            tokio::task::spawn_blocking(move || prepare(&app, &id, true))
-                .await
-                .map_err(|e| e.to_string())?
+            crate::blocking(move || prepare(&app, &id, true))
+                .await?
                 .map_err(|e| e.message)?
                 .ok_or_else(|| "the preview is still missing".to_owned())
         }
@@ -414,7 +413,7 @@ pub(crate) async fn waiting(
                 }
             }
         };
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             if let Some((frame, viewer)) = ask {
                 super::request(&app, &key, frame, Some(viewer));
             }
@@ -467,10 +466,7 @@ fn saved(weak: &std::sync::Weak<App>, id: &str, settle: bool) {
     let id = id.to_owned();
     handle.spawn(async move {
         if let Err(error) = resolve(&app, id.clone(), true, true).await {
-            crate::diag::info(
-                "writer",
-                &format!("script playback after save: {}", error.message),
-            );
+            crate::diag::info!("writer", "script playback after save: {}", error.message);
             return;
         }
         super::publish(&app, &key);
@@ -482,8 +478,7 @@ fn saved(weak: &std::sync::Weak<App>, id: &str, settle: bool) {
         {
             return;
         }
-        let _ = tokio::task::spawn_blocking(move || super::request(&app, &key, None, Some(viewer)))
-            .await;
+        let _ = crate::spawn_blocking(move || super::request(&app, &key, None, Some(viewer))).await;
     });
 }
 pub(super) fn attach(app: &Arc<App>) {

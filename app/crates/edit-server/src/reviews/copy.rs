@@ -291,9 +291,7 @@ pub(super) async fn pieces(
         return Ok(false);
     }
     let stopping = Arc::clone(stop);
-    tokio::task::spawn_blocking(move || check_pieces(&pieces, &stopping))
-        .await
-        .map_err(|error| error.to_string())??;
+    crate::blocking(move || check_pieces(&pieces, &stopping)).await??;
     let manifest = dir.join("pieces.txt");
     std::fs::write(&manifest, list).map_err(|e| e.to_string())?;
     let mut args = command();

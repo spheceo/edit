@@ -43,14 +43,7 @@ pub fn replace(
     })
 }
 
-/// File and engine work off the async workers.
-pub async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    crate::spawn_blocking(work)
-        .await
-        .map_err(|error| format!("it crashed ({error}); this is a bug in Edit"))?
-}
+pub use crate::tool_work as blocking;
 
 /// `serde_json::from_value::<Vec<String>>`, its error as serde words it.
 pub fn strings(value: Option<&Value>, prefix: &str) -> Result<Vec<String>, String> {

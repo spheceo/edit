@@ -243,9 +243,9 @@ fn next(app: &Arc<App>) {
             }
             Ok(false) => {}
             Err(_) if stop.load(Ordering::Acquire) => {}
-            Err(why) => crate::diag::info(
+            Err(why) => crate::diag::info!(
                 "export",
-                &format!("{project}: not made ahead ({why}); it's made when it's asked for"),
+                "{project}: not made ahead ({why}); it's made when it's asked for"
             ),
         }
         app.exports.ahead.state.lock().now = None;
@@ -315,11 +315,10 @@ pub async fn now(app: &Arc<App>, project: &str, stop: &Arc<AtomicBool>) -> Resul
     };
     let last = kept(app, project);
     let (worker, stopping, edit) = (Arc::clone(app), Arc::clone(stop), Arc::clone(&live.project));
-    let made = tokio::task::spawn_blocking(move || {
+    let made = crate::blocking(move || {
         export(&worker, &edit, &options, mark.as_ref(), &stopping).map_err(|failed| failed.message)
     })
-    .await
-    .map_err(|error| error.to_string())??;
+    .await??;
     if made == Made::Nothing {
         return Ok(false);
     }
@@ -332,7 +331,7 @@ pub async fn now(app: &Arc<App>, project: &str, stop: &Arc<AtomicBool>) -> Resul
     }
     if let Err(why) = send(app, &live.project, stop).await {
         if !stop.load(Ordering::Acquire) {
-            crate::diag::info("review", &format!("{project}: not sent ahead ({why})"));
+            crate::diag::info!("review", "{project}: not sent ahead ({why})");
         }
     }
     Ok(made == Made::Now)
@@ -486,22 +485,20 @@ fn export(
     keep_newest(app, id);
     let exported = began.elapsed();
     let copied = crate::reviews::copy_ahead(&chunk_dir, &output, &copy_file(app, id), stop);
-    crate::diag::info(
+    crate::diag::info!(
         "export",
-        &format!(
-            "{}: {} frames made ahead in {:.0} s{}",
-            marked.name,
-            plan.end - plan.start,
-            exported.as_secs_f64(),
-            match copied {
-                Ok(true) => format!(
-                    ", its review copy in {:.0} s",
-                    (began.elapsed() - exported).as_secs_f64()
-                ),
-                Ok(false) => String::new(),
-                Err(why) => format!(" (no review copy: {why})"),
-            }
-        ),
+        "{}: {} frames made ahead in {:.0} s{}",
+        marked.name,
+        plan.end - plan.start,
+        exported.as_secs_f64(),
+        match copied {
+            Ok(true) => format!(
+                ", its review copy in {:.0} s",
+                (began.elapsed() - exported).as_secs_f64()
+            ),
+            Ok(false) => String::new(),
+            Err(why) => format!(" (no review copy: {why})"),
+        }
     );
     span.end("ok", None);
     Ok(Made::Now)

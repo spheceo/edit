@@ -35,7 +35,7 @@ pub async fn unready(
     }
     let (worker, id) = (Arc::clone(app), project.to_owned());
     let only = only.cloned();
-    let needed = tokio::task::spawn_blocking(move || {
+    let needed = crate::blocking(move || {
         let mut only = only;
         if let (Some(names), Some(live)) = (&mut only, worker.store.get(&id)) {
             let mut queue = names.iter().cloned().collect::<Vec<_>>();
@@ -55,8 +55,7 @@ pub async fn unready(
             only.as_ref().is_none_or(|names| names.contains(name))
         })
     })
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     Ok(needed.into_iter().filter(|one| !one.fresh).collect())
 }
 

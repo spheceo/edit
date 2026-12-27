@@ -463,7 +463,7 @@ pub async fn report(app: &App, why: &str) -> String {
     let home = app.store.home().to_path_buf();
     let (log, errors) = {
         let home = home.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             let log = log_tail(&home, 3000);
             let all = log_tail(&home, 200_000);
             let up = u64::try_from(crate::diag::uptime() as i64).unwrap_or(0);
@@ -573,7 +573,7 @@ pub async fn report(app: &App, why: &str) -> String {
             (p.id, p.name, path)
         })
         .collect();
-    let times = tokio::task::spawn_blocking(move || edit_time::report_lines(chats, now_ms()))
+    let times = crate::spawn_blocking(move || edit_time::report_lines(chats, now_ms()))
         .await
         .unwrap_or_default();
     out.extend([
@@ -595,7 +595,7 @@ pub async fn report(app: &App, why: &str) -> String {
 /// `report` as it may leave this computer (diag/for_team.rs), `why` with it. What every report sent or answered is.
 pub async fn report_for_team(app: &App, why: &str) -> String {
     let text = report(app, why).await;
-    tokio::task::spawn_blocking(move || diag::for_team(&text))
+    crate::spawn_blocking(move || diag::for_team(&text))
         .await
         .unwrap_or_default()
 }
@@ -652,10 +652,9 @@ pub fn keep_latest(app: &Arc<App>) {
                             sent_at = now_ms();
                         }
                         Err(error) if round.quiet(&error) => {}
-                        Err(error) => diag::warn(
-                            "reports",
-                            &format!("keeping this computer's latest report: {error}"),
-                        ),
+                        Err(error) => {
+                            diag::warn!("reports", "keeping this computer's latest report: {error}")
+                        }
                     }
                 }
             }
@@ -712,7 +711,7 @@ pub async fn resume(app: &Arc<App>, id: &str) -> Result<String, String> {
     if done.is_empty() {
         done.push("nothing was stopped".to_owned());
     }
-    diag::info("remote", &format!("resume {id}: {}", done.join("; ")));
+    diag::info!("remote", "resume {id}: {}", done.join("; "));
     Ok(format!("\"{name}\": {}", done.join("; ")))
 }
 
@@ -733,7 +732,7 @@ pub async fn unstick(app: &Arc<App>) -> String {
     }
     if let Some(free) = free_disk(app).filter(|free| *free < LOW_DISK) {
         let app = Arc::clone(app);
-        let said = tokio::task::spawn_blocking(move || {
+        let said = crate::spawn_blocking(move || {
             let context = crate::platform::cache_context(&app);
             app.platform.cleaner.clean(&context)
         })
@@ -749,7 +748,7 @@ pub async fn unstick(app: &Arc<App>) -> String {
     } else {
         done.join("; ")
     };
-    diag::info("remote", &format!("unstick: {said}"));
+    diag::info!("remote", "unstick: {said}");
     said
 }
 
@@ -796,12 +795,10 @@ pub fn restart(app: &Arc<App>) -> Result<String, String> {
                 "an admin asked for a restart from afar",
             );
         } else {
-            diag::warn(
+            diag::warn!(
                 "remote",
-                &format!(
-                    "not restarted after all: {} started meanwhile",
-                    started.join(", ")
-                ),
+                "not restarted after all: {} started meanwhile",
+                started.join(", ")
             );
         }
     });
@@ -848,7 +845,7 @@ pub fn update_when_idle(app: &Arc<App>) -> Result<String, String> {
         .map_err(|error| error.to_string())?;
     watch_idle(app);
     let (_, why) = idle_now(app);
-    diag::info("remote", &format!("update when idle asked ({why})"));
+    diag::info!("remote", "update when idle asked ({why})");
     Ok(format!(
         "will update once idle (nobody using the window for {} min and nothing running that an update would lose); now: {why}",
         IDLE_MS / 60_000
@@ -877,7 +874,7 @@ pub fn watch_idle(app: &Arc<App>) {
                 match crate::update::restart_program() {
                     Ok(exe) => {
                         if let Err(error) = std::fs::remove_file(&restart) {
-                            diag::warn("remote", &format!("restart when idle: {error}"));
+                            diag::warn!("remote", "restart when idle: {error}");
                             continue;
                         }
                         diag::info(
@@ -891,7 +888,7 @@ pub fn watch_idle(app: &Arc<App>) {
                         );
                         return;
                     }
-                    Err(error) => diag::warn("remote", &format!("restart when idle: {error}")),
+                    Err(error) => diag::warn!("remote", "restart when idle: {error}"),
                 }
             }
             // What an admin asked for goes with their access (support.rs).
@@ -908,12 +905,10 @@ pub fn watch_idle(app: &Arc<App>) {
                 || latest == current_build()
             {
                 let _ = std::fs::remove_file(idle_intent(&app));
-                diag::info(
+                diag::info!(
                     "remote",
-                    &format!(
-                        "update when idle: nothing newer than {}; forgotten",
-                        current_build()
-                    ),
+                    "update when idle: nothing newer than {}; forgotten",
+                    current_build()
                 );
                 continue;
             }
@@ -923,10 +918,7 @@ pub fn watch_idle(app: &Arc<App>) {
             if status.string("phase") != Some("idle") {
                 continue;
             }
-            diag::info(
-                "remote",
-                &format!("update when idle: idle, installing {latest}"),
-            );
+            diag::info!("remote", "update when idle: idle, installing {latest}");
             // The download happens asynchronously. Leave the marker for a
             // retry on failure. Clear it only when the new build is installed
             // and the machine is still idle.
@@ -942,9 +934,9 @@ pub fn watch_idle(app: &Arc<App>) {
                 true
             });
             if let Err(error) = crate::update::install(&app, Some(can_restart)).await {
-                diag::warn(
+                diag::warn!(
                     "remote",
-                    &format!("update when idle: {error}; trying again when idle"),
+                    "update when idle: {error}; trying again when idle"
                 );
             }
         }

@@ -1036,11 +1036,10 @@ async fn clean_source(
             id.to_owned(),
             out.to_string_lossy().into_owned(),
         );
-        let imported = tokio::task::spawn_blocking(move || {
+        let imported = crate::blocking(move || {
             crate::import::import_paths(&app_for, &id_for, &[path], false, "voice")
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .await??;
         cleaned_id = imported.added.first().cloned();
         if cleaned_id.is_none() {
             return Err(format!(
@@ -1881,13 +1880,11 @@ pub async fn remove_music_tool(call: ToolCall) -> Answer {
     let to = seconds_arg(call.args.get("end"), "end")?;
     let began = std::time::Instant::now();
     let done = remove_music(&call.app, &call.project, from, to).await;
-    diag::info(
+    diag::info!(
         "music",
-        &format!(
-            "remove music {} in {} ms",
-            if done.is_ok() { "done" } else { "failed" },
-            began.elapsed().as_millis()
-        ),
+        "remove music {} in {} ms",
+        if done.is_ok() { "done" } else { "failed" },
+        began.elapsed().as_millis()
     );
     Ok(text(crate::mcp::stable_stringify(&done?)))
 }

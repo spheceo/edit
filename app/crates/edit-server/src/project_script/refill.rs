@@ -219,10 +219,7 @@ impl Attempt {
             }
             Err(error) => {
                 let why = diag::scrub(&error);
-                diag::warn(
-                    "script",
-                    &format!("{id}: {file} still didn't come in: {why}"),
-                );
+                diag::warn!("script", "{id}: {file} still didn't come in: {why}");
                 let result = super::update_script(app, id, |p| {
                     if p.script != self.project.script || p.channel != self.project.channel {
                         return Err(CHANGED.into());
@@ -282,7 +279,7 @@ impl Attempt {
         let (worker, project) = (app.clone(), id.to_owned());
         let target = self.target.clone();
         let expected = self.project.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
+        crate::blocking(move || -> Result<(), String> {
             if worker.store.get(&project).is_none_or(|live| {
                 live.project.script != expected.script || live.project.channel != expected.channel
             }) {
@@ -310,8 +307,7 @@ impl Attempt {
                 fill_cards(p, &target, &cut, &media)
             })
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         Ok((bytes, name))
     }
 }

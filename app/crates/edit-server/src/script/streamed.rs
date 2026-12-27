@@ -346,7 +346,7 @@ pub async fn note_drive(
     let now = crate::files::now_ms();
     let found = {
         let (app, data, id) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             let dir = store::script_dir(&data, &id).ok()?;
             if !settled(&app, &data, &id, &dir) {
                 return None;
@@ -399,7 +399,7 @@ pub async fn note_drive(
                     id.to_owned(),
                     dir.clone(),
                 );
-                let kept = tokio::task::spawn_blocking(move || {
+                let kept = crate::spawn_blocking(move || {
                     // Still the script as it was read, and the same file.
                     let same = settled(&worker, &data, &id, &dir) && unnoted(&dir).contains(&one);
                     if same {
@@ -415,13 +415,11 @@ pub async fn note_drive(
         asked.insert(path, now);
     }
     if noted > 0 {
-        diag::info(
+        diag::info!(
             "script",
-            &format!(
-                "{}: {noted} Drive recording{} noted as in the cloud",
-                super::cloud::named(id, ""),
-                if noted == 1 { " is" } else { "s are" }
-            ),
+            "{}: {noted} Drive recording{} noted as in the cloud",
+            super::cloud::named(id, ""),
+            if noted == 1 { " is" } else { "s are" }
         );
     }
     noted
@@ -464,7 +462,7 @@ pub struct InCloud {
 pub async fn own_copy(app: &App, id: &str) -> Option<String> {
     let scripts = store::scripts_root(&super::data_of(app));
     let folder = format!("youtube-{id}");
-    let here = tokio::task::spawn_blocking(move || {
+    let here = crate::blocking_option(move || {
         std::fs::read_dir(&scripts)
             .ok()?
             .flatten()
@@ -481,9 +479,7 @@ pub async fn own_copy(app: &App, id: &str) -> Option<String> {
                 }) && std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
             })
     })
-    .await
-    .ok()
-    .flatten();
+    .await;
     if let Some(here) = here {
         return Some(here.to_string_lossy().into_owned());
     }
@@ -590,13 +586,11 @@ pub async fn from_youtube(
         .presign(&key, Verb::Get, Some(READ_SECONDS), false)
         .await
         .map_err(|error| error.message().to_owned())?;
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "YouTube {id} downloaded and put in Edit's originals ({} MB); its copy on {} stays while there's room",
-            size / 1_000_000,
-            app.machine
-        ),
+        "YouTube {id} downloaded and put in Edit's originals ({} MB); its copy on {} stays while there's room",
+        size / 1_000_000,
+        app.machine
     );
     Ok(InCloud {
         source,

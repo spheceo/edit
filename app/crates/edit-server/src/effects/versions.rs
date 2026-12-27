@@ -216,9 +216,8 @@ async fn one(app: &Arc<App>, project: &str, own: &super::Needed) -> Result<(), S
         }
         let local = if here.is_some() {
             let (worker, dir) = (app.clone(), dir.clone());
-            let read = tokio::task::spawn_blocking(move || worker.effects.code_in(&dir))
-                .await
-                .map_err(|e| e.to_string())?
+            let read = crate::blocking(move || worker.effects.code_in(&dir))
+                .await?
                 .map_err(|e| e.to_string())?;
             if app
                 .effects
@@ -341,23 +340,23 @@ pub(crate) async fn bring(app: &Arc<App>, project: &str) {
     if fonts_due {
         let synced = super::fonts::project::sync_project(app, project).await;
         if let Err(why) = &synced {
-            crate::diag::warn("effects", &format!("{project}: synchronizing fonts: {why}"));
+            crate::diag::warn!("effects", "{project}: synchronizing fonts: {why}");
         }
         let done = (Instant::now(), fonts.filter(|_| synced.is_ok()));
         state.fonts.lock().insert(project.into(), done);
     }
     let (worker, id) = (app.clone(), project.to_owned());
-    let Ok(needed) =
-        tokio::task::spawn_blocking(move || worker.effects.needed(&worker.store, &id)).await
+    let Ok(needed) = crate::spawn_blocking(move || worker.effects.needed(&worker.store, &id)).await
     else {
         return;
     };
     stream::iter(needed)
         .for_each_concurrent(4, |own| async move {
             if let Err(why) = one(app, project, &own).await {
-                crate::diag::warn(
+                crate::diag::warn!(
                     "effects",
-                    &format!("{project}: {} couldn't be brought down: {why}", own.name),
+                    "{project}: {} couldn't be brought down: {why}",
+                    own.name
                 );
             }
         })
@@ -424,7 +423,7 @@ pub(super) fn keep(app: &Arc<App>, project: &str, name: &str, key: &str, reason:
             match result {
                 Ok(_) => return,
                 Err(why) => {
-                    crate::diag::warn("effects", &format!("{project}: keeping {name}: {why}"))
+                    crate::diag::warn!("effects", "{project}: keeping {name}: {why}")
                 }
             }
         }

@@ -551,7 +551,7 @@ fn carry_names(app: &App, script: &str, project: &str) {
             if let Err(e) = std::fs::create_dir_all(app.store.home().join("research").join(project))
                 .and_then(|()| write_atomic(&path, json!(articles).to_string().as_bytes()))
             {
-                diag::warn("script", &format!("{project}: carrying research: {e}"));
+                diag::warn!("script", "{project}: carrying research: {e}");
             }
         }
     }
@@ -600,9 +600,7 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
         }
         let (hashing, path) = (Arc::clone(app), file.clone());
         let hex =
-            tokio::task::spawn_blocking(move || crate::cloud_media::sha256_file(&hashing, &path))
-                .await
-                .map_err(|e| e.to_string())??;
+            crate::blocking(move || crate::cloud_media::sha256_file(&hashing, &path)).await??;
         let source = format!("sha256:{hex}");
         let name = format!("{}.mp4", text(part, "title"));
         let record = crate::cloud_media::get_record(app, &source).await?;
@@ -731,10 +729,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
             match crate::script::exact::refine(app, &dir).await {
                 Err(error) if crate::script::exact::waits(app, id) => return Err(error),
                 Ok(()) => given = store::read(&dir).map_err(|e| e.message)?,
-                Err(error) => diag::warn(
-                    "script",
-                    &format!("{id}: starting with rough words: {error}"),
-                ),
+                Err(error) => diag::warn!("script", "{id}: starting with rough words: {error}"),
             }
         }
     }
@@ -814,9 +809,9 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         Value::Object(made).to_string().as_bytes(),
     )
     .map_err(|error| error.to_string())?;
-    diag::info(
+    diag::info!(
         "script",
-        &format!("{title}: imported from script mode ({count} blocks)"),
+        "{title}: imported from script mode ({count} blocks)"
     );
     Ok(project)
 }

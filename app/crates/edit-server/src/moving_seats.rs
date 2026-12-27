@@ -150,7 +150,7 @@ pub async fn find(
         match answer {
             Ok(seen) => sightings.extend(seen),
             Err(error) => {
-                diag::warn("watch", &format!("moving seats: {}: {error}", media.name));
+                diag::warn!("watch", "moving seats: {}: {error}", media.name);
                 whole = false;
             }
         }

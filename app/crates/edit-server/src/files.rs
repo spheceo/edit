@@ -90,13 +90,11 @@ fn set_aside(path: &Path, why: &str) -> Result<(), String> {
     let aside = PathBuf::from(aside);
     match std::fs::rename(path, &aside) {
         Ok(()) => {
-            crate::diag::warn(
+            crate::diag::warn!(
                 "files",
-                &format!(
-                    "{} {why}: kept as {}, starting it again",
-                    path.display(),
-                    aside.display()
-                ),
+                "{} {why}: kept as {}, starting it again",
+                path.display(),
+                aside.display()
             );
             Ok(())
         }

@@ -100,15 +100,13 @@ pub fn prepare(path: &Path, build: Option<&[String]>) -> Option<PathBuf> {
     if let Some(build) = build {
         match crate::process::run(build, Duration::from_secs(600)) {
             Ok(done) if done.status.success() => {}
-            Ok(done) => crate::diag::warn(
+            Ok(done) => crate::diag::warn!(
                 "webkit",
-                &format!(
-                    "edit-webkit didn't build: {}",
-                    crate::process::last_line(&done.stderr_text(), "it failed")
-                ),
+                "edit-webkit didn't build: {}",
+                crate::process::last_line(&done.stderr_text(), "it failed")
             ),
             Err(error) => {
-                crate::diag::warn("webkit", &format!("edit-webkit didn't build: {error}"))
+                crate::diag::warn!("webkit", "edit-webkit didn't build: {error}")
             }
         }
     }

@@ -120,12 +120,10 @@ pub(crate) async fn set_mode(app: &Arc<App>, on: bool, by: &str) -> ApiResult<bo
     })
     .await?
     .map_err(failed)?;
-    crate::diag::info(
+    crate::diag::info!(
         "host",
-        &format!(
-            "host mode turned {} from {by}",
-            if on { "on" } else { "off" }
-        ),
+        "host mode turned {} from {by}",
+        if on { "on" } else { "off" }
     );
     Ok(host)
 }

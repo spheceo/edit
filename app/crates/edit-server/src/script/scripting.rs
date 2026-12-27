@@ -189,13 +189,11 @@ fn style_named(app: &App, dir: &Path, script: Value, note: &str) -> Result<Value
     if named.name == store::text(&script, "style") {
         return Ok(script);
     }
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{} style asked for in the note: {} is written in it",
-            named.title,
-            store::text(&script, "title")
-        ),
+        "{} style asked for in the note: {} is written in it",
+        named.title,
+        store::text(&script, "title")
     );
     app.script
         .update(
@@ -266,12 +264,10 @@ async fn bring_asked(
     job.check()?;
     Ok(match outcome {
         Ok(done) => {
-            diag::info(
+            diag::info!(
                 "script",
-                &format!(
-                    "{script_title}: {theirs} script style asked for in the note: {}",
-                    done.said.lines().next().unwrap_or_default()
-                ),
+                "{script_title}: {theirs} script style asked for in the note: {}",
+                done.said.lines().next().unwrap_or_default()
             );
             let held = why_held(&done.held, &done.unread);
             let writer = if done.held.is_empty() {
@@ -287,9 +283,9 @@ async fn bring_asked(
             }
         }
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!("{script_title}: {theirs} script style wasn't brought in: {error}"),
+                "{script_title}: {theirs} script style wasn't brought in: {error}"
             );
             Brought {
                 report: format!("{theirs} script style wasn't brought in: {error}"),
@@ -336,12 +332,10 @@ async fn named_voices(app: &App, dir: &Path, script: Value, job: &Job) -> Result
                 .map_err(|error| error.message)
         }
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "{}: the speakers weren't named: {error}",
-                    store::text(&script, "title")
-                ),
+                "{}: the speakers weren't named: {error}",
+                store::text(&script, "title")
             );
             Ok(script)
         }
@@ -418,13 +412,11 @@ async fn build_once(
     let script = named_voices(app, dir, script, job).await?;
     let reading = Instant::now();
     let found = evidence_of(app, data, dir, &script, note, job).await;
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: reading case evidence took {:.3} s",
-            job.id,
-            reading.elapsed().as_secs_f64()
-        ),
+        "{}: reading case evidence took {:.3} s",
+        job.id,
+        reading.elapsed().as_secs_f64()
     );
     let found = found?;
     let script = reuse::picked(app, job, dir, script).await?;
@@ -498,13 +490,11 @@ async fn build_once(
         });
     let refining = Instant::now();
     let refined = super::exact::refine_with(app, dir, recut, Some(job)).await;
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: refining footage timings took {:.3} s",
-            job.id,
-            refining.elapsed().as_secs_f64()
-        ),
+        "{}: refining footage timings took {:.3} s",
+        job.id,
+        refining.elapsed().as_secs_f64()
     );
     match refined {
         Ok(Some(said)) => report.push(said),
@@ -619,12 +609,10 @@ async fn final_read(
     let mut read_through = revise(app, job, id, dir, &fresh).await;
     if let Err(error) = &read_through {
         job.check()?;
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!(
-                "{}: the fresh read didn't finish, so it's read once more: {error}",
-                store::text(&built, "title")
-            ),
+            "{}: the fresh read didn't finish, so it's read once more: {error}",
+            store::text(&built, "title")
         );
         job.stage("Reading it with fresh eyes again");
         fresh.said = None;
@@ -637,12 +625,10 @@ async fn final_read(
         }
         Err(error) => {
             job.check()?;
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "{}: the fresh read didn't finish: {error}",
-                    store::text(&built, "title")
-                ),
+                "{}: the fresh read didn't finish: {error}",
+                store::text(&built, "title")
             );
             settle(app, job, id, dir, report, cost, Some(error)).await
         }
@@ -676,10 +662,7 @@ async fn settle(
         // It says so in its own stages; one that hears nothing leaves the case to someone.
         if let Err(error) = super::work::complete_now(app, job.clone(), id, dir).await {
             job.check()?;
-            diag::warn(
-                "script",
-                &format!("{title}: transcribing what was missed: {error}"),
-            );
+            diag::warn!("script", "{title}: transcribing what was missed: {error}");
         }
         super::recovery::checkpoint(job, &read(dir)?, None);
     }
@@ -703,10 +686,7 @@ async fn settle(
             }
             Err(error) => {
                 job.check()?;
-                diag::warn(
-                    "script",
-                    &format!("{title}: writing in what was left out: {error}"),
-                );
+                diag::warn!("script", "{title}: writing in what was left out: {error}");
             }
         }
     }
@@ -790,12 +770,10 @@ pub(crate) async fn revise(
         .collect();
     if !held.is_empty() {
         if let Err(error) = reviews::release(app, &held).await {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "{id}: letting go of {} review notes after the turn: {error}",
-                    held.len()
-                ),
+                "{id}: letting go of {} review notes after the turn: {error}",
+                held.len()
             );
         }
     }

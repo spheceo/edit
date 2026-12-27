@@ -340,12 +340,10 @@ async fn search_youtube(app: &App, query: &str) -> Result<Vec<Hit>, String> {
             Ok(answer) => return Ok(data_api_hits(&answer)),
             Err(error) => {
                 API_DOWN.store(now_ms(), Ordering::Release);
-                diag::warn(
+                diag::warn!(
                     "script",
-                    &format!(
-                        "{TOOL}: YouTube's Data API didn't search ({}); yt-dlp searches instead",
-                        error.message()
-                    ),
+                    "{TOOL}: YouTube's Data API didn't search ({}); yt-dlp searches instead",
+                    error.message()
                 );
             }
         }
@@ -976,10 +974,7 @@ async fn search(
     let results: Vec<Vec<Hit>> = futures_util::stream::iter(plan.queries.clone())
         .map(|query| async move {
             search_youtube(app, &query).await.unwrap_or_else(|error| {
-                diag::warn(
-                    "script",
-                    &format!("{TOOL}: the search \"{query}\" failed: {error}"),
-                );
+                diag::warn!("script", "{TOOL}: the search \"{query}\" failed: {error}");
                 Vec::new()
             })
         })
@@ -1294,15 +1289,13 @@ async fn run(app: &Arc<App>, job: &Job, id: &str, dir: &Path) -> Outcome {
                 }
             };
             let said = report(&chosen, &added, &failed);
-            diag::info(
+            diag::info!(
                 "script",
-                &format!(
-                    "{id}: {TOOL}: {} searches, {} read, {} added, {} maybes",
-                    chosen.searches,
-                    chosen.read,
-                    added.len(),
-                    chosen.maybe.len()
-                ),
+                "{id}: {TOOL}: {} searches, {} read, {} added, {} maybes",
+                chosen.searches,
+                chosen.read,
+                added.len(),
+                chosen.maybe.len()
             );
             let mut named: Vec<(usize, String)> = added
                 .values()
@@ -1391,7 +1384,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
         let dir = store::script_dir(&data, &id)
             .map_err(|_| Resume::Gone("the script is gone".to_owned()))?;
         let looked = dir.clone();
-        let found = tokio::task::spawn_blocking(move || {
+        let found = crate::spawn_blocking(move || {
             let title = store::read(&looked)
                 .ok()
                 .map(|script| store::text(&script, "title").to_owned());

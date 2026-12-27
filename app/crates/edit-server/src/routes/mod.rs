@@ -184,10 +184,7 @@ pub async fn project_guard(
         Some(live) => Some(live),
         None => {
             let store_app = Arc::clone(&app);
-            tokio::task::spawn_blocking(move || store_app.store.get(&id))
-                .await
-                .ok()
-                .flatten()
+            crate::blocking_option(move || store_app.store.get(&id)).await
         }
     };
     if let Some(why) = live.and_then(|live| app.store.unavailable_of(&live.project)) {

@@ -1264,10 +1264,7 @@ pub(crate) async fn follow(app: &App, project: &str, done: bool) -> Option<Value
         other => other.map_err(|(status, report)| refusal(status, &report)),
     };
     Some(result.unwrap_or_else(|problem| {
-        crate::diag::warn(
-            "trello",
-            &format!("{project}: card wasn't moved: {problem}"),
-        );
+        crate::diag::warn!("trello", "{project}: card wasn't moved: {problem}");
         json!({"problem":problem})
     }))
 }

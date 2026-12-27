@@ -188,13 +188,11 @@ async fn add(State(app): State<Arc<App>>, request: Request) -> ApiResult<Respons
             return Err(bad("title: the placeholder's name."));
         }
         let channel = mutation(&app, "channels:addPlaceholder", json!({ "title": title })).await?;
-        diag::info(
+        diag::info!(
             "channels",
-            &format!(
-                "{} ({}) added as a placeholder",
-                title_of(&channel),
-                key_of(&channel)
-            ),
+            "{} ({}) added as a placeholder",
+            title_of(&channel),
+            key_of(&channel)
         );
         app.channels.forget();
         channels::token_carries(&app, &[key_of(&channel).to_owned()]).await;
@@ -205,9 +203,11 @@ async fn add(State(app): State<Arc<App>>, request: Request) -> ApiResult<Respons
     };
     let youtube = channels::resolve(&app, url).await?;
     let channel = mutation(&app, "channels:saveChannel", json!({ "youtube": youtube })).await?;
-    diag::info(
+    diag::info!(
         "channels",
-        &format!("{} ({}) added", title_of(&channel), key_of(&channel)),
+        "{} ({}) added",
+        title_of(&channel),
+        key_of(&channel)
     );
     app.channels.forget();
     channels::token_carries(&app, &[key_of(&channel).to_owned()]).await;
@@ -232,13 +232,11 @@ async fn link(
         json!({ "key": key, "youtube": youtube }),
     )
     .await?;
-    diag::info(
+    diag::info!(
         "channels",
-        &format!(
-            "{} linked to {} on YouTube",
-            key_of(&channel),
-            title_of(&channel)
-        ),
+        "{} linked to {} on YouTube",
+        key_of(&channel),
+        title_of(&channel)
     );
     app.channels.forget();
     Ok(ok(json!({ "channel": channel })))
@@ -340,10 +338,7 @@ async fn move_project(
         .await??
     };
     app.channels.forget();
-    diag::info(
-        "channels",
-        &format!("{} moved onto {title}", moved.0.project.name),
-    );
+    diag::info!("channels", "{} moved onto {title}", moved.0.project.name);
     Ok(ok(
         json!({ "project": { "id": moved.0.project.id, "channel": moved.0.project.channel } }),
     ))
@@ -533,9 +528,10 @@ async fn restore(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiRes
     )
     .await?;
     app.channels.forget();
-    diag::info(
+    diag::info!(
         "channels",
-        &format!("{} ({channel_key}) brought back", title_of(&channel)),
+        "{} ({channel_key}) brought back",
+        title_of(&channel)
     );
     if let Some(fields) = channel.as_object_mut() {
         fields.insert("archived".to_owned(), Value::Bool(false));
@@ -591,13 +587,11 @@ async fn make_group(State(app): State<Arc<App>>, request: Request) -> ApiResult<
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    diag::info(
+    diag::info!(
         "channels",
-        &format!(
-            "group {} made of {}, from {from}'s style",
-            group.text("key"),
-            made.join(", ")
-        ),
+        "group {} made of {}, from {from}'s style",
+        group.text("key"),
+        made.join(", ")
     );
     changed(&app);
     Ok(ok(json!({ "group": group })))
@@ -632,9 +626,9 @@ async fn put_group_away(
 ) -> ApiResult<Response> {
     need_teacher(&app)?;
     mutation(&app, "groups:archiveGroup", json!({ "key": key })).await?;
-    diag::info(
+    diag::info!(
         "channels",
-        &format!("group {key} put away, its channels each with a copy of its teaching"),
+        "group {key} put away, its channels each with a copy of its teaching"
     );
     changed(&app);
     Ok(ok(json!({ "ok": true })))
@@ -671,9 +665,9 @@ async fn take_out_of_group(
         json!({ "key": key, "channel": channel }),
     )
     .await?;
-    diag::info(
+    diag::info!(
         "channels",
-        &format!("{channel} taken out of group {key} with a copy of its teaching"),
+        "{channel} taken out of group {key} with a copy of its teaching"
     );
     changed(&app);
     Ok(ok(left))
@@ -904,9 +898,9 @@ static SEEN_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 fn seen_failed(doing: &str, message: &str) {
     if !SEEN_WARNED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        diag::warn(
+        diag::warn!(
             "seen",
-            &format!("seen: {doing}: {message} (Home shows no New or Changed until it answers)"),
+            "seen: {doing}: {message} (Home shows no New or Changed until it answers)"
         );
     }
 }
@@ -1030,7 +1024,7 @@ async fn later(State(app): State<Arc<App>>) -> ApiResult<Response> {
         .query("edit:listLater", &json!({}))
         .await
         .map_err(|failure| {
-            diag::warn("later", &format!("done: list: {}", failure.message()));
+            diag::warn!("later", "done: list: {}", failure.message());
             ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 format!("Done didn't load: {}", failure.message()),
@@ -1099,10 +1093,7 @@ async fn mark_later(State(app): State<Arc<App>>, request: Request) -> ApiResult<
     };
     if let Err(failure) = asked {
         let doing = if back { "move back" } else { "mark done" };
-        diag::warn(
-            "later",
-            &format!("done: {doing} {key}: {}", failure.message()),
-        );
+        diag::warn!("later", "done: {doing} {key}: {}", failure.message());
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             format!("Done didn't take it: {}", failure.message()),

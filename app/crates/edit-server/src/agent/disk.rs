@@ -104,13 +104,13 @@ fn apply(path: &std::path::Path, op: Option<&str>) {
             }
             if let Err(error) = write_atomic(path, text.as_bytes()) {
                 // Kept in memory; the next save tries again.
-                diag::warn("agent", &format!("saving {}: {error}", path.display()));
+                diag::warn!("agent", "saving {}: {error}", path.display());
             }
         }
         None => match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => diag::warn("agent", &format!("removing {}: {error}", path.display())),
+            Err(error) => diag::warn!("agent", "removing {}: {error}", path.display()),
         },
     }
 }

@@ -504,7 +504,7 @@ pub fn notify(title: &str, body: &str) {
         }
         // notify-send not installed: nothing to tell it with.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => crate::diag::warn("events", &format!("a desktop notification: {error}")),
+        Err(error) => crate::diag::warn!("events", "a desktop notification: {error}"),
     }
 }
 

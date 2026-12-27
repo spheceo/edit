@@ -205,7 +205,7 @@ impl Store {
             std::fs::create_dir_all(home.join("projects"))?;
             // A cache that can't be made isn't a server that can't start.
             if let Err(error) = std::fs::create_dir_all(home.join("cache")) {
-                crate::diag::warn("store", &format!("the cache folder: {error}"));
+                crate::diag::warn!("store", "the cache folder: {error}");
             }
         }
         let home = std::fs::canonicalize(home)?;
@@ -429,7 +429,7 @@ impl Store {
             });
         if let Err(error) = written {
             // The next start then gives the file a revision nobody holds: a reload, never a wrong match.
-            crate::diag::warn("store", &format!("keeping {id}'s revision: {error}"));
+            crate::diag::warn!("store", "keeping {id}'s revision: {error}");
         }
     }
 
@@ -539,7 +539,7 @@ impl Store {
             .map_err(std::io::Error::other)
             .and_then(|bytes| write_atomic(&self.summaries_path(), &bytes));
         if let Err(error) = written {
-            crate::diag::warn("store", &format!("keeping the summaries: {error}"));
+            crate::diag::warn!("store", "keeping the summaries: {error}");
         }
     }
 
@@ -948,7 +948,7 @@ impl Store {
         let path = self.path(id);
         // A bad save (a bug, an agent gone wrong) can always be walked back.
         if let Err(error) = self.keep_history(id, &path) {
-            crate::diag::warn("store", &format!("keeping history for {id}: {error}"));
+            crate::diag::warn!("store", "keeping history for {id}: {error}");
         }
         write_atomic(&path, text.as_bytes())?;
         // After the file: a crash between the two leaves a hash that doesn't match, so the next start counts on past it.

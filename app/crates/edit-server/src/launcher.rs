@@ -43,18 +43,12 @@ pub fn start(home: &Path) {
     let home = home.to_path_buf();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let kept = tokio::task::spawn_blocking(move || keep(&home)).await;
+        let kept = crate::spawn_blocking(move || keep(&home)).await;
         match kept {
-            Ok(Ok(Some(did))) => diag::info("edit", &format!("the edit command: {did}")),
+            Ok(Ok(Some(did))) => diag::info!("edit", "the edit command: {did}"),
             Ok(Ok(None)) => {}
-            Ok(Err(error)) => diag::warn(
-                "edit",
-                &format!("putting the edit command on PATH: {error}"),
-            ),
-            Err(error) => diag::warn(
-                "edit",
-                &format!("putting the edit command on PATH: {error}"),
-            ),
+            Ok(Err(error)) => diag::warn!("edit", "putting the edit command on PATH: {error}"),
+            Err(error) => diag::warn!("edit", "putting the edit command on PATH: {error}"),
         }
     });
 }
@@ -65,12 +59,9 @@ pub fn show_icon(style: &'static str) {
         return;
     }
     let Some(program) = command() else { return };
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         if let Err(error) = keep_launcher(&program, style) {
-            diag::warn(
-                "app",
-                &format!("Edit's icon in the desktop's apps: {error}"),
-            );
+            diag::warn!("app", "Edit's icon in the desktop's apps: {error}");
         }
     });
 }
@@ -80,10 +71,7 @@ pub fn keep(home: &Path) -> Result<Option<String>, String> {
     let program = command().ok_or("this Edit has no edit command beside it")?;
     if cfg!(target_os = "linux") {
         if let Err(error) = keep_launcher(&program, crate::app_icon::read(home)) {
-            diag::warn(
-                "app",
-                &format!("adding Edit to the desktop's apps: {error}"),
-            );
+            diag::warn!("app", "adding Edit to the desktop's apps: {error}");
         }
     }
     let path = std::env::var("PATH").unwrap_or_default();

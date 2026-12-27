@@ -42,6 +42,7 @@
 //!
 //! Nothing here ever logs or prints a token.
 
+use crate::checked_work as blocking;
 use crate::fields::Fields as _;
 pub mod who;
 
@@ -634,15 +635,6 @@ fn release_lock(home: &Path, tag: &str) {
     }
 }
 
-/// File and Keychain work off the async workers.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
-    crate::spawn_blocking(work)
-        .await
-        .map_err(|error| format!("this crashed ({error}); this is a bug in Edit"))
-}
-
 impl Accounts {
     pub fn new(home: &Path, events: Events, signed: Signed) -> Self {
         let http = reqwest::Client::builder()
@@ -800,7 +792,7 @@ impl Accounts {
     fn keep_who(&self, sub: Option<&str>, shown: Option<who::Shown>) {
         match who::keep(&self.home, sub, shown) {
             Ok(kept) => *self.kept_who.lock() = Some(kept),
-            Err(error) => diag::warn("accounts", &format!("keeping who's signed in: {error}")),
+            Err(error) => diag::warn!("accounts", "keeping who's signed in: {error}"),
         }
     }
 
@@ -1263,7 +1255,7 @@ impl Accounts {
                         .await
                         .and_then(|kept| kept)
                     {
-                        diag::warn("accounts", &format!("the team's files here: {error}"));
+                        diag::warn!("accounts", "the team's files here: {error}");
                         let mut state = self.state.lock();
                         state.due = Some(now + 60_000);
                         state.renewing = false;
@@ -1335,12 +1327,10 @@ impl Accounts {
                         &format!("{message}. Edit keeps trying; cloud work waits if the token held runs out."),
                     );
                 }
-                diag::warn(
+                diag::warn!(
                     "accounts",
-                    &format!(
-                        "renewing the sign-in: {message}; trying again in {} s",
-                        (wait + 500) / 1000
-                    ),
+                    "renewing the sign-in: {message}; trying again in {} s",
+                    (wait + 500) / 1000
                 );
             }
         }
@@ -1367,9 +1357,9 @@ impl Accounts {
             json!({ "grant_type": "refresh_token", "refresh_token": refresh, "client_id": CLIENT, "clears": "1" });
         match self.post("/app/token", &body, "").await {
             Err(ServiceError::Unreachable { message, .. }) => {
-                diag::info(
+                diag::info!(
                     "accounts",
-                    &format!("renewing the sign-in: {message}; asking again at once"),
+                    "renewing the sign-in: {message}; asking again at once"
                 );
                 self.post("/app/token", &body, "")
                     .await
@@ -1619,7 +1609,7 @@ impl Accounts {
                 .next()
                 .unwrap_or_default()
                 .to_owned();
-            diag::info("accounts", &format!("signed in as {local}"));
+            diag::info!("accounts", "signed in as {local}");
         }
         if self.headless.load(Ordering::Acquire) {
             let me = Arc::clone(self);
@@ -1803,7 +1793,7 @@ impl Accounts {
                     let _ = child.wait();
                 });
             }
-            Err(error) => diag::warn("accounts", &format!("opening the browser: {error}")),
+            Err(error) => diag::warn!("accounts", "opening the browser: {error}"),
         }
     }
 
@@ -1905,9 +1895,10 @@ impl Accounts {
             let answer = match self.post("/app/token", &body, &started.via).await {
                 Ok(answer) => answer,
                 Err(error) => {
-                    diag::warn(
+                    diag::warn!(
                         "accounts",
-                        &format!("waiting for the device sign-in: {}", error.message()),
+                        "waiting for the device sign-in: {}",
+                        error.message()
                     );
                     continue;
                 }
@@ -1920,7 +1911,7 @@ impl Accounts {
                             .email()
                             .and_then(|email| email.split('@').next().map(str::to_owned))
                             .unwrap_or_else(|| "?".to_owned());
-                        diag::info("accounts", &format!("signed in as {local} (with a code)"));
+                        diag::info!("accounts", "signed in as {local} (with a code)");
                     }
                     Err(error) => {
                         self.state.lock().problem = Some(format!("Signing in failed: {error}"));
@@ -2042,7 +2033,7 @@ impl Accounts {
                     .as_deref()
                     .and_then(|email| email.split('@').next())
                     .unwrap_or("?");
-                diag::info("accounts", &format!("signed in as {local}"));
+                diag::info!("accounts", "signed in as {local}");
                 self.announce();
                 (
                     true,
@@ -2072,9 +2063,9 @@ impl Accounts {
             // Bounded: what doesn't get sent stays here, marked as theirs (accounts/who.rs).
             match tokio::time::timeout(Duration::from_secs(20), before()).await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => diag::warn(
+                Ok(Err(error)) => diag::warn!(
                     "accounts",
-                    &format!("letting go of the cloud's locks before signing out: {error}"),
+                    "letting go of the cloud's locks before signing out: {error}"
                 ),
                 Err(_) => diag::warn(
                     "accounts",
@@ -2096,12 +2087,10 @@ impl Accounts {
                     });
                 }
                 Ok(_) => {}
-                Err(error) => diag::warn(
+                Err(error) => diag::warn!(
                     "accounts",
-                    &format!(
-                        "revoking the sign-in: {} (forgotten here anyway)",
-                        error.message()
-                    ),
+                    "revoking the sign-in: {} (forgotten here anyway)",
+                    error.message()
                 ),
             }
         }
@@ -2110,7 +2099,7 @@ impl Accounts {
             .await
             .and_then(|removed| removed)
         {
-            diag::warn("accounts", &format!("forgetting the sign-in: {error}"));
+            diag::warn!("accounts", "forgetting the sign-in: {error}");
         }
         self.forget(None);
         diag::info("accounts", "signed out");
@@ -2171,7 +2160,7 @@ pub fn attach(app: &Arc<crate::App>) {
         }
     }));
     let cloud = Arc::clone(&app.cloud);
-    tokio::task::spawn_blocking(move || cloud.prune_journals());
+    crate::spawn_blocking(move || cloud.prune_journals());
     let mut changes = app.accounts.subscribe();
     let me = Arc::downgrade(app);
     tokio::spawn(async move {
@@ -2186,8 +2175,7 @@ pub fn attach(app: &Arc<crate::App>) {
             };
             if change == SessionChange::SignedIn && app.accounts.has_session() {
                 let jobs = Arc::clone(&app);
-                let _ =
-                    tokio::task::spawn_blocking(move || jobs.jobs.wake_passing("signed in")).await;
+                let _ = crate::spawn_blocking(move || jobs.jobs.wake_passing("signed in")).await;
                 app.jobs.signed_in().await;
             }
         }

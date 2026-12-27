@@ -529,9 +529,10 @@ async fn run_tool(
 ) -> Value {
     let started = Instant::now();
     let answer = call(app, name, args, scope, caller).await;
-    crate::diag::info(
+    crate::diag::info!(
         "agent",
-        &format!("tool {name} ({} ms)", started.elapsed().as_millis()),
+        "tool {name} ({} ms)",
+        started.elapsed().as_millis()
     );
     match answer {
         Ok(content) => json!({ "content": registry::content_json(&content), "isError": false }),
@@ -636,7 +637,7 @@ pub async fn call(
             .review_guard
             .check_for(Some(&app.store), project, name, &args)
         {
-            crate::diag::warn("review", &format!("{project}: {reason}"));
+            crate::diag::warn!("review", "{project}: {reason}");
             app.store.events.emit_value(&json!({"type":"review-refused","id":project,"project":project,"tool":name,"message":format!("Blocked {name} while fixing review notes. Reviewers can only ask for changes to this video.")}));
             return Err(reason.into());
         }
@@ -670,9 +671,7 @@ pub async fn call(
                             .map_err(|why| why.message)?;
                     }
                 }
-                tokio::task::spawn_blocking(move || worker.store.resolve(named.as_deref()))
-                    .await
-                    .map_err(|why| why.to_string())?
+                crate::blocking(move || worker.store.resolve(named.as_deref())).await?
             },
         )
         .await?
@@ -749,7 +748,7 @@ pub async fn call(
         let note = swap_note;
         match answer {
             Ok(content) => {
-                let mut content = tokio::task::spawn_blocking(move || {
+                let mut content = crate::blocking(move || {
                     let content = fitted(content, most);
                     // Nested calls already saved their pictures under the right project.
                     if tool == "batch" {
@@ -758,8 +757,7 @@ pub async fn call(
                         with_picture_files(&pictures.join(for_project), content)
                     }
                 })
-                .await
-                .map_err(|why| why.to_string())?;
+                .await?;
                 if !note.is_empty() {
                     content.push(Content::Text(format!("({note})")));
                 }
@@ -799,7 +797,7 @@ async fn run_guarded(name: &str, handler: registry::Handler, call: ToolCall) -> 
             } else {
                 error.to_string()
             };
-            crate::diag::error("crash", &format!("tool {name} crashed: {said}"));
+            crate::diag::error!("crash", "tool {name} crashed: {said}");
             Err(format!("tool {name} crashed ({said}); this is a bug in Edit").into())
         }
     }
@@ -882,7 +880,7 @@ fn with_picture_files(folder: &std::path::Path, content: Vec<Content>) -> Vec<Co
                 match kept {
                     Ok(()) => vec![one, Content::Text(format!("(file: {})", out.display()))],
                     Err(error) => {
-                        crate::diag::warn("agent", &format!("a picture for the chat: {error}"));
+                        crate::diag::warn!("agent", "a picture for the chat: {error}");
                         vec![one]
                     }
                 }

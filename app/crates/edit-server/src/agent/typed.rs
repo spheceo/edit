@@ -141,7 +141,7 @@ pub(super) async fn note(app: &Arc<App>, project: &str, item: &Queued) {
         return;
     }
     let (from, project, message) = (Arc::clone(app), project.to_owned(), item.id.clone());
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         let mut left = LINES_MOST;
         let lines: Vec<String> = words
             .lines()
@@ -185,7 +185,7 @@ pub(crate) async fn here(app: &Arc<App>, project: &str) -> Vec<Named> {
             .collect()
     };
     let app = Arc::clone(app);
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let sub = app.accounts.person().map(|person| person.sub);
         app.agent.typed.counts(
             &key,

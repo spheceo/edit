@@ -283,7 +283,7 @@ async fn on_page<T: Send + 'static>(
     let held = Arc::clone(&app.thumbnails.renderer.page);
     let used = Arc::clone(&app.thumbnails.renderer.used);
     let weak = Arc::downgrade(app);
-    let answer = tokio::task::spawn_blocking(move || {
+    let answer = crate::blocking(move || {
         let Some(app) = weak.upgrade() else {
             return Err("Edit is stopping.".to_owned());
         };
@@ -301,9 +301,9 @@ async fn on_page<T: Send + 'static>(
                 match launch(&app, &origin) {
                     Ok(page) => *open = Some((page, origin.clone())),
                     Err(error) if attempt == 0 && !error.contains("needs Chrome") => {
-                        diag::warn(
+                        diag::warn!(
                             "thumbnails",
-                            &format!("starting Chrome to draw: {error}; trying again"),
+                            "starting Chrome to draw: {error}; trying again"
                         );
                         continue;
                     }
@@ -338,8 +338,7 @@ async fn on_page<T: Send + 'static>(
         }
         Err("Chrome drew nothing".to_owned())
     })
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     *used.lock() = Some(Instant::now());
     // Closed once it's been idle a while.
     let weak = Arc::downgrade(app);
@@ -357,7 +356,7 @@ async fn on_page<T: Send + 'static>(
         if idle {
             let held = Arc::clone(&app.thumbnails.renderer.page);
             let used = Arc::clone(&app.thumbnails.renderer.used);
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::spawn_blocking(move || {
                 if let Some(mut open) = held.try_lock() {
                     if used.lock().is_some_and(|at| at.elapsed() >= IDLE) {
                         open.take();

@@ -354,13 +354,11 @@ fn first_build_taken(app: &App, dir: &Path, script: &Value) {
         },
         true,
     ) {
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!(
-                "{}: its build started, but it couldn't be taken off the script: {}",
-                store::text(script, "title"),
-                error.message
-            ),
+            "{}: its build started, but it couldn't be taken off the script: {}",
+            store::text(script, "title"),
+            error.message
         );
     }
 }

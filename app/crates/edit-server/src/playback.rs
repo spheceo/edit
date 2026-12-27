@@ -558,12 +558,10 @@ pub fn request(
             Some(running) => {
                 start_next = false;
                 if behind {
-                    crate::diag::info(
+                    crate::diag::info!(
                         "playback",
-                        &format!(
-                            "{id}: smooth playback waits behind {}'s, which someone else is watching",
-                            running.project
-                        ),
+                        "{id}: smooth playback waits behind {}'s, which someone else is watching",
+                        running.project
                     );
                 } else {
                     running.cancel.store(true, Ordering::Release);
@@ -589,13 +587,11 @@ pub fn request_quietly(app: &Arc<App>, id: &str) {
     };
     let seconds = live.project.duration() as f64 / live.project.fps().max(1.0);
     if seconds > AUTO_RENDER_MAX_SECONDS {
-        crate::diag::info(
+        crate::diag::info!(
             "playback",
-            &format!(
-                "{}: not auto-rendering {} minutes of smooth playback after a turn; it renders when watched",
-                live.project.name,
-                (seconds / 60.0).round()
-            ),
+            "{}: not auto-rendering {} minutes of smooth playback after a turn; it renders when watched",
+            live.project.name,
+            (seconds / 60.0).round()
         );
         return;
     }
@@ -670,10 +666,7 @@ fn next(app: &Arc<App>) {
             move || run(&thread_app, &id, rev, project)
         });
     if let Err(error) = spawned {
-        crate::diag::error(
-            "playback",
-            &format!("{id}: smooth playback couldn't start: {error}"),
-        );
+        crate::diag::error!("playback", "{id}: smooth playback couldn't start: {error}");
         app.playback.state.lock().running = None;
     }
 }
@@ -829,22 +822,21 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
                 keep_recent(app);
                 "rendered here"
             };
-            crate::diag::info(
+            crate::diag::info!(
                 "playback",
-                &format!(
-                    "{}: smooth playback of {} frames {how} in {}",
-                    project.name,
-                    project.duration(),
-                    crate::diag::human(started.elapsed().as_secs_f64() * 1000.0)
-                ),
+                "{}: smooth playback of {} frames {how} in {}",
+                project.name,
+                project.duration(),
+                crate::diag::human(started.elapsed().as_secs_f64() * 1000.0)
             );
         }
         Ok(false) => {}
         Err(error) => {
             if !cancel.load(Ordering::Acquire) {
-                crate::diag::warn(
+                crate::diag::warn!(
                     "playback",
-                    &format!("{}: smooth playback couldn't render: {error}", project.name),
+                    "{}: smooth playback couldn't render: {error}",
+                    project.name
                 );
                 app.playback
                     .state
@@ -901,9 +893,9 @@ fn turn(
             if cancel.load(Ordering::Acquire) {
                 return;
             }
-            crate::diag::info(
+            crate::diag::info!(
                 "playback",
-                &format!("{id}: smooth playback gives its place to an export; it carries on after"),
+                "{id}: smooth playback gives its place to an export; it carries on after"
             );
             {
                 let mut state = app.playback.state.lock();
@@ -929,9 +921,9 @@ fn turn(
         TurnAsk::Now(place) => Some(place),
         TurnAsk::Later(turn, receiver) => {
             set_waiting(app, cancel, true);
-            crate::diag::info(
+            crate::diag::info!(
                 "playback",
-                &format!("{id}: smooth playback waits for the export rendering"),
+                "{id}: smooth playback waits for the export rendering"
             );
             publish(app, id);
             let got = loop {
@@ -1118,13 +1110,11 @@ fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result
         if !retry || cancel.load(Ordering::Acquire) {
             return Ok(whole);
         }
-        crate::diag::warn(
+        crate::diag::warn!(
             "playback",
-            &format!(
-                "{}: smooth playback stopped advancing for {}s with VideoToolbox; using libx264",
-                project.name,
-                limit.as_secs()
-            ),
+            "{}: smooth playback stopped advancing for {}s with VideoToolbox; using libx264",
+            project.name,
+            limit.as_secs()
         );
         options.hardware = false;
         whole = true;
@@ -1402,7 +1392,7 @@ pub fn attach(app: &Arc<App>) {
             };
             if let Some(change) = &event.change {
                 let id = change.id.clone();
-                let _ = tokio::task::spawn_blocking(move || publish(&app, &id)).await;
+                let _ = crate::spawn_blocking(move || publish(&app, &id)).await;
                 continue;
             }
             let quick = event.text.contains("\"type\":\"export\"")
@@ -1417,7 +1407,7 @@ pub fn attach(app: &Arc<App>) {
                 Some("export") => {
                     let state = value.text("state");
                     if state != "running" && state != "queued" {
-                        let _ = tokio::task::spawn_blocking(move || next(&app)).await;
+                        let _ = crate::spawn_blocking(move || next(&app)).await;
                     }
                 }
                 Some("agent") if value.string("event") == Some("status") => {
@@ -1447,8 +1437,7 @@ pub fn attach(app: &Arc<App>) {
                             return;
                         }
                         let _ =
-                            tokio::task::spawn_blocking(move || request_quietly(&app, &project))
-                                .await;
+                            crate::spawn_blocking(move || request_quietly(&app, &project)).await;
                     });
                 }
                 _ => {}

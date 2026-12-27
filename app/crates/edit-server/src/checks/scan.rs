@@ -821,7 +821,7 @@ pub fn issues(app: &Arc<App>, view: &View, live: Option<&Live>) -> (Vec<Value>, 
         let state = match scan(&app, &live, &windows).await {
             Ok(found) => State::Done(found),
             Err(error) => {
-                crate::diag::warn("picture scan", &format!("{id}: {error}"));
+                crate::diag::warn!("picture scan", "{id}: {error}");
                 State::Failed(Instant::now())
             }
         };

@@ -749,7 +749,7 @@ fn load_chat(app: &App, key: &str) -> Chat {
             chat
         }
         Err(error) => {
-            diag::warn("agent", &format!("agent chat {}: {error}", path.display()));
+            diag::warn!("agent", "agent chat {}: {error}", path.display());
             let aside = path.with_extension(format!("unreadable-{}", now_ms()));
             let _ = std::fs::rename(&path, aside);
             Chat::default()
@@ -866,7 +866,7 @@ pub async fn ensure_loaded(app: &Arc<App>, key: &str) {
         return;
     }
     let (app2, key2) = (Arc::clone(app), key.to_owned());
-    let loaded = tokio::task::spawn_blocking(move || load_chat(&app2, &key2))
+    let loaded = crate::spawn_blocking(move || load_chat(&app2, &key2))
         .await
         .unwrap_or_default();
     app.agent
@@ -1050,7 +1050,7 @@ async fn optional_provider_status(app: &Arc<App>, provider: &'static str) -> Val
     let status = match provider {
         "opencode" => {
             let binary = app.agent.binary_opencode().await;
-            tokio::task::spawn_blocking(move || opencode::check(binary))
+            crate::spawn_blocking(move || opencode::check(binary))
                 .await
                 .unwrap_or_else(
                     |_| json!({ "provider": "opencode", "ready": false, "state": "missing" }),
@@ -1058,7 +1058,7 @@ async fn optional_provider_status(app: &Arc<App>, provider: &'static str) -> Val
         }
         "codex" => {
             let binary = app.agent.binary_codex().await;
-            tokio::task::spawn_blocking(move || codex::check(binary))
+            crate::spawn_blocking(move || codex::check(binary))
                 .await
                 .unwrap_or_else(
                     |_| json!({ "provider": "codex", "ready": false, "state": "missing" }),
@@ -1087,7 +1087,7 @@ async fn claude_status(app: &Arc<App>) -> Value {
         }
     }
     let found = binary(app).await;
-    let status = tokio::task::spawn_blocking(move || claude::check(found))
+    let status = crate::spawn_blocking(move || claude::check(found))
         .await
         .unwrap_or_else(|_| json!({ "provider": "claude", "ready": false, "state": "missing" }));
     if status.boolean("ready") == Some(true) {
@@ -1130,10 +1130,7 @@ async fn claude_models(app: &Arc<App>, refresh: bool) -> Result<Catalog, String>
             let app = Arc::clone(app);
             tokio::spawn(async move {
                 if let Err(error) = fetch_models(&app).await {
-                    diag::warn(
-                        "agent",
-                        &format!("refreshing Claude Code's models: {error}"),
-                    );
+                    diag::warn!("agent", "refreshing Claude Code's models: {error}");
                 }
             });
         }
@@ -1241,14 +1238,12 @@ fn freshen_models(app: &Arc<App>) {
         tokio::time::sleep(timing.models_delay).await;
         let Some(app) = weak.upgrade() else { return };
         match fetch_models(&app).await {
-            Ok(found) => diag::info(
+            Ok(found) => diag::info!(
                 "agent",
-                &format!("Claude Code's models: {}", models::names(&found.models)),
+                "Claude Code's models: {}",
+                models::names(&found.models)
             ),
-            Err(error) => diag::warn(
-                "agent",
-                &format!("refreshing Claude Code's models: {error}"),
-            ),
+            Err(error) => diag::warn!("agent", "refreshing Claude Code's models: {error}"),
         }
     });
 }
@@ -1340,7 +1335,7 @@ async fn hold_for_plan(
         let offset = plan::offset_for(said).await;
         if app.agent.limit.note(said, now_ms(), offset) {
             let home = app.store.home().to_path_buf();
-            let _ = tokio::task::spawn_blocking(move || plan::limit_hit(&home, now_ms())).await;
+            let _ = crate::spawn_blocking(move || plan::limit_hit(&home, now_ms())).await;
         }
     }
     let now = now_ms();
@@ -1541,7 +1536,7 @@ async fn resume_pending(app: &Arc<App>, key: &str, pending: Pending, plan: bool)
 /// Whether this machine may change the project now (a cloud project's lock), asked off the async workers.
 pub async fn may_write(app: &Arc<App>, project: &str) -> Result<(), String> {
     let (projects, id) = (Arc::clone(&app.cloud_projects), project.to_owned());
-    tokio::task::spawn_blocking(move || projects.may_write_blocking(&id, false, false))
+    crate::spawn_blocking(move || projects.may_write_blocking(&id, false, false))
         .await
         .map_err(|error| format!("checking the project's lock crashed: {error}"))?
 }
@@ -1834,7 +1829,7 @@ fn still_on(app: &App, key: &str, generation: u64) -> bool {
 async fn workshop(app: &Arc<App>, project: &str) -> PathBuf {
     let dir = crate::effects::root(&app.store, project);
     let made = dir.clone();
-    let real = tokio::task::spawn_blocking(move || {
+    let real = crate::spawn_blocking(move || {
         let _ = std::fs::create_dir_all(&made);
         match std::fs::canonicalize(&made) {
             Ok(real) => {
@@ -2032,9 +2027,9 @@ async fn claude_turn(
         vec![agent_event(key, "status", json!({ "running": true }))],
     );
     if !updated.is_empty() {
-        diag::info(
+        diag::info!(
             "agent",
-            &format!("{key}: told the resumed session what changed in the tools"),
+            "{key}: told the resumed session what changed in the tools"
         );
     }
     let prompt = turn_prompt(
@@ -2269,12 +2264,10 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
     )
     .await;
     if tools_missing {
-        diag::warn(
+        diag::warn!(
             "agent",
-            &format!(
-                "{key}: Edit's tools didn't connect for this turn; starting it again ({} of {EDIT_TOOLS_RETRIES})",
-                run.attempt + 1
-            ),
+            "{key}: Edit's tools didn't connect for this turn; starting it again ({} of {EDIT_TOOLS_RETRIES})",
+            run.attempt + 1
         );
         tokio::time::sleep(app.agent.timing().edit_tools_wait).await;
         let on = {
@@ -2321,7 +2314,7 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
                     let ms = result.unsigned("duration_ms").unwrap_or(0);
                     let session_id = result.owned_string("session_id");
                     let home = app.store.home().to_path_buf();
-                    tokio::task::spawn_blocking(move || {
+                    crate::spawn_blocking(move || {
                         plan::record(&home, &label, total, now_ms(), ms, session_id.as_deref())
                     })
                     .await
@@ -2347,16 +2340,14 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
                 + tokens("cache_read_input_tokens");
             let cost =
                 spent.map_or_else(String::new, |spent| format!("; ${spent:.2} at API prices"));
-            diag::info(
+            diag::info!(
                 "agent",
-                &format!(
-                    "{key}: the Claude turn took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
-                    diag::human(f64::from(u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX))),
-                    turn.calls,
-                    turn.tools,
-                    tokens("cache_read_input_tokens"),
-                    tokens("output_tokens"),
-                ),
+                "{key}: the Claude turn took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
+                diag::human(f64::from(u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX))),
+                turn.calls,
+                turn.tools,
+                tokens("cache_read_input_tokens"),
+                tokens("output_tokens"),
             );
         }
         None => {
@@ -2367,12 +2358,10 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
                 }
             }
             if !stderr.is_empty() {
-                diag::warn(
+                diag::warn!(
                     "agent",
-                    &format!(
-                        "{key}: Claude Code ended without a result: {}",
-                        diag::gist(&stderr, 300)
-                    ),
+                    "{key}: Claude Code ended without a result: {}",
+                    diag::gist(&stderr, 300)
                 );
             }
             error = Some(
@@ -2532,7 +2521,7 @@ async fn opencode_turn(
         None
     } else {
         let cache = app.store.cache_dir();
-        let (scratch, files) = tokio::task::spawn_blocking(move || {
+        let (scratch, files) = crate::blocking(move || {
             use base64::Engine as _;
             let scratch = crate::effects::Scratch::new(&cache, "opencode-")
                 .map_err(|error| format!("a folder for OpenCode's pictures: {error}"))?;
@@ -2555,8 +2544,7 @@ async fn opencode_turn(
             }
             Ok::<_, String>((scratch, files))
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .await??;
         options.files = files;
         Some(scratch)
     };
@@ -2606,15 +2594,14 @@ async fn write_opencode_config(
     let text =
         serde_json::to_string_pretty(&opencode::config(system, &url, app.api_token.as_deref()))
             .map_err(|error| format!("OpenCode's config: {error}"))?;
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         std::fs::create_dir_all(&config_dir)
             .map_err(|error| format!("OpenCode's config folder: {error}"))?;
         crate::files::write_atomic(&config_path, text.as_bytes())
             .map_err(|error| format!("OpenCode's config: {error}"))?;
         Ok::<_, String>((config_path, config_dir))
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 /// What an OpenCode turn's follower needs to start it again.
@@ -2771,19 +2758,17 @@ async fn follow_translated(app: Arc<App>, mut run: TranslatedTurn, session: Runn
                 + tokens("cache_read_input_tokens");
             let cost =
                 spent.map_or_else(String::new, |spent| format!("; ${spent:.2} at API prices"));
-            diag::info(
+            diag::info!(
                 "agent",
-                &format!(
-                    "{key}: the {provider} turn ({}) took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
-                    run.model,
-                    diag::human(f64::from(
-                        u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX)
-                    )),
-                    turn.calls,
-                    turn.tools,
-                    tokens("cache_read_input_tokens"),
-                    tokens("output_tokens"),
-                ),
+                "{key}: the {provider} turn ({}) took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
+                run.model,
+                diag::human(f64::from(
+                    u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX)
+                )),
+                turn.calls,
+                turn.tools,
+                tokens("cache_read_input_tokens"),
+                tokens("output_tokens"),
             );
         }
         None => {
@@ -2794,12 +2779,10 @@ async fn follow_translated(app: Arc<App>, mut run: TranslatedTurn, session: Runn
                 }
             }
             if !stderr.is_empty() {
-                diag::warn(
+                diag::warn!(
                     "agent",
-                    &format!(
-                        "{key}: {provider} ended without a result: {}",
-                        diag::gist(&stderr, 300)
-                    ),
+                    "{key}: {provider} ended without a result: {}",
+                    diag::gist(&stderr, 300)
                 );
             }
             error = Some(format!(
@@ -2820,11 +2803,9 @@ async fn follow_translated(app: Arc<App>, mut run: TranslatedTurn, session: Runn
             }
             save(&app, &key);
             if fresh && turn.calls == 0 {
-                diag::warn(
+                diag::warn!(
                     "agent",
-                    &format!(
-                        "{key}: {provider} no longer has the conversation; starting a new one"
-                    ),
+                    "{key}: {provider} no longer has the conversation; starting a new one"
                 );
                 let entries = {
                     let mut state = app.agent.state.lock();
@@ -2921,7 +2902,7 @@ async fn codex_turn(
         let cache = app.store.cache_dir();
         let shown = cache.join(crate::mcp::TOOL_PICTURES).join(&project);
         let media = app.store.uploads_dir(&project);
-        let (scratch, images, files) = tokio::task::spawn_blocking(move || {
+        let (scratch, images, files) = crate::blocking(move || {
             use base64::Engine as _;
             let scratch = crate::effects::Scratch::new(&cache, "codex-")
                 .map_err(|error| format!("a folder for Codex's temporary files: {error}"))?;
@@ -2956,8 +2937,7 @@ async fn codex_turn(
             };
             Ok::<_, String>((scratch, images, files))
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .await??;
         options.images = images;
         options.files = Some(files);
         Some(scratch)
@@ -3098,7 +3078,7 @@ fn turn_ended(app: &Arc<App>, key: &str, error: Option<String>) {
                     )
                     .await
                     {
-                        diag::warn("agent", &format!("retrying the turn in {key}: {error}"));
+                        diag::warn!("agent", "retrying the turn in {key}: {error}");
                     }
                 }
                 app.agent.state.lock().retrying.remove(&key);
@@ -3331,7 +3311,7 @@ fn send_queued(app: &Arc<App>, key: &str) -> bool {
     let (app, key) = (Arc::clone(app), key.to_owned());
     tokio::spawn(async move {
         if let Err(error) = send_queued_now(&app, &key, next).await {
-            diag::warn("agent", &format!("sending {key}'s queued message: {error}"));
+            diag::warn!("agent", "sending {key}'s queued message: {error}");
         }
         app.agent.state.lock().queued.remove(&key);
     });
@@ -3448,9 +3428,9 @@ pub async fn stop(app: &Arc<App>, key: &str, clear_queue: bool, cancel_renders: 
     if cancel_renders {
         let cancelled = app.effects.renders.cancel(project_of(key), None);
         if cancelled > 0 {
-            diag::info(
+            diag::info!(
                 "agent",
-                &format!("{key}: cancelled {cancelled} effect render(s) on stop"),
+                "{key}: cancelled {cancelled} effect render(s) on stop"
             );
         }
     }
@@ -3486,12 +3466,10 @@ pub async fn stop(app: &Arc<App>, key: &str, clear_queue: bool, cancel_renders: 
                 chat.generation == generation && chat.running
             };
             if stuck {
-                diag::warn(
+                diag::warn!(
                     "agent",
-                    &format!(
-                        "{key}: the turn didn't end {} s after stop; ending it here",
-                        grace.as_secs()
-                    ),
+                    "{key}: the turn didn't end {} s after stop; ending it here",
+                    grace.as_secs()
                 );
                 abandon(&app, &key, "Stopped.");
             }
@@ -3501,9 +3479,9 @@ pub async fn stop(app: &Arc<App>, key: &str, clear_queue: bool, cancel_renders: 
     if let Some(session) = session {
         if let Err(error) = session.interrupt(grace).await {
             // The agent couldn't be told: end the turn here rather than leave it running on screen.
-            diag::warn(
+            diag::warn!(
                 "agent",
-                &format!("stopping the turn in {key}: {error}; ending it here"),
+                "stopping the turn in {key}: {error}; ending it here"
             );
             abandon(app, key, "Stopped.");
         }
@@ -3733,12 +3711,10 @@ pub fn check_stalls(app: &Arc<App>) {
         .collect();
     for (key, heard, ran) in running {
         if ran.is_some_and(|ran| ran >= timing.longest) {
-            diag::warn(
+            diag::warn!(
                 "agent",
-                &format!(
-                    "{key}: the turn has run {}, Edit's longest; ending it",
-                    diag::human(timing.longest.as_secs_f64() * 1000.0)
-                ),
+                "{key}: the turn has run {}, Edit's longest; ending it",
+                diag::human(timing.longest.as_secs_f64() * 1000.0)
             );
             abandon(
                 app,
@@ -3755,12 +3731,10 @@ pub fn check_stalls(app: &Arc<App>) {
         if quiet < timing.stall {
             continue;
         }
-        diag::warn(
+        diag::warn!(
             "agent",
-            &format!(
-                "{key}: nothing from the agent or Edit's tools for {}; ending the turn",
-                diag::human(quiet.as_secs_f64() * 1000.0)
-            ),
+            "{key}: nothing from the agent or Edit's tools for {}; ending the turn",
+            diag::human(quiet.as_secs_f64() * 1000.0)
         );
         abandon(
             app,
@@ -3846,10 +3820,7 @@ async fn resume_turn(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
     if app.agent.running(&key) {
         return Ok(());
     }
-    diag::info(
-        "agent",
-        &format!("{key}: carrying on the turn the restart cut short"),
-    );
+    diag::info!("agent", "{key}: carrying on the turn the restart cut short");
     let updates: Vec<Entry> = {
         let mut state = app.agent.state.lock();
         chat_mut(&mut state, app, &key)
@@ -3886,7 +3857,7 @@ async fn resume_turn(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
     let app = Arc::clone(app);
     tokio::spawn(async move {
         if let Err(error) = send(&app, &key, &words, None, None, "", Vec::new()).await {
-            diag::warn("agent", &format!("carrying on the turn in {key}: {error}"));
+            diag::warn!("agent", "carrying on the turn in {key}: {error}");
         }
     });
     Ok(())
@@ -4037,10 +4008,9 @@ pub async fn ask(
             .and_then(|result| result.get("duration_ms"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let _ = tokio::task::spawn_blocking(move || {
-            plan::record(&home, &label, total, now_ms(), ms, None)
-        })
-        .await;
+        let _ =
+            crate::spawn_blocking(move || plan::record(&home, &label, total, now_ms(), ms, None))
+                .await;
     }
     answer
 }

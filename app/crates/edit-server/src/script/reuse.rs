@@ -454,21 +454,19 @@ pub async fn read_all(app: &App, script: &mut Value) -> Result<bool, String> {
         let Some(earlier) = earlier else { continue };
         match read_earlier(app, &earlier, &url).await {
             Ok(found) => {
-                diag::info(
+                diag::info!(
                     "script",
-                    &format!(
-                        "{name}: reused case {url}'s script read from “{}”",
-                        found.title
-                    ),
+                    "{name}: reused case {url}'s script read from “{}”",
+                    found.title
                 );
                 set("scriptText", found.text);
                 set("script", found.doc);
                 set("scriptTitle", found.title);
                 set("narration", found.narration);
             }
-            Err(error) => diag::warn(
+            Err(error) => diag::warn!(
                 "script",
-                &format!("{name}: reused case {url}'s earlier script ({earlier}) couldn't be read: {error}"),
+                "{name}: reused case {url}'s earlier script ({earlier}) couldn't be read: {error}"
             ),
         }
     }
@@ -691,13 +689,11 @@ async fn pick_missing(app: &Arc<App>, job: &Job, dir: &Path) -> Result<Picked, S
                 found.push((part.clone(), moments));
             }
             Err(error) => {
-                diag::warn(
+                diag::warn!(
                     "script",
-                    &format!(
-                        "{}: moments of reused case {} weren't picked: {error}",
-                        store::text(&script, "title"),
-                        store::text(part, "title")
-                    ),
+                    "{}: moments of reused case {} weren't picked: {error}",
+                    store::text(&script, "title"),
+                    store::text(part, "title")
                 );
                 done.failed.get_or_insert(error);
             }

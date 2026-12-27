@@ -320,10 +320,7 @@ pub fn in_page<T>(
                             "The map still could not load after a retry. {error}"
                         ));
                     }
-                    crate::diag::warn(
-                        "maps",
-                        &format!("{owner}: {error}. Retrying on a fresh page."),
-                    );
+                    crate::diag::warn!("maps", "{owner}: {error}. Retrying on a fresh page.");
                     drop(page.take());
                 } else if !gone || attempt >= 1 {
                     break Err(error);
@@ -766,10 +763,7 @@ pub fn draw_frames(
         Ok(()) => {}
         // WebKit is the render's faster way, never the only one: Chrome draws it then, as the render would.
         Err(error) if webkit => {
-            crate::diag::warn(
-                "effects",
-                &format!("{project}: {name}'s frames on demand failed in WebKit ({error}); drawing them in Chrome"),
-            );
+            crate::diag::warn!("effects", "{project}: {name}'s frames on demand failed in WebKit ({error}); drawing them in Chrome");
             drawn.clear();
             draw(false, &mut drawn)?;
         }
@@ -922,11 +916,7 @@ pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f
             let first = {
                 let app = Arc::clone(app);
                 let (project, name) = (project.to_owned(), name.to_owned());
-                tokio::task::spawn_blocking(move || {
-                    look(&app, &project, &name, Some(&[]), 960, true)
-                })
-                .await
-                .map_err(|error| error.to_string())??
+                crate::blocking(move || look(&app, &project, &name, Some(&[]), 960, true)).await??
             };
             let wrong: Vec<String> = first
                 .errors
@@ -961,12 +951,11 @@ pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f
             let imported = {
                 let app = Arc::clone(app);
                 let (project, name) = (project.to_owned(), name.to_owned());
-                tokio::task::spawn_blocking(move || {
+                crate::blocking(move || {
                     let still = still.to_string_lossy().into_owned();
                     crate::import::import_effect(&app, &project, &name, still)
                 })
-                .await
-                .map_err(|error| error.to_string())??
+                .await??
             };
             imported
                 .added

@@ -199,10 +199,7 @@ pub async fn names_for(
     match written {
         Ok(names) => {
             let count = names.len();
-            diag::info(
-                "research",
-                &format!("{id}: {count} names for the transcriber"),
-            );
+            diag::info!("research", "{id}: {count} names for the transcriber");
             names
         }
         Err(error) => {

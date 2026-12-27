@@ -116,7 +116,7 @@ pub(super) async fn ranges(
         else {
             return out;
         };
-        let Ok(Ok(index)) = tokio::task::spawn_blocking(move || mp4_index::from_moov(&bytes)).await
+        let Ok(Ok(index)) = crate::spawn_blocking(move || mp4_index::from_moov(&bytes)).await
         else {
             return out;
         };
@@ -131,7 +131,7 @@ pub(super) async fn ranges(
         }
         index
     };
-    let samples = tokio::task::spawn_blocking(move || sample_ranges(&index, from, to))
+    let samples = crate::spawn_blocking(move || sample_ranges(&index, from, to))
         .await
         .unwrap_or_default();
     out.extend(samples);

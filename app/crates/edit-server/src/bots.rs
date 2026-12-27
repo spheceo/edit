@@ -412,9 +412,7 @@ async fn specs() -> Specs {
     if let Some(read) = READ.get() {
         return read.clone();
     }
-    let read = tokio::task::spawn_blocking(read_specs)
-        .await
-        .unwrap_or_default();
+    let read = crate::spawn_blocking(read_specs).await.unwrap_or_default();
     READ.get_or_init(|| read).clone()
 }
 
@@ -664,7 +662,7 @@ async fn teach(
         crate::lanes::remember(&app, &place, &args).await
     }
     .map_err(bad)?;
-    diag::info("bots", &format!("a bot taught {key}'s {lane}: {said}"));
+    diag::info!("bots", "a bot taught {key}'s {lane}: {said}");
     Ok(Json(json!({ "said": said.trim() })).into_response())
 }
 
@@ -926,7 +924,7 @@ async fn report(
     }
     let sent = send_diagnostics(&app, &format!("Reported: {title}\n{what}")).await;
     if let Err(why) = &sent {
-        diag::warn("bots", &format!("a problem report's diagnostics: {why}"));
+        diag::warn!("bots", "a problem report's diagnostics: {why}");
     }
     let issue = app
         .relay
@@ -1395,7 +1393,7 @@ async fn tell(app: &Arc<App>, event: &Value) {
             Err(error) => said = error.message().to_owned(),
         }
     }
-    diag::warn("bots", &format!("telling the person's bots: {said}"));
+    diag::warn!("bots", "telling the person's bots: {said}");
 }
 
 #[cfg(test)]

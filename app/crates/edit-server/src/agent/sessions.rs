@@ -225,19 +225,17 @@ pub fn start(app: &Arc<App>) {
         tokio::time::sleep(FIRST).await;
         loop {
             let Some(app) = weak.upgrade() else { return };
-            let swept = tokio::task::spawn_blocking(move || {
+            let swept = crate::spawn_blocking(move || {
                 sweep(&app, &sessions_root(), crate::files::now_ms(), false)
             })
             .await
             .unwrap_or_default();
             if swept.sessions > 0 {
-                diag::info(
+                diag::info!(
                     "agent",
-                    &format!(
-                        "{} of the agent's old sessions removed ({} MB)",
-                        swept.sessions,
-                        swept.bytes / 1_000_000
-                    ),
+                    "{} of the agent's old sessions removed ({} MB)",
+                    swept.sessions,
+                    swept.bytes / 1_000_000
                 );
             }
             tokio::time::sleep(EVERY).await;

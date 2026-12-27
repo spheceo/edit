@@ -356,7 +356,7 @@ impl Kept {
                 )
             });
         if let Err(error) = written {
-            crate::diag::warn("subtitles", &format!("{id}: keeping a hand fix: {error}"));
+            crate::diag::warn!("subtitles", "{id}: keeping a hand fix: {error}");
         }
     }
 

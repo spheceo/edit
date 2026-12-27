@@ -103,11 +103,8 @@ impl Trial {
             .get_or_init(|| async {
                 let input = self.input.clone();
                 let cancel = self.cancel.clone();
-                tokio::task::spawn_blocking(move || {
-                    repair_overlays(input, &cancel, &scan, options.guides)
-                })
-                .await
-                .map_err(|e| e.to_string())?
+                crate::blocking(move || repair_overlays(input, &cancel, &scan, options.guides))
+                    .await?
             })
             .await;
         let made = made.as_ref().map_err(Clone::clone)?;
@@ -121,9 +118,7 @@ impl Trial {
             .get_or_init(|| async {
                 let (input, cancel, expected) =
                     (self.input.clone(), self.cancel.clone(), corner.to_owned());
-                tokio::task::spawn_blocking(move || repair(input, &cancel, Some(&expected)))
-                    .await
-                    .map_err(|e| e.to_string())?
+                crate::blocking(move || repair(input, &cancel, Some(&expected))).await?
             })
             .await;
         let made = made.as_ref().map_err(Clone::clone)?;
@@ -324,9 +319,10 @@ impl media::Tools for Trial {
         let ok = item.string("status") == Some("completed")
             && item.boolean("success") != Some(false)
             && item.pointer("/result/isError").and_then(Value::as_bool) != Some(true);
-        crate::diag::info(
+        crate::diag::info!(
             "watermark",
-            &format!("Astra {name} {}", if ok { "completed" } else { "failed" }),
+            "Astra {name} {}",
+            if ok { "completed" } else { "failed" }
         );
         let mut audit = self.audit.lock();
         audit.viewed |= ok
@@ -363,9 +359,7 @@ pub(super) async fn run(
 ) -> Result<Repair, String> {
     let binary = app.agent.binary_codex().await.ok_or(codex::NOT_INSTALLED)?;
     let source = input.clone();
-    let info = tokio::task::spawn_blocking(move || edit_engine::media::probe(&source))
-        .await
-        .map_err(|e| e.to_string())??;
+    let info = crate::blocking(move || edit_engine::media::probe(&source)).await??;
     let ask = format!("Review this {:.3}s excerpt at {:.4} fps. It {} sound. Use up to {FRAMES} frame checks and {REPLAYS} replays. The video path is {}", info.duration, info.fps, if info.has_audio { "has" } else { "has no" }, input.with_file_name("overview.mp4").display());
     let cwd = input.parent().ok_or("Missing excerpt folder")?.to_owned();
     let instructions = format!(

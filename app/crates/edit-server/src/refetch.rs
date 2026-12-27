@@ -431,9 +431,7 @@ pub async fn bring(
         .clone()
         .ok_or_else(|| "it isn't in the cloud".to_owned())?;
     let (cache, key) = (app.store.cache_dir(), cloud.original.clone());
-    tokio::task::spawn_blocking(move || cloud_media::local_original_checked(&cache, &key, false))
-        .await
-        .map_err(|why| why.to_string())??;
+    crate::blocking(move || cloud_media::local_original_checked(&cache, &key, false)).await??;
     one_at_a_time(&cloud.source, bring_now(app, id, media, link, job, asked)).await
 }
 
@@ -551,7 +549,7 @@ async fn bring_now(
     let (probe, hex, size) = {
         let (worker, path) = (Arc::clone(app), file.clone());
         let known = want.clone().filter(|_| own);
-        tokio::task::spawn_blocking(move || -> Result<(Probe, String, u64), String> {
+        crate::blocking(move || -> Result<(Probe, String, u64), String> {
             let probe = edit_engine::media::probe(&path)?;
             let hex = match known {
                 Some(hex) => hex,
@@ -562,8 +560,7 @@ async fn bring_now(
                 .len();
             Ok((probe, hex, size))
         })
-        .await
-        .map_err(|error| error.to_string())??
+        .await??
     };
     let verdict = if own {
         Verdict::Same
@@ -575,10 +572,7 @@ async fn bring_now(
             confirm(app, id, asked).await?;
             let now = cloud_media::put_back(app, &file, &probe, &cloud, &media.name).await?;
             repoint_proxy(app, id, &cloud, &now, asked).await?;
-            diag::info(
-                "cloud",
-                &format!("{id}: {} is back in the cloud", media.name),
-            );
+            diag::info!("cloud", "{id}: {} is back in the cloud", media.name);
             Ok(Back::Same)
         }
         Verdict::Unlike(why) => Err(format!(
@@ -600,12 +594,10 @@ async fn bring_now(
                 .or_else(|| link.map(str::to_owned));
             repoint(app, id, media, made, origin, asked).await?;
             let note = "It came back as a new copy: the same footage and length, not the same file.";
-            diag::info(
+            diag::info!(
                 "cloud",
-                &format!(
-                    "{id}: {} came back as a new copy of it (sha256:{hex}, was {})",
-                    media.name, cloud.source
-                ),
+                "{id}: {} came back as a new copy of it (sha256:{hex}, was {})",
+                media.name, cloud.source
             );
             Ok(Back::New(note.to_owned()))
         }
@@ -685,7 +677,7 @@ async fn own_copy(
         original.to_owned(),
         want.map(str::to_owned),
     );
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         let found = cloud_media::local_original_checked(&cache, &key, false)?
             .or_else(|| Some(cloud_media::local_path(&cache, &key)).filter(|path| is_file(path)));
         let Some(found) = found else { return Ok(None) };
@@ -698,15 +690,14 @@ async fn own_copy(
         }
         Ok(Some(found))
     })
-    .await
-    .map_err(|why| why.to_string())?
+    .await?
 }
 
 /// Whether this Mac may write project `id` now: a person's work claims it (`asked`), Edit's own only while it's the
 /// one editing it. Blocking work kept off the thread.
 async fn claim(app: &Arc<App>, id: &str, asked: bool) -> Result<(), String> {
     let (worker, id) = (Arc::clone(app), id.to_owned());
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         if worker.cloud_projects.is_cloud(&id) {
             worker
                 .cloud_projects
@@ -714,8 +705,7 @@ async fn claim(app: &Arc<App>, id: &str, asked: bool) -> Result<(), String> {
         }
         Ok(())
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 /// Points every medium of `id` on `was`'s proxy at `now`'s, when it's another key (made again); nothing otherwise.
@@ -741,7 +731,7 @@ async fn repoint_proxy(
         was.proxy.clone(),
     );
     let (cache, port) = (app.store.cache_dir(), app.port());
-    let changed = tokio::task::spawn_blocking(move || -> Result<Vec<Media>, String> {
+    let changed = crate::blocking(move || -> Result<Vec<Media>, String> {
         let (_, changed) = worker.store.update(&id, "cloud", move |project| {
             let mut changed = Vec::new();
             let old_path = old
@@ -769,8 +759,7 @@ async fn repoint_proxy(
         }
         Ok(changed)
     })
-    .await
-    .map_err(|error| error.to_string())??;
+    .await??;
     for media in changed {
         app.media
             .ensure(&media.path, &crate::media::probe_of(&media), false);
@@ -796,7 +785,7 @@ async fn repoint(
     );
     let cache = app.store.cache_dir();
     let path = made.path.clone();
-    let saved = tokio::task::spawn_blocking(move || -> Result<Option<Media>, String> {
+    let saved = crate::blocking(move || -> Result<Option<Media>, String> {
         if worker.cloud_projects.is_cloud(&id) {
             worker
                 .cloud_projects
@@ -821,8 +810,7 @@ async fn repoint(
         }
         Ok(changed)
     })
-    .await
-    .map_err(|error| error.to_string())??;
+    .await??;
     let media = saved.ok_or_else(|| "it changed meanwhile".to_owned())?;
     app.media
         .ensure(&path, &crate::media::probe_of(&media), false);
@@ -851,11 +839,7 @@ async fn may_heal_now(app: &Arc<App>, id: &str) -> Result<Option<String>, String
     }
     let archived_here = {
         let (worker, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || {
-            cloud_media::no_footage(worker.store.home()).contains(&id)
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        crate::blocking(move || cloud_media::no_footage(worker.store.home()).contains(&id)).await?
     };
     if archived_here {
         return Ok(Some("it's archived here".to_owned()));
@@ -883,7 +867,7 @@ async fn may_come_back(app: &Arc<App>, media: &Media) -> bool {
     let here = {
         let (cache, media, original) =
             (app.store.cache_dir(), media.clone(), cloud.original.clone());
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             origin_of(&media, None).is_some_and(|origin| matches!(origin.place, Place::Drive(_)))
                 || cloud_media::local_original(&cache, &original, false).is_some()
                 || is_file(&cloud_media::local_path(&cache, &original))
@@ -929,7 +913,7 @@ fn note_stopped(home: &Path, key: &str) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Err(why) = write_atomic(&path, json!(kept).to_string().as_bytes()) {
-        diag::warn("cloud", &format!("keeping {key}'s cancel: {why}"));
+        diag::warn!("cloud", "keeping {key}'s cancel: {why}");
     }
 }
 
@@ -966,11 +950,9 @@ pub fn heal(app: &Arc<App>, id: &str, media_id: &str, source: &str) {
     args.insert("source".to_owned(), json!(source));
     app.jobs
         .begin(HEAL, id, args, &short_hash(source), Some("fetching again"));
-    diag::info(
+    diag::info!(
         "cloud",
-        &format!(
-            "{id}: {media_id} is missing in the cloud: fetching it again from where it came from"
-        ),
+        "{id}: {media_id} is missing in the cloud: fetching it again from where it came from"
     );
     let (app, id, media_id) = (Arc::clone(app), id.to_owned(), media_id.to_owned());
     tokio::spawn(async move { run_heal(&app, &id, &media_id, &key).await });
@@ -979,14 +961,12 @@ pub fn heal(app: &Arc<App>, id: &str, media_id: &str, source: &str) {
 async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
     let media = {
         let (app, id, media_id) = (Arc::clone(app), id.to_owned(), media_id.to_owned());
-        tokio::task::spawn_blocking(move || {
+        crate::blocking_option(move || {
             app.store
                 .get(&id)
                 .and_then(|live| live.project.media(&media_id).cloned())
         })
         .await
-        .ok()
-        .flatten()
     };
     let Some(media) = media.filter(|media| media.cloud.is_some()) else {
         app.jobs.end(key);
@@ -995,9 +975,10 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
     match may_heal_now(app, id).await {
         Ok(None) => {}
         Ok(Some(why)) => {
-            diag::info(
+            diag::info!(
                 "cloud",
-                &format!("{id}: {} isn't fetched back by itself: {why}", media.name),
+                "{id}: {} isn't fetched back by itself: {why}",
+                media.name
             );
             app.jobs.end(key);
             left_off(app, id, media).await;
@@ -1015,17 +996,19 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
             crate::missing_media::came_back(app, id, vec![(media, None)]).await;
         }
         Err(why) if !app.jobs.get(key).is_some_and(|job| job.live()) => {
-            diag::info(
+            diag::info!(
                 "cloud",
-                &format!("{id}: fetching {} again stopped ({why})", media.name),
+                "{id}: fetching {} again stopped ({why})",
+                media.name
             );
         }
         Err(why) => {
             // The project changed meanwhile (cleared, archived, opened elsewhere): nothing to try again.
             if let Ok(Some(now)) = may_heal_now(app, id).await {
-                diag::info(
+                diag::info!(
                     "cloud",
-                    &format!("{id}: fetching {} again stopped: {now}", media.name),
+                    "{id}: fetching {} again stopped: {now}",
+                    media.name
                 );
                 app.jobs.end(key);
                 left_off(app, id, media).await;
@@ -1035,12 +1018,10 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
             if failure::waits_by_itself(failure::kind_of(&failure)) {
                 app.jobs.wait(key, &failure, Some("fetching again"));
             } else {
-                diag::warn(
+                diag::warn!(
                     "cloud",
-                    &format!(
-                        "{id}: {} can't be fetched again by itself: {why}",
-                        media.name
-                    ),
+                    "{id}: {} can't be fetched again by itself: {why}",
+                    media.name
                 );
                 app.jobs.settle(key, State::Failed, Some(&why), None);
             }
@@ -1118,7 +1099,7 @@ pub fn lost(app: &Arc<App>, key: &str) {
     tokio::spawn(async move {
         let users = {
             let (app, key) = (Arc::clone(&app), key.clone());
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 let mut out = Vec::new();
                 for summary in app.store.list() {
                     if !may_heal_here(&app, &summary.id) {
@@ -1170,10 +1151,7 @@ pub(crate) async fn restore_proxy(app: &Arc<App>, id: &str, media: &Media, key: 
     };
     let result = one_at_a_time(&cloud.source, proxy::restore(app, id, media, key)).await;
     if let Err(why) = result {
-        diag::warn(
-            "cloud",
-            &format!("{id}: couldn't restore proxy {key}: {why}"),
-        );
+        diag::warn!("cloud", "{id}: couldn't restore proxy {key}: {why}");
     }
 }
 
@@ -1210,7 +1188,7 @@ pub(crate) async fn originals_gone(app: &Arc<App>, footage: Vec<Media>) -> Vec<M
     futures_util::stream::iter(doubtful.map(|media| async move {
         let cloud = media.cloud.clone()?;
         let (cache, key) = (app.store.cache_dir(), cloud.original.clone());
-        let here = tokio::task::spawn_blocking(move || {
+        let here = crate::spawn_blocking(move || {
             cloud_media::local_original(&cache, &key, false).is_some()
                 || is_file(&cloud_media::local_path(&cache, &key))
         })
@@ -1249,10 +1227,7 @@ pub async fn look(app: &Arc<App>, id: &str) {
     }
     let project = {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || app.store.get(&id).map(|live| live.project))
-            .await
-            .ok()
-            .flatten()
+        crate::blocking_option(move || app.store.get(&id).map(|live| live.project)).await
     };
     let Some(project) = project else {
         return;
@@ -1321,7 +1296,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
             let (app, id) = (Arc::clone(&app), job.project.clone());
             tokio::spawn(async move {
                 let (worker, own) = (Arc::clone(&app), id.clone());
-                let found = tokio::task::spawn_blocking(move || {
+                let found = crate::spawn_blocking(move || {
                     let live = worker.store.get(&own)?;
                     live.project.media(&media).cloned()
                 });

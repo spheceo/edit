@@ -713,9 +713,10 @@ fn save(media: &Media, state: &State) {
             )
         });
     if let Err(error) = written {
-        diag::warn(
+        diag::warn!(
             "media",
-            &format!("keeping camera clock reads of {}: {error}", media.name),
+            "keeping camera clock reads of {}: {error}",
+            media.name
         );
     }
 }
@@ -794,7 +795,7 @@ impl File {
             .collect();
         let (input, size, fps) = (self.input.clone(), self.size, self.fps);
         let lines =
-            tokio::task::spawn_blocking(move || reads().read_at(&input, size, fps, region, &times))
+            crate::spawn_blocking(move || reads().read_at(&input, size, fps, region, &times))
                 .await
                 .map_err(|error| {
                     format!("reading the clock crashed ({error}); this is a bug in Edit")
@@ -810,7 +811,7 @@ impl File {
 
     async fn save(&self) {
         let (media, state) = (self.media.clone(), self.state.clone());
-        let _ = tokio::task::spawn_blocking(move || save(&media, &state)).await;
+        let _ = crate::spawn_blocking(move || save(&media, &state)).await;
     }
 
     fn reads(&self) -> Vec<Read> {
@@ -829,7 +830,7 @@ async fn locate(file: &mut File) -> Result<(), String> {
     }
     let duration = file.media.duration;
     let (input, size, fps) = (file.input.clone(), file.size, file.fps);
-    let anchors = tokio::task::spawn_blocking(move || -> Result<Vec<Anchor>, String> {
+    let anchors = crate::spawn_blocking(move || -> Result<Vec<Anchor>, String> {
         let reader = reads();
         let kept = reader.cached(&input).unwrap_or_default();
         let mut frames: Vec<Vec<Seen>> = kept
@@ -876,16 +877,14 @@ async fn locate(file: &mut File) -> Result<(), String> {
     file.state.region = (!anchors.is_empty()).then(|| region_of(&anchors));
     file.state.anchors = Some(anchors);
     file.save().await;
-    diag::info(
+    diag::info!(
         "media",
-        &format!(
-            "{}: camera clock {}",
-            file.media.name,
-            file.state.region.map_or_else(
-                || "none".to_owned(),
-                |region| format!("at {}", region.map(|one| one.to_string()).join(" "))
-            )
-        ),
+        "{}: camera clock {}",
+        file.media.name,
+        file.state.region.map_or_else(
+            || "none".to_owned(),
+            |region| format!("at {}", region.map(|one| one.to_string()).join(" "))
+        )
     );
     Ok(())
 }
@@ -1331,10 +1330,8 @@ async fn opened(media: &Media, budget: &Arc<AtomicI64>) -> Result<File, String> 
         ..State::default()
     };
     let wanted = media.clone();
-    let state = tokio::task::spawn_blocking(move || load(&wanted))
+    let state = crate::blocking_option(move || load(&wanted))
         .await
-        .ok()
-        .flatten()
         .unwrap_or(fresh);
     let input = edit_engine::media::analysis_input(Path::new(&media.path));
     let mut file = File::new(media.clone(), input, state, Arc::clone(budget));
@@ -1369,10 +1366,7 @@ pub async fn find(media: &[Media], times: &[String]) -> Result<Value, String> {
             Ok(file) if file.state.region.is_none() => no_clock.push(one.name.clone()),
             Ok(file) => files.push(file),
             Err(error) => {
-                diag::warn(
-                    "media",
-                    &format!("reading {}'s camera clock: {error}", one.name),
-                );
+                diag::warn!("media", "reading {}'s camera clock: {error}", one.name);
                 no_clock.push(format!("{} (couldn't be read: {error})", one.name));
             }
         }

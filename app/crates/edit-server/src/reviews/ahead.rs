@@ -163,10 +163,7 @@ impl Ahead {
                 Err(why) => {
                     let _ = std::fs::remove_file(&making.growing);
                     if !making.stop.flag.load(Ordering::Acquire) {
-                        crate::diag::warn(
-                            "review",
-                            &format!("{name}: the review copy wasn't made beside its export ({why}); making it after"),
-                        );
+                        crate::diag::warn!("review", "{name}: the review copy wasn't made beside its export ({why}); making it after");
                     }
                     false
                 }
@@ -348,7 +345,7 @@ impl Making {
         let stopping = Arc::clone(&self.stop);
         let growing = self.growing.clone();
         let frames = start;
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             copy::check_pieces(&pieces, &stopping)?;
             let written = edit_engine::chunks::frames_indexed(&growing)?;
             if written == frames {
@@ -357,8 +354,7 @@ impl Making {
                 Err(format!("it has {written} frames, not {frames}"))
             }
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .await??;
         std::fs::rename(&self.growing, &self.copy).map_err(|error| error.to_string())
     }
 

@@ -571,7 +571,7 @@ impl Inner {
             }
             Err(error) => {
                 cache.stamp = None;
-                diag::warn("jobs", &format!("couldn't note the running jobs: {error}"));
+                diag::warn!("jobs", "couldn't note the running jobs: {error}");
             }
         }
     }
@@ -1292,12 +1292,11 @@ fn postpone(job: &mut Job, failure: &Failure, encoder_busy: bool) -> Option<u64>
     if kind == FailureKind::Broken {
         job.state = State::Failed;
         job.error = Some(why);
-        diag::warn(
+        diag::warn!(
             "jobs",
-            &format!(
-                "{}: {}; it needs a fix in Edit (a new build tries it again)",
-                job.key, failure.message
-            ),
+            "{}: {}; it needs a fix in Edit (a new build tries it again)",
+            job.key,
+            failure.message
         );
         return None;
     }
@@ -1307,9 +1306,11 @@ fn postpone(job: &mut Job, failure: &Failure, encoder_busy: bool) -> Option<u64>
     job.put_off = Some(times + 1);
     if kind == FailureKind::Person && job.kind == "case" {
         job.until = Some(Until::Person);
-        diag::warn(
+        diag::warn!(
             "jobs",
-            &format!("{}: {}; waiting for the person", job.key, failure.message),
+            "{}: {}; waiting for the person",
+            job.key,
+            failure.message
         );
         return None;
     }
@@ -1321,22 +1322,22 @@ fn postpone(job: &mut Job, failure: &Failure, encoder_busy: bool) -> Option<u64>
     }
     let Some(at) = failure::next_try(kind, times, now, Some(failure), encoder_busy) else {
         job.until = Some(Until::Encoder);
-        diag::warn(
+        diag::warn!(
             "jobs",
-            &format!("{}: {}; waiting for the encoder", job.key, failure.message),
+            "{}: {}; waiting for the encoder",
+            job.key,
+            failure.message
         );
         return None;
     };
     job.retry_at = Some(at);
-    diag::warn(
+    diag::warn!(
         "jobs",
-        &format!(
-            "{}: {} ({}); trying it again by itself at {}",
-            job.key,
-            failure.message,
-            kind.name(),
-            iso(at)
-        ),
+        "{}: {} ({}); trying it again by itself at {}",
+        job.key,
+        failure.message,
+        kind.name(),
+        iso(at)
     );
     Some(at)
 }
@@ -1503,7 +1504,7 @@ impl Inner {
             return;
         }
         let looked = Arc::clone(&me);
-        let taken = tokio::task::spawn_blocking(move || looked.take_over_of(None, Some(&left)))
+        let taken = crate::spawn_blocking(move || looked.take_over_of(None, Some(&left)))
             .await
             .unwrap_or_default();
         start_all(&me, taken, &resumers, "restart").await;
@@ -1569,13 +1570,11 @@ impl Inner {
                     job.given_up =
                         Some(format!("cut short by {} restarts in a row", job.attempts + 1));
                     gave_up.push(job.clone());
-                    diag::warn(
+                    diag::warn!(
                         "jobs",
-                        &format!(
-                            "{} was cut short {} times; not starting it again (kept; unstick starts it again)",
-                            job.key,
-                            job.attempts + 1
-                        ),
+                        "{} was cut short {} times; not starting it again (kept; unstick starts it again)",
+                        job.key,
+                        job.attempts + 1
                     );
                 } else {
                     job.attempts += 1;
@@ -1608,10 +1607,7 @@ impl Inner {
     pub fn planned_restart(&self) {
         let note = json!({ "at": now_ms(), "pid": std::process::id() });
         if let Err(error) = write_atomic(&self.restart_note(), note.to_string().as_bytes()) {
-            diag::warn(
-                "jobs",
-                &format!("couldn't note the planned restart: {error}"),
-            );
+            diag::warn!("jobs", "couldn't note the planned restart: {error}");
         }
     }
 
@@ -1750,14 +1746,12 @@ impl Inner {
             }
         }
         if !keys.is_empty() {
-            diag::info(
+            diag::info!(
                 "jobs",
-                &format!(
-                    "{why}: {} waiting job{} woken ({})",
-                    keys.len(),
-                    if keys.len() == 1 { "" } else { "s" },
-                    keys.join(", ")
-                ),
+                "{why}: {} waiting job{} woken ({})",
+                keys.len(),
+                if keys.len() == 1 { "" } else { "s" },
+                keys.join(", ")
             );
         }
         for at in later {
@@ -1782,7 +1776,7 @@ impl Inner {
             (true, true)
         });
         if woke {
-            diag::info("jobs", &format!("{key}: {why}; tried again now"));
+            diag::info!("jobs", "{key}: {why}; tried again now");
             self.wake_soon();
         }
         woke
@@ -1825,14 +1819,12 @@ impl Inner {
             (!keys.is_empty(), keys)
         });
         if !keys.is_empty() {
-            diag::warn(
+            diag::warn!(
                 "jobs",
-                &format!(
-                    "{} row{} said running with nothing running, put to wait ({})",
-                    keys.len(),
-                    if keys.len() == 1 { "" } else { "s" },
-                    keys.join(", ")
-                ),
+                "{} row{} said running with nothing running, put to wait ({})",
+                keys.len(),
+                if keys.len() == 1 { "" } else { "s" },
+                keys.join(", ")
             );
         }
         keys
@@ -1861,7 +1853,7 @@ impl Inner {
             } else {
                 " (nothing holds it)"
             };
-            diag::warn("jobs", &format!("{}{held}", still_line(job, now)));
+            diag::warn!("jobs", "{}{held}", still_line(job, now));
         }
         said.retain(|key, _| rows.iter().any(|job| job.key == *key));
         rows
@@ -1921,7 +1913,7 @@ impl Inner {
         }
         let note = json!({ "kinds": next, "at": now_ms() });
         if let Err(error) = write_atomic(&self.held_file(), note.to_string().as_bytes()) {
-            diag::warn("jobs", &format!("couldn't hold the work back: {error}"));
+            diag::warn!("jobs", "couldn't hold the work back: {error}");
         }
         next
     }
@@ -1938,7 +1930,7 @@ impl Inner {
             let taken = {
                 let me = Arc::clone(&me);
                 let kinds = kinds.clone();
-                tokio::task::spawn_blocking(move || me.take_over(Some(&kinds)))
+                crate::spawn_blocking(move || me.take_over(Some(&kinds)))
                     .await
                     .unwrap_or_default()
             };
@@ -1982,7 +1974,7 @@ impl Inner {
         }
         self.keep_waking();
         let looked = Arc::clone(&me);
-        let (taken, soon) = tokio::task::spawn_blocking(move || {
+        let (taken, soon) = crate::spawn_blocking(move || {
             let me = looked;
             let taken = me.take_over(None);
             // A wait already there as this run starts gets its timer too when it's due before the next look.
@@ -2046,7 +2038,7 @@ impl Inner {
             return;
         };
         let looked = Arc::clone(&me);
-        let due = tokio::task::spawn_blocking(move || looked.due_now(kinds.as_deref()))
+        let due = crate::spawn_blocking(move || looked.due_now(kinds.as_deref()))
             .await
             .unwrap_or_default();
         if !due.is_empty() {
@@ -2085,7 +2077,7 @@ impl Inner {
                     continue;
                 }
                 let looked = Arc::clone(&me);
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::spawn_blocking(move || {
                     let now = now_ms();
                     looked.cut_short_unowned(now);
                     looked.still(now);
@@ -2169,7 +2161,7 @@ impl Inner {
             return Vec::new();
         };
         let looked = Arc::clone(&me);
-        let revived = tokio::task::spawn_blocking(move || {
+        let revived = crate::spawn_blocking(move || {
             let me = looked;
             me.change(|jobs| {
                 let mut revived = Vec::new();
@@ -2243,10 +2235,7 @@ async fn started(me: Arc<Inner>, job: Job, run: Resumer, why: &'static str) {
         } else {
             "its wait is over"
         };
-        diag::info(
-            "jobs",
-            &format!("starting {} again{from} ({reason})", job.key),
-        );
+        diag::info!("jobs", "starting {} again{from} ({reason})", job.key);
     };
     let mut going = tokio::spawn(run(job.clone()));
     let patience = Duration::from_millis(get(&me.timing.resume_ms));
@@ -2271,13 +2260,11 @@ async fn started(me: Arc<Inner>, job: Job, run: Resumer, why: &'static str) {
         }
         Err(_) => {
             say(&job);
-            diag::warn(
+            diag::warn!(
                 "jobs",
-                &format!(
-                    "{} is still starting after {} s; the others go on",
-                    job.key,
-                    patience.as_secs()
-                ),
+                "{} is still starting after {} s; the others go on",
+                job.key,
+                patience.as_secs()
             );
             // Left to it: its failure, however late, is settled all the same.
             tokio::spawn(async move {
@@ -2303,19 +2290,17 @@ fn failed_to_start(me: &Inner, job: &Job, error: Resume) {
     match error {
         Resume::Gone(why) => {
             me.end(&job.key);
-            diag::info("jobs", &format!("not starting {} again: {why}", job.key));
+            diag::info!("jobs", "not starting {} again: {why}", job.key);
         }
         Resume::Failed(failure) if job.kind != "turn" => {
             me.wait(&job.key, &failure, None);
         }
         Resume::Failed(failure) => {
             me.disown(&job.key);
-            diag::warn(
+            diag::warn!(
                 "jobs",
-                &format!(
-                    "couldn't start {} again (kept for the next start): {failure}",
-                    job.key
-                ),
+                "couldn't start {} again (kept for the next start): {failure}",
+                job.key
             );
         }
     }

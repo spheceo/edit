@@ -108,12 +108,11 @@ pub async fn hear(
     let cancel = Cancel(Arc::new(AtomicBool::new(false)));
     let stop = Arc::clone(&cancel.0);
     let (file, target) = (file.to_path_buf(), target.to_path_buf());
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         let _turn = turn;
         run(&path, &file, &target, length_ms, on_progress, &stop)
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 fn run(
@@ -257,14 +256,12 @@ fn run(
         return Err("Stopped.".into());
     }
     write_atomic(target, transcript.serialize().as_bytes()).map_err(|error| error.to_string())?;
-    diag::info(
+    diag::info!(
         "speech",
-        &format!(
-            "{}: {} words in {:.1} s",
-            file.display(),
-            transcript.words.len(),
-            heard.number("ms").unwrap_or(0.0) / 1000.0
-        ),
+        "{}: {} words in {:.1} s",
+        file.display(),
+        transcript.words.len(),
+        heard.number("ms").unwrap_or(0.0) / 1000.0
     );
     Ok(transcript)
 }
@@ -291,12 +288,10 @@ async fn transcribe_with(
     if helper().is_some() {
         match hear(file, target, length_ms, on_progress).await {
             Ok(transcript) => return Ok(transcript),
-            Err(error) => diag::warn(
+            Err(error) => diag::warn!(
                 "speech",
-                &format!(
-                    "{}: Apple's recogniser couldn't hear it ({error}), so Scribe does",
-                    file.display()
-                ),
+                "{}: Apple's recogniser couldn't hear it ({error}), so Scribe does",
+                file.display()
             ),
         }
     }

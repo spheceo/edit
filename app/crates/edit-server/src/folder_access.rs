@@ -276,7 +276,7 @@ impl FolderAccess {
         drop(asking);
         let access = Arc::clone(self);
         let root = root.to_owned();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             let started = Instant::now();
             let answer = match (access.probe)(Path::new(&root)) {
                 Ok(()) => Answer::Granted,
@@ -305,7 +305,7 @@ impl FolderAccess {
                 } else {
                     String::new()
                 };
-                crate::diag::info("access", &format!("{root}: {said}{after}"));
+                crate::diag::info!("access", "{root}: {said}{after}");
             }
             let _ = sender.send(true);
         });
@@ -461,10 +461,7 @@ pub async fn before_route(
             Some(live) => Some(live),
             None => {
                 let store_app = Arc::clone(&app);
-                tokio::task::spawn_blocking(move || store_app.store.get(&id))
-                    .await
-                    .ok()
-                    .flatten()
+                crate::blocking_option(move || store_app.store.get(&id)).await
             }
         };
         if let Some(live) = live {
@@ -479,10 +476,7 @@ pub async fn before_route(
     }
     if pattern.contains("export") || pattern.contains("share") {
         let home = app.store.home().to_path_buf();
-        let folder = tokio::task::spawn_blocking(move || saved_export_folder(&home))
-            .await
-            .ok()
-            .flatten();
+        let folder = crate::blocking_option(move || saved_export_folder(&home)).await;
         if let Some(root) = folder.and_then(|folder| access.root_of(&folder)) {
             if !access.answered(&root) && !roots.contains(&root) {
                 roots.push(root);

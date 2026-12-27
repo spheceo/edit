@@ -1034,7 +1034,7 @@ async fn ask_once(
     };
     let body = {
         let audio = audio.to_path_buf();
-        tokio::task::spawn_blocking(move || std::fs::read(audio))
+        crate::spawn_blocking(move || std::fs::read(audio))
             .await
             .map_err(|error| AskError::Audio(error.to_string()))?
             .map_err(|error| AskError::Audio(format!("reading the audio to send: {error}")))?
@@ -1076,12 +1076,10 @@ async fn hear_with(
                 Err(AskError::Busy(message)) if busy_tries < timing.busy.len() => {
                     let wait = timing.busy.get(busy_tries).copied().unwrap_or_default();
                     busy_tries += 1;
-                    diag::warn(
+                    diag::warn!(
                         "media",
-                        &format!(
-                            "transcription busy (429): asking again in {} s",
-                            wait.as_secs_f64().round()
-                        ),
+                        "transcription busy (429): asking again in {} s",
+                        wait.as_secs_f64().round()
                     );
                     let _ = message;
                     tokio::time::sleep(wait).await;
@@ -1126,9 +1124,9 @@ async fn ask(
 ) -> Result<Transcript, AskError> {
     match hear_with(app, timing, audio, keyterms, again).await {
         Err(AskError::NamesRefused { message, .. }) => {
-            diag::warn(
+            diag::warn!(
                 "media",
-                &format!("transcription refused the case's names ({message}); asking without them"),
+                "transcription refused the case's names ({message}); asking without them"
             );
             match hear_with(app, timing, audio, &[], again).await {
                 Err(AskError::NamesRefused { status, message }) => Err(AskError::Refused {
@@ -1180,9 +1178,10 @@ where
         let _ = std::fs::create_dir_all(parent);
     }
     if let Err(error) = crate::files::write_atomic(file, written.to_string().as_bytes()) {
-        diag::warn(
+        diag::warn!(
             "media",
-            &format!("keeping what was heard in {}: {error}", file.display()),
+            "keeping what was heard in {}: {error}",
+            file.display()
         );
     }
     Ok(transcript)
@@ -1235,7 +1234,7 @@ async fn encode_async(
     failure: &'static str,
     kbps: u32,
 ) -> Result<(), AskError> {
-    tokio::task::spawn_blocking(move || encode(&input, &out, failure, kbps))
+    crate::spawn_blocking(move || encode(&input, &out, failure, kbps))
         .await
         .map_err(|error| AskError::Audio(error.to_string()))?
 }
@@ -1252,7 +1251,7 @@ pub fn seconds_of(path: &Path) -> f64 {
 /// `seconds_of` off the async workers.
 pub async fn seconds(path: &Path) -> f64 {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || seconds_of(&path))
+    crate::spawn_blocking(move || seconds_of(&path))
         .await
         .unwrap_or(0.0)
 }
@@ -1417,12 +1416,10 @@ async fn job_hearing(
             if job.string("tag") == Some(tag.as_str())
                 && now.saturating_sub(job.number("at").unwrap_or(0.0) as u64) < JOB_KEPT_MS =>
         {
-            diag::info(
+            diag::info!(
                 "media",
-                &format!(
-                    "{source}: carrying on its hearing by link (job {})",
-                    job.text("id")
-                ),
+                "{source}: carrying on its hearing by link (job {})",
+                job.text("id")
             );
             job
         }
@@ -1445,14 +1442,12 @@ async fn job_hearing(
             let (id, request) = start_job(app, &key, keyterms, again).await?;
             let job = json!({ "id": id, "request": request, "key": key, "tag": tag, "at": now });
             if let Err(error) = crate::files::write_atomic(file, job.to_string().as_bytes()) {
-                diag::warn(
-                    "media",
-                    &format!("keeping its job in {}: {error}", file.display()),
-                );
+                diag::warn!("media", "keeping its job in {}: {error}", file.display());
             }
-            diag::info(
+            diag::info!(
                 "media",
-                &format!("{source}: heard by link ({}, job {id})", hours(seconds)),
+                "{source}: heard by link ({}, job {id})",
+                hours(seconds)
             );
             job
         }
@@ -1480,12 +1475,10 @@ async fn job_hearing(
                 return Err(failed);
             }
             Err(failed) if failed.temporary() => {
-                diag::warn(
+                diag::warn!(
                     "media",
-                    &format!(
-                        "{source}: asking for its hearing by link: {}; asking again",
-                        failed.message()
-                    ),
+                    "{source}: asking for its hearing by link: {}; asking again",
+                    failed.message()
                 );
             }
             Err(failed) => {
@@ -1523,11 +1516,9 @@ async fn hear_once(
         .await
         {
             Ok(heard) => return Ok(heard),
-            Err(AskError::JobsUnavailable(why)) => diag::info(
+            Err(AskError::JobsUnavailable(why)) => diag::info!(
                 "media",
-                &format!(
-                    "{source}: the relay can't hear it by link ({why}); sending it in one request"
-                ),
+                "{source}: the relay can't hear it by link ({why}); sending it in one request"
             ),
             Err(other) => return Err(other),
         }
@@ -1576,12 +1567,10 @@ async fn hear_once(
             ),
         });
     }
-    diag::info(
+    diag::info!(
         "media",
-        &format!(
-            "{source}: sent at {rate} kbps ({}: at {KBPS} kbps it's more than one request takes)",
-            hours(seconds)
-        ),
+        "{source}: sent at {rate} kbps ({}: at {KBPS} kbps it's more than one request takes)",
+        hours(seconds)
     );
     ask(app, timing, &smaller, keyterms, again).await
 }
@@ -1604,16 +1593,14 @@ async fn hear_clear(
     }
     let plain = hear_once(app, timing, source, audio, seconds, target, &[], false).await?;
     let clear = garbled_share(&plain.words) < garbled_share(&heard.words);
-    diag::warn(
+    diag::warn!(
         "media",
-        &format!(
-            "{source}: came back garbled with the case's names; heard again without them{}",
-            if clear {
-                ""
-            } else {
-                ", still garbled: kept as first heard"
-            }
-        ),
+        "{source}: came back garbled with the case's names; heard again without them{}",
+        if clear {
+            ""
+        } else {
+            ", still garbled: kept as first heard"
+        }
     );
     Ok(if clear { plain } else { heard })
 }
@@ -1657,13 +1644,11 @@ async fn hear_file(
         .await;
     }
     let parts = plan(seconds, timing.longest);
-    diag::info(
+    diag::info!(
         "media",
-        &format!(
-            "{source}: {} is longer than Scribe hears at once: heard in {} parts",
-            hours(seconds),
-            parts.len()
-        ),
+        "{source}: {} is longer than Scribe hears at once: heard in {} parts",
+        hours(seconds),
+        parts.len()
     );
     let mut heard: Vec<Option<Transcript>> = vec![None; parts.len()];
     for batch in (0..parts.len()).collect::<Vec<_>>().chunks(PARTS_AT_ONCE) {

@@ -486,9 +486,7 @@ struct Ready {
 /// preview copied with it on the end.
 async fn check_room(app: &Arc<App>, dir: &Path, size: f64, ms: f64) -> Result<(), String> {
     let (owner, folder) = (Arc::clone(app), dir.to_owned());
-    tokio::task::spawn_blocking(move || recording_room(&owner, &folder, size, ms))
-        .await
-        .map_err(|e| e.to_string())?
+    crate::blocking(move || recording_room(&owner, &folder, size, ms)).await?
 }
 
 fn recording_room(app: &App, dir: &Path, size: f64, ms: f64) -> Result<(), String> {
@@ -582,9 +580,7 @@ async fn share_original(
         return Ok(None);
     }
     let (hashing, file) = (Arc::clone(app), path.to_path_buf());
-    let hex = tokio::task::spawn_blocking(move || crate::cloud_media::sha256_file(&hashing, &file))
-        .await
-        .map_err(|error| error.to_string())??;
+    let hex = crate::blocking(move || crate::cloud_media::sha256_file(&hashing, &file)).await??;
     let source = format!("sha256:{hex}");
     let size = tokio::fs::metadata(path).await.map_or(0, |meta| meta.len());
     let record = app
@@ -877,7 +873,7 @@ async fn add_all(
                     (Some(url), None) => url.clone(),
                     _ => piece.named(),
                 };
-                diag::warn("script", &format!("{id}: {what} wasn't added: {error}"));
+                diag::warn!("script", "{id}: {what} wasn't added: {error}");
                 // A page with no video on it was an article: it stays the message's words, as it was.
                 if !(matches!(piece.from, From::Page(_)) && not_footage(&error)) {
                     failed.push(format!("{what} couldn't be added ({error})"));
@@ -889,7 +885,7 @@ async fn add_all(
         return Ok(failed);
     }
     let added = join_on(app, job, id, dir, &ready, names).await?;
-    diag::info("script", &format!("{id}: added {}", added.join(", ")));
+    diag::info!("script", "{id}: added {}", added.join(", "));
     for one in &ready {
         let _ = std::fs::remove_file(&one.segment);
         let _ = std::fs::remove_dir_all(&one.hearing);

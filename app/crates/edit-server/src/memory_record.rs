@@ -342,7 +342,7 @@ impl Record {
             }
             drop(state);
             if let Err(error) = self.append(&minute) {
-                crate::diag::warn("memory", &format!("the memory record: {error}"));
+                crate::diag::warn!("memory", "the memory record: {error}");
             }
             state = self.state.lock();
             // Fallen by itself since: growth counts from there.
@@ -353,13 +353,11 @@ impl Record {
                 edit_engine::util::give_back_memory();
                 let left = server_rss();
                 if left.saturating_add(SMALL_PART) < rss {
-                    crate::diag::info(
+                    crate::diag::info!(
                         "memory",
-                        &format!(
-                            "gave back what was freed: {} MB, {} MB before",
-                            left / MB,
-                            rss / MB
-                        ),
+                        "gave back what was freed: {} MB, {} MB before",
+                        left / MB,
+                        rss / MB
                     );
                 }
                 state = self.state.lock();
@@ -371,7 +369,7 @@ impl Record {
             drop(state);
             match self.write_snapshot(room, &rows, &tree, rss, now) {
                 Ok(file) => self.state.lock().snapshot = Some(file),
-                Err(error) => crate::diag::warn("memory", &format!("the memory record: {error}")),
+                Err(error) => crate::diag::warn!("memory", "the memory record: {error}"),
             }
         }
     }
@@ -441,15 +439,13 @@ impl Record {
         for old in kept.iter().take(kept.len().saturating_sub(SNAPSHOTS_KEPT)) {
             let _ = std::fs::remove_file(self.dir.join(old));
         }
-        crate::diag::warn(
+        crate::diag::warn!(
             "memory",
-            &format!(
-                "memory is nearly out ({:.1} GB available): Edit holds {:.1} GB in its server{}; other apps hold {:.1} GB",
-                room.memory.available_bytes as f64 / GB,
-                rss as f64 / GB,
-                parts_line(&parts_of(tree.get(1..).unwrap_or(&[]))),
-                other_bytes as f64 / GB
-            ),
+            "memory is nearly out ({:.1} GB available): Edit holds {:.1} GB in its server{}; other apps hold {:.1} GB",
+            room.memory.available_bytes as f64 / GB,
+            rss as f64 / GB,
+            parts_line(&parts_of(tree.get(1..).unwrap_or(&[]))),
+            other_bytes as f64 / GB
         );
         Ok(file.to_string_lossy().into_owned())
     }
@@ -507,7 +503,7 @@ impl Record {
             crate::files::write_atomic(&self.dir.join("estimates.json"), text.as_bytes())
         });
         if let Err(error) = saved {
-            crate::diag::warn("memory", &format!("keeping what work takes: {error}"));
+            crate::diag::warn!("memory", "keeping what work takes: {error}");
         }
     }
 

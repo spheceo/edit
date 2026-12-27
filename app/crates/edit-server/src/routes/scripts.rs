@@ -160,14 +160,12 @@ async fn detach(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Ap
         })?;
         worker.project_scripts.forget(&project);
         let scripts = crate::script_handoff::forget_project(worker.store.home(), &project)?;
-        crate::diag::info(
+        crate::diag::info!(
             "script",
-            &format!(
-                "{}: detached from its script ({}, {} blocks); its clips stay",
-                live.project.name,
-                detached.0.as_deref().unwrap_or("pasted"),
-                detached.1
-            ),
+            "{}: detached from its script ({}, {} blocks); its clips stay",
+            live.project.name,
+            detached.0.as_deref().unwrap_or("pasted"),
+            detached.1
         );
         Ok::<_, String>((live, detached, scripts))
     })
@@ -367,10 +365,7 @@ async fn research_collect(
     let app_run = Arc::clone(&app);
     tokio::spawn(async move {
         if let Err(error) = research::collect(&app_run, &id, &queries, per_query).await {
-            crate::diag::warn(
-                "research",
-                &format!("{id}: collecting images failed: {error}"),
-            );
+            crate::diag::warn!("research", "{id}: collecting images failed: {error}");
         }
     });
     Ok(Json(json!({"started": true})).into_response())

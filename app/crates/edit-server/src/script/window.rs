@@ -70,11 +70,8 @@ fn source_of(path: &str, info: &edit_engine::probe::Info) -> Value {
 
 async fn probe(path: &str) -> Result<edit_engine::probe::Info, String> {
     let owned = PathBuf::from(path);
-    tokio::task::spawn_blocking(move || {
-        edit_engine::probe::info_within(&owned, Duration::from_secs(60))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    crate::blocking(move || edit_engine::probe::info_within(&owned, Duration::from_secs(60)))
+        .await?
 }
 
 async fn describe(path: &Path) -> Result<Value, String> {
@@ -200,12 +197,10 @@ fn bring(app: &Arc<App>, data: &Path, id: &str, path: &Path) -> bool {
                 guard.0.clone(),
                 crate::files::now_ms().saturating_add(RETRY_MS),
             );
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "{}: the preview download failed. The player will keep streaming.",
-                    id.chars().take(8).collect::<String>()
-                ),
+                "{}: the preview download failed. The player will keep streaming.",
+                id.chars().take(8).collect::<String>()
             );
         }
         drop(guard);
@@ -235,13 +230,11 @@ pub async fn sources(app: &Arc<App>, srcs: &[String], readable: impl Fn(&str) ->
                 Ok(source) => {
                     out.insert(src.clone(), source);
                 }
-                Err(error) => diag::warn(
+                Err(error) => diag::warn!(
                     "script",
-                    &format!(
-                        "{}: {} can't be read for the window's player: {error}",
-                        id.chars().take(8).collect::<String>(),
-                        path.display()
-                    ),
+                    "{}: {} can't be read for the window's player: {error}",
+                    id.chars().take(8).collect::<String>(),
+                    path.display()
                 ),
             }
         } else if preview {
@@ -250,10 +243,7 @@ pub async fn sources(app: &Arc<App>, srcs: &[String], readable: impl Fn(&str) ->
                     out.insert(src.clone(), source);
                 }
                 Ok(None) => {}
-                Err(error) => diag::warn(
-                    "script",
-                    &format!("{}: its preview in the cloud can't be read through this server for the window's player: {error}", id.chars().take(8).collect::<String>()),
-                ),
+                Err(error) => diag::warn!("script", "{}: its preview in the cloud can't be read through this server for the window's player: {error}", id.chars().take(8).collect::<String>()),
             }
             if bring(app, &data, &id, &path) {
                 coming.push(src)

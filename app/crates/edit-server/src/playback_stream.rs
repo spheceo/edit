@@ -554,10 +554,7 @@ pub fn hls_segment(cache: &Path, id: &str, key: &str, found: &Found) -> Response
         Some(sound) => match sound_slice(&dir, sound, at, (chunk.end - first) as f64 / fps) {
             Ok(heard) => Some(heard),
             Err(said) => {
-                crate::diag::warn(
-                    "playback",
-                    &format!("{id}: chunk {key}'s sound for HLS: {said}"),
-                );
+                crate::diag::warn!("playback", "{id}: chunk {key}'s sound for HLS: {said}");
                 return not_yet("that chunk couldn't be read just now");
             }
         },
@@ -620,10 +617,7 @@ pub fn hls_segment(cache: &Path, id: &str, key: &str, found: &Found) -> Response
                 ),
                 Err(said) => said,
             };
-            crate::diag::warn(
-                "playback",
-                &format!("{id}: chunk {key} for HLS: {why}; asked again"),
-            );
+            crate::diag::warn!("playback", "{id}: chunk {key} for HLS: {why}; asked again");
             not_yet("that chunk couldn't be read just now")
         }
     }
@@ -746,11 +740,9 @@ pub fn segment(cache: &Path, id: &str, key: &str, fps: f64, output: &Path) -> Re
         )
             .into_response(),
         _ => {
-            crate::diag::warn(
+            crate::diag::warn!(
                 "playback",
-                &format!(
-                    "{id}: chunk {key} for the viewer: {frames} of its {wanted} frames; asked again"
-                ),
+                "{id}: chunk {key} for the viewer: {frames} of its {wanted} frames; asked again"
             );
             not_yet("that chunk couldn't be read just now")
         }

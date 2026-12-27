@@ -166,10 +166,8 @@ pub fn zone_offset(zone: &str) -> Option<i64> {
 pub async fn offset_for(said: &str) -> i64 {
     let now = now_ms();
     match zone_named(said) {
-        Some(zone) => tokio::task::spawn_blocking(move || zone_offset(&zone))
+        Some(zone) => crate::blocking_option(move || zone_offset(&zone))
             .await
-            .ok()
-            .flatten()
             .unwrap_or_else(|| diag::zone_minutes(now)),
         None => diag::zone_minutes(now),
     }
@@ -264,23 +262,21 @@ impl Limit {
             return false;
         }
         limited.insert(family, (until, said.to_owned()));
-        diag::warn(
+        diag::warn!(
             "claude",
-            &format!(
-                "the Claude plan is used up{} (\"{}\"): {} waits until {}, then carries on",
-                if family.is_empty() {
-                    String::new()
-                } else {
-                    format!(" for {family}")
-                },
-                said.chars().take(160).collect::<String>(),
-                if family.is_empty() {
-                    "Claude's work".to_owned()
-                } else {
-                    format!("{family}'s work")
-                },
-                diag::stamp(until)
-            ),
+            "the Claude plan is used up{} (\"{}\"): {} waits until {}, then carries on",
+            if family.is_empty() {
+                String::new()
+            } else {
+                format!(" for {family}")
+            },
+            said.chars().take(160).collect::<String>(),
+            if family.is_empty() {
+                "Claude's work".to_owned()
+            } else {
+                format!("{family}'s work")
+            },
+            diag::stamp(until)
         );
         true
     }

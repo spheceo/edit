@@ -53,7 +53,7 @@ pub async fn split(app: &App, source: &str, transcript: &mut Transcript) {
 /// The cameras `source` shows; None for a file with no picture, one too short, or when they can't be read (logged).
 pub async fn read(app: &App, source: &str) -> Option<Reading> {
     let path = source.to_owned();
-    let probe = tokio::task::spawn_blocking(move || edit_engine::media::probe(Path::new(&path)));
+    let probe = crate::spawn_blocking(move || edit_engine::media::probe(Path::new(&path)));
     let probe = probe.await.ok()?.ok()?;
     let seconds = probe.duration;
     if probe.width == 0 || !seconds.is_finite() || seconds < EVERY * LEAST_FRAMES as f64 * 2.0 {
@@ -124,9 +124,9 @@ async fn read_sheets(app: &App, source: &str, seconds: f64) -> Result<Reading, S
     } else {
         shown.into_iter().collect::<Vec<_>>().join(", ")
     };
-    diag::info(
+    diag::info!(
         "media",
-        &format!("{source}: bodycam IDs read on {sheets} sheets: {said}"),
+        "{source}: bodycam IDs read on {sheets} sheets: {said}"
     );
     Ok(Reading { step, ids })
 }

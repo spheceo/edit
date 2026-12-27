@@ -449,9 +449,10 @@ async fn list_groups(app: &App, archived: bool) -> Vec<Value> {
     match app.cloud.query("groups:listGroups", &args).await {
         Ok(groups) => as_list(groups),
         Err(failure) => {
-            diag::warn(
+            diag::warn!(
                 "channels",
-                &format!("the channel groups from the cloud: {}", failure.message()),
+                "the channel groups from the cloud: {}",
+                failure.message()
             );
             Vec::new()
         }
@@ -489,10 +490,7 @@ pub async fn refresh(app: &App) {
         }
         if let Err(error) = list(app, false).await {
             app.channels.kept.lock().read_at = now_ms().saturating_sub(FRESH_MS) + 5_000;
-            diag::warn(
-                "channels",
-                &format!("the channels from the cloud: {}", error.message),
-            );
+            diag::warn!("channels", "the channels from the cloud: {}", error.message);
         }
     };
     let _ = tokio::time::timeout(READ_WAIT, read).await;
@@ -515,9 +513,9 @@ pub async fn voice_of(app: &App, project: &edit_core::Project) -> Option<String>
                     }
                 }
             }
-            None => diag::warn(
+            None => diag::warn!(
                 "channels",
-                &format!("channel {channel} isn't known here: its voice-over is made in its style's voice"),
+                "channel {channel} isn't known here: its voice-over is made in its style's voice"
             ),
         }
     }
@@ -1005,12 +1003,11 @@ pub async fn convert(app: &Arc<App>, id: &str, channel: &Value) -> ApiResult<Val
         });
         let (live, changed) = moved.map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
         if changed {
-            diag::info(
+            diag::info!(
                 "channels",
-                &format!(
-                    "{} moved onto {title} at rev {}",
-                    live.project.name, live.rev
-                ),
+                "{} moved onto {title} at rev {}",
+                live.project.name,
+                live.rev
             );
         }
         Ok(json!({ "id": id, "channel": key, "rev": live.rev }))

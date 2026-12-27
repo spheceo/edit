@@ -115,7 +115,7 @@ pub async fn list(app: &Arc<App>, refresh: bool) -> Result<Arc<Listing>, String>
                 let app = Arc::clone(app);
                 tokio::spawn(async move {
                     if let Err(error) = reread(&app).await {
-                        crate::diag::warn("library", &format!("rereading the library: {error}"));
+                        crate::diag::warn!("library", "rereading the library: {error}");
                     }
                     app.library.refreshing.store(false, Ordering::Release);
                 });
@@ -368,15 +368,14 @@ pub async fn file(app: &App, sound: &Sound) -> Result<PathBuf, String> {
     let part = dir.join(format!(".{}.download", safe_name(&sound.file)));
     {
         let (dir, part) = (dir.clone(), part.clone());
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             std::fs::create_dir_all(&dir)?;
             match std::fs::remove_file(&part) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),
             }
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
         .map_err(|error| error.to_string())?;
     }
     let started = Instant::now();
@@ -391,15 +390,14 @@ pub async fn file(app: &App, sound: &Sound) -> Result<PathBuf, String> {
     let finished = {
         let (part, path) = (part.clone(), path.clone());
         let fetched = fetched.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             if let Err(error) = fetched {
                 let _ = std::fs::remove_file(&part);
                 return Err(error);
             }
             std::fs::rename(&part, &path).map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     };
     finished.map(|()| path)
 }
@@ -501,7 +499,7 @@ pub async fn import_sound(
     let path = file(app, &sound).await?;
     let app = Arc::clone(app);
     let (id, origin) = (id.to_owned(), origin.to_owned());
-    tokio::task::spawn_blocking(move || place_sound(&app, &id, &sound, &path, &origin))
+    crate::spawn_blocking(move || place_sound(&app, &id, &sound, &path, &origin))
         .await
         .map_err(|error| format!("adding the sound crashed ({error}); this is a bug in Edit"))?
 }

@@ -133,10 +133,9 @@ pub async fn show(app: Weak<App>) {
         }
         if let Some(bundle) = crate::update::running_bundle() {
             let open = icon_command(&bundle, app.store.home(), app.port());
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::process::run(&open, Duration::from_secs(20))
-            })
-            .await;
+            let _ =
+                crate::spawn_blocking(move || crate::process::run(&open, Duration::from_secs(20)))
+                    .await;
         }
     }
     #[cfg(target_os = "linux")]
@@ -204,7 +203,7 @@ mod tray {
                 Ok(mut child) => {
                     std::thread::spawn(move || child.wait());
                 }
-                Err(error) => crate::diag::warn("app", &format!("opening Edit's window: {error}")),
+                Err(error) => crate::diag::warn!("app", "opening Edit's window: {error}"),
             }
         }
 
@@ -278,7 +277,7 @@ mod tray {
             .await
         {
             Ok(icon) => *held = Some(icon),
-            Err(error) => crate::diag::info("app", &format!("no tray to put Edit in: {error}")),
+            Err(error) => crate::diag::info!("app", "no tray to put Edit in: {error}"),
         }
     }
 }

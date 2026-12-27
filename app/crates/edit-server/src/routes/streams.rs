@@ -128,7 +128,7 @@ async fn text_for(event: Arc<Event>, patches: bool) -> String {
         return event.text.clone();
     }
     let made = Arc::clone(&event);
-    match tokio::task::spawn_blocking(move || made.patch_text().to_owned()).await {
+    match crate::spawn_blocking(move || made.patch_text().to_owned()).await {
         Ok(text) => text,
         Err(_) => event.text.clone(),
     }

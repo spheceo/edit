@@ -203,12 +203,11 @@ pub async fn sides(
             Ok(side) => {
                 out.insert(id.clone(), side);
             }
-            Err(error) => crate::diag::warn(
+            Err(error) => crate::diag::warn!(
                 "ears",
-                &format!(
-                    "{}: {}'s sides couldn't be measured: {error}",
-                    project.id, media.name
-                ),
+                "{}: {}'s sides couldn't be measured: {error}",
+                project.id,
+                media.name
             ),
         }
     }
@@ -243,10 +242,7 @@ pub async fn fix(app: &Arc<App>, id: &str) -> Result<usize, String> {
         Ok(changed)
     })?;
     if changed > 0 {
-        crate::diag::info(
-            "ears",
-            &format!("{id}: {changed} sound clip(s) put in both ears"),
-        );
+        crate::diag::info!("ears", "{id}: {changed} sound clip(s) put in both ears");
     }
     Ok(changed)
 }

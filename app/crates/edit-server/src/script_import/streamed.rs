@@ -90,7 +90,7 @@ async fn read(
         if !exists {
             let required = ((bytes as f64) * (to - start) / duration * 1.25).ceil() as u64;
             let owner = Arc::clone(app);
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 crate::cache_cleanup::admit(
                     &owner,
                     &owner.store.cache_dir(),

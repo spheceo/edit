@@ -414,9 +414,9 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> ApiResult<
         if !ran && app.jobs.get(&asked).is_none() {
             return Ok(Json(json!({ "cancelled": asked, "ended": true })).into_response());
         }
-        crate::diag::info(
+        crate::diag::info!(
             "jobs",
-            &format!("{asked} cancelled from the edit command: the script is stopped"),
+            "{asked} cancelled from the edit command: the script is stopped"
         );
         let mut kept = Vec::new();
         if stopped.get("import") == Some(&json!(true)) {
@@ -437,9 +437,9 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> ApiResult<
         }
         let dropped = crate::agent::stop(&app, project, true, false).await;
         app.jobs.note_person_cancel(&key);
-        crate::diag::info(
+        crate::diag::info!(
             "jobs",
-            &format!("{key} cancelled from the edit command: its turn stopped"),
+            "{key} cancelled from the edit command: its turn stopped"
         );
         return Ok(Json(dropped_answer(&key, dropped)).into_response());
     }
@@ -453,7 +453,7 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> ApiResult<
         // Work listed beside the table: stopped by the module that lists it.
         if let Some(done) = app.jobs.cancel_shown(&key) {
             app.jobs.note_person_cancel(&key);
-            crate::diag::info("jobs", &format!("{key} cancelled from the edit command"));
+            crate::diag::info!("jobs", "{key} cancelled from the edit command");
             let mut answer =
                 serde_json::to_value(&done).unwrap_or_else(|_| json!({ "cancelled": key }));
             if let Some(fields) = answer.as_object_mut() {
@@ -483,12 +483,10 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> ApiResult<
             app.jobs.cancelled(&job.key);
             app.jobs.end(&job.key);
             app.jobs.note_person_cancel(&job.key);
-            crate::diag::info(
+            crate::diag::info!(
                 "jobs",
-                &format!(
-                    "{} cancelled from the edit command: its turn stopped",
-                    job.key
-                ),
+                "{} cancelled from the edit command: its turn stopped",
+                job.key
             );
             return Ok(Json(dropped_answer(&job.key, dropped)).into_response());
         }
@@ -503,10 +501,7 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> ApiResult<
         app.jobs.note_person_cancel(&job.key);
         let done = app.jobs.cancel_shown(&job.key);
         app.jobs.end(&job.key);
-        crate::diag::info(
-            "jobs",
-            &format!("{} cancelled from the edit command", job.key),
-        );
+        crate::diag::info!("jobs", "{} cancelled from the edit command", job.key);
         let mut answer = done
             .and_then(|done| serde_json::to_value(done).ok())
             .unwrap_or_else(|| json!({ "cancelled": job.key }));

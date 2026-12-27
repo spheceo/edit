@@ -321,9 +321,11 @@ pub async fn sync(app: &Arc<App>, thumb: &Thumbnail, polled: bool, wait: Duratio
             }
         };
         if let Err(error) = done.await {
-            diag::warn(
+            diag::warn!(
                 "thumbnails",
-                &format!("{}'s review comments: {}", thumb.id, error.message()),
+                "{}'s review comments: {}",
+                thumb.id,
+                error.message()
             );
         }
     });
@@ -339,9 +341,11 @@ pub async fn answered(app: &Arc<App>, thumb: &Thumbnail, comment: &str, words: &
     };
     let args = json!({ "noteId": note.id, "text": crate::feedback::for_reviewer(words), "author": "Edit's agent" });
     if let Err(error) = cloud::call(app, "mutation", "reviews:reply", args).await {
-        diag::warn(
+        diag::warn!(
             "thumbnails",
-            &format!("a reply on {}'s review: {}", thumb.id, error.message()),
+            "a reply on {}'s review: {}",
+            thumb.id,
+            error.message()
         );
     }
 }
@@ -580,9 +584,10 @@ pub async fn share(app: &Arc<App>, id: &str) -> Result<String, Failure> {
     tokio::spawn(async move {
         let done = async { carried(&app, &thumb, newest, read(&app, &thumb.id).await?).await };
         if let Err(error) = done.await {
-            diag::warn(
+            diag::warn!(
                 "thumbnails",
-                &format!("{id}'s settled review comments: {}", error.message()),
+                "{id}'s settled review comments: {}",
+                error.message()
             );
         }
     });

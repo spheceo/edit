@@ -232,9 +232,9 @@ pub(crate) fn start_with(app: &Arc<App>, id: &str, recut: bool, prior: Option<&V
         match runner {
             Some(run) => run(Arc::clone(&app), id.clone(), recut).await,
             None => {
-                diag::warn(
+                diag::warn!(
                     "script",
-                    &format!("{id}: a script's import can't run on this server yet"),
+                    "{id}: a script's import can't run on this server yet"
                 );
                 app.project_scripts.set(
                     &id,
@@ -388,13 +388,11 @@ pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> 
         }
         Ok(())
     })?;
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: going on without {}, as asked",
-            project.name,
-            files.join(", ")
-        ),
+        "{}: going on without {}, as asked",
+        project.name,
+        files.join(", ")
     );
     start(app, id, false);
     Ok(())
@@ -892,10 +890,9 @@ async fn apply_doc(
                 widened.insert(clip.clone(), (media, excerpt, new_label));
             }
             Ok(None) => {}
-            Err(error) => crate::diag::warn(
-                "script",
-                &format!("{id}: {new_label} needs more footage: {error}"),
-            ),
+            Err(error) => {
+                crate::diag::warn!("script", "{id}: {new_label} needs more footage: {error}")
+            }
         }
     }
     let revise = |project: &mut Project| {

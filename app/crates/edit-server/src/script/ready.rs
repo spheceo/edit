@@ -498,10 +498,7 @@ pub fn close(app: &App, dir: &Path) {
         true,
     );
     if let Err(error) = ended {
-        crate::diag::warn(
-            "script",
-            &format!("a script's check wasn't ended: {}", error.message),
-        );
+        crate::diag::warn!("script", "a script's check wasn't ended: {}", error.message);
     }
 }
 

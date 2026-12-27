@@ -111,9 +111,10 @@ pub async fn transcribe(call: ToolCall) -> Answer {
         )));
     }
     if let Err(error) = crate::speakers::name_now(&call.app, &media.path).await {
-        crate::diag::warn(
+        crate::diag::warn!(
             "speakers",
-            &format!("{}: naming the voices Scribe heard: {error}", media.name),
+            "{}: naming the voices Scribe heard: {error}",
+            media.name
         );
     }
     Ok(text(format!(

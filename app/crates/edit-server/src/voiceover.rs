@@ -1069,11 +1069,8 @@ async fn send(
     let paths: Vec<String> = takes.iter().map(|(_, path)| path.clone()).collect();
     let imported = {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || {
-            crate::import::import_paths(&app, &id, &paths, false, "voice")
-        })
-        .await
-        .map_err(|error| error.to_string())??
+        crate::blocking(move || crate::import::import_paths(&app, &id, &paths, false, "voice"))
+            .await??
     };
     if imported.added.is_empty() {
         return Err(format!(
@@ -1116,12 +1113,10 @@ async fn send(
     {
         voiced(app, id);
     }
-    diag::info(
+    diag::info!(
         "voice",
-        &format!(
-            "{id}: {} voice-over takes laid on their cut-ins",
-            imported.added.len()
-        ),
+        "{id}: {} voice-over takes laid on their cut-ins",
+        imported.added.len()
     );
     Ok(json!({"media": imported.added, "report": report, "errors": imported.errors}))
 }
@@ -1264,11 +1259,8 @@ pub(crate) async fn revoice_for(
             id.to_owned(),
             file.to_string_lossy().into_owned(),
         );
-        tokio::task::spawn_blocking(move || {
-            crate::import::import_paths(&app, &id, &[path], false, "voice")
-        })
-        .await
-        .map_err(|error| error.to_string())??
+        crate::blocking(move || crate::import::import_paths(&app, &id, &[path], false, "voice"))
+            .await??
     };
     let media_id = imported
         .added

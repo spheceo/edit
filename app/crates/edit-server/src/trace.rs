@@ -762,14 +762,12 @@ impl Span {
             None => root.0.id.clone(),
         };
         if record.outcome == "failed" {
-            diag::warn(
+            diag::warn!(
                 &self.0.area,
-                &format!(
-                    "{head} · {} failed after {}: {}",
-                    record.name,
-                    diag::human(record.ms),
-                    record.reason.as_deref().unwrap_or("?")
-                ),
+                "{head} · {} failed after {}: {}",
+                record.name,
+                diag::human(record.ms),
+                record.reason.as_deref().unwrap_or("?")
             );
         } else if !self.0.quiet
             && record.outcome == "ok"
@@ -787,7 +785,7 @@ impl Span {
                 };
                 format!("{} took {}{waited}", record.name, diag::human(record.ms))
             };
-            diag::info(&self.0.area, &format!("{head} · {what}"));
+            diag::info!(&self.0.area, "{head} · {what}");
         }
     }
 
@@ -1229,7 +1227,7 @@ pub fn open_file(home: &Path) {
                 before.flush();
             }
         }
-        Err(error) => diag::warn("trace", &format!("can't write {}: {error}", path.display())),
+        Err(error) => diag::warn!("trace", "can't write {}: {error}", path.display()),
     }
 }
 

@@ -38,7 +38,7 @@ fn write(home: &Path, waiting: &Map<String, Value>) {
         &file_of(home),
         Value::Object(waiting.clone()).to_string().as_bytes(),
     ) {
-        diag::warn("script", &format!("keeping the queued edits: {error}"));
+        diag::warn!("script", "keeping the queued edits: {error}");
     }
 }
 
@@ -132,16 +132,13 @@ async fn settle_one(app: &Arc<App>, id: &str) {
         Ok(project) => {
             forget(&home, id);
             crate::bots::became(app, id, &project);
-            diag::info(
+            diag::info!(
                 "script",
-                &format!("{title}: its script is written, so its edit was made ({project})"),
+                "{title}: its script is written, so its edit was made ({project})"
             );
         }
         // Kept queued and tried again at the next start or job end.
-        Err(error) => diag::warn(
-            "script",
-            &format!("{title}: making its edit after writing: {error}"),
-        ),
+        Err(error) => diag::warn!("script", "{title}: making its edit after writing: {error}"),
     }
 }
 

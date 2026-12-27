@@ -176,9 +176,10 @@ pub(crate) async fn share(app: &App, dir: &Path, script: &Value) {
             .upload_bytes(words.serialize().into_bytes(), &key)
             .await
         {
-            crate::diag::warn(
+            crate::diag::warn!(
                 "script",
-                &format!("Could not share words for {source}: {}", e.message()),
+                "Could not share words for {source}: {}",
+                e.message()
             );
         }
     }

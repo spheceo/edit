@@ -93,7 +93,7 @@ impl Journal {
     async fn save(&self, path: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec(self).map_err(err)?;
         let path = path.to_owned();
-        tokio::task::spawn_blocking(move || crate::files::write_atomic(&path, &bytes))
+        crate::spawn_blocking(move || crate::files::write_atomic(&path, &bytes))
             .await
             .map_err(err)?
             .map_err(err)
@@ -409,7 +409,7 @@ impl Transfer<'_> {
                 Err(Problem::Refused(e)) => return Err(e),
                 Err(Problem::Retry(e)) if tries >= TRIES => return Err(e),
                 Err(Problem::Retry(e)) => {
-                    crate::diag::warn("drive", &format!("part {}: {e}, retrying", n + 1));
+                    crate::diag::warn!("drive", "part {}: {e}, retrying", n + 1);
                     tokio::time::sleep(Duration::from_millis(crate::failure::scaled(
                         1000u64 << tries,
                     )))

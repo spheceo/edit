@@ -102,7 +102,7 @@ struct Delivered {
 async fn remember_ask(app: &App, id: &str) -> Result<Option<Duration>, String> {
     let folder = app.store.home().join("cloud").join("backfill-asks");
     let file = folder.join(id);
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         let now = now_ms();
         let previous = match std::fs::read_to_string(&file) {
             Ok(text) => text.parse::<u64>().map_err(|error| error.to_string())?,
@@ -120,8 +120,7 @@ async fn remember_ask(app: &App, id: &str) -> Result<Option<Duration>, String> {
         write_atomic(&file, now.to_string().as_bytes()).map_err(|error| error.to_string())?;
         Ok(None)
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 async fn ask(app: &App, id: &str, files: &[Media]) -> Option<String> {
@@ -161,9 +160,9 @@ async fn ask(app: &App, id: &str, files: &[Media]) -> Option<String> {
                 tokio::time::Instant::now() + left,
             ),
             Err(error) => {
-                diag::warn(
+                diag::warn!(
                     "cloud",
-                    &format!("{id}: couldn't remember a backfill request: {error}"),
+                    "{id}: couldn't remember a backfill request: {error}"
                 );
                 (
                     Some("Edit couldn't save the request for the source computer".to_owned()),
@@ -175,7 +174,7 @@ async fn ask(app: &App, id: &str, files: &[Media]) -> Option<String> {
         (None, now + ASK_AGAIN)
     };
     if let Some(line) = &said {
-        diag::info("cloud", &format!("{id}: {line}"));
+        diag::info!("cloud", "{id}: {line}");
     }
     recovery
         .asked
@@ -279,9 +278,9 @@ pub(crate) fn received(app: &Arc<App>, id: &str) {
         if let Err(Backfill::NotHeld(why) | Backfill::Failed(why)) =
             backfill_for_peer(&app, &id).await
         {
-            diag::warn(
+            diag::warn!(
                 "cloud",
-                &format!("{id}: couldn't backfill for another computer: {why}"),
+                "{id}: couldn't backfill for another computer: {why}"
             );
         }
     });
@@ -389,7 +388,7 @@ pub(crate) async fn check(app: &Arc<App>, edit: &mut Project) -> Option<String> 
         return None;
     }
     let (owner, timeline) = (Arc::clone(app), edit.clone());
-    let (hold, lost, files) = tokio::task::spawn_blocking(move || {
+    let (hold, lost, files) = crate::spawn_blocking(move || {
         let hold = crate::missing_media::drive_hold(&timeline);
         // Footage the cloud lost has no copy on its way: its own fetch brings it back (missing_media.rs).
         let (lost, missing): (Vec<Media>, Vec<Media>) =
@@ -439,7 +438,7 @@ pub(crate) async fn check(app: &Arc<App>, edit: &mut Project) -> Option<String> 
             }
         }
         let (app, id) = (Arc::clone(app), id.to_owned());
-        let _saved = tokio::task::spawn_blocking(move || {
+        let _saved = crate::spawn_blocking(move || {
             let result = app.store.update(&id, "cloud", |live| {
                 let mut changed = false;
                 for (one, copy) in copies {

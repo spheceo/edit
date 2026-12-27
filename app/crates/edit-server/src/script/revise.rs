@@ -1424,9 +1424,9 @@ pub async fn keep_lesson(app: &Arc<App>, script: &Value, lesson: Option<&Value>)
     let channel = store::text(script, "channel");
     let Some(place) = Place::of(Some(channel), "script", store::text(script, "id")) else {
         // A script without a channel has nowhere to keep a lesson, and the reply says so.
-        diag::info(
+        diag::info!(
             "script",
-            &format!("{title}: a lesson not kept: this script isn't a channel's"),
+            "{title}: a lesson not kept: this script isn't a channel's"
         );
         return "\n\nThis script isn't a channel's, so nothing is kept from it for later scripts."
             .to_owned();
@@ -1450,7 +1450,7 @@ pub async fn keep_lesson(app: &Arc<App>, script: &Value, lesson: Option<&Value>)
     }
     match lanes::remember(app, &place, &args).await {
         Ok(kept) => {
-            diag::info("script", &format!("{title}: {kept}"));
+            diag::info!("script", "{title}: {kept}");
             let kept = kept.split(": its agents have it").next().unwrap_or(&kept);
             format!(
                 "\n\n{}. This channel's next scripts have it.",
@@ -1458,9 +1458,9 @@ pub async fn keep_lesson(app: &Arc<App>, script: &Value, lesson: Option<&Value>)
             )
         }
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!("{title}: the channel's lesson wasn't kept: {error}"),
+                "{title}: the channel's lesson wasn't kept: {error}"
             );
             // It contradicts what the channel's scripts are taught: kept only once the person says which holds.
             let clash = error

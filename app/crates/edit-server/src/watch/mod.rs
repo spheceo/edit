@@ -733,7 +733,7 @@ pub async fn cut(
     let limit =
         Duration::from_millis(120_000 + ((window.end - window.start).max(0.0) * 1000.0) as u64);
     let out = out.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let done = crate::process::run(&argv, limit).map_err(|error| {
             if error.kind() == std::io::ErrorKind::TimedOut {
                 format!(
@@ -798,7 +798,7 @@ pub async fn sheets(
             .into_owned(),
     ];
     let dir = folder.path().to_path_buf();
-    let found = tokio::task::spawn_blocking(move || {
+    let found = crate::spawn_blocking(move || {
         let done = crate::process::run(&argv, Duration::from_secs(120))
             .map_err(|error| format!("the frames couldn't be taken: {error}"))?;
         if !done.status.success() {
@@ -901,9 +901,7 @@ pub async fn watch_window(
             .map_err(|why| why.to_string())?;
     }
     let source_path = source.to_owned();
-    let own = tokio::task::spawn_blocking(move || media_key(&source_path))
-        .await
-        .map_err(|why| why.to_string())?;
+    let own = crate::blocking(move || media_key(&source_path)).await?;
     let key = cache_key(&own, window, lines, MODEL);
     let cached = dir.join(format!("{key}.json"));
     if !force {
@@ -922,23 +920,20 @@ pub async fn watch_window(
                     dir.join(format!("{}.json", cache_key(&other, window, lines, GEMINI)))
                 }),
         );
-        let found = tokio::task::spawn_blocking(move || {
+        let found = crate::blocking_option(move || {
             files.into_iter().find_map(|file| {
                 let value: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
                 read_answer(value.get("answer")?).ok()
             })
         })
-        .await
-        .ok()
-        .flatten();
+        .await;
         if let Some(answer) = found {
             return Ok((answer, 0.0, true));
         }
     }
     let folder = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || std::fs::create_dir_all(folder))
-        .await
-        .map_err(|error| error.to_string())?
+    crate::blocking(move || std::fs::create_dir_all(folder))
+        .await?
         .map_err(|error| error.to_string())?;
     let clip = dir.join(format!("{key}.mp4"));
     let what = format!("{source} {}–{}", clock(window.start), clock(window.end));
@@ -964,14 +959,14 @@ pub async fn watch_window(
                     "answer": written(&answer),
                 });
                 let file = cached.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::spawn_blocking(move || {
                     crate::files::write_atomic(&file, stable_stringify(&saved).as_bytes())
                 })
                 .await;
                 return Ok((answer, 0.0, false));
             }
             Err(error) => {
-                diag::warn("watch", &format!("{what}, try {attempt}: {error}"));
+                diag::warn!("watch", "{what}, try {attempt}: {error}");
                 if attempt < TRIES && busy(&error) {
                     tokio::time::sleep(Duration::from_millis(busy_wait_ms() * u64::from(attempt)))
                         .await;
@@ -1420,7 +1415,7 @@ pub fn resumers(app: &Arc<App>) -> crate::jobs::Resumers {
                 segments: None,
             };
             if let Err(error) = watch_footage(&app, &id, options).await {
-                crate::diag::warn("watch", &format!("resuming watch of {id}: {error}"));
+                crate::diag::warn!("watch", "resuming watch of {id}: {error}");
             }
         });
         Ok(())
@@ -1463,10 +1458,7 @@ pub async fn watch_footage(
 async fn diag_timed<T>(work: impl std::future::Future<Output = T>) -> T {
     let began = std::time::Instant::now();
     let out = work.await;
-    diag::info(
-        "watch",
-        &format!("watch footage: {} ms", began.elapsed().as_millis()),
-    );
+    diag::info!("watch", "watch footage: {} ms", began.elapsed().as_millis());
     out
 }
 
@@ -1769,14 +1761,13 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         // a paid transcription, refinement or revoicing from this read.
         let owner = Arc::clone(app);
         let paths: Vec<_> = medias.iter().map(|media| media.path.clone()).collect();
-        let cached = tokio::task::spawn_blocking(move || {
+        let cached = crate::blocking(move || {
             paths
                 .iter()
                 .map(|source| Transcript::read(&owner.media.paths(source).transcript))
                 .collect::<Option<Vec<_>>>()
         })
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         let Some(cached) = cached else {
             return Ok(json!({"watched":false,"pending":true}));
         };
@@ -1806,12 +1797,10 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         .collect();
     if options.background && !rough.is_empty() {
         let names: Vec<&str> = rough.iter().map(|media| media.name.as_str()).collect();
-        diag::info(
+        diag::info!(
             "watch",
-            &format!(
-                "{project_id}: not watched in the background: {} has only rough words where it plays",
-                names.join(", ")
-            ),
+            "{project_id}: not watched in the background: {} has only rough words where it plays",
+            names.join(", ")
         );
         return Ok(json!({ "watched": false, "rough": names }));
     }
@@ -1892,12 +1881,10 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
     if !options.force {
         let key = completed_key(&project, &transcripts, set_segments);
         let file = receipt.clone();
-        let kept = tokio::task::spawn_blocking(move || {
+        let kept = crate::blocking_option(move || {
             serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok()
         })
         .await
-        .ok()
-        .flatten()
         .filter(|value| value.get("key") == Some(&json!(key)))
         .and_then(|value| value.get("report").cloned());
         if let Some(mut report) = kept {
@@ -2040,9 +2027,10 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         );
     }
     let mut doubtful: Vec<Value> = Vec::new();
-    diag::info(
+    diag::info!(
         "watch",
-        &format!("{project_id}: reading {} windows' answers", answers.len()),
+        "{project_id}: reading {} windows' answers",
+        answers.len()
     );
     for (&(p, w), answer) in &answers {
         let Some(part) = parts.get(p) else {
@@ -2399,7 +2387,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         let bridged_here = bridged.get(media_id).cloned().unwrap_or_default();
         let path = media.path.clone();
         let edit_app = Arc::clone(app);
-        let edited = tokio::task::spawn_blocking(move || {
+        let edited = crate::spawn_blocking(move || {
             let mut renamed: Vec<Value> = Vec::new();
             let mut moved = 0;
             crate::speakers::edit_transcript(&edit_app, &path, |transcript| {
@@ -2535,9 +2523,10 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                 renamed.extend(now_renamed);
                 moved += now_moved;
             }
-            Err(error) => diag::warn(
+            Err(error) => diag::warn!(
                 "watch",
-                &format!("{project_id}: {}'s transcript: {error}", media.name),
+                "{project_id}: {}'s transcript: {error}",
+                media.name
             ),
         }
     }
@@ -2554,12 +2543,10 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                 continue;
             };
             let (owner, source) = (Arc::clone(app), media.path.clone());
-            let transcript = tokio::task::spawn_blocking(move || {
+            let transcript = crate::blocking_option(move || {
                 read_transcript_now(owner.media.paths(&source).transcript)
             })
             .await
-            .ok()
-            .flatten()
             .or_else(|| transcripts.get(&part.media).cloned());
             let Some(transcript) = transcript else {
                 continue;
@@ -2613,20 +2600,14 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         })?;
         segments_written = wrote;
         if !wrote {
-            diag::warn(
-                "watch",
-                &format!("{project_id}: the timeline changed while watching: its segments weren't written (watch again)"),
-            );
+            diag::warn!("watch", "{project_id}: the timeline changed while watching: its segments weren't written (watch again)");
         }
         saved.rev
     } else {
         app.store.get(project_id).ok_or("no such project")?.rev
     };
     if !failed.is_empty() {
-        diag::warn(
-            "watch",
-            &format!("{project_id}: {} windows failed", failed.len()),
-        );
+        diag::warn!("watch", "{project_id}: {} windows failed", failed.len());
     }
     let mut report = Map::new();
     report.insert("rev".to_owned(), json!(rev));
@@ -2699,12 +2680,10 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                         continue;
                     };
                     let (owner, source) = (Arc::clone(app), media.path.clone());
-                    if let Some(read) = tokio::task::spawn_blocking(move || {
+                    if let Some(read) = crate::blocking_option(move || {
                         read_transcript_now(owner.media.paths(&source).transcript)
                     })
                     .await
-                    .ok()
-                    .flatten()
                     {
                         *transcript = read;
                     }
@@ -2712,7 +2691,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                 let key = completed_key(&current.project, &after, set_segments);
                 let kept = json!({ "key": key, "report": report });
                 let file = receipt.clone();
-                let written = tokio::task::spawn_blocking(move || {
+                let written = crate::spawn_blocking(move || {
                     if let Some(folder) = file.parent() {
                         std::fs::create_dir_all(folder)?;
                     }
@@ -2720,10 +2699,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                 })
                 .await;
                 if let Ok(Err(error)) = written {
-                    diag::warn(
-                        "watch",
-                        &format!("saving completed watch for {project_id}: {error}"),
-                    );
+                    diag::warn!("watch", "saving completed watch for {project_id}: {error}");
                 }
             }
         }

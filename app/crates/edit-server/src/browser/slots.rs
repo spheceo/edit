@@ -179,10 +179,7 @@ impl Slots {
             .waiting
             .push_back((ticket, what.to_owned(), crate::files::now_ms()));
         drop(state);
-        crate::diag::info(
-            "browsers",
-            &format!("{what} waits on the machine's browser budget ({}); it starts as one of those browsers ends", self.words()),
-        );
+        crate::diag::info!("browsers", "{what} waits on the machine's browser budget ({}); it starts as one of those browsers ends", self.words());
         self.reclaim();
         let mut state = self.state.lock();
         loop {

@@ -942,10 +942,7 @@ async fn forget(app: &Arc<App>, place: &Place, args: &Value) -> Result<String, S
                 .is_some_and(|own| places.iter().any(|place| place == own))
     });
     skills::archive(app, &key, true).await?;
-    diag::info(
-        "lanes",
-        &format!("{channel} {lane}: put away {key} ({reason})"),
-    );
+    diag::info!("lanes", "{channel} {lane}: put away {key} ({reason})");
     if under {
         return Ok(format!("Put away this channel's own {skill} from {named}'s {word} style, but its group's {skill} still applies here from the next turn. To drop that too, forget {skill} with group: true: it goes for every channel in the group."));
     }

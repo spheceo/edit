@@ -164,7 +164,7 @@ async fn every_project(app: &Arc<App>) -> Vec<(String, String, f64)> {
         _ => 0.0,
     };
     let worker = Arc::clone(app);
-    let here = tokio::task::spawn_blocking(move || worker.store.visible())
+    let here = crate::spawn_blocking(move || worker.store.visible())
         .await
         .unwrap_or_default();
     let mut rows: BTreeMap<String, (u64, String, f64)> = BTreeMap::new();
@@ -237,9 +237,9 @@ async fn retitled(
                 Err(error) => {
                     let title = title_of(&media.name);
                     let why = error.message;
-                    diag::warn(
+                    diag::warn!(
                         "languages",
-                        &format!("\"{title}\": whose video it is couldn't be asked: {why}"),
+                        "\"{title}\": whose video it is couldn't be asked: {why}"
                     );
                     return None;
                 }
@@ -250,11 +250,9 @@ async fn retitled(
         return None;
     }
     let title = title_of(&media.name);
-    diag::info(
+    diag::info!(
         "languages",
-        &format!(
-            "\"{title}\" is retitled: its project is {found}, as long as it and on our channel"
-        ),
+        "\"{title}\" is retitled: its project is {found}, as long as it and on our channel"
     );
     Some(found)
 }
@@ -323,7 +321,7 @@ async fn same_cut(app: &Arc<App>, ids: &[String], media: &Media) -> Result<Strin
     for id in ids {
         if let Err(why) = crate::cloud_projects::fetch_here(app, id).await {
             let why = why.message;
-            diag::warn("languages", &format!("{id}: bringing it here: {why}"));
+            diag::warn!("languages", "{id}: bringing it here: {why}");
         }
         let Some(live) = app.store.get(id) else {
             continue;
@@ -398,17 +396,16 @@ async fn earlier_in(
             |why: &String| why.contains("didn't come in") || why.contains("isn't in the cloud");
         if done.as_ref().is_err_and(gone) {
             let name = language_name(code);
-            diag::info(
+            diag::info!(
                 "languages",
-                &format!(
-                    "{}: its footage isn't in the cloud: bringing it back for its {name} export",
-                    own.name
-                ),
+                "{}: its footage isn't in the cloud: bringing it back for its {name} export",
+                own.name
             );
             if let Err(why) = brought_back(app, &other).await {
-                diag::warn(
+                diag::warn!(
                     "languages",
-                    &format!("{}: bringing its footage back: {why}", own.name),
+                    "{}: bringing its footage back: {why}",
+                    own.name
                 );
             }
             done = export(app, &other, code, end, &output).await;
@@ -417,7 +414,7 @@ async fn earlier_in(
     }
     let (worker, id) = (Arc::clone(app), project.id.clone());
     let path = output.to_string_lossy().into_owned();
-    let added = tokio::task::spawn_blocking(move || {
+    let added = crate::blocking(move || {
         crate::import::import_earlier(
             &worker,
             &id,
@@ -425,8 +422,7 @@ async fn earlier_in(
             named.as_ref().map(|had| had.id.as_str()),
         )
     })
-    .await
-    .map_err(|error| error.to_string())??;
+    .await??;
     let failed = || {
         format!(
             "its export couldn't be added to the edit: {}",
@@ -502,11 +498,10 @@ async fn export(
             language: Some(code.to_owned()),
             ..Extra::default()
         };
-        let started = tokio::task::spawn_blocking(move || {
+        let started = crate::blocking(move || {
             exports::start(&worker, (*project).clone(), options, &part, extra, None)
         })
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
         match started {
             Err(_) if app.exports.running_for(id).is_some() && began.elapsed() < EXPORT_MOST => {}
             started => break started?,

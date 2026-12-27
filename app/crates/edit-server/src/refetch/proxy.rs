@@ -42,7 +42,7 @@ pub(super) async fn restore(
     {
         let local = cloud_media::local_path(&cache, original);
         let (worker, cache_root) = (Arc::clone(app), cache.clone());
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             crate::cache_cleanup::admit(
                 &worker,
                 &cache_root,
@@ -51,8 +51,7 @@ pub(super) async fn restore(
                 "try the preview again",
             )
         })
-        .await
-        .map_err(|err| err.to_string())??;
+        .await??;
         cloud_media::fetch_key(app, original, &local).await?;
         local
     } else {
@@ -65,7 +64,7 @@ pub(super) async fn restore(
             whole
         };
         let (worker, path) = (Arc::clone(app), file.clone());
-        let (probe, hash, bytes) = tokio::task::spawn_blocking(move || {
+        let (probe, hash, bytes) = crate::blocking(move || {
             Ok::<_, String>((
                 edit_engine::media::probe(&path)?,
                 cloud_media::sha256_file(&worker, &path)?,
@@ -74,8 +73,7 @@ pub(super) async fn restore(
                     .len(),
             ))
         })
-        .await
-        .map_err(|err| err.to_string())??;
+        .await??;
         // Verify the source's timing, kind and picture before publishing a proxy of a new download.
         // Known hashes take priority. A YouTube re-encode may have different bytes.
         match verdict(media, &hash, bytes, &probe, None) {
@@ -88,7 +86,7 @@ pub(super) async fn restore(
     };
 
     let (worker, saved_key) = (Arc::clone(app), key.to_owned());
-    let (scratch, proxy) = tokio::task::spawn_blocking(move || {
+    let (scratch, proxy) = crate::blocking(move || {
         let _pin = crate::file_pins::pin([&from]);
         let dir = tempfile::tempdir_in(cloud_media::scratch_dir(&cache)?)
             .map_err(|err| err.to_string())?;
@@ -96,8 +94,7 @@ pub(super) async fn restore(
         cloud_media::encode_restored_proxy(&worker, &saved_key, &from, &proxy)?;
         Ok::<_, String>((dir, proxy))
     })
-    .await
-    .map_err(|err| err.to_string())??;
+    .await??;
     confirm(app, id, false).await?;
     if !proxy_writer(app, id)
         || !app.store.proxy_users(key).iter().any(|(project, item)| {
@@ -129,13 +126,13 @@ pub(super) async fn restore(
         confirm(app, id, false).await?;
         cloud_media::put_record(app, json!({ "source": cloud.source, "proxyReady": true })).await?;
     }
-    diag::info("cloud", &format!("{id}: restored the proxy {key}"));
+    diag::info!("cloud", "{id}: restored the proxy {key}");
     Ok(())
 }
 
 async fn local_source(app: &Arc<App>, key: &str, hash: Option<&str>) -> Option<PathBuf> {
     let (app, key, hash) = (Arc::clone(app), key.to_owned(), hash.map(str::to_owned));
-    tokio::task::spawn_blocking(move || {
+    crate::blocking_option(move || {
         let cache = app.store.cache_dir();
         let file = cloud_media::local_original(&cache, &key, false)
             .or_else(|| Some(cloud_media::local_path(&cache, &key)).filter(|file| is_file(file)))?;
@@ -147,6 +144,4 @@ async fn local_source(app: &Arc<App>, key: &str, hash: Option<&str>) -> Option<P
         Some(file)
     })
     .await
-    .ok()
-    .flatten()
 }

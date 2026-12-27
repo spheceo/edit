@@ -359,9 +359,9 @@ pub async fn upload(
                 }
             };
             if from > 0 {
-                crate::diag::info(
+                crate::diag::info!(
                     "drive",
-                    &format!("uploading {name}: carrying on from {from} of {size} bytes"),
+                    "uploading {name}: carrying on from {from} of {size} bytes"
                 );
             }
             let current_file = tokio::fs::metadata(path).await.map_err(|e| e.to_string())?;
@@ -382,17 +382,15 @@ pub async fn upload(
             }
             Err(error) if tries >= 3 => return Err(error),
             Ok((code, body)) => {
-                crate::diag::warn(
+                crate::diag::warn!(
                     "drive",
-                    &format!(
-                        "uploading {name}, try {tries}: {}; trying again",
-                        drive_error(code, &body)
-                    ),
+                    "uploading {name}, try {tries}: {}; trying again",
+                    drive_error(code, &body)
                 );
             }
-            Err(error) => crate::diag::warn(
+            Err(error) => crate::diag::warn!(
                 "drive",
-                &format!("uploading {name}, try {tries}: {error}; trying again"),
+                "uploading {name}, try {tries}: {error}; trying again"
             ),
         }
         tokio::time::sleep(Duration::from_millis(if cfg!(test) {
@@ -414,10 +412,7 @@ pub async fn upload(
     // A replaced file's link was shared when it was first uploaded.
     if !replaced {
         if let Err(error) = share(app, &file_id).await {
-            crate::diag::warn(
-                "drive",
-                &format!("sharing {name} ({file_id}) by link: {error}"),
-            );
+            crate::diag::warn!("drive", "sharing {name} ({file_id}) by link: {error}");
         }
     }
     Ok(DriveFile {
@@ -591,10 +586,7 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
         .ok()
         .or_else(|| app.effects.runtime());
     let Some(handle) = handle else {
-        crate::diag::warn(
-            "drive",
-            &format!("{path}: no runtime to upload it to Drive on"),
-        );
+        crate::diag::warn!("drive", "{path}: no runtime to upload it to Drive on");
         return;
     };
     let id = project.id.clone();
@@ -677,7 +669,7 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
                         Ok(())
                     });
                     if let Err(error) = saved {
-                        crate::diag::warn("drive", &format!("linking {id} to its Drive file: {error}"));
+                        crate::diag::warn!("drive", "linking {id} to its Drive file: {error}");
                         // Keep the completed session. A retry asks Drive for its
                         // existing id, never resends the file just to link it.
                         let retry=app.jobs.wait(&key,&crate::failure::Failure::new(error),None);
@@ -685,7 +677,7 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
                         return;
                     }
                 }
-                crate::diag::info("drive", &format!("uploaded {path} to Drive"));
+                crate::diag::info!("drive", "uploaded {path} to Drive");
                 DRIVE.checked_at.lock().insert(file.file_id.clone(), now_ms());
                 emit("done", json!({ "progress": 1.0, "url": file.url }));
                 app.jobs.end(&key);
@@ -796,10 +788,7 @@ pub async fn checked(app: &App, id: &str) -> Result<Option<DriveFile>, String> {
     }
     match exists(app, &file.file_id).await {
         Err(error) => {
-            crate::diag::warn(
-                "drive",
-                &format!("checking {} ({id}) on Drive: {error}", file.name),
-            );
+            crate::diag::warn!("drive", "checking {} ({id}) on Drive: {error}", file.name);
             Ok(Some(file))
         }
         Ok(true) => {
@@ -810,9 +799,10 @@ pub async fn checked(app: &App, id: &str) -> Result<Option<DriveFile>, String> {
             Ok(Some(file))
         }
         Ok(false) => {
-            crate::diag::info(
+            crate::diag::info!(
                 "drive",
-                &format!("{} is gone from Drive; unlinking it from {id}", file.name),
+                "{} is gone from Drive; unlinking it from {id}",
+                file.name
             );
             let gone = file.file_id.clone();
             app.store

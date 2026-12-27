@@ -441,12 +441,11 @@ impl Capture<'_> {
                 // worth drawing all of them again.
                 let kept = pieces_in(&root, &variant);
                 if kept > 0 && !self.render.card_refused.swap(true, Ordering::AcqRel) {
-                    crate::diag::warn(
+                    crate::diag::warn!(
                         "effects",
-                        &format!(
-                            "{}: {}: {error}; trying its encoder again",
-                            self.render.project, self.render.name
-                        ),
+                        "{}: {}: {error}; trying its encoder again",
+                        self.render.project,
+                        self.render.name
                     );
                     return Ok(Outcome::Yield);
                 }
@@ -566,12 +565,11 @@ impl Capture<'_> {
                     self.starts_over(&round.pieces, "it turned out see-through, so every frame keeps its transparency from the first on");
                 }
                 Came::Doubted(why) => {
-                    crate::diag::warn(
+                    crate::diag::warn!(
                         "effects",
-                        &format!(
-                            "{}: {}'s pictures aren't what their names say ({why}): all of it is drawn",
-                            self.render.project, self.render.name
-                        ),
+                        "{}: {}'s pictures aren't what their names say ({why}): all of it is drawn",
+                        self.render.project,
+                        self.render.name
                     );
                     std::fs::write(&doubted, []).map_err(|e| e.to_string())?;
                     round.pieces.drop_taken();
@@ -693,12 +691,12 @@ impl Capture<'_> {
             }
         }
         if taken > 0 {
-            crate::diag::info(
+            crate::diag::info!(
                 "effects",
-                &format!(
-                    "{}: {}: {taken} of its {} frames were drawn before",
-                    self.render.project, self.render.name, self.count
-                ),
+                "{}: {}: {taken} of its {} frames were drawn before",
+                self.render.project,
+                self.render.name,
+                self.count
             );
         }
         Ok(Came::Whole)
@@ -741,22 +739,18 @@ impl Capture<'_> {
         self.render.limit.lock().spent += joining.elapsed();
         if record.prints.iter().any(|print| *print != 0) {
             if let Err(error) = record.write(&self.out.with_extension("prints")) {
-                crate::diag::warn(
-                    "effects",
-                    &format!("its frames' names weren't kept: {error}"),
-                );
+                crate::diag::warn!("effects", "its frames' names weren't kept: {error}");
             }
         }
         Ok(())
     }
 
     fn shoots(&self, why: &str) {
-        crate::diag::info(
+        crate::diag::info!(
             "effects",
-            &format!(
-                "{}: {} shows more than its canvases ({why}): its frames are shot",
-                self.render.project, self.render.name
-            ),
+            "{}: {} shows more than its canvases ({why}): its frames are shot",
+            self.render.project,
+            self.render.name
         );
     }
 
@@ -811,9 +805,10 @@ impl Capture<'_> {
                 Ok(false) => line.wait(LOOK),
                 Err(error) => {
                     if !line.over() && !self.render.cancelled() {
-                        crate::diag::info(
+                        crate::diag::info!(
                             "effects",
-                            &format!("{}: one page fewer draws it: {error}", self.render.name),
+                            "{}: one page fewer draws it: {error}",
+                            self.render.name
                         );
                     }
                     return;
@@ -1144,12 +1139,10 @@ impl Hand<'_> {
         let whole = start == 0 && from.prints.len() as u64 == count;
         if !(whole && std::fs::hard_link(&from.video, &partial).is_ok()) {
             if let Err(error) = prints::cut(&from.video, start, count, &self.of.rate, &partial) {
-                crate::diag::warn(
+                crate::diag::warn!(
                     "effects",
-                    &format!(
-                        "{}: taking frames drawn before: {error}",
-                        self.of.render.name
-                    ),
+                    "{}: taking frames drawn before: {error}",
+                    self.of.render.name
                 );
                 return Ok(Taken::Nowhere);
             }

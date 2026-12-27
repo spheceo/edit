@@ -287,9 +287,9 @@ async fn heard_by_key(app: &App, key: &str, keep: &Path) -> Result<Vec<Turn>, St
         let answer = match ask(app, Method::GET, &route, None).await {
             Ok(answer) => Some(answer),
             Err(error) => {
-                diag::warn(
+                diag::warn!(
                     "voices",
-                    &format!("{key}: asking for its voices: {error}; asking again"),
+                    "{key}: asking for its voices: {error}; asking again"
                 );
                 None
             }
@@ -345,7 +345,7 @@ pub async fn of_file(app: &Arc<App>, source: &str, keep: &Path) -> Result<Vec<Tu
             let _ = std::fs::create_dir_all(parent);
         }
         let (input, out) = (source.to_owned(), audio.clone());
-        let made = tokio::task::spawn_blocking(move || {
+        let made = crate::blocking(move || {
             let path = Path::new(&input);
             let mut argv: Vec<String> = vec![
                 edit_engine::util::ffmpeg().to_string_lossy().into_owned(),
@@ -391,8 +391,7 @@ pub async fn of_file(app: &Arc<App>, source: &str, keep: &Path) -> Result<Vec<Tu
                 Err(error) => Err(format!("could not make its audio for the voices: {error}")),
             }
         })
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
         if let Err(error) = made {
             let _ = std::fs::remove_file(&audio);
             return Err(error);
@@ -511,9 +510,9 @@ async fn whole_recording(app: &App, key: &str) -> Option<Vec<Turn>> {
     match of_key(app, key, &keep).await {
         Ok(turns) => Some(turns),
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "voices",
-                &format!("{key}: its whole recording's voices: {error}; each excerpt is heard on its own"),
+                "{key}: its whole recording's voices: {error}; each excerpt is heard on its own"
             );
             if let Some(parent) = keep.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -591,11 +590,9 @@ pub async fn revoice(
             match of_file(app, source, &keep).await {
                 Ok(turns) => (turns, "its own audio"),
                 Err(error) => {
-                    diag::warn(
+                    diag::warn!(
                         "voices",
-                        &format!(
-                            "{source}: pyannote's voices: {error}; its voices stay as they were"
-                        ),
+                        "{source}: pyannote's voices: {error}; its voices stay as they were"
                     );
                     return false;
                 }
@@ -618,7 +615,7 @@ pub async fn revoice(
         crate::cameras::apply(&mut now, &cameras);
     }
     if let Err(error) = write_atomic(target, now.serialize().as_bytes()) {
-        diag::warn("voices", &format!("{source}: keeping its voices: {error}"));
+        diag::warn!("voices", "{source}: keeping its voices: {error}");
         return false;
     }
     let mut heard: Vec<&str> = now

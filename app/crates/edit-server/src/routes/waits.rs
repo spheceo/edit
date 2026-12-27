@@ -141,7 +141,7 @@ async fn wait(
                 }
                 let looked = Arc::clone(&app);
                 let asked = spec.clone();
-                let Ok((outcome, still_untold)) = tokio::task::spawn_blocking(move || {
+                let Ok((outcome, still_untold)) = crate::spawn_blocking(move || {
                     let mut untold = untold;
                     let outcome = waits::checked(&looked, &asked, &mut untold);
                     (outcome, untold)

@@ -313,7 +313,7 @@ async fn holders_now(app: &Arc<App>) -> Holders {
         return None;
     }
     if let Some(error) = text(&listed, "error") {
-        diag::warn("host", &format!("reading the cloud's locks: {error}"));
+        diag::warn!("host", "reading the cloud's locks: {error}");
         return None;
     }
     let rows = listed.array("projects")?;
@@ -1055,12 +1055,11 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
                     }));
                 }
             }
-            Err(error) => diag::warn(
+            Err(error) => diag::warn!(
                 "host",
-                &format!(
-                    "{}: reading the team's notes: {}",
-                    project.name, error.message
-                ),
+                "{}: reading the team's notes: {}",
+                project.name,
+                error.message
             ),
         }
     }
@@ -1775,7 +1774,7 @@ async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResul
     }
     // As it stands now: a note marked on another computer isn't marked over.
     if let Err(error) = reviews::poll(app, &data).await {
-        diag::warn("script", &format!("review notes: {error}"));
+        diag::warn!("script", "review notes: {error}");
     }
     let (notes_of, script_id) = (data.clone(), id.clone());
     let notes = blocking(move || script_notes(&notes_of, &script_id)).await?;

@@ -103,7 +103,7 @@ fn change(app: &App, edit: impl FnOnce(&mut BTreeMap<String, Here>)) {
         )
     });
     if let Err(error) = written {
-        diag::warn("cloud", &format!("noting the archived projects: {error}"));
+        diag::warn!("cloud", "noting the archived projects: {error}");
     }
 }
 
@@ -115,7 +115,7 @@ pub fn archive_here(app: &App, id: &str) -> u64 {
     for (record, _) in app.exports.list(home, id) {
         match app.exports.delete_managed(home, id, &record.path) {
             Ok(bytes) => freed += bytes.unwrap_or(0),
-            Err(why) => diag::warn("cloud", &format!("archiving {id}: {}: {why}", record.path)),
+            Err(why) => diag::warn!("cloud", "archiving {id}: {}: {why}", record.path),
         }
     }
     let here: HashSet<String> = archived(home).into_keys().collect();
@@ -151,9 +151,10 @@ pub async fn restore(app: &Arc<App>, id: &str) {
                 .mutation("edit:clearRestore", &json!({ "projectId": id }))
                 .await
             {
-                diag::warn(
+                diag::warn!(
                     "cloud",
-                    &format!("restore of {id}: telling the cloud: {}", failure.message()),
+                    "restore of {id}: telling the cloud: {}",
+                    failure.message()
                 );
             }
             change(app, |all| {
@@ -163,16 +164,14 @@ pub async fn restore(app: &Arc<App>, id: &str) {
             tokio::spawn(async move {
                 let _ = cloud_media::ensure_local(&app, &owned).await;
             });
-            diag::info(
+            diag::info!(
                 "cloud",
-                &format!(
-                    "{id}: restored{}",
-                    if lost.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; can't come back: {}", lost.join(", "))
-                    }
-                ),
+                "{id}: restored{}",
+                if lost.is_empty() {
+                    String::new()
+                } else {
+                    format!("; can't come back: {}", lost.join(", "))
+                }
             );
         }
         Err(why) => {
@@ -182,7 +181,7 @@ pub async fn restore(app: &Arc<App>, id: &str) {
                     one.error = Some(why.clone());
                 }
             });
-            diag::warn("cloud", &format!("restoring {id}: {why}"));
+            diag::warn!("cloud", "restoring {id}: {why}");
         }
     }
     app.archive.restoring.lock().remove(id);
@@ -207,7 +206,7 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
         know(app, id, row.get("footageCleared"));
         let exists = {
             let (app, id) = (Arc::clone(app), id.to_owned());
-            tokio::task::spawn_blocking(move || app.store.get(&id).is_some())
+            crate::spawn_blocking(move || app.store.get(&id).is_some())
                 .await
                 .unwrap_or(false)
         };
@@ -219,7 +218,7 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
         let known = here.get(id);
         if is_archived && known.is_none() && !asked {
             let (app, id) = (Arc::clone(app), id.to_owned());
-            let _ = tokio::task::spawn_blocking(move || archive_here(&app, &id)).await;
+            let _ = crate::spawn_blocking(move || archive_here(&app, &id)).await;
         }
         let restoring = known.is_some_and(|one| one.restoring == Some(true));
         if asked && known.is_some() && !restoring {
@@ -257,7 +256,7 @@ pub fn start(app: &Arc<App>) {
             {
                 if let Err(why) = poll(&app).await {
                     if !round.quiet(&why) {
-                        diag::warn("cloud", &format!("following archives: {why}"));
+                        diag::warn!("cloud", "following archives: {why}");
                     }
                 }
             }
@@ -305,12 +304,10 @@ pub async fn look_up(app: &App, id: &str) -> Option<Value> {
         .await
     {
         Ok(row) => know(app, id, row.get("footageCleared")),
-        Err(failure) => diag::warn(
+        Err(failure) => diag::warn!(
             "cloud",
-            &format!(
-                "{id}: asking whether its footage was cleared: {}",
-                failure.message()
-            ),
+            "{id}: asking whether its footage was cleared: {}",
+            failure.message()
         ),
     }
     cleared_of(app, id)
@@ -475,12 +472,11 @@ async fn bring_back_now(
     let read = || {
         let (app, id) = (Arc::clone(app), id.to_owned());
         async move {
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 let lost = crate::missing_media::lost_sources(app.store.home(), &id);
                 app.store.get(&id).map(|live| (live.project, lost))
             })
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
             .ok_or_else(|| "no such project".to_owned())
         }
     };
@@ -542,7 +538,7 @@ async fn bring_back_now(
         app.jobs.progressed(key);
         match error {
             Some(why) => {
-                diag::warn("cloud", &format!("{id}: {source} didn't come back: {why}"));
+                diag::warn!("cloud", "{id}: {source} didn't come back: {why}");
                 file_at(&mut job, at, "state", json!("failed"));
                 file_at(&mut job, at, "error", json!(why));
             }
@@ -589,10 +585,7 @@ async fn bring_back_now(
             .map_err(|failure| failure.message())?;
         app.archive.cleared.lock().remove(id);
     }
-    diag::info(
-        "cloud",
-        &format!("{id}: its footage is back ({count} sources)"),
-    );
+    diag::info!("cloud", "{id}: its footage is back ({count} sources)");
     set(&mut job, "state", json!("done"));
     let (app, id) = (Arc::clone(app), id.to_owned());
     tokio::spawn(async move {
@@ -635,9 +628,9 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
         }
         tokio::spawn(async move {
             if let Err(why) = bring_back(&app, &id, &replacements).await {
-                diag::warn(
+                diag::warn!(
                     "cloud",
-                    &format!("{id}: bringing its footage back after a restart: {why}"),
+                    "{id}: bringing its footage back after a restart: {why}"
                 );
             }
         });

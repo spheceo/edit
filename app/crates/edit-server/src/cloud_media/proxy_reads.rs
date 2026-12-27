@@ -163,15 +163,13 @@ pub(super) async fn fallback(
     }
     let cache = app.store.cache_dir();
     let copy = original.clone();
-    let local = tokio::task::spawn_blocking(move || {
+    let local = crate::blocking_option(move || {
         local_original(&cache, &copy, false).or_else(|| {
             let whole = local_path(&cache, &copy);
             is_file(&whole).then_some(whole)
         })
     })
-    .await
-    .ok()
-    .flatten();
+    .await;
     if let Some(local) = local {
         return Some(crate::http::files::serve_file(method, headers, local).await);
     }

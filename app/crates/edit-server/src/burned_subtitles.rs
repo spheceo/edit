@@ -172,10 +172,7 @@ fn keep(path: &str, state: State) {
         crate::files::write_atomic(&file, &bytes)
     });
     if let Some(Err(error)) = written {
-        diag::warn(
-            "media",
-            &format!("keeping burned-in subtitles of {path}: {error}"),
-        );
+        diag::warn!("media", "keeping burned-in subtitles of {path}: {error}");
     }
     KNOWN.lock().insert(path.to_owned(), state);
     MISSING.lock().remove(path);
@@ -422,7 +419,7 @@ pub fn warm(app: &Arc<App>, media: &Media) {
         // Judged again from what's kept once a transcript comes or the rules change (nothing read again).
         if (!state.transcript && transcript.is_file()) || state.v < JUDGE_VERSION {
             let media = media.clone();
-            tokio::task::spawn_blocking(move || rejudge(&media, &transcript, state));
+            crate::spawn_blocking(move || rejudge(&media, &transcript, state));
         }
         return;
     }
@@ -446,16 +443,17 @@ pub fn warm(app: &Arc<App>, media: &Media) {
         let done = async {
             let _turn = turn(&media.path).await.ok_or("Edit is stopping")?;
             let own = media.clone();
-            tokio::task::spawn_blocking(move || read(&own, &transcript))
+            crate::spawn_blocking(move || read(&own, &transcript))
                 .await
                 .map_err(|error| format!("crashed ({error}); this is a bug in Edit"))?
         }
         .await;
         if let Err(error) = done {
             FAILED.lock().insert(media.path.clone(), Instant::now());
-            diag::warn(
+            diag::warn!(
                 "media",
-                &format!("reading {} for burned-in subtitles: {error}", media.name),
+                "reading {} for burned-in subtitles: {error}",
+                media.name
             );
         }
         READING.lock().remove(&media.path);
@@ -499,14 +497,12 @@ fn read(media: &Media, transcript: &Path) -> Result<(), String> {
     let words = words_in(transcript);
     let found = judge(&texts, &seconds, media.duration, words.as_deref());
     if let Some(found) = &found {
-        diag::info(
+        diag::info!(
             "media",
-            &format!(
-                "{}: burned-in subtitles at {} ({})",
-                media.name,
-                spans_text(&found.spans),
-                band_text(&found.band)
-            ),
+            "{}: burned-in subtitles at {} ({})",
+            media.name,
+            spans_text(&found.spans),
+            band_text(&found.band)
         );
     }
     keep(

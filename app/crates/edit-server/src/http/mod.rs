@@ -86,7 +86,7 @@ fn panicked(payload: Box<dyn Any + Send + 'static>) -> Response {
                 .map(|text| (*text).to_owned())
         })
         .unwrap_or_else(|| "a panic".to_owned());
-    crate::diag::error("crash", &format!("this request crashed: {said}"));
+    crate::diag::error!("crash", "this request crashed: {said}");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({ "error": format!("this request crashed ({said}); this is a bug in Edit") })),

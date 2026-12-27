@@ -276,12 +276,10 @@ pub async fn ask(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
         };
         if trouble.overthought {
             if let Some(lower) = lower_effort(&turn.effort) {
-                diag::warn(
+                diag::warn!(
                     "script",
-                    &format!(
-                        "{}: thought through its whole output at {} without answering; asking again at {lower}",
-                        turn.label, turn.effort
-                    ),
+                    "{}: thought through its whole output at {} without answering; asking again at {lower}",
+                    turn.label, turn.effort
                 );
                 lower.clone_into(&mut turn.effort);
                 continue;
@@ -300,14 +298,12 @@ pub async fn ask(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
             return Err(trouble);
         };
         tries += 1;
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!(
-                "{}: {} Trying again in {} s.",
-                turn.label,
-                trouble.said,
-                wait.as_secs()
-            ),
+            "{}: {} Trying again in {} s.",
+            turn.label,
+            trouble.said,
+            wait.as_secs()
         );
         let millis = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
         job.wait(millis).await.map_err(Trouble::new)?;
@@ -420,13 +416,11 @@ async fn ask_now(
         plan_wait.as_secs_f64(),
         memory_wait.as_secs_f64(),
     );
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{stage}: asked ({} bytes system, {} bytes prompt)",
-            turn.system.len(),
-            turn.prompt.len()
-        ),
+        "{stage}: asked ({} bytes system, {} bytes prompt)",
+        turn.system.len(),
+        turn.prompt.len()
     );
     let began = Instant::now();
     let time = *crate::script_agent::TURN_TIME.lock();
@@ -462,13 +456,11 @@ async fn ask_now(
     let elapsed = began.elapsed();
     let seconds = elapsed.as_secs_f64();
     let ran = ran.inspect_err(|trouble: &Trouble| {
-        diag::info(
+        diag::info!(
             "script",
-            &format!(
-                "{stage}: stopped in {seconds:.3} s ({} cost_usd=?): {}",
-                calls.summary(&Value::Null),
-                trouble.said
-            ),
+            "{stage}: stopped in {seconds:.3} s ({} cost_usd=?): {}",
+            calls.summary(&Value::Null),
+            trouble.said
         );
     })?;
     let result = ran.result.unwrap_or(Value::Null);
@@ -484,7 +476,7 @@ async fn ask_now(
             session.clone(),
         );
         // The session's total so far, less what a resumed one had spent before.
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             plan::record(&home, &label, total, now_ms(), took, session.as_deref())
         })
         .await
@@ -497,12 +489,10 @@ async fn ask_now(
         why_stopped(&result)
     );
     if let Some(error) = ran.error {
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!(
-                "{stage}: stopped after {seconds:.3} s ({metrics}): {}",
-                diag::gist(&error, 300)
-            ),
+            "{stage}: stopped after {seconds:.3} s ({metrics}): {}",
+            diag::gist(&error, 300)
         );
         if let Some(said) = stopped_short(&result) {
             return Err(Trouble::new(said));
@@ -514,10 +504,7 @@ async fn ask_now(
         }
         return Err(trouble);
     }
-    diag::info(
-        "script",
-        &format!("{stage}: answered in {seconds:.3} s ({metrics})"),
-    );
+    diag::info!("script", "{stage}: answered in {seconds:.3} s ({metrics})");
     Ok(Answer {
         text: store::text(&result, "result").to_owned(),
         structured: result

@@ -1629,7 +1629,7 @@ fn write_watches(home: &Path, watches: &[Watch]) {
                 .map_err(|error| error.to_string())
         });
     if let Err(error) = written {
-        crate::diag::warn("events", &format!("couldn't keep the watches: {error}"));
+        crate::diag::warn!("events", "couldn't keep the watches: {error}");
     }
 }
 
@@ -1808,7 +1808,7 @@ pub fn look_at_watches(app: &App, only: Option<&HashSet<String>>) {
 
 /// `look_at_watches` off the async workers.
 pub async fn look_soon(app: Arc<App>, only: Option<HashSet<String>>) {
-    let _ = tokio::task::spawn_blocking(move || look_at_watches(&app, only.as_ref())).await;
+    let _ = crate::spawn_blocking(move || look_at_watches(&app, only.as_ref())).await;
 }
 
 /// How long events are gathered before the watches they wake are looked at (so what's said has landed).
@@ -1859,7 +1859,7 @@ pub fn attach(app: &Arc<App>) {
             let Some(app) = weak.upgrade() else {
                 return;
             };
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::spawn_blocking(move || {
                 let woken: HashSet<String> = read_watches(app.store.home())
                     .into_iter()
                     .filter(|watch| batch.iter().any(|event| wakes(event, &watch.spec)))

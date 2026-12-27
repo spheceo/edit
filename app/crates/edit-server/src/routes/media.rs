@@ -261,7 +261,7 @@ async fn upload_media(
                                 if let Err(error) =
                                     crate::voiceover::place_chat_recording(&app, &id, media).await
                                 {
-                                    crate::diag::warn("voiceover", &format!("{id}: {error}"));
+                                    crate::diag::warn!("voiceover", "{id}: {error}");
                                 }
                             });
                         }
@@ -289,10 +289,7 @@ async fn upload_media(
                 Err(error) => Err(error),
             };
             if let Err(error) = &answer {
-                crate::diag::warn(
-                    "upload",
-                    &format!("a background import failed: {}", error.message),
-                );
+                crate::diag::warn!("upload", "a background import failed: {}", error.message);
             }
             app_now.transfers.landed(&job_key, answer);
         });

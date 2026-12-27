@@ -111,10 +111,7 @@ pub fn mark_running(home: &Path, port: u16, token: &str) {
         .and_then(|()| write_atomic(&path, mark.to_string().as_bytes()));
     match written {
         Ok(()) => restrict(&path),
-        Err(error) => crate::diag::warn(
-            "edit",
-            &format!("couldn't mark this run as running: {error}"),
-        ),
+        Err(error) => crate::diag::warn!("edit", "couldn't mark this run as running: {error}"),
     }
 }
 

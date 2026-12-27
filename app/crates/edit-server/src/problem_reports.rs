@@ -126,10 +126,7 @@ async fn send_report(app: &App, report: &str, keep_copy: bool) -> Result<String,
         .upload_bytes(text.into_bytes(), &key)
         .await
         .map_err(|error| error.message().to_owned())?;
-    diag::info(
-        "reports",
-        &format!("sent a problem report ({} characters)", length),
-    );
+    diag::info!("reports", "sent a problem report ({} characters)", length);
     Ok(key)
 }
 

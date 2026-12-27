@@ -399,7 +399,7 @@ impl Session {
             .await;
         if let (Some(files), Ok(_)) = (&self.options.files, &profiles) {
             let (pid, binary) = (self.process.pid, self.options.binary.clone());
-            let programs = tokio::task::spawn_blocking(move || confine::programs(pid, &binary))
+            let programs = crate::spawn_blocking(move || confine::programs(pid, &binary))
                 .await
                 .unwrap_or_default();
             let profile = confine::Profile::new(config, files, &programs);
@@ -411,12 +411,10 @@ impl Session {
                 // A thread that's open keeps what it was opened with.
                 Ok(_) if resuming => return Err(confine::UPDATE.to_owned()),
                 Ok(_) => diag::warn("agent", "Codex didn't take the turn's permissions"),
-                Err(why) => diag::warn(
+                Err(why) => diag::warn!(
                     "agent",
-                    &format!(
-                        "Codex refused the turn's permissions: {}",
-                        diag::gist(&why, 300)
-                    ),
+                    "Codex refused the turn's permissions: {}",
+                    diag::gist(&why, 300)
                 ),
             }
         }

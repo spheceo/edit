@@ -206,9 +206,10 @@ pub async fn report_problem(call: ToolCall) -> Answer {
     .await?;
     let local = local.display().to_string();
     filed().lock().insert(key, local.clone());
-    crate::diag::warn(
+    crate::diag::warn!(
         "reports",
-        &format!("the agent's report of {} kept here only: {why}", given.tool),
+        "the agent's report of {} kept here only: {why}",
+        given.tool
     );
     Ok(text(format!(
         "couldn't send it to the team ({why}); kept on {THIS_MACHINE} at {local}. Tell the user in your summary, with the error, so they can pass it on."

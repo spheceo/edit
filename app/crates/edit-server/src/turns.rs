@@ -340,9 +340,9 @@ async fn ask_now(app: &App, text: &str, file: &Path) -> Vec<Cut> {
             cuts
         }
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "subtitles",
-                &format!("putting spilled words back with their speakers: {error}; the words stay as heard"),
+                "putting spilled words back with their speakers: {error}; the words stay as heard"
             );
             Vec::new()
         }

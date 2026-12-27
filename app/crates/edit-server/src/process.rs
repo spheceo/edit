@@ -139,17 +139,15 @@ pub fn prepare() {
         .ok()
         .and_then(|text| text.trim().parse::<i32>().ok());
     if ASKED.set((scopes, score)).is_ok() {
-        crate::diag::info(
+        crate::diag::info!(
             "isolate",
-            &format!(
-                "heavy work runs {}, out-of-memory score {CHILD_OOM_SCORE}; the server's is {}",
-                if scopes {
-                    "in scopes of its own"
-                } else {
-                    "in Edit's own cgroup (the user's systemd makes no scopes here)"
-                },
-                score.map_or_else(|| "unknown".to_owned(), |score| score.to_string())
-            ),
+            "heavy work runs {}, out-of-memory score {CHILD_OOM_SCORE}; the server's is {}",
+            if scopes {
+                "in scopes of its own"
+            } else {
+                "in Edit's own cgroup (the user's systemd makes no scopes here)"
+            },
+            score.map_or_else(|| "unknown".to_owned(), |score| score.to_string())
         );
     }
 }
@@ -378,7 +376,7 @@ pub fn run(argv: &[String], time: Duration) -> std::io::Result<Output> {
 
 /// `run` on the blocking pool.
 pub async fn run_async(argv: Vec<String>, time: Duration) -> std::io::Result<Output> {
-    tokio::task::spawn_blocking(move || run(&argv, time))
+    crate::spawn_blocking(move || run(&argv, time))
         .await
         .map_err(std::io::Error::other)?
 }

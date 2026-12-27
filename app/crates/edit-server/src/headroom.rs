@@ -639,14 +639,12 @@ impl Watch {
         inner.sample = Some(sample);
         drop(inner);
         if before.is_some_and(|before| before.memory.level != level) {
-            crate::diag::info(
+            crate::diag::info!(
                 "headroom",
-                &format!(
-                    "memory {} ({} available of {})",
-                    level.word(),
-                    gb(reading.available_bytes),
-                    gb(reading.total_bytes)
-                ),
+                "memory {} ({} available of {})",
+                level.word(),
+                gb(reading.available_bytes),
+                gb(reading.total_bytes)
             );
         }
         sample
@@ -715,21 +713,19 @@ impl Watch {
         sampled: impl Fn(&Headroom) + Send + Sync + 'static,
     ) {
         let sampled = std::sync::Arc::new(sampled);
-        crate::diag::info(
+        crate::diag::info!(
             "headroom",
-            &format!(
-                "GPU contexts at most {}{}",
-                edit_engine::gpu::cap(),
-                edit_engine::gpu::bar1_mib()
-                    .map(|mib| format!(" (PCI BAR1 {mib} MiB)"))
-                    .unwrap_or_default()
-            ),
+            "GPU contexts at most {}{}",
+            edit_engine::gpu::cap(),
+            edit_engine::gpu::bar1_mib()
+                .map(|mib| format!(" (PCI BAR1 {mib} MiB)"))
+                .unwrap_or_default()
         );
         loop {
             let watch = std::sync::Arc::clone(&self);
             let used = window_used_at();
             let sampled = std::sync::Arc::clone(&sampled);
-            let read = tokio::task::spawn_blocking(move || {
+            let read = crate::spawn_blocking(move || {
                 let sample = watch.read(used);
                 sampled(&sample);
             })

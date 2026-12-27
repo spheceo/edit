@@ -395,7 +395,7 @@ pub async fn follow_speaker(
         (media.width, media.height),
         media.fps,
     );
-    let tracked = tokio::task::spawn_blocking(move || {
+    let tracked = crate::spawn_blocking(move || {
         edit_engine::track::track_anchors_with_options(
             &path,
             size,
@@ -410,16 +410,18 @@ pub async fn follow_speaker(
     let tracked = match tracked {
         Ok(Ok(tracked)) => tracked,
         Ok(Err(error)) => {
-            diag::warn(
+            diag::warn!(
                 "captions",
-                &format!("couldn't follow a speaker in {}: {error}", media.name),
+                "couldn't follow a speaker in {}: {error}",
+                media.name
             );
             return Vec::new();
         }
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "captions",
-                &format!("couldn't follow a speaker in {}: {error}", media.name),
+                "couldn't follow a speaker in {}: {error}",
+                media.name
             );
             return Vec::new();
         }
@@ -1845,7 +1847,7 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
     let rect_blur = matches!(&target.content, ClipContent::Adjustment { blur, .. } if blur.shape == edit_core::BlurShape::Rect);
     let face_guided = asked.target == "blur" && !rect_blur;
     let (path, track_fps) = (PathBuf::from(&media.path), media.fps);
-    let tracked = tokio::task::spawn_blocking(move || {
+    let tracked = crate::spawn_blocking(move || {
         edit_engine::track::track_anchors_with_options(
             &path,
             size,

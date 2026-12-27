@@ -1255,10 +1255,7 @@ pub async fn redo_speakers(call: ToolCall) -> Answer {
             continue;
         }
         if let Err(error) = crate::speakers::name_now(app, &media.path).await {
-            diag::warn(
-                "speakers",
-                &format!("{}: naming its voices: {error}", media.name),
-            );
+            diag::warn!("speakers", "{}: naming its voices: {error}", media.name);
         }
         done.push(media.name.clone());
     }

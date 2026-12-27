@@ -538,7 +538,7 @@ pub async fn preview_overlays(call: ToolCall) -> Answer {
     let mut answer = text(said);
     match seen {
         Ok(picture) => answer.extend(picture),
-        Err(error) => diag::warn("clean", &format!("picturing an overlay preview: {error}")),
+        Err(error) => diag::warn!("clean", "picturing an overlay preview: {error}"),
     }
     Ok(answer)
 }
@@ -871,7 +871,7 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
                         },
                     );
                     if let Err(error) = &result {
-                        diag::warn("clean", &format!("{run_project}: {error}"));
+                        diag::warn!("clean", "{run_project}: {error}");
                     }
                     let _ = tell.send(Some(result));
                 });
@@ -1451,10 +1451,7 @@ pub(crate) fn smooth_in_background(
             match smooth_one(&app, &project, &clip).await {
                 Ok(_) => timer.finished(),
                 Err(Unsmoothed::Superseded(why)) => {
-                    diag::info(
-                        "agent",
-                        &format!("not smoothing {clip} in {project}: {why}"),
-                    );
+                    diag::info!("agent", "not smoothing {clip} in {project}: {why}");
                 }
                 Err(Unsmoothed::CrossesCut(why)) => {
                     if let Some(shape) = shape {
@@ -1470,7 +1467,7 @@ pub(crate) fn smooth_in_background(
                     }
                 }
                 Err(Unsmoothed::Failed(why)) => {
-                    diag::warn("agent", &format!("smoothing {clip} in {project}: {why}"));
+                    diag::warn!("agent", "smoothing {clip} in {project}: {why}");
                 }
             }
             app.jobs.end(&job);

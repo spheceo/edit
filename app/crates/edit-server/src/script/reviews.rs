@@ -606,7 +606,7 @@ pub(super) fn start(app: &Arc<App>) {
                 };
                 if let Err(error) = poll(&app, &super::data_of(&app)).await {
                     if !round.quiet(&error) {
-                        diag::warn("script", &format!("review notes: {error}"));
+                        diag::warn!("script", "review notes: {error}");
                     }
                 }
             }
@@ -737,7 +737,7 @@ async fn poll_lately(app: &App, data: &Path) {
         return;
     }
     if let Err(error) = poll(app, data).await {
-        diag::warn("script", &format!("review notes: {error}"));
+        diag::warn!("script", "review notes: {error}");
     }
 }
 
@@ -774,13 +774,11 @@ pub async fn approve(app: &App, data: &Path, id: &str) -> Result<Value, String> 
         .get("approved")
         .and_then(approval_of)
         .ok_or("Repack approved it but didn't say which version.")?;
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: v{} approved",
-            cloud::named(id, store::text(&script, "title")),
-            found.value_or_null("version")
-        ),
+        "{}: v{} approved",
+        cloud::named(id, store::text(&script, "title")),
+        found.value_or_null("version")
     );
     let kept = found.clone();
     change(data, |known| {
@@ -1051,11 +1049,9 @@ pub async fn resolve(app: &App, data: &Path, id: &str, mark: &Mark) -> bool {
     let owed = json!({"version": mark.version, "ranges": mark.ranges, "summary": mark.summary, "outcome": mark.outcome, "at": now_ms()});
     let landed = send_mark(app, id, &owed).await;
     if let Err(error) = &landed {
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!(
-                "review note {id}: marking it done on the review failed, so it's owed: {error}"
-            ),
+            "review note {id}: marking it done on the review failed, so it's owed: {error}"
         );
     }
     // One write for both, so a stop between can't leave it done here with nothing owed.
@@ -1094,9 +1090,9 @@ async fn pay_owed(app: &App, data: &Path, owed: Map<String, Value>) -> Result<()
     for (id, mark) in &owed {
         let landed = send_mark(app, id, mark).await;
         if let Err(error) = landed {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!("review note {id}: still couldn't be marked on the review: {error}"),
+                "review note {id}: still couldn't be marked on the review: {error}"
             );
         } else {
             sent.insert(id.clone());
@@ -1225,12 +1221,10 @@ async fn preview_up(
         app.script.reviews.waits(id);
         if where_now != said {
             if said.is_empty() {
-                diag::info(
+                diag::info!(
                     "script",
-                    &format!(
-                        "{}: its preview isn't in the cloud yet ({where_now}); the share waits for it",
-                        cloud::named(id, store::text(script, "title"))
-                    ),
+                    "{}: its preview isn't in the cloud yet ({where_now}); the share waits for it",
+                    cloud::named(id, store::text(script, "title"))
                 );
             }
             said.clone_from(&where_now);
@@ -1411,7 +1405,7 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     )
     .await
     .map_err(|error| {
-        diag::error("script", &format!("{}: couldn't share: {error}", cloud::named(id, &title)));
+        diag::error!("script", "{}: couldn't share: {error}", cloud::named(id, &title));
         Stopped::Failed(error)
     })?;
     let (Some(review), Some(url)) = (value.owned_string("reviewId"), value.owned_string("url"))
@@ -1421,13 +1415,11 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
         ));
     };
     let version = value.number("version").map_or(1, |one| one.trunc() as i64);
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: shared as v{version} ({} blocks) at {url}",
-            cloud::named(id, &title),
-            found.len()
-        ),
+        "{}: shared as v{version} ({} blocks) at {url}",
+        cloud::named(id, &title),
+        found.len()
     );
     let link = json!({"reviewId": review, "token": value.text("token"), "url": url, "version": version, "revision": script.get("revision").cloned().unwrap_or(json!(1)), "sharedAt": now_ms()});
     let now = app
@@ -1552,7 +1544,7 @@ pub fn start_share(
                     store::object(&mut failed).insert("step".to_owned(), json!(step));
                 }
                 reviews.failed.lock().insert(id.clone(), failed);
-                diag::warn("script", &format!("sharing {id}: {message}"));
+                diag::warn!("script", "sharing {id}: {message}");
             }
         }
         reviews.sharing.lock().remove(&id);
@@ -1616,15 +1608,13 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
                 .collect()
         })
         .unwrap_or_default();
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: made v1 on the same link ({} blocks), removing v{} at {}",
-            cloud::named(id, store::text(&script, "title")),
-            found.len(),
-            removed.join(", v"),
-            store::text(&link, "url")
-        ),
+        "{}: made v1 on the same link ({} blocks), removing v{} at {}",
+        cloud::named(id, store::text(&script, "title")),
+        found.len(),
+        removed.join(", v"),
+        store::text(&link, "url")
     );
     let revision = script.get("revision").cloned().unwrap_or(json!(1));
     let now = app
@@ -1729,13 +1719,11 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
             field(known, "approved").remove(id);
         });
         reviews.failed.lock().remove(id);
-        diag::info(
+        diag::info!(
             "script",
-            &format!(
-                "{}: review link deleted ({}; {deleted} files deleted)",
-                cloud::named(id, store::text(&now, "title")),
-                store::text(&link, "url")
-            ),
+            "{}: review link deleted ({}; {deleted} files deleted)",
+            cloud::named(id, store::text(&now, "title")),
+            store::text(&link, "url")
         );
         Ok(now)
     }

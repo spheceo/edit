@@ -106,10 +106,10 @@ pub async fn fold(app: &Arc<App>) -> usize {
     let edits = fold_edits(app).await;
     let app = Arc::clone(app);
     edits
-        + tokio::task::spawn_blocking(move || fold_scripts(&app))
+        + crate::spawn_blocking(move || fold_scripts(&app))
             .await
             .unwrap_or_else(|error| {
-                diag::warn("copies", &format!("checking old script copies: {error}"));
+                diag::warn!("copies", "checking old script copies: {error}");
                 0
             })
 }
@@ -213,9 +213,9 @@ fn fold_scripts(app: &App) -> usize {
                     .is_ok_and(|v| v == versions::snapshot_of(&copy))
         });
         if !saved && !versions::keep_overtaken(&target, &copy, &line) {
-            diag::warn(
+            diag::warn!(
                 "copies",
-                &format!("{id}: its restorable version could not be written"),
+                "{id}: its restorable version could not be written"
             );
             continue;
         }
@@ -224,9 +224,9 @@ fn fold_scripts(app: &App) -> usize {
         }
         cloud::deleted(app, &data, &id);
         if !cloud::being_deleted(&data).contains(&id) {
-            diag::warn(
+            diag::warn!(
                 "copies",
-                &format!("{id}: its deletion was not recorded, leaving the copy in place"),
+                "{id}: its deletion was not recorded, leaving the copy in place"
             );
             continue;
         }
@@ -235,10 +235,7 @@ fn fold_scripts(app: &App) -> usize {
                 app.script.lists.forget(&dir);
                 folded += 1;
             }
-            Err(error) => diag::warn(
-                "copies",
-                &format!("{id}: keeping the script folder: {error}"),
-            ),
+            Err(error) => diag::warn!("copies", "{id}: keeping the script folder: {error}"),
         }
     }
     folded
@@ -247,7 +244,7 @@ fn fold_scripts(app: &App) -> usize {
 async fn fold_edits(app: &Arc<App>) -> usize {
     let all = {
         let app = Arc::clone(app);
-        tokio::task::spawn_blocking(move || app.store.list())
+        crate::spawn_blocking(move || app.store.list())
             .await
             .unwrap_or_default()
     };
@@ -263,10 +260,7 @@ async fn fold_edits(app: &Arc<App>) -> usize {
         match crate::cloud_projects::listed(app).await {
             Ok(listed) => listed.unwrap_or_default(),
             Err(why) => {
-                diag::warn(
-                    "copies",
-                    &format!("the cloud's projects can't be read ({why}), so the old conflicted copies wait for the next start"),
-                );
+                diag::warn!("copies", "the cloud's projects can't be read ({why}), so the old conflicted copies wait for the next start");
                 return 0;
             }
         }
@@ -290,12 +284,10 @@ async fn fold_edits(app: &Arc<App>) -> usize {
             continue;
         };
         if busy_here(app, &copy.id) {
-            diag::info(
+            diag::info!(
                 "copies",
-                &format!(
-                    "{}: an old conflicted copy with work on it, left for the next start",
-                    copy.id
-                ),
+                "{}: an old conflicted copy with work on it, left for the next start",
+                copy.id
             );
             continue;
         }
@@ -322,18 +314,12 @@ async fn fold_edits(app: &Arc<App>) -> usize {
                 None => {
                     rename(app, &copy.id, &name).await?;
                     here.push((copy.id.clone(), name.clone(), now_ms()));
-                    diag::info(
-                        "copies",
-                        &format!("{}: an old conflicted copy of an edit that's gone, named “{name}” again", copy.id),
-                    );
+                    diag::info!("copies", "{}: an old conflicted copy of an edit that's gone, named “{name}” again", copy.id);
                 }
                 Some(original) if worked_in(app, &copy.id, copy.modified_ms, cloud_rev) => {
                     let kept = format!("{name} (kept {})", day(made_at(&copy.id).unwrap_or(copy.modified_ms)));
                     rename(app, &copy.id, &kept).await?;
-                    diag::info(
-                        "copies",
-                        &format!("{}: an old conflicted copy of {original} worked in since it was made, kept as “{kept}”", copy.id),
-                    );
+                    diag::info!("copies", "{}: an old conflicted copy of {original} worked in since it was made, kept as “{kept}”", copy.id);
                 }
                 Some(original) => {
                     if app.cloud.enabled() && app.cloud_projects.is_cloud(&copy.id) {
@@ -351,12 +337,10 @@ async fn fold_edits(app: &Arc<App>) -> usize {
                         crate::effect_cloud::forget_project(&worker, &id, &renders).await;
                     });
                     app.store.delete(&copy.id);
-                    diag::info(
+                    diag::info!(
                         "copies",
-                        &format!(
-                            "{}: an old conflicted copy of {original}, untouched since it was made, kept aside with it (projects/kept/{original}/{kept}.json) and deleted",
-                            copy.id
-                        ),
+                        "{}: an old conflicted copy of {original}, untouched since it was made, kept aside with it (projects/kept/{original}/{kept}.json) and deleted",
+                        copy.id
                     );
                 }
             }
@@ -365,9 +349,10 @@ async fn fold_edits(app: &Arc<App>) -> usize {
         .await;
         match result {
             Ok(()) => folded += 1,
-            Err(why) => diag::warn(
+            Err(why) => diag::warn!(
                 "copies",
-                &format!("{}: folding an old conflicted copy: {why}", copy.id),
+                "{}: folding an old conflicted copy: {why}",
+                copy.id
             ),
         }
     }
@@ -376,7 +361,7 @@ async fn fold_edits(app: &Arc<App>) -> usize {
 
 async fn rename(app: &Arc<App>, id: &str, name: &str) -> Result<(), String> {
     let (app, id, name) = (Arc::clone(app), id.to_owned(), name.to_owned());
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         app.store
             .update(&id, "old-copies", |project| {
                 project.name = name;
@@ -384,8 +369,7 @@ async fn rename(app: &Arc<App>, id: &str, name: &str) -> Result<(), String> {
             })
             .map(|_| ())
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 /// Folds the old copies a minute after the start.

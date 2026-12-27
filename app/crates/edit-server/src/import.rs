@@ -118,7 +118,7 @@ impl Arrived {
         };
         self.0.lock().insert(file.to_path_buf(), coming);
         let (app, id, file) = (Arc::clone(app), id.to_owned(), file.to_path_buf());
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             let report = |now| {
                 let now = match now {
                     Preparation::Queued => QUEUED,

@@ -820,18 +820,17 @@ impl Effects {
             if let Some(font) = self.fonts_asked.fetch_named(store, project, &family).await {
                 if let Some(app) = self.app.get().and_then(Weak::upgrade) {
                     if let Err(why) = fonts::project::send(&app, project, &font).await {
-                        crate::diag::warn(
+                        crate::diag::warn!(
                             "effects",
-                            &format!("{project}: keeping {} in the cloud: {why}", font.family),
+                            "{project}: keeping {} in the cloud: {why}",
+                            font.family
                         );
                     }
                 }
-                crate::diag::info(
+                crate::diag::info!(
                     "effects",
-                    &format!(
-                        "{project}: fetched the {} font an effect names from Google Fonts",
-                        font.family
-                    ),
+                    "{project}: fetched the {} font an effect names from Google Fonts",
+                    font.family
                 );
             }
         }
@@ -1119,7 +1118,7 @@ pub fn start(app: &Arc<App>) {
             if app.effects.renders.stopped() {
                 break;
             }
-            let _ = tokio::task::spawn_blocking(move || app.effects.looks.close_idle()).await;
+            let _ = crate::spawn_blocking(move || app.effects.looks.close_idle()).await;
         }
     });
     // Every change to a project made the new way brings its renders up to date (not the renders' own saves).
@@ -1165,7 +1164,7 @@ pub fn start(app: &Arc<App>) {
     });
     // Discovering a folder is not an edit.
     let app = Arc::clone(app);
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let Ok(entries) = std::fs::read_dir(app.store.home().join("media")) else {
             return;
         };

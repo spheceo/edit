@@ -225,7 +225,7 @@ fn write(home: &Path, known: &Known) {
     let _ = std::fs::create_dir_all(home.join("cloud"));
     let text = serde_json::to_string(known).unwrap_or_else(|_| "{}".to_owned());
     if let Err(error) = write_atomic(&file_of(home), text.as_bytes()) {
-        diag::warn("effects", &format!("keeping the renders' list: {error}"));
+        diag::warn!("effects", "keeping the renders' list: {error}");
     }
 }
 
@@ -268,9 +268,9 @@ pub async fn still_named(app: &Arc<App>, project: &str) -> Option<BTreeSet<Strin
             Ok(Some(body)) => named.extend(body.exports),
             Ok(None) => {}
             Err(why) => {
-                diag::warn(
+                diag::warn!(
                     "cloud",
-                    &format!("{project}: its body in the cloud wasn't read: {why}"),
+                    "{project}: its body in the cloud wasn't read: {why}"
                 );
                 return None;
             }
@@ -295,12 +295,10 @@ pub async fn in_use(app: &Arc<App>, project: &str, name: &str, key: &str) {
         return;
     }
     let Some(named) = still_named(app, project).await else {
-        diag::warn(
+        diag::warn!(
             "effects",
-            &format!(
-                "{project}: {} old render(s) kept in the cloud for now: whether its body still names them couldn't be read",
-                old.len()
-            ),
+            "{project}: {} old render(s) kept in the cloud for now: whether its body still names them couldn't be read",
+            old.len()
         );
         return;
     };
@@ -310,12 +308,10 @@ pub async fn in_use(app: &Arc<App>, project: &str, name: &str, key: &str) {
         .cloned()
         .collect();
     if unnamed.len() < old.len() {
-        diag::info(
+        diag::info!(
             "effects",
-            &format!(
-                "{project}: {} old render(s) kept in the cloud: its body still names them",
-                old.len() - unnamed.len()
-            ),
+            "{project}: {} old render(s) kept in the cloud: its body still names them",
+            old.len() - unnamed.len()
         );
     }
     if !unnamed.is_empty() {
@@ -334,12 +330,10 @@ async fn retire(app: &Arc<App>, project: &str, keys: &[String]) {
         return;
     }
     if let Err(error) = app.cloud.remove(&ours).await {
-        diag::warn(
+        diag::warn!(
             "effects",
-            &format!(
-                "{project}: {} old render(s) left in the cloud: {error}",
-                ours.len()
-            ),
+            "{project}: {} old render(s) left in the cloud: {error}",
+            ours.len()
         );
         return;
     }
@@ -362,12 +356,10 @@ async fn retire(app: &Arc<App>, project: &str, keys: &[String]) {
         }
     }
     write(home, &known);
-    diag::info(
+    diag::info!(
         "effects",
-        &format!(
-            "{project}: {} old render(s) deleted from the cloud",
-            ours.len()
-        ),
+        "{project}: {} old render(s) deleted from the cloud",
+        ours.len()
     );
 }
 
@@ -450,9 +442,9 @@ pub async fn fetch_render(
     let here = cache_path(&app.store.cache_dir(), &own);
     if !here.is_file() {
         if let Err(error) = app.cloud.download(&own, &here, None).await {
-            diag::warn(
+            diag::warn!(
                 "effects",
-                &format!("{project}: {name}'s render looked for in the cloud: {error}; drawn here"),
+                "{project}: {name}'s render looked for in the cloud: {error}; drawn here"
             );
             return false;
         }
@@ -575,17 +567,15 @@ pub fn start(app: &Arc<App>) {
         tokio::time::sleep(Duration::from_secs(4 * 60)).await;
         loop {
             let home = home.clone();
-            let swept = tokio::task::spawn_blocking(move || sweep_renders(&home, now_ms(), false))
+            let swept = crate::spawn_blocking(move || sweep_renders(&home, now_ms(), false))
                 .await
                 .unwrap_or((0, 0));
             if swept.0 > 0 {
-                diag::info(
+                diag::info!(
                     "effects",
-                    &format!(
-                        "{} render file(s) no edit plays from removed ({} MB)",
-                        swept.0,
-                        swept.1 / 1_000_000
-                    ),
+                    "{} render file(s) no edit plays from removed ({} MB)",
+                    swept.0,
+                    swept.1 / 1_000_000
                 );
             }
             tokio::time::sleep(Duration::from_secs(3600)).await;

@@ -280,7 +280,7 @@ pub(crate) async fn translate_until(
         }
         Err(error) => {
             FAILURES.lock().insert(key, error.clone());
-            diag::warn("languages", &format!("{id}: {code}: {error}"));
+            diag::warn!("languages", "{id}: {code}: {error}");
         }
     }
     drop(going);
@@ -382,15 +382,13 @@ async fn translate_now(
         language: code.to_owned(),
         ..Translated::default()
     };
-    diag::info(
+    diag::info!(
         "languages",
-        &format!(
-            "{}: {}: {} on-screen words and {} cut-ins to translate",
-            project.name,
-            language_name(code),
-            texts.len(),
-            lines.len()
-        ),
+        "{}: {}: {} on-screen words and {} cut-ins to translate",
+        project.name,
+        language_name(code),
+        texts.len(),
+        lines.len()
     );
     let words = on_screen(app, code, &texts, &labels_in(&project, code), cards).await?;
     report.texts = keep(app, id, code, words)?;
@@ -402,11 +400,10 @@ async fn translate_now(
     report.earlier = keep(app, id, code, earlier)?;
     if report.earlier > 0 {
         let (app, id, code) = (Arc::clone(app), id.to_owned(), code.to_owned());
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             crate::cache_cleanup::retire_earlier_after_translation(&app, &id, &code);
         })
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
     }
     spoken(app, &project, code, &all, &lines, &mut report).await?;
     // Voice-overs that aren't the script's cut-ins stay as they are.
@@ -942,9 +939,10 @@ async fn tighter(
         )
         .await
         .unwrap_or_else(|error| {
-            diag::warn(
+            diag::warn!(
                 "languages",
-                &format!("fitting {} typed notes in {code}: {error}", wide.len()),
+                "fitting {} typed notes in {code}: {error}",
+                wide.len()
             );
             json!({ "items": [] })
         });
@@ -964,12 +962,10 @@ async fn tighter(
                 narrower += 1;
             }
         }
-        diag::info(
+        diag::info!(
             "languages",
-            &format!(
-                "{narrower} of {} typed notes wider than their window in {code} said shorter (round {round})",
-                wide.len()
-            ),
+            "{narrower} of {} typed notes wider than their window in {code} said shorter (round {round})",
+            wide.len()
         );
         if narrower == 0 {
             break;
@@ -977,12 +973,10 @@ async fn tighter(
     }
     let left = too_wide(clips, answers, measure);
     if !left.is_empty() {
-        diag::warn(
+        diag::warn!(
             "languages",
-            &format!(
-                "{} typed note(s) still wider than their window in {code}",
-                left.len()
-            ),
+            "{} typed note(s) still wider than their window in {code}",
+            left.len()
         );
     }
 }
@@ -1499,11 +1493,10 @@ async fn speak_line(
         project.id.clone(),
         file.to_string_lossy().into_owned(),
     );
-    let imported = tokio::task::spawn_blocking(move || {
+    let imported = crate::blocking(move || {
         crate::import::import_paths(&app_for, &id, &[path], false, "voice")
     })
-    .await
-    .map_err(|error| error.to_string())??;
+    .await??;
     let media = imported
         .added
         .first()

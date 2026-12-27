@@ -501,7 +501,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
                 continue;
             };
             if let Err(error) = run::repackage(&app, id, Options::default()).await {
-                diag::warn("ideas", &format!("{id}: {}", error.message()));
+                diag::warn!("ideas", "{id}: {}", error.message());
             }
         }
     }
@@ -546,12 +546,10 @@ async fn idea_from_card(app: &Arc<App>, given: &str, workspace: &str) -> Result<
     for link in parsed.links.iter().take(6) {
         match source_of(app, link).await {
             Ok(source) => found.push(source),
-            Err(error) => diag::warn(
+            Err(error) => diag::warn!(
                 "ideas",
-                &format!(
-                    "card {card_id}: its link {}: {error}",
-                    link.split('?').next().unwrap_or("")
-                ),
+                "card {card_id}: its link {}: {error}",
+                link.split('?').next().unwrap_or("")
             ),
         }
     }
@@ -841,10 +839,7 @@ fn name_footage(
                 )
                 .await;
             if let Err(error) = done {
-                diag::warn(
-                    "ideas",
-                    &format!("{id}: naming its footage: {}", error.message()),
-                );
+                diag::warn!("ideas", "{id}: naming its footage: {}", error.message());
             }
         }
         app.ideas.naming.lock().remove(&id);
@@ -1434,7 +1429,7 @@ async fn send(
         )
         .await
         .map_err(failed)?;
-    diag::info("ideas", &format!("{}: sent to {list} ({url})", idea.id));
+    diag::info!("ideas", "{}: sent to {list} ({url})", idea.id);
     Ok(Json(json!({ "idea": idea })).into_response())
 }
 

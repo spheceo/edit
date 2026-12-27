@@ -325,9 +325,9 @@ impl<S: Spec> TeamDocs<S> {
         let Some(home) = home else { return };
         let dir = home.join("team-docs").join(S::KIND);
         if let Err(error) = std::fs::create_dir_all(&dir) {
-            diag::warn(
+            diag::warn!(
                 S::KIND,
-                &format!("couldn't make the folder for the copies here: {error}"),
+                "couldn't make the folder for the copies here: {error}"
             );
             return;
         }
@@ -352,12 +352,10 @@ impl<S: Spec> TeamDocs<S> {
             }
         }
         if !ids.is_empty() {
-            diag::info(
+            diag::info!(
                 S::KIND,
-                &format!(
-                    "{} change(s) made here before Edit stopped going up to the cloud",
-                    ids.len()
-                ),
+                "{} change(s) made here before Edit stopped going up to the cloud",
+                ids.len()
             );
         }
         for id in ids {
@@ -742,11 +740,9 @@ impl<S: Spec> TeamDocs<S> {
             }
             state.quiet_until = now() + 60_000;
         }
-        diag::info(
+        diag::info!(
             S::KIND,
-            &format!(
-                "{what}: answered from the copy here, as the cloud couldn't be asked ({error})"
-            ),
+            "{what}: answered from the copy here, as the cloud couldn't be asked ({error})"
         );
     }
 
@@ -924,7 +920,7 @@ impl<S: Spec> TeamDocs<S> {
                     &dir.join(LIST),
                     serde_json::json!({ "rows": rows }).to_string().as_bytes(),
                 ) {
-                    diag::warn(S::KIND, &format!("couldn't keep the list here: {error}"));
+                    diag::warn!(S::KIND, "couldn't keep the list here: {error}");
                 }
             }
             // Gone from the cloud: the copies here that were in step with it before this list was asked for.
@@ -1078,11 +1074,9 @@ impl<S: Spec> TeamDocs<S> {
                         return;
                     }
                     if matches!(error, Failure::Missing(_)) {
-                        diag::warn(
+                        diag::warn!(
                             S::KIND,
-                            &format!(
-                                "{id}: deleted in the cloud, so what was made here on it is let go"
-                            ),
+                            "{id}: deleted in the cloud, so what was made here on it is let go"
                         );
                         self.drop_doc(id, None);
                         return;
@@ -1114,9 +1108,9 @@ impl<S: Spec> TeamDocs<S> {
             creator_sub,
         }) = theirs
         else {
-            diag::warn(
+            diag::warn!(
                 S::KIND,
-                &format!("{id}: deleted in the cloud, so what was made here on it is let go"),
+                "{id}: deleted in the cloud, so what was made here on it is let go"
             );
             self.drop_doc(id, None);
             return false;
@@ -1148,10 +1142,7 @@ impl<S: Spec> TeamDocs<S> {
                         Err(error) => {
                             // It doesn't hold on the newer copy (another Mac took the run meanwhile): its caller
                             // told, the rest go on.
-                            diag::info(
-                                S::KIND,
-                                &format!("{id}: a change made here no longer holds on the cloud's newer copy: {error}"),
-                            );
+                            diag::info!(S::KIND, "{id}: a change made here no longer holds on the cloud's newer copy: {error}");
                             match change.done.take() {
                                 Some(done) => told.push((done, Err(error))),
                                 None => undone = true,
@@ -1163,9 +1154,9 @@ impl<S: Spec> TeamDocs<S> {
             } else {
                 body = merge_docs(held.base.as_ref(), &held.body, &theirs).unwrap_or(body);
             }
-            diag::info(
+            diag::info!(
                 S::KIND,
-                &format!("{id}: changed elsewhere meanwhile; making the change again on top"),
+                "{id}: changed elsewhere meanwhile; making the change again on top"
             );
             held.base = Some(theirs.clone());
             held.rev = their_rev;
@@ -1201,9 +1192,9 @@ impl<S: Spec> TeamDocs<S> {
 
     /// Refused: what was made here undone (the cloud's copy back), its callers told.
     fn undo(self: &Arc<Self>, id: &str, generation: u64, error: &Failure) {
-        diag::warn(
+        diag::warn!(
             S::KIND,
-            &format!("{id}: the cloud refused what was made here, so it's undone: {error}"),
+            "{id}: the cloud refused what was made here, so it's undone: {error}"
         );
         let fresh = {
             let state = self.state.lock();
@@ -1281,12 +1272,10 @@ impl<S: Spec> TeamDocs<S> {
             (ms, held.attempt, timer)
         };
         if attempt == 1 || attempt % 10 == 0 {
-            diag::warn(
+            diag::warn!(
                 S::KIND,
-                &format!(
-                    "{id}: kept here until the cloud takes it ({error}); asking again in {} s",
-                    (ms + 500) / 1000
-                ),
+                "{id}: kept here until the cloud takes it ({error}); asking again in {} s",
+                (ms + 500) / 1000
             );
         }
         let this = Arc::clone(self);
@@ -1351,9 +1340,10 @@ fn save<T: Doc>(dir: Option<&Path>, held: &Held<T>) {
         &dir.join(file_name(held.body.id())),
         kept.to_string().as_bytes(),
     ) {
-        diag::warn(
+        diag::warn!(
             "team-docs",
-            &format!("{}: couldn't keep the copy here: {error}", held.body.id()),
+            "{}: couldn't keep the copy here: {error}",
+            held.body.id()
         );
     }
 }

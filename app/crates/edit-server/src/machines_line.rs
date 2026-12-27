@@ -568,7 +568,7 @@ impl Actor {
             .upgrade()
             .map(|line| line.base.clone())
             .unwrap_or_default();
-        diag::warn("machines", &format!("{base}: {said}"));
+        diag::warn!("machines", "{base}: {said}");
     }
 
     async fn run(mut self) {

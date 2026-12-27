@@ -973,13 +973,11 @@ pub async fn remove_under(app: &App, prefix: &str, keys: &[String]) -> Result<us
     for batch in found.chunks(40) {
         match call(app, "r2/delete", &json!({"keys": batch})).await {
             Ok(_) => count += batch.len(),
-            Err(problem) => diag::info(
+            Err(problem) => diag::info!(
                 "script",
-                &format!(
-                    "deleting {} review files under {prefix}: {}; Repack's cleanup deletes them",
-                    batch.len(),
-                    problem.message
-                ),
+                "deleting {} review files under {prefix}: {}; Repack's cleanup deletes them",
+                batch.len(),
+                problem.message
             ),
         }
     }
@@ -1643,13 +1641,11 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                 if problem.offline {
                     return Err(problem);
                 }
-                diag::warn(
+                diag::warn!(
                     "script",
-                    &format!(
-                        "the cloud: {} didn't come down: {}",
-                        row.string("title").unwrap_or(&id),
-                        problem.message
-                    ),
+                    "the cloud: {} didn't come down: {}",
+                    row.string("title").unwrap_or(&id),
+                    problem.message
                 );
                 waiting += 1;
             }
@@ -1661,7 +1657,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
     let found = {
         let app = Arc::clone(app);
         let data = data.to_path_buf();
-        tokio::task::spawn_blocking(move || changed_here(&app, &data))
+        crate::spawn_blocking(move || changed_here(&app, &data))
             .await
             .map_err(|error| Problem::new(format!("a sync round crashed ({error})")))?
     };
@@ -1716,13 +1712,11 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                         one.id.clone(),
                         (now_ms() + BACKOFF_FIRST / 2, BACKOFF_FIRST / 2),
                     );
-                    diag::warn(
+                    diag::warn!(
                         "script",
-                        &format!(
-                            "{}: the cloud failed for a moment ({}); trying again soon",
-                            named(&one.id, &title),
-                            problem.message
-                        ),
+                        "{}: the cloud failed for a moment ({}); trying again soon",
+                        named(&one.id, &title),
+                        problem.message
                     );
                     waiting += 1;
                     left = left.saturating_sub(1);
@@ -1738,14 +1732,12 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                 sync.refusals
                     .lock()
                     .insert(one.id.clone(), problem.message.clone());
-                diag::warn(
+                diag::warn!(
                     "script",
-                    &format!(
-                        "{}: couldn't save to the cloud ({}); trying again in {} s",
-                        named(&one.id, &title),
-                        problem.message,
-                        wait / 1000
-                    ),
+                    "{}: couldn't save to the cloud ({}); trying again in {} s",
+                    named(&one.id, &title),
+                    problem.message,
+                    wait / 1000
                 );
                 waiting += 1;
                 if refusal.is_none() {
@@ -2287,14 +2279,12 @@ async fn footage_one(app: &Arc<App>, data: &Path, slot: &str, entry: &Sending) {
                     why: Some(problem.message.clone()),
                 },
             );
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "{}: {name} didn't get to the cloud ({}); trying again in {} s, from the parts already up",
-                    named(&id, ""),
-                    problem.message,
-                    wait / 1000
-                ),
+                "{}: {name} didn't get to the cloud ({}); trying again in {} s, from the parts already up",
+                named(&id, ""),
+                problem.message,
+                wait / 1000
             );
         }
         return;
@@ -2316,14 +2306,12 @@ async fn footage_one(app: &Arc<App>, data: &Path, slot: &str, entry: &Sending) {
     });
     sync.footage_wait.lock().remove(slot);
     sync.save_footage(data);
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: {name} ({} MB) is in the cloud in {} s; its next save names it",
-            named(&id, ""),
-            entry.size / 1_000_000,
-            now_ms().saturating_sub(began) / 1000
-        ),
+        "{}: {name} ({} MB) is in the cloud in {} s; its next save names it",
+        named(&id, ""),
+        entry.size / 1_000_000,
+        now_ms().saturating_sub(began) / 1000
     );
     sync.sync_soon();
 }
@@ -2632,13 +2620,11 @@ fn own_commit(app: &App, data: &Path, id: &str, row: &Value) -> bool {
         if let Some(all) = ledger.attempts.as_mut() {
             all.remove(id);
         }
-        diag::info(
+        diag::info!(
             "script",
-            &format!(
-                "{}: the cloud's rev {} is this Mac's own save (its answer was lost): taken as saved, no copy",
-                named(id, &scalar(row.get("title"))),
-                attempt.base + 1
-            ),
+            "{}: the cloud's rev {} is this Mac's own save (its answer was lost): taken as saved, no copy",
+            named(id, &scalar(row.get("title"))),
+            attempt.base + 1
         );
         (true, true)
     })
@@ -2748,14 +2734,12 @@ fn pull_one<'a>(
                         sync.unkept_deletes.lock().insert(id.clone());
                         return Err(Problem::new(why));
                     }
-                    diag::info("script", &format!("{}: deleted on another computer after it changed here, so here too; this computer's version is kept in kept/", named(&id, &title)));
+                    diag::info!("script", "{}: deleted on another computer after it changed here, so here too; this computer's version is kept in kept/", named(&id, &title));
                 } else {
-                    diag::info(
+                    diag::info!(
                         "script",
-                        &format!(
-                            "{}: deleted on another computer, so here too",
-                            named(&id, &title)
-                        ),
+                        "{}: deleted on another computer, so here too",
+                        named(&id, &title)
                     );
                 }
                 let _ = std::fs::remove_dir_all(&dir);
@@ -2832,7 +2816,7 @@ fn pull_one<'a>(
         let ours_now = std::fs::read(&body_path).ok();
         let at_start = ours_now.as_deref().map(hash);
         if why == "ours-unfinished" {
-            diag::warn("script", &format!("{}: this computer's copy is an import that never finished, so rev {rev} replaces it", named(&id, &title)));
+            diag::warn!("script", "{}: this computer's copy is an import that never finished, so rev {rev} replaces it", named(&id, &title));
         }
         let mut overtaken = if keep_ours {
             ours_now.as_deref().and_then(parsed)
@@ -2888,17 +2872,15 @@ fn pull_one<'a>(
                         }
                         return Ok(());
                     }
-                    diag::warn(
+                    diag::warn!(
                         "script",
-                        &format!(
-                            "{}: rev {rev}'s {name} isn't in the cloud, so it's left out{}",
-                            named(&id, &title),
-                            if path.is_file() {
-                                " and this computer's goes up again"
-                            } else {
-                                ""
-                            }
-                        ),
+                        "{}: rev {rev}'s {name} isn't in the cloud, so it's left out{}",
+                        named(&id, &title),
+                        if path.is_file() {
+                            " and this computer's goes up again"
+                        } else {
+                            ""
+                        }
                     );
                     continue;
                 }
@@ -2917,7 +2899,7 @@ fn pull_one<'a>(
         // Saved here while the files came down: that version is the one kept, not lost.
         let now = std::fs::read(&body_path).ok();
         if now.as_deref().map(hash) != at_start {
-            diag::warn("script", &format!("{}: changed here while rev {rev} came down; this computer's version is kept in its versions", named(&id, &title)));
+            diag::warn!("script", "{}: changed here while rev {rev} came down; this computer's version is kept in its versions", named(&id, &title));
             overtaken = now.as_deref().and_then(parsed).or(overtaken);
         }
         if let Some(ours) = overtaken {
@@ -2931,18 +2913,16 @@ fn pull_one<'a>(
             ) {
                 return Err(Problem::new(format!("rev {rev} from another computer would overtake this computer's changes, which couldn't be kept in its versions, so it isn't taken yet")));
             }
-            diag::warn("script", &format!("{}: rev {rev} from another computer overtook this computer's changes; they're kept in its versions", named(&id, &title)));
+            diag::warn!("script", "{}: rev {rev} from another computer overtook this computer's changes; they're kept in its versions", named(&id, &title));
         }
         // Who started it, as the cloud recorded it from their verified sign-in, wins over the body's.
         let given = with_creator(body, row.get("createdBy"));
         write_atomic(&body_path, &given).map_err(|error| Problem::new(error.to_string()))?;
-        diag::info(
+        diag::info!(
             "script",
-            &format!(
-                "{}: rev {rev} came from {}",
-                named(&id, &title),
-                row.string("updatedBy").unwrap_or("another computer")
-            ),
+            "{}: rev {rev} came from {}",
+            named(&id, &title),
+            row.string("updatedBy").unwrap_or("another computer")
         );
         let summary = if row
             .get("summary")
@@ -3173,22 +3153,20 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
                 .unwrap_or_default();
             remove(app, &stale).await;
             let rev = value.signed("rev").unwrap_or(base + 1);
-            diag::info(
+            diag::info!(
                 "script",
-                &format!(
-                    "{}: saved to the cloud as rev {rev}{} in {} s",
-                    named(id, &title),
-                    if sent > 0 {
-                        format!(
-                            " with {sent} {} ({} MB)",
-                            if sent == 1 { "file" } else { "files" },
-                            sent_bytes / 1_000_000
-                        )
-                    } else {
-                        String::new()
-                    },
-                    now_ms().saturating_sub(began) / 1000
-                ),
+                "{}: saved to the cloud as rev {rev}{} in {} s",
+                named(id, &title),
+                if sent > 0 {
+                    format!(
+                        " with {sent} {} ({} MB)",
+                        if sent == 1 { "file" } else { "files" },
+                        sent_bytes / 1_000_000
+                    )
+                } else {
+                    String::new()
+                },
+                now_ms().saturating_sub(began) / 1000
             );
             Ok(Pushed::Landed(Known {
                 rev,
@@ -3202,7 +3180,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
             uploaded.push(body_key);
             remove(app, &uploaded).await;
             if code == "conflict" {
-                diag::warn("script", &format!("{}: another computer saved it first (rev {base} is behind); taking theirs and keeping this computer's in its versions", named(id, &title)));
+                diag::warn!("script", "{}: another computer saved it first (rev {base} is behind); taking theirs and keeping this computer's in its versions", named(id, &title));
                 return Ok(Pushed::Overtaken);
             }
             Err(Problem::new(format!(

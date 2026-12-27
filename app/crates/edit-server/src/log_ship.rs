@@ -11,6 +11,7 @@
 //! Where it was sent up to is kept in `<home>/logs/shipped.json` (`{log: {ino, offset}, timings, crashes,
 //! crashesAt}`, the file's inode staying with it when it's set aside as `edit.log.1`…).
 
+use crate::blocking;
 use crate::fields::Fields as _;
 mod crash;
 
@@ -110,10 +111,7 @@ fn write_state(home: &Path, state: &Shipped) {
     let written = std::fs::create_dir_all(home.join("logs"))
         .and_then(|()| crate::files::write_atomic(&state_path(home), value.to_string().as_bytes()));
     if let Err(error) = written {
-        diag::warn(
-            "reports",
-            &format!("keeping where the log was sent up to: {error}"),
-        );
+        diag::warn!("reports", "keeping where the log was sent up to: {error}");
     }
 }
 
@@ -516,11 +514,9 @@ pub async fn ship(app: &App) {
             return;
         }
         *warned = now;
-        diag::warn(
+        diag::warn!(
             "reports",
-            &format!(
-                "sending the log to the team's cloud (tried again every five minutes, said at most hourly): {error}"
-            ),
+            "sending the log to the team's cloud (tried again every five minutes, said at most hourly): {error}"
         );
     }
 }
@@ -585,14 +581,6 @@ async fn put(app: &App, key: &str, text: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
-    crate::spawn_blocking(work)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 async fn send_log(app: &App, here: &Place) -> Result<(), String> {
@@ -720,10 +708,7 @@ async fn send_crashes(app: &App, here: &Place, dir: &Path) -> Result<(), String>
         )
         .await?;
         sent.push(name.clone());
-        diag::info(
-            "reports",
-            &format!("sent macOS's crash report {name} to the team"),
-        );
+        diag::info!("reports", "sent macOS's crash report {name} to the team");
     }
     let keep = sent.len().saturating_sub(200);
     let sent: Vec<String> = sent.into_iter().skip(keep).collect();

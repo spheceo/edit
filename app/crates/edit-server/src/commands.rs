@@ -299,12 +299,11 @@ async fn cloud(args: Vec<String>) -> Result<(), String> {
             let source = need(1, "a file (or - for stdin)")?;
             let key = need(2, "a key")?;
             let sent = if source == "-" {
-                let bytes = tokio::task::spawn_blocking(|| {
+                let bytes = crate::blocking(|| {
                     let mut bytes = Vec::new();
                     std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes).map(|_| bytes)
                 })
-                .await
-                .map_err(|error| error.to_string())?
+                .await?
                 .map_err(|error| format!("reading stdin: {error}"))?;
                 let size = bytes.len();
                 cloud

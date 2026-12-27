@@ -408,7 +408,7 @@ async fn footage_back(
         archive::reserve_back(&app, &id).map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
     tokio::spawn(async move {
         if let Err(why) = worker.run(&replacements).await {
-            crate::diag::warn("cloud", &format!("{id}: bringing its footage back: {why}"));
+            crate::diag::warn!("cloud", "{id}: bringing its footage back: {why}");
         }
     });
     Ok(json_of(json!({ "started": true })))
@@ -478,9 +478,10 @@ async fn footage_pull(
     };
     if !here {
         if let Err(why) = cloud_projects::fetch_here(&app, &id).await {
-            crate::diag::warn(
+            crate::diag::warn!(
                 "cloud",
-                &format!("bringing {id} here for its footage: {}", why.message),
+                "bringing {id} here for its footage: {}",
+                why.message
             );
         }
     }

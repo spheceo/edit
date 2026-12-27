@@ -233,7 +233,7 @@ fn keep(data: &Path, id: &str, status: &Value) {
         return;
     }
     if let Err(error) = write_atomic(&path, status.to_string().as_bytes()) {
-        diag::warn("script", &format!("{id}: saving the script job: {error}"));
+        diag::warn!("script", "{id}: saving the script job: {error}");
     }
 }
 
@@ -263,10 +263,7 @@ fn stage_in(jobs: &Mutex<HashMap<String, Running>>, id: &str, text: &str) {
     let fresh = job.status.string("stage") != Some(text) && !text.contains('%');
     store::object(&mut job.status).insert("stage".to_owned(), json!(text));
     if fresh {
-        diag::info(
-            "script",
-            &format!("{}: {text}", super::cloud::named(id, &job.title)),
-        );
+        diag::info!("script", "{}: {text}", super::cloud::named(id, &job.title));
     }
 }
 
@@ -503,7 +500,7 @@ impl Jobs {
             );
         }
         let name = super::cloud::named(id, title);
-        diag::info("script", &format!("{name}: started: {}", work.what));
+        diag::info!("script", "{name}: started: {}", work.what);
         let job = Job {
             id: id.to_owned(),
             stop: Arc::clone(&stop),
@@ -521,7 +518,7 @@ impl Jobs {
         tokio::spawn(async move {
             // On a task of its own, so work that panics ends as a failure rather than running for good.
             let outcome = tokio::spawn(future).await.unwrap_or_else(|error| {
-                diag::error("script", &format!("{name}: the work broke: {error}"));
+                diag::error!("script", "{name}: the work broke: {error}");
                 Err("Edit hit a problem of its own while working on this. Try again.".to_owned())
             });
             let seconds = now_ms().saturating_sub(began) / 1000;
@@ -554,23 +551,22 @@ impl Jobs {
                 outcome
             };
             match &outcome {
-                Ok((report, cost)) => diag::info(
+                Ok((report, cost)) => diag::info!(
                     "script",
-                    &format!(
-                        "{name}: done in {seconds} s ({}; ${cost:.2} at API prices): {}",
-                        work.what,
-                        report
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .chars()
-                            .take(200)
-                            .collect::<String>()
-                    ),
+                    "{name}: done in {seconds} s ({}; ${cost:.2} at API prices): {}",
+                    work.what,
+                    report
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
                 ),
-                Err(error) => diag::error(
+                Err(error) => diag::error!(
                     "script",
-                    &format!("{name}: stopped after {seconds} s ({}): {error}", work.what),
+                    "{name}: stopped after {seconds} s ({}): {error}",
+                    work.what
                 ),
             }
             if let Some(app) = owner.and_then(|owner| owner.upgrade()) {

@@ -616,7 +616,7 @@ pub(super) async fn readiness(app: &Arc<App>, id: &str, waiting: bool) -> ApiRes
         .or_default()
         .stalled(now, waiting && !ready, (bytes, count))
     {
-        crate::diag::warn("footage",&format!("{id}: no progress in the footage dialog for five minutes ({count} of {} files, {bytes} of {total} bytes)",files.len()));
+        crate::diag::warn!("footage", "{id}: no progress in the footage dialog for five minutes ({count} of {} files, {bytes} of {total} bytes)",files.len());
     }
     if waiting && !ready {
         if let Some(need) = needs.first() {

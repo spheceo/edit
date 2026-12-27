@@ -215,12 +215,10 @@ pub async fn reconcile(app: &App, seen: &[Seen], dir: &Path) -> Option<Reconcile
         digest.get(..32).unwrap_or(&digest)
     ));
     let kept_file = file.clone();
-    let kept = tokio::task::spawn_blocking(move || {
+    let kept = crate::blocking_option(move || {
         serde_json::from_slice::<Value>(&std::fs::read(kept_file).ok()?).ok()
     })
-    .await
-    .ok()
-    .flatten();
+    .await;
     if let Some(people) = kept.and_then(|value| checked(&value, seen)) {
         return Some(Reconciled::People(people));
     }
@@ -241,9 +239,9 @@ pub async fn reconcile(app: &App, seen: &[Seen], dir: &Path) -> Option<Reconcile
         let value = match asked {
             Ok(value) => value,
             Err(error) => {
-                diag::warn(
+                diag::warn!(
                     "watch",
-                    &format!("who is who across the windows, try {attempt}: {error}"),
+                    "who is who across the windows, try {attempt}: {error}"
                 );
                 if attempt < TRIES && super::busy(&error) {
                     tokio::time::sleep(Duration::from_millis(
@@ -257,9 +255,9 @@ pub async fn reconcile(app: &App, seen: &[Seen], dir: &Path) -> Option<Reconcile
         };
         let Some(people) = checked(&value, seen) else {
             "the answer isn't a cast".clone_into(&mut last);
-            diag::warn(
+            diag::warn!(
                 "watch",
-                &format!("who is who across the windows, try {attempt}: {last}"),
+                "who is who across the windows, try {attempt}: {last}"
             );
             continue;
         };
@@ -269,19 +267,19 @@ pub async fn reconcile(app: &App, seen: &[Seen], dir: &Path) -> Option<Reconcile
             })).collect::<Vec<_>>(),
         });
         let dir = dir.to_path_buf();
-        let written = tokio::task::spawn_blocking(move || {
+        let written = crate::spawn_blocking(move || {
             std::fs::create_dir_all(&dir)?;
             crate::files::write_atomic(&file, keep.to_string().as_bytes())
         })
         .await;
         if let Ok(Err(error)) = written {
-            diag::warn("watch", &format!("couldn't keep the cast: {error}"));
+            diag::warn!("watch", "couldn't keep the cast: {error}");
         }
         return Some(Reconciled::People(people));
     }
-    diag::warn(
+    diag::warn!(
         "watch",
-        &format!("who is who across the windows: {last}; each window's own names stand"),
+        "who is who across the windows: {last}; each window's own names stand"
     );
     Some(Reconciled::Failed(last))
 }

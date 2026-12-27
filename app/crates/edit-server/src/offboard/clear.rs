@@ -216,14 +216,12 @@ pub fn clear(home: &Path) -> Cleared {
     work.clear_lists();
     work.clear_records();
     let done = work.done();
-    crate::diag::info(
+    crate::diag::info!(
         "offboard",
-        &format!(
-            "the team's files cleared: {} kept, {} kinds of file not removed, a place missing: {}",
-            done.kept,
-            done.failed.len(),
-            done.waiting
-        ),
+        "the team's files cleared: {} kept, {} kinds of file not removed, a place missing: {}",
+        done.kept,
+        done.failed.len(),
+        done.waiting
     );
     done
 }

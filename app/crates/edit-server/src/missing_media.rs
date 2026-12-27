@@ -144,7 +144,7 @@ fn note(home: &Path, id: &str, outcomes: &[(Media, Option<String>)]) -> Result<b
 /// Keeps how a fetch back of `id`'s footage came out, tells the page, and tries again later what the edit still misses.
 pub(crate) async fn came_back(app: &Arc<App>, id: &str, outcomes: Vec<(Media, Option<String>)>) {
     let (worker, own) = (Arc::clone(app), id.to_owned());
-    let noted = tokio::task::spawn_blocking(move || {
+    let noted = crate::spawn_blocking(move || {
         let news = note(worker.store.home(), &own, &outcomes)?;
         if worker
             .store
@@ -162,8 +162,8 @@ pub(crate) async fn came_back(app: &Arc<App>, id: &str, outcomes: Vec<(Media, Op
             .events
             .emit_value(&json!({ "type": "footage-missing", "id": id })),
         Ok(Ok(false)) => {}
-        Ok(Err(why)) => diag::warn("cloud", &format!("{id}: noting its lost footage: {why}")),
-        Err(why) => diag::warn("cloud", &format!("{id}: noting its lost footage: {why}")),
+        Ok(Err(why)) => diag::warn!("cloud", "{id}: noting its lost footage: {why}"),
+        Err(why) => diag::warn!("cloud", "{id}: noting its lost footage: {why}"),
     }
 }
 
@@ -352,7 +352,7 @@ pub(crate) async fn before_export(app: &Arc<App>, edit: &mut Project) -> Vec<Str
     };
     let noted = {
         let (app, id) = (Arc::clone(app), id.clone());
-        tokio::task::spawn_blocking(move || lost_sources(app.store.home(), &id))
+        crate::spawn_blocking(move || lost_sources(app.store.home(), &id))
             .await
             .unwrap_or_default()
     };
@@ -370,12 +370,10 @@ pub(crate) async fn before_export(app: &Arc<App>, edit: &mut Project) -> Vec<Str
         .map(|media| (media, Some("Its copy in the cloud is gone.".to_owned())))
         .collect();
     if !news.is_empty() {
-        diag::warn(
+        diag::warn!(
             "cloud",
-            &format!(
-                "{id}: {} of the files this export reads are gone from the cloud: fetching them back first",
-                news.len()
-            ),
+            "{id}: {} of the files this export reads are gone from the cloud: fetching them back first",
+            news.len()
         );
         came_back(app, &id, news).await;
     }
@@ -390,10 +388,8 @@ pub(crate) async fn take_live(
     ids: &[String],
 ) -> Option<Arc<Project>> {
     let (worker, id) = (Arc::clone(app), edit.id.clone());
-    let live = tokio::task::spawn_blocking(move || worker.store.get(&id).map(|live| live.project))
-        .await
-        .ok()
-        .flatten()?;
+    let live =
+        crate::blocking_option(move || worker.store.get(&id).map(|live| live.project)).await?;
     for media in edit.media.iter_mut().filter(|one| ids.contains(&one.id)) {
         if let Some(now) = live.media(&media.id).filter(|now| now.cloud.is_some()) {
             media.path.clone_from(&now.path);
@@ -665,7 +661,7 @@ fn lost_rows(app: &App, id: &str, project: &Project) -> Vec<Value> {
 async fn fetch_lost(app: &Arc<App>, id: &str, project: &Arc<Project>, asked: bool) {
     let lost: Vec<Media> = {
         let (app, project) = (Arc::clone(app), Arc::clone(project));
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             lost_media(app.store.home(), &project)
                 .into_iter()
                 .map(|(media, _)| media.clone())
@@ -682,11 +678,11 @@ async fn fetch_lost(app: &Arc<App>, id: &str, project: &Arc<Project>, asked: boo
                 let id = id.to_owned();
                 tokio::spawn(async move {
                     if let Err(why) = worker.run(&BTreeMap::new()).await {
-                        diag::warn("cloud", &format!("{id}: bringing its footage back: {why}"));
+                        diag::warn!("cloud", "{id}: bringing its footage back: {why}");
                     }
                 });
             }
-            Err(why) => diag::info("cloud", &format!("{id}: {why}")),
+            Err(why) => diag::info!("cloud", "{id}: {why}"),
         }
     } else if here {
         for media in lost {
@@ -723,17 +719,11 @@ pub async fn try_again(app: &Arc<App>, id: &str, asked: bool) -> Option<Value> {
             continue;
         }
         if let Err(error) = crate::project_script::refill::retry(app, id, &file).await {
-            diag::warn(
-                "cloud",
-                &format!("{id}: {name} wasn't tried again: {error}"),
-            );
+            diag::warn!("cloud", "{id}: {name} wasn't tried again: {error}");
         }
     }
     let (app, id) = (app.clone(), id.to_owned());
-    tokio::task::spawn_blocking(move || after_retry(&app, &id))
-        .await
-        .ok()
-        .flatten()
+    crate::blocking_option(move || after_retry(&app, &id)).await
 }
 
 fn after_retry(app: &App, id: &str) -> Option<Value> {
@@ -765,16 +755,14 @@ fn after_retry(app: &App, id: &str) -> Option<Value> {
     if names.is_empty() {
         return Some(now);
     }
-    diag::info(
+    diag::info!(
         "cloud",
-        &format!(
-            "{id}: {}; tried again{}",
-            line(&names),
-            at.map_or_else(
-                || " later".to_owned(),
-                |at| format!(" at {}", jobs::iso(at))
-            )
-        ),
+        "{id}: {}; tried again{}",
+        line(&names),
+        at.map_or_else(
+            || " later".to_owned(),
+            |at| format!(" at {}", jobs::iso(at))
+        )
     );
     Some(now)
 }

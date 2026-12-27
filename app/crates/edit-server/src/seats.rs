@@ -242,10 +242,7 @@ pub async fn seats(app: &App, source: &str, transcript: &Transcript) -> Result<S
         work.push(async move {
             let seen = look(app, source, transcript, (people, told), start, end).await;
             if let Err(error) = &seen {
-                diag::warn(
-                    "watch",
-                    &format!("seats: angle {angle} at {start:.0}s: {error}"),
-                );
+                diag::warn!("watch", "seats: angle {angle} at {start:.0}s: {error}");
             }
             (angle, seen)
         });
@@ -571,7 +568,7 @@ async fn scan(app: &App, source: &str) -> Result<(Vec<Scene>, usize), String> {
         .map_err(|_| "Edit is stopping".to_owned())?;
     let light = app.media.paths(source).light;
     let source = PathBuf::from(source);
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let whole = !light.is_file();
         let input = if whole { &source } else { &light };
         let mut argv: Vec<String> = [
@@ -652,7 +649,7 @@ pub fn write(file: &Path, value: &Value) {
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| crate::files::write_atomic(file, value.to_string().as_bytes()));
     if let Err(error) = written {
-        diag::warn("watch", &format!("keeping {}: {error}", file.display()));
+        diag::warn!("watch", "keeping {}: {error}", file.display());
     }
 }
 

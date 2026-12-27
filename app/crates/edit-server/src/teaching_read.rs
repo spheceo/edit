@@ -574,9 +574,9 @@ async fn newer(
                         format!("the cloud's copy couldn't be read: {error}"),
                     ));
                 }
-                diag::warn(
+                diag::warn!(
                     "teaching",
-                    &format!("reading {key} from the cloud: {error}; this machine's copy is read"),
+                    "reading {key} from the cloud: {error}; this machine's copy is read"
                 );
             }
         }
@@ -1190,12 +1190,10 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
                     ));
                 }
             }
-            Err(error) => diag::warn(
+            Err(error) => diag::warn!(
                 "teaching",
-                &format!(
-                    "{id}: reading the team's notes for the check: {}",
-                    error.message
-                ),
+                "{id}: reading the team's notes for the check: {}",
+                error.message
             ),
         }
     }

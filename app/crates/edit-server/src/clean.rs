@@ -706,9 +706,10 @@ pub fn write_state(app: &App, source: &str, state: &CleanState) {
         crate::files::write_atomic(&file, text.as_bytes()).map_err(|error| error.to_string())
     })();
     if let Err(error) = written {
-        diag::warn(
+        diag::warn!(
             "clean",
-            &format!("saving clean state for {}: {error}", diag::scrub(source)),
+            "saving clean state for {}: {error}",
+            diag::scrub(source)
         );
     }
 }
@@ -3613,7 +3614,7 @@ pub fn clean_project_media(
                         .to_owned(),
                     );
                     for note in &notes {
-                        diag::info("clean", &format!("{project_id} {}: {note}", original.id));
+                        diag::info!("clean", "{project_id} {}: {note}", original.id);
                     }
                     results.push(skipped(&original, detections, notes));
                     finish(&mut done, &original.id, total);
@@ -3801,7 +3802,7 @@ pub fn clean_project_media(
                 &derived,
             ));
             for note in &notes {
-                diag::info("clean", &format!("{project_id} {}: {note}", original.id));
+                diag::info!("clean", "{project_id} {}: {note}", original.id);
             }
             again.retain(|one| *one != original.id);
             if adopted.not_covered > 0
@@ -3978,7 +3979,7 @@ fn spawn_clean(name: &str, work: impl FnOnce() + Send + 'static) {
         .name(format!("clean-{name}"))
         .spawn(work)
     {
-        diag::warn("clean", &format!("starting a clean: {error}"));
+        diag::warn!("clean", "starting a clean: {error}");
     }
 }
 
@@ -4062,9 +4063,9 @@ pub fn drain_clean_queue(app: &Arc<App>, project_id: &str) {
         // One that ends without taking the row (nothing left to clean, or refused before it began) is crossed off with
         // why, and the one behind it starts: never a queue left standing behind a row no run will end again.
         if let Err(error) = &result {
-            diag::warn(
+            diag::warn!(
                 "clean",
-                &format!("{project}: starting its next queued clean: {error}"),
+                "{project}: starting its next queued clean: {error}"
             );
         }
         let Some(row) = app.jobs.get(&key) else {
@@ -4185,10 +4186,7 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
             ..RunAsk::default()
         };
         if let Err(error) = clean_project_media(&app, &project, &request, asked) {
-            diag::warn(
-                "clean",
-                &format!("{project}: carrying on its clean: {error}"),
-            );
+            diag::warn!("clean", "{project}: carrying on its clean: {error}");
             // Ended before its run took the row over: never left running under its ticket. One out of room again waits.
             let row = app.jobs.get(&key);
             if row.is_some_and(|row| {
@@ -4205,7 +4203,7 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
 /// What carries a clean on after a restart (`clean`, and a detection's row, crossed off).
 pub fn resumers(app: &Arc<App>) -> Resumers {
     crate::jobs::Resumers::from([crate::jobs::handler(app, "clean", |app, job| async move {
-        tokio::task::spawn_blocking(move || resume_here(&app, &job))
+        crate::spawn_blocking(move || resume_here(&app, &job))
             .await
             .map_err(|error| Resume::from(format!("its resume crashed ({error})")))?
     })])
@@ -4224,11 +4222,9 @@ pub fn clean_played(app: &Arc<App>, id: &str) {
         return;
     }
     for media in played_uncleaned(&live.project) {
-        diag::info(
+        diag::info!(
             "clean",
-            &format!(
-                "{id}: {media}'s footage is played past where it was cleaned: cleaning it again"
-            ),
+            "{id}: {media}'s footage is played past where it was cleaned: cleaning it again"
         );
         app.feed.publish_about(
             "clean",
@@ -4243,9 +4239,9 @@ pub fn clean_played(app: &Arc<App>, id: &str) {
             ..RunAsk::default()
         };
         if let Err(error) = clean_project_media(app, id, &args, asked) {
-            diag::warn(
+            diag::warn!(
                 "clean",
-                &format!("{id}: cleaning footage cut in since its clean: {error}"),
+                "{id}: cleaning footage cut in since its clean: {error}"
             );
             return;
         }

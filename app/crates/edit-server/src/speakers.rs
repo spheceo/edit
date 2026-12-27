@@ -140,7 +140,7 @@ pub fn ensure(app: &Arc<App>, source: &str) {
     tokio::spawn(async move {
         let _held = held;
         if let Err(error) = name(&app, &source, &target).await {
-            diag::error("speakers", &format!("naming speakers in {source}: {error}"));
+            diag::error!("speakers", "naming speakers in {source}: {error}");
         }
     });
 }

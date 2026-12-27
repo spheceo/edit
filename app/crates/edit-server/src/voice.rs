@@ -268,13 +268,11 @@ impl Voices {
             project.next_id += 1;
         }
         self.save(&mut project)?;
-        diag::info(
+        diag::info!(
             "voice",
-            &format!(
-                "created voice-over {} ({} lines)",
-                project.name,
-                project.lines.len()
-            ),
+            "created voice-over {} ({} lines)",
+            project.name,
+            project.lines.len()
         );
         Ok(project)
     }
@@ -403,7 +401,7 @@ impl Voices {
             return Err("No lines have been spoken yet.".into());
         }
         let dir = self.dir(id)?;
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             use std::io::Write;
             let mut list = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
             for (_, _, path) in takes {
@@ -446,8 +444,7 @@ impl Voices {
             tmp.persist(&output).map_err(|e| e.to_string())?;
             Ok(output)
         })
-        .await
-        .map_err(|e| e.to_string())?
+        .await?
     }
 
     /// Speaks a line with the project's voice: a new take, chosen.
@@ -527,21 +524,17 @@ impl Voices {
         }
         let began = Instant::now();
         let request_id = speak(app, &body, &path).await?;
-        diag::info(
+        diag::info!(
             "voice",
-            &format!(
-                "voice: generate a line: {} line {} in {} ms",
-                project.name,
-                index + 1,
-                began.elapsed().as_millis()
-            ),
+            "voice: generate a line: {} line {} in {} ms",
+            project.name,
+            index + 1,
+            began.elapsed().as_millis()
         );
         let duration = {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || edit_engine::media::probe(&path).ok())
+            crate::blocking_option(move || edit_engine::media::probe(&path).ok())
                 .await
-                .ok()
-                .flatten()
                 .map(|probe| probe.duration)
         };
         // Read again: the words or other lines may have changed while it spoke.
@@ -616,9 +609,10 @@ async fn speak(app: &App, body: &Value, path: &Path) -> Result<Option<String>, S
                 {
                     return Err(error.message().to_owned());
                 }
-                diag::warn(
+                diag::warn!(
                     "voice",
-                    &format!("speaking a line: {}; trying again", error.message()),
+                    "speaking a line: {}; trying again",
+                    error.message()
                 );
                 attempt += 1;
                 let wait = *AGAIN.lock() * attempt;

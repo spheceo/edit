@@ -73,7 +73,7 @@ pub(crate) async fn preview(
     let (scratch, dir, scan, prepare_ms) = {
         let app = app.clone();
         let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             let live = app.store.get(&id).ok_or("no such project")?;
             let original = super::resolve_original_media(&live.project, &media)?;
             range(start, end, original.duration)?;
@@ -112,29 +112,26 @@ pub(crate) async fn preview(
                 prepare_ms,
             ))
         })
-        .await
-        .map_err(|e| e.to_string())??
+        .await??
     };
     let input = scratch.path().join("before.mp4");
     let result = if with_astra {
         astra::run(&app, input, scan, cancel).await?
     } else {
-        tokio::task::spawn_blocking(move || match scan {
+        crate::blocking(move || match scan {
             Some(scan) => repair_overlays(input, &cancel, &scan, vec![]),
             None => repair(input, &cancel, None),
         })
-        .await
-        .map_err(|e| e.to_string())??
+        .await??
     };
     let ready = dir.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         if with_astra {
             std::fs::remove_file(scratch.path().join("overview.mp4"))?;
         }
         std::fs::rename(scratch.path(), ready)
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await?
     .map_err(|e| e.to_string())?;
     let mut report = json!({
         "before":dir.join("before.mp4"), "file":dir.join("after.mp4"), "sourceRange":span,

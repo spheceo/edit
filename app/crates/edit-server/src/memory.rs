@@ -499,9 +499,9 @@ impl Questions {
                 return place;
             }
             if !told {
-                crate::diag::info(
+                crate::diag::info!(
                     "memory",
-                    &format!("{label}: waiting for memory while other Claude questions finish"),
+                    "{label}: waiting for memory while other Claude questions finish"
                 );
                 told = true;
             }
@@ -517,10 +517,8 @@ impl Memory {
     pub(crate) async fn claude_turn(&self, label: &str) -> QuestionSlot<'_> {
         self.questions
             .acquire(label, || async {
-                tokio::task::spawn_blocking(read_memory)
+                crate::blocking_option(read_memory)
                     .await
-                    .ok()
-                    .flatten()
                     .map_or(Pressure::Normal, |r| r.pressure)
             })
             .await
@@ -548,10 +546,8 @@ impl Memory {
             due
         };
         if due {
-            let pressure = tokio::task::spawn_blocking(read_memory)
+            let pressure = crate::blocking_option(read_memory)
                 .await
-                .ok()
-                .flatten()
                 .map_or(Pressure::Normal, |reading| reading.pressure);
             let wants_app = {
                 let mut guard = self.guard.lock();
@@ -568,10 +564,7 @@ impl Memory {
                 }
             };
             if wants_app {
-                let app = tokio::task::spawn_blocking(read_biggest_app)
-                    .await
-                    .ok()
-                    .flatten();
+                let app = crate::blocking_option(read_biggest_app).await;
                 self.guard.lock().app = app;
             }
         }

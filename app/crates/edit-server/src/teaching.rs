@@ -570,10 +570,7 @@ pub async fn review(
     let answer = match crate::ask_claude::ask_json(app, question).await {
         Ok(answer) => answer,
         Err(error) => {
-            diag::warn(
-                "teaching",
-                &format!("checking {name} against what's taught: {error}"),
-            );
+            diag::warn!("teaching", "checking {name} against what's taught: {error}");
             return None;
         }
     };
@@ -607,12 +604,10 @@ pub async fn review(
         .cloned()
         .collect();
     if quoted_ones.len() < found.len() {
-        diag::warn(
+        diag::warn!(
             "teaching",
-            &format!(
-                "checking {name}: {} clash(es) quoted a line its lesson doesn't have",
-                found.len() - quoted_ones.len()
-            ),
+            "checking {name}: {} clash(es) quoted a line its lesson doesn't have",
+            found.len() - quoted_ones.len()
         );
     }
     let conflicts = if !found.is_empty() && quoted_ones.is_empty() {
@@ -882,9 +877,9 @@ pub fn save_draft(app: &Arc<App>, project: &str, draft: &Draft) -> Result<(), St
             };
             if serde_json::from_slice::<Draft>(&bytes).is_ok_and(|draft| draft.saved_at == saved) {
                 if let Err(error) = app.cloud.upload_bytes(bytes, &draft_key(&project)).await {
-                    diag::warn(
+                    diag::warn!(
                         "teaching",
-                        &format!("{project}: saving the teaching draft to the cloud: {error}"),
+                        "{project}: saving the teaching draft to the cloud: {error}"
                     );
                 }
             }
@@ -911,9 +906,7 @@ pub(crate) async fn pull_draft(app: &Arc<App>, project: &str) -> Result<(), Stri
     }
     if let Some(text) = crate::teaching_read::cloud_text(app, &draft_key(project)).await? {
         let (home, project) = (app.store.home().to_path_buf(), project.to_owned());
-        tokio::task::spawn_blocking(move || take_draft(&home, &project, &text))
-            .await
-            .map_err(|error| error.to_string())??;
+        crate::blocking(move || take_draft(&home, &project, &text)).await??;
     }
     Ok(())
 }
@@ -1208,12 +1201,10 @@ pub async fn flush_queue(app: &Arc<App>) -> bool {
             Ok(_) => {
                 entry.state = "done".to_owned();
                 entry.error = None;
-                diag::info(
+                diag::info!(
                     "teaching",
-                    &format!(
-                        "queued lesson {} reached the cloud",
-                        due.args.string("skill").unwrap_or("?")
-                    ),
+                    "queued lesson {} reached the cloud",
+                    due.args.string("skill").unwrap_or("?")
                 );
             }
             Err(error) => {
@@ -1229,10 +1220,7 @@ pub async fn flush_queue(app: &Arc<App>) -> bool {
                         .unwrap_or(30_000);
                     entry.not_before = Some(crate::files::now_ms() + wait);
                 }
-                diag::warn(
-                    "teaching",
-                    &format!("a queued lesson couldn't be kept yet: {error}"),
-                );
+                diag::warn!("teaching", "a queued lesson couldn't be kept yet: {error}");
             }
         }
     }

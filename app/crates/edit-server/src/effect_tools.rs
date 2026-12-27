@@ -9,6 +9,7 @@
 //! `make_sound` is effect_sound.rs's and `effect_beneath` effect_beneath.rs's work, answered here.
 //! Reference comparisons use project pixels and the same grid on both sides.
 use crate::fields::Fields as _;
+use crate::tool_work as blocking;
 #[path = "effect_compare.rs"]
 mod compare;
 pub(crate) mod settings;
@@ -156,15 +157,6 @@ pub async fn dispatch(name: &str, call: Call) -> Option<Answer> {
 
 fn fixed(value: f64, places: usize) -> String {
     format!("{value:.places$}")
-}
-
-/// Work on files and browsers, off the async workers.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    crate::spawn_blocking(work)
-        .await
-        .map_err(|error| format!("it crashed ({error}); this is a bug in Edit"))?
 }
 
 // ── Looking ──
@@ -650,10 +642,7 @@ async fn fetch_font(call: Call) -> Answer {
     let font =
         effects::fonts::fetch_google(&call.app.store, &call.project, family, &weights).await?;
     if let Err(why) = effects::fonts::project::send(&call.app, &call.project, &font).await {
-        crate::diag::warn(
-            "effects",
-            &format!("keeping {} in the cloud: {why}", font.family),
-        );
+        crate::diag::warn!("effects", "keeping {} in the cloud: {why}", font.family);
     }
     let faces: Vec<String> = font
         .faces

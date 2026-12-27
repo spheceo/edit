@@ -154,10 +154,7 @@ pub fn holder_id(home: &Path) -> String {
     let made: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let _ = std::fs::create_dir_all(home);
     if let Err(error) = crate::files::write_atomic(&path, format!("{made}\n").as_bytes()) {
-        diag::warn(
-            "cloud",
-            &format!("keeping this folder's holder id: {error}"),
-        );
+        diag::warn!("cloud", "keeping this folder's holder id: {error}");
     }
     made
 }
@@ -401,9 +398,9 @@ pub fn read_saved_state(home: &Path) -> Vec<(String, Saved)> {
     for (id, given) in map {
         match read_saved(given) {
             Some(saved) => out.push((id.clone(), saved)),
-            None => diag::warn(
+            None => diag::warn!(
                 "cloud",
-                &format!("{id}'s cloud state in {STATE} doesn't read: it's asked about again"),
+                "{id}'s cloud state in {STATE} doesn't read: it's asked about again"
             ),
         }
     }
@@ -1206,10 +1203,7 @@ impl CloudProjects {
             match serde_json::to_string_pretty(&saved) {
                 Ok(body) => body,
                 Err(error) => {
-                    diag::warn(
-                        "cloud",
-                        &format!("could not serialize cloud state: {error}"),
-                    );
+                    diag::warn!("cloud", "could not serialize cloud state: {error}");
                     return;
                 }
             }
@@ -1217,7 +1211,7 @@ impl CloudProjects {
         let dir = self.home.join(STATE_DIR);
         let _ = std::fs::create_dir_all(&dir);
         if let Err(error) = write_private(&dir.join(STATE), &text) {
-            diag::warn("cloud", &format!("saving cloud/{STATE}: {error}"));
+            diag::warn!("cloud", "saving cloud/{STATE}: {error}");
         }
     }
 
@@ -1824,9 +1818,11 @@ pub fn start(app: &Arc<App>) {
     }
     app.store.set_gate(Arc::new(Gate(Arc::downgrade(projects))));
     if projects.on() {
-        diag::info(
+        diag::info!(
             "cloud",
-            &format!("cloud on as {} ({})", projects.holder(), app.relay.url()),
+            "cloud on as {} ({})",
+            projects.holder(),
+            app.relay.url()
         );
     }
     let app = Arc::clone(app);
@@ -1835,10 +1831,7 @@ pub fn start(app: &Arc<App>) {
         while !app.cloud_projects.stopped.load(Ordering::Acquire) {
             let running = tokio::spawn(run_loop(Arc::clone(&app))).await;
             if let Err(error) = running {
-                diag::error(
-                    "cloud",
-                    &format!("cloud sync stopped: {error}; starting it again"),
-                );
+                diag::error!("cloud", "cloud sync stopped: {error}; starting it again");
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
@@ -1914,7 +1907,7 @@ async fn run_loop(app: Arc<App>) {
 
 async fn persist(app: &Arc<App>) {
     let projects = Arc::clone(projects_of(app));
-    let _ = tokio::task::spawn_blocking(move || projects.persist()).await;
+    let _ = crate::spawn_blocking(move || projects.persist()).await;
 }
 
 /// Runs one step for `id` (the entry is marked busy meanwhile); a failure is noted on it.
@@ -1936,7 +1929,7 @@ pub async fn run_step(app: &Arc<App>, id: &str, step: Step) {
         Step::Check => check(app, id).await,
     };
     if let Err(message) = result {
-        diag::warn("cloud", &format!("{step:?} {id}: {message}"));
+        diag::warn!("cloud", "{step:?} {id}: {message}");
         let (now, t) = (projects.now(), projects.timing());
         projects.with(id, |entry| entry.failed(message, now, &t));
     }
@@ -1991,7 +1984,7 @@ async fn failure(app: &Arc<App>, id: &str, given: ConvexFailure) -> Result<(), S
         FailureDecision::Error(message) => {
             if given.said.trim() != message {
                 let said: String = given.said.chars().take(300).collect();
-                diag::warn("cloud", &format!("{id}: Convex said: {said}"));
+                diag::warn!("cloud", "{id}: Convex said: {said}");
             }
             Err(message)
         }
@@ -2076,9 +2069,7 @@ async fn take(app: &Arc<App>, id: &str, project: Project, rev: u64) -> Result<()
         ));
     }
     let worker = Arc::clone(app);
-    tokio::task::spawn_blocking(move || worker.store.put(project, "cloud").map(|_| ()))
-        .await
-        .map_err(|error| error.to_string())??;
+    crate::blocking(move || worker.store.put(project, "cloud").map(|_| ())).await??;
     let projects = projects_of(app);
     projects
         .entries
@@ -2129,9 +2120,9 @@ async fn catch_up(app: &Arc<App>, id: &str) -> Result<(), String> {
             if rev > 0 {
                 release(app, id).await;
                 projects.forget(id);
-                diag::info(
+                diag::info!(
                     "cloud",
-                    &format!("{id} was deleted from the cloud; kept on this machine only"),
+                    "{id} was deleted from the cloud; kept on this machine only"
                 );
             }
             Ok(())
@@ -2166,15 +2157,14 @@ async fn pull(app: &Arc<App>, id: &str) -> Result<(), String> {
 async fn keep_ours(app: &Arc<App>, id: &str, took_over: Option<&str>) -> Result<(), String> {
     let worker = Arc::clone(app);
     let owned = id.to_owned();
-    let kept = tokio::task::spawn_blocking(move || {
+    let kept = crate::blocking(move || {
         let Some(live) = worker.store.get(&owned) else {
             return Ok(None);
         };
         crate::local::keep_aside(worker.store.home(), &owned, &live.project, None)
             .map(|kept| Some((kept, live.project.name.clone())))
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
     .map_err(|error| format!("keeping {id}'s changes aside: {error}"))?;
     let Some((kept, name)) = kept else {
         return Ok(());
@@ -2183,9 +2173,9 @@ async fn keep_ours(app: &Arc<App>, id: &str, took_over: Option<&str>) -> Result<
         || "a conflict".to_owned(),
         |holder| format!("{} took over", display_name(holder)),
     );
-    diag::warn(
+    diag::warn!(
         "cloud",
-        &format!("{id}: {who}; this machine's changes kept aside (projects/kept/{id}/{kept}.json)"),
+        "{id}: {who}; this machine's changes kept aside (projects/kept/{id}/{kept}.json)"
     );
     let back = ": ask the agent to bring them back";
     let message = match took_over {
@@ -2260,20 +2250,18 @@ async fn own_save(app: &Arc<App>, id: &str) -> bool {
             entry.succeeded();
         });
         persist(app).await;
-        diag::info(
+        diag::info!(
             "cloud",
-            &format!(
-                "{id}: the cloud's rev {} is this machine's own save (its answer was lost): taken as saved, no copy",
-                meta.rev
-            ),
+            "{id}: the cloud's rev {} is this machine's own save (its answer was lost): taken as saved, no copy",
+            meta.rev
         );
         Ok(true)
     }
     .await;
     checked.unwrap_or_else(|message| {
-        diag::warn(
+        diag::warn!(
             "cloud",
-            &format!("{id}: checking whether a conflict is its own lost save: {message}"),
+            "{id}: checking whether a conflict is its own lost save: {message}"
         );
         false
     })
@@ -2282,7 +2270,7 @@ async fn own_save(app: &Arc<App>, id: &str) -> bool {
 /// Someone else took over a project held here: the editor hears it at once.
 fn took_over(app: &App, id: &str, holder: &str) {
     let name = display_name(holder);
-    diag::info("cloud", &format!("{id}: {name} took over"));
+    diag::info!("cloud", "{id}: {name} took over");
     app.store.events.emit_value(&json!({
         "type": "cloud-lost",
         "id": id,
@@ -2327,9 +2315,7 @@ async fn push(app: &Arc<App>, id: &str) -> Result<(), String> {
     };
     let worker = Arc::clone(app);
     let owned = id.to_owned();
-    let live = tokio::task::spawn_blocking(move || worker.store.get(&owned))
-        .await
-        .map_err(|error| error.to_string())?;
+    let live = crate::blocking(move || worker.store.get(&owned)).await?;
     let Some(live) = live else {
         projects.forget(id);
         return Ok(());
@@ -2358,7 +2344,7 @@ async fn push(app: &Arc<App>, id: &str) -> Result<(), String> {
     if took >= PUSH_SAID_MS {
         #[allow(clippy::cast_precision_loss)]
         let human = diag::human(took as f64);
-        diag::info("cloud", &format!("{id}: push of rev {rev} took {human}"));
+        diag::info!("cloud", "{id}: push of rev {rev} took {human}");
     }
     projects.with(id, |entry| {
         entry.pushed(rev, edits);
@@ -2395,7 +2381,7 @@ async fn renew(app: &Arc<App>, id: &str) -> Result<(), String> {
                 .with(id, |entry| entry.renew_failed(now, &error.message(), &t))
                 .flatten();
             if let Some(risk) = risk {
-                diag::warn("cloud", &format!("{id}: {risk}"));
+                diag::warn!("cloud", "{id}: {risk}");
             }
             return Ok(());
         }
@@ -2437,9 +2423,10 @@ async fn keep_alive(app: &Arc<App>, id: &str) {
             });
         }
         Ok(Renewed::Lost(_)) => {}
-        Err(error) => diag::warn(
+        Err(error) => diag::warn!(
             "cloud",
-            &format!("renewing {id} during a long transfer: {}", error.message()),
+            "renewing {id} during a long transfer: {}",
+            error.message()
         ),
     }
 }
@@ -2649,10 +2636,7 @@ pub async fn release_here(app: &Arc<App>, id: &str) -> Result<Value, Refused> {
     projects.emit(id);
     projects.wake();
     done?;
-    diag::info(
-        "cloud",
-        &format!("{id}: its lock let go from the edit command"),
-    );
+    diag::info!("cloud", "{id}: its lock let go from the edit command");
     let mut out = json!({ "released": true, "held": false });
     if let (true, Some(map)) = (watched, out.as_object_mut()) {
         map.insert(
@@ -2672,7 +2656,7 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
     }
     let here = {
         let (worker, owned) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || worker.store.get(&owned).is_some())
+        crate::spawn_blocking(move || worker.store.get(&owned).is_some())
             .await
             .unwrap_or(false)
     };
@@ -2681,7 +2665,7 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
     }
     {
         let (worker, owned) = (Arc::clone(app), id.to_owned());
-        let why = tokio::task::spawn_blocking(move || worker.store.unavailable(&owned))
+        let why = crate::spawn_blocking(move || worker.store.unavailable(&owned))
             .await
             .unwrap_or(None);
         if let Some(why) = why {
@@ -2697,7 +2681,7 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
                 return;
             }
             if let Err(why) = crate::cloud_media::prefetch_project(&app, &id).await {
-                diag::warn("cloud", &format!("reading {id}'s proxies ahead: {why}"));
+                diag::warn!("cloud", "reading {id}'s proxies ahead: {why}");
             }
         });
     }
@@ -2732,7 +2716,7 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
         projects.emit(id);
     }
     let (worker, project) = (Arc::clone(app), id.to_owned());
-    let missing_footage = tokio::task::spawn_blocking(move || {
+    let missing_footage = crate::spawn_blocking(move || {
         worker.store.cached(&project).is_some_and(|live| {
             live.project.media.iter().any(|media| {
                 media.cloud.is_some()
@@ -2756,7 +2740,7 @@ pub async fn fetch_here(app: &Arc<App>, id: &str) -> Result<(), Refused> {
         return Ok(());
     }
     let (worker, owned) = (Arc::clone(app), id.to_owned());
-    let here = tokio::task::spawn_blocking(move || worker.store.get(&owned).is_some())
+    let here = crate::spawn_blocking(move || worker.store.get(&owned).is_some())
         .await
         .unwrap_or(false);
     if here {
@@ -2817,10 +2801,7 @@ async fn download(app: &Arc<App>, id: &str) -> Result<(), Refused> {
     take(app, id, project, meta.rev)
         .await
         .map_err(|message| Refused::new(404, message))?;
-    diag::info(
-        "cloud",
-        &format!("{id} downloaded from the cloud (rev {})", meta.rev),
-    );
+    diag::info!("cloud", "{id} downloaded from the cloud (rev {})", meta.rev);
     // The editor opens now; the footage follows in the background, and the research and chat another Mac did.
     for which in 0..3 {
         let (app, id) = (Arc::clone(app), id.to_owned());
@@ -2834,7 +2815,7 @@ async fn download(app: &Arc<App>, id: &str) -> Result<(), Refused> {
                 ),
             };
             if let Err(why) = result {
-                diag::warn("cloud", &format!("fetching {id}'s {what}: {why}"));
+                diag::warn!("cloud", "fetching {id}'s {what}: {why}");
             }
         });
     }
@@ -2874,7 +2855,7 @@ pub fn made_on(app: &Arc<App>, id: &str) -> Option<String> {
 pub async fn take_here(app: &Arc<App>, id: &str) -> Result<Value, Refused> {
     let projects = projects_of(app);
     let (worker, owned) = (Arc::clone(app), id.to_owned());
-    let here = tokio::task::spawn_blocking(move || worker.store.get(&owned).is_some())
+    let here = crate::spawn_blocking(move || worker.store.get(&owned).is_some())
         .await
         .unwrap_or(false);
     if !projects.on() {
@@ -2927,7 +2908,7 @@ pub async fn move_to_cloud(app: &Arc<App>, id: &str, footage: bool) -> Result<Va
         ));
     }
     let (worker, owned) = (Arc::clone(app), id.to_owned());
-    let here = tokio::task::spawn_blocking(move || {
+    let here = crate::spawn_blocking(move || {
         let here = worker.store.get(&owned).is_some();
         if here && !footage {
             crate::cloud_media::set_no_footage(worker.store.home(), &owned, true);
@@ -2949,7 +2930,7 @@ pub async fn remove(app: &Arc<App>, id: &str) -> Result<bool, String> {
     let projects = projects_of(app);
     let local = app.store.cached(id).is_some() || {
         let (worker, owned) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || worker.store.get(&owned).is_some())
+        crate::spawn_blocking(move || worker.store.get(&owned).is_some())
             .await
             .unwrap_or(false)
     };
@@ -2991,7 +2972,7 @@ pub async fn remove(app: &Arc<App>, id: &str) -> Result<bool, String> {
         _ => failure.message(),
     })?;
     projects.forget(id);
-    diag::info("cloud", &format!("{id} deleted from the cloud"));
+    diag::info!("cloud", "{id} deleted from the cloud");
     Ok(deleted)
 }
 
@@ -3129,10 +3110,9 @@ pub async fn shutdown(app: &Arc<App>) {
                             entry.saved.attempt = None;
                         });
                     }
-                    Err(failure) => diag::warn(
-                        "cloud",
-                        &format!("pushing {id} on exit: {}", failure.message()),
-                    ),
+                    Err(failure) => {
+                        diag::warn!("cloud", "pushing {id} on exit: {}", failure.message())
+                    }
                 }
             }
             let _ = remote_release(&app, &id, &token, call).await;

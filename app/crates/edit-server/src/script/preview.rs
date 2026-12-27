@@ -2515,16 +2515,14 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
     }
     look_up_finished(app, &mut blocks).await?;
     if !dropped.is_empty() {
-        crate::diag::info(
+        crate::diag::info!(
             "script",
-            &format!(
-                "the same source pasted twice, read once: {}",
-                dropped
-                    .iter()
-                    .map(|one| one.url.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            "the same source pasted twice, read once: {}",
+            dropped
+                .iter()
+                .map(|one| one.url.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     if title.is_empty() {

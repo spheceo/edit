@@ -136,9 +136,9 @@ impl Platform {
     pub fn start(app: &Arc<App>) {
         let platform = &app.platform;
         let mut loops = platform.loops.lock();
-        loops.push(tokio::task::spawn_blocking(crate::process::prepare));
+        loops.push(crate::spawn_blocking(crate::process::prepare));
         let cache = app.store.cache_dir();
-        loops.push(tokio::task::spawn_blocking(move || {
+        loops.push(crate::spawn_blocking(move || {
             crate::exports::previous::retire_ahead(&cache)
         }));
         loops.push(tokio::spawn(reach_data_folder(Arc::downgrade(app))));
@@ -310,7 +310,7 @@ async fn watch_wake(app: Weak<App>) {
             .await;
             app.jobs.note_awake(now_ms());
             let jobs = app.jobs.shared();
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::spawn_blocking(move || {
                 jobs.wake_passing(&format!(
                     "the machine woke after {}",
                     crate::diag::human(gap as f64)
@@ -376,7 +376,7 @@ async fn reach_data_folder(app: Weak<App>) {
     let home = strong.store.home().to_path_buf();
     drop(strong);
     let asked = Arc::clone(&access);
-    let roots = tokio::task::spawn_blocking(move || asked.use_data_folder(&home))
+    let roots = crate::spawn_blocking(move || asked.use_data_folder(&home))
         .await
         .unwrap_or_default();
     if !roots.is_empty() {
@@ -390,7 +390,7 @@ async fn keep_awake(app: Weak<App>) {
         let Some(strong) = app.upgrade() else {
             return;
         };
-        let looked = tokio::task::spawn_blocking(move || {
+        let looked = crate::spawn_blocking(move || {
             let working = crate::remote_actions::busy_with(&strong).into_iter().next();
             let reachable = host_on(strong.store.home());
             strong.platform.awake.look(working.as_deref(), reachable);
@@ -425,7 +425,7 @@ async fn cache_pass(app: &Weak<App>, clean: bool) {
     } else {
         Default::default()
     };
-    let done = tokio::task::spawn_blocking(move || {
+    let done = crate::spawn_blocking(move || {
         let cache = strong.store.cache_dir().to_string_lossy().into_owned();
         let open = strong.platform.access.unanswered(&[cache]);
         if !open.is_empty() {
@@ -447,7 +447,7 @@ async fn cache_pass(app: &Weak<App>, clean: bool) {
             if clean {
                 if let Some(app) = app.upgrade() {
                     crate::exports::retention::run(Arc::clone(&app), false).await;
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::spawn_blocking(move || {
                         crate::cache_cleanup::twins::run(&app);
                     })
                     .await;

@@ -189,7 +189,7 @@ async fn export_now(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiR
 async fn cancel_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let cancelled = app.exports.cancel(&id) || {
         let app = Arc::clone(&app);
-        tokio::task::spawn_blocking(move || exports::cancel_waiting(&app, &id))
+        crate::spawn_blocking(move || exports::cancel_waiting(&app, &id))
             .await
             .unwrap_or(false)
     };
@@ -840,17 +840,15 @@ async fn delete_stored(State(app): State<Arc<App>>, request: Request) -> ApiResu
             }
             gone.insert(path.clone());
             bytes += one.bytes;
-            crate::diag::info(
+            crate::diag::info!(
                 "export",
-                &format!(
-                    "deleted {} ({:.2} GB) from Settings → Storage{}",
-                    one.shown,
-                    one.bytes as f64 / 1e9,
-                    one.project_name
-                        .as_ref()
-                        .map(|name| format!(", an export of {name}"))
-                        .unwrap_or_default()
-                ),
+                "deleted {} ({:.2} GB) from Settings → Storage{}",
+                one.shown,
+                one.bytes as f64 / 1e9,
+                one.project_name
+                    .as_ref()
+                    .map(|name| format!(", an export of {name}"))
+                    .unwrap_or_default()
             );
         }
         if !gone.is_empty() {

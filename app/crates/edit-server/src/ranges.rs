@@ -383,21 +383,19 @@ pub async fn carry_on(app: &Arc<App>, job: Job) -> Result<(), Resume> {
         None => None,
     };
     let batch = from_row(&job, &kept);
-    crate::diag::info(
+    crate::diag::info!(
         "export",
-        &format!(
-            "{}: carrying on its marked stretches after the restart ({} of {} made)",
-            job.project,
-            batch.done,
-            if batch.total == 0 {
-                "?".to_owned()
-            } else {
-                batch.total.to_string()
-            }
-        ),
+        "{}: carrying on its marked stretches after the restart ({} of {} made)",
+        job.project,
+        batch.done,
+        if batch.total == 0 {
+            "?".to_owned()
+        } else {
+            batch.total.to_string()
+        }
     );
     let app = Arc::clone(app);
-    tokio::task::spawn_blocking(move || spawn(&app, &job.project, batch, kept, None, mark))
+    crate::spawn_blocking(move || spawn(&app, &job.project, batch, kept, None, mark))
         .await
         .map_err(|error| Resume::from(format!("its restart crashed ({error})")))
 }
@@ -744,19 +742,17 @@ fn run_batch(
             );
             held.batch.lock().outputs.push(shown);
         }
-        crate::diag::info(
+        crate::diag::info!(
             "export",
-            &format!(
-                "{}: {} marked stretch{} exported ({})",
-                project.name,
-                ranges.len(),
-                if ranges.len() == 1 { "" } else { "es" },
-                if kept.mode == Mode::Each {
-                    "each"
-                } else {
-                    "joined"
-                }
-            ),
+            "{}: {} marked stretch{} exported ({})",
+            project.name,
+            ranges.len(),
+            if ranges.len() == 1 { "" } else { "es" },
+            if kept.mode == Mode::Each {
+                "each"
+            } else {
+                "joined"
+            }
         );
         Ok(())
     })();
@@ -766,10 +762,7 @@ fn run_batch(
         if let Err(error) = &result {
             if !cancelled {
                 batch.error = Some(error.clone());
-                crate::diag::warn(
-                    "export",
-                    &format!("{name}: exporting its marked stretches: {error}"),
-                );
+                crate::diag::warn!("export", "{name}: exporting its marked stretches: {error}");
             }
         }
         batch.current = None;
@@ -787,9 +780,9 @@ fn run_batch(
     if let Err(error) = std::fs::create_dir_all(folder(app))
         .and_then(|()| write_atomic(&kept_at(app, id), &kept_file))
     {
-        crate::diag::warn(
+        crate::diag::warn!(
             "export",
-            &format!("{name}: its marked stretches' export wasn't kept: {error}"),
+            "{name}: its marked stretches' export wasn't kept: {error}"
         );
     }
     let manifest = exports::chunk_folder(&app.store.cache_dir(), id).join("manifest-v1.json");
@@ -803,9 +796,9 @@ fn run_batch(
             .and_then(|()| std::fs::remove_file(before)),
     };
     if let Err(error) = restored {
-        crate::diag::warn(
+        crate::diag::warn!(
             "export",
-            &format!("{name}: putting its last export's chunk list back: {error}"),
+            "{name}: putting its last export's chunk list back: {error}"
         );
     }
     if kept.mode == Mode::Joined {

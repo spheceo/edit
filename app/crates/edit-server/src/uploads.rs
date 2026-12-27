@@ -118,7 +118,7 @@ pub fn remember(dir: &Path, entry: Uploaded) -> std::io::Result<()> {
 /// `remember`, a failure only said in the log.
 pub fn note(dir: &Path, entry: Uploaded) {
     if let Err(error) = remember(dir, entry) {
-        diag::warn("upload", &format!("noting what was added: {error}"));
+        diag::warn!("upload", "noting what was added: {error}");
     }
 }
 
@@ -265,12 +265,10 @@ pub fn plan(path: &Path, dir: &Path) -> Plan {
             return made_as(out);
         }
         let _ = std::fs::remove_file(&out);
-        diag::warn(
+        diag::warn!(
             "upload",
-            &format!(
-                "{}: not made a picture ({said}); kept as a file",
-                file_name(path)
-            ),
+            "{}: not made a picture ({said}); kept as a file",
+            file_name(path)
         );
         return Plan::File;
     }
@@ -319,12 +317,10 @@ pub fn plan(path: &Path, dir: &Path) -> Plan {
             return made_as(out);
         }
         let _ = std::fs::remove_file(&out);
-        diag::warn(
+        diag::warn!(
             "upload",
-            &format!(
-                "{}: not made a video ({said}); kept as a file",
-                file_name(path)
-            ),
+            "{}: not made a video ({said}); kept as a file",
+            file_name(path)
         );
         return Plan::File;
     }
@@ -346,12 +342,10 @@ pub fn plan(path: &Path, dir: &Path) -> Plan {
             return made_as(out);
         }
         let _ = std::fs::remove_file(&out);
-        diag::warn(
+        diag::warn!(
             "upload",
-            &format!(
-                "{}: not made a sound ({said}); kept as a file",
-                file_name(path)
-            ),
+            "{}: not made a sound ({said}); kept as a file",
+            file_name(path)
         );
     }
     Plan::File
@@ -558,7 +552,7 @@ where
                 Err(std::sync::mpsc::TrySendError::Full(piece)) => {
                     // The writer's queue full (a slow disk): waited for on the blocking pool, never on this worker.
                     let sender = send.clone();
-                    tokio::task::spawn_blocking(move || sender.send(piece).is_ok())
+                    crate::spawn_blocking(move || sender.send(piece).is_ok())
                         .await
                         .unwrap_or(false)
                 }

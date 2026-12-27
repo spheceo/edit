@@ -48,7 +48,7 @@ pub(crate) fn voicing(app: &Arc<App>, project: &Arc<Project>) {
             return;
         }
         let worker = Arc::clone(&app);
-        let paths = tokio::task::spawn_blocking(move || {
+        let paths = crate::spawn_blocking(move || {
             let view = crate::checks::view::View::new(&project);
             crate::checks::framing::pending(&view, |path| worker.media.media_dir(path));
             target_project_media(&project, None)
@@ -97,7 +97,7 @@ pub(crate) fn script(app: &Arc<App>, dir: &Path, script: &Value, stop: Arc<Atomi
             return;
         }
         let cache = app.store.cache_dir();
-        let paths = tokio::task::spawn_blocking(move || script_paths(&dir, &cache, &parts))
+        let paths = crate::spawn_blocking(move || script_paths(&dir, &cache, &parts))
             .await
             .unwrap_or_default();
         originals(&app, &id, paths, done).await;
@@ -222,7 +222,7 @@ async fn originals(app: &Arc<App>, project: &str, paths: Vec<PathBuf>, stop: imp
             tokio::time::sleep(Duration::from_secs(1)).await;
         };
         let worker = Arc::clone(app);
-        let scanning = tokio::task::spawn_blocking(move || {
+        let scanning = crate::spawn_blocking(move || {
             scan_file(
                 &worker,
                 &path,
@@ -238,9 +238,9 @@ async fn originals(app: &Arc<App>, project: &str, paths: Vec<PathBuf>, stop: imp
         match scanning.await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
-                crate::diag::warn("clean", &format!("Preparing an original: {error}"))
+                crate::diag::warn!("clean", "Preparing an original: {error}")
             }
-            Err(error) => crate::diag::warn("clean", &format!("Preparing an original: {error}")),
+            Err(error) => crate::diag::warn!("clean", "Preparing an original: {error}"),
         }
     }
 }

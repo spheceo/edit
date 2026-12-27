@@ -493,7 +493,7 @@ pub async fn ensure(app: &Arc<App>, project: &Project) {
             wanted.push(media.clone());
         }
     }
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         load(&cache);
         let began = Instant::now();
         let mut looked = 0;
@@ -508,15 +508,13 @@ pub async fn ensure(app: &Arc<App>, project: &Project) {
             looked += 1;
             let share = measure(&media);
             if let Some(share) = share.filter(|share| *share < SOFT_SHARE) {
-                crate::diag::info(
+                crate::diag::info!(
                     "framing",
-                    &format!(
-                        "{}: a soft source, its picture about {}p though it's {}p ({:.2} of it): its zoom is capped by that",
-                        media.name,
-                        effective_height(&media, share),
-                        media.height,
-                        share
-                    ),
+                    "{}: a soft source, its picture about {}p though it's {}p ({:.2} of it): its zoom is capped by that",
+                    media.name,
+                    effective_height(&media, share),
+                    media.height,
+                    share
                 );
             }
             keep(&cache, &key, share);

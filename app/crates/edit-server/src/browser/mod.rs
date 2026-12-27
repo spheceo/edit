@@ -181,12 +181,10 @@ pub fn card(
     loop {
         if let Some(slot) = edit_engine::gpu::take(what) {
             if started.elapsed() > Duration::from_secs(1) {
-                crate::diag::info(
+                crate::diag::info!(
                     "browser",
-                    &format!(
-                        "{what}: on the graphics card after {} s",
-                        started.elapsed().as_secs()
-                    ),
+                    "{what}: on the graphics card after {} s",
+                    started.elapsed().as_secs()
                 );
             }
             return Some(slot);
@@ -196,12 +194,10 @@ pub fn card(
         }
         if started.elapsed() >= most {
             if !most.is_zero() {
-                crate::diag::warn(
+                crate::diag::warn!(
                     "browser",
-                    &format!(
-                        "{what}: the graphics card had no place free for {} s, so it's drawn without it",
-                        most.as_secs()
-                    ),
+                    "{what}: the graphics card had no place free for {} s, so it's drawn without it",
+                    most.as_secs()
                 );
             }
             return None;
@@ -246,7 +242,7 @@ pub fn open_on(
                 match webkit::open(&helper, opening, lease, card, cpu) {
                     Ok(page) => return Ok(Page::WebKit(page)),
                     Err(error) => {
-                        crate::diag::warn("webkit", &format!("{error}: drawn in Chrome instead"))
+                        crate::diag::warn!("webkit", "{error}: drawn in Chrome instead")
                     }
                 }
             }
@@ -258,7 +254,7 @@ pub fn open_on(
         Err(error)
             if error.contains("Chrome didn't start") || error.contains("Chrome has no page") =>
         {
-            crate::diag::warn("chrome", &format!("{error} Starting another."));
+            crate::diag::warn!("chrome", "{error} Starting another.");
             let lease = take()?;
             chrome::open(browsers, opening, lease, None)
                 .map(Page::Chrome)

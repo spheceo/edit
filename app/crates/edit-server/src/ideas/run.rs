@@ -1160,10 +1160,7 @@ async fn prepare(cx: &Ctx<'_>, idea: &Idea) -> Result<Prep, String> {
     let approved = board::approved(app, &board::where_of(app, idea))
         .await
         .unwrap_or_else(|error| {
-            diag::warn(
-                "ideas",
-                &format!("the approved titles: {}", error.message()),
-            );
+            diag::warn!("ideas", "the approved titles: {}", error.message());
             Vec::new()
         });
     let titles: Vec<String> = approved.iter().map(|one| one.title.clone()).collect();
@@ -1283,18 +1280,20 @@ async fn attached_pictures(app: &Arc<App>, idea: &Idea, folder: &Path) -> Vec<At
                     .unwrap_or(".jpg");
                 let path = folder.join(format!("picture-{}{extension}", out.len() + 1));
                 if let Err(error) = std::fs::write(&path, bytes) {
-                    diag::warn(
+                    diag::warn!(
                         "ideas",
-                        &format!("an attached picture ({name}) for {}: {error}", idea.id),
+                        "an attached picture ({name}) for {}: {error}",
+                        idea.id
                     );
                     continue;
                 }
                 out.push(Attached { name, key, path });
             }
             Err(error) => {
-                diag::warn(
+                diag::warn!(
                     "ideas",
-                    &format!("an attached picture ({name}) for {}: {error}", idea.id),
+                    "an attached picture ({name}) for {}: {error}",
+                    idea.id
                 );
             }
         }
@@ -1574,9 +1573,9 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
     let Some((holder, by)) = app.ideas.docs.reclaim(app, &app.ideas.runs, job).await? else {
         return Ok(false);
     };
-    diag::info(
+    diag::info!(
         "ideas",
-        &format!("{id}: carrying on the {what} the restart cut short"),
+        "{id}: carrying on the {what} the restart cut short"
     );
     tokio::spawn(work(
         Arc::clone(app),

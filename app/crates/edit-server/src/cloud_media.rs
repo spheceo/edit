@@ -587,12 +587,10 @@ pub fn remember_local_original(cache: &Path, key: &str, path: &Path) {
             write_local_originals(cache, &known)
         });
     if let Err(why) = noted {
-        diag::warn(
+        diag::warn!(
             "cloud",
-            &format!(
-                "couldn't note {} as the original of {key}: {why}",
-                path.display()
-            ),
+            "couldn't note {} as the original of {key}: {why}",
+            path.display()
         );
     }
 }
@@ -743,10 +741,7 @@ pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
     let kept: BTreeMap<String, Hashed> = newest.into_iter().collect();
     if let Ok(text) = serde_json::to_vec(&kept) {
         if let Err(error) = write_atomic(&file, &text) {
-            diag::warn(
-                "cloud",
-                &format!("keeping the hash of {}: {error}", path.display()),
-            );
+            diag::warn!("cloud", "keeping the hash of {}: {error}", path.display());
         }
     }
     Ok(hex)
@@ -892,7 +887,7 @@ pub(crate) async fn pending_proxies(
         })
         .collect();
     let worker = Arc::clone(app);
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         worker
             .jobs
             .list_kind("upload")
@@ -908,7 +903,6 @@ pub(crate) async fn pending_proxies(
             .collect()
     })
     .await
-    .map_err(|err| err.to_string())
 }
 
 /// Sends `upload` up in the background, as a job started again after a restart.
@@ -1014,19 +1008,17 @@ fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Va
             }
             Err(why) => {
                 let why = diag::scrub(&why);
-                diag::error(
+                diag::error!(
                     "cloud",
-                    &format!(
-                        "uploading {}: {why}{}",
-                        upload.file,
-                        if gone {
-                            " (its file is gone: not tried again)"
-                        } else if other {
-                            " (not tried again)"
-                        } else {
-                            ""
-                        }
-                    ),
+                    "uploading {}: {why}{}",
+                    upload.file,
+                    if gone {
+                        " (its file is gone: not tried again)"
+                    } else if other {
+                        " (not tried again)"
+                    } else {
+                        ""
+                    }
                 );
                 if gone || other {
                     app.jobs.end(&key);
@@ -1066,10 +1058,7 @@ pub async fn keeping_fresh<T>(
         let (app, source) = (Arc::clone(&app), source.clone());
         tokio::spawn(async move {
             if let Err(why) = put_record(&app, json!({ "source": source })).await {
-                diag::warn(
-                    "cloud",
-                    &format!("{source}: noting its upload is under way: {why}"),
-                );
+                diag::warn!("cloud", "{source}: noting its upload is under way: {why}");
             }
         });
     })
@@ -1149,9 +1138,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                 .filter(|h| h.len() == 64 && !upload.original_key.ends_with(".master.mp4"))
             {
                 let app = Arc::clone(app);
-                let actual = tokio::task::spawn_blocking(move || sha256_file(&app, &file))
-                    .await
-                    .map_err(|e| e.to_string())??;
+                let actual = crate::blocking(move || sha256_file(&app, &file)).await??;
                 if actual != hash {
                     return Err("the original changed before upload".into());
                 }
@@ -1161,11 +1148,9 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                 if upload.source.starts_with("drive:") {
                     let row = app.jobs.get(job).ok_or("the Drive upload job ended")?;
                     let check = upload.clone();
-                    let changed =
-                        tokio::task::spawn_blocking(move || drive_copy::changed(&check, &row.args))
-                            .await
-                            .map_err(|why| why.to_string())?
-                            .map_err(|why| why.to_string())?;
+                    let changed = crate::blocking(move || drive_copy::changed(&check, &row.args))
+                        .await?
+                        .map_err(|why| why.to_string())?;
                     if changed {
                         return Err("the Drive recording changed before upload".into());
                     }
@@ -1314,7 +1299,7 @@ async fn adopt_landed_master(app: &Arc<App>, upload: &Upload, size: u64) -> Resu
     fetch_key(app, &upload.original_key, &staged).await?;
     let worker = Arc::clone(app);
     let key = upload.original_key.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         {
             let _making = worker.cloud_media.making.lock();
             if size_of(&staged) != size || !masters::reusable(&source, &staged, true) {
@@ -1330,8 +1315,7 @@ async fn adopt_landed_master(app: &Arc<App>, upload: &Upload, size: u64) -> Resu
         local_first::name_original(&worker, &key, &key, size)?;
         Ok(size)
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await?
 }
 
 /// Starts an upload job again after a restart.
@@ -1429,9 +1413,7 @@ pub(crate) async fn put_hashed(
 ) -> Result<Made, String> {
     let hex = {
         let (app, path) = (Arc::clone(app), path.to_path_buf());
-        tokio::task::spawn_blocking(move || sha256_file(&app, &path))
-            .await
-            .map_err(|error| error.to_string())??
+        crate::blocking(move || sha256_file(&app, &path)).await??
     };
     let source = format!("sha256:{hex}");
     let size = size_of(path);
@@ -1487,7 +1469,7 @@ pub(crate) async fn put_hashed(
     }
     {
         let (cache, original, path) = (cache.clone(), original.clone(), path.to_path_buf());
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             remember_local_original(&cache, &original, &path);
         })
         .await;
@@ -1511,7 +1493,7 @@ pub(crate) async fn put_hashed(
         let made_here = !is_file(&local);
         if made_here {
             let (from, to, probe) = (path.to_path_buf(), local.clone(), probe.clone());
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 if let Some(dir) = to.parent() {
                     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
                 }
@@ -1519,8 +1501,7 @@ pub(crate) async fn put_hashed(
                     let _ = std::fs::remove_file(&to);
                 })
             })
-            .await
-            .map_err(|error| error.to_string())??;
+            .await??;
         }
         let sent = async {
             if need_original {
@@ -1653,7 +1634,7 @@ pub(crate) async fn put_back(
                 .join("cloud")
                 .join("making")
                 .join(format!("{}.mp4", crate::transcribe::uuid()));
-            tokio::task::spawn_blocking(move || -> Result<(String, PathBuf, bool), String> {
+            crate::blocking(move || -> Result<(String, PathBuf, bool), String> {
                 let made = !has_bytes(&kept);
                 let file = if made {
                     if probe.kind != MediaKind::Video {
@@ -1689,8 +1670,7 @@ pub(crate) async fn put_back(
                 })?;
                 Ok((key, local, true))
             })
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
             .map(|(key, file, made)| (key, Some(file), made))?
         });
     }
@@ -1728,13 +1708,11 @@ pub(crate) async fn put_back(
             if landed {
                 return Ok(());
             }
-            diag::warn(
+            diag::warn!(
                 "cloud",
-                &format!(
-                    "{name}: gone from R2 again as it was put back (sent {}{}), sent again",
-                    if original_there { "before" } else { "now" },
-                    if proxy_there { "" } else { ", its proxy now" }
-                ),
+                "{name}: gone from R2 again as it was put back (sent {}{}), sent again",
+                if original_there { "before" } else { "now" },
+                if proxy_there { "" } else { ", its proxy now" }
             );
             if round == 1 {
                 break;
@@ -1753,7 +1731,7 @@ pub(crate) async fn put_back(
     sent?;
     {
         let (cache, original, path) = (cache.clone(), cloud.original.clone(), path.to_path_buf());
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             remember_local_original(&cache, &original, &path);
         })
         .await;
@@ -1833,9 +1811,7 @@ pub(crate) async fn upload_render_version(
     let size = size_of(path);
     let hex = {
         let (app, path) = (Arc::clone(app), path.to_path_buf());
-        tokio::task::spawn_blocking(move || sha256_file(&app, &path))
-            .await
-            .map_err(|error| error.to_string())??
+        crate::blocking(move || sha256_file(&app, &path)).await??
     };
     let exists = crate::effect_cloud::head(app, &key)
         .await
@@ -2363,7 +2339,7 @@ pub(crate) fn for_export_checked(app: &Arc<App>, project: &Project) -> Result<Pr
                     async move {
                         match fetch_key(app, &key, &path).await {
                             Ok(()) => media.path = path.to_string_lossy().into_owned(),
-                            Err(error) => diag::warn("cloud", &format!("{}: {error}", media.name)),
+                            Err(error) => diag::warn!("cloud", "{}: {error}", media.name),
                         }
                     }
                 }))
@@ -2779,7 +2755,7 @@ pub(crate) async fn prefetch(
         return Ok(());
     }
     let (worker, project) = (Arc::clone(app), id.to_owned());
-    let keys = tokio::task::spawn_blocking(move || {
+    let keys = crate::blocking(move || {
         let Some(live) = worker.store.get(&project) else {
             return vec![];
         };
@@ -2798,8 +2774,7 @@ pub(crate) async fn prefetch(
             .filter(|key| !is_file(&local_path(&cache, key)))
             .collect()
     })
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     state(app).previews.lock().prioritize(keys, now_ms());
     run_queue(app, None);
     Ok(())
@@ -2868,7 +2843,7 @@ fn wait_for_room(app: &Arc<App>, key: String) {
                 .saturating_add(claimed_bytes(&app));
             let cache = app.store.cache_dir();
             let Ok(free) =
-                tokio::task::spawn_blocking(move || crate::cache_cleanup::free_bytes(&cache)).await
+                crate::spawn_blocking(move || crate::cache_cleanup::free_bytes(&cache)).await
             else {
                 return;
             };
@@ -2929,9 +2904,10 @@ fn run_queue(app: &Arc<App>, urgent: Option<&str>) {
                         tries,
                     );
                     if tries == 0 || (tries + 1).is_multiple_of(10) {
-                        diag::warn(
+                        diag::warn!(
                             "cloud",
-                            &format!("bringing {key} here whole: {}", diag::scrub(&message)),
+                            "bringing {key} here whole: {}",
+                            diag::scrub(&message)
                         );
                     }
                     if let Some(wait) = wait {
@@ -3018,7 +2994,7 @@ pub async fn ensure_local(app: &Arc<App>, id: &str) -> Result<(), String> {
     }
     let left = {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             app.store
                 .get(&id)
                 .map(|live| stranded(&live.project))
@@ -3030,7 +3006,7 @@ pub async fn ensure_local(app: &Arc<App>, id: &str) -> Result<(), String> {
     let missing = stranded_line(&left.iter().map(String::as_str).collect::<Vec<_>>());
     app.cloud_projects.set_missing(id, missing.clone());
     if let Some(missing) = &missing {
-        diag::warn("cloud", &format!("{id}: {missing}"));
+        diag::warn!("cloud", "{id}: {missing}");
         crate::missing_media::keep_trying(app, id);
     }
     match (fetched, missing) {
@@ -3047,7 +3023,7 @@ async fn prepare_playback(app: &Arc<App>, id: &str) -> Result<(), String> {
         let (replaced, errors) = prepare_round(app, id).await?;
         if !errors.is_empty() {
             let said = errors.join("; ");
-            diag::warn("cloud", &format!("{id}: {said}"));
+            diag::warn!("cloud", "{id}: {said}");
             problem = Some(format!(
                 "some of the project's files couldn't be fetched: {said}"
             ));
@@ -3073,9 +3049,7 @@ async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>),
     let cache = app.store.cache_dir();
     let live = {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || app.store.get(&id))
-            .await
-            .map_err(|error| error.to_string())?
+        crate::blocking(move || app.store.get(&id)).await?
     }
     .ok_or_else(|| "no such project".to_owned())?;
     let mut wanted = Vec::new();
@@ -3123,7 +3097,7 @@ async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>),
         .collect();
     let records = if enabled && !unknown.is_empty() {
         list_records(app, &unknown).await.unwrap_or_else(|why| {
-            diag::warn("cloud", &format!("listing proxies: {why}"));
+            diag::warn!("cloud", "listing proxies: {why}");
             Vec::new()
         })
     } else {
@@ -3208,7 +3182,7 @@ async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>),
         let saved = if changes {
             let (worker, id, found_now) = (Arc::clone(app), id.to_owned(), found.clone());
             let cache = cache.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 worker.store.update(&id, "cloud", move |project| {
                     let mut replaced = 0;
                     for (media_id, key, local, source) in &found_now {
@@ -3230,8 +3204,7 @@ async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>),
                     Ok(replaced)
                 })
             })
-            .await
-            .map_err(|error| error.to_string())??
+            .await??
         } else {
             (live.clone(), 0)
         };
@@ -3259,7 +3232,7 @@ fn missing_still(cache: &Path, media: &Media) -> Option<(String, PathBuf)> {
 async fn fetch_still(app: &Arc<App>, media: &Media) {
     if let Some((key, path)) = missing_still(&app.store.cache_dir(), media) {
         if let Err(why) = fetch_key(app, &key, &path).await {
-            diag::warn("cloud", &format!("{}: {why}", media.name));
+            diag::warn!("cloud", "{}: {why}", media.name);
         }
     }
 }
@@ -3320,7 +3293,7 @@ pub fn set_no_footage(home: &Path, id: &str, on: bool) {
         )
     });
     if let Err(error) = written {
-        diag::warn("cloud", &format!("noting {id}'s footage: {error}"));
+        diag::warn!("cloud", "noting {id}'s footage: {error}");
     }
 }
 
@@ -3340,9 +3313,9 @@ pub fn backfill_soon(app: &Arc<App>, id: &str) {
         match backfill_now(&app, &id, BackfillMode::Background).await {
             Ok(_) => {}
             Err(Backfill::NotHeld(why)) => {
-                diag::info("cloud", &format!("backfill {id} waits: {why}"))
+                diag::info!("cloud", "backfill {id} waits: {why}")
             }
-            Err(Backfill::Failed(why)) => diag::warn("cloud", &format!("backfill {id}: {why}")),
+            Err(Backfill::Failed(why)) => diag::warn!("cloud", "backfill {id}: {why}"),
         }
     });
 }
@@ -3370,7 +3343,7 @@ impl From<String> for Backfill {
 pub async fn backfill(app: &Arc<App>, id: &str) -> Result<Value, String> {
     let here = {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || app.store.get(&id).is_some())
+        crate::spawn_blocking(move || app.store.get(&id).is_some())
             .await
             .unwrap_or(false)
     };
@@ -3403,10 +3376,7 @@ struct Todo {
 /// leaves its files in R2 for that teammate, without trying to save the timeline from this computer.
 async fn backfill_for_peer(app: &Arc<App>, id: &str) -> Result<(), Backfill> {
     let (home, project) = (app.store.home().to_path_buf(), id.to_owned());
-    if tokio::task::spawn_blocking(move || no_footage(&home).contains(&project))
-        .await
-        .map_err(|error| error.to_string())?
-    {
+    if crate::blocking(move || no_footage(&home).contains(&project)).await? {
         return Ok(());
     }
     // The active backfill releases its slot when its file uploads finish or it stops.
@@ -3417,9 +3387,7 @@ async fn backfill_for_peer(app: &Arc<App>, id: &str) -> Result<(), Backfill> {
 async fn backfill_now(app: &Arc<App>, id: &str, mode: BackfillMode) -> Result<Value, Backfill> {
     let live = {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || app.store.get(&id))
-            .await
-            .map_err(|error| error.to_string())?
+        crate::blocking(move || app.store.get(&id)).await?
     }
     .ok_or_else(|| "no such project".to_owned())?;
     let peer_body = if mode == BackfillMode::Peer {
@@ -3478,9 +3446,7 @@ async fn backfill_now(app: &Arc<App>, id: &str, mode: BackfillMode) -> Result<Va
     if !todo.is_empty() && mode != BackfillMode::Peer {
         if retry_failed {
             let (projects, id) = (Arc::clone(&app.cloud_projects), id.to_owned());
-            tokio::task::spawn_blocking(move || projects.may_write_blocking(&id, false, false))
-                .await
-                .map_err(|error| error.to_string())??;
+            crate::blocking(move || projects.may_write_blocking(&id, false, false)).await??;
         } else if let Some(why) = app.cloud_projects.background_refusal(id, true) {
             return Err(Backfill::NotHeld(why));
         }
@@ -3525,10 +3491,7 @@ async fn backfill_now(app: &Arc<App>, id: &str, mode: BackfillMode) -> Result<Va
                 }
                 Ok(()) => {}
                 Err(why) => {
-                    diag::warn(
-                        "cloud",
-                        &format!("{id}: noting the backfill of {}: {why}", one.name),
-                    );
+                    diag::warn!("cloud", "{id}: noting the backfill of {}: {why}", one.name);
                 }
             }
         }
@@ -3547,7 +3510,7 @@ async fn backfill_now(app: &Arc<App>, id: &str, mode: BackfillMode) -> Result<Va
             );
             // As Edit's own work (store.ts `update` with `background`): a person's backfill may take the lock, the one
             // after a push only goes while it's held here; either way the change is marked to go up with the next push.
-            let result = tokio::task::spawn_blocking(move || {
+            let result = crate::blocking(move || {
                 if retry_failed {
                     worker.cloud_projects.may_write_blocking(&id, false, false)?;
                 } else if let Some(why) = worker.cloud_projects.background_refusal(&id, true) {
@@ -3571,7 +3534,6 @@ async fn backfill_now(app: &Arc<App>, id: &str, mode: BackfillMode) -> Result<Va
                 Ok(saved)
             })
             .await
-            .map_err(|error| error.to_string())
             .and_then(|result| result);
             match result {
                 Ok((_, changed)) => saved = Some(changed),
@@ -3605,13 +3567,11 @@ async fn backfill_now(app: &Arc<App>, id: &str, mode: BackfillMode) -> Result<Va
         }
     }
     if !failed.is_empty() {
-        diag::info(
+        diag::info!(
             "cloud",
-            &format!(
-                "{id}: backfill put {} media in the cloud, {} failed",
-                uploaded.len(),
-                failed.len()
-            ),
+            "{id}: backfill put {} media in the cloud, {} failed",
+            uploaded.len(),
+            failed.len()
         );
     }
     let shared = if mode == BackfillMode::Peer {
@@ -3666,7 +3626,7 @@ async fn check_originals(app: &Arc<App>, id: &str) -> Value {
         }
         let at_key = local_path(&cache, key);
         let (originals, original) = (cache.clone(), key.clone());
-        let path = tokio::task::spawn_blocking(move || {
+        let path = crate::spawn_blocking(move || {
             if is_file(&at_key) {
                 Ok(Some(at_key))
             } else {
@@ -3696,9 +3656,10 @@ async fn check_originals(app: &Arc<App>, id: &str) -> Value {
         match crate::effect_cloud::head(app, key).await {
             Err(error) => {
                 unknown.push(media.name.clone());
-                diag::warn(
+                diag::warn!(
                     "cloud",
-                    &format!("{id}: couldn't ask R2 about {key}: {}", error.message()),
+                    "{id}: couldn't ask R2 about {key}: {}",
+                    error.message()
                 );
             }
             Ok(Some(there)) if there.size == size => held.push(media.name.clone()),
@@ -3866,9 +3827,10 @@ fn add_watch_keys(dir: &Path, keys: &[String]) {
         )
     });
     if let Err(error) = written {
-        diag::warn(
+        diag::warn!(
             "cloud",
-            &format!("noting the watcher's keys in {}: {error}", dir.display()),
+            "noting the watcher's keys in {}: {error}",
+            dir.display()
         );
     }
 }
@@ -3908,10 +3870,7 @@ pub fn carry_analysis(cache: &Path, from: &str, to: &str) -> usize {
             .and_then(|()| std::fs::copy(&path, &dest).map(|_| ()));
         match copied {
             Ok(()) => carried += 1,
-            Err(error) => diag::warn(
-                "cloud",
-                &format!("carrying {name} to {to}'s cache: {error}"),
-            ),
+            Err(error) => diag::warn!("cloud", "carrying {name} to {to}'s cache: {error}"),
         }
     }
     if watched {
@@ -3920,9 +3879,9 @@ pub fn carry_analysis(cache: &Path, from: &str, to: &str) -> usize {
         add_watch_keys(&to_dir, &keys);
     }
     if carried > 0 {
-        diag::info(
+        diag::info!(
             "cloud",
-            &format!("{to}: carried {carried} analysis files over from {from}"),
+            "{to}: carried {carried} analysis files over from {from}"
         );
     }
     carried
@@ -3980,12 +3939,10 @@ pub async fn share_analysis(app: &Arc<App>, id: &str) -> usize {
                     changed = true;
                     sent += 1;
                 }
-                Err(error) => diag::warn(
+                Err(error) => diag::warn!(
                     "cloud",
-                    &format!(
-                        "sharing {name} of {source}: {}",
-                        diag::scrub(error.message())
-                    ),
+                    "sharing {name} of {source}: {}",
+                    diag::scrub(error.message())
                 ),
             }
         }
@@ -4039,10 +3996,7 @@ async fn fetch_analysis(app: &Arc<App>, id: &str) {
         fetched += counts.into_iter().sum::<usize>();
     }
     if fetched > 0 {
-        diag::info(
-            "cloud",
-            &format!("{id}: {fetched} analysis files from the cloud"),
-        );
+        diag::info!("cloud", "{id}: {fetched} analysis files from the cloud");
     }
 }
 
@@ -4053,10 +4007,7 @@ async fn fetch_analysis_of(app: &App, source: &str, dir: &Path) -> usize {
     let objects = match app.cloud.list(&prefix).await {
         Ok(objects) => objects,
         Err(error) => {
-            diag::warn(
-                "cloud",
-                &format!("listing {source}'s analysis: {}", error.message()),
-            );
+            diag::warn!("cloud", "listing {source}'s analysis: {}", error.message());
             return 0;
         }
     };
@@ -4097,10 +4048,7 @@ async fn fetch_analysis_of(app: &App, source: &str, dir: &Path) -> usize {
                     Some(())
                 }
                 Err(error) => {
-                    diag::warn(
-                        "cloud",
-                        &format!("fetching {key}: {}", diag::scrub(error.message())),
-                    );
+                    diag::warn!("cloud", "fetching {key}: {}", diag::scrub(error.message()));
                     None
                 }
             };
@@ -4237,9 +4185,10 @@ pub fn archive_here(app: &App, id: &str, archived: &HashSet<String>) -> u64 {
     let freed =
         crate::cache_cleanup::archived::free(app, id, &live.project.media, &elsewhere, archived);
     set_no_footage(&home, id, true);
-    diag::info(
+    diag::info!(
         "cloud",
-        &format!("{id}: archived here, {} MB freed", freed / 1_000_000),
+        "{id}: archived here, {} MB freed",
+        freed / 1_000_000
     );
     freed
 }
@@ -4250,9 +4199,7 @@ pub fn archive_here(app: &App, id: &str, archived: &HashSet<String>) -> u64 {
 pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, String> {
     let live = {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || app.store.get(&id))
-            .await
-            .map_err(|error| error.to_string())?
+        crate::blocking(move || app.store.get(&id)).await?
     }
     .ok_or_else(|| "no such project".to_owned())?;
     let mut away = Vec::new();
@@ -4292,13 +4239,12 @@ pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, Strin
         // the others wait for it, so nothing is fetched twice and no copy goes up that no media points at.
         if !claimed && cloud_project(app, id) {
             let (worker, owned) = (Arc::clone(app), id.to_owned());
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 worker
                     .cloud_projects
                     .may_write_blocking(&owned, false, false)
             })
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
             .map_err(|why| format!("another Mac brings its footage back ({why})"))?;
             claimed = true;
         }

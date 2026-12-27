@@ -340,14 +340,12 @@ fn let_go(
     for name in &weighed.leaving {
         let _ = std::fs::remove_file(dir.join(name));
     }
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: {} MB of footage left to the cloud ({})",
-            cloud::named(id, &weighed.title),
-            weighed.leaving_bytes / 1_000_000,
-            weighed.leaving.join(", ")
-        ),
+        "{}: {} MB of footage left to the cloud ({})",
+        cloud::named(id, &weighed.title),
+        weighed.leaving_bytes / 1_000_000,
+        weighed.leaving.join(", ")
     );
     Ok(weighed)
 }
@@ -454,12 +452,10 @@ async fn from_cloud(app: &Arc<App>, data: &Path, id: &str, dir: &Path, name: &st
     match fetched {
         Ok(()) => true,
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "{}: {name} didn't come back from the cloud: {error}",
-                    cloud::named(id, "")
-                ),
+                "{}: {name} didn't come back from the cloud: {error}",
+                cloud::named(id, "")
             );
             false
         }
@@ -499,7 +495,7 @@ async fn from_drive(
     }
     let hashed = {
         let dir = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || shared(&dir))
+        crate::spawn_blocking(move || shared(&dir))
             .await
             .unwrap_or_default()
             .get(name)
@@ -540,11 +536,9 @@ async fn from_drive(
             }
             Known::Hash(hex) => {
                 let (worker, path) = (Arc::clone(app), got.clone());
-                let got_hex = tokio::task::spawn_blocking(move || {
-                    crate::cloud_media::sha256_file(&worker, &path)
-                })
-                .await
-                .map_err(|error| error.to_string())??;
+                let got_hex =
+                    crate::blocking(move || crate::cloud_media::sha256_file(&worker, &path))
+                        .await??;
                 (got_hex != *hex)
                     .then(|| "Drive's file isn't the one the script was made from now".to_owned())
             }
@@ -634,9 +628,7 @@ pub async fn recordings(
     let dir = store::script_dir(data, id).map_err(|error| error.message)?;
     let (script, went) = {
         let dir = dir.clone();
-        tokio::task::spawn_blocking(move || (store::read(&dir), archive::away(&dir)))
-            .await
-            .map_err(|error| error.to_string())?
+        crate::blocking(move || (store::read(&dir), archive::away(&dir))).await?
     };
     let script = script.map_err(|error| error.message)?;
     let title = store::text(&script, "title").to_owned();
@@ -678,12 +670,10 @@ pub async fn recordings(
             let stop = job.map(jobs::Job::flag);
             match sources::fetch_video_once(app, &link, &dir.join(&name), stop).await {
                 Ok(()) => missing.retain(|one| *one != name),
-                Err(error) => diag::warn(
+                Err(error) => diag::warn!(
                     "script",
-                    &format!(
-                        "{}: {title} can't come back: {error}",
-                        cloud::named(id, &title)
-                    ),
+                    "{}: {title} can't come back: {error}",
+                    cloud::named(id, &title)
                 ),
             }
         }
@@ -721,15 +711,14 @@ pub async fn preview_here(
             id.to_owned(),
             dir.clone(),
         );
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             (
                 !archive::archived(&data, &id) && archive::preview_in_cloud(&app, &data, &id),
                 app.script.sync.file_key(&data, &id, "proxy.mp4").is_some(),
                 archive::archived(&data, &id) || archive::away(&dir).is_some(),
             )
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     };
     if in_cloud {
         let fetched = match job {
@@ -796,9 +785,7 @@ pub async fn come_back(
     let fresh = !proxy.is_file()
         && !{
             let (app, data, id) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
-            tokio::task::spawn_blocking(move || archive::preview_in_cloud(&app, &data, &id))
-                .await
-                .map_err(|error| error.to_string())?
+            crate::blocking(move || archive::preview_in_cloud(&app, &data, &id)).await?
         };
     if fresh {
         recordings(app, data, id, Some(job)).await?;
@@ -880,37 +867,33 @@ pub async fn come_back(
         .collect();
     if !given.is_empty() {
         let (app, dir) = (Arc::clone(app), dir.clone());
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             app.script
                 .update(&dir, |script| take_links(script, &given), true)
                 .map(|_| ())
                 .map_err(|error| error.message)
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .await??;
     }
     // A Drive download left partway carries on from what it has next time.
     if !gone.iter().any(|one| passing(&one.why)) {
         let _ = tokio::fs::remove_dir_all(&work).await;
     }
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: the preview made again, {} of its {count} recording{} fetched and {} black",
-            cloud::named(id, store::text(&script, "title")),
-            came.len(),
-            if count == 1 { "" } else { "s" },
-            gone.len()
-        ),
+        "{}: the preview made again, {} of its {count} recording{} fetched and {} black",
+        cloud::named(id, store::text(&script, "title")),
+        came.len(),
+        if count == 1 { "" } else { "s" },
+        gone.len()
     );
     Ok(gone)
 }
 
 async fn read_script(dir: &Path) -> Result<Value, String> {
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || store::read(&dir))
-        .await
-        .map_err(|error| error.to_string())?
+    crate::blocking(move || store::read(&dir))
+        .await?
         .map_err(|error| error.message)
 }
 
@@ -920,13 +903,12 @@ async fn planned(
     links: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<Plan>, String> {
     let (dir, links) = (dir.to_path_buf(), links.clone());
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         let mut script = store::read(&dir).map_err(|error| error.message)?;
         take_links(&mut script, &links.into_iter().collect::<Vec<_>>());
         Ok(plans_of(&script, &dir))
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 /// The recording of a script made of one, on this Mac: a file its person imported, or the import's own copy.
@@ -1057,9 +1039,10 @@ async fn assemble(
     .await;
     let _ = tokio::fs::remove_file(&partial).await;
     made.map_err(|why| {
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!("{}: its preview wasn't made: {why}", cloud::named(id, "")),
+            "{}: its preview wasn't made: {why}",
+            cloud::named(id, "")
         );
         why
     })
@@ -1485,9 +1468,7 @@ async fn fetch_stretch(
     let title = &stretch.title;
     let (here, keys) = {
         let (dir, origin) = (dir.to_path_buf(), stretch.origin.clone());
-        tokio::task::spawn_blocking(move || kept_copy(&dir, &origin))
-            .await
-            .map_err(|error| error.to_string())?
+        crate::blocking(move || kept_copy(&dir, &origin)).await?
     };
     if let Some(path) = here {
         return Ok(path);
@@ -1561,9 +1542,7 @@ async fn rebuild(
 ) -> Result<(), String> {
     let found = {
         let (dir, script) = (dir.to_path_buf(), script.clone());
-        tokio::task::spawn_blocking(move || stretches(&script, &dir))
-            .await
-            .map_err(|error| error.to_string())??
+        crate::blocking(move || stretches(&script, &dir)).await??
     };
     let again = dir.join(".again");
     let proxy = store::proxy_path(dir);
@@ -1627,13 +1606,11 @@ async fn rebuild(
         let _ = tokio::fs::remove_dir_all(&again).await;
     }
     made?;
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: the preview made again from {count} recording{}",
-            cloud::named(id, store::text(script, "title")),
-            if count == 1 { "" } else { "s" }
-        ),
+        "{}: the preview made again from {count} recording{}",
+        cloud::named(id, store::text(script, "title")),
+        if count == 1 { "" } else { "s" }
     );
     Ok(())
 }
@@ -1650,12 +1627,10 @@ async fn again_from_drive(
     match from_drive(app, data, id, dir, name, job.map(jobs::Job::flag)).await {
         Some(Ok(())) => true,
         Some(Err(error)) => {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "{}: {name} didn't come back from Drive: {error}",
-                    cloud::named(id, "")
-                ),
+                "{}: {name} didn't come back from Drive: {error}",
+                cloud::named(id, "")
             );
             false
         }
@@ -1681,7 +1656,7 @@ async fn from_link(
     let at: usize = number.parse().ok()?;
     let videos = {
         let path = dir.join("compilation").join("videos.json");
-        tokio::task::spawn_blocking(move || read_json(&path))
+        crate::spawn_blocking(move || read_json(&path))
             .await
             .ok()??
     };
@@ -1736,12 +1711,10 @@ async fn again_from_link(
     match from_link(app, data, id, dir, name, job).await {
         Some(Ok(())) => true,
         Some(Err(error)) => {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "{}: {name} didn't come back from its link: {error}",
-                    cloud::named(id, "")
-                ),
+                "{}: {name} didn't come back from its link: {error}",
+                cloud::named(id, "")
             );
             false
         }
@@ -1817,12 +1790,10 @@ pub fn round(
             }
             Err(message) => {
                 if said.get(&id) != Some(&message) {
-                    diag::warn(
+                    diag::warn!(
                         "script",
-                        &format!(
-                            "{}: its footage stays here: {message}",
-                            cloud::named(&id, "")
-                        ),
+                        "{}: its footage stays here: {message}",
+                        cloud::named(&id, "")
                     );
                     said.insert(id, message);
                 }
@@ -1939,7 +1910,7 @@ fn short_ids(ids: &[String]) -> String {
 pub async fn note_drive(app: &Arc<App>, data: &Path, asked: &mut HashMap<PathBuf, u64>) -> usize {
     let listed = {
         let data = data.to_path_buf();
-        tokio::task::spawn_blocking(move || store::ids(&data)).await
+        crate::spawn_blocking(move || store::ids(&data)).await
     };
     let mut noted = 0;
     for id in listed.unwrap_or_default() {
@@ -1968,7 +1939,7 @@ pub fn start(app: &Arc<App>) {
             let work = {
                 let app = Arc::clone(&app);
                 let mut kept = std::mem::take(&mut said);
-                tokio::task::spawn_blocking(move || {
+                crate::spawn_blocking(move || {
                     let over = over_budget(&app, crate::cache_cleanup::free_bytes(&cache));
                     let (freed, strays) = round(&app, &data, &mut kept, over);
                     let cleared = clear_strays(&app, &data, &projects, &strays, now_ms());
@@ -1980,23 +1951,21 @@ pub fn start(app: &Arc<App>) {
             };
             said = kept;
             if freed > 0 {
-                diag::info(
+                diag::info!(
                     "script",
-                    &format!(
-                        "{:.2} GB of scripts' footage left to the cloud",
-                        freed as f64 / 1e9
-                    ),
+                    "{:.2} GB of scripts' footage left to the cloud",
+                    freed as f64 / 1e9
                 );
             }
             if !cleared.is_empty() {
-                diag::info("script", &format!("cleared {} folder{} among the scripts with no script.json, which nothing needed ({})", cleared.len(), if cleared.len() == 1 { "" } else { "s" }, short_ids(&cleared)));
+                diag::info!("script", "cleared {} folder{} among the scripts with no script.json, which nothing needed ({})", cleared.len(), if cleared.len() == 1 { "" } else { "s" }, short_ids(&cleared));
             }
             let kept: Vec<String> = strays
                 .into_iter()
                 .filter(|id| !cleared.contains(id))
                 .collect();
             if kept.len() > told {
-                diag::warn("script", &format!("{} folder{} among the scripts {} no script.json, kept as something may still need them ({})", kept.len(), if kept.len() == 1 { "" } else { "s" }, if kept.len() == 1 { "has" } else { "have" }, short_ids(&kept)));
+                diag::warn!("script", "{} folder{} among the scripts {} no script.json, kept as something may still need them ({})", kept.len(), if kept.len() == 1 { "" } else { "s" }, if kept.len() == 1 { "has" } else { "have" }, short_ids(&kept));
             }
             told = kept.len();
             drop(app);

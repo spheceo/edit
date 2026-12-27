@@ -357,7 +357,7 @@ pub fn keep(
         Ok(())
     })();
     if let Err(error) = kept {
-        diag::warn("maps", &format!("couldn't keep a map tile: {error}"));
+        diag::warn!("maps", "couldn't keep a map tile: {error}");
     }
 }
 
@@ -516,12 +516,10 @@ async fn ask_in_turn(
         let new = relay.tiles.held().is_none();
         relay.tiles.pace.lock().refused(Instant::now());
         if new {
-            diag::warn(
+            diag::warn!(
                 "maps",
-                &format!(
-                    "Google's map tiles for this minute are used up: every map waits {} s and goes on",
-                    QUOTA_WAIT.as_secs()
-                ),
+                "Google's map tiles for this minute are used up: every map waits {} s and goes on",
+                QUOTA_WAIT.as_secs()
             );
         }
         if started.elapsed() + QUOTA_WAIT > QUOTA_PATIENCE {
@@ -683,10 +681,7 @@ pub async fn forward_tiles(
         };
     };
     let (reading, from, asking) = (dir.clone(), path.to_owned(), query.to_owned());
-    let kept = tokio::task::spawn_blocking(move || read(&reading, &from, &asking, now_ms()))
-        .await
-        .ok()
-        .flatten();
+    let kept = crate::blocking_option(move || read(&reading, &from, &asking, now_ms())).await;
     if let Some(kept) = kept {
         let mut response = Response::new(Body::from(kept.body));
         if let Ok(kind) = HeaderValue::from_str(&kept.kind) {
@@ -722,7 +717,7 @@ pub async fn forward_tiles(
                 let relay = Arc::clone(relay);
                 let (dir, path, query, kept) =
                     (dir.clone(), path.to_owned(), query.to_owned(), got.clone());
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::spawn_blocking(move || {
                     keep(
                         &relay.tiles,
                         &dir,

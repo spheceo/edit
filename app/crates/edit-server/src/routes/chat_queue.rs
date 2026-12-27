@@ -106,7 +106,7 @@ async fn request(
             })
             .await?;
         let stopped = match stop {
-            Some(stop) => tokio::task::spawn_blocking(stop)
+            Some(stop) => crate::spawn_blocking(stop)
                 .await
                 .map_err(|e| failed(e.to_string()))
                 .and_then(|r| r),
@@ -176,7 +176,7 @@ impl Chat {
         f: impl FnOnce(&mut Queue, &mut bool) -> ApiResult<T> + Send + 'static,
     ) -> ApiResult<T> {
         let (chat, app) = (self.clone(), app.clone());
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             let mut workers = app.chat_workers.0.lock();
             let path = &chat.path;
             let mut active = workers.contains(path);

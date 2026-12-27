@@ -595,9 +595,9 @@ impl Draft {
             (said, outcome) = self.review(state, false);
         }
         let Some((done, miss)) = outcome else {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!("the plan Claude left unfinished isn't kept: {said}"),
+                "the plan Claude left unfinished isn't kept: {said}"
             );
             return false;
         };
@@ -805,7 +805,7 @@ impl scoped::Session for Draft {
         // Checking a long plan is work: off the server's threads.
         let (draft, name) = (self.clone(), name.to_owned());
         Box::pin(async move {
-            let done = tokio::task::spawn_blocking(move || draft.take(&name, &args)).await;
+            let done = crate::spawn_blocking(move || draft.take(&name, &args)).await;
             match done {
                 Ok(Ok(said)) => ToolResult::text(said, false),
                 Ok(Err(said)) => ToolResult::text(said, true),
@@ -1009,14 +1009,12 @@ async fn to_finish(
     if !draft.unfinished() || first.session.is_none() || job.is_stopped() {
         return (Some(first), None, cost);
     }
-    diag::warn(
+    diag::warn!(
         "script",
-        &format!(
-            "{}: ended without finish ({}; its calls: {}); asking once more",
-            turn.label,
-            asking::why_stopped(&first.result),
-            draft.trail()
-        ),
+        "{}: ended without finish ({}; its calls: {}); asking once more",
+        turn.label,
+        asking::why_stopped(&first.result),
+        draft.trail()
     );
     let again = Turn {
         prompt: UNFINISHED.to_owned(),
@@ -1117,10 +1115,7 @@ fn keep_progress(path: &Path, key: &str, cost: f64, outline: &Outline, sections:
         store::object(&mut kept).insert("sections".to_owned(), json!(written));
     }
     if let Err(error) = crate::files::write_atomic(path, kept.to_string().as_bytes()) {
-        diag::warn(
-            "script",
-            &format!("a build's progress wasn't kept: {error}"),
-        );
+        diag::warn!("script", "a build's progress wasn't kept: {error}");
     }
 }
 
@@ -1176,9 +1171,9 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
                 let why = answered
                     .err()
                     .map_or_else(String::new, |trouble| format!(" ({})", trouble.said));
-                diag::info(
+                diag::info!(
                     "script",
-                    &format!("no outline came back{why}; building in steps instead"),
+                    "no outline came back{why}; building in steps instead"
                 );
                 job.stage("Writing the script");
                 let mut built = in_steps(app, job, brief, &shared).await?;
@@ -1290,9 +1285,9 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
         );
     let mut built = joined.built(failure.clone(), answer.as_ref())?;
     if let Some(failure) = failure.filter(|_| kept) {
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!("a build's finish failed ({failure}); the joined plan is kept as finish would keep it"),
+            "a build's finish failed ({failure}); the joined plan is kept as finish would keep it"
         );
         built.report = format!("{}\n\nThe sections are joined as written: the finish pass failed ({failure}). Their joining wasn't reviewed; ask for a revision if the joins need another pass.", built.report.trim());
     }

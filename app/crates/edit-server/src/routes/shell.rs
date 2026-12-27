@@ -85,10 +85,10 @@ fn present(ran: std::io::Result<crate::process::Output>) -> bool {
 }
 
 async fn setup(State(app): State<Arc<App>>) -> ApiResult<Response> {
-    let ffmpeg = tokio::task::spawn_blocking(ffmpeg_present);
+    let ffmpeg = crate::spawn_blocking(ffmpeg_present);
     // Research and map shots can also use Edit's signed Headless Shell on macOS.
     let browsers = Arc::clone(&app.effects.browsers);
-    let chrome = tokio::task::spawn_blocking(move || browsers.has_chrome());
+    let chrome = crate::spawn_blocking(move || browsers.has_chrome());
     let ffmpeg = ffmpeg.await.unwrap_or(false);
     let chrome = chrome.await.unwrap_or(false);
     // Claude Code as the agent panel sees it (agent.rs `status`, claude.rs).

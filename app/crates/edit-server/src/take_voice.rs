@@ -175,7 +175,7 @@ pub async fn fill(app: &Arc<App>, id: &str) {
         return;
     }
     let (worker, project) = (Arc::clone(app), id.to_owned());
-    let done = tokio::task::spawn_blocking(move || look_for(&worker, &project))
+    let done = crate::spawn_blocking(move || look_for(&worker, &project))
         .await
         .unwrap_or(false);
     if done {
@@ -274,18 +274,18 @@ fn save(app: &App, id: &str, records: HashMap<String, SpokenBy>) -> bool {
     match saved {
         Ok(_) => {
             FOUND.lock().remove(id);
-            diag::info(
+            diag::info!(
                 "voice",
-                &format!("{id}: {count} {words} voice found among its voice-overs"),
+                "{id}: {count} {words} voice found among its voice-overs"
             );
             true
         }
         Err(error) => {
             let first = FOUND.lock().insert(id.to_owned(), records).is_none();
             if first {
-                diag::info(
+                diag::info!(
                     "voice",
-                    &format!("{id}: {count} {words} voice found, saved once it's worked on here: {error}"),
+                    "{id}: {count} {words} voice found, saved once it's worked on here: {error}"
                 );
             }
             false

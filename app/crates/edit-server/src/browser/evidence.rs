@@ -262,7 +262,7 @@ pub async fn capture(
     let browsers = Arc::clone(browsers);
     let path = path.to_path_buf();
     let asked = asked.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         in_chrome(&browsers, &url, &parsed, &path, &asked, pdf.as_deref())
     })
     .await

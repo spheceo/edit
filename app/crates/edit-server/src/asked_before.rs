@@ -357,13 +357,11 @@ pub(crate) fn begin(app: &Arc<App>, channel: &str) -> Reading {
         let (asks, away) = tokio::join!(for_channels(&app, &wanted), put_away(&app, &channels));
         match asks {
             Ok(asks) => {
-                diag::info(
+                diag::info!(
                     "teaching",
-                    &format!(
-                        "read {} asks from other videos in {} ms",
-                        asks.values().map(Vec::len).sum::<usize>(),
-                        from.elapsed().as_millis()
-                    ),
+                    "read {} asks from other videos in {} ms",
+                    asks.values().map(Vec::len).sum::<usize>(),
+                    from.elapsed().as_millis()
                 );
                 let known = Arc::new(Known { asks, away });
                 app.asked_before
@@ -373,10 +371,7 @@ pub(crate) fn begin(app: &Arc<App>, channel: &str) -> Reading {
                 Some(known)
             }
             Err(error) => {
-                diag::warn(
-                    "teaching",
-                    &format!("what other videos asked for: {}", error.message),
-                );
+                diag::warn!("teaching", "what other videos asked for: {}", error.message);
                 None
             }
         }

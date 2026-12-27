@@ -32,7 +32,7 @@ pub fn ended(app: &Arc<App>, project: &str) {
         match run(&app, &project).await {
             Ok(true) => return, // The background check owns the completion notice.
             Ok(false) => {}
-            Err(error) => diag::warn("turn end", &format!("{project}: {error}")),
+            Err(error) => diag::warn!("turn end", "{project}: {error}"),
         }
         crate::agent::settle_later(&app, &project);
     });
@@ -40,7 +40,7 @@ pub fn ended(app: &Arc<App>, project: &str) {
 
 async fn drop_checks(app: &Arc<App>, project: &str) {
     let (worker, id) = (Arc::clone(app), project.to_owned());
-    let freed = tokio::task::spawn_blocking(move || {
+    let freed = crate::spawn_blocking(move || {
         let Some(live) = worker.store.get(&id) else {
             return 0;
         };
@@ -53,12 +53,10 @@ async fn drop_checks(app: &Arc<App>, project: &str) {
     .await
     .unwrap_or(0);
     if freed > 0 {
-        diag::info(
+        diag::info!(
             "export",
-            &format!(
-                "{project}: {} MB of the agent's own checks deleted",
-                freed / 1_000_000
-            ),
+            "{project}: {} MB of the agent's own checks deleted",
+            freed / 1_000_000
         );
     }
 }
@@ -78,12 +76,12 @@ async fn run(app: &Arc<App>, project: &str) -> Result<bool, String> {
     }
     if let Some(passed) = crate::house_pass::pass(app, project).await? {
         let said = passed.line();
-        diag::info("house words", &format!("{project}: {said}"));
+        diag::info!("house words", "{project}: {said}");
         crate::agent::note(app, project, &said);
     }
     if let Some(passed) = crate::gunfire_pass::pass(app, project).await? {
         let said = passed.line();
-        diag::info("gunfire", &format!("{project}: {said}"));
+        diag::info!("gunfire", "{project}: {said}");
         crate::agent::note(app, project, &said);
     }
     crate::effects::render::render_soon(app, project);

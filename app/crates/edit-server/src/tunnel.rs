@@ -316,7 +316,7 @@ impl Tunnel {
         if let Some(running) = running {
             running.end();
             if let Some(why) = why {
-                diag::info("tunnel", &format!("stopped: {why}"));
+                diag::info!("tunnel", "stopped: {why}");
             }
         }
     }
@@ -460,7 +460,7 @@ async fn look_once(app: &Arc<App>) -> Result<u64, String> {
 
 async fn host_on(home: &Path) -> bool {
     let home = home.to_path_buf();
-    tokio::task::spawn_blocking(move || crate::platform::host_on(&home))
+    crate::spawn_blocking(move || crate::platform::host_on(&home))
         .await
         .unwrap_or(false)
 }
@@ -513,7 +513,7 @@ async fn launch(app: &Arc<App>) -> Result<(), String> {
     let home = app.store.home().to_path_buf();
     {
         let home = home.clone();
-        let _ = tokio::task::spawn_blocking(move || end_leftover(&home)).await;
+        let _ = crate::spawn_blocking(move || end_leftover(&home)).await;
     }
     let metrics = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|probe| probe.local_addr())
@@ -550,7 +550,7 @@ async fn launch(app: &Arc<App>) -> Result<(), String> {
     };
     // Keep an owning Running guard throughout the blocking identity check,
     // including if shutdown cancels this launch.
-    let _ = tokio::task::spawn_blocking(move || write_pid(&home, pid, &program, metrics)).await;
+    let _ = crate::spawn_blocking(move || write_pid(&home, pid, &program, metrics)).await;
     if app.tunnel.stopped.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -608,7 +608,7 @@ fn said(stderr: std::process::ChildStderr) {
         }
         last.insert(key, now);
         let scrubbed: String = diag::scrub(plain).chars().take(400).collect();
-        diag::warn("tunnel", &format!("cloudflared: {scrubbed}"));
+        diag::warn!("tunnel", "cloudflared: {scrubbed}");
     }
 }
 
@@ -683,7 +683,7 @@ fn write_pid(home: &Path, pid: u32, program: &Path, metrics: u16) {
     let written = std::fs::create_dir_all(home.join("run"))
         .and_then(|()| crate::files::write_atomic(&pid_file(home), data.to_string().as_bytes()));
     if let Err(error) = written {
-        diag::warn("tunnel", &format!("keeping cloudflared's pid: {error}"));
+        diag::warn!("tunnel", "keeping cloudflared's pid: {error}");
     }
 }
 
@@ -753,9 +753,9 @@ fn end_leftover(home: &Path) {
         return;
     }
     #[cfg(unix)]
-    diag::info(
+    diag::info!(
         "tunnel",
-        &format!("ended the cloudflared ({pid}) an earlier run left"),
+        "ended the cloudflared ({pid}) an earlier run left"
     );
 }
 
@@ -785,12 +785,10 @@ async fn cloudflared(app: &App) -> Result<PathBuf, String> {
         Ok(()) => Ok(kept),
         Err(error) => match on_path() {
             Some(found) => {
-                diag::warn(
+                diag::warn!(
                     "tunnel",
-                    &format!(
-                        "fetching cloudflared {CLOUDFLARED_VERSION}: {error}; using {}",
-                        found.display()
-                    ),
+                    "fetching cloudflared {CLOUDFLARED_VERSION}: {error}; using {}",
+                    found.display()
                 );
                 Ok(found)
             }
@@ -805,9 +803,9 @@ async fn fetch_cloudflared(app: &App, name: &str, sum: &str, kept: &Path) -> Res
     let url = format!(
         "https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_VERSION}/{name}"
     );
-    diag::info(
+    diag::info!(
         "tunnel",
-        &format!("fetching cloudflared {CLOUDFLARED_VERSION} ({name})"),
+        "fetching cloudflared {CLOUDFLARED_VERSION} ({name})"
     );
     let answer = app
         .relay
@@ -829,9 +827,7 @@ async fn fetch_cloudflared(app: &App, name: &str, sum: &str, kept: &Path) -> Res
         return Err(format!("its SHA-256 was {got}, not the release's"));
     }
     let (name, kept) = (name.to_owned(), kept.to_path_buf());
-    tokio::task::spawn_blocking(move || put_cloudflared(&name, &bytes, &kept))
-        .await
-        .map_err(|error| error.to_string())?
+    crate::blocking(move || put_cloudflared(&name, &bytes, &kept)).await?
 }
 
 fn put_cloudflared(name: &str, bytes: &[u8], kept: &Path) -> Result<(), String> {
@@ -889,7 +885,7 @@ pub async fn hardware() -> (Option<&'static str>, Option<String>) {
     if let Some(read) = READ.get() {
         return read.clone();
     }
-    let read = tokio::task::spawn_blocking(read_hardware)
+    let read = crate::spawn_blocking(read_hardware)
         .await
         .unwrap_or((None, None));
     READ.get_or_init(|| read).clone()
@@ -992,7 +988,7 @@ pub fn hold_lock(home: &Path, file: &Path, pid: u32, is_alive: impl Fn(u32) -> b
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| crate::files::write_atomic(file, mine.to_string().as_bytes()));
     if let Err(error) = written {
-        diag::warn("tunnel", &format!("the tunnel's lock: {error}"));
+        diag::warn!("tunnel", "the tunnel's lock: {error}");
         return false;
     }
     // Two that wrote at once: the one whose write stayed holds it.
@@ -1207,22 +1203,18 @@ async fn keys_for(app: &App, refresh: bool) -> Vec<Jwk> {
             .map(|value| parse_jwks(&value))
             .unwrap_or_default(),
         Ok(answer) => {
-            diag::warn(
+            diag::warn!(
                 "tunnel",
-                &format!(
-                    "the accounts site's keys: it answered {}",
-                    answer.status().as_u16()
-                ),
+                "the accounts site's keys: it answered {}",
+                answer.status().as_u16()
             );
             Vec::new()
         }
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "tunnel",
-                &format!(
-                    "the accounts site's keys: {}",
-                    crate::service::words(&error)
-                ),
+                "the accounts site's keys: {}",
+                crate::service::words(&error)
             );
             Vec::new()
         }
@@ -1382,7 +1374,7 @@ pub async fn door(State(app): State<Arc<App>>, mut request: Request, next: Next)
         );
     }
     if let Some(expected) = device {
-        let actual = tokio::task::spawn_blocking(crate::accounts::machine_id).await;
+        let actual = crate::spawn_blocking(crate::accounts::machine_id).await;
         if !actual.is_ok_and(|id| expected.as_bytes() == id.as_bytes()) {
             return refuse(StatusCode::FORBIDDEN, "This isn't the selected computer.");
         }
@@ -1616,7 +1608,7 @@ async fn logs(app: &Arc<App>, query: &str) -> Response {
     };
     let home = app.store.home().to_path_buf();
     // Its lines, a job's story and what was left out, all as the team may read them.
-    let picked = tokio::task::spawn_blocking(move || {
+    let picked = crate::spawn_blocking(move || {
         crate::log_read::logs(&home, &asked)
             .map(|picked| diag::value_for_team(serde_json::to_value(picked).unwrap_or(Value::Null)))
     })
@@ -1734,7 +1726,7 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
                 hold_asked(app, body)?;
                 if body.get("now") == Some(&Value::Bool(true)) {
                     tell("Restarting Edit now.");
-                    diag::info("tunnel", &format!("admin {by}: restarting now"));
+                    diag::info!("tunnel", "admin {by}: restarting now");
                     crate::update::restart_soon(
                         app,
                         Duration::from_millis(1_500),
@@ -1749,7 +1741,7 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
             "update" => {
                 hold_asked(app, body)?;
                 tell("Installing the latest Edit update.");
-                diag::info("tunnel", &format!("admin {by}: installing update"));
+                diag::info!("tunnel", "admin {by}: installing update");
                 // An agent turn or a script's build under way is waited for before Edit starts again (#195), unless
                 // the admin said now.
                 let now = body.get("now") == Some(&Value::Bool(true));
@@ -1802,7 +1794,7 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
                     return Ok(refuse(StatusCode::BAD_REQUEST, "sh needs command"));
                 }
                 let seconds = body.number("seconds").unwrap_or(60.0);
-                diag::info("tunnel", &format!("admin {by}: ran a command"));
+                diag::info!("tunnel", "admin {by}: ran a command");
                 let (code, output) = run_shell(command, seconds).await;
                 Ok(answered(
                     json!({ "ok": code == Some(0), "code": code, "output": output }),
@@ -1830,7 +1822,7 @@ async fn run_shell(command: String, seconds: f64) -> (Option<i32>, String) {
     let limit = Duration::from_secs_f64(seconds.clamp(1.0, 600.0));
     let gone = Arc::new(AtomicBool::new(false));
     let _gone = Gone(Arc::clone(&gone));
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let mut shell = Command::new("/bin/sh");
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut shell, 0);
@@ -1928,10 +1920,10 @@ async fn open_door(app: &Arc<App>) -> Result<u16, String> {
         })
         .await;
         if let Err(error) = served {
-            diag::warn("tunnel", &format!("the door stopped: {error}"));
+            diag::warn!("tunnel", "the door stopped: {error}");
         }
     });
-    diag::info("tunnel", &format!("the door listens on 127.0.0.1:{port}"));
+    diag::info!("tunnel", "the door listens on 127.0.0.1:{port}");
     let mut door = app.tunnel.door.lock();
     if let Some((port, _)) = door.as_ref() {
         // Opened by another look meanwhile: that one stands, this one closes.

@@ -67,9 +67,9 @@ pub fn watch(app: &Arc<App>, project: &str) {
     }
     let root = super::root(&app.store, project);
     if let Err(error) = std::fs::create_dir_all(&root) {
-        crate::diag::warn(
+        crate::diag::warn!(
             "effects",
-            &format!("{project}: its effects can't be watched: {error}"),
+            "{project}: its effects can't be watched: {error}"
         );
         return;
     }
@@ -84,7 +84,7 @@ pub fn watch(app: &Arc<App>, project: &str) {
         let event = match event {
             Ok(event) => event,
             Err(error) => {
-                crate::diag::warn("effects", &format!("{id}: watching its effects: {error}"));
+                crate::diag::warn!("effects", "{id}: watching its effects: {error}");
                 return;
             }
         };
@@ -117,7 +117,7 @@ pub fn watch(app: &Arc<App>, project: &str) {
             let listed = {
                 let app = Arc::clone(&app);
                 let id = id.clone();
-                tokio::task::spawn_blocking(move || app.effects.list(&app.store, &id)).await
+                crate::spawn_blocking(move || app.effects.list(&app.store, &id)).await
             };
             let Ok(listed) = listed else {
                 return;
@@ -131,17 +131,17 @@ pub fn watch(app: &Arc<App>, project: &str) {
     let mut watcher = match made {
         Ok(watcher) => watcher,
         Err(error) => {
-            crate::diag::warn(
+            crate::diag::warn!(
                 "effects",
-                &format!("{project}: its effects can't be watched: {error}"),
+                "{project}: its effects can't be watched: {error}"
             );
             return;
         }
     };
     if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
-        crate::diag::warn(
+        crate::diag::warn!(
             "effects",
-            &format!("{project}: its effects can't be watched: {error}"),
+            "{project}: its effects can't be watched: {error}"
         );
         watchers.forget(project);
         return;

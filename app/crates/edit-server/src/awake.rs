@@ -98,7 +98,7 @@ impl Awake {
                 );
             }
             Err(error) => {
-                crate::diag::warn("awake", &format!("couldn't keep {machine} awake: {error}"));
+                crate::diag::warn!("awake", "couldn't keep {machine} awake: {error}");
             }
         }
     }
@@ -109,10 +109,7 @@ impl Awake {
         if was.is_some() && say {
             let machine =
                 crate::config::machine_name().unwrap_or_else(|| "this computer".to_owned());
-            crate::diag::info(
-                "awake",
-                &format!("nothing running: {machine} may sleep again"),
-            );
+            crate::diag::info!("awake", "nothing running: {machine} may sleep again");
         }
     }
 

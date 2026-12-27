@@ -658,7 +658,7 @@ pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) ->
     let path = folder.join(&name);
     if !path.exists() {
         let (folder, name, bytes) = (folder.to_path_buf(), name.clone(), bytes);
-        tokio::task::spawn_blocking(move || link_pooled(&folder, &name, &bytes))
+        crate::spawn_blocking(move || link_pooled(&folder, &name, &bytes))
             .await
             .ok()?
             .ok()?;
@@ -758,10 +758,7 @@ async fn collect_inner(
         return Err(last_error);
     }
     if missed > 0 {
-        diag::warn(
-            "research",
-            &format!("{project}: {missed} of {} image searches failed ({last_error}); the others' pictures are kept", queries.len()),
-        );
+        diag::warn!("research", "{project}: {missed} of {} image searches failed ({last_error}); the others' pictures are kept", queries.len());
     }
     Ok((added, had, failed))
 }

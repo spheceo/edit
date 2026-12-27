@@ -382,13 +382,11 @@ pub async fn ask(
         json!({ "type": "http", "url": question.tools }),
     );
     let began = crate::team_docs::now();
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: asked ({} KB of prompt)",
-            question.label,
-            question.prompt.len() / 1024
-        ),
+        "{}: asked ({} KB of prompt)",
+        question.label,
+        question.prompt.len() / 1024
     );
     let message = claude::user_message(&question.prompt, &[]);
     let noted = Arc::clone(live);
@@ -401,23 +399,18 @@ pub async fn ask(
     crate::ask_claude::record(app, &question.label, elapsed.max(0) as u64, &ran).await;
     let seconds = elapsed / 1000;
     if let Some(error) = ran.error {
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!(
-                "{}: stopped after {seconds} s: {}",
-                question.label,
-                diag::gist(&error, 300)
-            ),
+            "{}: stopped after {seconds} s: {}",
+            question.label,
+            diag::gist(&error, 300)
         );
         if stop.stopped() {
             return Err(Trouble::new(STOPPED, false));
         }
         return Err(explain(&error));
     }
-    diag::info(
-        "script",
-        &format!("{}: answered in {seconds} s", question.label),
-    );
+    diag::info!("script", "{}: answered in {seconds} s", question.label);
     let result = ran.result.unwrap_or(Value::Null);
     Ok(Answer {
         text: result.owned_string("result"),
@@ -456,14 +449,12 @@ pub async fn ask_patiently(
                 let Some(wait) = waits.get(attempt).copied().filter(|_| trouble.again) else {
                     return Err(trouble.message);
                 };
-                diag::warn(
+                diag::warn!(
                     "script",
-                    &format!(
-                        "{}: {} Trying again in {} s.",
-                        question.label,
-                        trouble.message,
-                        wait / 1000
-                    ),
+                    "{}: {} Trying again in {} s.",
+                    question.label,
+                    trouble.message,
+                    wait / 1000
                 );
                 stop.rest(wait).await.map_err(|_| STOPPED.to_owned())?;
                 attempt += 1;

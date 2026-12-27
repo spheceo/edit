@@ -130,9 +130,10 @@ fn signed_in(folder: &Path) -> bool {
     let _ = std::fs::remove_file(&copy);
     counted.map_or_else(
         |error| {
-            diag::warn(
+            diag::warn!(
                 "youtube",
-                &format!("reading Chrome's cookie names: {}", diag::for_team(&error)),
+                "reading Chrome's cookie names: {}",
+                diag::for_team(&error)
             );
             false
         },
@@ -314,9 +315,10 @@ fn cookies_of(profile: &Profile) -> Option<Cookies> {
             _folder: folder,
         }),
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "youtube",
-                &format!("reading Chrome's sign-in: {}", diag::for_team(&error)),
+                "reading Chrome's sign-in: {}",
+                diag::for_team(&error)
             );
             None
         }
@@ -379,16 +381,14 @@ pub(crate) async fn download_binary(home: &Path) -> Option<PathBuf> {
         Ok(()) => Some(own),
         Err(error) => {
             let found = which("yt-dlp");
-            diag::warn(
+            diag::warn!(
                 "youtube",
-                &format!(
-                    "couldn't fetch yt-dlp ({}){}",
-                    diag::scrub(&error),
-                    found.as_ref().map_or(String::new(), |path| format!(
-                        "; using {} for now",
-                        path.display()
-                    ))
-                ),
+                "couldn't fetch yt-dlp ({}){}",
+                diag::scrub(&error),
+                found.as_ref().map_or(String::new(), |path| format!(
+                    "; using {} for now",
+                    path.display()
+                ))
             );
             found
         }
@@ -451,9 +451,10 @@ fn freshen_soon(own: &Path, force: bool) -> Option<tokio::task::JoinHandle<bool>
     let own = own.to_owned();
     Some(runtime.spawn(async move {
         if let Err(error) = freshen(&own, force).await {
-            diag::warn(
+            diag::warn!(
                 "youtube",
-                &format!("checking for a newer yt-dlp: {}", diag::scrub(&error)),
+                "checking for a newer yt-dlp: {}",
+                diag::scrub(&error)
             );
             return false;
         }
@@ -515,9 +516,8 @@ async fn freshen(own: &Path, force: bool) -> Result<(), String> {
     }
     let binary = get(asset).await?;
     let target = own.to_owned();
-    tokio::task::spawn_blocking(move || install(&target, &binary, &expected))
-        .await
-        .map_err(|e| e.to_string())?
+    crate::blocking(move || install(&target, &binary, &expected))
+        .await?
         .map_err(|e| e.to_string())?;
     diag::info("youtube", "yt-dlp updated to the newest release");
     Ok(())
@@ -795,12 +795,10 @@ fn read_with_ytdlp(home: &Path, profile: &Profile) -> Result<(), String> {
         .get(lines.len().saturating_sub(2)..)
         .unwrap_or_default()
         .join("\n");
-    diag::warn(
+    diag::warn!(
         "youtube",
-        &format!(
-            "checking the YouTube sign-in: {}",
-            diag::for_team(&tail).replace('\n', " ")
-        ),
+        "checking the YouTube sign-in: {}",
+        diag::for_team(&tail).replace('\n', " ")
     );
     let lowered = stderr.to_lowercase();
     Err(if !["keychain", "safe storage", "decrypt"]

@@ -1253,16 +1253,16 @@ impl Blocks {
         let index = match parsed {
             Parsed::Index(index) => Some(Arc::new(index)),
             Parsed::None(why) => {
-                diag::info(
+                diag::info!(
                     "cloud",
-                    &format!("{key}: no index to read ({why}): its seconds laid out evenly"),
+                    "{key}: no index to read ({why}): its seconds laid out evenly"
                 );
                 None
             }
             Parsed::Need(_) => {
-                diag::info(
+                diag::info!(
                     "cloud",
-                    &format!("{key}: no index to read (it runs past its end): its seconds laid out evenly"),
+                    "{key}: no index to read (it runs past its end): its seconds laid out evenly"
                 );
                 None
             }
@@ -1348,7 +1348,7 @@ impl Blocks {
             tokio::spawn(async move {
                 if let Err(why) = me.block(&key, next, &source, Priority::Ahead, hedge).await {
                     if source.current() {
-                        diag::warn("cloud", &format!("reading ahead in {key}: {why}"));
+                        diag::warn!("cloud", "reading ahead in {key}: {why}");
                     }
                 }
             });

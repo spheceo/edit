@@ -38,9 +38,7 @@ pub(crate) fn frames(value: f64) -> i64 {
 /// A clip from its JSON (every field the layout gives is one serde reads; only a bug makes one it can't, said).
 pub fn clip(value: Value) -> Option<Clip> {
     serde_json::from_value(value)
-        .map_err(|error| {
-            crate::diag::error("script", &format!("a laid-out clip didn't read: {error}"))
-        })
+        .map_err(|error| crate::diag::error!("script", "a laid-out clip didn't read: {error}"))
         .ok()
 }
 

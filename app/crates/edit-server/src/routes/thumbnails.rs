@@ -217,12 +217,10 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
         .unwrap_or_default();
     if title.is_empty() {
         let rows = app.thumbnails.docs.list().await.unwrap_or_else(|error| {
-            diag::warn(
+            diag::warn!(
                 "thumbnails",
-                &format!(
-                    "the team's thumbnails, for a free placeholder title: {}",
-                    error.message()
-                ),
+                "the team's thumbnails, for a free placeholder title: {}",
+                error.message()
             );
             Vec::new()
         });
@@ -303,9 +301,9 @@ async fn openart_state(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let list = openart::image_models(&app, None)
         .await
         .unwrap_or_else(|error| {
-            diag::warn(
+            diag::warn!(
                 "thumbnails",
-                &format!("OpenArt's image models (the picture's cost isn't shown): {error}"),
+                "OpenArt's image models (the picture's cost isn't shown): {error}"
             );
             Vec::new()
         });
@@ -655,7 +653,7 @@ async fn add_image(
         .map_err(gateway)?;
     // The chat shows it, and Claude reads it, a moment from now: neither waits to download it again.
     if let Err(error) = assets::keep(&app.store.cache_dir(), &key, &bytes) {
-        crate::diag::warn("thumbnails", &format!("keeping {key} here: {error}"));
+        crate::diag::warn!("thumbnails", "keeping {key} here: {error}");
     }
     let name = query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_default();
     let image = ThumbImage {

@@ -274,16 +274,10 @@ pub fn check(home: &Path, have: Rife) -> Option<Rife> {
                 if Regex::new(r"(?i)llvmpipe|swiftshader|software")
                     .is_ok_and(|soft| soft.is_match(&device))
                 {
-                    diag::info(
-                        "broll",
-                        &format!("RIFE would run on Vulkan's software device ({device}); smoothing stays FFmpeg's"),
-                    );
+                    diag::info!("broll", "RIFE would run on Vulkan's software device ({device}); smoothing stays FFmpeg's");
                     None
                 } else {
-                    diag::info(
-                        "broll",
-                        &format!("smoothing slow motion with RIFE on {device}"),
-                    );
+                    diag::info!("broll", "smoothing slow motion with RIFE on {device}");
                     Some(have)
                 }
             }
@@ -294,9 +288,9 @@ pub fn check(home: &Path, have: Rife) -> Option<Rife> {
                     .last()
                     .unwrap_or("it didn't start")
                     .to_owned();
-                diag::warn(
+                diag::warn!(
                     "broll",
-                    &format!("RIFE didn't run here ({last}); smoothing stays FFmpeg's"),
+                    "RIFE didn't run here ({last}); smoothing stays FFmpeg's"
                 );
                 None
             }
@@ -634,9 +628,9 @@ pub fn render(ask: &Ask) -> Result<&'static str, String> {
             Ok(()) => return landed(MAC_SMOOTHER),
             Err(error) => {
                 let _ = std::fs::remove_file(&partial);
-                diag::warn(
+                diag::warn!(
                     "broll",
-                    &format!("smoothing on VideoToolbox: {error}; FFmpeg's optical flow instead"),
+                    "smoothing on VideoToolbox: {error}; FFmpeg's optical flow instead"
                 );
             }
         }
@@ -648,9 +642,9 @@ pub fn render(ask: &Ask) -> Result<&'static str, String> {
             Ok(()) => return landed("rife-v4.6-v1"),
             Err(error) => {
                 let _ = std::fs::remove_file(&partial);
-                diag::warn(
+                diag::warn!(
                     "broll",
-                    &format!("smoothing with RIFE: {error}; FFmpeg's optical flow instead"),
+                    "smoothing with RIFE: {error}; FFmpeg's optical flow instead"
                 );
             }
         }

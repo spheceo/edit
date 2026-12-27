@@ -135,7 +135,7 @@ fn bot_check(error: &str) -> bool {
 async fn sign_in(app: &App) -> Result<crate::youtube_auth::Cookies, String> {
     use crate::youtube_auth::{cookies, is_on, TURN_ON};
     let home = app.store.home().to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         cookies(&home).ok_or_else(|| {
             if is_on(&home) {
                 "YouTube only gives this video to a signed-in account. Sign in to YouTube in Chrome, then press Check in Settings → YouTube.".to_owned()
@@ -144,8 +144,7 @@ async fn sign_in(app: &App) -> Result<crate::youtube_auth::Cookies, String> {
             }
         })
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await?
 }
 
 pub(super) struct Details {
@@ -523,17 +522,14 @@ async fn fetch(
             .await
             {
                 Ok(()) => {
-                    crate::diag::info(
-                        "youtube",
-                        &format!("{id}: every route met YouTube's bot check; it came in with Chrome's sign-in"),
-                    );
+                    crate::diag::info!("youtube", "{id}: every route met YouTube's bot check; it came in with Chrome's sign-in");
                     return Ok(());
                 }
                 Err(error) => {
                     let said = crate::links::scrubbed(&error);
-                    crate::diag::warn(
+                    crate::diag::warn!(
                         "youtube",
-                        &format!("{id}: Chrome's sign-in didn't get it either: {said}"),
+                        "{id}: Chrome's sign-in didn't get it either: {said}"
                     );
                     if said == super::jobs::STOPPED {
                         return Err(said);
@@ -553,9 +549,9 @@ async fn fetch(
         let until = crate::files::now_ms().saturating_add(wait);
         let _parked = app.ideas.downloads.park(until);
         let at = youtube::retry_at(until);
-        crate::diag::warn(
+        crate::diag::warn!(
             "youtube",
-            &format!("{id}: YouTube couldn't be downloaded just now. Trying again at {at}"),
+            "{id}: YouTube couldn't be downloaded just now. Trying again at {at}"
         );
         pause(wait, stop.as_deref()).await?;
     }

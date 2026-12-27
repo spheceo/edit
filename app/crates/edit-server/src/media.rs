@@ -592,9 +592,10 @@ impl Processor {
                 });
                 if let Err(said) = done {
                     if !me.stopped() {
-                        diag::error(
+                        diag::error!(
                             "media",
-                            &format!("processing {} crashed: {said}", diag::scrub(source)),
+                            "processing {} crashed: {said}",
+                            diag::scrub(source)
                         );
                         me.set(source, |status| {
                             for stage in [
@@ -885,12 +886,10 @@ pub fn make_thumbs(
         }
     } else if let Err(error) = read(&[], &frames_dir.join("%04d.jpg"), wanted) {
         // What came out before it stopped is still a strip.
-        diag::warn(
+        diag::warn!(
             "media",
-            &format!(
-                "thumbnails of {}: {error}",
-                diag::scrub(&source.to_string_lossy())
-            ),
+            "thumbnails of {}: {error}",
+            diag::scrub(&source.to_string_lossy())
         );
     }
     let count = std::fs::read_dir(&frames_dir)

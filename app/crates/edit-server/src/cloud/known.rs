@@ -381,12 +381,10 @@ impl Cloud {
             return;
         };
         if upload.copied > 0 {
-            diag::info(
+            diag::info!(
                 "cloud",
-                &format!(
-                    "{key} is up: {} of its {count} parts were in the cloud already",
-                    upload.copied
-                ),
+                "{key} is up: {} of its {count} parts were in the cloud already",
+                upload.copied
             );
         }
         let Some(each) = usize::try_from(part)
@@ -417,7 +415,7 @@ impl Cloud {
         })
         .await;
         if let Ok(Err(error)) = kept {
-            diag::warn("cloud", &format!("what's up wasn't noted: {error}"));
+            diag::warn!("cloud", "what's up wasn't noted: {error}");
         }
         self.known.forget_loaded();
     }

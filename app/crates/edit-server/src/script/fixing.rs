@@ -502,16 +502,16 @@ pub async fn settle(
                 let told = reviews::agent_reply(app, data, id, &why).await;
                 let released = reviews::release(app, &[id.to_owned()]).await;
                 for error in [told, released].into_iter().filter_map(Result::err) {
-                    diag::warn(
+                    diag::warn!(
                         "script",
-                        &format!("review note {id}: saying it's left open failed: {error}"),
+                        "review note {id}: saying it's left open failed: {error}"
                     );
                 }
             }
         }
     }
     if let Err(error) = reviews::poll(app, data).await {
-        diag::warn("script", &format!("review notes: {error}"));
+        diag::warn!("script", "review notes: {error}");
     }
     open
 }

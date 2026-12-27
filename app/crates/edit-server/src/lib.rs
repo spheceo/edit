@@ -76,8 +76,8 @@ pub mod exports;
 pub mod faces;
 pub mod failure;
 pub mod feedback;
-pub mod file_pins;
 mod fields;
+pub mod file_pins;
 pub mod files;
 pub mod folder_access;
 pub mod folders;
@@ -232,6 +232,41 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
 ) -> JoinHandle<T> {
     let work: Box<dyn FnOnce() -> T + Send> = Box::new(work);
     tokio::task::spawn_blocking(work)
+}
+
+/// Blocking callers choose how a worker failure reaches the user. Keep join failures
+/// distinct from errors returned by the work itself. A dropped caller never runs the
+/// work a second time.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    spawn_blocking(work)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Optional background reads can fall back when the worker or the read failed.
+pub(crate) async fn blocking_option<T: Send + 'static>(
+    work: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    spawn_blocking(work).await.ok().flatten()
+}
+
+pub(crate) async fn checked_work<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    spawn_blocking(work)
+        .await
+        .map_err(|error| format!("this crashed ({error}); this is a bug in Edit"))
+}
+
+/// File, engine and browser tools report their own failures to the caller verbatim.
+pub async fn tool_work<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    spawn_blocking(work)
+        .await
+        .map_err(|error| format!("it crashed ({error}); this is a bug in Edit"))?
 }
 
 /// How long a stop waits for requests in flight before it lets go of them (those held open only to wait end at once:
@@ -474,12 +509,10 @@ impl Server {
             update_paused::keep_renders(&self.app);
         }
         if replacing && !paid::settle(PAID_MOST).await {
-            diag::warn(
+            diag::warn!(
                 "update",
-                &format!(
-                    "{} paid requests still unanswered at restart",
-                    paid::count()
-                ),
+                "{} paid requests still unanswered at restart",
+                paid::count()
             );
         }
         agent::shutdown(
@@ -531,19 +564,19 @@ impl Server {
         effects::stop(&self.app);
         // Waits for the frame renderer's thread to let go of the GPU (render.rs): blocking, so off the workers.
         let app = Arc::clone(&self.app);
-        let _ = tokio::task::spawn_blocking(move || app.frames.stop()).await;
+        let _ = crate::spawn_blocking(move || app.frames.stop()).await;
         self.app.media.stop();
         self.app.hearing.stop();
         self.app.platform.stop();
-        let _ = tokio::task::spawn_blocking(trace::flush).await;
+        let _ = crate::spawn_blocking(trace::flush).await;
         let app = Arc::clone(&self.app);
-        let _ = tokio::task::spawn_blocking(move || app.agent.flush()).await;
+        let _ = crate::spawn_blocking(move || app.agent.flush()).await;
         if replacing {
             self.app.jobs.planned_restart();
         }
         if self.app.api_token.is_some() {
             let own = self.owns_process;
-            let _ = tokio::task::spawn_blocking(move || leftovers::end(own, None)).await;
+            let _ = crate::spawn_blocking(move || leftovers::end(own, None)).await;
             config::mark_quit(self.app.store.home(), &self.app.platform.stops_for());
         }
     }
@@ -583,14 +616,14 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     let files = open_files::raise();
     // Someone removed from the team: the copies Edit keeps here go before anything opens them (offboard.rs).
     let home = config.home.clone();
-    let _ = tokio::task::spawn_blocking(move || offboard::clear_if_told(&home)).await;
+    let _ = crate::spawn_blocking(move || offboard::clear_if_told(&home)).await;
     let options = config.clone();
-    let app = tokio::task::spawn_blocking(move || App::open(&options))
+    let app = crate::spawn_blocking(move || App::open(&options))
         .await
         .map_err(std::io::Error::other)??;
     offboard::mark_left(&app);
     if let Some((before, after)) = files.filter(|(before, after)| after > before) {
-        diag::info("server", &format!("open files allowed: {before} → {after}"));
+        diag::info!("server", "open files allowed: {before} → {after}");
     }
     let host = config
         .host
@@ -604,7 +637,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         .note_stopped(log_ship::last_stop(app.store.home()));
     if app.api_token.is_some() {
         if let Some(why) = config::take_last_stop(app.store.home()) {
-            diag::info("edit", &format!("the last run ended: {why}"));
+            diag::info!("edit", "the last run ended: {why}");
             app.platform.note_last_stop(why);
         }
     }
@@ -613,7 +646,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         // this one's); otherwise they're another server's in the same process (a test's).
         let execed = log_ship::last_pid(app.store.home()) == Some(std::process::id());
         let owner = Arc::clone(&app);
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             leftovers::end(
                 execed,
                 owner.api_token.as_deref().map(|token| (addr.port(), token)),
@@ -622,13 +655,11 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         .await;
         config::mark_running(app.store.home(), addr.port(), token);
     }
-    diag::info(
+    diag::info!(
         "edit",
-        &format!(
-            "{} answering on http://{addr} for {}",
-            config::current_build(),
-            app.store.home().display()
-        ),
+        "{} answering on http://{addr} for {}",
+        config::current_build(),
+        app.store.home().display()
     );
     if app.storage.pause().is_none() {
         start_work(Arc::clone(&app), &config);
@@ -662,7 +693,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
 fn start_work(app: Arc<App>, config: &Config) {
     // Read while the page loads, so Home's list is there when it asks.
     let ahead = Arc::clone(&app);
-    drop(tokio::task::spawn_blocking(move || ahead.store.list()));
+    drop(crate::spawn_blocking(move || ahead.store.list()));
     events::attach(&app);
     stalls::start(&app);
     outages::attach(&app);
@@ -779,7 +810,7 @@ pub fn run(config: Config) -> std::io::Result<()> {
             () = quit_signal() => {}
             () = app.platform.stop_asked() => {}
         }
-        diag::info("edit", &format!("stopping: {}", app.platform.stops_for()));
+        diag::info!("edit", "stopping: {}", app.platform.stops_for());
         // A renderer that hangs never lets go of the card, and a restart is what gets Edit out of that (#220).
         if tokio::time::timeout(STOP_MOST, server.stop())
             .await

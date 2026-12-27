@@ -323,7 +323,7 @@ pub(crate) async fn select(app: &Arc<App>, key: &str) -> Result<Value, String> {
         }
         let home = storage.home.clone();
         let app = Arc::clone(app);
-        journal = tokio::task::spawn_blocking(move || {
+        journal = crate::blocking(move || {
             let idle = || {
                 let busy = crate::remote_actions::busy_with(&app);
                 if busy.is_empty() {
@@ -352,8 +352,7 @@ pub(crate) async fn select(app: &Arc<App>, key: &str) -> Result<Value, String> {
             }
             Ok(journal)
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
     }
     *storage.journal.lock() = journal;
     *storage.message.lock() = Some("Restarting Edit to change storage.".into());
@@ -372,7 +371,7 @@ pub(crate) fn start(app: &Arc<App>) {
     }
     let weak = Arc::downgrade(app);
     let waiting = app.storage.pause().is_some();
-    tokio::task::spawn_blocking(move || loop {
+    crate::spawn_blocking(move || loop {
         let Some(app) = weak.upgrade() else { return };
         if update::restarting() {
             return;

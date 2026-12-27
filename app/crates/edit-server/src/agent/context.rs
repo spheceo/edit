@@ -225,7 +225,7 @@ pub async fn message_context(
     };
     let project = Arc::clone(&live.project);
     let reader = Arc::clone(app);
-    let mut context = tokio::task::spawn_blocking(move || {
+    let mut context = crate::spawn_blocking(move || {
         let app = &reader;
         let id = &project.id;
         let home = app.store.home();

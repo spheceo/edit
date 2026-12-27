@@ -96,7 +96,7 @@ impl Line {
 /// Drops every kept connection: what's asked next makes its own.
 pub(crate) async fn renew(app: &Arc<App>) {
     let app = Arc::clone(app);
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         for line in [
             &app.relay.line,
             &app.cloud.line,
@@ -312,13 +312,11 @@ async fn follow(app: Weak<App>, route_of: impl Fn() -> Option<Route>, every: Dur
         let now = route_of();
         let changed = now != route;
         if changed {
-            diag::info(
+            diag::info!(
                 "network",
-                &format!(
-                    "the connection changed from {} to {}: kept connections dropped",
-                    Route::said(route.as_ref()),
-                    Route::said(now.as_ref())
-                ),
+                "the connection changed from {} to {}: kept connections dropped",
+                Route::said(route.as_ref()),
+                Route::said(now.as_ref())
             );
             route = now;
             (unanswered, asked) = (0, None);
@@ -336,8 +334,7 @@ async fn follow(app: Weak<App>, route_of: impl Fn() -> Option<Route>, every: Dur
         if changed && through {
             // What failed over the old route goes again now, not at the end of its wait.
             let jobs = app.jobs.shared();
-            let _ =
-                tokio::task::spawn_blocking(move || jobs.wake_passing("the network changed")).await;
+            let _ = crate::spawn_blocking(move || jobs.wake_passing("the network changed")).await;
         }
         let vpn = route.as_ref().is_some_and(Route::vpn);
         if through || !vpn {

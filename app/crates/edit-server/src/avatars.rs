@@ -125,7 +125,7 @@ async fn fetch_to(url: &str, out: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let out = out.to_path_buf();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+    crate::blocking(move || -> std::io::Result<()> {
         if let Some(dir) = out.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -133,8 +133,7 @@ async fn fetch_to(url: &str, out: &Path) -> Result<bool, String> {
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, &out)
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
     .map_err(|error| error.to_string())?;
     Ok(true)
 }
@@ -147,10 +146,7 @@ fn none() -> Response {
 async fn photo(app: &App, url: &str) -> Option<Vec<u8>> {
     let out = file_of(&app.store.cache_dir(), url);
     let reading = out.clone();
-    let kept = tokio::task::spawn_blocking(move || std::fs::read(&reading).ok())
-        .await
-        .ok()
-        .flatten();
+    let kept = crate::blocking_option(move || std::fs::read(&reading).ok()).await;
     if kept.is_some() {
         return kept;
     }
@@ -164,7 +160,7 @@ async fn photo(app: &App, url: &str) -> Option<Vec<u8>> {
     let came = *cell
         .get_or_init(|| async {
             fetch_to(url, &out).await.unwrap_or_else(|error| {
-                diag::warn("avatars", &format!("a photo: {error}"));
+                diag::warn!("avatars", "a photo: {error}");
                 false
             })
         })
@@ -186,10 +182,7 @@ async fn photo(app: &App, url: &str) -> Option<Vec<u8>> {
     if !came {
         return None;
     }
-    tokio::task::spawn_blocking(move || std::fs::read(&out).ok())
-        .await
-        .ok()
-        .flatten()
+    crate::blocking_option(move || std::fs::read(&out).ok()).await
 }
 
 async fn avatar(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Response {

@@ -219,7 +219,7 @@ fn apply(
         c.id, c.version, c.old.name
     );
     if dry {
-        crate::diag::info("export", &format!("would delete {line}"));
+        crate::diag::info!("export", "would delete {line}");
         return true;
     }
     record.rest.insert(
@@ -245,7 +245,7 @@ fn apply(
         }
         return false;
     }
-    crate::diag::info("export", &format!("deleted {line}"));
+    crate::diag::info!("export", "deleted {line}");
     true
 }
 
@@ -314,7 +314,7 @@ async fn sweep(app: Arc<App>, dry: bool, all: bool) -> u64 {
     if crate::drives::drive_of(&home).is_some() || !crate::drives::answering(&home) {
         return 0;
     }
-    let Ok((list, short)) = tokio::task::spawn_blocking(move || {
+    let Ok((list, short)) = crate::spawn_blocking(move || {
         let short = if all {
             u64::MAX
         } else {
@@ -341,7 +341,7 @@ async fn sweep(app: Arc<App>, dry: bool, all: bool) -> u64 {
             continue;
         };
         let app = app.clone();
-        if let Ok(true) = tokio::task::spawn_blocking(move || {
+        if let Ok(true) = crate::spawn_blocking(move || {
             let home = app.store.home();
             if !all && !candidate.weekly && crate::cache_cleanup::export_shortage(home) == 0 {
                 return false;

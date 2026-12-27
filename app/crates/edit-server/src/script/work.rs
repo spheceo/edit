@@ -348,11 +348,7 @@ pub(super) async fn complete_now(
             .filter(|word| super::tidy::part_at(parts, super::tidy::num(word, "startMs")) == index)
             .collect::<Vec<_>>();
         let local = json!({"words":saved,"corrections":script.get("corrections")});
-        words.extend(
-            tokio::task::spawn_blocking(move || fill_missing(&local, recovered))
-                .await
-                .map_err(|e| e.to_string())?,
-        );
+        words.extend(crate::blocking(move || fill_missing(&local, recovered)).await?);
     }
     if words.is_empty() {
         return Err("No words were heard.".into());

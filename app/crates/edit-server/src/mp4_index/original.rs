@@ -203,7 +203,7 @@ async fn read(path: &Path) -> Result<Option<Vec<f64>>, ()> {
                 break;
             }
             let data = reader.at(at, size).await?;
-            return tokio::task::spawn_blocking(move || {
+            return crate::spawn_blocking(move || {
                 let index = super::from_moov(&data).ok()?;
                 let mut points = super::keyframes(&index);
                 points.retain(|t| t.is_finite() && *t >= 0.);

@@ -183,7 +183,7 @@ pub(crate) fn after_import(app: &Arc<App>, id: &str, added: &[String], origin: &
         for source in &sources {
             if names.is_empty() {
                 if let Err(error) = first::free_only(&app, source).await {
-                    diag::warn("media", &format!("Could not keep the first words: {error}"));
+                    diag::warn!("media", "Could not keep the first words: {error}");
                 }
             } else {
                 transcribe(&app, source, true, &names, false, false);
@@ -211,7 +211,7 @@ pub(crate) fn after_import(app: &Arc<App>, id: &str, added: &[String], origin: &
             background: true,
         };
         if let Err(error) = crate::watch::watch_footage(&app, &id, options).await {
-            diag::warn("watch", &format!("Background watch of {id}: {error}"));
+            diag::warn!("watch", "Background watch of {id}: {error}");
         }
     });
 }
@@ -317,24 +317,20 @@ fn start(
         let target = app.media.paths(&source).transcript;
         let began = std::time::Instant::now();
         let heard = first::run(&app, &source, &target, &keyterms, again, whole).await;
-        diag::info(
+        diag::info!(
             "media",
-            &format!(
-                "media: transcription {} ({} ms)",
-                diag::scrub(&source),
-                began.elapsed().as_millis()
-            ),
+            "media: transcription {} ({} ms)",
+            diag::scrub(&source),
+            began.elapsed().as_millis()
         );
         match heard {
             Ok(()) => {
                 complete(&app, &source, &target);
             }
             Err(error) if again && is_file(&target) => {
-                diag::warn(
+                diag::warn!(
                     "media",
-                    &format!(
-                        "{source}: hearing it again with the case's names: {error}; the transcript it had stands"
-                    ),
+                    "{source}: hearing it again with the case's names: {error}; the transcript it had stands"
                 );
                 complete(&app, &source, &target);
             }
@@ -350,13 +346,11 @@ fn start(
                     let failed = failure::Failure::new(words.clone());
                     let at = failure::next_try(failure::Kind::Quota, 0, now, Some(&failed), false)
                         .unwrap_or(now + 30 * 60_000);
-                    diag::warn(
+                    diag::warn!(
                         "media",
-                        &format!(
-                            "{}: transcription waits until {}: {words}",
-                            diag::scrub(&source),
-                            crate::events::clock(at)
-                        ),
+                        "{}: transcription waits until {}: {words}",
+                        diag::scrub(&source),
+                        crate::events::clock(at)
                     );
                     app.media.set(&source, |status| {
                         status.transcript = Stage::Waiting;

@@ -228,7 +228,7 @@ fn channel_for(home: &Path, build: &str) -> String {
 fn keep_channel(home: &Path) {
     if nightly().is_some() && !home.join("update.json").exists() {
         if let Err(error) = write_channel(home, "nightly") {
-            diag::warn("update", &format!("keeping the channel: {error}"));
+            diag::warn!("update", "keeping the channel: {error}");
         }
     }
 }
@@ -701,7 +701,7 @@ pub(crate) async fn refreshed(app: &App) -> Result<Value, String> {
             Err(error) => {
                 if state.check_error.is_none() {
                     let reason = error.split_whitespace().collect::<Vec<_>>().join(" ");
-                    diag::warn("update", &format!("{channel} check failed: {reason}"));
+                    diag::warn!("update", "{channel} check failed: {reason}");
                 }
                 state.check_error = Some(error);
             }
@@ -824,7 +824,7 @@ pub async fn install(app: &Arc<App>, can_restart: Option<CanRestart>) -> Result<
         match done {
             Ok(exe) => {
                 app.updater.state.lock().phase = "restarting";
-                diag::info("update", &format!("updated to {}; restarting", release.tag));
+                diag::info!("update", "updated to {}; restarting", release.tag);
                 // Let the request that started this (and a status poll) answer first.
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let mut said = false;
@@ -836,14 +836,12 @@ pub async fn install(app: &Arc<App>, can_restart: Option<CanRestart>) -> Result<
                     let Some(held) = held else { break };
                     if !said && !held.is_empty() {
                         said = true;
-                        diag::info(
+                        diag::info!(
                             "update",
-                            &format!(
-                                "{} is installed; Edit starts again on it once {} {} done",
-                                release.tag,
-                                held.join(" and "),
-                                if held.len() == 1 { "is" } else { "are" }
-                            ),
+                            "{} is installed; Edit starts again on it once {} {} done",
+                            release.tag,
+                            held.join(" and "),
+                            if held.len() == 1 { "is" } else { "are" }
                         );
                     }
                     tokio::time::sleep(restart_look()).await;
@@ -851,10 +849,7 @@ pub async fn install(app: &Arc<App>, can_restart: Option<CanRestart>) -> Result<
                 restart_into(&app, exe, &format!("it updated to {}", release.tag));
             }
             Err(said) => {
-                diag::error(
-                    "update",
-                    &format!("update to {} failed: {said}", release.tag),
-                );
+                diag::error!("update", "update to {} failed: {said}", release.tag);
                 let mut state = app.updater.state.lock();
                 state.phase = "idle";
                 state.progress = 0.0;
@@ -899,9 +894,7 @@ async fn install_release(
     download(progress, &release.url, &archive, release.size).await?;
     let digest = {
         let archive = archive.clone();
-        tokio::task::spawn_blocking(move || sha256_of(&archive))
-            .await
-            .map_err(|error| error.to_string())??
+        crate::blocking(move || sha256_of(&archive)).await??
     };
     if !digest.eq_ignore_ascii_case(&release.sha256) {
         return Err(format!(
@@ -911,18 +904,17 @@ async fn install_release(
     }
     let staged = staged.to_path_buf();
     if let Some(bundle) = bundle {
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             let installed = install_app(&archive, &bundle);
             let _ = std::fs::remove_dir_all(&staged);
             installed
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .await??;
         progress(1.0);
         // The same path inside the new app: the window opens it again, a headless server becomes it.
         return Ok(exe);
     }
-    let swapped = tokio::task::spawn_blocking(move || {
+    let swapped = crate::blocking(move || {
         let unpacked = staged.join("unpacked");
         std::fs::create_dir_all(&unpacked).map_err(|error| error.to_string())?;
         let out = crate::process::run(
@@ -956,8 +948,7 @@ async fn install_release(
         let _ = std::fs::remove_dir_all(&staged);
         Ok(exe)
     })
-    .await
-    .map_err(|error| error.to_string())??;
+    .await??;
     progress(1.0);
     Ok(swapped)
 }
@@ -1168,23 +1159,18 @@ pub fn swap_all(unpacked: &Path, running: &Path) -> Result<PathBuf, String> {
         let into = dir.join("rife");
         let _ = std::fs::remove_dir_all(&into);
         if let Err(error) = std::fs::rename(&rife, &into) {
-            diag::warn(
-                "update",
-                &format!("couldn't put RIFE in {}: {error}", into.display()),
-            );
+            diag::warn!("update", "couldn't put RIFE in {}: {error}", into.display());
         }
     }
     let previous = PathBuf::from(format!("{}.prev", running.display()));
     let _ = std::fs::remove_file(&previous);
     if std::fs::hard_link(running, &previous).is_err() {
         if let Err(error) = std::fs::copy(running, &previous) {
-            diag::warn(
+            diag::warn!(
                 "update",
-                &format!(
-                    "couldn't keep {} as {}: {error}",
-                    running.display(),
-                    previous.display()
-                ),
+                "couldn't keep {} as {}: {error}",
+                running.display(),
+                previous.display()
             );
         }
     }
@@ -1345,7 +1331,7 @@ pub fn start_over(app: &Arc<App>) {
                 app.platform
                     .ask_stop("the sign-in ended, so Edit started over");
             }
-            Err(error) => diag::error("accounts", &format!("could not start over: {error}")),
+            Err(error) => diag::error!("accounts", "could not start over: {error}"),
         }
     });
 }
@@ -1358,7 +1344,7 @@ pub fn restart_soon(app: &Arc<App>, after: Duration, why: &'static str) {
         let Some(app) = weak.upgrade() else { return };
         match restart_program() {
             Ok(exe) => restart_into(&app, exe, why),
-            Err(error) => diag::error("update", &format!("could not restart: {error}")),
+            Err(error) => diag::error!("update", "could not restart: {error}"),
         }
     });
 }
@@ -1386,18 +1372,17 @@ pub fn exec_if_asked() {
         let error = std::process::Command::new(&exe)
             .args(std::env::args_os().skip(1))
             .exec();
-        diag::error(
+        diag::error!(
             "update",
-            &format!("could not restart into {}: {error}", exe.display()),
+            "could not restart into {}: {error}",
+            exe.display()
         );
     }
     #[cfg(not(unix))]
-    diag::error(
+    diag::error!(
         "update",
-        &format!(
-            "could not restart into {}: not on this system",
-            exe.display()
-        ),
+        "could not restart into {}: not on this system",
+        exe.display()
     );
 }
 

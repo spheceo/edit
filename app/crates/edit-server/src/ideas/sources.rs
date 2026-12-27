@@ -159,12 +159,10 @@ pub async fn picture(app: &Arc<App>, url: &str, path: &Path) -> bool {
         Ok(bytes) if !bytes.is_empty() => std::fs::write(path, bytes).is_ok(),
         Ok(_) => false,
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "ideas",
-                &format!(
-                    "a picture for Claude ({}): {error}",
-                    url.split('?').next().unwrap_or("")
-                ),
+                "a picture for Claude ({}): {error}",
+                url.split('?').next().unwrap_or("")
             );
             false
         }

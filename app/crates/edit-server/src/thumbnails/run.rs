@@ -1673,7 +1673,7 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
     // only once it's up.
     let key = cloud::key_of(&working.id, &made.bytes, extension);
     if let Err(error) = assets::keep(&app.store.cache_dir(), &key, &made.bytes) {
-        diag::warn("thumbnails", &format!("keeping {key} here: {error}"));
+        diag::warn!("thumbnails", "keeping {key} here: {error}");
     }
     cloud::put(
         app,
@@ -1885,9 +1885,7 @@ async fn cut_out(app: &Arc<App>, working: &Working, args: &Value) -> Result<Stri
     let output = working.folder.join(format!("cutout-{}.png", now()));
     let lifted = {
         let (app, input, output) = (Arc::clone(app), input.clone(), output.clone());
-        tokio::task::spawn_blocking(move || subject_cutout(&app, &input, &output, point))
-            .await
-            .map_err(|error| error.to_string())??
+        crate::blocking(move || subject_cutout(&app, &input, &output, point)).await??
     };
     let bytes = std::fs::read(&output).map_err(|error| error.to_string())?;
     let key = cloud::put(app, &working.id, bytes, "image/png", "png").await?;
@@ -1982,9 +1980,10 @@ async fn comments_brief(app: &Arc<App>, working: &Working, thumb: &Thumbnail) ->
                 "With their pins, numbered (Read it): {}",
                 pins.display()
             )),
-            Err(error) => diag::warn(
+            Err(error) => diag::warn!(
                 "thumbnails",
-                &format!("{}: its comments' pins for the prompt: {error}", thumb.id),
+                "{}: its comments' pins for the prompt: {error}",
+                thumb.id
             ),
         }
     }
@@ -2017,12 +2016,11 @@ async fn prompt(
         let path = match file_of(app, working, image).await {
             Ok(path) => Some(path),
             Err(error) => {
-                diag::warn(
+                diag::warn!(
                     "thumbnails",
-                    &format!(
-                        "{}: image {}'s file for the prompt: {error}",
-                        thumb.id, image.id
-                    ),
+                    "{}: image {}'s file for the prompt: {error}",
+                    thumb.id,
+                    image.id
                 );
                 None
             }
@@ -2070,13 +2068,11 @@ async fn prompt(
                 tokio::fs::copy(path, &copy).await.ok().map(|_| copy)
             }
             Err(error) => {
-                diag::warn(
+                diag::warn!(
                     "thumbnails",
-                    &format!(
-                        "{}: its current drawing for the prompt: {}",
-                        thumb.id,
-                        error.message()
-                    ),
+                    "{}: its current drawing for the prompt: {}",
+                    thumb.id,
+                    error.message()
                 );
                 None
             }
@@ -2355,9 +2351,9 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
     else {
         return Ok(false);
     };
-    diag::info(
+    diag::info!(
         "thumbnails",
-        &format!("{id}: carrying on the turn the restart cut short"),
+        "{id}: carrying on the turn the restart cut short"
     );
     tokio::spawn(work(
         Arc::clone(app),

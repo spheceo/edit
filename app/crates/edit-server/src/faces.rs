@@ -204,16 +204,15 @@ pub async fn faces_in(
     let mut seen = HashMap::new();
     for (path, (size, indexes)) in wanted {
         let source = PathBuf::from(&path);
-        let found = tokio::task::spawn_blocking(move || {
-            edit_engine::faces::detect(&source, size, &indexes)
-        })
-        .await;
+        let found =
+            crate::spawn_blocking(move || edit_engine::faces::detect(&source, size, &indexes))
+                .await;
         match found {
             Ok(Ok(found)) => {
                 seen.insert(path, found);
             }
-            Ok(Err(error)) => diag::warn("captions", &format!("faces in {path}: {error}")),
-            Err(error) => diag::warn("captions", &format!("faces in {path}: {error}")),
+            Ok(Err(error)) => diag::warn!("captions", "faces in {path}: {error}"),
+            Err(error) => diag::warn!("captions", "faces in {path}: {error}"),
         }
     }
     seen

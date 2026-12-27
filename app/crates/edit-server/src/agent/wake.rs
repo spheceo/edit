@@ -217,9 +217,10 @@ fn watch(app: &Arc<App>, project: &str) {
             if !done(&app, &project, &wake) {
                 continue;
             }
-            diag::info(
+            diag::info!(
                 "agent",
-                &format!("{project}: going on, as this is over: {}", wake.was),
+                "{project}: going on, as this is over: {}",
+                wake.was
             );
             let ended = crate::mcp::tools::work::ended_lines(&app, &project, &kinds);
             let text = format!(
@@ -232,7 +233,7 @@ fn watch(app: &Arc<App>, project: &str) {
                 ..Turn::default()
             };
             if let Err(error) = send_turn(&app, &project, turn).await {
-                diag::warn("agent", &format!("going on in {project}: {error}"));
+                diag::warn!("agent", "going on in {project}: {error}");
                 super::settle_later(&app, &project);
             }
             return;

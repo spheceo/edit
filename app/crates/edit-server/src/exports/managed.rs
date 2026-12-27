@@ -146,7 +146,7 @@ impl super::Exports {
             .filter_map(|(one, _)| match self.delete_managed(home, id, &one.path) {
                 Ok(freed) => freed,
                 Err(error) => {
-                    crate::diag::warn("export", &format!("{id}: a check stays: {error}"));
+                    crate::diag::warn!("export", "{id}: a check stays: {error}");
                     None
                 }
             })

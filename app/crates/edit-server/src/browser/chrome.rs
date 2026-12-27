@@ -140,10 +140,7 @@ pub fn prepare_shell(browsers: &Arc<Browsers>) {
     let browsers = Arc::clone(browsers);
     handle.spawn(async move {
         if let Err(error) = fetch_newest_shell(&browsers, &root).await {
-            crate::diag::warn(
-                "chrome",
-                &format!("fetching Chrome's headless shell: {error}"),
-            );
+            crate::diag::warn!("chrome", "fetching Chrome's headless shell: {error}");
         }
     });
 }
@@ -188,10 +185,7 @@ async fn fetch_newest_shell(browsers: &Browsers, root: &Path) -> Result<(), Stri
     let dir = root.join(&version);
     if !shell_binary(&dir).exists() {
         unpack_shell(&client, &url, root, &dir).await?;
-        crate::diag::info(
-            "chrome",
-            &format!("Chrome's headless shell {version} is the Chrome effects, thumbnails and pages are drawn in"),
-        );
+        crate::diag::info!("chrome", "Chrome's headless shell {version} is the Chrome effects, thumbnails and pages are drawn in");
     }
     *browsers.shell.lock() = Some(shell_binary(&dir));
     let _ = std::fs::write(root.join("checked"), &version);
@@ -505,9 +499,9 @@ fn sweep_orphans(browsers: &Browsers, profile: &str) {
         {
             let _ = std::fs::remove_dir_all(dir);
         }
-        crate::diag::info(
+        crate::diag::info!(
             "chrome",
-            &format!("closed a Chrome an earlier Edit left running (pid {pid}, {profile})"),
+            "closed a Chrome an earlier Edit left running (pid {pid}, {profile})"
         );
     }
     let now = list("command=");

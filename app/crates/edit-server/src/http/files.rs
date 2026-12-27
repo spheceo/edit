@@ -340,7 +340,7 @@ fn stream(path: PathBuf, start: u64, length: u64, opened: Option<std::fs::File>)
             return None;
         }
         let wanted = state.left.min(PIECE);
-        let read = tokio::task::spawn_blocking(move || {
+        let read = crate::spawn_blocking(move || {
             let read = (|| {
                 let file = match state.file.as_mut() {
                     Some(file) => file,

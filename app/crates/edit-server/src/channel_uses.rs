@@ -500,9 +500,8 @@ async fn bring_effect(
     if !here.exists() {
         let source = crate::effects::folder(&app.store, &edit.id, effect)?;
         let target = here.clone();
-        tokio::task::spawn_blocking(move || copy_dir(&source, &target))
-            .await
-            .map_err(|error| error.to_string())?
+        crate::blocking(move || copy_dir(&source, &target))
+            .await?
             .map_err(|error| error.to_string())?;
     }
     let (media, duration) = crate::effects::look::add(app, project, effect).await?;

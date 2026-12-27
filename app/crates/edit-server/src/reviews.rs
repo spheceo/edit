@@ -793,7 +793,7 @@ fn start_share(
         let done = run_share(&app, &project).await;
         if let Err(error) = &done {
             if error != CANCELLED && error != EXPORT_CANCELLED {
-                crate::diag::warn("review", &format!("sharing {project}: {error}"));
+                crate::diag::warn!("review", "sharing {project}: {error}");
             }
         }
         done
@@ -1260,9 +1260,9 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                     if drawing {
                         wake_when_drawn(app, project);
                     }
-                    crate::diag::warn(
+                    crate::diag::warn!(
                         "review",
-                        &format!("{project}: sharing waits: {message}; it goes on by itself"),
+                        "{project}: sharing waits: {message}; it goes on by itself"
                     );
                 } else {
                     app.jobs.settle(
@@ -1561,12 +1561,11 @@ async fn export_step(
                         && record.finished_ms >= began
                 });
             if let Some((made, _)) = made {
-                crate::diag::info(
+                crate::diag::info!(
                     "review",
-                    &format!(
-                        "{}: its share's export finished before the restart ({}); sharing it",
-                        edit.name, made.name
-                    ),
+                    "{}: its share's export finished before the restart ({}); sharing it",
+                    edit.name,
+                    made.name
                 );
                 return Ok(made.path);
             }
@@ -1629,7 +1628,7 @@ async fn export_step(
     };
     let language = Some(own.clone()).filter(|own| own != ORIGINAL);
     let (looking, edit_now, options_now) = (Arc::clone(app), edit.clone(), options.clone());
-    let made = tokio::task::spawn_blocking(move || {
+    let made = crate::blocking(move || {
         exports::already_made(
             &looking,
             &edit_now,
@@ -1638,15 +1637,13 @@ async fn export_step(
             mark.as_ref(),
         )
     })
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     if let Some(made) = made {
-        crate::diag::info(
+        crate::diag::info!(
             "review",
-            &format!(
-                "{}: {} is this very edit exported the same way: sharing it",
-                edit.name, made.name
-            ),
+            "{}: {} is this very edit exported the same way: sharing it",
+            edit.name,
+            made.name
         );
         return Ok(made.path);
     }
@@ -1696,13 +1693,12 @@ async fn export_once(
     app.reviews.halted(project)?;
     if copies(&edit) != before {
         let path = snapshot_path(app, project);
-        edit = tokio::task::spawn_blocking(move || {
+        edit = crate::blocking(move || {
             let text = serde_json::to_vec(&edit).map_err(|error| error.to_string())?;
             write_atomic(&path, &text).map_err(|error| error.to_string())?;
             Ok::<_, String>(edit)
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .await??;
         step(app, project, "exporting", Map::new());
     }
     let began = Instant::now();
@@ -1745,7 +1741,7 @@ async fn export_once(
         };
         let extra = extra.clone();
         let (starting, edit_now, options_now) = (Arc::clone(app), edit.clone(), options.clone());
-        let started = tokio::task::spawn_blocking(move || {
+        let started = crate::blocking(move || {
             exports::start(
                 &starting,
                 edit_now,
@@ -1755,8 +1751,7 @@ async fn export_once(
                 mark,
             )
         })
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
         if let Err(error) = started {
             ended(None);
             if app.exports.running_for(project).is_some() {
@@ -1788,9 +1783,9 @@ async fn export_once(
                         "the export stopped without saying how, twice; share again".to_owned()
                     );
                 }
-                crate::diag::warn(
+                crate::diag::warn!(
                     "review",
-                    &format!("{project}: the export ended without saying how; exporting again"),
+                    "{project}: the export ended without saying how; exporting again"
                 );
             }
         }
@@ -2003,14 +1998,12 @@ async fn settle_copy(
     }
     let parts = sent.parts();
     match app.cloud.settle(sent, copy).await {
-        Ok(up) => crate::diag::info(
+        Ok(up) => crate::diag::info!(
             "review",
-            &format!(
-                "{key}: {:.0} MB of it went up while it was made ({parts} parts)",
-                up as f64 / 1e6
-            ),
+            "{key}: {:.0} MB of it went up while it was made ({parts} parts)",
+            up as f64 / 1e6
         ),
-        Err(error) => crate::diag::warn("review", &format!("{key}: sending it whole: {error}")),
+        Err(error) => crate::diag::warn!("review", "{key}: sending it whole: {error}"),
     }
 }
 
@@ -2227,7 +2220,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 extra.insert("timelineKey".to_owned(), json!(key));
             }
             // The page draws the footage's cuts without it.
-            Err(error) => crate::diag::warn("review", &format!("the timeline: {error}")),
+            Err(error) => crate::diag::warn!("review", "the timeline: {error}"),
         }
     }
     app.reviews.halted(project)?;
@@ -2385,12 +2378,10 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             format!("The review was updated, but Edit couldn't save its link here. {error}")
         })?;
         app.reviews.halted(project)?;
-        crate::diag::info(
+        crate::diag::info!(
             "review",
-            &format!(
-                "{}: v{n} replaced in place with {} at {url} (no notes on it: same number, a new video)",
-                live.project.name, chosen.name
-            ),
+            "{}: v{n} replaced in place with {} at {url} (no notes on it: same number, a new video)",
+            live.project.name, chosen.name
         );
         return Ok(published(app, &hand, n, &url, false, true));
     }
@@ -2402,12 +2393,11 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     app.reviews.say(project, "publishing");
     let (review_id, url, version) = match before {
         Some(before) => {
-            crate::diag::info(
+            crate::diag::info!(
                 "review",
-                &format!(
-                    "{}: v{} was published before the restart; not again",
-                    live.project.name, before.2
-                ),
+                "{}: v{} was published before the restart; not again",
+                live.project.name,
+                before.2
             );
             before
         }
@@ -2635,10 +2625,7 @@ fn published(
             let sent = app.reviews.fulls.lock().remove(&file.key);
             if let Some(sent) = sent {
                 if let Err(error) = app.cloud.settle(sent, Path::new(&file.path)).await {
-                    crate::diag::warn(
-                        "review",
-                        &format!("{}: sending it whole: {error}", file.key),
-                    );
+                    crate::diag::warn!("review", "{}: sending it whole: {error}", file.key);
                 }
             }
             full_behind(&app, &project, &file, Some(version), &source).await;
@@ -2770,9 +2757,8 @@ async fn good_copy(
         let folder = exports::chunk_folder(&app.store.cache_dir(), project);
         let (looking, id) = (Arc::clone(app), project.to_owned());
         let (from, to) = (exported.to_path_buf(), copy.to_path_buf());
-        let ready = tokio::task::spawn_blocking(move || {
-            exports::ahead::copy_into(&looking, &id, &from, &to)
-        });
+        let ready =
+            crate::spawn_blocking(move || exports::ahead::copy_into(&looking, &id, &from, &to));
         let ready = match language {
             None => ready.await.ok().flatten(),
             Some(_) => None,
@@ -2787,7 +2773,7 @@ async fn good_copy(
             copy::pieces(&folder, exported, copy, stop, progress.as_ref())
                 .await
                 .unwrap_or_else(|error| {
-                    crate::diag::warn("review", &format!("making a whole review copy: {error}"));
+                    crate::diag::warn!("review", "making a whole review copy: {error}");
                     false
                 })
         } else {
@@ -2810,11 +2796,9 @@ async fn good_copy(
     )
     .await?
     {
-        crate::diag::warn(
+        crate::diag::warn!(
             "review",
-            &format!(
-                "{project}: the review copy doesn't match its export ({why}); making it whole"
-            ),
+            "{project}: the review copy doesn't match its export ({why}); making it whole"
         );
         let _ = std::fs::remove_file(copy);
         copy::whole(exported, copy, stop, false, progress.as_ref()).await?;
@@ -2954,7 +2938,7 @@ async fn run_tool_reporting(
     progress: Option<copy::Progress>,
 ) -> Result<Vec<u8>, String> {
     let stop = Arc::clone(stop);
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         let (program, rest) = argv.split_first().ok_or("nothing to run")?;
         let mut child = std::process::Command::new(program)
             .args(rest)
@@ -3022,8 +3006,7 @@ async fn run_tool_reporting(
             Err(ffmpeg_said(&said, &format!("{program} failed ({status})")))
         }
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 /// What FFmpeg said went wrong: the first line of its stderr, without its "[aac @ 0x…]" tags.
@@ -3057,7 +3040,7 @@ fn number_of(value: Option<&Value>) -> Option<f64> {
 
 async fn probe_json(path: &Path) -> Option<Value> {
     let owned = path.to_path_buf();
-    let info = tokio::task::spawn_blocking(move || {
+    let info = crate::spawn_blocking(move || {
         edit_engine::probe::info_within(&owned, Duration::from_secs(60))
     })
     .await
@@ -3360,7 +3343,7 @@ async fn describe(
     out.insert("sections".into(), Value::Array(sections));
     if out.get("review").and_then(|v| v.get("audio")).is_some() {
         let (reader, edit) = (Arc::clone(app), project.clone());
-        let words = tokio::task::spawn_blocking(move || {
+        let words = crate::spawn_blocking(move || {
             let heard = crate::word_cuts::cached_transcripts(&reader, &edit, false);
             transcript(&edit, &heard)
         })
@@ -3424,10 +3407,10 @@ async fn describe(
                 Ok(()) => {
                     out.insert("waveformKey".to_owned(), json!(key));
                 }
-                Err(error) => crate::diag::warn("review", &format!("the waveform: {error}")),
+                Err(error) => crate::diag::warn!("review", "the waveform: {error}"),
             }
         }
-        Err(error) => crate::diag::warn("review", &format!("the waveform: {error}")),
+        Err(error) => crate::diag::warn!("review", "the waveform: {error}"),
     }
     Ok(out)
 }
@@ -3663,11 +3646,9 @@ pub async fn full_behind(
                     version,
                     tell(json!({ "fullKey": key, "fullUpload": null })).await,
                 ) {
-                    crate::diag::warn(
+                    crate::diag::warn!(
                         "review",
-                        &format!(
-                            "{name}: the full-quality file is up, but v{version} couldn't be told: {error}; trying again"
-                        ),
+                        "{name}: the full-quality file is up, but v{version} couldn't be told: {error}; trying again"
                     );
                     app.jobs.patch(&job, one("up", json!(true)));
                     app.jobs.put_off(
@@ -3690,18 +3671,13 @@ pub async fn full_behind(
                             app.exports
                                 .repoint(app.store.home(), project, record, key.clone())
                         {
-                            crate::diag::warn(
-                                "review",
-                                &format!("keeping the full-quality copy: {error}"),
-                            );
+                            crate::diag::warn!("review", "keeping the full-quality copy: {error}");
                         }
                     }
                 }
-                crate::diag::info(
+                crate::diag::info!(
                     "review",
-                    &format!(
-                        "{name}: the full-quality file is up for the review's Download button"
-                    ),
+                    "{name}: the full-quality file is up for the review's Download button"
                 );
                 app.feed.publish_about(
                     "full",
@@ -3717,22 +3693,18 @@ pub async fn full_behind(
                 return;
             }
             Err(why) if why == "nowhere" => {
-                crate::diag::warn(
+                crate::diag::warn!(
                     "review",
-                    &format!(
-                        "{name}: the full-quality file isn't on this computer or in the cloud any more, so the review has no Download; export and share again for one"
-                    ),
+                    "{name}: the full-quality file isn't on this computer or in the cloud any more, so the review has no Download; export and share again for one"
                 );
                 let _ = tell(json!({ "fullUpload": { "folder": key.rsplit_once('/').map(|(folder, _)| folder), "sent": 0, "total": total, "at": now_ms(), "failed": "The export isn't on this computer any more. Share again for a download." } })).await;
                 app.jobs.end(&job);
                 return;
             }
             Err(why) if attempt >= tries => {
-                crate::diag::warn(
+                crate::diag::warn!(
                     "review",
-                    &format!(
-                        "{name}: the full-quality file didn't go up after {attempt} tries: {why}"
-                    ),
+                    "{name}: the full-quality file didn't go up after {attempt} tries: {why}"
                 );
                 app.feed.publish_about(
                     "full",
@@ -3750,9 +3722,9 @@ pub async fn full_behind(
                 return;
             }
             Err(why) => {
-                crate::diag::warn(
+                crate::diag::warn!(
                     "review",
-                    &format!("{name}: the full-quality file (try {attempt}): {why}; trying again"),
+                    "{name}: the full-quality file (try {attempt}): {why}; trying again"
                 );
                 tokio::time::sleep(Duration::from_millis(wait_ms * u64::from(attempt.min(5))))
                     .await;
@@ -3819,12 +3791,10 @@ async fn language_full(
             told.map(|_| ()).map_err(|error| error.message())
         }
         Err(()) => {
-            crate::diag::warn(
+            crate::diag::warn!(
                 "review",
-                &format!(
-                    "{source}: v{version} has no {} beside {key} any more, so its full-quality file isn't named",
-                    language_name(code)
-                ),
+                "{source}: v{version} has no {} beside {key} any more, so its full-quality file isn't named",
+                language_name(code)
             );
             Ok(())
         }
@@ -3853,10 +3823,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
             let (app, project) = (Arc::clone(&app), job.project.clone());
             tokio::spawn(async move {
                 if let Err(error) = run_share(&app, &project).await {
-                    crate::diag::warn(
-                        "review",
-                        &format!("sharing {project} after the restart: {error}"),
-                    );
+                    crate::diag::warn!("review", "sharing {project} after the restart: {error}");
                 }
             });
             Ok(())
@@ -4067,20 +4034,15 @@ pub fn clear_others(app: &App, project: &str, kept: i64) -> Vec<String> {
         match app.exports.delete_managed(app.store.home(), project, path) {
             Ok(Some(_)) => deleted.push(path.to_owned()),
             Ok(None) => {}
-            Err(error) => crate::diag::info(
-                "review",
-                &format!("v{}'s export {path}: {error}", n_of(one)),
-            ),
+            Err(error) => crate::diag::info!("review", "v{}'s export {path}: {error}", n_of(one)),
         }
     }
     let _ = std::fs::remove_dir_all(app.store.home().join("cache").join("reviews").join(project));
     if !deleted.is_empty() {
-        crate::diag::info(
+        crate::diag::info!(
             "review",
-            &format!(
-                "{project}: v{kept} approved; deleted {} older export(s)",
-                deleted.len()
-            ),
+            "{project}: v{kept} approved; deleted {} older export(s)",
+            deleted.len()
         );
     }
     deleted
@@ -4172,22 +4134,17 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
                 continue;
             }
             forget(app, project);
-            crate::diag::info(
+            crate::diag::info!(
                 "review",
-                &format!(
-                    "{project}: its review link was deleted elsewhere ({}); forgotten here",
-                    text_of(was, "url").unwrap_or_default()
-                ),
+                "{project}: its review link was deleted elsewhere ({}); forgotten here",
+                text_of(was, "url").unwrap_or_default()
             );
             let app = Arc::clone(app);
             let project = project.clone();
             tokio::spawn(async move {
                 let prefix = format!("edit/reviews/{project}/");
                 if let Err(error) = rescue_exports(&app, &project, &prefix, None).await {
-                    crate::diag::warn(
-                        "review",
-                        &format!("{project}: rescuing review exports: {error}"),
-                    );
+                    crate::diag::warn!("review", "{project}: rescuing review exports: {error}");
                 }
             });
         }
@@ -4219,9 +4176,9 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
     }
     // Fixes a version carries that the review didn't take when it went up: tried again.
     if let Err(error) = crate::feedback::resolve_carried(app, None).await {
-        crate::diag::warn(
+        crate::diag::warn!(
             "review",
-            &format!("marking the notes a shared version carries as fixed: {error}"),
+            "marking the notes a shared version carries as fixed: {error}"
         );
     }
     Ok(())
@@ -4260,10 +4217,7 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
                 if round.is_some_and(|probe| probe.quiet(&error.message())) {
                     break;
                 }
-                crate::diag::warn(
-                    "review",
-                    &format!("checking {project}'s review: {}", error.message()),
-                );
+                crate::diag::warn!("review", "checking {project}'s review: {}", error.message());
                 continue;
             }
         };
@@ -4384,7 +4338,7 @@ pub fn start(app: &Arc<App>) {
             app.reviews.last_poll.store(now_ms(), Ordering::Release);
             if let Err(error) = poll(&app).await {
                 if !round.quiet(&error) {
-                    crate::diag::warn("review", &format!("following the reviews: {error}"));
+                    crate::diag::warn!("review", "following the reviews: {error}");
                 }
                 continue;
             }
@@ -4410,10 +4364,7 @@ pub fn start(app: &Arc<App>) {
             {
                 if let Err(error) = check_in(&app).await {
                     if !round.quiet(&error) {
-                        crate::diag::warn(
-                            "review",
-                            &format!("checking in as this computer: {error}"),
-                        );
+                        crate::diag::warn!("review", "checking in as this computer: {error}");
                     }
                 }
             }
@@ -4556,10 +4507,7 @@ async fn rescue_exports(
             if shared.is_some() {
                 return Err(error);
             }
-            crate::diag::warn(
-                "review",
-                &format!("{project}: rescuing review exports: {error}"),
-            );
+            crate::diag::warn!("review", "{project}: rescuing review exports: {error}");
         }
     }
     // A different computer's legacy records use the original basename.
@@ -4649,27 +4597,25 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
                 }
                 match app.cloud.remove(&keys).await {
                     Ok(()) => files = keys.len(),
-                    Err(error) => crate::diag::info("review", &format!("{project}: the deleted review's {} files: {error}; the cleanup deletes them", keys.len())),
+                    Err(error) => crate::diag::info!("review", "{project}: the deleted review's {} files: {error}; the cleanup deletes them", keys.len()),
                 }
             }
-            Err(error) => crate::diag::info("review", &format!("{project}: the deleted review's {} files: {error}; the cleanup deletes them", keys.len())),
+            Err(error) => crate::diag::info!("review", "{project}: the deleted review's {} files: {error}; the cleanup deletes them", keys.len()),
         }
         forget(app, project);
         let _ = std::fs::remove_dir_all(app.store.home().join("cache").join("reviews").join(project));
         let removed = answer.get("removed") == Some(&Value::Bool(true));
         let count = |name: &str| answer.unsigned(name).unwrap_or(0);
         let name = app.store.get(project).map_or_else(|| project.to_owned(), |live| live.project.name.clone());
-        crate::diag::info(
+        crate::diag::info!(
             "review",
-            &format!(
-                "{name}: review link deleted ({}, {}; {files} files deleted)",
-                text_of(&shared, "url").unwrap_or_default(),
-                if removed {
-                    format!("{} versions, {} notes and replies", count("versions"), count("notes"))
-                } else {
-                    "already gone from the cloud".to_owned()
-                }
-            ),
+            "{name}: review link deleted ({}, {}; {files} files deleted)",
+            text_of(&shared, "url").unwrap_or_default(),
+            if removed {
+                format!("{} versions, {} notes and replies", count("versions"), count("notes"))
+            } else {
+                "already gone from the cloud".to_owned()
+            }
         );
         Ok(json!({ "removed": removed, "versions": count("versions"), "notes": count("notes"), "files": files }))
     }

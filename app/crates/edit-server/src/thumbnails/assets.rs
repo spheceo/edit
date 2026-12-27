@@ -47,9 +47,10 @@ pub async fn all(app: &App, fresh: bool) -> Result<Vec<Value>, Failure> {
 /// Every asset, none when the cloud can't be read (the log says why).
 pub async fn all_or_none(app: &App) -> Vec<Value> {
     all(app, false).await.unwrap_or_else(|error| {
-        crate::diag::warn(
+        crate::diag::warn!(
             "thumbnails",
-            &format!("the library (no overlays this time): {}", error.message()),
+            "the library (no overlays this time): {}",
+            error.message()
         );
         Vec::new()
     })
@@ -83,7 +84,7 @@ pub async fn add(
         .await
         .map_err(Failure::Said)?;
     if let Err(error) = keep(&app.store.cache_dir(), &key, &bytes) {
-        crate::diag::warn("thumbnails", &format!("keeping {key} here: {error}"));
+        crate::diag::warn!("thumbnails", "keeping {key} here: {error}");
     }
     let note: String = new.note.trim().chars().take(NOTE_MOST).collect();
     let body = json!({ "key": key, "name": new.name, "note": note, "kind": new.kind, "width": width, "height": height });
@@ -117,7 +118,7 @@ pub async fn cached(app: &App, key: &str) -> Result<Vec<u8>, Failure> {
     }
     let bytes = cloud::bytes_of(app, key).await?;
     if let Err(error) = keep(&app.store.cache_dir(), key, &bytes) {
-        crate::diag::warn("thumbnails", &format!("keeping {key} here: {error}"));
+        crate::diag::warn!("thumbnails", "keeping {key} here: {error}");
     }
     Ok(bytes)
 }
@@ -154,7 +155,7 @@ pub async fn small(app: &App, key: &str) -> Result<(Vec<u8>, &'static str), Fail
     match crate::process::run_async(argv, Duration::from_secs(20)).await {
         Ok(done) if done.status.success() && !done.stdout.is_empty() => {
             if let Err(error) = keep(&cache, &shrunk, &done.stdout) {
-                crate::diag::warn("thumbnails", &format!("keeping {shrunk} here: {error}"));
+                crate::diag::warn!("thumbnails", "keeping {shrunk} here: {error}");
             }
             Ok((done.stdout, type_of(&shrunk)))
         }

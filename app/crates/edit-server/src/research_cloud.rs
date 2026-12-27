@@ -188,10 +188,7 @@ pub async fn pull(app: &Arc<App>, project: &str) -> Result<(), String> {
         .collect();
     let text = json!({ "lists": lists, "images": [] }).to_string();
     write_atomic(&sent_file(&home, project), text.as_bytes()).map_err(|error| error.to_string())?;
-    diag::info(
-        "research",
-        &format!("{project}: its research came from the cloud"),
-    );
+    diag::info!("research", "{project}: its research came from the cloud");
     Ok(())
 }
 
@@ -242,7 +239,7 @@ pub fn start(app: &Arc<App>) {
                 .flatten()
             {
                 let worker = Arc::clone(&app);
-                let projects = tokio::task::spawn_blocking(move || worker.store.visible())
+                let projects = crate::spawn_blocking(move || worker.store.visible())
                     .await
                     .unwrap_or_default();
                 for summary in projects {
@@ -250,15 +247,16 @@ pub fn start(app: &Arc<App>) {
                         if round.quiet(&why) {
                             break;
                         }
-                        diag::warn(
+                        diag::warn!(
                             "research",
-                            &format!("{}: sending its research to the cloud: {why}", summary.name),
+                            "{}: sending its research to the cloud: {why}",
+                            summary.name
                         );
                         continue;
                     }
                     let (home, id) = (app.store.home().to_path_buf(), summary.id.clone());
                     let modified = summary.modified_ms;
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::spawn_blocking(move || {
                         free(&home, &id, modified, crate::files::now_ms())
                     })
                     .await;

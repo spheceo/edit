@@ -68,12 +68,10 @@ pub(crate) async fn put(
         let Some(wait) = waits.get(attempt).copied() else {
             return Err(format!("{failure}; tried {} times", attempt + 1));
         };
-        crate::diag::warn(
+        crate::diag::warn!(
             "pictures",
-            &format!(
-                "putting {key} up: {failure}; trying again in {} s",
-                (unit * wait).as_secs()
-            ),
+            "putting {key} up: {failure}; trying again in {} s",
+            (unit * wait).as_secs()
         );
         tokio::time::sleep(unit * wait).await;
         attempt += 1;

@@ -368,10 +368,7 @@ async fn read(app: Arc<App>, done: tokio::sync::watch::Sender<bool>) {
             (Ok(items), Ok(templates), Ok(sounds)) => (items, templates, sounds),
             (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
                 app.skills.state.lock().read_at = now_ms().saturating_sub(FRESH_MS) + RETRY_MS;
-                diag::warn(
-                    "library",
-                    &format!("the agent's skills from the cloud: {error}"),
-                );
+                diag::warn!("library", "the agent's skills from the cloud: {error}");
                 break;
             }
         };
@@ -410,10 +407,7 @@ async fn read(app: Arc<App>, done: tokio::sync::watch::Sender<bool>) {
         }
         if let Some(error) = failed {
             app.skills.state.lock().read_at = now_ms().saturating_sub(FRESH_MS) + RETRY_MS;
-            diag::warn(
-                "library",
-                &format!("the agent's skills from the cloud: {error}"),
-            );
+            diag::warn!("library", "the agent's skills from the cloud: {error}");
             break;
         }
         next.sort_by(|a, b| {
@@ -501,9 +495,9 @@ fn index_addons(app: &App) {
                     );
                 }
             }
-            Err(error) => diag::warn(
+            Err(error) => diag::warn!(
                 "addons",
-                &format!("{key} is read as nothing, so what it would set doesn't hold: {error}"),
+                "{key} is read as nothing, so what it would set doesn't hold: {error}"
             ),
         }
     }

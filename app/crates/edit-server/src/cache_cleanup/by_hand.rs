@@ -39,7 +39,7 @@ pub async fn free_up(app: &Arc<App>, dry: bool) -> Result<Space, String> {
     let cloud = app.cloud.enabled() && !crate::network::gone(app).await;
     let done = Cleaner::done_on_home(app).await;
     let worker = Arc::clone(app);
-    let mut bytes = tokio::task::spawn_blocking(move || {
+    let mut bytes = crate::blocking(move || {
         let mut ctx = crate::platform::cache_context(&worker);
         ctx.done = done;
         let cleaner = &worker.platform.cleaner;
@@ -67,17 +67,13 @@ pub async fn free_up(app: &Arc<App>, dry: bool) -> Result<Space, String> {
         };
         Ok::<u64, String>(cleaner.pass_unlocked(&ctx, &limits, now_ms()).0.bytes)
     })
-    .await
-    .map_err(|error| error.to_string())??;
+    .await??;
     if cloud {
         bytes += scripts(app, dry).await?;
         bytes += crate::exports::retention::release(Arc::clone(app), dry).await;
     }
     if !dry {
-        crate::diag::info(
-            "cache",
-            &format!("freed by hand: {:.2} GB", bytes as f64 / 1e9),
-        );
+        crate::diag::info!("cache", "freed by hand: {:.2} GB", bytes as f64 / 1e9);
     }
     let free = free_bytes(&app.store.cache_dir());
     Ok(Space { bytes, free })
@@ -86,11 +82,10 @@ pub async fn free_up(app: &Arc<App>, dry: bool) -> Result<Space, String> {
 /// The scripts' footage the cloud has whole: only a file it's just been asked about, or was within hours.
 async fn scripts(app: &Arc<App>, dry: bool) -> Result<u64, String> {
     let worker = Arc::clone(app);
-    let leaving = tokio::task::spawn_blocking(move || {
+    let leaving = crate::blocking(move || {
         storage::leaving(&worker, &crate::script::data_of(&worker), now_ms())
     })
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     let whole: HashSet<PathBuf> = futures_util::stream::iter(leaving.clone())
         .map(|one| async move {
             let checks: &Originals = &app.cloud.original_checks;
@@ -113,9 +108,5 @@ async fn scripts(app: &Arc<App>, dry: bool) -> Result<u64, String> {
             .sum());
     }
     let worker = Arc::clone(app);
-    tokio::task::spawn_blocking(move || {
-        storage::leave(&worker, &crate::script::data_of(&worker), &whole)
-    })
-    .await
-    .map_err(|error| error.to_string())
+    crate::blocking(move || storage::leave(&worker, &crate::script::data_of(&worker), &whole)).await
 }

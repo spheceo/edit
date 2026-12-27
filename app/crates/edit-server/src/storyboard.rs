@@ -146,9 +146,9 @@ fn make(id: &str, path: &Path, stamp: &str, width: u32, height: u32) -> Result<(
             }
         }
     }
-    crate::diag::info(
+    crate::diag::info!(
         "playback",
-        &format!("{id}: the progress bar's {count} frames cut from the smooth render"),
+        "{id}: the progress bar's {count} frames cut from the smooth render"
     );
     Ok(())
 }
@@ -195,9 +195,9 @@ pub fn board(app: &Arc<App>, id: &str, stamp: &str) -> Answer {
                     let mut cuts = cutting().lock();
                     cuts.making.remove(&path);
                     if let Err(error) = made {
-                        crate::diag::warn(
+                        crate::diag::warn!(
                             "playback",
-                            &format!("{id}: the progress bar's frames weren't cut: {error}"),
+                            "{id}: the progress bar's frames weren't cut: {error}"
                         );
                         cuts.failed.insert(path, stamp);
                     }

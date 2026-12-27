@@ -202,12 +202,13 @@ impl Drive {
                     disk.file_answered.notify_waiters();
                     drop(state);
                     if !ok && previous.is_none_or(|(_, was)| was) {
-                        crate::diag::warn(
+                        crate::diag::warn!(
                             "drives",
-                            &format!("{} didn't answer, leaving its files alone", root.display()),
+                            "{} didn't answer, leaving its files alone",
+                            root.display()
                         );
                     } else if ok && previous.is_some_and(|(_, was)| !was) {
-                        crate::diag::info("drives", &format!("{} answers again", root.display()));
+                        crate::diag::info!("drives", "{} answers again", root.display());
                     }
                 })
                 .is_err()
@@ -448,7 +449,7 @@ pub(crate) async fn file<T: Send + 'static>(
 ) -> io::Result<T> {
     let Some(root) = drive_of(path) else {
         let path = path.to_owned();
-        return tokio::task::spawn_blocking(move || work(&path))
+        return crate::spawn_blocking(move || work(&path))
             .await
             .map_err(io::Error::other)?;
     };
@@ -587,7 +588,7 @@ pub fn remove_blocking(path: impl AsRef<Path>) -> io::Result<()> {
 
 pub async fn remove(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref().to_owned();
-    tokio::task::spawn_blocking(move || match remove_blocking(path) {
+    crate::spawn_blocking(move || match remove_blocking(path) {
         Ok(()) => true,
         Err(e) => e.kind() == io::ErrorKind::NotFound,
     })

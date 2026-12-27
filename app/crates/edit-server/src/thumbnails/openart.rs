@@ -184,16 +184,14 @@ async fn credits_now(app: &App) -> HashMap<&'static str, Option<f64>> {
         let credits = match tokio::time::timeout(BALANCE_READ, account(app, *one, None)).await {
             Ok(Ok((_, credits))) => credits,
             Ok(Err(error)) => {
-                diag::warn(
-                    "thumbnails",
-                    &format!("OpenArt {}'s credits: {error}", one.id),
-                );
+                diag::warn!("thumbnails", "OpenArt {}'s credits: {error}", one.id);
                 None
             }
             Err(_) => {
-                diag::warn(
+                diag::warn!(
                     "thumbnails",
-                    &format!("OpenArt {}'s credits: no answer in 20 s", one.id),
+                    "OpenArt {}'s credits: no answer in 20 s",
+                    one.id
                 );
                 None
             }
@@ -220,15 +218,13 @@ async fn account_for(app: &App, cost: f64) -> Account {
                 .flatten()
                 .map_or_else(|| "?".to_owned(), |left| left.to_string())
         };
-        diag::info(
+        diag::info!(
             "thumbnails",
-            &format!(
-                "OpenArt: pictures move to {} ({} credits) from {} ({})",
-                next.id,
-                shown(next.id),
-                was.id,
-                shown(was.id)
-            ),
+            "OpenArt: pictures move to {} ({} credits) from {} ({})",
+            next.id,
+            shown(next.id),
+            was.id,
+            shown(was.id)
         );
     }
     *state.in_use.lock() = Some(next);
@@ -463,10 +459,7 @@ pub async fn image_models(app: &App, stop: Option<&Stop>) -> Result<Vec<Model>, 
         match answer {
             Ok(list) => lists.push((*one, list)),
             Err(error) => {
-                diag::warn(
-                    "thumbnails",
-                    &format!("OpenArt {}'s models: {error}", one.id),
-                );
+                diag::warn!("thumbnails", "OpenArt {}'s models: {error}", one.id);
                 failure.get_or_insert(error);
             }
         }
@@ -1115,12 +1108,11 @@ pub async fn make(app: &App, request: &Request, stop: &Stop) -> Result<Made, Str
             if other.id == first.id {
                 return Err(error);
             }
-            diag::info(
+            diag::info!(
                 "thumbnails",
-                &format!(
-                    "OpenArt refused the picture on {} for credit ({error}): asking {}",
-                    first.id, other.id
-                ),
+                "OpenArt refused the picture on {} for credit ({error}): asking {}",
+                first.id,
+                other.id
             );
             make_on(app, other, &request_key(request, other.id), request, stop).await
         }
@@ -1153,7 +1145,11 @@ async fn make_on(
     let mut state = if let Some(url) = before.as_ref().and_then(|one| https(one.get("url"))) {
         Standing::Done(url)
     } else if let Some(job) = kept("historyId") {
-        diag::info("thumbnails", &format!("OpenArt: picking up the picture already asked for on {} (job {job}), not paying again", request.model));
+        diag::info!(
+            "thumbnails",
+            "OpenArt: picking up the picture already asked for on {} (job {job}), not paying again",
+            request.model
+        );
         state_of(&Value::Object(
             tool(
                 app,
@@ -1262,13 +1258,11 @@ async fn make_on(
     };
     keep_pending(app, key, Some(noted(Some(&url))))?;
     let (bytes, content_type) = download(app, &url).await?;
-    diag::info(
+    diag::info!(
         "thumbnails",
-        &format!(
-            "OpenArt made a picture on {} ({mode}) in {} s",
-            request.model,
-            started.elapsed().as_secs()
-        ),
+        "OpenArt made a picture on {} ({mode}) in {} s",
+        request.model,
+        started.elapsed().as_secs()
     );
     let credits = app
         .thumbnails

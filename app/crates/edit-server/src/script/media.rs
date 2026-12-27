@@ -27,7 +27,7 @@ fn tool(name: &str) -> String {
 /// What `path` holds, read via `edit_engine::probe`; an error when it can't be read as footage.
 pub async fn streams(path: &Path) -> Result<Streams, String> {
     let owned = path.to_path_buf();
-    let info = tokio::task::spawn_blocking(move || {
+    let info = crate::spawn_blocking(move || {
         edit_engine::probe::info_within(&owned, Duration::from_secs(60))
     })
     .await
@@ -328,7 +328,7 @@ async fn run_ffmpeg(
     let mut child =
         crate::process::Group::spawn(command).map_err(|error| format!("ffmpeg: {error}"))?;
     let stderr = child.child().stderr.take();
-    let errors = tokio::task::spawn_blocking(move || {
+    let errors = crate::spawn_blocking(move || {
         use std::io::Read;
         let mut tail = Vec::new();
         if let Some(mut stream) = stderr {
@@ -409,7 +409,7 @@ pub async fn peaks(source: String, stop: Option<Arc<AtomicBool>>) -> Result<Vec<
     .iter()
     .map(|part| (*part).to_owned())
     .collect();
-    tokio::task::spawn_blocking(move || read_peaks(&argv, limit, stop.as_deref()))
+    crate::spawn_blocking(move || read_peaks(&argv, limit, stop.as_deref()))
         .await
         .map_err(|error| format!("reading the sound: {error}"))?
 }
@@ -500,7 +500,7 @@ pub(super) async fn playable_ms(path: &Path, claimed: f64) -> f64 {
         return claimed;
     }
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let Ok(info) = edit_engine::probe::info_within(&path, Duration::from_secs(20)) else {
             return claimed;
         };

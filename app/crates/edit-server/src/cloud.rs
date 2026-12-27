@@ -409,9 +409,7 @@ fn mtime_ms(meta: &std::fs::Metadata) -> f64 {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, CloudError> {
-    crate::spawn_blocking(work).await.map_err(|error| {
-        CloudError::Local(format!("this crashed ({error}); this is a bug in Edit"))
-    })
+    crate::checked_work(work).await.map_err(CloudError::Local)
 }
 
 /// An upload under way: which file it is, R2's upload id, and the parts R2 holds (their ETags), as Bun keeps it.
@@ -952,10 +950,7 @@ impl Cloud {
                 runtime.spawn(async move {
                     if let Ok(Some(_)) = me.head(&key).await {
                         if me.never_up.lock().remove(&key) {
-                            diag::info(
-                                "cloud",
-                                &format!("{key} is in the cloud after all (sent from another computer): read there again"),
-                            );
+                            diag::info!("cloud", "{key} is in the cloud after all (sent from another computer): read there again");
                         }
                     }
                 });
@@ -1143,10 +1138,7 @@ impl Cloud {
             match attempt().await {
                 Ok(done) => return Ok(done),
                 Err(error) if tries < ATTEMPTS && error.temporary() && !error.cancelled() => {
-                    diag::warn(
-                        "cloud",
-                        &format!("{what} failed (try {tries}): {}", error.message()),
-                    );
+                    diag::warn!("cloud", "{what} failed (try {tries}): {}", error.message());
                     tokio::time::sleep(unit * (1_u32 << tries)).await;
                 }
                 Err(error) => return Err(error),
@@ -1308,9 +1300,10 @@ impl Cloud {
                 .relay_json(&route, &json!({ "key": key, "uploadId": upload_id }))
                 .await
             {
-                diag::warn(
+                diag::warn!(
                     "cloud",
-                    &format!("couldn't abort the upload of {key}: {}", error.message()),
+                    "couldn't abort the upload of {key}: {}",
+                    error.message()
                 );
             }
         });
@@ -1655,14 +1648,12 @@ impl Cloud {
             let resumed = saved.is_some();
             let state = match saved.take() {
                 Some(state) => {
-                    diag::info(
+                    diag::info!(
                         "cloud",
-                        &format!(
-                            "resuming the upload of {}: {} of {} parts are up",
-                            file.key,
-                            state.parts.len(),
-                            file.size.div_ceil(file.part)
-                        ),
+                        "resuming the upload of {}: {} of {} parts are up",
+                        file.key,
+                        state.parts.len(),
+                        file.size.div_ceil(file.part)
                     );
                     state
                 }
@@ -1701,12 +1692,10 @@ impl Cloud {
                     return Err(error);
                 }
                 Err(error) if resumed && !error.temporary() => {
-                    diag::warn(
+                    diag::warn!(
                         "cloud",
-                        &format!(
-                            "the upload of {key} couldn't be picked up ({}); beginning it again",
-                            error.message()
-                        ),
+                        "the upload of {key} couldn't be picked up ({}); beginning it again",
+                        error.message()
                     );
                     forget().await;
                 }

@@ -413,7 +413,7 @@ pub async fn effect_footage(call: Call) -> Answer {
             format!("{stem}.levels.js"),
             format!("{stem}.wave.js"),
         );
-        let (levels_text, wave_text) = tokio::task::spawn_blocking(move || {
+        let (levels_text, wave_text) = crate::blocking(move || {
             (
                 format!(
                     "(window.levels = window.levels || {{}})[{}] = {};\n",
@@ -423,8 +423,7 @@ pub async fn effect_footage(call: Call) -> Answer {
                 wave_script(&key, &samples, PCM_RATE),
             )
         })
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
         write(&dir.join(&stem_levels), &levels_text)?;
         write(&dir.join(&stem_wave), &wave_text)?;
         levels = Some(stem_levels);
@@ -713,7 +712,7 @@ async fn track(
             to_source_time(first),
             to_source_time(last),
         );
-        let tracked = tokio::task::spawn_blocking(move || {
+        let tracked = crate::spawn_blocking(move || {
             edit_engine::track::track_anchors_with_options(
                 &path,
                 size,

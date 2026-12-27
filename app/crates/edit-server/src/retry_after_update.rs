@@ -181,10 +181,10 @@ async fn step(app: &Arc<App>) -> Result<(), String> {
         return Ok(());
     }
     if let Err(reason) = safe {
-        crate::diag::info("update", &format!("{} skipped: {reason}", job.key));
+        crate::diag::info!("update", "{} skipped: {reason}", job.key);
         return Ok(());
     }
-    crate::diag::info("update", &format!("{}: {NOTE}", job.key));
+    crate::diag::info!("update", "{}: {NOTE}", job.key);
     if !resume {
         let (options, path, mut extra) = exports::request(&job)?;
         extra.note = Some(NOTE.into());

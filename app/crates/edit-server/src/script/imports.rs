@@ -557,13 +557,11 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     if made.test {
         store::write_test(&dir, true, false)?;
     }
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: importing from {}",
-            super::cloud::named(&id, store::text(&script, "title")),
-            from_words(&script)
-        ),
+        "{}: importing from {}",
+        super::cloud::named(&id, store::text(&script, "title")),
+        from_words(&script)
     );
     if !admit(app, &id)? {
         let fields = store::object(&mut script);
@@ -670,20 +668,18 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
     }
     let mut made_script = start(app, script, body, made).await?;
     if !lines.dropped.is_empty() {
-        diag::info(
+        diag::info!(
             "script",
-            &format!(
-                "{}: {} duplicate link{} dropped: {}",
-                super::cloud::named(store::text(&made_script, "id"), &title),
-                lines.dropped.len(),
-                if lines.dropped.len() == 1 { "" } else { "s" },
-                lines
-                    .dropped
-                    .iter()
-                    .map(|one| one.url.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            "{}: {} duplicate link{} dropped: {}",
+            super::cloud::named(store::text(&made_script, "id"), &title),
+            lines.dropped.len(),
+            if lines.dropped.len() == 1 { "" } else { "s" },
+            lines
+                .dropped
+                .iter()
+                .map(|one| one.url.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         store::object(&mut made_script).insert(
             "duplicatesDropped".to_owned(),
@@ -759,12 +755,10 @@ fn hold(app: &Arc<App>, id: &str) {
         app.jobs.begin(KIND, id, args.clone(), "", Some("queued"));
     }
     app.jobs.queued(&key, "queued", args);
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: waits its turn: {MOST_AT_ONCE} imports are running",
-            super::cloud::named(id, &title)
-        ),
+        "{}: waits its turn: {MOST_AT_ONCE} imports are running",
+        super::cloud::named(id, &title)
     );
 }
 
@@ -799,12 +793,10 @@ fn next(app: &Arc<App>) {
                     && !store::truthy(script.get("stoppedAt"))
             });
         if goes {
-            diag::info(
+            diag::info!(
                 "script",
-                &format!(
-                    "{}: its turn: the import starts",
-                    super::cloud::named(&id, "")
-                ),
+                "{}: its turn: the import starts",
+                super::cloud::named(&id, "")
             );
             launch(app, &id, stop);
             return;
@@ -867,7 +859,7 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
                 // teaching read fresh for it.
                 crate::skills::refresh(&app).await;
                 let (starting, which) = (Arc::clone(&app), id.clone());
-                let first = tokio::task::spawn_blocking(move || {
+                let first = crate::spawn_blocking(move || {
                     if let Some(script) = store::script_dir(&super::data_of(&starting), &which)
                         .ok()
                         .and_then(|dir| store::read(&dir).ok())
@@ -928,14 +920,12 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
             .get(&key)
             .is_some_and(|job| job.state != State::Failed)
         {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "{}: its import waits by itself ({}): {}",
-                    super::cloud::named(id, ""),
-                    kind.name(),
-                    failure.message
-                ),
+                "{}: its import waits by itself ({}): {}",
+                super::cloud::named(id, ""),
+                kind.name(),
+                failure.message
             );
             let _ = app.script.update(
                 &dir,
@@ -950,14 +940,12 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
         }
     }
     app.jobs.end(&key);
-    diag::error(
+    diag::error!(
         "script",
-        &format!(
-            "{}: its import stopped ({}): {}",
-            super::cloud::named(id, ""),
-            kind.name(),
-            failure.message
-        ),
+        "{}: its import stopped ({}): {}",
+        super::cloud::named(id, ""),
+        kind.name(),
+        failure.message
     );
     let message = failure.message.clone();
     let saved = app.script.update(
@@ -1024,19 +1012,17 @@ pub fn stop(app: &App, data: &Path, id: &str, why: &str) -> ApiResult<Value> {
         app.jobs.end(&key);
     }
     if import || claude {
-        diag::info(
+        diag::info!(
             "script",
-            &format!(
-                "{}: stopped ({why}){}{}",
-                super::cloud::named(
-                    id,
-                    script
-                        .as_ref()
-                        .map_or("", |script| store::text(script, "title"))
-                ),
-                if import { ": its import" } else { "" },
-                if claude { ": Claude's work on it" } else { "" },
+            "{}: stopped ({why}){}{}",
+            super::cloud::named(
+                id,
+                script
+                    .as_ref()
+                    .map_or("", |script| store::text(script, "title"))
             ),
+            if import { ": its import" } else { "" },
+            if claude { ": Claude's work on it" } else { "" },
         );
     }
     Ok(json!({"stopped": true, "import": import, "claude": claude}))
@@ -1100,7 +1086,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
             // Ready before the restart, its first build not started yet: started now, and its row crossed off.
             crate::skills::refresh(&app).await;
             let (starting, which) = (Arc::clone(&app), job.project.clone());
-            let first = tokio::task::spawn_blocking(move || start_first_build(&starting, &which))
+            let first = crate::spawn_blocking(move || start_first_build(&starting, &which))
                 .await
                 .unwrap_or(FirstBuild::No);
             match first {
@@ -1172,12 +1158,10 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
     }
     let name = super::cloud::named(id, store::text(&script, "title"));
     if let Err(error) = app.script.locks.may_write(id, &app.script.timing()) {
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!(
-                "{name}: its import is ready, but its first build wasn't started: {}",
-                error.message
-            ),
+            "{name}: its import is ready, but its first build wasn't started: {}",
+            error.message
         );
         return FirstBuild::No;
     }
@@ -1193,9 +1177,9 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
     };
     if store::written(&script) {
         let_go();
-        diag::info(
+        diag::info!(
             "script",
-            &format!("{name}: its import is ready; it's written already, so no first build"),
+            "{name}: its import is ready; it's written already, so no first build"
         );
         return FirstBuild::No;
     }
@@ -1206,9 +1190,9 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
         .is_some_and(|job| job.live());
     if app.script.jobs.running(id) || hunting {
         let_go();
-        diag::info(
+        diag::info!(
             "script",
-            &format!("{name}: its import is ready; Claude is on it already, so no first build"),
+            "{name}: its import is ready; Claude is on it already, so no first build"
         );
         return FirstBuild::No;
     }
@@ -1218,12 +1202,10 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
         .map(|one| store::text(one, "title").to_owned())
         .collect();
     if !missing.is_empty() {
-        diag::info(
+        diag::info!(
             "script",
-            &format!(
-                "{name}: writing starts without {}, missing",
-                missing.join(", ")
-            ),
+            "{name}: writing starts without {}, missing",
+            missing.join(", ")
         );
     }
     let asked = super::scripting::Message {
@@ -1232,25 +1214,23 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
     };
     match crate::script_agent::start_build(app, id, &asked) {
         Ok(_) => {
-            diag::info(
+            diag::info!(
                 "script",
-                &format!(
-                    "{name}: its import is ready, so its build started{}",
-                    if note.trim().is_empty() {
-                        ""
-                    } else {
-                        " with the note given"
-                    }
-                ),
+                "{name}: its import is ready, so its build started{}",
+                if note.trim().is_empty() {
+                    ""
+                } else {
+                    " with the note given"
+                }
             );
             FirstBuild::Started
         }
         // Lessons not read yet: kept, and tried again by itself.
         Err(crate::script_agent::NotStarted::Waits(why)) if why == crate::script_agent::UNREAD => {
             wait_for_lessons(app, id, store::text(&script, "title"));
-            diag::info(
+            diag::info!(
                 "script",
-                &format!("{name}: its import is ready; its build waits: {why}"),
+                "{name}: its import is ready; its build waits: {why}"
             );
             FirstBuild::WaitsForLessons
         }
@@ -1262,17 +1242,17 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
             if why == crate::script_agent::UNTAUGHT {
                 let_go();
             }
-            diag::info(
+            diag::info!(
                 "script",
-                &format!("{name}: its import is ready; its build waits: {why}"),
+                "{name}: its import is ready; its build waits: {why}"
             );
             FirstBuild::No
         }
         Err(crate::script_agent::NotStarted::Refused(error)) => {
             let_go();
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!("{name}: starting its build after the import: {error}"),
+                "{name}: starting its build after the import: {error}"
             );
             if !note.trim().is_empty() {
                 super::chat::add(&dir, super::chat::turn("producer", &note, None, false, &[]));
@@ -1325,10 +1305,7 @@ pub fn adopt_cut(app: &Arc<App>, data: &Path) {
         if app.jobs.get(&key_of(&id)).is_some_and(|job| job.live()) {
             continue;
         }
-        diag::info(
-            "script",
-            &format!("{id}: an import a restart cut off, carried on"),
-        );
+        diag::info!("script", "{id}: an import a restart cut off, carried on");
         let _ = carry_on(app, &id);
     }
 }
@@ -1841,7 +1818,7 @@ async fn room(app: &Arc<App>, dir: &Path, sub: &str, items: &[Item]) -> Result<b
         dir.join(sub),
         items.to_vec(),
     );
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let recordings: Vec<(u64, u64)> = items
             .iter()
             // A YouTube video goes to Edit's originals, which keep their own room.
@@ -2286,12 +2263,10 @@ async fn pipeline(
             say(app, id, "Checking there's room for it", 8);
             let tight = room(app, dir, sub, &items).await?;
             if tight {
-                diag::info(
+                diag::info!(
                     "script",
-                    &format!(
-                        "{}: this disk can't hold its {count} recordings at once, so each is let go once its preview is made",
-                        super::cloud::named(id, store::text(&script, "title"))
-                    ),
+                    "{}: this disk can't hold its {count} recordings at once, so each is let go once its preview is made",
+                    super::cloud::named(id, store::text(&script, "title"))
                 );
             }
             say(
@@ -2336,12 +2311,10 @@ async fn pipeline(
                     .err()
                     .filter(|error| crate::export_bar::out_of_space(error))
             }) {
-                diag::warn(
+                diag::warn!(
                     "script",
-                    &format!(
-                        "{}: the disk filled while its footage came down: {error}",
-                        super::cloud::named(id, store::text(&script, "title"))
-                    ),
+                    "{}: the disk filled while its footage came down: {error}",
+                    super::cloud::named(id, store::text(&script, "title"))
                 );
                 let left: Vec<(u64, u64)> = results
                     .iter()
@@ -2356,13 +2329,11 @@ async fn pipeline(
                 match got {
                     Ok(fetched) => came.push(fetched),
                     Err(error) => {
-                        diag::error(
+                        diag::error!(
                             "script",
-                            &format!(
-                                "{}: {} didn't come through: {error}",
-                                super::cloud::named(id, store::text(&script, "title")),
-                                item.title
-                            ),
+                            "{}: {} didn't come through: {error}",
+                            super::cloud::named(id, store::text(&script, "title")),
+                            item.title
                         );
                         let which = if kind == "drive" {
                             item.from.trim_start_matches("drive:").to_owned()
@@ -2757,17 +2728,15 @@ async fn pipeline(
         )
         .map_err(|error| Failure::new(error.message))?;
     say(app, id, "Ready", 100);
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: imported ({count} words{})",
-            super::cloud::named(id, &title),
-            if joined {
-                format!(", {} recordings joined", parts.len())
-            } else {
-                String::new()
-            }
-        ),
+        "{}: imported ({count} words{})",
+        super::cloud::named(id, &title),
+        if joined {
+            format!(", {} recordings joined", parts.len())
+        } else {
+            String::new()
+        }
     );
     // The preview goes to the cloud beside the rounds; joined pieces aren't needed once it's whole.
     if joined {

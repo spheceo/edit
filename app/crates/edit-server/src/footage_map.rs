@@ -101,9 +101,9 @@ pub fn note_fetched_for(app: &App, id: &str, keys: &[String]) {
     });
     match written {
         Ok(()) => app.footage.forget(),
-        Err(error) => diag::warn(
+        Err(error) => diag::warn!(
             "cloud",
-            &format!("couldn't note the footage fetched for {id}: {error}"),
+            "couldn't note the footage fetched for {id}: {error}"
         ),
     }
 }
@@ -235,7 +235,7 @@ pub async fn footage_held(app: &Arc<App>) -> Value {
         }
     }
     let worker = Arc::clone(app);
-    let value = tokio::task::spawn_blocking(move || held_now(&worker))
+    let value = crate::spawn_blocking(move || held_now(&worker))
         .await
         .unwrap_or_else(|_| json!({ "projects": {}, "totalBytes": 0 }));
     *app.footage.held.lock() = Some((now, value.clone()));
@@ -372,14 +372,13 @@ pub fn pull(app: &Arc<App>, id: &str, force: bool) -> Result<Pulling, PullRefuse
             match crate::cloud_media::fetch_key(&app, &key, &at).await {
                 Ok(()) => {
                     let (cache, key, at) = (cache.clone(), key.clone(), at.clone());
-                    let _ = tokio::task::spawn_blocking(move || {
-                        remember_local_original(&cache, &key, &at)
-                    })
-                    .await;
+                    let _ =
+                        crate::spawn_blocking(move || remember_local_original(&cache, &key, &at))
+                            .await;
                     state.lock().done += bytes;
                 }
                 Err(why) => {
-                    diag::warn("cloud", &format!("{id}: bringing its footage here: {why}"));
+                    diag::warn!("cloud", "{id}: bringing its footage here: {why}");
                     state.lock().error = Some(why);
                     break;
                 }

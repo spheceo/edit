@@ -171,9 +171,9 @@ pub(crate) fn retire(
     }) {
         Ok((_, files)) => files,
         Err(why) => {
-            crate::diag::info(
+            crate::diag::info!(
                 "cache",
-                &format!("{id}: keeping earlier-video excerpts this pass: {why}"),
+                "{id}: keeping earlier-video excerpts this pass: {why}"
             );
             Vec::new()
         }

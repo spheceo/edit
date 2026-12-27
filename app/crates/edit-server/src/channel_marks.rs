@@ -22,6 +22,7 @@
 //!   POST /api/channels/{key}/watermark/preview the same with a picture's bytes, before it's uploaded
 //!   POST /api/channels/{key}/watermark         a picture's bytes → {channel}: uploaded as its watermark
 
+use crate::checked_work as blocking;
 use crate::fields::Fields as _;
 use crate::http::uri::query_value as encode;
 use std::path::{Path, PathBuf};
@@ -659,14 +660,6 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&partial, path).map_err(|error| error.to_string())
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
-    crate::spawn_blocking(work)
-        .await
-        .map_err(|error| format!("this crashed ({error}); this is a bug in Edit"))
-}
-
 /// A mark's picture on this computer and what it's called, from Drive or Edit's cloud.
 pub async fn picture_file(
     app: &App,
@@ -790,14 +783,12 @@ pub async fn upload_watermark(app: &Arc<App>, key: &str, bytes: Vec<u8>) -> ApiR
         .upload_file(&path, &upload_key(key, &sha256, ext), None, None)
         .await
         .map_err(|error| channels::asked(error.message()))?;
-    diag::info(
+    diag::info!(
         "watermark",
-        &format!(
-            "{key}: a {}×{} {ext} uploaded as its watermark ({})",
-            probe.width,
-            probe.height,
-            sha256.chars().take(12).collect::<String>()
-        ),
+        "{key}: a {}×{} {ext} uploaded as its watermark ({})",
+        probe.width,
+        probe.height,
+        sha256.chars().take(12).collect::<String>()
     );
     set_watermark(
         app,

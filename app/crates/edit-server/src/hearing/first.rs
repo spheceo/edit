@@ -206,10 +206,7 @@ async fn free(app: &App, source: &str, target: &Path, local: bool) -> Option<Tra
     match heard {
         Ok(words) => (!words.words.is_empty()).then_some(words),
         Err(error) => {
-            diag::warn(
-                "speech",
-                &format!("Apple couldn't hear it ({error}), so Scribe does"),
-            );
+            diag::warn!("speech", "Apple couldn't hear it ({error}), so Scribe does");
             None
         }
     }

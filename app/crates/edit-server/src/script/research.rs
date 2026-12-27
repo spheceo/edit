@@ -397,10 +397,7 @@ pub async fn with_note_docs(app: &App, note: &str, mut found: Value, title: &str
                 "facts": [],
             }),
             Err(error) => {
-                diag::warn(
-                    "script",
-                    &format!("{title}: the note's Doc {link} couldn't be read: {error}"),
-                );
+                diag::warn!("script", "{title}: the note's Doc {link} couldn't be read: {error}");
                 json!({
                     "title": format!("{REFERENCE} (not read)"),
                     "outlet": "A Doc the producer's note links to",
@@ -431,9 +428,9 @@ pub async fn with_note_projects(
     let pointed = match crate::other_projects::pointed_at(app, note, id).await {
         Ok(pointed) => pointed,
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!("{title}: which project the note points at couldn't be read: {error}"),
+                "{title}: which project the note points at couldn't be read: {error}"
             );
             return found;
         }

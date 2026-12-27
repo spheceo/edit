@@ -869,7 +869,7 @@ pub async fn read_turns(
         })
     };
     if let Some(said) = held() {
-        diag::info("script", &format!("{name}: {said}"));
+        diag::info!("script", "{name}: {said}");
         note(script, Some(said));
         return;
     }
@@ -877,24 +877,22 @@ pub async fn read_turns(
     let began = now_ms();
     let said = match read(app, script, dir, &names, &notes_of(dir), step).await {
         Ok(report) => {
-            diag::info(
+            diag::info!(
                 "script",
-                &format!(
-                    "{name}: who says each line read in {} s: {} lines, {} stretches ({} kept, {} unfinished), {} people",
-                    (now_ms() - began) / 1000,
-                    report.lines,
-                    report.windows,
-                    report.cached,
-                    report.failed,
-                    report.people
-                ),
+                "{name}: who says each line read in {} s: {} lines, {} stretches ({} kept, {} unfinished), {} people",
+                (now_ms() - began) / 1000,
+                report.lines,
+                report.windows,
+                report.cached,
+                report.failed,
+                report.people
             );
             unfinished(&report)
         }
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!("{name}: who says each line couldn't be read: {error}"),
+                "{name}: who says each line couldn't be read: {error}"
             );
             Some(held().unwrap_or_else(|| format!("Who says each line couldn't be read ({}): the turns stay as they were heard. Retry unfinished speaker checks to read them again.", error.trim_end_matches('.'))))
         }

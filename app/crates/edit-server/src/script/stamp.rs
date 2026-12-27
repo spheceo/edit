@@ -192,7 +192,7 @@ pub async fn stamps_of(script: &Value, footage: &Path) -> Vec<Value> {
     let looks = looks(script);
     let seconds: BTreeSet<i64> = looks.iter().flatten().copied().collect();
     let footage = footage.to_path_buf();
-    let reading = tokio::task::spawn_blocking(move || {
+    let reading = crate::spawn_blocking(move || {
         let info = edit_engine::probe::info_within(&footage, Duration::from_secs(30))?;
         let size = info
             .streams
@@ -208,12 +208,10 @@ pub async fn stamps_of(script: &Value, footage: &Path) -> Vec<Value> {
     match tokio::time::timeout(GIVE_UP, reading).await {
         Ok(Ok(Ok(seen))) => stamps_in(&looks, &seen),
         Ok(Ok(Err(error))) => {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "{}: the footage's date stamp couldn't be read: {error}",
-                    store::text(script, "title")
-                ),
+                "{}: the footage's date stamp couldn't be read: {error}",
+                store::text(script, "title")
             );
             Vec::new()
         }

@@ -727,7 +727,7 @@ pub(super) fn after_revision(app: &std::sync::Arc<App>, id: &str, dir: &Path) {
             match refine(&app, &dir).await {
                 Err(error) if error == CHANGED && tokio::time::Instant::now() < until => continue,
                 Err(error) => {
-                    crate::diag::warn("script", &format!("{id}: hearing revised footage: {error}"))
+                    crate::diag::warn!("script", "{id}: hearing revised footage: {error}")
                 }
                 Ok(()) => {}
             }
@@ -819,7 +819,7 @@ async fn run(
     let ranges = spans.clone();
     let is_build = build.is_some();
     let folder = dir.to_owned();
-    let (mut changed, voices) = tokio::task::spawn_blocking(move || {
+    let (mut changed, voices) = crate::blocking(move || {
         let (plan, peaks) = match build {
             Some(b) => (Some(b.plan), b.peaks),
             None => (None, tidy::read_peaks(&folder).unwrap_or_default()),
@@ -828,15 +828,12 @@ async fn run(
         apply(script, &ranges, &lengths, heard, plan, &peaks, &mut voices)
             .map(|changed| (changed, voices))
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await??;
     if let Err(error) = turns::exact_cast(app, dir, &mut changed, &spans, &voices, &terms).await {
-        crate::diag::warn(
+        crate::diag::warn!(
             "script",
-            &format!(
-                "Keeping the existing speakers for unread lines: {}",
-                unsigned(&error)
-            ),
+            "Keeping the existing speakers for unread lines: {}",
+            unsigned(&error)
         );
     }
     turns::fix_spills(app, dir, &mut changed, Some(&spans)).await;

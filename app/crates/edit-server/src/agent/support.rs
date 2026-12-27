@@ -257,7 +257,7 @@ impl Support {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Err(error) = crate::files::write_atomic(&self.file, saved.to_string().as_bytes()) {
-            diag::warn("claude", &format!("saving the diagnosis: {error}"));
+            diag::warn!("claude", "saving the diagnosis: {error}");
         }
     }
 
@@ -277,13 +277,11 @@ impl Support {
 
     fn check(&self, name: &str, ok: bool, detail: &str) {
         let detail = safe_detail(detail);
-        diag::info(
+        diag::info!(
             "claude",
-            &format!(
-                "{name}: {} {}",
-                if ok { "ok" } else { "failed" },
-                diag::gist(&detail, 600)
-            ),
+            "{name}: {} {}",
+            if ok { "ok" } else { "failed" },
+            diag::gist(&detail, 600)
         );
         let mut inner = self.inner.lock();
         inner.status.checks.push(Check {

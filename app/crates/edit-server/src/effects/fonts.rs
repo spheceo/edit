@@ -709,11 +709,9 @@ impl Asked {
                         || said.contains("isn't a Google Fonts family name") => {}
                 Err(said) => {
                     self.failed.lock().insert(lower.clone(), Instant::now());
-                    crate::diag::warn(
+                    crate::diag::warn!(
                         "effects",
-                        &format!(
-                            "{project}: the {family} font an effect names wasn't fetched: {said}"
-                        ),
+                        "{project}: the {family} font an effect names wasn't fetched: {said}"
                     );
                     return None;
                 }

@@ -231,20 +231,17 @@ pub async fn settle(
     let key = digest.get(..24).unwrap_or(&digest).to_owned();
     let file = dir.join(format!("{VERSION}-{key}.json"));
     let read = file.clone();
-    let kept = tokio::task::spawn_blocking(move || {
+    let kept = crate::blocking_option(move || {
         serde_json::from_slice::<Value>(&std::fs::read(read).ok()?).ok()
     })
-    .await
-    .ok()
-    .flatten();
+    .await;
     let mut who = kept.and_then(|value| answered(&value, shown.len(), candidates.len()));
     if who.is_none() {
         let clip = dir.join(format!("{VERSION}-{key}.mp4"));
         let asked = async {
             let folder = dir.to_path_buf();
-            tokio::task::spawn_blocking(move || std::fs::create_dir_all(folder))
-                .await
-                .map_err(|error| error.to_string())?
+            crate::blocking(move || std::fs::create_dir_all(folder))
+                .await?
                 .map_err(|error| error.to_string())?;
             let window = Window {
                 lines: (0, 0),
@@ -283,12 +280,12 @@ pub async fn settle(
             let found = answered(&value, shown.len(), candidates.len())
                 .ok_or_else(|| "the answer doesn't answer the lines".to_owned())?;
             let keep = file.clone();
-            let written = tokio::task::spawn_blocking(move || {
+            let written = crate::spawn_blocking(move || {
                 crate::files::write_atomic(&keep, value.to_string().as_bytes())
             })
             .await;
             if let Ok(Err(error)) = written {
-                diag::warn("watch", &format!("couldn't keep the second look: {error}"));
+                diag::warn!("watch", "couldn't keep the second look: {error}");
             }
             Ok::<_, String>(found)
         };
@@ -297,12 +294,11 @@ pub async fn settle(
         match result {
             Ok(found) => who = Some(found),
             Err(error) => {
-                diag::warn(
+                diag::warn!(
                     "watch",
-                    &format!(
-                        "second look at {:.0}s ({}): {error}; the windows' own answers stand",
-                        disputed.edge, disputed.voice
-                    ),
+                    "second look at {:.0}s ({}): {error}; the windows' own answers stand",
+                    disputed.edge,
+                    disputed.voice
                 );
                 return None;
             }

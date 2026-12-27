@@ -100,10 +100,7 @@ pub(crate) fn end(children: bool, identity: Option<(u16, &str)>) {
         if checked.get(&pid) == Some(&process) {
             // SAFETY: positive PID, matched and rechecked above.
             if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
-                crate::diag::info(
-                    "server",
-                    &format!("ended leftover {} ({pid})", program(process.1)),
-                );
+                crate::diag::info!("server", "ended leftover {} ({pid})", program(process.1));
             }
         }
     }

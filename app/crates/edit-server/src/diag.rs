@@ -242,10 +242,37 @@ pub fn zone_minutes(at: u64) -> i64 {
     0
 }
 
+/// Keep the formatting call at the log site and pass its allocation straight to
+/// the ring buffer. Plain messages can continue to use the borrowed functions.
+macro_rules! log_info {
+    ($area:expr, $($args:tt)+) => {
+        $crate::diag::emit("info", $area, format!($($args)+))
+    };
+}
+macro_rules! log_warn {
+    ($area:expr, $($args:tt)+) => {
+        $crate::diag::emit("warn", $area, format!($($args)+))
+    };
+}
+macro_rules! log_error {
+    ($area:expr, $($args:tt)+) => {
+        $crate::diag::emit("error", $area, format!($($args)+))
+    };
+}
+pub(crate) use {log_error as error, log_info as info, log_warn as warn};
+
 /// Writes a line: to the file, kept in memory, and to the terminal when it's a problem.
 pub fn log(level: &'static str, area: &str, message: &str) {
+    emit(level, area, message.to_owned());
+}
+
+pub(crate) fn emit(level: &'static str, area: &str, message: String) {
     let at = crate::files::now_ms();
-    let message = mask_emails(message);
+    let message = if message.contains('@') {
+        mask_emails(&message)
+    } else {
+        message
+    };
     let shown = match level {
         "info" => "INFO",
         "warn" => "WARN",

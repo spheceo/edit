@@ -221,7 +221,7 @@ impl Locks {
                 )
             });
         if let Err(error) = written {
-            diag::warn("script", &format!("keeping the scripts' locks: {error}"));
+            diag::warn!("script", "keeping the scripts' locks: {error}");
         }
     }
 
@@ -372,12 +372,10 @@ async fn acquire(app: &Arc<App>, id: &str, holder: &str, force: bool) {
             // Offline or no locks for scripts: scripts sync as they did (pushed; the overtaken one kept in versions).
             locks.with(id, |lock| {
                 if no_locks(&error) && lock.state != State::None {
-                    diag::info(
+                    diag::info!(
                         "script",
-                        &format!(
-                            "the cloud keeps no lock for scripts ({}); they sync without one",
-                            error.message()
-                        ),
+                        "the cloud keeps no lock for scripts ({}); they sync without one",
+                        error.message()
                     );
                 }
                 if lock.state != State::Elsewhere {
@@ -413,10 +411,7 @@ async fn acquire(app: &Arc<App>, id: &str, holder: &str, force: bool) {
     });
     locks.persist();
     if had {
-        diag::info(
-            "script",
-            &format!("{}: {} took over", short(id), display_name(&by)),
-        );
+        diag::info!("script", "{}: {} took over", short(id), display_name(&by));
     }
 }
 
@@ -453,7 +448,7 @@ async fn renew(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
                 (lock.renew_failures == 2).then(|| renewal_trouble(lock, now, &t, &error.message()))
             });
             if let Some(trouble) = trouble {
-                diag::warn("script", &format!("{}: {trouble}", short(id)));
+                diag::warn!("script", "{}: {trouble}", short(id));
             }
             return Ok(());
         }
@@ -481,10 +476,7 @@ async fn renew(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
             lock.checked_at = Some(now);
         });
         locks.persist();
-        diag::info(
-            "script",
-            &format!("{}: {} took over", short(id), display_name(&by)),
-        );
+        diag::info!("script", "{}: {} took over", short(id), display_name(&by));
         return Ok(());
     }
     // Ran out with nobody else on it: taken again.
@@ -596,7 +588,7 @@ pub async fn renewals(app: &Arc<App>, holder: &str) {
         .collect();
     for id in due {
         if let Err(error) = renew(app, &id, holder).await {
-            diag::warn("script", &format!("{}'s lock renewal: {error}", short(&id)));
+            diag::warn!("script", "{}'s lock renewal: {error}", short(&id));
         }
     }
 }
@@ -661,7 +653,7 @@ pub async fn round(app: &Arc<App>, holder: &str, changed: &(dyn Fn(&str) -> bool
             }
         };
         if let Err(error) = outcome {
-            diag::warn("script", &format!("{}'s lock: {error}", short(&id)));
+            diag::warn!("script", "{}'s lock: {error}", short(&id));
         }
         let mut locks = app.script.locks.locks.lock();
         let forget = locks.get(&id).is_some_and(|lock| {

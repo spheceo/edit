@@ -76,7 +76,7 @@ fn drain() {
         let mut jobs = JOBS.lock();
         jobs.known.remove(&key);
         if let Err(error) = done {
-            crate::diag::warn("audit", &format!("reading {named}: {error}"));
+            crate::diag::warn!("audit", "reading {named}: {error}");
             jobs.failed.insert(key, Instant::now());
         }
     }

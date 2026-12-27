@@ -264,9 +264,7 @@ async fn effect_in(
         return Err("its code is on another computer".to_owned());
     }
     let reading = dir.clone();
-    let files = tokio::task::spawn_blocking(move || words_files(&reading))
-        .await
-        .map_err(|error| error.to_string())??;
+    let files = crate::blocking(move || words_files(&reading)).await??;
     if files.is_empty() {
         return Ok(None);
     }
@@ -306,9 +304,7 @@ async fn effect_in(
         );
     }
     let into: PathBuf = effects::folder(&app.store, id, &copy)?;
-    tokio::task::spawn_blocking(move || copied(&dir, &into, &edits))
-        .await
-        .map_err(|error| error.to_string())??;
+    crate::blocking(move || copied(&dir, &into, &edits)).await??;
     let (media, _) = look::add(app, id, &copy).await?;
     rendered(app, id, &copy, &media).await?;
     Ok(Some(media))
@@ -319,12 +315,10 @@ async fn rendered(app: &Arc<App>, id: &str, name: &str, media: &str) -> Result<(
     let began = std::time::Instant::now();
     loop {
         let (worker, project, own) = (Arc::clone(app), id.to_owned(), name.to_owned());
-        let key = tokio::task::spawn_blocking(move || {
-            worker.effects.code_now(&worker.store, &project, &own, true)
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "its copy is gone".to_owned())?;
+        let key =
+            crate::blocking(move || worker.effects.code_now(&worker.store, &project, &own, true))
+                .await?
+                .ok_or_else(|| "its copy is gone".to_owned())?;
         let live = app.store.get(id).ok_or("no such project")?;
         let placed = live
             .project

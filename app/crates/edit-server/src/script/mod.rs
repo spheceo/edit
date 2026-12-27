@@ -495,7 +495,7 @@ pub fn start(app: &Arc<App>) {
             };
             let data = data_of(&app);
             let reacting = Arc::clone(&app);
-            let _ = tokio::task::spawn_blocking(move || archive::react(&reacting, &data)).await;
+            let _ = crate::spawn_blocking(move || archive::react(&reacting, &data)).await;
         }
     });
 }

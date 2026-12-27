@@ -480,11 +480,8 @@ async fn recover_project(call: ToolCall) -> Answer {
             async move {
                 let reader = app.clone();
                 let path = media.path.clone();
-                let known = tokio::task::spawn_blocking(move || {
-                    crate::hearing::transcript_of(&reader, &path)
-                })
-                .await
-                .map_err(|error| error.to_string())?;
+                let known =
+                    crate::blocking(move || crate::hearing::transcript_of(&reader, &path)).await?;
                 if known.is_some() || !prepare {
                     return Ok(known);
                 }
@@ -684,12 +681,10 @@ pub async fn reset(app: &std::sync::Arc<App>, id: &str) -> Result<(usize, String
         .store
         .get(id)
         .map_or(saved.project.clips.len(), |live| live.project.clips.len());
-    crate::diag::info(
+    crate::diag::info!(
         "reset",
-        &format!(
-            "{}: reset to the script's first layout ({clips} clips; voice-over {voiceover})",
-            saved.project.name
-        ),
+        "{}: reset to the script's first layout ({clips} clips; voice-over {voiceover})",
+        saved.project.name
     );
     Ok((clips, voiceover))
 }

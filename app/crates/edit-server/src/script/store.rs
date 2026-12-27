@@ -47,16 +47,15 @@ pub fn move_old_names(home: &Path) {
                 #[cfg(not(unix))]
                 let linked: std::io::Result<()> = Ok(());
                 if let Err(error) = linked {
-                    crate::diag::warn(
+                    crate::diag::warn!(
                         "script",
-                        &format!("couldn't leave a link at the old folder's name: {error}"),
+                        "couldn't leave a link at the old folder's name: {error}"
                     );
                 }
             }
-            Err(error) => crate::diag::warn(
-                "script",
-                &format!("couldn't move script mode's folder: {error}"),
-            ),
+            Err(error) => {
+                crate::diag::warn!("script", "couldn't move script mode's folder: {error}")
+            }
         }
     } else if real_folder {
         crate::diag::warn(
@@ -68,10 +67,7 @@ pub fn move_old_names(home: &Path) {
         let (old, new) = (home.join(old), home.join(new));
         if old.is_file() && !new.exists() {
             if let Err(error) = std::fs::rename(&old, &new) {
-                crate::diag::warn(
-                    "script",
-                    &format!("couldn't move {}: {error}", old.display()),
-                );
+                crate::diag::warn!("script", "couldn't move {}: {error}", old.display());
             }
         }
     }

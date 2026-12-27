@@ -315,12 +315,10 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
         Ok(None) => {
             finish(&app, &id);
             app.jobs.end(&key);
-            diag::info(
+            diag::info!(
                 "script",
-                &format!(
-                    "{id}: import done in {:.1} s",
-                    began.elapsed().as_secs_f64()
-                ),
+                "{id}: import done in {:.1} s",
+                began.elapsed().as_secs_f64()
             );
         }
         Ok(Some(mut wait)) => {
@@ -338,7 +336,7 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
             app.jobs.settle_with(&key, State::Waiting, wait);
         }
         Err(error) => {
-            diag::warn("script", &format!("{id}: the import stopped: {error}"));
+            diag::warn!("script", "{id}: the import stopped: {error}");
             fail(&app, &id, &error);
             app.jobs.settle(&key, State::Failed, Some(&error), None);
         }
@@ -446,9 +444,10 @@ async fn import(
                 if let Some(next) = next {
                     retry_at = Some(retry_at.map_or(next, |at| at.min(next)));
                 }
-                diag::warn(
+                diag::warn!(
                     "script",
-                    &format!("{id}: footage {file} didn't come in: {}", failure.message),
+                    "{id}: footage {file} didn't come in: {}",
+                    failure.message
                 );
                 file_row(app, id, &file, |row| {
                     if let Some(at) = next {
@@ -556,7 +555,7 @@ async fn import(
             let kind = crate::failure::Kind::Room;
             let retry_at = crate::failure::next_try(kind, 0, now_ms(), None, false);
             let line = crate::failure::wait_line(kind, &error, retry_at);
-            diag::warn("script", &format!("{id}: {line}"));
+            diag::warn!("script", "{id}: {line}");
             change(app, id, |job| {
                 job.remove("preparing");
                 job.insert("state".into(), json!("waiting"));
@@ -967,7 +966,7 @@ async fn keyframe_before(path: &Path, time: f64) -> Result<f64, String> {
     for window in [20.0, 120.0, 600.0] {
         let from = (time - window).max(0.0);
         let owned = path.to_path_buf();
-        let points = tokio::task::spawn_blocking(move || {
+        let points = crate::spawn_blocking(move || {
             edit_engine::probe::keyframes(
                 &owned,
                 edit_engine::probe::Span::Between(from, time + 0.001),
@@ -1052,12 +1051,10 @@ async fn cut(source: &Path, start: f64, to: f64, out: &Path, copy: bool) -> Resu
         if said.contains("No space left on device") {
             return Err("This computer is out of room to cut the footage's excerpts: make room, and Edit goes on by itself.".to_owned());
         }
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!(
-                "cutting an excerpt: {}",
-                crate::process::last_line(&said, "ffmpeg failed")
-            ),
+            "cutting an excerpt: {}",
+            crate::process::last_line(&said, "ffmpeg failed")
         );
         return Err("Couldn't cut an excerpt from the footage.".to_owned());
     }
@@ -1474,7 +1471,7 @@ async fn place(
         let imported = {
             let (app, id, key) = (Arc::clone(app), id.to_owned(), key.to_owned());
             let arrived = Arc::clone(arrived);
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 crate::import::script_media(
                     &app,
                     &id,
@@ -1485,8 +1482,7 @@ async fn place(
                     },
                 )
             })
-            .await
-            .map_err(|error| error.to_string())??
+            .await??
         };
         if let Some(error) = imported.errors.iter().find(|message| {
             crate::failure::surely_words(message) != Some(crate::failure::Kind::Room)
@@ -1975,7 +1971,7 @@ pub(crate) async fn widen_range(
     let origin = origin_of(file).map(|origin| excerpt_origin(&origin, &excerpt, &source));
     let imported = {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             crate::import::import_from(
                 &app,
                 &id,
@@ -1984,8 +1980,7 @@ pub(crate) async fn widen_range(
                 "agent",
             )
         })
-        .await
-        .map_err(|error| error.to_string())??
+        .await??
     };
     let media = imported.added.first().cloned().ok_or_else(|| {
         format!(
@@ -2029,7 +2024,7 @@ async fn fetch_recording(app: &Arc<App>, id: &str, file: &str) -> Result<(), Str
         crate::drive_import::download(app, &drive_dir(app).join(file), file, &name, &key, None)
             .await?;
     let (app, id, origin) = (Arc::clone(app), id.to_owned(), format!("drive:{file}"));
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         let imported = crate::import::import_from(
             &app,
             &id,
@@ -2054,8 +2049,7 @@ async fn fetch_recording(app: &Arc<App>, id: &str, file: &str) -> Result<(), Str
         crate::import::remember_added(&app, &id, &imported.added);
         Ok(())
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 async fn place_recording(app: &Arc<App>, id: &str, project: &Project, from_doc: bool) {
@@ -2179,7 +2173,7 @@ async fn follow_on(
                         ..Settled::default()
                     });
                 } else {
-                    diag::warn("script", &format!("{id}: the voice-over: {error}"));
+                    diag::warn!("script", "{id}: the voice-over: {error}");
                     after_line(app, id, "voiceover", "failed", Some(&error));
                 }
             }

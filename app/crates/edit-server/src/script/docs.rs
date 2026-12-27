@@ -209,14 +209,12 @@ pub async fn export_doc(
     let seconds = now_ms().saturating_sub(began) / 1000;
     match made {
         Ok(doc) => {
-            diag::info(
+            diag::info!(
                 "script",
-                &format!(
-                    "{}: {} Google Doc made in {seconds} s: {}",
-                    cloud::named(id, &title),
-                    if draft { "draft" } else { "full" },
-                    store::text(&doc, "url")
-                ),
+                "{}: {} Google Doc made in {seconds} s: {}",
+                cloud::named(id, &title),
+                if draft { "draft" } else { "full" },
+                store::text(&doc, "url")
             );
             if !draft {
                 let (doc_id, url) = (
@@ -240,12 +238,10 @@ pub async fn export_doc(
             Ok(doc)
         }
         Err(error) => {
-            diag::error(
+            diag::error!(
                 "script",
-                &format!(
-                    "{}: Google Doc export failed after {seconds} s: {error}",
-                    cloud::named(id, &title)
-                ),
+                "{}: Google Doc export failed after {seconds} s: {error}",
+                cloud::named(id, &title)
             );
             Err(error)
         }

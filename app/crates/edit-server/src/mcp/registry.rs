@@ -222,7 +222,7 @@ pub fn declared() -> &'static [Value] {
     TOOLS.get_or_init(|| match serde_json::from_str::<Vec<Value>>(DECLARED) {
         Ok(tools) => tools,
         Err(error) => {
-            crate::diag::warn("mcp", &format!("tools.json doesn't read: {error}"));
+            crate::diag::warn!("mcp", "tools.json doesn't read: {error}");
             Vec::new()
         }
     })

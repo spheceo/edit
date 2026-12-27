@@ -702,7 +702,7 @@ impl Exports {
         });
         records.insert(id.to_owned(), own);
         if let Err(error) = write_records(home, &records) {
-            crate::diag::warn("export", &format!("couldn't list {id}: {error}"));
+            crate::diag::warn!("export", "couldn't list {id}: {error}");
         }
     }
 
@@ -715,7 +715,7 @@ impl Exports {
         };
         own.retain(|one| !paths.contains(&one.path));
         if let Err(error) = write_records(home, &records) {
-            crate::diag::warn("export", &format!("couldn't unlist {id}'s parts: {error}"));
+            crate::diag::warn!("export", "couldn't unlist {id}'s parts: {error}");
         }
     }
 
@@ -744,7 +744,7 @@ impl Exports {
             own.retain(|r| r != &expected);
         }
         write_records(home, &records)?;
-        crate::diag::info("export", &format!("{id}: deleted the export {path}"));
+        crate::diag::info!("export", "{id}: deleted the export {path}");
         Ok(())
     }
 }
@@ -1155,12 +1155,11 @@ async fn lost_for(app: &Arc<App>, id: &str) -> Result<Option<String>, String> {
     };
     crate::missing_media::before_export(app, &mut (*live.project).clone()).await;
     let (worker, own) = (Arc::clone(app), id.to_owned());
-    let held = tokio::task::spawn_blocking(move || {
+    let held = crate::blocking(move || {
         let live = worker.store.get(&own)?;
         crate::missing_media::held_now(&worker, &live.project)
     })
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     if held.is_some() {
         crate::missing_media::keep_trying(app, id);
     }
@@ -1328,7 +1327,7 @@ pub async fn resolve_mark(app: &App, mark: &str) -> Result<Mark, String> {
     };
     let (path, code, name) = crate::channel_marks::picture_file(app, &picture).await?;
     let probing = path.clone();
-    let (probe, sha256) = tokio::task::spawn_blocking(move || {
+    let (probe, sha256) = crate::blocking(move || {
         let bytes = std::fs::read(&probing).map_err(|error| error.to_string())?;
         let sha: String = Sha256::digest(&bytes)
             .iter()
@@ -1336,8 +1335,7 @@ pub async fn resolve_mark(app: &App, mark: &str) -> Result<Mark, String> {
             .collect();
         edit_engine::media::probe(&probing).map(|probe| (probe, sha))
     })
-    .await
-    .map_err(|error| error.to_string())??;
+    .await??;
     if probe.kind != edit_core::MediaKind::Image {
         return Err(format!("{name} watermark isn't a picture"));
     }
@@ -1362,18 +1360,16 @@ fn with_mark(project: &Project, plan: &Plan, mark: &Mark) -> Result<Project, Str
         .insert(mark.logo.path.clone(), mark.sha256.clone());
     let spans = story_spans(project, plan.start, plan.end);
     let shown: i64 = spans.iter().map(|(a, b)| b - a).sum();
-    crate::diag::info(
+    crate::diag::info!(
         "watermark",
-        &format!(
-            "{}: {} at {}%, {}, over {} stretches of story ({} of {} s)",
-            project.name,
-            mark.logo.name,
-            (mark.look.opacity * 100.0).round(),
-            if mark.look.motion { "moving" } else { "still" },
-            spans.len(),
-            (shown as f64 / project.fps()).round(),
-            ((plan.end - plan.start) as f64 / project.fps()).round()
-        ),
+        "{}: {} at {}%, {}, over {} stretches of story ({} of {} s)",
+        project.name,
+        mark.logo.name,
+        (mark.look.opacity * 100.0).round(),
+        if mark.look.motion { "moving" } else { "still" },
+        spans.len(),
+        (shown as f64 / project.fps()).round(),
+        ((plan.end - plan.start) as f64 / project.fps()).round()
     );
     crate::channel_marks::with_watermark(
         project, plan.start, plan.end, &mark.logo, &spans, &mark.look,
@@ -1389,13 +1385,11 @@ fn make_room(app: &App, wanted: u64) {
     };
     let (report, _, _) = app.platform.cleaner.pass(&context, &limits, now_ms());
     if report.files > 0 {
-        crate::diag::info(
+        crate::diag::info!(
             "export",
-            &format!(
-                "made room for an export: {:.2} GB in {} files",
-                report.bytes as f64 / 1e9,
-                report.files
-            ),
+            "made room for an export: {:.2} GB in {} files",
+            report.bytes as f64 / 1e9,
+            report.files
         );
     }
 }
@@ -1696,7 +1690,7 @@ async fn prepare(
         let (worker, project) = (Arc::clone(app), Arc::clone(&live.project));
         let [start, end] = options.range.unwrap_or([0, i64::MAX]);
         let (asked, code) = (output.with_extension(""), extra.language.clone());
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             let own = default_export_path(worker.store.home(), &project);
             let own = crate::in_language::path_in(&own.to_string_lossy(), code.as_deref());
             (
@@ -1704,8 +1698,7 @@ async fn prepare(
                 Path::new(&own).with_extension("") != asked,
             )
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     };
     // Any name but the edit's own was given by whoever asked.
     extra.saved |= named;
@@ -1736,11 +1729,9 @@ async fn prepare(
     let expected = edit_engine::export::with_extension(&output, options.format);
     let Some(first) = waits.first().cloned() else {
         let (worker, own) = (Arc::clone(app), id.to_owned());
-        let path = tokio::task::spawn_blocking(move || {
-            start_live(&worker, &own, options, &output, extra, mark)
-        })
-        .await
-        .map_err(|error| error.to_string())??;
+        let path =
+            crate::blocking(move || start_live(&worker, &own, options, &output, extra, mark))
+                .await??;
         let stop = Arc::clone(&preparing.stop);
         drop(preparing);
         let cancelled = stop.load(Ordering::Acquire);
@@ -1848,13 +1839,12 @@ async fn prepare(
                 return Err(WAIT_CANCELLED.to_owned());
             }
             let worker = Arc::clone(&app);
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 // The edit as it is now: its renders landed in it while this waited.
                 let extra = Extra { rev: None, ..extra };
                 start(&worker, edit, options, &output, extra, mark)
             })
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
         }
         .await;
         if app.cloud_media.stopping.load(Ordering::Acquire) {
@@ -1886,7 +1876,7 @@ async fn prepare(
             Ok(_) => {}
             Err(_) if cancelled => say_unstarted(&app, &id, &shown, "cancelled", None),
             Err(why) => {
-                crate::diag::warn("export", &format!("{id}: {why}"));
+                crate::diag::warn!("export", "{id}: {why}");
                 say_unstarted(&app, &id, &shown, "failed", Some(why));
             }
         }
@@ -2357,7 +2347,7 @@ pub fn cancel_waiting(app: &App, id: &str) -> bool {
 /// Primes what the line reads off the async workers (the chip's name: a program on a Mac).
 pub fn attach(app: &Arc<App>) {
     let _ = app.exports.app.get_or_init(|| Arc::downgrade(app));
-    tokio::task::spawn_blocking(|| {
+    crate::spawn_blocking(|| {
         let _ = export_capacity::chip();
     });
 }
@@ -2692,7 +2682,7 @@ fn begin(
                         run(&thread_app, job);
                     });
                 if let Err(error) = spawned {
-                    crate::diag::error("export", &format!("couldn't start an export: {error}"));
+                    crate::diag::error!("export", "couldn't start an export: {error}");
                     release_one(&app);
                 }
             }),
@@ -2858,14 +2848,12 @@ fn run(app: &Arc<App>, job: Render) {
     let mut waits = false;
     match result {
         Ok(()) if !cancelled => {
-            crate::diag::info(
+            crate::diag::info!(
                 "export",
-                &format!(
-                    "{} exported {frames} frames in {took:.1}s ({:.1} frames/s) to {}",
-                    project.name,
-                    frames as f64 / took.max(1e-3),
-                    output.display()
-                ),
+                "{} exported {frames} frames in {took:.1}s ({:.1} frames/s) to {}",
+                project.name,
+                frames as f64 / took.max(1e-3),
+                output.display()
             );
             // This computer's pace, from the frames this run rendered alone (one that reused over half says little).
             let before = made.unwrap_or(0.0).clamp(0.0, 1.0);
@@ -2950,9 +2938,10 @@ fn run(app: &Arc<App>, job: Render) {
                 Ok(()) => listing.end("ok", None),
                 Err(error) => {
                     listing.fail(&error.to_string());
-                    crate::diag::warn(
+                    crate::diag::warn!(
                         "export",
-                        &format!("couldn't keep {}'s clip map: {error}", project.name),
+                        "couldn't keep {}'s clip map: {error}",
+                        project.name
                     );
                 }
             }
@@ -2960,7 +2949,7 @@ fn run(app: &Arc<App>, job: Render) {
             span.end("ok", None);
         }
         Ok(()) | Err(_) if cancelled => {
-            crate::diag::info("export", &format!("{} export cancelled", project.name));
+            crate::diag::info!("export", "{} export cancelled", project.name);
             ended = Some(("cancelled", 0.0, Map::new()));
             span.end("cancelled", Some("cancelled"));
             if !stretch {
@@ -2976,13 +2965,11 @@ fn run(app: &Arc<App>, job: Render) {
                     // Given up on by the engine, or the line dropped under it: waits and goes again by itself.
                     app.jobs.wait(&key, &failed, None);
                 } else if kind == Some(Kind::Passing) {
-                    crate::diag::warn(
+                    crate::diag::warn!(
                         "export",
-                        &format!(
-                            "{}: the connection dropped under the export ({}); it waits and goes again by itself",
-                            project.name,
-                            said.chars().take(160).collect::<String>()
-                        ),
+                        "{}: the connection dropped under the export ({}); it waits and goes again by itself",
+                        project.name,
+                        said.chars().take(160).collect::<String>()
                     );
                     app.jobs.wait(
                         &key,
@@ -2993,13 +2980,11 @@ fn run(app: &Arc<App>, job: Render) {
                         None,
                     );
                 } else if waits_on(kind) {
-                    crate::diag::warn(
+                    crate::diag::warn!(
                         "export",
-                        &format!(
-                            "{}: {}; it waits and goes again by itself",
-                            project.name,
-                            said.chars().take(160).collect::<String>()
-                        ),
+                        "{}: {}; it waits and goes again by itself",
+                        project.name,
+                        said.chars().take(160).collect::<String>()
                     );
                     app.jobs.wait(&key, &failed, None);
                 } else {
@@ -3365,10 +3350,11 @@ fn render_all(
                     resumed = export_bar::made_share(chunk_dir, None, None).map(|(_, made)| made);
                     render_space = room_now(resumed)?;
                     span.add("stalled_sources", 1.);
-                    crate::diag::warn("export", &format!(
-                        "{}: {error}. Downloading the original ({:.1} MB) and resuming from completed chunks",
-                        project.name, source.size as f64 / 1e6
-                    ));
+                    crate::diag::warn!(
+                        "export",
+                    "{}: {error}. Downloading the original ({:.1} MB) and resuming from completed chunks",
+                    project.name, source.size as f64 / 1e6
+                );
                     continue;
                 }
                 if export_bar::out_of_space(&error) {
@@ -3420,12 +3406,10 @@ fn render_all(
                         "the export stopped moving {tries} times (nothing new for {minutes} minutes each)"
                     )));
                 }
-                crate::diag::warn(
+                crate::diag::warn!(
                     "export",
-                    &format!(
-                        "{}: nothing new for {minutes} minutes; starting it again (the chunks made are kept)",
-                        project.name
-                    ),
+                    "{}: nothing new for {minutes} minutes; starting it again (the chunks made are kept)",
+                    project.name
                 );
                 emit(
                     "running",
@@ -3490,12 +3474,10 @@ fn watch_engine(
         options.hardware = false;
         // The abandoned job may still own the project's chunk folder.
         options.encoder = None;
-        crate::diag::warn(
+        crate::diag::warn!(
             "export",
-            &format!(
-                "{}: using software video encoding after an earlier render failed to stop",
-                reading.name
-            ),
+            "{}: using software video encoding after an earlier render failed to stop",
+            reading.name
         );
     }
     let spawned = std::thread::Builder::new()
@@ -3624,13 +3606,11 @@ fn watch_engine(
             cancel.store(true, Ordering::Release);
             let since = *sent_at.get_or_insert_with(Instant::now);
             if since.elapsed() >= abandon {
-                crate::diag::warn(
+                crate::diag::warn!(
                     "export",
-                    &format!(
-                        "{}: the engine didn't end its job within {} s of being stopped; left to itself",
-                        reading.name,
-                        abandon.as_secs()
-                    ),
+                    "{}: the engine didn't end its job within {} s of being stopped; left to itself",
+                    reading.name,
+                    abandon.as_secs()
                 );
                 break Ended::Abandoned;
             }
@@ -3726,12 +3706,10 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
     let project = match kept {
         Some(project) => project,
         None => {
-            crate::diag::warn(
+            crate::diag::warn!(
                 "export",
-                &format!(
-                    "{} (key {}): Exported as the edit is now: the timeline it was started with couldn't be read after the restart.",
-                    job.project, job.key
-                ),
+                "{} (key {}): Exported as the edit is now: the timeline it was started with couldn't be read after the restart.",
+                job.project, job.key
             );
             (*live.project).clone()
         }
@@ -3958,7 +3936,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 Some(mark) => Some(resolve_mark(&app, mark).await?),
                 None => None,
             };
-            tokio::task::spawn_blocking(move || resume(&app, &job, mark))
+            crate::spawn_blocking(move || resume(&app, &job, mark))
                 .await
                 .map_err(|error| Resume::from(format!("its restart crashed ({error})")))?
         }),

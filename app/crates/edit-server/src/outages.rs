@@ -169,7 +169,7 @@ impl Outages {
             // What resumes asks over new connections, not ones that died in the outage.
             crate::network::renew(&app).await;
             crate::cloud_media::previews_reconnected(&app);
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::spawn_blocking(move || {
                 jobs.wake_passing(&format!("{} answers again", to.name()));
             })
             .await;

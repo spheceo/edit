@@ -171,7 +171,7 @@ impl scoped::Session for Tools {
                     is_error: false,
                 },
                 Err(error) => {
-                    diag::warn("script", &format!("{}: {name} failed: {error}", session.id));
+                    diag::warn!("script", "{}: {name} failed: {error}", session.id);
                     ToolResult::text(error, true)
                 }
             }
@@ -449,9 +449,10 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<V
         Ok(sheet) => Ok(vec![sheet.to_json(), caption]),
         Err(error) => {
             // No sheet: the list alone still names each one.
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!("{}: the found pictures' sheet failed: {error}", session.id),
+                "{}: the found pictures' sheet failed: {error}",
+                session.id
             );
             Ok(vec![caption])
         }
@@ -465,9 +466,9 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
         return Ok("This script hasn't been shared for review, so there's no feedback on a review link. Say so.".to_owned());
     };
     if let Err(error) = reviews::poll(app, data).await {
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!("{id}: reading the review's notes before pulling them: {error}"),
+            "{id}: reading the review's notes before pulling them: {error}"
         );
     }
     let page = reviews::sheet(data, id);
@@ -522,9 +523,10 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
         .cloned()
         .collect();
     let brief = fixing::brief(&Replies::new(&fresh), &script, &notes);
-    diag::info(
+    diag::info!(
         "script",
-        &format!("{id}: the chat's agent pulled {} review notes", notes.len()),
+        "{id}: the chat's agent pulled {} review notes",
+        notes.len()
     );
     session.pulled.lock().extend(notes);
     Ok(brief)
@@ -541,10 +543,7 @@ async fn done_feedback(app: &App, session: &Session) -> Result<String, String> {
         );
     }
     if let Err(error) = reviews::poll(app, data).await {
-        diag::warn(
-            "script",
-            &format!("{id}: reading the review's notes back: {error}"),
-        );
+        diag::warn!("script", "{id}: reading the review's notes back: {error}");
     }
     let fresh = reviews::notes_of(data, id);
     let notes: Vec<_> = fresh

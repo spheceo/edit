@@ -105,7 +105,7 @@ pub async fn answer(
         _ => Err(format!("There's no tool {name} here.")),
     };
     if let Err(error) = &done {
-        diag::warn("web", &format!("{name} failed: {}", diag::scrub(error)));
+        diag::warn!("web", "{name} failed: {}", diag::scrub(error));
     }
     done
 }
@@ -261,7 +261,7 @@ pub(crate) async fn thumbnail(app: &App, id: &str) -> Option<Thumbnail> {
         let bytes = match sources::picture_bytes(app, &link).await {
             Ok(bytes) => bytes,
             Err(error) => {
-                diag::warn("web", &format!("{id}'s thumbnail: {error}"));
+                diag::warn!("web", "{id}'s thumbnail: {error}");
                 break;
             }
         };
@@ -634,12 +634,10 @@ async fn channel_videos(
         Ok(found) => found,
         Err(refused) => match listed_by_page(app, &link, order, most).await {
             Some(Ok(found)) => {
-                diag::info(
+                diag::info!(
                     "web",
-                    &format!(
-                        "a channel's videos read from its page: {}",
-                        diag::scrub(&refused.message)
-                    ),
+                    "a channel's videos read from its page: {}",
+                    diag::scrub(&refused.message)
                 );
                 found
             }
@@ -709,7 +707,7 @@ async fn channel_videos(
             ),
         ),
         Err(error) => {
-            diag::warn("web", &format!("a channel's thumbnails on a sheet: {error}"));
+            diag::warn!("web", "a channel's thumbnails on a sheet: {error}");
             (
                 Vec::new(),
                 " (Their thumbnails couldn't be put on a sheet; read_youtube shows one.)".to_owned(),

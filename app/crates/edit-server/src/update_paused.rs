@@ -95,10 +95,7 @@ pub async fn ask(app: &Arc<App>, pause: bool) -> Result<Value, String> {
             (false, why) => format!("It updates to {latest} by itself once idle (nobody using it for 20 minutes and nothing running). Now: {why}."),
         }
     };
-    diag::info(
-        "remote",
-        &format!("a bot asked for {latest} (pause: {pause})"),
-    );
+    diag::info!("remote", "a bot asked for {latest} (pause: {pause})");
     Ok(
         json!({ "updating": true, "build": current_build(), "to": latest, "running": running, "now": said }),
     )
@@ -149,12 +146,10 @@ fn hold(app: &Arc<App>) {
             }
             if since.get_or_insert_with(Instant::now).elapsed() > MOST {
                 app.updater.pausing.store(false, Ordering::Release);
-                diag::warn(
+                diag::warn!(
                     "remote",
-                    &format!(
-                        "the update waits for idle after all: {} still running after an hour",
-                        busy_with(&app).join(", ")
-                    ),
+                    "the update waits for idle after all: {} still running after an hour",
+                    busy_with(&app).join(", ")
                 );
                 carry_on(&app).await;
                 return;
@@ -187,7 +182,7 @@ pub fn restart(app: &Arc<App>, now: bool) -> Result<Value, String> {
             json!({ "restarting": true, "running": running, "now": "It's already getting ready to start again." }),
         );
     }
-    diag::warn("remote", &format!("a bot asked for a restart (now: {now})"));
+    diag::warn!("remote", "a bot asked for a restart (now: {now})");
     let said = if now || worth_waiting_for(running.clone()).is_empty() {
         let within = if crate::paid::count() > 0 {
             "within 3 minutes (a paid request gets its answer first)"
@@ -244,16 +239,13 @@ pub async fn pause_agents(app: &Arc<App>, asked: &mut BTreeSet<String>) {
     }
     let all: Vec<&String> = asked.iter().collect();
     if let Err(error) = std::fs::write(kept(app), json!(all).to_string()) {
-        diag::warn(
-            "remote",
-            &format!("agents not paused for the update: {error}"),
-        );
+        diag::warn!("remote", "agents not paused for the update: {error}");
         return;
     }
     for key in &new {
-        diag::info("remote", &format!("{key}: paused for the update"));
+        diag::info!("remote", "{key}: paused for the update");
         if let Err(error) = crate::agent::pause(app, key).await {
-            diag::warn("remote", &format!("pausing {key} for the update: {error}"));
+            diag::warn!("remote", "pausing {key} for the update: {error}");
         }
     }
 }
@@ -262,10 +254,7 @@ pub async fn pause_agents(app: &Arc<App>, asked: &mut BTreeSet<String>) {
 pub async fn carry_on(app: &Arc<App>) {
     let keys = read_kept(app);
     for (key, error) in crate::agent::carry_on(app, &keys).await {
-        diag::warn(
-            "remote",
-            &format!("carrying on {key} after the update: {error}"),
-        );
+        diag::warn!("remote", "carrying on {key} after the update: {error}");
         let project = crate::agent::project_of(&key).to_owned();
         let Some(live) = app.store.get(&project) else {
             continue;
@@ -294,7 +283,7 @@ pub fn keep_renders(app: &App) {
         return;
     }
     if let Err(error) = std::fs::write(kept_renders(app), json!(projects).to_string()) {
-        diag::warn("effects", &format!("graphics to draw again: {error}"));
+        diag::warn!("effects", "graphics to draw again: {error}");
     }
 }
 
@@ -312,9 +301,9 @@ async fn draw_on(app: &Arc<App>, projects: Vec<String>) {
             match start_renders(app, &project, None, Trigger::Manual { force: false }).await {
                 Ok(_) => {
                     why.clear();
-                    diag::info(
+                    diag::info!(
                         "effects",
-                        &format!("{project}: drawing its graphics on after the restart"),
+                        "{project}: drawing its graphics on after the restart"
                     );
                     break;
                 }
@@ -322,9 +311,9 @@ async fn draw_on(app: &Arc<App>, projects: Vec<String>) {
             }
         }
         if !why.is_empty() {
-            diag::warn(
+            diag::warn!(
                 "effects",
-                &format!("{project}: its graphics weren't drawn on after the restart: {why}"),
+                "{project}: its graphics weren't drawn on after the restart: {why}"
             );
         }
     }

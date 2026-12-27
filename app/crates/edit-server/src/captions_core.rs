@@ -70,10 +70,8 @@ pub async fn transcript_of(
             Stage::Ready => {
                 let target = app.media.paths(&path).transcript;
                 let read = target.clone();
-                let transcript = tokio::task::spawn_blocking(move || Transcript::read(&read))
+                let transcript = crate::blocking_option(move || Transcript::read(&read))
                     .await
-                    .ok()
-                    .flatten()
                     .ok_or_else(|| format!("{}'s transcript couldn't be read", media.name))?;
                 // Only the foreground timeline can request paid refinement. A background
                 // scan keeps its rough words until the editor chooses the cuts.
@@ -89,9 +87,10 @@ pub async fn transcript_of(
                         };
                         if changed {
                             if let Err(error) = crate::speakers::name_now(app, &path).await {
-                                diag::warn(
+                                diag::warn!(
                                     "speakers",
-                                    &format!("{}: naming the kept voices: {error}", media.name),
+                                    "{}: naming the kept voices: {error}",
+                                    media.name
                                 );
                             }
                             continue;
@@ -103,9 +102,10 @@ pub async fn transcript_of(
                     let cloud = media.cloud.as_ref().map(|cloud| cloud.source.clone());
                     if crate::voices::revoice(app, &path, &target, cloud.as_deref(), false).await {
                         if let Err(error) = crate::speakers::name_now(app, &path).await {
-                            diag::warn(
+                            diag::warn!(
                                 "speakers",
-                                &format!("{}: naming pyannote's voices: {error}", media.name),
+                                "{}: naming pyannote's voices: {error}",
+                                media.name
                             );
                         }
                         continue;
@@ -123,13 +123,11 @@ pub async fn transcript_of(
                 // Heard without the case's names: heard again with them (and those it had), once a run.
                 if !voiceover && reheard_for(&path, &transcript, &names) {
                     (reheard, revoiced) = (true, false);
-                    diag::info(
+                    diag::info!(
                         "media",
-                        &format!(
-                            "{}: heard again with the case's names ({})",
-                            media.name,
-                            names.len()
-                        ),
+                        "{}: heard again with the case's names ({})",
+                        media.name,
+                        names.len()
                     );
                     let names = crate::names::joined(&names, &transcript.keyterms);
                     hearing::transcribe(app, &path, true, &names, true, false);
@@ -205,10 +203,7 @@ pub fn cached_transcript(app: &App, media: &Media) -> Option<Transcript> {
     }
     let read = Transcript::read(&file);
     if read.is_none() {
-        diag::warn(
-            "media",
-            &format!("{}: its transcript couldn't be read", media.name),
-        );
+        diag::warn!("media", "{}: its transcript couldn't be read", media.name);
     }
     read
 }

@@ -254,18 +254,16 @@ fn run(input: &str, times: &[f64], outs: &[PathBuf], h: u32, media: &Media) -> b
     let ok = match crate::process::run(&crate::process::low_priority(&argv), RUN_TIME) {
         Ok(done) if done.status.success() => true,
         Ok(done) => {
-            diag::warn(
+            diag::warn!(
                 "timeline",
-                &format!(
-                    "frames of {}: {}",
-                    media.name,
-                    crate::process::last_line(&done.stderr_text(), "ffmpeg failed")
-                ),
+                "frames of {}: {}",
+                media.name,
+                crate::process::last_line(&done.stderr_text(), "ffmpeg failed")
             );
             false
         }
         Err(error) => {
-            diag::warn("timeline", &format!("frames of {}: {error}", media.name));
+            diag::warn!("timeline", "frames of {}: {error}", media.name);
             false
         }
     };
@@ -395,7 +393,7 @@ pub fn peaks_here(processor: &Processor, port: u16, media: &Media) -> Option<Pat
         match made {
             Ok(()) => Some(out.clone()),
             Err(error) => {
-                diag::warn("timeline", &format!("waveform of {}: {error}", media.name));
+                diag::warn!("timeline", "waveform of {}: {error}", media.name);
                 None
             }
         }

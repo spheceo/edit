@@ -687,12 +687,10 @@ async fn details_of(app: &App, id: &str) -> Result<Details, youtube::Unanswered>
                 let Some(found) = super::sources::relay_details(app, id).await else {
                     return Err(error);
                 };
-                diag::info(
+                diag::info!(
                     "script",
-                    &format!(
-                        "style reference {id}: its details came from the relay ({})",
-                        error.message
-                    ),
+                    "style reference {id}: its details came from the relay ({})",
+                    error.message
                 );
                 return Ok(Details {
                     title: found.title,
@@ -762,12 +760,10 @@ async fn words_of(
             stage("Hearing the video");
             match crate::transcribe::transcribe_file(app, &copy, &heard, &[], false).await {
                 Ok(()) => return Ok(()),
-                Err(error) => diag::warn(
+                Err(error) => diag::warn!(
                     "script",
-                    &format!(
-                        "style reference {id}: Edit's own copy wasn't heard ({}): fetching YouTube's",
-                        error.message()
-                    ),
+                    "style reference {id}: Edit's own copy wasn't heard ({}): fetching YouTube's",
+                    error.message()
                 ),
             }
             job.check()?;
@@ -796,12 +792,10 @@ async fn words_of(
             None
         }
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!(
-                    "style reference {id}: not heard ({}): reading its captions",
-                    error.message
-                ),
+                "style reference {id}: not heard ({}): reading its captions",
+                error.message
             );
             Some(error).filter(|error| error.retryable)
         }
@@ -1489,15 +1483,13 @@ async fn learn_now(
     }
     said.push(missed.join(" "));
     said.retain(|one| !one.is_empty());
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: learned the {name} style from {} reference(s){}{}",
-            store::text(script, "title"),
-            reads.len(),
-            if is_default { " (the default)" } else { "" },
-            if use_here { ", used here" } else { "" }
-        ),
+        "{}: learned the {name} style from {} reference(s){}{}",
+        store::text(script, "title"),
+        reads.len(),
+        if is_default { " (the default)" } else { "" },
+        if use_here { ", used here" } else { "" }
     );
     Ok(Some(Learned {
         title,

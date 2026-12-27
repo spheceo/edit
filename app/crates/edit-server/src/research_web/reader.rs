@@ -181,7 +181,7 @@ pub(super) async fn read(url: &str) -> Result<Page, String> {
         }
     }
     let key = url.to_owned();
-    let found = tokio::task::spawn_blocking(move || {
+    let found = crate::blocking(move || {
         let mut result = scrape(&binary, &key)?;
         if result.boolean("success") != Some(true) && result.string("code") == Some("FETCH_FAILED")
         {
@@ -189,8 +189,7 @@ pub(super) async fn read(url: &str) -> Result<Page, String> {
         }
         page(&key, &result)
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await??;
     let mut kept = KEPT.lock();
     kept.retain(|(key, _, _)| key != url);
     if kept.len() >= 24 {

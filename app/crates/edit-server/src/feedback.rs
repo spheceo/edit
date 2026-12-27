@@ -698,9 +698,9 @@ pub fn mark_carried(app: &Arc<App>, project: &str, version: i64, taken: u64) {
     let (app, project) = (Arc::clone(app), project.to_owned());
     tokio::spawn(async move {
         if let Err(error) = resolve_carried(&app, Some(&project)).await {
-            diag::warn(
+            diag::warn!(
                 "review",
-                &format!("{project}: marking the notes fixed in v{version}: {error}"),
+                "{project}: marking the notes fixed in v{version}: {error}"
             );
         }
     });
@@ -1246,7 +1246,7 @@ pub async fn box_stills(
                     dest.to_string_lossy().into_owned(),
                 ];
                 let folder = folder.clone();
-                tokio::task::spawn_blocking(move || {
+                crate::blocking(move || {
                     std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
                     let done = crate::process::run(&argv, Duration::from_secs(120))
                         .map_err(|error| error.to_string())?;
@@ -1260,7 +1260,6 @@ pub async fn box_stills(
                     }
                 })
                 .await
-                .map_err(|error| error.to_string())
                 .and_then(|done| done)
             }
             Err(error) => Err(error),
@@ -1269,7 +1268,7 @@ pub async fn box_stills(
             Ok(()) => {
                 out.insert(id.to_owned(), dest);
             }
-            Err(error) => diag::warn("review", &format!("the boxed frame for {id}: {error}")),
+            Err(error) => diag::warn!("review", "the boxed frame for {id}: {error}"),
         }
     }
     out
@@ -1334,12 +1333,10 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
             all.entry(project.to_owned()).or_insert(shared);
         }
     });
-    diag::info(
+    diag::info!(
         "review",
-        &format!(
-            "{project}: its review ({url}, v{}) was shared from another computer: taken in here",
-            listed.join(", v")
-        ),
+        "{project}: its review ({url}, v{}) was shared from another computer: taken in here",
+        listed.join(", v")
     );
     Ok(shared_of(&reviews::read(app), project))
 }
@@ -1563,9 +1560,9 @@ pub async fn queued_context(app: &Arc<App>, project: &Project) -> String {
         Ok(notes) if notes.is_empty() => return String::new(),
         Ok(notes) => notes,
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "notes",
-                &format!("{id}: taking queued notes for the message: {error}"),
+                "{id}: taking queued notes for the message: {error}"
             );
             return String::new();
         }
@@ -1644,10 +1641,7 @@ async fn requeue_after_turn(app: Arc<App>, project: String, ids: Vec<String>) {
     let rows = match app_notes(&app, &project).await {
         Ok(rows) => rows,
         Err(error) => {
-            diag::warn(
-                "notes",
-                &format!("{project}: putting unanswered notes back: {error}"),
-            );
+            diag::warn!("notes", "{project}: putting unanswered notes back: {error}");
             return;
         }
     };
@@ -1668,9 +1662,9 @@ async fn requeue_after_turn(app: Arc<App>, project: String, ids: Vec<String>) {
         }
     }
     if back > 0 {
-        diag::info(
+        diag::info!(
             "notes",
-            &format!("{project}: {back} note(s) the agent didn't answer went back in the queue"),
+            "{project}: {back} note(s) the agent didn't answer went back in the queue"
         );
     }
 }
@@ -1723,9 +1717,9 @@ async fn note_now(app: &App, project: &str, note: &str) -> Result<Option<NoteNow
                 text: str_of(&found, "text").unwrap_or_default().to_owned(),
             })),
         Err(error) => {
-            diag::warn(
+            diag::warn!(
                 "review",
-                &format!("{project}: reading {note} before marking it: {error}"),
+                "{project}: reading {note} before marking it: {error}"
             );
             Ok(None)
         }
@@ -2062,9 +2056,9 @@ pub async fn done_feedback(app: &Arc<App>, project: &str) -> Result<String, Stri
     }
     if app.cloud.enabled() {
         if let Err(error) = reviews::poll(app).await {
-            diag::warn(
+            diag::warn!(
                 "review",
-                &format!("{project}: reading the review's notes back: {error}"),
+                "{project}: reading the review's notes back: {error}"
             );
         }
     }
@@ -2232,18 +2226,16 @@ pub async fn pull(
         if caller.in_app {
             tokio::spawn(requeue_after_turn(Arc::clone(app), project.to_owned(), ids));
         }
-        diag::info(
+        diag::info!(
             "notes",
-            &format!(
-                "{}: {} fixing {} of the team's note(s)",
-                live.project.name,
-                if caller.in_app {
-                    "asked in the chat: the agent is".to_owned()
-                } else {
-                    format!("{} (over MCP) is", caller.key)
-                },
-                own.len()
-            ),
+            "{}: {} fixing {} of the team's note(s)",
+            live.project.name,
+            if caller.in_app {
+                "asked in the chat: the agent is".to_owned()
+            } else {
+                format!("{} (over MCP) is", caller.key)
+            },
+            own.len()
         );
     }
     if !mine.is_empty() {
@@ -2274,24 +2266,20 @@ pub async fn pull(
         if caller.in_app {
             with_fixes(app, |fixes| fixes.readying.insert(project.to_owned()));
             note_fix(app, project, Some((&ids, &before, at)));
-            diag::info(
+            diag::info!(
                 "review",
-                &format!(
-                    "{}: asked in the chat: the agent is fixing {} review note(s)",
-                    live.project.name,
-                    mine.len()
-                ),
+                "{}: asked in the chat: the agent is fixing {} review note(s)",
+                live.project.name,
+                mine.len()
             );
             follow_in_background(app, project, ids, 0);
         } else {
-            diag::info(
+            diag::info!(
                 "review",
-                &format!(
-                    "{}: {} (over MCP) took {} review note(s) to fix; Edit's agent isn't set on them",
-                    live.project.name,
-                    caller.key,
-                    mine.len()
-                ),
+                "{}: {} (over MCP) took {} review note(s) to fix; Edit's agent isn't set on them",
+                live.project.name,
+                caller.key,
+                mine.len()
             );
         }
         let mut message = fix_message(
@@ -2406,10 +2394,7 @@ fn follow_in_background(app: &Arc<App>, project: &str, ids: Vec<String>, wait: u
             tokio::time::sleep(Duration::from_millis(wait)).await;
         }
         if let Err(error) = follow_fix(&app, &project, &ids).await {
-            diag::warn(
-                "review",
-                &format!("{project}: the pulled feedback: {error}"),
-            );
+            diag::warn!("review", "{project}: the pulled feedback: {error}");
         }
         note_fix(&app, &project, None);
         with_fixes(&app, |fixes| fixes.readying.remove(&project));
@@ -2471,14 +2456,12 @@ async fn follow_fix(app: &Arc<App>, project: &str, ids: &[String]) -> Result<(),
         }
         let line = format!("{} of the {} review notes weren't answered in that turn: they're still open. Ask to pull the feedback again to carry on.", unanswered.len(), ids.len());
         crate::agent::note(app, project, &line);
-        diag::info(
+        diag::info!(
             "review",
-            &format!(
-                "{}: the feedback fix's turn left {} of {} note(s) unanswered; left open, nothing sent back",
-                after.project.name,
-                unanswered.len(),
-                ids.len()
-            ),
+            "{}: the feedback fix's turn left {} of {} note(s) unanswered; left open, nothing sent back",
+            after.project.name,
+            unanswered.len(),
+            ids.len()
         );
     }
     let state = reviews::read(app);
@@ -2492,13 +2475,11 @@ async fn follow_fix(app: &Arc<App>, project: &str, ids: &[String]) -> Result<(),
                 .is_some_and(Value::is_object)
         })
         .count();
-    diag::info(
+    diag::info!(
         "review",
-        &format!(
-            "{}: the feedback fix ended ({count} of {} note(s) fixed); nothing is shared until someone shares it",
-            after.project.name,
-            ids.len()
-        ),
+        "{}: the feedback fix ended ({count} of {} note(s) fixed); nothing is shared until someone shares it",
+        after.project.name,
+        ids.len()
     );
     Ok(())
 }
@@ -2525,12 +2506,10 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
             .map(str::to_owned)
             .collect();
         with_fixes(&app, |fixes| fixes.readying.insert(job.project.clone()));
-        diag::info(
+        diag::info!(
             "review",
-            &format!(
-                "{}: following the feedback fix a restart cut short",
-                job.project
-            ),
+            "{}: following the feedback fix a restart cut short",
+            job.project
         );
         follow_in_background(&app, &job.project, ids, (follow_ms() * 6).min(30_000));
         Ok(())
@@ -2555,9 +2534,9 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
         return Err("no such project".into());
     }
     if let Err(error) = adopt(app, &project).await {
-        diag::warn(
+        diag::warn!(
             "review",
-            &format!("{project}: taking in its review from the cloud: {error}"),
+            "{project}: taking in its review from the cloud: {error}"
         );
     }
     let path = call.string("path").map(str::to_owned);

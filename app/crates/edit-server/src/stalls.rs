@@ -140,7 +140,7 @@ pub fn tell(
     minutes: u32,
     graphic: Option<(&str, u32)>,
 ) {
-    crate::diag::warn("stalls", &format!("{project}: {text}"));
+    crate::diag::warn!("stalls", "{project}: {text}");
     let mut data = json!({ "stage": stage, "minutes": minutes });
     if let (Some(fields), Some((name, times))) = (data.as_object_mut(), graphic) {
         fields.insert("effect".into(), json!(name));
@@ -158,7 +158,7 @@ pub fn start(app: &Arc<App>) {
         loop {
             tokio::time::sleep(LOOK).await;
             let Some(app) = weak.upgrade() else { return };
-            let looked = tokio::task::spawn_blocking(move || {
+            let looked = crate::spawn_blocking(move || {
                 watch.look(&app);
                 watch
             })

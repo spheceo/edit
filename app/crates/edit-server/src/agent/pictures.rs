@@ -87,7 +87,7 @@ pub(super) fn start_pruning(app: &Arc<App>) {
             else {
                 return;
             };
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::spawn_blocking(move || {
                 prune_tool_pictures(&root, std::time::SystemTime::now(), 2 * 1024 * 1024 * 1024);
             })
             .await;
@@ -233,7 +233,7 @@ where
             } else {
                 let file = source.clone();
                 let roots = roots.to_vec();
-                let read = tokio::task::spawn_blocking(move || {
+                let read = crate::spawn_blocking(move || {
                     let path = picture_file(&file, &roots)?;
                     let ext = path
                         .extension()?
@@ -256,10 +256,7 @@ where
                         key.rsplit('/').next().unwrap_or(&key)
                     )),
                     Err(error) => {
-                        diag::warn(
-                            S::KIND,
-                            &format!("{id}: a picture in Claude's answer: {error}"),
-                        );
+                        diag::warn!(S::KIND, "{id}: a picture in Claude's answer: {error}");
                         None
                     }
                 }
@@ -430,10 +427,7 @@ pub async fn share_picture(app: &Arc<App>, project: &str, file: &Path) {
         Err(error) => Err(error.to_string()),
     };
     if let Err(error) = sent {
-        diag::warn(
-            "agent",
-            &format!("a chat picture to the cloud ({key}): {error}"),
-        );
+        diag::warn!("agent", "a chat picture to the cloud ({key}): {error}");
     } else {
         app.agent.state.lock().shared_pictures.insert(key);
     }
@@ -456,19 +450,16 @@ pub async fn fetch_picture(
     let dest = folder.join(name);
     let _ = tokio::fs::create_dir_all(folder).await;
     if let Err(error) = app.cloud.download(&key, &dest, None).await {
-        diag::warn(
-            "agent",
-            &format!("a chat picture from the cloud ({key}): {error}"),
-        );
+        diag::warn!("agent", "a chat picture from the cloud ({key}): {error}");
         return None;
     }
     let bytes = tokio::fs::read(&dest).await.ok()?;
     let extension = name.rsplit('.').next().unwrap_or("png");
     if name_of(&bytes, extension) != name {
         let _ = tokio::fs::remove_file(&dest).await;
-        diag::warn(
+        diag::warn!(
             "agent",
-            &format!("a chat picture from the cloud ({key}) isn't the one its name says"),
+            "a chat picture from the cloud ({key}) isn't the one its name says"
         );
         return None;
     }
@@ -513,7 +504,7 @@ pub async fn show(app: &Arc<App>, key: &str, id: &str) {
     let folder = app.store.uploads_dir(&owner).join(CHAT_PICTURES);
     let (project, picture_folder) = (owner.clone(), folder.clone());
     let from = Arc::clone(app);
-    let placed = tokio::task::spawn_blocking(move || {
+    let placed = crate::spawn_blocking(move || {
         let roots = shown_from(&from, &project);
         let mut kept = Vec::new();
         let text = inline_pictures(&text, |source| {
@@ -576,7 +567,7 @@ pub async fn attached(
             continue;
         };
         let (source, dir2, media2) = (PathBuf::from(&found.path), dir.clone(), media.clone());
-        let made = tokio::task::spawn_blocking(move || to_jpeg(&source, &dir2, &media2))
+        let made = crate::spawn_blocking(move || to_jpeg(&source, &dir2, &media2))
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
         match made {
@@ -585,12 +576,10 @@ pub async fn attached(
                 data: base64::engine::general_purpose::STANDARD.encode(bytes),
                 mime: "image/jpeg".to_owned(),
             }),
-            Err(error) => diag::warn(
+            Err(error) => diag::warn!(
                 "agent",
-                &format!(
-                    "an attached picture ({}) couldn't be given to the model: {error}",
-                    one.name
-                ),
+                "an attached picture ({}) couldn't be given to the model: {error}",
+                one.name
             ),
         }
     }

@@ -805,7 +805,7 @@ async fn import_now(
     let root = app.store.uploads_dir(id).join("drive");
     // The size scan and a possible foreground cleanup both do blocking disk I/O.
     let owner = Arc::clone(app);
-    let (root, files) = tokio::task::spawn_blocking(move || {
+    let (root, files) = crate::blocking(move || {
         let coming = files
             .iter()
             .map(|one| {
@@ -819,8 +819,7 @@ async fn import_now(
         crate::cache_cleanup::admit(&owner, &root, needed, "This import", "import it again")?;
         Ok::<_, String>((root, files))
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await??;
     let mut paths = Vec::new();
     let mut fetched = Vec::new();
     for one in &files {
@@ -846,11 +845,10 @@ async fn import_now(
     let (importing, from) = (Arc::clone(app), origin.to_owned());
     let imported = {
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             crate::import::import_from(&importing, &id, &fetched, place_all, &from)
         })
-        .await
-        .map_err(|error| error.to_string())??
+        .await??
     };
     let mut imported = imported;
     if place && !place_all {
@@ -889,7 +887,10 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
             let (app, project, key) = (Arc::clone(&app), job.project.clone(), job.key.clone());
             tokio::spawn(async move {
                 if let Err(error) = run(&app, &key, &project, &url, place, &origin, true).await {
-                    crate::diag::warn("drive", &format!("{project}: the Drive footage a restart cut off didn't come in: {error}"));
+                    crate::diag::warn!(
+                        "drive",
+                        "{project}: the Drive footage a restart cut off didn't come in: {error}"
+                    );
                 }
             });
             Ok(())

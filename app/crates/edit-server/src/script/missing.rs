@@ -229,7 +229,7 @@ pub fn schedule(app: &App, id: &str, script: &Value) {
 pub async fn build_if_waiting(app: &Arc<App>, id: &str) -> bool {
     crate::skills::refresh(app).await;
     let (app, id) = (Arc::clone(app), id.to_owned());
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         super::imports::start_first_build(&app, &id) == super::imports::FirstBuild::Started
     })
     .await
@@ -244,7 +244,7 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
     let dir =
         store::script_dir(&data, id).map_err(|_| Resume::Gone("the script is gone".to_owned()))?;
     let read = dir.clone();
-    let script = tokio::task::spawn_blocking(move || store::read(&read))
+    let script = crate::spawn_blocking(move || store::read(&read))
         .await
         .ok()
         .and_then(Result::ok)
@@ -261,7 +261,7 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
     let now = now_ms();
     if app.script.working(id) {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             let mut later = script;
             for one in store::object(&mut later)
                 .get_mut("missing")
@@ -337,13 +337,13 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
         .filter_map(|(which, got)| got.err().map(|error| (which, error)))
         .collect();
     for (which, error) in &failed {
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!("{name}: missing recording {which} still didn't come in: {error}"),
+            "{name}: missing recording {which} still didn't come in: {error}"
         );
     }
     let (doing, which) = (Arc::clone(app), id.to_owned());
-    let after = tokio::task::spawn_blocking(move || {
+    let after = crate::blocking_option(move || {
         let saved = doing.script.update(
             &dir,
             |script| {
@@ -379,15 +379,11 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
         schedule(&doing, &which, &script);
         Some(holding(&script).is_empty())
     })
-    .await
-    .ok()
-    .flatten();
+    .await;
     if after == Some(true) {
-        diag::info(
+        diag::info!(
             "script",
-            &format!(
-                "{name}: its missing footage's quick tries are over: writing starts without it"
-            ),
+            "{name}: its missing footage's quick tries are over: writing starts without it"
         );
         build_if_waiting(app, id).await;
     }

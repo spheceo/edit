@@ -115,7 +115,7 @@ pub(crate) async fn projects_for_visible(
     let stale: Vec<super::Needed> = {
         let app = Arc::clone(app);
         let id = project.id.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             app.effects
                 .needed_for(&app.store, &id, |name| names.contains(name))
         })
@@ -200,12 +200,9 @@ pub(crate) async fn projects_for_visible(
             let app = Arc::clone(app);
             let id = project.id.clone();
             let effect = effect.clone();
-            tokio::task::spawn_blocking(move || {
-                super::look::draw_frames(&app, &id, &effect, &indexes)
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result: Result<(String, Vec<(u64, std::path::PathBuf)>), String>| result)
+            crate::blocking(move || super::look::draw_frames(&app, &id, &effect, &indexes))
+                .await
+                .and_then(|result: Result<(String, Vec<(u64, std::path::PathBuf)>), String>| result)
         };
         match result {
             Ok((_, files)) => {

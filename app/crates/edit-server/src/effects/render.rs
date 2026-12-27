@@ -206,18 +206,21 @@ impl Running {
             "percent": if pace.frames>0 {round(done as f64 * 100. / pace.frames as f64)} else {0.},
             "at":now,
         });
+        let Value::Object(fields) = &mut row else {
+            return row;
+        };
         if pace.drawn > done {
-            row["in_progress"] = json!(pace.drawn - done);
+            fields.insert("in_progress".to_owned(), json!(pace.drawn - done));
         }
         if let Some(fps) = pace.fps {
-            row["per_second"] = json!(round(fps));
+            fields.insert("per_second".to_owned(), json!(round(fps)));
         }
         if let Some(left) = pace.left_s {
-            row["eta_seconds"] = json!(left);
+            fields.insert("eta_seconds".to_owned(), json!(left));
         }
         let (times, why) = self.started_over();
         if times > 0 {
-            row["started_over"] = json!({"times":times,"why":why});
+            fields.insert("started_over".to_owned(), json!({"times":times,"why":why}));
         }
         row
     }
@@ -233,19 +236,17 @@ impl Running {
         };
         self.pieces.lock().clear();
         self.drawn.store(0, Ordering::Release);
-        crate::diag::warn(
+        crate::diag::warn!(
             "effects",
-            &format!(
-                "{}: {} starts over from its first frame ({lost} of {} were drawn{}): {why}",
-                self.project,
-                self.name,
-                self.frames.load(Ordering::Acquire),
-                if times > 1 {
-                    format!("; time {times}")
-                } else {
-                    String::new()
-                },
-            ),
+            "{}: {} starts over from its first frame ({lost} of {} were drawn{}): {why}",
+            self.project,
+            self.name,
+            self.frames.load(Ordering::Acquire),
+            if times > 1 {
+                format!("; time {times}")
+            } else {
+                String::new()
+            },
         );
     }
 
@@ -606,7 +607,7 @@ pub fn render_soon(app: &Arc<App>, project: &str) {
             return;
         }
         if let Err(error) = start_renders(&app, &id, None, Trigger::Automatic).await {
-            crate::diag::warn("effects", &format!("{id}: starting its renders: {error}"));
+            crate::diag::warn!("effects", "{id}: starting its renders: {error}");
         }
     });
     if let Some(before) = renders
@@ -629,7 +630,7 @@ pub async fn request<'a>(
     let work = app.effects.renders.begin_preparation(project)?;
     let projects = Arc::clone(&app.cloud_projects);
     let id = project.to_owned();
-    tokio::task::spawn_blocking(move || {
+    crate::blocking(move || {
         projects.may_write_blocking(&id, false, true)?;
         if let Some(why) = projects.background_refusal(&id, true) {
             return Err(why);
@@ -637,8 +638,7 @@ pub async fn request<'a>(
         projects.asked(&id);
         Ok::<_, String>(())
     })
-    .await
-    .map_err(|error| error.to_string())??;
+    .await??;
     Ok(Some(work))
 }
 
@@ -671,7 +671,7 @@ pub async fn start_renders(
         let project = project.to_owned();
         let only = only.map(str::to_owned);
         async move {
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 app.effects.needed_for(&app.store, &project, |name| {
                     only.as_deref().is_none_or(|only| name == only)
                 })
@@ -860,19 +860,45 @@ pub(crate) async fn repair_missing(app: &Arc<App>, project: &str, name: &str, ke
         name.to_owned(),
         key.to_owned(),
     );
-    let _ = tokio::task::spawn_blocking(move || {
-        if !effect_cloud::may_repair(&app, &project) { return; }
-        let Some(live) = app.store.get(&project) else { return; };
-        let Some(media) = live.project.media.iter().find(|media| names_render(media, &name, &key)) else { return; };
-        let Some(source) = media.effect_key.as_deref() else { return; };
-        let effect = app.effects.read_effect(&app.store, &project, &name, super::Frame::of(&live.project))
-            .filter(|effect| app.effects.matches_render(&project, effect, source));
-        let Some(effect) = effect else {
-            crate::diag::warn("effects", &format!("{project}: cannot redraw {key} until the code for {name} version {source} is here"));
+    let _ = crate::spawn_blocking(move || {
+        if !effect_cloud::may_repair(&app, &project) {
+            return;
+        }
+        let Some(live) = app.store.get(&project) else {
             return;
         };
-        queue_render(&app, &project, &name, &effect.key, RenderUpload::Restore(key), "restoring a missing render");
-    }).await;
+        let Some(media) = live
+            .project
+            .media
+            .iter()
+            .find(|media| names_render(media, &name, &key))
+        else {
+            return;
+        };
+        let Some(source) = media.effect_key.as_deref() else {
+            return;
+        };
+        let effect = app
+            .effects
+            .read_effect(&app.store, &project, &name, super::Frame::of(&live.project))
+            .filter(|effect| app.effects.matches_render(&project, effect, source));
+        let Some(effect) = effect else {
+            crate::diag::warn!(
+                "effects",
+                "{project}: cannot redraw {key} until the code for {name} version {source} is here"
+            );
+            return;
+        };
+        queue_render(
+            &app,
+            &project,
+            &name,
+            &effect.key,
+            RenderUpload::Restore(key),
+            "restoring a missing render",
+        );
+    })
+    .await;
 }
 
 fn queue_render(
@@ -901,12 +927,10 @@ fn queue_render(
     };
     let missing = app.effects.fonts_missing(&app.store, project, name);
     if !missing.is_empty() {
-        crate::diag::warn(
+        crate::diag::warn!(
             "effects",
-            &format!(
-                "{project}: {name} is rendered with fonts it names and hasn't, in a stand-in: {}",
-                missing.join(", ")
-            ),
+            "{project}: {name} is rendered with fonts it names and hasn't, in a stand-in: {}",
+            missing.join(", ")
         );
     }
     let app = Arc::clone(app);
@@ -919,18 +943,22 @@ fn queue_render(
                 app.effects.renders.failed.lock().remove(&slot);
                 app.effects.renders.failures.lock().remove(&slot);
             }
-            Err(Ended::Cancelled) => crate::diag::info(
+            Err(Ended::Cancelled) => crate::diag::info!(
                 "effects",
-                &format!("{}: {}'s render was cancelled", render.project, render.name),
+                "{}: {}'s render was cancelled",
+                render.project,
+                render.name
             ),
             Err(Ended::Outdated) => {
                 // Its code changed under it: drawn again once the code has settled.
                 render_soon(&app, &render.project);
             }
             Err(Ended::Failed(said)) => {
-                crate::diag::warn(
+                crate::diag::warn!(
                     "effects",
-                    &format!("{}: {} didn't render: {said}", render.project, render.name),
+                    "{}: {} didn't render: {said}",
+                    render.project,
+                    render.name
                 );
                 let at = Instant::now();
                 let again = tried_again(&said) && !render.replacing();
@@ -1044,7 +1072,7 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
     let software = {
         let app = Arc::clone(app);
         let render = Arc::clone(render);
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             folder(&app.store, &render.project, &render.name)
                 .is_ok_and(|dir| chunks::software(&dir))
         })
@@ -1092,10 +1120,7 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
                 retried = true;
                 render.started.store(false, Ordering::Release);
                 ticket.release();
-                crate::diag::warn(
-                    "effects",
-                    &format!("{}: {why}; reopening the renderer", render.name),
-                );
+                crate::diag::warn!("effects", "{}: {why}; reopening the renderer", render.name);
             }
             Err(why) => return Err(why),
         }
@@ -1121,7 +1146,7 @@ async fn wait_for_room(app: &Arc<App>, render: &Arc<Running>, why: String) -> Re
     } else {
         String::new()
     };
-    crate::diag::warn("effects", &format!("{}: {why}{kept}", render.project));
+    crate::diag::warn!("effects", "{}: {why}{kept}", render.project);
     let first = render.short.lock().is_empty();
     render.short.lock().clone_from(&why);
     if first {
@@ -1146,7 +1171,7 @@ async fn wait_for_room(app: &Arc<App>, render: &Arc<Running>, why: String) -> Re
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         let (app, render) = (Arc::clone(app), Arc::clone(render));
-        let short = tokio::task::spawn_blocking(move || {
+        let short = crate::spawn_blocking(move || {
             let live = app.store.get(&render.project)?;
             let left = render
                 .frames
@@ -1205,7 +1230,7 @@ async fn draw_turn(
         let app = Arc::clone(app);
         let render = Arc::clone(render);
         let ticket = Arc::clone(ticket);
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             current(&app, &render)?;
             Ok(draw(&app, &render, &ticket, software))
         })
@@ -1527,15 +1552,13 @@ fn draw(
             done.frames,
             started.elapsed().as_secs_f64(),
         );
-        crate::diag::info(
+        crate::diag::info!(
             "effects",
-            &format!(
-                "{}: {} rendered by Edit's compositor ({} frames in {:.1} s)",
-                render.project,
-                render.name,
-                done.frames,
-                started.elapsed().as_secs_f64()
-            ),
+            "{}: {} rendered by Edit's compositor ({} frames in {:.1} s)",
+            render.project,
+            render.name,
+            done.frames,
+            started.elapsed().as_secs_f64()
         );
         return Ok(Some(out));
     }
@@ -1558,12 +1581,10 @@ fn draw(
             {
                 let made = render.pieces.lock().len() as u64;
                 render.webkit_broke.store(made, Ordering::Release);
-                crate::diag::warn(
+                crate::diag::warn!(
                     "effects",
-                    &format!(
-                        "{}: {}'s page broke in WebKit ({error}); opening it again and going on from what it has drawn",
-                        render.project, render.name
-                    ),
+                    "{}: {}'s page broke in WebKit ({error}); opening it again and going on from what it has drawn",
+                    render.project, render.name
                 );
                 return Ok(None);
             }
@@ -1575,12 +1596,11 @@ fn draw(
                         "WebKit can't draw it any further, so Chrome draws it all",
                     );
                 }
-                crate::diag::warn(
+                crate::diag::warn!(
                     "effects",
-                    &format!(
-                        "{}: {}'s render failed in WebKit ({error}); drawing it in Chrome",
-                        render.project, render.name
-                    ),
+                    "{}: {}'s render failed in WebKit ({error}); drawing it in Chrome",
+                    render.project,
+                    render.name
                 );
                 // The card was waited for already.
                 let wait = if error == NO_WEBKIT {
@@ -1604,17 +1624,15 @@ fn draw(
     if made > 0 {
         crate::export_speeds::note_graphic(app.store.home(), map, made, spent.as_secs_f64());
     }
-    crate::diag::info(
+    crate::diag::info!(
         "effects",
-        &format!(
-            "{}: {} rendered in {} ({} frames in {:.1} s, {} of them by spare pages)",
-            render.project,
-            render.name,
-            render.engine.lock(),
-            render.frames.load(Ordering::Acquire),
-            started.elapsed().as_secs_f64(),
-            render.shared.load(Ordering::Acquire)
-        ),
+        "{}: {} rendered in {} ({} frames in {:.1} s, {} of them by spare pages)",
+        render.project,
+        render.name,
+        render.engine.lock(),
+        render.frames.load(Ordering::Acquire),
+        started.elapsed().as_secs_f64(),
+        render.shared.load(Ordering::Acquire)
     );
     Ok(Some(out))
 }
@@ -1952,7 +1970,7 @@ fn check(app: &App, render: &Running, out: &Path) -> Result<Checked, Ended> {
 async fn place(app: &Arc<App>, render: &Arc<Running>, out: PathBuf) -> Result<(), Ended> {
     let checked = {
         let (app, render, out) = (Arc::clone(app), Arc::clone(render), out.clone());
-        tokio::task::spawn_blocking(move || check(&app, &render, &out))
+        crate::spawn_blocking(move || check(&app, &render, &out))
             .await
             .map_err(|error| Ended::Failed(format!("checking the render: {error}")))??
     };
@@ -1977,18 +1995,17 @@ async fn place(app: &Arc<App>, render: &Arc<Running>, out: PathBuf) -> Result<()
         .and_then(|made| made.cloud.as_ref())
         .map(|cloud| cloud.original.clone());
     if let RenderUpload::Restore(key) = &render.upload {
-        crate::diag::info(
+        crate::diag::info!(
             "effects",
-            &format!(
-                "{}: redrew {} and restored {key}",
-                render.project, render.name
-            ),
+            "{}: redrew {} and restored {key}",
+            render.project,
+            render.name
         );
         app.media.preview_landed(key);
     }
     let placed = {
         let (app, render) = (Arc::clone(app), Arc::clone(render));
-        tokio::task::spawn_blocking(move || place_checked(&app, &render, &out, checked, made))
+        crate::spawn_blocking(move || place_checked(&app, &render, &out, checked, made))
             .await
             .map_err(|error| Ended::Failed(format!("putting its render in crashed ({error})")))?
     };

@@ -102,7 +102,7 @@ pub fn signed_in(home: &Path) {
         leaving.state = State::Over;
         leaving.said = false;
         if let Err(error) = write(home, &leaving) {
-            diag::warn("offboard", &format!("keeping that it's over: {error}"));
+            diag::warn!("offboard", "keeping that it's over: {error}");
         }
     }
 }
@@ -198,16 +198,17 @@ async fn said(app: &Arc<App>) -> bool {
     if !heard {
         return false;
     }
-    diag::info(
+    diag::info!(
         "offboard",
-        &format!("the accounts site knows: {state}, {} kept", leaving.kept),
+        "the accounts site knows: {state}, {} kept",
+        leaving.kept
     );
     if matches!(leaving.state, State::Cleared | State::Kept | State::Over) {
         let _ = std::fs::remove_file(file(&home));
     } else {
         leaving.said = true;
         if let Err(error) = write(&home, &leaving) {
-            diag::warn("offboard", &format!("keeping that it's said: {error}"));
+            diag::warn!("offboard", "keeping that it's said: {error}");
         }
     }
     true

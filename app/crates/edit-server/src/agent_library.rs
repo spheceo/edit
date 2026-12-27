@@ -291,7 +291,7 @@ pub async fn put_files(
     only: Option<&[String]>,
 ) -> Result<Vec<File>, String> {
     let folder = dir.to_owned();
-    let files: Vec<String> = tokio::task::spawn_blocking(move || checked_walk(&folder))
+    let files: Vec<String> = crate::spawn_blocking(move || checked_walk(&folder))
         .await
         .map_err(failed)?
         .map_err(failed)?
@@ -305,7 +305,7 @@ pub async fn put_files(
             let copy = copies.path().join(at.to_string());
             let from = dir.join(&path);
             async move {
-                tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                crate::spawn_blocking(move || -> std::io::Result<_> {
                     let size = std::fs::copy(from, &copy)?;
                     let sha256 = sha256_file(&copy)?;
                     Ok((File { path, sha256, size }, copy))
@@ -522,7 +522,7 @@ pub(crate) async fn get_files_from(
                 let expected = file.clone();
                 let copy = target.clone();
                 // Verify the bytes copied, not a path that can change between hash and copy.
-                let same = tokio::task::spawn_blocking(move || {
+                let same = crate::spawn_blocking(move || {
                     std::fs::symlink_metadata(&here)
                         .is_ok_and(|m| m.is_file() && m.len() == expected.size)
                         && std::fs::copy(&here, &copy).is_ok()
@@ -539,7 +539,7 @@ pub(crate) async fn get_files_from(
                         .await
                         .map_err(|e| e.message().to_owned())?;
                     let expected = file.clone();
-                    if !tokio::task::spawn_blocking(move || matches_file(&target, &expected))
+                    if !crate::spawn_blocking(move || matches_file(&target, &expected))
                         .await
                         .map_err(failed)?
                     {

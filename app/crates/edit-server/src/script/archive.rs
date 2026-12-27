@@ -335,17 +335,15 @@ fn free_here(app: &App, data: &Path, id: &str, dir: &Path) {
     } else {
         storage::purge(dir)
     };
-    diag::info(
+    diag::info!(
         "script",
-        &format!(
-            "{}: archived by {}; its footage deleted here ({} MB)",
-            cloud::named(id, ""),
-            match archived_by(found) {
-                "" => "Repack",
-                by => by,
-            },
-            freed / 1_000_000
-        ),
+        "{}: archived by {}; its footage deleted here ({} MB)",
+        cloud::named(id, ""),
+        match archived_by(found) {
+            "" => "Repack",
+            by => by,
+        },
+        freed / 1_000_000
     );
     change_local(data, id, |one| {
         one.insert("purgedFor".to_owned(), json!(at));
@@ -397,12 +395,10 @@ fn carry_on(app: &Arc<App>, data: &Path, id: &str) {
     }
     .and_then(|()| start_back(app, data, id));
     if let Err(error) = started {
-        diag::warn(
+        diag::warn!(
             "script",
-            &format!(
-                "{}: bringing its footage back didn't start: {error}",
-                cloud::named(id, "")
-            ),
+            "{}: bringing its footage back didn't start: {error}",
+            cloud::named(id, "")
         );
     }
 }
@@ -422,14 +418,12 @@ pub async fn on_open(app: Arc<App>, id: String) {
                     && may_try(read(&local_path(&data)).get(&id), now_ms())
         }
     };
-    if !tokio::task::spawn_blocking(due.clone())
-        .await
-        .unwrap_or(false)
+    if !crate::spawn_blocking(due.clone()).await.unwrap_or(false)
         || !locks::may_push(&app, &id, &cloud::lock_holder(&app)).await
     {
         return;
     }
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         if works_here(&app, &id) && due() {
             carry_on(&app, &data, &id);
         }
@@ -576,7 +570,7 @@ async fn run(app: &Arc<App>, data: &Path, id: &str, dir: &Path, job: &jobs::Job)
         job.check()?;
         let (before, tries) = {
             let (dir, data, id) = (dir.to_path_buf(), data.to_path_buf(), id.to_owned());
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 let tries = read(&local_path(&data))
                     .get(&id)
                     .and_then(|one| one.get("tries"))
@@ -584,8 +578,7 @@ async fn run(app: &Arc<App>, data: &Path, id: &str, dir: &Path, job: &jobs::Job)
                     .unwrap_or(0);
                 (away(&dir), tries)
             })
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
         };
         let Some(before) = before else {
             return Ok(("The footage is back.".to_owned(), 0.0));
@@ -595,9 +588,7 @@ async fn run(app: &Arc<App>, data: &Path, id: &str, dir: &Path, job: &jobs::Job)
         job.check()?;
         let kept = {
             let (dir, data, id) = (dir.to_path_buf(), data.to_path_buf(), id.to_owned());
-            tokio::task::spawn_blocking(move || keep_result(&data, &id, &dir, &before, result))
-                .await
-                .map_err(|error| error.to_string())??
+            crate::blocking(move || keep_result(&data, &id, &dir, &before, result)).await??
         };
         app.script.sync.sync_soon();
         match kept {
@@ -629,7 +620,7 @@ fn keep_result(
     let name = cloud::named(id, "");
     match result {
         Err(why) => {
-            diag::warn("script", &format!("{name}: its footage isn't back: {why}"));
+            diag::warn!("script", "{name}: its footage isn't back: {why}");
             change_local(data, id, |local| {
                 failed(local, &why, AGAIN_MS, false);
                 let tries = local.unsigned("tries").unwrap_or(0);
@@ -671,9 +662,9 @@ fn keep_result(
             if gone.is_empty() {
                 return Ok(Kept::Done("The footage is back.".to_owned()));
             }
-            diag::warn(
+            diag::warn!(
                 "script",
-                &format!("{name}: plays black where footage is gone: {said}"),
+                "{name}: plays black where footage is gone: {said}"
             );
             Ok(if after.links.is_empty() {
                 Kept::Done(said)
@@ -722,7 +713,7 @@ pub async fn wait_back(
     let dir = store::script_dir(data, id).map_err(|error| error.message)?;
     for _ in 0..if must { 2 } else { 1 } {
         let (app_in, data_in, id_in) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             if archived(&data_in, &id_in) {
                 lift(&app_in, &data_in, &id_in)?;
             } else if !must && !may_try(read(&local_path(&data_in)).get(&id_in), now_ms()) {
@@ -730,8 +721,7 @@ pub async fn wait_back(
             }
             start_back(&app_in, &data_in, &id_in)
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .await??;
         let finished = app.script.footage.finished(id);
         match job {
             Some(job) => scripting::or_stopped(job, finished).await?,
@@ -814,7 +804,7 @@ async fn clear_restore(app: &Arc<App>, data: &Path, id: &str) {
     }
     if heard {
         let (data, id) = (data.to_path_buf(), id.to_owned());
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             let at = archived_at(read(&states_path(&data)).get(&id));
             change_local(&data, &id, |local| {
                 local.insert("told".to_owned(), json!(at));

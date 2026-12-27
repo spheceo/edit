@@ -77,6 +77,8 @@ const WHOLE: f64 = 12.0;
 const DECODE_MOST: Duration = Duration::from_secs(60);
 pub const CANCELLED: &str = "the share was cancelled";
 pub const EXPORT_CANCELLED: &str = "the export was cancelled";
+/// Before an export's own words, when a share's fails.
+const EXPORT_FAILED: &str = "the export failed: ";
 
 /// What tests make quick: the full-quality upload's tries and its wait between them.
 #[derive(Clone, Debug)]
@@ -1121,6 +1123,20 @@ async fn until_cancelled<T>(
 /// What a share waiting between its tries for its graphics says.
 const GRAPHICS_WAIT: &str = "Waiting for its graphics to render. The link comes by itself.";
 
+/// What a share put off says it waits for: a full disk by how much is missing, never as the connection (#270).
+fn waits_for(kind: Option<crate::failure::Kind>, message: &str) -> String {
+    use crate::failure::{wait_line, Kind};
+    match kind {
+        None => "Sharing ran into a problem Edit didn't recognise: it tries again by itself. The link comes once it's through.".to_owned(),
+        Some(Kind::Room) => {
+            let short = message.strip_prefix(EXPORT_FAILED).unwrap_or(message);
+            wait_line(Kind::Room, short, None)
+        }
+        Some(kind @ (Kind::Signin | Kind::Encoder)) => wait_line(kind, message, None),
+        Some(_) => "Waiting for the connection. The link comes by itself.".to_owned(),
+    }
+}
+
 /// The share waiting on its graphics goes on as the last one lands, not at its next try.
 fn wake_when_drawn(app: &Arc<App>, project: &str) {
     let (weak, project) = (Arc::downgrade(app), project.to_owned());
@@ -1207,13 +1223,11 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                 if !person && kind.is_none_or(crate::failure::waits_by_itself) {
                     let drawing = ready::still_rendering(message);
                     let line = if drawing {
-                        GRAPHICS_WAIT
-                    } else if kind.is_none() {
-                        "Sharing ran into a problem Edit didn't recognise: it tries again by itself. The link comes once it's through."
+                        GRAPHICS_WAIT.to_owned()
                     } else {
-                        "Waiting for the connection. The link comes by itself."
+                        waits_for(kind, message)
                     };
-                    app.jobs.wait(&key, &failure, Some(line));
+                    app.jobs.wait(&key, &failure, Some(&line));
                     if drawing {
                         wake_when_drawn(app, project);
                     }
@@ -1330,7 +1344,7 @@ async fn run_share_steps(app: &Arc<App>, project: &str) -> Result<Published, Str
             .ok_or_else(|| "the edit this share took is gone: share again".to_owned())?;
         app.reviews
             .say(project, &format!("exporting in {}", language_name(&code)));
-        let (options, watermark) = export_asked(&args)?;
+        let (options, watermark) = export_asked(&args, &edit)?;
         let made = export_once(
             app,
             project,
@@ -1369,9 +1383,12 @@ fn kept_edit(app: &App, project: &str, args: &Map<String, Value>) -> Option<Proj
         .and_then(|bytes| serde_json::from_slice::<Project>(&bytes).ok())
 }
 
-/// The settings and watermark a share's exports are made with: what was asked, the review preset decisive.
+/// The settings and watermark a share's exports of `edit` are made with: what was asked, the review preset decisive.
+/// A span it doesn't name is the whole edit: its in and out points are an export's to follow, never a review's, whose
+/// file was made without its opening and then refused for not being whole (#268).
 fn export_asked(
     args: &Map<String, Value>,
+    edit: &Project,
 ) -> Result<(edit_engine::export::ExportOptions, Option<String>), String> {
     let export = args.get("export").cloned().unwrap_or_else(|| json!({}));
     let mut asked = export
@@ -1383,7 +1400,8 @@ fn export_asked(
         asked.insert(name.to_owned(), json!(value));
     }
     asked.insert("loudness".to_owned(), json!(REVIEW_LOUDNESS));
-    let options = exports::options_of(Some(&Value::Object(asked)))?;
+    let mut options = exports::options_of(Some(&Value::Object(asked)))?;
+    options.range.get_or_insert([0, edit.duration()]);
     Ok((options, text_of(&export, "watermark").map(str::to_owned)))
 }
 
@@ -1400,7 +1418,6 @@ pub(crate) async fn next_export(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    asked.insert("range".to_owned(), json!([0, project.duration()]));
     asked.insert("chapters".to_owned(), json!(crate::chapters::of(project)));
     let mut export = Map::new();
     export.insert("options".to_owned(), Value::Object(asked));
@@ -1408,7 +1425,7 @@ pub(crate) async fn next_export(
         export.insert("watermark".to_owned(), json!(mark));
     }
     let args = one("export", Value::Object(export));
-    export_asked(&args)
+    export_asked(&args, project)
 }
 
 /// The review copy of an export made ahead (exports/ahead.rs), at `copy`: false when it isn't one made of pieces.
@@ -1507,7 +1524,7 @@ async fn export_step(
             let began = share_job(app, project).map_or_else(now_ms, |job| job.started_ms);
             let primary = in_language(&edit, &own);
             let timeline = exports::timeline_hash(&primary);
-            let (options, _) = export_asked(args)?;
+            let (options, _) = export_asked(args, &edit)?;
             let plan = edit_engine::export::plan(&options, &primary, true)?;
             let made = app
                 .exports
@@ -1568,7 +1585,7 @@ async fn export_step(
         }
     };
     app.reviews.say(project, "exporting");
-    let (options, watermark) = export_asked(args)?;
+    let (options, watermark) = export_asked(args, &edit)?;
     let mark = match &watermark {
         Some(mark) => Some(exports::resolve_mark(app, mark).await?),
         None => None,
@@ -1784,7 +1801,7 @@ async fn export_end(
                     Some("cancelled") => return Ended::Failed(EXPORT_CANCELLED.to_owned()),
                     Some("failed") => {
                         return Ended::Failed(format!(
-                            "the export failed: {}",
+                            "{EXPORT_FAILED}{}",
                             text_of(&value, "error").unwrap_or("see the log")
                         ))
                     }
@@ -1798,7 +1815,7 @@ async fn export_end(
                         match now.state {
                             "done" if !now.path.is_empty() => return Ended::File(now.path),
                             "cancelled" => return Ended::Failed(EXPORT_CANCELLED.to_owned()),
-                            "failed" => return Ended::Failed(format!("the export failed: {}", now.error.unwrap_or_else(|| "see the log".to_owned()))),
+                            "failed" => return Ended::Failed(format!("{EXPORT_FAILED}{}", now.error.unwrap_or_else(|| "see the log".to_owned()))),
                             _ => {}
                         }
                     }
@@ -4914,6 +4931,41 @@ mod tests {
             Some(vec!["es".into(), "en".into(), "de".into()])
         );
         assert_eq!(languages_of(&json!(["es", "es"])), None);
+    }
+
+    /// In and out points left on the timeline are an export's, not a review's: its file was made from the in point and
+    /// refused for not being whole, every time (#268).
+    #[test]
+    fn a_share_is_of_the_whole_edit_whatever_its_in_and_out_points() {
+        let mut project = Project::new("one".into(), "one".into(), Default::default());
+        project.clips.push(serde_json::from_value(json!({"type":"audio","media":"m","track":"a","id":"c","start":0,"duration":900,"source_in":0})).expect("clip"));
+        project.mark_in = Some(300);
+        project.mark_out = Some(599);
+        let plan = |options: Value| {
+            let args = one("export", json!({ "options": options }));
+            let (options, _) = export_asked(&args, &project).expect("settings");
+            let plan = edit_engine::export::plan(&options, &project, true).expect("plan");
+            (plan.start, plan.end)
+        };
+        assert_eq!(plan(json!({})), (0, 900));
+        // The opening, asked for by its span, stays the opening.
+        assert_eq!(plan(json!({ "range": [0, 120] })), (0, 120));
+    }
+
+    #[test]
+    fn a_share_waiting_for_room_says_so() {
+        let line = |message: &str| {
+            let failure = crate::failure::Failure::new(message);
+            waits_for(crate::failure::surely(&failure), message)
+        };
+        assert_eq!(
+            line("the export failed: This export needs about 11.1 GB free and this PC has 10.9 GB. Free some space, then export it again, or export a shorter span, a smaller size or a lower quality."),
+            "This export needs about 11.1 GB free and this PC has 10.9 GB. Edit goes on by itself once there's room."
+        );
+        assert_eq!(
+            line("could not reach the relay"),
+            "Waiting for the connection. The link comes by itself."
+        );
     }
 
     #[test]

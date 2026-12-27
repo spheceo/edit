@@ -90,8 +90,8 @@ export const TOOLS = [
   tool(
     "computer_storage",
     "See or free up a computer's disk space",
-    "How much room a computer's disk has, what Edit could give back now, and the projects that hold the most, with why each keeps what it does. With free_up it gives that back, like Free up space in Edit's settings: only copies the cloud holds whole or Edit makes again by itself. Nothing in work, nothing not uploaded yet and no file a person saved is touched. For an import, render or export that waits for disk space (it carries on by itself once there's room). Look first; free it when the person asked, or when work waits for room.",
-    { computer: string("The computer's name or id from list_computers."), free_up: { type: "boolean", default: false, description: "Give back what can be. Without it nothing changes." } },
+    "How much room a computer's disk has, what Edit could give back now, and the projects that hold the most, with why each keeps what it does. With free_up it gives that back, like Free up space in Edit's settings: only copies the cloud holds whole or Edit makes again by itself. Nothing in work, nothing not uploaded yet and no file a person saved is touched. For an import, render or export that waits for disk space (it carries on by itself once there's room). With work as well, only that edit's copies go, even one worked on today: for one that's finished, to make room for the next. What stays, and why, comes back as kept. Look first; free it when the person asked, or when work waits for room.",
+    { computer: string("The computer's name or id from list_computers."), free_up: { type: "boolean", default: false, description: "Give back what can be. Without it nothing changes." }, work: string("With free_up, one finished edit to free up alone, like edit:p1797921731351-7.") },
     ["computer"],
     "write",
   ),
@@ -300,18 +300,27 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const now = await look(ctx, computer);
     if (typeof now === "string") throw new Refused(now);
     if (now.frees !== true) throw new Refused(`Edit on ${computer.name} is too old for this. Update it first with update_computer.`);
+    const only = said(given, "work");
+    if (only !== null) {
+      const work = workOf(only);
+      if (work.kind !== "edit") throw new Refused("Only an edit can be freed up alone.");
+      if (given.free_up !== true) throw new Refused("work goes with free_up: true. Leave it out to look at the whole disk.");
+      if (now.frees_one !== true) throw new Refused(`Edit on ${computer.name} is too old to free up one edit. Update it first with update_computer.`);
+      const freed = await ask(ctx, computer, "POST", "/api/bots/space", { project: work.id }, 100_000);
+      return { computer: computer.name, work: nameOf(work), freed_gb: gigabytes(freed.freed), free_gb: gigabytes(freed.free), ...(freed.kept ? { kept: freed.kept } : {}) };
+    }
     if (given.free_up === true) {
       const freed = await ask(ctx, computer, "POST", "/api/bots/space", {}, 100_000);
       return { computer: computer.name, freed_gb: gigabytes(freed.freed), free_gb: gigabytes(freed.free) };
     }
-    const said = await ask(ctx, computer, "GET", "/api/bots/space", undefined, 100_000);
+    const disk = await ask(ctx, computer, "GET", "/api/bots/space", undefined, 100_000);
     return {
       computer: computer.name,
-      free_gb: gigabytes(said.free),
-      total_gb: gigabytes(said.total),
-      edit_holds_gb: gigabytes(said.held),
-      could_free_gb: gigabytes(said.could_free),
-      projects: rows(said.projects).map(({ bytes, ...one }) => ({ ...one, gb: gigabytes(bytes) })),
+      free_gb: gigabytes(disk.free),
+      total_gb: gigabytes(disk.total),
+      edit_holds_gb: gigabytes(disk.held),
+      could_free_gb: gigabytes(disk.could_free),
+      projects: rows(disk.projects).map(({ bytes, ...one }) => ({ ...one, gb: gigabytes(bytes) })),
     };
   },
 

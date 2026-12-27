@@ -9,6 +9,7 @@
 //! gives it Home's first message once its import is in; `--wait` follows each import; `--notify` leaves a watch.
 
 use crate::client::{is_review_link, Client};
+use crate::commands::card::card_id;
 use crate::flags::Flags;
 use crate::json::J;
 use crate::short_id::{encode, short_id};
@@ -152,7 +153,9 @@ fn trello_link(text: &str) -> bool {
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
         .map(|rest| rest.strip_prefix("www.").unwrap_or(rest));
-    rest.is_some_and(|rest| rest.starts_with("trello.com/c/")) || lower.starts_with("trello.com/c/")
+    let rest = rest.unwrap_or(&lower);
+    (rest.starts_with("trello.com/") || rest.starts_with("kanban.spheceo.com/"))
+        && card_id(rest).is_some()
 }
 
 fn drive_link(text: &str) -> bool {
@@ -436,7 +439,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             });
         }
     }
-    if url.contains("trello.com/c/") {
+    if card_id(url).is_some() {
         let card = read_trello_card(client, url).await?;
         let listed = client.api("GET", "/api/host/scripts", None).await?;
         let scripts = listed.get("scripts").arr();
@@ -712,7 +715,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             let needs = blank
                 || urls
                     .iter()
-                    .any(|url| !may_be_script_ref(url) && !url.contains("trello.com/c/"));
+                    .any(|url| !may_be_script_ref(url) && card_id(url).is_none());
             if picked.is_none() && needs {
                 return Err(Fail::new(format!(
                     "say which channel with --channel: {}",

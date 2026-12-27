@@ -90,6 +90,7 @@ pub mod ideas;
 pub mod import;
 pub mod in_language;
 pub mod jobs;
+pub mod kanban;
 pub mod keychain;
 pub mod kinds;
 pub mod lanes;

@@ -6,6 +6,7 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./cards": "./src/cards.ts",
     "./patch": "./src/patch.ts",
     "./problems": "./src/problems.ts",
     "./script": "./src/script.ts",

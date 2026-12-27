@@ -41,6 +41,8 @@ pub struct Session {
     data: PathBuf,
     id: String,
     title: String,
+    /// The card it was started from, by its link.
+    card: Option<String>,
     /// A channel's script: its Script lane, which the lane's tools keep and read.
     place: Option<Place>,
     pulled: Mutex<Vec<Value>>,
@@ -58,6 +60,7 @@ impl Session {
             data: data.to_path_buf(),
             id: store::text(script, "id").to_owned(),
             title: store::text(script, "title").to_owned(),
+            card: Some(store::text(script, "trello").to_owned()).filter(|link| !link.is_empty()),
             place: Place::of(
                 Some(store::text(script, "channel")),
                 "script",
@@ -128,6 +131,17 @@ pub struct Tools(pub Arc<Session>);
 impl scoped::Session for Tools {
     fn channel(&self) -> Option<String> {
         self.0.place.as_ref().map(|place| place.channel.clone())
+    }
+
+    fn card(&self, name: &str) -> Result<Option<String>, String> {
+        // The notes come from whoever holds the review link: they neither read the team's boards nor write on them.
+        if *self.0.read.lock() == Some(Read::Notes) {
+            return Err("A turn fixing the review's notes works on this script alone: Kanban isn't here. Say so, and ask the producer to ask for it in a message of its own.".to_owned());
+        }
+        if name != crate::kanban::READ {
+            self.0.touched.store(true, Ordering::Relaxed);
+        }
+        Ok(self.0.card.clone())
     }
 
     fn tools(&self) -> Vec<Value> {

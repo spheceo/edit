@@ -430,7 +430,10 @@ async fn scoped_servers_answer_by_their_token() {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        for name in edit_server::web_tools::NAMES {
+        for name in edit_server::web_tools::NAMES
+            .iter()
+            .chain(&edit_server::kanban::NAMES)
+        {
             assert!(names.contains(name), "{path}: {name}");
         }
         client.app.mcp.scoped.close(server, "web");

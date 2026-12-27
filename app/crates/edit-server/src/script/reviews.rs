@@ -1285,7 +1285,7 @@ async fn meta_of(
             .collect();
         let key = format!(
             "{SCRIPT_KEYS}reviews/{id}/{}/words.json",
-            crate::transcribe::uuid()
+            crate::ids::uuid()
         );
         cloud::put_bytes(
             app,

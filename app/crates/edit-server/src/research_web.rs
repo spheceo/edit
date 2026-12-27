@@ -385,11 +385,7 @@ pub async fn add_article(
     summary: &str,
 ) -> Result<(Value, usize), String> {
     let page = read(url).await?;
-    let id: String = Sha256::digest(url.as_bytes())
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let id: String = crate::ids::hex_prefix(&Sha256::digest(url.as_bytes()), 8);
     let mut article = json!({
         "id": id,
         "url": url,

@@ -397,7 +397,7 @@ pub fn short_id() -> String {
 pub fn hex_token(count: usize) -> String {
     let mut bytes = vec![0u8; count];
     let _ = getrandom::fill(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::ids::hex(&bytes)
 }
 
 /// A fresh idea for these sources.

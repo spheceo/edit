@@ -90,9 +90,7 @@ impl Clip {
     }
 }
 
-fn new_id() -> String {
-    crate::transcribe::uuid()
-}
+use crate::ids::uuid as new_id;
 
 /// A time as the script keeps it: whole milliseconds written whole.
 #[allow(clippy::cast_possible_truncation)]

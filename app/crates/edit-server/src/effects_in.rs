@@ -296,7 +296,7 @@ async fn effect_in(
     }
     let mut copy = copy_name(name, code);
     if effects::folder(&app.store, id, &copy)?.exists() {
-        let suffix = crate::transcribe::uuid();
+        let suffix = crate::ids::uuid();
         let prefix: String = name.chars().take(25).collect();
         copy = format!(
             "{prefix}-{}-{code}",

@@ -589,9 +589,7 @@ pub fn prompt(
     )
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use crate::ids::hex;
 
 /// The cache key of a window's answer: the file, the stretch, its lines and the instructions.
 pub fn cache_key(key: &str, window: &Window, lines: &[WatchLine], model: &str) -> String {

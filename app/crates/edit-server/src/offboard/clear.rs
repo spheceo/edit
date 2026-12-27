@@ -1768,9 +1768,7 @@ fn hash_of(path: &Path) -> Option<String> {
     Some(hex(&hasher.finalize()))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use crate::ids::hex;
 
 fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()

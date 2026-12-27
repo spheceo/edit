@@ -276,11 +276,7 @@ impl ToolSchema {
     pub fn of(tools: BTreeMap<String, Vec<String>>) -> Self {
         let text = serde_json::to_string(&tools).unwrap_or_default();
         let digest = Sha256::digest(text.as_bytes());
-        let hash: String = digest
-            .iter()
-            .take(8)
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let hash: String = crate::ids::hex_prefix(&digest, 8);
         Self { hash, tools }
     }
 

@@ -735,7 +735,7 @@ fn new_id() -> String {
     if let Some(variant) = bytes.get_mut(8) {
         *variant = (*variant & 0x3f) | 0x80;
     }
-    let hex = crate::tunnel::hex(&bytes);
+    let hex = crate::ids::hex(&bytes);
     let part = |from: usize, to: usize| hex.get(from..to).unwrap_or_default().to_owned();
     format!(
         "{}-{}-{}-{}-{}",

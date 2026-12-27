@@ -1245,6 +1245,7 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "tower-http",
+ "uuid",
  "zip",
 ]
 

@@ -1677,9 +1677,7 @@ pub fn add_watch(app: &App, spec: Spec, notify: bool, until: Option<u64>) -> Wat
     let mut id = String::new();
     let mut bytes = [0_u8; 4];
     let _ = getrandom::fill(&mut bytes);
-    for byte in bytes {
-        id.push_str(&format!("{byte:02x}"));
-    }
+    id.push_str(&crate::ids::hex(&bytes));
     let watch = Watch {
         id,
         spec,

@@ -548,10 +548,7 @@ mod tests {
             "/../../packages/edit-types/src/thumbnail_render.ts"
         ))
         .unwrap();
-        let sha: String = Sha256::digest(&source)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let sha: String = crate::ids::hex(&Sha256::digest(&source));
         let first = RENDERER_JS.lines().next().unwrap();
         assert!(
             first.contains(&sha),

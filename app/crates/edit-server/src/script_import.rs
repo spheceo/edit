@@ -1151,10 +1151,7 @@ async fn cut_into(
         ".cutting-{}-{}-{}.{ext}",
         std::process::id(),
         now_ms(),
-        crate::transcribe::uuid()
-            .chars()
-            .take(8)
-            .collect::<String>()
+        crate::ids::uuid().chars().take(8).collect::<String>()
     ));
     let made = match cut(source, start, to, &partial, copy).await {
         Ok(()) => Ok(()),

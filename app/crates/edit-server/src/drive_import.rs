@@ -69,7 +69,7 @@ pub fn file_id(url: &str) -> Option<String> {
 
 /// The import's job part: one per project and link.
 fn part(url: &str) -> String {
-    let hex = crate::tunnel::hex(&Sha256::digest(url.trim().as_bytes()));
+    let hex = crate::ids::hex(&Sha256::digest(url.trim().as_bytes()));
     hex.get(..16).unwrap_or_default().to_owned()
 }
 

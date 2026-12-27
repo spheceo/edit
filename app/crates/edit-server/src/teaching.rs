@@ -1043,7 +1043,7 @@ fn stable(value: &Value) -> String {
 /// A call's stable id: the hash of its project and arguments.
 pub fn queue_id(project: &str, args: &Value) -> String {
     let digest = Sha256::digest(stable(&json!({ "project": project, "args": args })).as_bytes());
-    crate::effects::hex(&digest).chars().take(24).collect()
+    crate::ids::hex(&digest).chars().take(24).collect()
 }
 
 /// Whether a cloud mutation's answer never usefully came back (offline, the relay down or its 5xx).

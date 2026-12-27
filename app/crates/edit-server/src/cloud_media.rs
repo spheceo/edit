@@ -243,9 +243,7 @@ impl CloudMedia {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use crate::ids::hex;
 
 fn state(app: &App) -> &CloudMedia {
     &app.cloud_media
@@ -1629,7 +1627,7 @@ pub(crate) async fn put_back(
             let making = cache
                 .join("cloud")
                 .join("making")
-                .join(format!("{}.mp4", crate::transcribe::uuid()));
+                .join(format!("{}.mp4", crate::ids::uuid()));
             crate::blocking(move || -> Result<(String, PathBuf, bool), String> {
                 let made = !has_bytes(&kept);
                 let file = if made {

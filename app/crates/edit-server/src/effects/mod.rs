@@ -523,14 +523,7 @@ impl Read {
     }
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
+pub use crate::ids::hex;
 
 /// A file of an effect's code as V2's cloud lists a version's: its path in the folder and its content.
 #[derive(Clone, Debug, PartialEq, Eq)]

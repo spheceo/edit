@@ -735,10 +735,7 @@ pub fn picture_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::ids::hex(&Sha256::digest(bytes))
 }
 
 /// A picture's size, read by the engine; refused in words when it isn't one (or smaller than 8×8).

@@ -217,18 +217,7 @@ impl Mcp {
     }
 
     fn begin_session(&self, name: String) -> String {
-        let mut bytes = [0_u8; 16];
-        let _ = getrandom::fill(&mut bytes);
-        // A v4 UUID, as crypto.randomUUID makes.
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        let mut id = String::with_capacity(36);
-        for (at, byte) in bytes.iter().enumerate() {
-            if matches!(at, 4 | 6 | 8 | 10) {
-                id.push('-');
-            }
-            id.push_str(&format!("{byte:02x}"));
-        }
+        let id = crate::ids::uuid();
         let mut sessions = self.sessions.lock();
         sessions.push_back((id.clone(), name));
         while sessions.len() > SESSIONS_KEPT {
@@ -862,11 +851,7 @@ fn with_picture_files(folder: &std::path::Path, content: Vec<Content>) -> Vec<Co
                     _ => "png",
                 };
                 let digest = Sha256::digest(data);
-                let name: String = digest
-                    .iter()
-                    .take(8)
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect();
+                let name: String = crate::ids::hex_prefix(&digest, 8);
                 let out = folder.join(format!("{name}.{extension}"));
                 let there = std::fs::metadata(&out).is_ok_and(|one| one.len() == data.len() as u64);
                 let kept = if there {

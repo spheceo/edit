@@ -200,9 +200,7 @@ pub fn answered(value: &Value, lines: usize, people: usize) -> Option<BTreeMap<u
     (out.len() as f64 >= lines as f64 * 0.8).then_some(out)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use crate::ids::hex;
 
 /// Watches `disputed`'s turn again (`lines` are every line of the file in its part) with `candidates` described,
 /// cached in `dir`. None when it can't be had (the windows' own answers stand).

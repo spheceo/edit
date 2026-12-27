@@ -52,7 +52,7 @@ pub(crate) fn waiting(app: &App, id: &str) -> bool {
 }
 
 fn hash(text: &str) -> String {
-    crate::tunnel::hex(&Sha256::digest(text.as_bytes()))
+    crate::ids::hex(&Sha256::digest(text.as_bytes()))
 }
 
 fn receipt(project: &str, media: &Media) -> String {

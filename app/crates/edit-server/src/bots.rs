@@ -1093,7 +1093,7 @@ impl Broken {
 
 fn hash_of(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    let mut hash = crate::effects::hex(&Sha256::digest(text.as_bytes()));
+    let mut hash = crate::ids::hex(&Sha256::digest(text.as_bytes()));
     hash.truncate(16);
     hash
 }

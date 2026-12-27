@@ -844,7 +844,7 @@ impl Cloud {
     fn journal_path(&self, key: &str) -> Option<PathBuf> {
         let dir = self.journals_dir()?;
         let digest = Sha256::digest(key.as_bytes());
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex: String = crate::ids::hex(&digest);
         Some(dir.join(format!("{}.json", hex.get(..32).unwrap_or(&hex))))
     }
 

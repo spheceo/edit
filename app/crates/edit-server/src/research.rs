@@ -647,11 +647,7 @@ pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) ->
         return None;
     }
     let digest = Sha256::digest(&bytes);
-    let id: String = digest
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let id: String = crate::ids::hex_prefix(&digest, 8);
     let name = format!("{id}.{extension}");
     let path = folder.join(&name);
     if !path.exists() {

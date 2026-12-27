@@ -864,7 +864,7 @@ pub async fn remove_music(
         let Some(source) = project.media(original_id) else {
             continue;
         };
-        let hashed = crate::effects::hex(&Sha256::digest(
+        let hashed = crate::ids::hex(&Sha256::digest(
             source
                 .cloud
                 .as_ref()

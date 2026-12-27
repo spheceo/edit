@@ -185,7 +185,7 @@ async fn begin(
     }
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| failed("Couldn't start the transfer."))?;
-    let key = crate::tunnel::hex(&bytes);
+    let key = crate::ids::hex(&bytes);
     let owner = Arc::downgrade(&app);
     let upload = blocking(move || {
         let dir = lane.directory(&app, &id)?;

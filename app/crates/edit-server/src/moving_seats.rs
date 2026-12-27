@@ -110,11 +110,7 @@ pub async fn find(
         .map(|(start, end)| [format!("{start:.1}"), format!("{end:.1}")])
         .collect();
     let key = stable_stringify(&json!({"told": told, "spans": rounded}));
-    let hash: String = Sha256::digest(key.as_bytes())
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash: String = crate::ids::hex_prefix(&Sha256::digest(key.as_bytes()), 8);
     let file = seats::cache_file(app, &media.path, &format!("moving-seats-v1-{hash}.json"));
     if let Some(known) = seats::read(&file)
         .and_then(MovingSeats::parse)

@@ -122,7 +122,7 @@ pub fn made_of(project: &Project, code: &str) -> String {
         }
     }
     let hash = Sha256::digest(clips.to_string().as_bytes());
-    crate::tunnel::hex(&hash).chars().take(10).collect()
+    crate::ids::hex(&hash).chars().take(10).collect()
 }
 
 /// The clips that may play an earlier video of ours, by their media: a whole title for a name, not an effect, and not

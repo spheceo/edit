@@ -49,7 +49,7 @@ impl<'a> Mailbox<'a> {
         let mut random = [0_u8; 16];
         getrandom::fill(&mut random)
             .map_err(|error| format!("no key for its pictures: {error}"))?;
-        let key: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let key: String = crate::ids::hex(&random);
         let (to, from) = mpsc::channel();
         let size = frame.width as usize * frame.height as usize * 4;
         app.effects.served.open_pixels(&key, size, to);

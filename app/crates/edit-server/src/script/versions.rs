@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use crate::files::{now_ms, write_atomic};
-use crate::transcribe::uuid;
+use crate::ids::uuid;
 
 /// Edits by one author this close together are one version.
 const MERGE_MS: u64 = 10 * 60_000;

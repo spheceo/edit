@@ -96,10 +96,7 @@ fn digest(title: &str, given: &[Source]) -> String {
         stable_stringify(&Value::Array(read))
     );
     let hash = Sha256::digest(said.as_bytes());
-    hash.iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::ids::hex_prefix(&hash, 16)
 }
 
 fn texts(value: &Value, key: &str) -> Vec<String> {

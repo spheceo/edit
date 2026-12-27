@@ -93,7 +93,7 @@ pub fn api_token(home: &Path) -> String {
             .zip(seed.bytes().cycle())
             .for_each(|(byte, from)| *byte = from);
     }
-    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let token: String = crate::ids::hex(&bytes);
     let _ = std::fs::create_dir_all(home);
     if write_atomic(&path, format!("{token}\n").as_bytes()).is_ok() {
         restrict(&path);

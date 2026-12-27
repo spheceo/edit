@@ -867,9 +867,7 @@ fn put_cloudflared(name: &str, bytes: &[u8], kept: &Path) -> Result<(), String> 
     std::fs::rename(&part, kept).map_err(|error| error.to_string())
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+pub use crate::ids::hex;
 
 /// What the computer is, for the phone's icon: a laptop, a desktop or a server, and its model; `None` when unknown.
 pub async fn hardware() -> (Option<&'static str>, Option<String>) {

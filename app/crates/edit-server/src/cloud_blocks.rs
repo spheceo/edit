@@ -236,12 +236,7 @@ pub fn fills_while_playing(bps: Option<f64>) -> usize {
 
 fn folder_of(root: &Path, key: &str) -> PathBuf {
     let digest = Sha1::digest(key.as_bytes());
-    root.join(
-        digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>(),
-    )
+    root.join(crate::ids::hex(&digest))
 }
 
 #[derive(Clone, Debug)]

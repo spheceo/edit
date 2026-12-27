@@ -196,7 +196,7 @@ fn sample_of(call: &ToolCall) -> Result<(Sample, f64, f64), String> {
         "to": to,
         "question": question,
     });
-    let key = crate::tunnel::hex(&Sha256::digest(stable_stringify(&held).as_bytes()));
+    let key = crate::ids::hex(&Sha256::digest(stable_stringify(&held).as_bytes()));
     let dir = call
         .app
         .store

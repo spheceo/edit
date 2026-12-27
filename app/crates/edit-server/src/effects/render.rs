@@ -154,7 +154,7 @@ impl Running {
             project: project.to_owned(),
             name: name.to_owned(),
             key: key.to_owned(),
-            run_id: crate::transcribe::uuid(),
+            run_id: crate::ids::uuid(),
             reason,
             upload,
             cancelled: AtomicBool::new(false),

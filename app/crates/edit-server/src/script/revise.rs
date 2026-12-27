@@ -441,9 +441,7 @@ pub fn seen(script: &Value, focus: &Value) -> String {
     format!("What the producer is looking at right now (use it when they say this, here or now):\n{}\n\n", lines.join("\n"))
 }
 
-fn uuid() -> String {
-    crate::transcribe::uuid()
-}
+use crate::ids::uuid;
 
 /// A footage time an edit gives; a blank one (a model filling every field) is none.
 fn time<'a>(edit: &'a Value, key: &str) -> Option<&'a str> {

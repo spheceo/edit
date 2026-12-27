@@ -54,8 +54,8 @@ impl Location {
         let (id, proof) = random.split_at(16);
         let loc = Self {
             root: root.to_path_buf(),
-            id: crate::tunnel::hex(id),
-            proof: crate::tunnel::hex(proof),
+            id: crate::ids::hex(id),
+            proof: crate::ids::hex(proof),
         };
         let dir = loc.folder();
         let mut make = fs::DirBuilder::new();

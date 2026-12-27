@@ -852,7 +852,7 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
                 },
             );
             let (run_app, run_project) = (Arc::clone(&app), project.clone());
-            let ticket = crate::transcribe::uuid();
+            let ticket = crate::ids::uuid();
             let spawned = std::thread::Builder::new()
                 .name(format!("clean-{project}"))
                 .spawn(move || {

@@ -84,11 +84,7 @@ pub fn frame_key(media: &Media) -> String {
         _ => format!("file:{}", crate::media::source_key(Path::new(&media.path))),
     };
     let digest = Sha256::digest(name.as_bytes());
-    digest
-        .iter()
-        .take(10)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::ids::hex_prefix(&digest, 10)
 }
 
 /// The folder a media's frames of height `h` are kept in.

@@ -91,6 +91,7 @@ pub mod house_pass;
 pub mod house_rules;
 pub mod http;
 pub mod ideas;
+mod ids;
 pub mod import;
 pub mod in_language;
 pub mod jobs;

@@ -1457,9 +1457,7 @@ pub fn with_mute_notes(script: &mut Value) -> usize {
             .map(|(at, _)| super::blocks::stamp(*at))
             .collect();
         let text = format!("edit: mute {} ({}).", named.join(", "), times.join(", "));
-        notes.push(
-            json!({ "id": crate::transcribe::uuid(), "text": text, "at": crate::files::now_ms() }),
-        );
+        notes.push(json!({ "id": crate::ids::uuid(), "text": text, "at": crate::files::now_ms() }));
         store::object(clip).insert("notes".to_owned(), json!(notes));
         added += 1;
     }

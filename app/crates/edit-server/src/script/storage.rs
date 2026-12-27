@@ -554,7 +554,7 @@ async fn from_drive(
 
 /// Where a preview is made before it's moved into place: hidden, so the sync leaves it, and an .mp4 for FFmpeg.
 fn making_beside(proxy: &Path) -> PathBuf {
-    let short: String = crate::transcribe::uuid().chars().take(8).collect();
+    let short: String = crate::ids::uuid().chars().take(8).collect();
     proxy.with_file_name(format!(".proxy-making-{short}.mp4"))
 }
 
@@ -1971,10 +1971,8 @@ mod tests {
     use serde_json::json;
 
     fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "edit-stretches-{name}-{}",
-            crate::transcribe::uuid()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("edit-stretches-{name}-{}", crate::ids::uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

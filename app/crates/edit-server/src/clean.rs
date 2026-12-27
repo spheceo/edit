@@ -121,20 +121,7 @@ fn found(pattern: &LazyLock<Option<Regex>>, text: &str) -> bool {
         .is_some_and(|pattern| pattern.is_match(text))
 }
 
-fn uuid() -> String {
-    let mut bytes = [0_u8; 16];
-    let _ = getrandom::fill(&mut bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let mut out = String::with_capacity(36);
-    for (at, byte) in bytes.iter().enumerate() {
-        if matches!(at, 4 | 6 | 8 | 10) {
-            out.push('-');
-        }
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
+use crate::ids::uuid;
 
 /// A number as JavaScript writes it in text (`50`, `50.5`).
 fn js_text(value: f64) -> String {
@@ -737,11 +724,7 @@ pub fn chunk_dir_of(app: &App, media: &Media, source: &str) -> (PathBuf, Option<
 pub fn source_folder(source: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(source.as_bytes());
-    digest
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::ids::hex_prefix(&digest, 8)
 }
 
 fn work_dir_for(app: &App, source: &str) -> PathBuf {

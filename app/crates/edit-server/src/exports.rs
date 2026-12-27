@@ -823,11 +823,7 @@ pub fn options_of(asked: Option<&Value>) -> Result<ExportOptions, String> {
 /// The exported timeline's fingerprint: the same whatever revision saved it, different after any edit.
 pub fn timeline_hash(project: &Project) -> String {
     let text = serde_json::to_string(project).unwrap_or_default();
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::ids::hex_prefix(&Sha256::digest(text.as_bytes()), 8)
 }
 
 /// The picture clips of an export's timeline ([id, start, duration] frames): a review note's moment finds its clip
@@ -858,10 +854,7 @@ fn made_of(app: &App, marked: &Project, options: &ExportOptions) -> String {
         digest.update(format!("|{}:{holds}", media.id));
     }
     let hash = digest.finalize();
-    hash.iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::ids::hex_prefix(&hash, 16)
 }
 
 /// What an export was made of ([`made_of`]), kept in its record.
@@ -1325,10 +1318,7 @@ pub async fn resolve_mark(app: &App, mark: &str) -> Result<Mark, String> {
     let probing = path.clone();
     let (probe, sha256) = crate::blocking(move || {
         let bytes = std::fs::read(&probing).map_err(|error| error.to_string())?;
-        let sha: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let sha: String = crate::ids::hex(&Sha256::digest(&bytes));
         edit_engine::media::probe(&probing).map(|probe| (probe, sha))
     })
     .await??;

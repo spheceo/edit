@@ -345,7 +345,7 @@ pub fn mtime(path: &Path) -> u64 {
 
 fn hash(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::ids::hex(&digest)
 }
 
 /// A file's place inside a script's folder, refusing anything that would leave it.
@@ -365,7 +365,7 @@ pub fn inside(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn new_id() -> String {
-    crate::transcribe::uuid()
+    crate::ids::uuid()
         .replace('-', "")
         .chars()
         .take(10)

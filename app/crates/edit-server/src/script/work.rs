@@ -159,10 +159,8 @@ fn fill_missing(script: &Value, recovered: Vec<Value>) -> Vec<Value> {
     let mut out = saved.to_vec();
     for (mut word, taken) in recovered.into_iter().zip(used) {
         if !taken {
-            store::object(&mut word).insert(
-                "id".into(),
-                json!(format!("w-{}", crate::transcribe::uuid())),
-            );
+            store::object(&mut word)
+                .insert("id".into(), json!(format!("w-{}", crate::ids::uuid())));
             out.push(word);
         }
     }
@@ -568,7 +566,7 @@ pub fn prepare_upload(
             ));
         }
     }
-    let upload = crate::transcribe::uuid();
+    let upload = crate::ids::uuid();
     let folder = dir.join(UPLOADS).join(&upload);
     std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
     Ok((upload, name, folder))

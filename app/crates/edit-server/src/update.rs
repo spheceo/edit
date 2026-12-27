@@ -1084,7 +1084,7 @@ fn sha256_of(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher).map_err(|error| error.to_string())?;
-    Ok(crate::tunnel::hex(&hasher.finalize()))
+    Ok(crate::ids::hex(&hasher.finalize()))
 }
 
 /// Check the archive before changing the installation. A stable or older build has no edit-ui,

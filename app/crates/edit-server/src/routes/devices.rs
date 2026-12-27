@@ -129,7 +129,7 @@ fn scene(app: &App, folder: Folder, query: Option<&str>) -> Reply {
     } else {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|_| unavailable("Couldn’t open this effect."))?;
-        let ticket = crate::tunnel::hex(&bytes);
+        let ticket = crate::ids::hex(&bytes);
         folders.insert(ticket.clone(), folder);
         ticket
     };
@@ -226,7 +226,7 @@ fn belongs_to(device: &Device, sub: &str, relay: &str) -> bool {
         "edit-dev"
     };
     let hash = Sha256::digest(format!("{prefix}:{sub}:{}", device.machine));
-    let label = crate::tunnel::hex(&hash);
+    let label = crate::ids::hex(&hash);
     device.origin == format!("https://{prefix}-{:.16}.spheceo.com", label)
 }
 

@@ -440,7 +440,7 @@ fn with_notes(
             });
         }
         let mut note =
-            json!({ "id": crate::transcribe::uuid(), "text": text, "at": crate::files::now_ms() });
+            json!({ "id": crate::ids::uuid(), "text": text, "at": crate::files::now_ms() });
         if let Some(anchor) = anchor {
             store::object(&mut note).insert("anchor".to_owned(), anchor);
         }
@@ -493,7 +493,7 @@ pub fn item_clip(
                 return Err(refused.to_owned());
             }
             let mut body = Map::new();
-            body.insert("id".to_owned(), json!(crate::transcribe::uuid()));
+            body.insert("id".to_owned(), json!(crate::ids::uuid()));
             body.insert("kind".to_owned(), json!("cut-in"));
             if !narration.is_empty() {
                 body.insert("narration".to_owned(), json!(narration));

@@ -470,7 +470,7 @@ pub fn machine_id() -> String {
     ID.get_or_init(|| {
         let hardware = hardware_id();
         let digest = Sha256::digest(format!("spheceo-machine:{hardware}").as_bytes());
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex: String = crate::ids::hex(&digest);
         hex.get(..24).unwrap_or(&hex).to_owned()
     })
     .clone()
@@ -1372,10 +1372,7 @@ impl Accounts {
             "{}:{}:{}",
             std::process::id(),
             now_ms(),
-            random_bytes::<6>()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
+            crate::ids::hex(&random_bytes::<6>())
         );
         let held = self.lock_refresh(&tag).await;
         let outcome = self.attempt_locked().await;

@@ -158,12 +158,7 @@ fn hash_json(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("layout {LAYOUT}\n").as_bytes());
     hasher.update(text.as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::ids::hex_prefix(&hasher.finalize(), 8)
 }
 
 // Nightly-137 hashed JSON.stringify of the project in saved field order. Going through Value

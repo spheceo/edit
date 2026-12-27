@@ -207,11 +207,7 @@ fn newest(dir: &Path) -> Vec<PathBuf> {
 
 fn file_of(dir: &Path, project: &str, key: &str) -> PathBuf {
     let digest = Sha256::digest(key.as_bytes());
-    let name: String = digest
-        .iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let name: String = crate::ids::hex_prefix(&digest, 16);
     dir.join(project).join(format!("{name}.blocks"))
 }
 

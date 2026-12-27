@@ -1035,11 +1035,7 @@ pub fn request_key(request: &Request, account: &str) -> String {
     for one in &request.references {
         hash.update(crate::team_pictures::encode_sha(&one.bytes));
     }
-    let digest: String = hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let digest: String = crate::ids::hex(&hash.finalize());
     digest.chars().take(32).collect()
 }
 

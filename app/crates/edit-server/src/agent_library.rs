@@ -278,7 +278,7 @@ pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher)?;
-    Ok(crate::effects::hex(&hasher.finalize()))
+    Ok(crate::ids::hex(&hasher.finalize()))
 }
 
 /// A folder's files in R2, each once by its content (each hashed and sent from a copy of its own, so an edit landing

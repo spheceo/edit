@@ -151,7 +151,7 @@ pub fn holder_id(home: &Path) -> String {
     }
     let mut bytes = [0_u8; 6];
     let _ = getrandom::fill(&mut bytes);
-    let made: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let made: String = crate::ids::hex(&bytes);
     let _ = std::fs::create_dir_all(home);
     if let Err(error) = crate::files::write_atomic(&path, format!("{made}\n").as_bytes()) {
         diag::warn!("cloud", "keeping this folder's holder id: {error}");
@@ -257,10 +257,7 @@ pub fn next_attempt(before: Option<&Attempt>, base: u64, hash: &str) -> Attempt 
 }
 
 pub fn body_hash(body: &str) -> String {
-    Sha256::digest(body.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::ids::hex(&Sha256::digest(body.as_bytes()))
 }
 
 /// Whether the cloud's rev is this machine's own push whose answer was lost.

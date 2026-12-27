@@ -447,11 +447,7 @@ pub fn roots_of(home: &Path, cache: &Path) -> Vec<Root> {
 pub fn clean_chunks_folder(source: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(source.as_bytes());
-    digest
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::ids::hex_prefix(&digest, 8)
 }
 
 fn text(path: &Path) -> String {

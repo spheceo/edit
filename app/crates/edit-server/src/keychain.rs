@@ -51,7 +51,7 @@ pub const EDIT_TEAM: &str = "5PLDN9BDV4";
 /// The account a home's secret is kept under: `home-` and the first 16 hex digits of its path's sha256.
 pub fn account(home: &Path) -> String {
     let digest = Sha256::digest(home.to_string_lossy().as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex: String = crate::ids::hex(&digest);
     format!("home-{}", hex.get(..16).unwrap_or(&hex))
 }
 

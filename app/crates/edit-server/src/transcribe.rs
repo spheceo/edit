@@ -1254,22 +1254,7 @@ pub async fn seconds(path: &Path) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// A v4 UUID, as crypto.randomUUID makes.
-pub fn uuid() -> String {
-    let mut bytes = [0_u8; 16];
-    let _ = getrandom::fill(&mut bytes);
-    let [.., six, _, eight, _, _, _, _, _, _, _] = &mut bytes;
-    *six = (*six & 0x0f) | 0x40;
-    *eight = (*eight & 0x3f) | 0x80;
-    let mut id = String::with_capacity(36);
-    for (at, byte) in bytes.iter().enumerate() {
-        if matches!(at, 4 | 6 | 8 | 10) {
-            id.push('-');
-        }
-        id.push_str(&format!("{byte:02x}"));
-    }
-    id
-}
+pub use crate::ids::uuid;
 
 fn file_size(path: &Path) -> u64 {
     std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)

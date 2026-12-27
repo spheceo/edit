@@ -158,7 +158,7 @@ pub fn link_of(raw: &str) -> Result<Link, String> {
 }
 
 fn short_hash(text: &str) -> String {
-    let hex = crate::tunnel::hex(&Sha256::digest(text.as_bytes()));
+    let hex = crate::ids::hex(&Sha256::digest(text.as_bytes()));
     hex.get(..16).unwrap_or_default().to_owned()
 }
 

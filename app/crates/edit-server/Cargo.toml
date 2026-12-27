@@ -46,6 +46,7 @@ sha2 = "0.10"
 # Slice 5a: cloud blocks keep the Bun server's folder names (sha1 of the key).
 sha1 = "0.10"
 getrandom = "0.3"
+uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 regex = "1"
 # Slice 4: the accounts site, the relay and R2 (rustls, the platform's roots); Chrome's cookie names (read-only).

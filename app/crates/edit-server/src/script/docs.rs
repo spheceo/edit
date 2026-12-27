@@ -175,7 +175,7 @@ pub async fn export_doc(
             "appProperties": {SCRIPT_PROPERTY: id, KIND_PROPERTY: if draft { "draft" } else { "script" }},
             "parents": [folder(app).await?],
         });
-        let boundary = format!("edit-{}", crate::transcribe::uuid());
+        let boundary = format!("edit-{}", crate::ids::uuid());
         let mut body = format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: {DOCX_MIME}\r\n\r\n").into_bytes();
         body.extend_from_slice(&docx);
         body.extend_from_slice(format!("\r\n--{boundary}--").as_bytes());

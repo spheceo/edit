@@ -290,11 +290,7 @@ pub fn picture_file(path: &str, roots: &[PathBuf]) -> Option<PathBuf> {
 /// The name a picture's bytes are kept under: its content's.
 pub fn name_of(bytes: &[u8], extension: &str) -> String {
     let digest = Sha1::digest(bytes);
-    let hex: String = digest
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hex: String = crate::ids::hex_prefix(&digest, 8);
     format!("{hex}.{extension}")
 }
 

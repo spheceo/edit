@@ -100,7 +100,7 @@ static HTTP: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
 
 fn file_of(cache: &Path, url: &str) -> PathBuf {
     let digest = Sha256::digest(url.as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex: String = crate::ids::hex(&digest);
     cache.join("avatars").join(hex.get(..32).unwrap_or(&hex))
 }
 

@@ -396,7 +396,7 @@ pub async fn of_file(app: &Arc<App>, source: &str, keep: &Path) -> Result<Vec<Tu
             let _ = std::fs::remove_file(&audio);
             return Err(error);
         }
-        let named = format!("edit/transcribe/{}.ogg", crate::transcribe::uuid());
+        let named = format!("edit/transcribe/{}.ogg", crate::ids::uuid());
         let sent = app.cloud.upload_file(&audio, &named, None, None).await;
         let _ = std::fs::remove_file(&audio);
         sent.map_err(|error| error.to_string())?;
@@ -492,7 +492,7 @@ pub fn label(words: &mut [Word], turns: &[Turn]) {
 /// A whole recording's voices, or None when pyannote can't hear it, then remembered for a day so its excerpts each
 /// take their own audio's voices instead of asking again and again.
 async fn whole_recording(app: &App, key: &str) -> Option<Vec<Turn>> {
-    let hash = crate::effects::hex(&Sha256::digest(key.as_bytes()));
+    let hash = crate::ids::hex(&Sha256::digest(key.as_bytes()));
     let keep = app
         .store
         .cache_dir()

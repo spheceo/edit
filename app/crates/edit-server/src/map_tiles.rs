@@ -215,7 +215,7 @@ pub fn name_of(path: &str, query: &str) -> String {
         url.query().unwrap_or_default().to_owned()
     });
     let digest = Sha256::digest(format!("{path}?{joined}").as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::ids::hex(&digest)
 }
 
 fn url_pairs(query: &str) -> Vec<(String, String)> {

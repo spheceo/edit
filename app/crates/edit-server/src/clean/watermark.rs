@@ -105,12 +105,7 @@ pub(crate) async fn preview(
                 prepare()?;
                 None
             };
-            Ok::<_, String>((
-                scratch,
-                dir.join(crate::transcribe::uuid()),
-                scan,
-                prepare_ms,
-            ))
+            Ok::<_, String>((scratch, dir.join(crate::ids::uuid()), scan, prepare_ms))
         })
         .await??
     };

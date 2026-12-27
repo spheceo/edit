@@ -195,9 +195,7 @@ pub fn items_text(seen: &[Seen]) -> String {
         .join("\n")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use crate::ids::hex;
 
 /// The cast for `seen`: from the cache in `dir`, else asked (twice before it gives up, saying why). None when there's
 /// nothing to reconcile.

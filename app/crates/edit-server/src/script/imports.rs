@@ -440,7 +440,7 @@ async fn made_of(app: &App, body: &Value) -> ApiResult<Made> {
 fn new_script(app: &App, title: &str, source_kind: &str, source_url: &str) -> Value {
     let now = now_ms();
     let mut script = json!({
-        "id": crate::transcribe::uuid(),
+        "id": crate::ids::uuid(),
         "title": title,
         "sourceKind": source_kind,
         "sourceUrl": source_url,
@@ -2452,10 +2452,7 @@ async fn pipeline(
     let proxy = store::proxy_path(dir);
     let partial = proxy.with_file_name(format!(
         ".proxy-making-{}.mp4",
-        crate::transcribe::uuid()
-            .chars()
-            .take(8)
-            .collect::<String>()
+        crate::ids::uuid().chars().take(8).collect::<String>()
     ));
     let joined = fetched.len() > 1 || script.array("missing").is_some_and(|list| !list.is_empty());
     let mut parts: Vec<Value> = Vec::new();
@@ -2674,7 +2671,7 @@ async fn pipeline(
                 }
                 fields.insert(
                     "clips".to_owned(),
-                    json!([{"id": crate::transcribe::uuid(), "startMs": 0, "endMs": duration}]),
+                    json!([{"id": crate::ids::uuid(), "startMs": 0, "endMs": duration}]),
                 );
                 if joined {
                     fields.insert("parts".to_owned(), json!(parts));

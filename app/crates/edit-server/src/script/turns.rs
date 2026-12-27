@@ -114,7 +114,7 @@ fn kept_at(
     for part in [model, system, &schema.to_string(), prompt] {
         hash.update(part.as_bytes());
     }
-    let hex = crate::tunnel::hex(&hash.finalize());
+    let hex = crate::ids::hex(&hash.finalize());
     kept.join(format!("{name}{}.json", hex.get(..24).unwrap_or(&hex)))
 }
 

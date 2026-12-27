@@ -279,11 +279,7 @@ static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(AT_ONC
 /// Claude's cuts for one window: from the answers kept in `dir`, else asked once; none when it can't be asked.
 async fn ask(app: &App, text: &str, dir: &Path) -> Vec<Cut> {
     let digest = Sha256::digest(format!("{VERSION}\n{MODEL}\n{SYSTEM}\n{text}"));
-    let key: String = digest
-        .iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let key: String = crate::ids::hex_prefix(&digest, 16);
     let file = dir.join(format!("{VERSION}-{key}.json"));
     if let Some(kept) = crate::seats::read(&file) {
         return read_cuts(&kept);

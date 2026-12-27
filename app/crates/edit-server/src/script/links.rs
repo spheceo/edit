@@ -1106,7 +1106,7 @@ async fn join_on(
                 if !written {
                     fields.insert(
                         "clips".to_owned(),
-                        json!([{"id": crate::transcribe::uuid(), "startMs": 0, "endMs": duration}]),
+                        json!([{"id": crate::ids::uuid(), "startMs": 0, "endMs": duration}]),
                     );
                 }
             },

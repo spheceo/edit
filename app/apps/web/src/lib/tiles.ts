@@ -6,6 +6,22 @@
 //   Edit is older sends it whole).
 // The image viewer still opens the picture itself.
 
+import { postFile } from "./chatFiles";
+import type { Machine } from "./devices";
+
+/** Upload once while making the tile. Keep it under the same machine and URL as the landed image. */
+export async function postPicture<T extends { id: string } = { id: string }>(
+  path: string, file: File, progress: (loaded: number) => void, signal: AbortSignal, source: (id: string) => string, machine?: Machine,
+): Promise<T> {
+  const tile = shrink(file);
+  const url = `${path}?name=${encodeURIComponent(file.name || "reference.png")}`;
+  const reply = await postFile(url, file, progress, signal, { "content-type": file.type }, machine) as { image?: T } | null;
+  const image = reply?.image;
+  if (!image?.id) throw new Error("Edit didn't confirm the picture upload. Try again.");
+  await keepTile(source(image.id), tile);
+  return image;
+}
+
 const KEY = "edit.tile.";
 /** A tile is 96 px high (ChatComposer.tsx SentFiles), on a screen of two pixels to one. */
 const HEIGHT = 192;

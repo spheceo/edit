@@ -1,37 +1,10 @@
 import type { BuildStatus, ChatTurn, DocComment, DocFile, Choice, Focus, Kind, Research, ReviewApproval, ReviewBlock, ReviewNote, ImportProgress, Script, Snapshot, Summary, Version, VideoCheck, TrelloCard } from "./types";
 import type { CutSource } from "@edit/types/script_cut";
-import { machineFetch, machinePath, type Machine } from "../lib/devices";
+import { http, json } from "../lib/teamApi";
+import { machinePath, type Machine } from "../lib/devices";
 import { byPerson, START_EDITING } from "../lib/api";
 import { transferFile } from "../lib/transfer";
 import { kindOf, type Accept, type ChatFile, type Uploader } from "../lib/chatFiles";
-
-/** script mode's own replies are JSON. Anything else came from in between (Vite
- * while the app restarts, a dropped tailnet hop), and says so plainly. A
- * connection that drops outright still rejects with fetch's TypeError, which
- * callers treat as "still running on the Mac". */
-async function http<T>(path: string, init?: RequestInit, machine?: Machine): Promise<T> {
-  const response = await machineFetch(path, init, machine);
-  const text = await response.text();
-  let body: unknown;
-  try {
-    body = text ? JSON.parse(text) : undefined;
-  } catch {
-    throw new Error(
-      `Edit didn't answer (${response.status}). It may be restarting; try again in a moment.`,
-    );
-  }
-  if (!response.ok) {
-    const said = (body as { error?: string } | undefined)?.error;
-    throw new Error(said || `Edit didn't answer (${response.status}). Try again in a moment.`);
-  }
-  return body as T;
-}
-
-const json = (body: unknown): RequestInit => ({
-  method: "POST",
-  headers: { "content-type": "application/json" },
-  body: JSON.stringify(body),
-});
 
 /** The Edit project this script became, if it has one; making one starts the edit from the script (footage, voice-over, layout), its agent on it once that's in. */
 export const editProject = (id: string) => http<{ project: string | null }>(`/api/script/scripts/${id}/edit`);

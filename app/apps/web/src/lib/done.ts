@@ -4,7 +4,7 @@
 // themselves. Later's setting aside, which shared these rows, went on Nov 18
 // (Sphe).
 
-import { machineFetch } from "./devices";
+import { http, json } from "./teamApi";
 import type { LaterEntry, LaterKey } from "@edit/types/later";
 import { useCallback, useEffect } from "react";
 
@@ -24,12 +24,7 @@ export function doneKey(kind: "edit" | "script" | "idea" | "card", id: string): 
   return KEY.test(key) ? (key as DoneKey) : null;
 }
 
-async function call(body?: unknown): Promise<unknown> {
-  const response = await machineFetch("/api/later", body === undefined ? undefined : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const answer = (await response.json().catch(() => ({}))) as { error?: string };
-  if (!response.ok) throw new Error(answer.error ?? `HTTP ${response.status}`);
-  return answer;
-}
+const call = (body?: unknown) => http("/api/later", body === undefined ? undefined : json(body));
 
 export interface Done {
   /** What's marked done, by key. */

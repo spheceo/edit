@@ -6,7 +6,10 @@ import { machineFetch, machinePath, type Machine } from "./devices";
 import type { Idea, IdeaImage, IdeaPlace, IdeasHome, Niche, Workspace } from "@edit/types/ideas";
 
 import { givenChannels, type Account } from "./account";
+import { call } from "./teamApi";
+import { postPicture } from "./tiles";
 
+export { working } from "./teamApi";
 export type * from "@edit/types/ideas";
 
 /** Whether the person works on ideas and thumbnails: an `ideas.*` capability, or a channel given to them (lib/account.ts `givenChannels`, Nov 21); an admin, or nobody signed in, has everything. */
@@ -25,26 +28,6 @@ export type LengthStyle = { typicalWords: [number, number]; maxWords: number; ma
 /** An idea as its page shows it: where its card is, and what's wrong with each title by the channel's rules. */
 /** `untaught`: a channel's idea whose ideas aren't taught yet (it waits to be told how); `board`: where its card goes, a channel's own or the workspace's. */
 export type IdeaPage = { idea: Idea; rev: number; place: IdeaPlace | null; problems: Record<string, string>; guideProblem: string | null; style: LengthStyle; untaught?: boolean; board?: { name: string; channel: string | null }; undone?: boolean };
-
-async function call<T>(method: string, path: string, body?: unknown, machine?: Machine): Promise<T> {
-  const response = await machineFetch(path, {
-    method,
-    ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
-  }, machine);
-  if (response.status === 204) return undefined as T;
-  const text = await response.text();
-  let parsed: unknown = null;
-  try {
-    parsed = text === "" ? null : JSON.parse(text);
-  } catch {
-    parsed = null;
-  }
-  if (!response.ok) {
-    const said = parsed !== null && typeof parsed === "object" && typeof (parsed as { error?: unknown }).error === "string" ? (parsed as { error: string }).error : text || `${response.status}`;
-    throw new Error(said);
-  }
-  return parsed as T;
-}
 
 /** What a person can change on an idea (only the fields given). */
 export type IdeaChange = {
@@ -87,6 +70,11 @@ export const ideasApi = {
 /** A picture attached to a chat message. */
 export const chatImageUrl = (id: string, image: string) => machinePath(`/api/ideas/${encodeURIComponent(id)}/chat-images/${encodeURIComponent(image)}`);
 
+/** One attached picture, beside the idea's own images. */
+export const addChatPicture = (id: string, file: File, progress: (loaded: number) => void, signal: AbortSignal) =>
+  postPicture<IdeaImage>(`/api/ideas/${encodeURIComponent(id)}/chat-images`, file, progress, signal, (image) => chatImageUrl(id, image));
+
+
 /** A picture's address on this server. */
 export const imageUrl = (id: string, image: string) => machinePath(`/api/ideas/${encodeURIComponent(id)}/images/${encodeURIComponent(image)}`);
 
@@ -97,6 +85,3 @@ export function viewsLabel(views: number | null): string {
   if (views >= 1000) return `${Math.round(views / 1000)}K views`;
   return `${views} views`;
 }
-
-/** Whether Claude is on the idea now. */
-export const working = (idea: Pick<Idea, "run">): boolean => idea.run !== null && (idea.run.state === "running" || idea.run.state === "queued");

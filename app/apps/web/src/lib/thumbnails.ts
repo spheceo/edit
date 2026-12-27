@@ -2,32 +2,14 @@
 // list and a thumbnail's page. A thumbnail is the team's (mamagi, through the
 // relay); this Mac's server runs Claude on it and draws it.
 
-import { postFile } from "./chatFiles";
-import { machineFetch, machinePath, selected, type Machine } from "./devices";
-import { keepTile, shrink } from "./tiles";
+import { machinePath, selected, type Machine } from "./devices";
+import { postPicture } from "./tiles";
 import type { OpenArtState, Thumbnail, ThumbRow } from "@edit/types/thumbnails";
 
-export type * from "@edit/types/thumbnails";
+import { call } from "./teamApi";
 
-async function call<T>(method: string, path: string, body?: unknown, machine?: Machine): Promise<T> {
-  const response = await machineFetch(path, {
-    method,
-    ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
-  }, machine);
-  if (response.status === 204) return undefined as T;
-  const text = await response.text();
-  let parsed: unknown = null;
-  try {
-    parsed = text === "" ? null : JSON.parse(text);
-  } catch {
-    parsed = null;
-  }
-  if (!response.ok) {
-    const said = parsed !== null && typeof parsed === "object" && typeof (parsed as { error?: unknown }).error === "string" ? (parsed as { error: string }).error : text || `${response.status}`;
-    throw new Error(said);
-  }
-  return parsed as T;
-}
+export { working } from "./teamApi";
+export type * from "@edit/types/thumbnails";
 
 const base = (id: string) => `/api/thumbnails/${encodeURIComponent(id)}`;
 
@@ -59,12 +41,8 @@ export const sourceUrl = (id: string, source: string, machine = selected): strin
 
 /** A picture put with a thumbnail: its image's id. */
 export async function addPicture(id: string, file: File, progress: (loaded: number) => void, signal: AbortSignal, machine = selected): Promise<string> {
-  const tile = shrink(file);
-  const { image } = (await postFile(`${base(id)}/images?name=${encodeURIComponent(file.name || "reference.png")}`, file, progress, signal, { "content-type": file.type }, machine)) as { image: { id: string } };
-  await keepTile(sourceUrl(id, image.id, machine), tile);
+  const image = await postPicture(`${base(id)}/images`, file, progress, signal, (imageId) => sourceUrl(id, imageId, machine), machine);
   return image.id;
 }
 
 export const renderUrl = (id: string, at: number | null | undefined): string => machinePath(`${base(id)}/render?at=${at ?? 0}`);
-
-export const working = (thumb: Thumbnail): boolean => thumb.run !== null && (thumb.run.state === "running" || thumb.run.state === "queued");

@@ -13,8 +13,7 @@ import { type DragEvent, type KeyboardEvent, type ReactNode, useCallback, useEff
 
 import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
 import { ChatDock } from "../components/ChatDock";
-import { IDEA_FILES, postFile } from "../lib/chatFiles";
-import { keepTile, shrink } from "../lib/tiles";
+import { IDEA_FILES } from "../lib/chatFiles";
 import { AppMenu } from "../components/AppMenu";
 import { ChannelLogo } from "../components/Channels";
 import { UpdateButton } from "../components/UpdateButton";
@@ -22,7 +21,7 @@ import { toggleMenu } from "../components/ContextMenu";
 import { Button, ConfirmDialog, cx, DialogActions, DialogTitle, IconButton, Modal, Pulse } from "../components/ui";
 import { conversationEntries } from "../lib/agentTurns";
 import { footageIn, footageLine, WORKSPACE_NAMES, type IdeaFootage, type IdeaImage } from "@edit/types/ideas";
-import { chatImageUrl, ideasApi, imageUrl, NICHE, viewsLabel, working, type Idea, type IdeaChange, type IdeaPage as Page } from "../lib/ideas";
+import { addChatPicture, chatImageUrl, ideasApi, imageUrl, NICHE, viewsLabel, working, type Idea, type IdeaChange, type IdeaPage as Page } from "../lib/ideas";
 import { workKey } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
@@ -911,19 +910,7 @@ function Chat({ id, idea, untaught = false, onAsked }: { id: string; idea: Idea;
   // The idea open now: one sent from another, its pictures up only after leaving it, reads nothing into this page.
   const open = useRef(id);
   open.current = id;
-  // Pictures attached to a message are kept beside the idea's own, not among its eight.
-  const files = useMemo(
-    () => ({
-      ...IDEA_FILES,
-      upload: async (file: File, progress: (loaded: number) => void, signal: AbortSignal) => {
-        const tile = shrink(file);
-        const { image } = (await postFile(`/api/ideas/${encodeURIComponent(id)}/chat-images?name=${encodeURIComponent(file.name)}`, file, progress, signal, { "content-type": file.type })) as { image: IdeaImage };
-        await keepTile(chatImageUrl(id, image.id), tile);
-        return image;
-      },
-    }),
-    [id],
-  );
+  const files = useMemo(() => ({ ...IDEA_FILES, upload: addChatPicture.bind(null, id) }), [id]);
   return (
     <AgentChat
       adapter={{

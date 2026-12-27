@@ -8,9 +8,9 @@ function git(...args: string[]) {
   return execFileSync("git", args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
 }
 
-function source(path: string) {
+export function source(path: string) {
   return /^(apps|crates|packages)\/.*\.(rs|tsx?|js|css|wgsl|swift|m|c|html)$/.test(path)
-    && !/\/(generated|examples|scripts|migrations)\/|\/(build\.rs|renderer\.js|schema\.ts|machines-schema\.ts)$|\.config\.ts$/.test(path);
+    && !/\/(generated|examples|scripts|migrations)\/|^crates\/[^/]+\/build\.rs$|\/(renderer\.js|schema\.ts|machines-schema\.ts)$|\.config\.ts$/.test(path);
 }
 
 export function lines(path: string, text: string) {

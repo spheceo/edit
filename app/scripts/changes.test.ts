@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { lines, review } from "./changes";
+import { lines, review, source } from "./changes";
+
+test("the script builder ships in the app, Cargo build scripts do not", () => {
+  expect(source("crates/edit-server/src/script/build.rs")).toBe(true);
+  expect(source("crates/edit-server/build.rs")).toBe(false);
+});
 
 test("counts inline and separate tests apart from production", () => {
   const code = "fn f() {}\n// detail\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn works() {}\n}\nfn g() {}";

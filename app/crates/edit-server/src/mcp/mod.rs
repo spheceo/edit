@@ -796,7 +796,8 @@ async fn run_guarded(name: &str, handler: registry::Handler, call: ToolCall) -> 
         .store
         .get(&call.project)
         .map(|live| crate::agent_library::KeptFrom::new(&call.project, &live.project.name));
-    let task = tokio::spawn(crate::agent_library::KEPT_FROM.scope(project, handler(call)));
+    let work = crate::agent_library::KEPT_FROM.scope(project, handler(call));
+    let task = tokio::spawn(crate::library_tools::with_template_source(name, work));
     match task.await {
         Ok(answer) => answer,
         Err(error) => {

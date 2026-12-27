@@ -1280,6 +1280,62 @@ async fn effect_specs_round_trip_through_the_library_and_project_tools() {
     )
     .await;
     assert!(first.contains("May 3"), "{first}");
+
+    // Both copies see the original values, even if the first one changes them.
+    let downloads = || world.lock().unwrap().downloads.len();
+    let before = downloads();
+    let copy = |dest: &str| {
+        json!({
+            "tool":"use_from_library","args":{"kind":"effect","name":"date","as":dest}
+        })
+    };
+    let mut edited = copy("edited");
+    edited["args"]["values"] = json!({"date":"July 5"});
+    ok(
+        &client,
+        &id,
+        "batch",
+        json!({"calls":[edited, copy("untouched")]}),
+    )
+    .await;
+    assert_eq!(
+        downloads() - before,
+        4,
+        "one download of the four original files"
+    );
+    let value = |name: &str| {
+        let bytes = std::fs::read(root.join(name).join("values.json")).unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["date"].clone()
+    };
+    assert_eq!(value("edited"), "July 5");
+    assert_eq!(value("untouched"), "May 7");
+    std::fs::write(root.join("edited/a.png"), "changed").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("untouched/a.png")).unwrap(),
+        "picture"
+    );
+
+    // A new batch, a different version or an intervening tool each needs its own read.
+    let before = downloads();
+    let first_copy = |dest: &str| {
+        let mut call = copy(dest);
+        call["args"]["version"] = json!(1);
+        call
+    };
+    ok(
+        &client,
+        &id,
+        "batch",
+        json!({"calls":[
+            copy("new-batch"), first_copy("earlier"),
+            {"tool":"get_project","args":{}}, first_copy("after")
+        ]}),
+    )
+    .await;
+    assert_eq!(downloads() - before, 12);
+    assert_eq!(value("new-batch"), "May 7");
+    assert_eq!(value("earlier"), "May 3");
+    assert_eq!(value("after"), "May 3");
     assert!(
         asked.lock().unwrap().is_empty(),
         "reading and changing settings never calls another model"

@@ -474,6 +474,17 @@ pub async fn get_files_if(
     dir: &Path,
     still: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
+    get_files_from(app, files, dir, dir, still).await
+}
+
+/// The same verified, atomic install, with a separate source for any original files already here.
+pub(crate) async fn get_files_from(
+    app: &Arc<App>,
+    files: &[File],
+    dir: &Path,
+    source: &Path,
+    still: impl FnOnce() -> bool,
+) -> Result<bool, String> {
     let mut seen = std::collections::HashSet::new();
     for file in files {
         if !inside(&file.path) {
@@ -496,7 +507,13 @@ pub async fn get_files_if(
     std::fs::create_dir(&fresh).map_err(failed)?;
     let downloads = files
         .iter()
-        .map(|file| (file.clone(), fresh.join(&file.path), dir.join(&file.path)))
+        .map(|file| {
+            (
+                file.clone(),
+                fresh.join(&file.path),
+                source.join(&file.path),
+            )
+        })
         .collect::<Vec<_>>();
     stream::iter(downloads)
         .map(|(file, target, here)| {

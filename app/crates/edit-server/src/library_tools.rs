@@ -1305,6 +1305,43 @@ async fn sounds_elsewhere(app: &Arc<App>, project: &str, words: &[String]) -> St
 
 // ── use_from_library ──
 
+// Every copy of a template gets a fresh folder and its own settings. Consecutive copies
+// in one batch can share one verified download, never another copy's edited files.
+struct TemplateSource {
+    project: String,
+    places: Vec<String>,
+    requested: Option<u64>,
+    item: Item,
+    version: Version,
+    original: effects::Scratch,
+}
+
+tokio::task_local! {
+    static TEMPLATE: Arc<parking_lot::Mutex<Option<TemplateSource>>>;
+}
+
+/// The MCP dispatcher spawns each handler on its own task. Pass the slot only from
+/// a batch to its imports. Any intervening tool could change the library.
+pub(crate) fn with_template_source<F: std::future::Future>(
+    tool: &str,
+    handle: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let slot = match tool {
+        "batch" => Some(Arc::default()),
+        "use_from_library" => TEMPLATE.try_with(Arc::clone).ok(),
+        _ => {
+            let _ = TEMPLATE.try_with(|slot| slot.lock().take());
+            None
+        }
+    };
+    async move {
+        match slot {
+            Some(slot) => TEMPLATE.scope(slot, handle).await,
+            None => handle.await,
+        }
+    }
+}
+
 pub async fn use_from_library(call: Call) -> Answer {
     let (app, project, args) = (&call.app, call.project.as_str(), &call.args);
     project_of(app, project)?;
@@ -1319,20 +1356,36 @@ pub async fn use_from_library(call: Call) -> Answer {
     let name = library_name(args.get("name"), "name")?;
     let n = version_arg(args);
     let here = place_here(app, project).await;
-    let found = skills::for_place(&library::list(app, kind, false).await?, &here)
-        .into_iter()
-        .find(|one| one.name == name)
-        .ok_or_else(|| {
-            format!(
-                "no {} {name} in this channel's edit style (library lists them)",
-                kind_word(kind)
-            )
-        })?;
-    let listed = match n {
-        None => skills::current(app, &found).await?,
-        Some(n) => library::version(app, &found.key, Some(n))
-            .await?
-            .map(|one| one.version),
+    let slot = TEMPLATE.try_with(Arc::clone).ok();
+    let previous = slot
+        .as_ref()
+        .and_then(|slot| slot.lock().take())
+        .filter(|saved| {
+            kind == "template"
+                && saved.project == project
+                && saved.places == here
+                && saved.item.name == name
+                && saved.requested == n
+        });
+    let (found, listed, original) = if let Some(saved) = previous {
+        (saved.item, Some(saved.version), Some(saved.original))
+    } else {
+        let found = skills::for_place(&library::list(app, kind, false).await?, &here)
+            .into_iter()
+            .find(|one| one.name == name)
+            .ok_or_else(|| {
+                format!(
+                    "no {} {name} in this channel's edit style (library lists them)",
+                    kind_word(kind)
+                )
+            })?;
+        let listed = match n {
+            None => skills::current(app, &found).await?,
+            Some(n) => library::version(app, &found.key, Some(n))
+                .await?
+                .map(|one| one.version),
+        };
+        (found, listed, None)
     };
     let missing = || {
         format!(
@@ -1374,7 +1427,28 @@ pub async fn use_from_library(call: Call) -> Answer {
         .tempdir_in(parent)
         .map_err(|e| e.to_string())?;
     let fresh = stage.path().join("item");
-    library::get_files(app, from.files.as_deref().ok_or_else(missing)?, &fresh).await?;
+    let files = from.files.as_deref().ok_or_else(missing)?;
+    if let Some(slot) = slot.filter(|_| kind == "template") {
+        let original = if let Some(original) = original {
+            original
+        } else {
+            let original = effects::Scratch::new(&app.store.cache_dir(), "library-template")
+                .map_err(|e| e.to_string())?;
+            library::get_files(app, files, &original.path().join("item")).await?;
+            original
+        };
+        library::get_files_from(app, files, &fresh, &original.path().join("item"), || true).await?;
+        *slot.lock() = Some(TemplateSource {
+            project: project.to_owned(),
+            places: here,
+            requested: n,
+            item: found,
+            version: from.clone(),
+            original,
+        });
+    } else {
+        library::get_files(app, files, &fresh).await?;
+    }
     note_from(&fresh, &name, &from)?;
     let view = if kind == "template" {
         settings::prepare(&call, &as_name, &fresh, true).await?

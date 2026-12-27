@@ -5,7 +5,7 @@
 import { useEffect, useState } from "react";
 
 import { api } from "./api";
-import { copyText } from "./diagnostics";
+import { copyText } from "./clipboard";
 import type { DriveFile, Project } from "./types";
 
 /** A subtitled video: Repack-style subtitles over footage and nothing else (as subtitles::is_subtitled). */

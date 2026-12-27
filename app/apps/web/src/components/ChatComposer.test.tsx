@@ -17,7 +17,7 @@ let saved: string[];
 /** What the chat's send answers (false: it didn't go). */
 let answer: SendResult;
 
-/** A chat that keeps its own words, as script mode's do (useChatDraft). */
+/** A chat controlled by its parent. */
 function Controlled({ initial }: { initial: string }) {
   const [value, setValue] = useState(initial);
   return (

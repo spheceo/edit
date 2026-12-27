@@ -1,3 +1,4 @@
+import { copyText } from "../lib/clipboard";
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { portalRoot } from "./portal";
@@ -67,7 +68,7 @@ export function ScriptSelectionActions({ selection, scroller, onComment, onChat,
   }, [selection.input, onDismiss]);
   return createPortal(<div ref={pill} className="script-selection" role="toolbar" aria-label="Selected script text" data-script-selection-actions style={{ left: position.left, top: position.top, visibility: position.visible ? "visible" : "hidden" }} onMouseDown={(event) => event.preventDefault()}>
     {selection.spans ? (
-      <button type="button" onClick={() => { void navigator.clipboard?.writeText(selection.quote); onDismiss(); }}><Icon name="copy" size={14} /> Copy</button>
+      <button type="button" onClick={() => { void copyText(selection.quote).then((ok) => { if (ok) onDismiss(); }); }}><Icon name="copy" size={14} /> Copy</button>
     ) : (
       <button type="button" onClick={onComment}><Icon name="note" size={14} /> Add comment</button>
     )}

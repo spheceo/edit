@@ -6,7 +6,7 @@ import { machineFetch } from "../lib/devices";
 import { Check, Copy } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { copyText } from "../lib/diagnostics";
+import { copyText } from "../lib/clipboard";
 import { useClaudeSupport, useAgent } from "../lib/agent";
 import { ClaudeSetupCard, SetupLine } from "./ClaudeSetupCard";
 

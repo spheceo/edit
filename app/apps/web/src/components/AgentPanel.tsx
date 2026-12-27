@@ -1,3 +1,4 @@
+import { copyText } from "../lib/clipboard";
 import { machinePath } from "../lib/devices";
 import { explain } from "@edit/types/problems";
 import { ArrowLeft, AudioLines, Check, ChevronRight, CircleSlash, Eye, FileInput, Image, FileText, FolderOpen, LayoutGrid, ListChecks, MousePointerClick, Music, RotateCcw, ScrollText, Scissors, Share, SlidersHorizontal, Spline, Square, SquarePlus, Star, Trash2, Type, Wrench, ScanEye, Pencil, type LucideIcon, Copy, Quote, SquareTerminal, FilePen, Search, Globe, BookOpen, ImagePlus, Hourglass, Minimize2, ArrowRight, Clapperboard } from "lucide-react";
@@ -231,8 +232,6 @@ export type ChatAdapter = {
   allowEmpty?: boolean;
   hint?: string;
   draft?: string;
-  value?: string;
-  onValueChange?: (value: string) => void;
   disabled?: boolean;
   /** What to say while the live turn has no tool running (a run's own step). */
   thinking?: string;
@@ -372,8 +371,6 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
             <ChatComposer
               chat={composer}
               draft={adapter.draft}
-              value={adapter.value}
-              onValueChange={adapter.onValueChange}
               files={adapter.files ?? undefined}
               tray={tray.length > 0 ? tray : undefined}
               running={source.running}
@@ -1096,7 +1093,7 @@ function quoteMenu(event: React.MouseEvent<HTMLElement>, chat: string | null, fr
     text === ""
       ? []
       : [
-          { label: inside ? "Copy" : "Copy message", icon: <Copy size={14} />, onSelect: () => void navigator.clipboard.writeText(text).catch(() => {}) },
+          { label: inside ? "Copy" : "Copy message", icon: <Copy size={14} />, onSelect: () => void copyText(text).then((ok) => { if (!ok) useEditor.getState().toast("Couldn't copy the message.", "error"); }) },
           ...(chat === null
             ? []
             : [

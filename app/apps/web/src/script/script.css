@@ -828,8 +828,6 @@
 .script-root .proposal-review ins { color: #a8dfb0; text-decoration: none; }
 .script-root .script-selection { position: fixed; z-index: 85; display: flex; align-items: center; gap: 4px; padding: 4px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--surface); box-shadow: 0 6px 24px #0006; }
 .script-root .script-selection button { border: 0; background: none; font-size: 12px; height: 30px; }
-.script-root .message-actions { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; opacity: 0; min-height: 22px; }
-.script-root .turn:hover > .message-actions, .script-root .turn:focus-within > .message-actions, .script-root .user:hover > .message-actions, .script-root .user:focus-within > .message-actions { opacity: 1; }
 .script-root .comment {
   position: absolute;
   left: 0;
@@ -878,24 +876,7 @@
 .script-root .panel-tabs button:hover:not(:disabled) { background: none; border: 0; border-bottom: 1.5px solid transparent; color: var(--text-2); }
 .script-root .panel-tabs button[aria-selected="true"], .script-root .panel-tabs button[aria-selected="true"]:hover:not(:disabled) { border-bottom-color: var(--text); color: var(--text); }
 .script-root .panel-tabs small { min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 10.5px; font-weight: 500; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; }
-.script-root .turn { display: flex; flex-direction: column; gap: 10px; min-width: 0; font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
-.script-root .turn ul { margin: -4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
-.script-root .turn small { font-size: 12px; line-height: 1.5; }
-.script-root .turn.working { gap: 4px; }
-.script-root .turn.failed p { color: var(--danger); }
-.script-root .agent-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
-.script-root .thinking { display: flex; align-items: center; gap: 8px; color: var(--text); }
-.script-root .user { display: flex; flex-direction: column; align-items: flex-end; }
-.script-root .bubble { max-width: 88%; padding: 8px 12px; border: 1px solid var(--line); border-radius: 12px 12px 4px 12px; font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .script-root .link-button { all: unset; color: var(--text); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
-.script-root .composer { display: flex; flex-direction: column; flex-shrink: 0; margin: 0 10px 10px; padding: 6px 6px 6px 0; border: 1px solid var(--line); border-radius: 12px; transition: border-color 0.12s; }
-.script-root .composer:focus-within { border-color: var(--line-strong); }
-.script-root .composer textarea { flex: 1; max-height: 200px; min-height: 44px; padding: 6px 12px; border: 0; background: none; font-size: 13px; line-height: 1.5; resize: none; }
-.script-root .composer textarea:focus { border: 0; }
-.script-root .model { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
-.script-root .send { flex-shrink: 0; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: var(--text); color: #000; }
-.script-root .send:hover:not(:disabled) { background: #fff; border: 0; }
-.script-root .send:disabled { background: var(--hover); color: var(--faint); opacity: 1; }
 .script-root .sources { flex: 1; min-height: 0; overflow: auto; padding: 6px; }
 .script-root .sources-sum { padding: 4px 8px 6px; font-size: 12px; }
 .script-root .sources .empty { padding: 32px 12px; display: flex; flex-direction: column; gap: 6px; }
@@ -1161,9 +1142,6 @@
 .script-root .menu-sep { height: 1px; margin: 5px -5px; border: 0; background: var(--line); }
 /* Settings, laid out as Edit's: titled groups of rows in a card. */
 .script-root .settings { display: flex; flex-direction: column; gap: 18px; }
-/* Links in Claude's answers (agent.tsx Said). */
-.script-root .turn a { color: var(--text); text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 2px; cursor: pointer; overflow-wrap: anywhere; }
-.script-root .turn a:hover { text-decoration-color: var(--text); }
 /* The review's comments, as feedback.spheceo.com shows them (comments.tsx). */
 .script-root .feedback-tab { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow-y: auto; }
 .script-root .cm-panel { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; }

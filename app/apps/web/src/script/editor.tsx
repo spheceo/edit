@@ -1,7 +1,8 @@
+import { copyText } from "../lib/clipboard";
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { mayAskForFootage } from "@edit/types/footage_ask";
 import { scriptBuilt } from "@edit/types/models";
-import { chatDraftKey, useChatDraft } from "./agent";
+import { workKey } from "../lib/account";
 import { AgentChat, Empty, ResetAsk, type ChatTimes } from "../components/AgentPanel";
 import { ChannelLogo } from "../components/Channels";
 import { ChatDock } from "../components/ChatDock";
@@ -178,7 +179,6 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
   const [asking, setAsking] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [research, setResearch] = useState<Research | null>(null);
-  const [note, setNote] = useChatDraft(script.id);
   const chatKey = `script:${script.id}`;
   const chatFiles = useMemo(() => ({ upload: footageUploader(script.id), accept: footageOnly }), [script.id]);
   const quoted = useQuotesOf(chatKey).length > 0;
@@ -647,24 +647,9 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
   };
 
   const copy = async () => {
-    const text = scriptText(script);
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // Over the tailnet the page is plain http, where the Clipboard API is
-      // missing. The old copy command still works from a click.
-      const area = window.document.createElement("textarea");
-      area.value = text;
-      area.readOnly = true;
-      area.style.cssText = "position:fixed;top:0;left:0;opacity:0;pointer-events:none";
-      window.document.body.append(area);
-      area.select();
-      const done = window.document.execCommand("copy");
-      area.remove();
-      if (!done) {
-        setError(`This browser would not copy the script. Open Edit on ${thisMachine()}, or select the text by hand.`);
-        return;
-      }
+    if (!(await copyText(scriptText(script)))) {
+      setError(`This browser would not copy the script. Open Edit on ${thisMachine()}, or select the text by hand.`);
+      return;
     }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
@@ -970,9 +955,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
                   stop: () => void stopJob(script.id).catch((cause) => setError(message(cause))),
                   times: chatTimes,
                   model: { revising: scriptBuilt({ clips }) },
-                  draft: chatDraftKey(script.id),
-                  value: note,
-                  onValueChange: setNote,
+                  draft: workKey(`script.chat-draft.${script.id}`),
                   // A first build takes notes or none; while one runs, an empty box is Stop, never a second build queued.
                   allowEmpty: !cueCount && untaught === null && !working,
                   disabled: resolving || !ready,
@@ -1091,7 +1074,10 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
         script={script}
         onClose={() => setDocsOpen(false)}
         onChange={onChange}
-        onUseComments={cueCount ? (text) => setNote(`Work through these comments from the Google Doc:\n${text}`) : undefined}
+        onUseComments={cueCount ? (text) => {
+          setAgentShown(true);
+          returnToComposer(chatKey, { words: "Work through these comments from the Google Doc:\n" + text, files: [], quotes: [] });
+        } : undefined}
       />
     </div>
   );

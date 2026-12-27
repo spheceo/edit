@@ -7,6 +7,7 @@
 // the editor's own chat (AgentPanel's turns and composer, the same components). One main action: send the idea to the
 // board, or update its card once the reviewers' changes are made.
 
+import { copyText } from "../lib/clipboard";
 import { ideaBuilt } from "@edit/types/models";
 import { ArrowDown, ArrowLeft, ArrowUp, Check, Copy, ExternalLink, FileText, FolderOpen, Image as ImageIcon, MoreHorizontal, Plus, RotateCw, Send, Trash2, SquarePlay, TriangleAlert, X } from "lucide-react";
 import { type DragEvent, type KeyboardEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -260,7 +261,7 @@ function Header({
             toggleMenu(
               event.currentTarget,
               [
-                { label: "Copy as markdown", icon: <Copy size={14} />, onSelect: () => void navigator.clipboard?.writeText(cardMarkdown(idea)).then(() => toast("Copied as Markdown.", "info")) },
+                { label: "Copy as markdown", icon: <Copy size={14} />, onSelect: () => void copyText(cardMarkdown(idea)).then((ok) => ok ? toast("Copied as Markdown.", "info") : toast("Couldn't copy the idea.", "error")) },
                 ...(idea.summary === ""
                   ? [{ label: "Ask Claude for a summary", icon: <Plus size={14} />, disabled: active, onSelect: () => void onAct("ask for a summary", () => onChange({ wantsSummary: true }).then(() => ideasApi.chat(idea.id, "Write the summary: one factual sentence, 30 words at most."))) }]
                   : []),

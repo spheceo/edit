@@ -1,3 +1,4 @@
+import { copyText } from "../lib/clipboard";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { askConfirm } from "./confirm";
 import { approveReview, cancelScriptShare, compressReview, deleteReviewLink, getScript, message, onReviews, reviewNotes, scriptAudit, shareScript } from "./api";
@@ -266,7 +267,7 @@ export function ReviewDialog({
             setLandedSteps(fresh.shared ?? null);
             setFailed(null);
             setStopped(false);
-            void navigator.clipboard?.writeText(fresh.review.url).catch(() => {});
+            void copyText(fresh.review.url);
           } else if (saw) setStopped(true);
         } else if (saw) setStopped(true);
         change.current(fresh);
@@ -300,7 +301,7 @@ export function ReviewDialog({
           said.current = key;
           setLanded(true);
           setLandedSteps(fresh.shared ?? null);
-          void navigator.clipboard?.writeText(fresh.review.url).catch(() => {});
+          void copyText(fresh.review.url);
         }
       }
       change.current(fresh);
@@ -325,7 +326,7 @@ export function ReviewDialog({
       if (fresh.review) {
         said.current = `${fresh.review.url}#${fresh.review.version}`;
         setLanded(true);
-        void navigator.clipboard?.writeText(fresh.review.url).catch(() => {});
+        void copyText(fresh.review.url);
       }
       change.current(fresh);
     } catch (cause) {
@@ -336,7 +337,10 @@ export function ReviewDialog({
   };
   const copy = async () => {
     if (!link) return;
-    await navigator.clipboard.writeText(link.url);
+    if (!(await copyText(link.url))) {
+      setProblem("Couldn't copy the link. Select it to copy by hand.");
+      return;
+    }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
   };

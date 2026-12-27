@@ -8,7 +8,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { loadAccount, signIn, signOut, useAccount } from "../lib/account";
 import { chooseAppIcon, ICON_STYLES, iconUrl, useAppIcon } from "../lib/appIcon";
 import { closeDialog, openDialog, useDialogs } from "../lib/dialogs";
-import { copyText } from "../lib/diagnostics";
+import { copyText } from "../lib/clipboard";
 import { permission, sendTest, turnOn, type Permission, type TurnedOn } from "../lib/notices";
 import { toggleMenu, type MenuItem } from "./ContextMenu";
 import { api, request, type YoutubeSignIn } from "../lib/api";

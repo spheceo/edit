@@ -1,3 +1,4 @@
+import { copyText } from "../lib/clipboard";
 import { machinePath } from "../lib/devices";
 import { Copy, Download, Ellipsis, ExternalLink, FolderSearch, HardDriveDownload, Link2, MessageSquareText, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -84,6 +85,9 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
   const project = useEditor((state) => state.project);
   const exportState = useEditor((state) => state.exportState);
   const toast = useEditor((state) => state.toast);
+  const copyLink = (url: string) => void copyText(url).then((copied) =>
+    copied ? toast("Link copied", "info") : toast("Couldn't copy the link. Select it to copy by hand.", "error"),
+  );
   const [review, setReview] = useState<Review | null>(null);
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -284,10 +288,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
       setSaid(key);
       // Said as it is: a copy refused (the window not focused) leaves the link in the dialog to copy by hand.
       const shared = `Shared v${latest}`;
-      void (navigator.clipboard?.writeText(review.review.url) ?? Promise.reject(new Error("no clipboard"))).then(
-        () => toast(`${shared}: link copied`, "info"),
-        () => toast(shared, "info"),
-      );
+      void copyText(review.review.url).then((copied) => toast(copied ? shared + ": link copied" : shared, "info"));
     }
   }, [review, sharing, latest, said, toast]);
 
@@ -570,7 +571,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
                 Close
               </Button>
               {doneShare && link ? (
-                <Button variant="primary" onClick={() => void navigator.clipboard?.writeText(link.url).then(() => toast("Link copied", "info"))}>
+                <Button variant="primary" onClick={() => copyLink(link.url)}>
                   <Copy size={13} /> Copy link
                 </Button>
               ) : (
@@ -614,7 +615,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
                 onAskDelete={() => setDeleting("ask")}
                 onCancelDelete={() => setDeleting(null)}
                 onDelete={() => void removeLink()}
-                onCopy={() => void navigator.clipboard?.writeText(link.url).then(() => toast("Link copied", "info"))}
+                onCopy={() => copyLink(link.url)}
               />
             )}
             {where === "feedback" && languageFailures}

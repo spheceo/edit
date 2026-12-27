@@ -442,10 +442,7 @@ pub async fn call(
             };
             let code =
                 std::fs::read_to_string(dir.join(CODE)).map_err(|error| error.to_string())?;
-            let kept: Value = std::fs::read(dir.join(SIZE))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or(Value::Null);
+            let kept: Value = crate::files::optional_json(dir.join(SIZE)).unwrap_or(Value::Null);
             let width = size(kept.get("width"), "its width", most_w)?;
             let height = size(kept.get("height"), "its height", most_h)?;
             let (made, path, _) = keep(

@@ -2163,16 +2163,15 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         primary.script = None;
     }
     let made_of = made_of(&exported_timeline, chosen.whole, chosen.frames);
-    let mut clips: Value = std::fs::read(exports::map_file(&home, &exported_timeline))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(Value::is_array)
-        .unwrap_or_else(|| {
-            json!(exports::clip_map(&primary)
-                .into_iter()
-                .map(|(id, start, duration)| json!([id, start, duration]))
-                .collect::<Vec<_>>())
-        });
+    let mut clips: Value =
+        crate::files::optional_json::<Value>(exports::map_file(&home, &exported_timeline))
+            .filter(Value::is_array)
+            .unwrap_or_else(|| {
+                json!(exports::clip_map(&primary)
+                    .into_iter()
+                    .map(|(id, start, duration)| json!([id, start, duration]))
+                    .collect::<Vec<_>>())
+            });
     limit_review(&mut primary, &mut clips, chosen.frames);
     let fps = primary.fps();
     let work = home.join("cache").join("reviews").join(project);

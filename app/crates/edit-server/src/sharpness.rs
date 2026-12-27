@@ -95,10 +95,8 @@ fn load(cache: &Path) {
 
 fn keep(cache: &Path, key: &str, share: Known) {
     KNOWN.lock().insert(key.to_owned(), share);
-    let mut kept: BTreeMap<String, Value> = std::fs::read_to_string(cache_file(cache))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let mut kept: BTreeMap<String, Value> =
+        crate::files::optional_json(cache_file(cache)).unwrap_or_default();
     kept.insert(
         key.to_owned(),
         share.map_or(Value::Null, |share| json!(share)),

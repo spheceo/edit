@@ -274,9 +274,7 @@ fn at_of(value: &Value) -> u64 {
 
 /// An edit's chat: the person's own messages, never Edit's ("(Edit, automatically)").
 fn edit_chat(app: &App, id: &str) -> Vec<Exchange> {
-    let entries = std::fs::read(app.store.chat_path(id))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    let entries = crate::files::optional_json::<Value>(app.store.chat_path(id))
         .and_then(|value| value.array("entries").cloned())
         .unwrap_or_default();
     let mut out: Vec<Exchange> = Vec::new();

@@ -258,10 +258,7 @@ impl Kept {
                 .filter_map(|one| T::deserialize(one).ok())
                 .collect()
         }
-        let value = std::fs::read(file(home, id))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .unwrap_or_default();
+        let value = crate::files::optional_json::<Value>(file(home, id)).unwrap_or_default();
         Self {
             rev: value.unsigned("rev").unwrap_or(0),
             deleted: list(&value, "deleted"),

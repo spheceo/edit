@@ -30,9 +30,7 @@ pub fn pulled_feedback(turn: &Value) -> bool {
 }
 
 pub fn read(dir: &Path) -> Vec<Value> {
-    std::fs::read_to_string(dir.join("chat.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(dir.join("chat.json"))
         .and_then(|value| match value {
             Value::Array(mut turns) => {
                 // Nightly 143 used user/assistant. Both the chat UI and the

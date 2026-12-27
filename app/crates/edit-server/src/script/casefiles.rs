@@ -66,9 +66,7 @@ pub(super) async fn read(app: &App, dir: &Path, script: &Value, stop: &AtomicBoo
         return;
     };
     let path = dir.join("documents.json");
-    let mut docs = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Documents>(&b).ok())
+    let mut docs = crate::files::optional_json::<Documents>(&path)
         .filter(|d| d.folder.as_ref().is_none_or(|key| key == &folder))
         .unwrap_or_default();
     if docs.complete {

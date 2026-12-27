@@ -1160,9 +1160,7 @@ async fn saved<F>(file: &Path, tag: &str, hear: F) -> Result<Transcript, AskErro
 where
     F: std::future::Future<Output = Result<Transcript, AskError>>,
 {
-    let kept = std::fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    let kept = crate::files::optional_json::<Value>(file)
         .filter(|found| found.string("tag") == Some(tag))
         .and_then(|found| found.get("transcript").and_then(Transcript::from_json));
     if let Some(kept) = kept {
@@ -1400,15 +1398,12 @@ async fn job_hearing(
         .collect::<Vec<_>>()
         .join("|");
     let now = crate::files::now_ms();
-    let kept = std::fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(|job| {
-            ["id", "request", "key", "tag"]
-                .iter()
-                .all(|field| job.get(*field).and_then(Value::as_str).is_some())
-                && job.number("at").is_some()
-        });
+    let kept = crate::files::optional_json::<Value>(file).filter(|job| {
+        ["id", "request", "key", "tag"]
+            .iter()
+            .all(|field| job.get(*field).and_then(Value::as_str).is_some())
+            && job.number("at").is_some()
+    });
     let job = match kept {
         Some(job)
             if job.string("tag") == Some(tag.as_str())

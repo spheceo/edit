@@ -331,9 +331,7 @@ impl<S: Spec> TeamDocs<S> {
             );
             return;
         }
-        let rows = std::fs::read(dir.join(LIST))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        let rows = crate::files::optional_json::<Value>(dir.join(LIST))
             .and_then(|kept| kept.array("rows").cloned());
         let mut ids = Vec::new();
         {

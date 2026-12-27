@@ -76,10 +76,7 @@ pub fn original_key(source: &str, name: &str) -> String {
 // upload must never be treated as a second copy by storage cleanup.
 static SHARED: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 fn entries(dir: &Path) -> Vec<Value> {
-    std::fs::read(dir.join("edit-shared.json"))
-        .ok()
-        .and_then(|v| serde_json::from_slice(&v).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(dir.join("edit-shared.json")).unwrap_or_default()
 }
 
 pub fn keep_shared(dir: &Path, file: Option<&Path>, source: &str, key: &str) {
@@ -137,10 +134,8 @@ pub(crate) fn with_shared_keys(dir: &Path, mut script: Value) -> Value {
         return script;
     }
     let kept = entries(dir);
-    let manifest: Value = std::fs::read(dir.join("compilation/videos.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let manifest: Value =
+        crate::files::optional_json(dir.join("compilation/videos.json")).unwrap_or_default();
     let Some(videos) = manifest.array("videos") else {
         return script;
     };
@@ -277,12 +272,8 @@ struct FromDrive {
 /// The Drive recordings `dir` keeps that `edit-shared.json` doesn't name (blocking): a compilation's by its link
 /// (`compilation/NN.mp4`), a case's by the list its import kept (`drive/NN.ext`).
 fn unnoted(dir: &Path) -> Vec<FromDrive> {
-    let read = |name: &str| -> Value {
-        std::fs::read(dir.join(name))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    };
+    let read =
+        |name: &str| -> Value { crate::files::optional_json(dir.join(name)).unwrap_or_default() };
     let list = |value: &Value, field: &str| -> Vec<Value> { value.items(field).to_vec() };
     let videos = list(&read("compilation/videos.json"), "videos");
     let recordings = list(&read("drive/manifest.json"), "recordings");

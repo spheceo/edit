@@ -407,10 +407,7 @@ pub fn retry_speakers(app: &Arc<App>, id: &str) -> Result<Value, String> {
 }
 
 pub(super) fn speaker_check(dir: &Path) -> Option<Value> {
-    std::fs::read(dir.join("watch/status.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(Value::is_object)
+    crate::files::optional_json::<Value>(dir.join("watch/status.json")).filter(Value::is_object)
 }
 
 fn applied(dir: &Path) {

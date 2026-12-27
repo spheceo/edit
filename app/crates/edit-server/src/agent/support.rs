@@ -149,10 +149,7 @@ impl Support {
     pub fn open(home: &Path) -> Self {
         let file = home.join("agent").join("claude-support.json");
         let mut inner = Inner::default();
-        if let Some(saved) = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        {
+        if let Some(saved) = crate::files::optional_json::<Value>(&file) {
             inner.build = saved.owned_string("build");
             inner.stored = saved.boolean("stored") == Some(true);
             inner.unverified = saved.boolean("unverified") == Some(true);

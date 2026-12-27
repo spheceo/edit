@@ -162,9 +162,7 @@ impl Trello {
                 return value.clone();
             }
         }
-        let value = std::fs::read_to_string(memory_path(data))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        let value = crate::files::optional_json::<Value>(memory_path(data))
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
         *held = Some((data.to_path_buf(), value.clone()));

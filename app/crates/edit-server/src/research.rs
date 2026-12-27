@@ -93,9 +93,7 @@ pub fn dir(home: &Path, project: &str) -> PathBuf {
 }
 
 fn read_list(path: &Path) -> Vec<Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(path)
         .and_then(|value| match value {
             Value::Array(list) => Some(list),
             _ => None,

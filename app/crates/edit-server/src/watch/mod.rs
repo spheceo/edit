@@ -612,9 +612,7 @@ pub fn cache_key(key: &str, window: &Window, lines: &[WatchLine], model: &str) -
 /// The other media keys whose answers are in a watch folder (`keys.json`, written by cloud_media when it carries a
 /// media's analysis to its cloud proxy or fetches another machine's).
 pub fn other_keys(dir: &Path) -> Vec<String> {
-    std::fs::read(dir.join("keys.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    crate::files::optional_json::<Value>(dir.join("keys.json"))
         .and_then(|value| value.array("keys").cloned())
         .map(|keys| {
             keys.iter()

@@ -469,10 +469,7 @@ fn sha256_hex(text: &str) -> String {
 }
 
 fn read_adopted(cache: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(cache.join(ADOPTED))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(cache.join(ADOPTED)).unwrap_or_default()
 }
 
 fn write_adopted(cache: &Path, adopted: &Map<String, Value>) {

@@ -36,9 +36,7 @@ pub fn read(home: &Path) -> Map<String, Value> {
     if let Some(known) = kept.get(home) {
         return known.clone();
     }
-    let given = std::fs::read_to_string(file(home))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    let given = crate::files::optional_json::<Value>(file(home))
         .and_then(|value| match value {
             Value::Object(map) => Some(map),
             _ => None,

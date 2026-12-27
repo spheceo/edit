@@ -1894,9 +1894,7 @@ impl Transcripts {
                 return words.clone();
             }
         }
-        let words = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        let words = crate::files::optional_json::<Value>(path)
             .and_then(|parsed| parsed.array("words").map(|words| Arc::new(words_of(words))));
         let mut kept = self.kept.lock();
         kept.retain(|(one, _, _)| one != path);

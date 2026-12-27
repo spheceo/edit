@@ -52,10 +52,7 @@ fn opening_cut(frames: &[u8], fps: f64, within: f64) -> Option<f64> {
 
 type Openings = BTreeMap<String, Option<f64>>;
 fn openings(file: &Path) -> Openings {
-    std::fs::read(file)
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(file).unwrap_or_default()
 }
 
 pub(crate) async fn scan(media: &Media, start: f64) -> Option<f64> {

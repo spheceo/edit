@@ -355,9 +355,7 @@ pub fn new_id(kind: &str) -> String {
 }
 
 fn read_json(path: &Path) -> Option<Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+    crate::files::optional_json(path)
 }
 
 impl Agents {

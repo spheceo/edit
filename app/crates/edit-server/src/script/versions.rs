@@ -31,9 +31,7 @@ fn folder(dir: &Path) -> PathBuf {
 }
 
 pub fn list(dir: &Path) -> Vec<Value> {
-    std::fs::read_to_string(folder(dir).join("index.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(folder(dir).join("index.json"))
         .and_then(|value| match value {
             Value::Array(versions) => Some(versions),
             _ => None,

@@ -185,9 +185,7 @@ impl Locks {
     /// Starts the locks for `data`: the tokens held before a restart are taken back (renewed first).
     pub fn start(&self, data: &Path) {
         *self.data.lock() = Some(data.to_path_buf());
-        let kept = std::fs::read_to_string(tokens_path(data))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
+        let kept = crate::files::optional_json::<Map<String, Value>>(tokens_path(data))
             .unwrap_or_default();
         for (id, token) in kept {
             if let Some(token) = token.as_str() {

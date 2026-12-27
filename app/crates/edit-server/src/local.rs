@@ -155,10 +155,7 @@ fn first_prompts_file(home: &Path) -> PathBuf {
 static FIRST_PROMPTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(crate) fn read_first_prompts(home: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(first_prompts_file(home))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(first_prompts_file(home)).unwrap_or_default()
 }
 
 /// Notes `text` as `project`'s first message, sent when its import is done (blocking).

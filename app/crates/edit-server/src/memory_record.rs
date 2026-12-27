@@ -276,10 +276,9 @@ impl Record {
     pub fn open(home: &Path) -> Self {
         let dir = home.join("memory");
         forget_other_programs(&dir);
-        let estimates = std::fs::read_to_string(dir.join("estimates.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<BTreeMap<String, Learned>>(&text).ok())
-            .unwrap_or_default();
+        let estimates =
+            crate::files::optional_json::<BTreeMap<String, Learned>>(dir.join("estimates.json"))
+                .unwrap_or_default();
         Self {
             dir,
             state: Mutex::new(State {

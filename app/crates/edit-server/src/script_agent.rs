@@ -521,10 +521,7 @@ pub(crate) fn resume_revision(app: &Arc<App>, data: &Path, id: &str) -> bool {
     let Ok(dir) = store::script_dir(data, id) else {
         return false;
     };
-    let Some(mut status) = std::fs::read(dir.join("build.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    else {
+    let Some(mut status) = crate::files::optional_json::<Value>(dir.join("build.json")) else {
         return false;
     };
     if status.get("running") != Some(&Value::Bool(true)) {

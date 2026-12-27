@@ -686,10 +686,7 @@ fn write_pid(home: &Path, pid: u32, program: &Path, metrics: u16) {
 /// End only an exact match for the child previously launched by this home.
 /// Ignore legacy PID-only files and any stale registration after PID reuse.
 fn end_leftover(home: &Path) {
-    let Some(saved) = std::fs::read(pid_file(home))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    else {
+    let Some(saved) = crate::files::optional_json::<Value>(pid_file(home)) else {
         return;
     };
     let Some(pid) = saved

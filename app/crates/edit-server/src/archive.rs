@@ -85,10 +85,7 @@ fn file(home: &Path) -> PathBuf {
 
 /// The projects archived here, as `<home>/cloud/archived.json` has them.
 pub fn archived(home: &Path) -> BTreeMap<String, Here> {
-    std::fs::read_to_string(file(home))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(file(home)).unwrap_or_default()
 }
 
 fn change(app: &App, edit: impl FnOnce(&mut BTreeMap<String, Here>)) {

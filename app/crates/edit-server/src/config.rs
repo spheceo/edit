@@ -253,10 +253,7 @@ pub fn adopt_shell_env(home: &Path) {
         .unwrap_or_else(|| "/bin/zsh".to_owned());
     let stamp = profile_stamp(&shell, &user_home());
     let file = home.join("shell-env.json");
-    let kept = std::fs::read(&file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<ShellSaid>(&bytes).ok())
-        .filter(|kept| kept.stamp == stamp);
+    let kept = crate::files::optional_json::<ShellSaid>(&file).filter(|kept| kept.stamp == stamp);
     let known = kept.is_some();
     // The environment Edit was started with: what the shell is asked in, now or behind the window.
     let bare = SHELL_KEYS.map(|key| (key, std::env::var(key).ok().filter(|now| !now.is_empty())));

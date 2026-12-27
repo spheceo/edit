@@ -172,9 +172,7 @@ pub const SOURCES: &str = ".sources.json";
 
 /// What effect_footage handed the effect in `dir` (empty when nothing, or unreadable).
 pub fn given(dir: &Path) -> serde_json::Map<String, Value> {
-    std::fs::read_to_string(dir.join(GIVEN))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(dir.join(GIVEN))
         .and_then(|read| read.as_object().cloned())
         .unwrap_or_default()
 }
@@ -244,9 +242,7 @@ pub fn note_given(
 
 /// Notes that `file` of the effect in `dir` was made from `media`'s seconds `from`..`to`.
 pub fn note_source(dir: &Path, file: &str, media: &str, from: f64, to: f64) -> Result<(), String> {
-    let mut now = std::fs::read_to_string(dir.join(SOURCES))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    let mut now = crate::files::optional_json::<Value>(dir.join(SOURCES))
         .and_then(|read| read.as_object().cloned())
         .unwrap_or_default();
     now.insert(

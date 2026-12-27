@@ -686,9 +686,7 @@ pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
     let file = app.store.home().join("hashes.json");
     let key = path.to_string_lossy().into_owned();
     let read_all = || -> BTreeMap<String, Hashed> {
-        std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
+        crate::files::optional_json::<Map<String, Value>>(&file)
             .map(|map| {
                 map.into_iter()
                     .filter_map(|(path, one)| Some((path, serde_json::from_value(one).ok()?)))
@@ -3261,9 +3259,7 @@ pub async fn restore_stills(app: &Arc<App>, project: &Project) {
 /// Cloud projects whose footage isn't to go up (`<home>/cloud/no-footage.json`): old projects moved to the cloud only
 /// to be listed and archived, and archived ones.
 pub fn no_footage(home: &Path) -> HashSet<String> {
-    std::fs::read_to_string(home.join("cloud").join("no-footage.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+    crate::files::optional_json::<Vec<String>>(home.join("cloud").join("no-footage.json"))
         .unwrap_or_default()
         .into_iter()
         .collect()
@@ -3714,9 +3710,7 @@ pub fn is_analysis(name: &str) -> bool {
 
 /// The name a transcript is shared under: kept-only when it heard only its kept stretches.
 fn kept_or_whole(path: &Path) -> &'static str {
-    let heard = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    let heard = crate::files::optional_json::<Value>(path)
         .is_some_and(|value| value.get("heard").is_some_and(Value::is_array));
     if heard {
         KEPT
@@ -3774,10 +3768,7 @@ pub fn analysis_held(dir: &Path) -> (usize, bool) {
 }
 
 fn read_shared(dir: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(dir.join(SHARED))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(dir.join(SHARED)).unwrap_or_default()
 }
 
 fn write_shared(dir: &Path, shared: &Map<String, Value>) {
@@ -3788,9 +3779,7 @@ fn write_shared(dir: &Path, shared: &Map<String, Value>) {
 
 /// The media keys named in a keys file (`{"keys": [...]}`).
 fn keys_in(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(path)
         .and_then(|value| value.array("keys").cloned())
         .unwrap_or_default()
         .into_iter()

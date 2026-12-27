@@ -41,9 +41,7 @@ fn broll_file(app: &App, project: &str) -> PathBuf {
 
 /// What's kept in broll.json (an empty object before the first search).
 pub(crate) fn kept(app: &App, project: &str) -> Fields {
-    std::fs::read(broll_file(app, project))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    crate::files::optional_json::<Value>(broll_file(app, project))
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
 }

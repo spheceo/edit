@@ -881,10 +881,7 @@ pub fn select(folder: &Path, info: Option<&Value>) -> Option<(bool, Transcript)>
         if translated && !manual {
             continue;
         }
-        let Some(value) = std::fs::read(entry.path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        else {
+        let Some(value) = crate::files::optional_json::<Value>(entry.path()) else {
             continue;
         };
         let Some(words) = parse(&value).filter(|words| !words.words.is_empty()) else {

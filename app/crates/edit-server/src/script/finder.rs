@@ -544,9 +544,7 @@ pub fn choose(
 
 /// The case's names Edit listed for it (`names.json`), and its recordings' titles.
 fn case_names(dir: &Path, script: &Value) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_to_string(dir.join("names.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    let mut names: Vec<String> = crate::files::optional_json::<Value>(dir.join("names.json"))
         .and_then(|kept| kept.array("names").cloned())
         .unwrap_or_default()
         .iter()

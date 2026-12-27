@@ -68,10 +68,7 @@ fn fetched_file(cache: &Path) -> PathBuf {
 }
 
 fn read_fetched_for(cache: &Path) -> BTreeMap<String, FetchedFor> {
-    std::fs::read_to_string(fetched_file(cache))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(fetched_file(cache)).unwrap_or_default()
 }
 
 /// A file's identity and size, when it's there with something in it.

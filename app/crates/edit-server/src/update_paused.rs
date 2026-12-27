@@ -41,10 +41,7 @@ fn kept(app: &App) -> PathBuf {
 }
 
 fn read_kept(app: &App) -> Vec<String> {
-    std::fs::read_to_string(kept(app))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(kept(app)).unwrap_or_default()
 }
 
 /// How this computer's Edit stands with updates, for a bot: read from what's known, nothing asked for.
@@ -317,10 +314,7 @@ async fn draw_on(app: &Arc<App>, projects: Vec<String>) {
 
 /// Edit started: agents an update paused carry on, and graphics a restart stopped are drawn on.
 pub fn start(app: &Arc<App>) {
-    let renders: Vec<String> = std::fs::read_to_string(kept_renders(app))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let renders: Vec<String> = crate::files::optional_json(kept_renders(app)).unwrap_or_default();
     let _ = std::fs::remove_file(kept_renders(app));
     if !renders.is_empty() {
         let weak = Arc::downgrade(app);

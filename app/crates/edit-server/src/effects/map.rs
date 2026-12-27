@@ -279,10 +279,7 @@ where
 {
     let path = app.store.cache_dir().join("map-lookups-v1.json");
     let read = || -> serde_json::Map<String, Value> {
-        std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        crate::files::optional_json(&path).unwrap_or_default()
     };
     if let Some(kept) = read().get(key) {
         return Ok(Some(kept.clone()));

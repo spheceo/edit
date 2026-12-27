@@ -184,10 +184,7 @@ pub fn file(home: &Path) -> Option<PathBuf> {
 }
 
 fn read_file_store(path: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json::<Map<String, Value>>(path).unwrap_or_default()
 }
 
 /// Written beside and renamed over, readable only by this user.

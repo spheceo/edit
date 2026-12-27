@@ -215,10 +215,7 @@ fn render_work(file: &str) -> bool {
 }
 
 fn read(home: &Path) -> Known {
-    std::fs::read_to_string(file_of(home))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(file_of(home)).unwrap_or_default()
 }
 
 fn write(home: &Path, known: &Known) {

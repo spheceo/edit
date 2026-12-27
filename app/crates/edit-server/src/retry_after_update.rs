@@ -36,9 +36,7 @@ fn stranded(job: &Job, now: u64) -> bool {
 
 fn note(jobs: &Jobs, build: &str, now: u64) -> std::io::Result<()> {
     let path = jobs.home().join("last-build.json");
-    let last = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let last = crate::files::optional_json::<Value>(&path);
     if last.as_ref().and_then(|v| v.string("build")) == Some(build) {
         return Ok(());
     }

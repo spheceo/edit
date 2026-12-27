@@ -520,10 +520,7 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
         if !meta.is_file() {
             continue;
         }
-        let value = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .filter(|value| !value.is_null());
+        let value = crate::files::optional_json::<Value>(&path).filter(|value| !value.is_null());
         let Some(value) = value else {
             crate::diag::warn!(
                 "cache",
@@ -755,12 +752,11 @@ fn standings(
     let_go_ms: Option<u64>,
 ) -> HashMap<String, Standing> {
     let opened = opened_times(&ctx.home);
-    let archived: HashSet<String> =
-        std::fs::read_to_string(ctx.home.join("cloud").join("archived.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Map<String, Value>>(&text).ok())
-            .map(|map| map.keys().cloned().collect())
-            .unwrap_or_default();
+    let archived: HashSet<String> = crate::files::optional_json::<serde_json::Map<String, Value>>(
+        ctx.home.join("cloud").join("archived.json"),
+    )
+    .map(|map| map.keys().cloned().collect())
+    .unwrap_or_default();
     used.projects
         .iter()
         .map(|(id, project)| {
@@ -1157,10 +1153,7 @@ fn proxy_here(cache: &Path, used: &Used, key: &str) -> bool {
 }
 
 fn read_rows(path: &Path) -> Vec<Value> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(path).unwrap_or_default()
 }
 
 fn script_candidate(dir: &Path, relative: &str, now: u64) -> Option<(String, Option<u64>)> {

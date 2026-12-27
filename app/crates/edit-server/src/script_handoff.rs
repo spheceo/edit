@@ -54,9 +54,7 @@ fn imports_file(home: &Path) -> PathBuf {
 }
 
 fn imports(home: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(imports_file(home))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(imports_file(home))
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
 }
@@ -590,10 +588,8 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
         {
             continue;
         }
-        let manifest: Value = std::fs::read(dir.join("compilation/videos.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let manifest: Value =
+            crate::files::optional_json(dir.join("compilation/videos.json")).unwrap_or_default();
         let index=manifest.array("videos").and_then(|rows|rows.iter().position(|v|v.text("url")==url)).ok_or("Start the edit on the computer that imported the Drive folder. Its joined recording is missing here.")?;
         let file = dir.join("compilation").join(format!("{index:02}.mp4"));
         let meta = tokio::fs::symlink_metadata(&file).await.map_err(|_| {

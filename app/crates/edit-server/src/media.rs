@@ -501,9 +501,7 @@ impl Processor {
     /// What the cache says of a source when nothing in this run has looked at it yet.
     fn status_from_disk(&self, source: &str, key: &str) -> Status {
         let paths = self.paths_for_key(key);
-        let thumb_count = std::fs::read(&paths.thumbs_meta)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        let thumb_count = crate::files::optional_json::<Value>(&paths.thumbs_meta)
             .and_then(|meta| meta.unsigned("count"))
             .and_then(|count| u32::try_from(count).ok())
             .unwrap_or(0);

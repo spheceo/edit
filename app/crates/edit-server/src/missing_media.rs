@@ -49,9 +49,7 @@ fn waived_file(home: &Path) -> std::path::PathBuf {
 }
 
 fn read_waived(home: &Path) -> HashMap<String, Vec<String>> {
-    std::fs::read(waived_file(home))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
+    crate::files::optional_json::<Map<String, Value>>(waived_file(home))
         .map(|found| {
             found
                 .into_iter()
@@ -92,10 +90,7 @@ fn lost_file(home: &Path) -> std::path::PathBuf {
 }
 
 fn read_lost(home: &Path) -> BTreeMap<String, LostBySource> {
-    std::fs::read(lost_file(home))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(lost_file(home)).unwrap_or_default()
 }
 
 /// Notes how each of `media` came out of a fetch back: why it didn't, or `None`, it did (blocking). True when it's news.

@@ -32,9 +32,7 @@ pub fn style(name: &str) -> Option<&'static str> {
 
 /// The style picked on this computer (Default until one is).
 pub fn read(home: &Path) -> &'static str {
-    std::fs::read(home.join("icon.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    crate::files::optional_json::<Value>(home.join("icon.json"))
         .and_then(|value| value.string("style").and_then(style))
         .unwrap_or(DEFAULT)
 }

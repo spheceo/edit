@@ -301,10 +301,7 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
     if app.script.jobs.running(id) {
         return true;
     }
-    let Some(status) = std::fs::read(dir.join("build.json"))
-        .ok()
-        .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
-    else {
+    let Some(status) = crate::files::optional_json::<Value>(dir.join("build.json")) else {
         return false;
     };
     if status.get("running") != Some(&Value::Bool(true)) {

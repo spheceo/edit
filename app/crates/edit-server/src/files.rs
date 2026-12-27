@@ -59,6 +59,13 @@ fn write_whole(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     written
 }
 
+/// Read an optional JSON cache where an invalid file is a miss. Use
+/// read_state instead when a failed read must prevent the next write.
+pub(crate) fn optional_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// A JSON state file: `None` when it isn't there. One that isn't JSON (or
 /// UTF-8) is renamed to `<path>.broken-<ms>` (and `None` returned), so the
 /// next write starts it again without losing it. `Err` when it couldn't be
@@ -147,6 +154,20 @@ mod tests {
             .any(|name| name.starts_with("jobs.json.broken-")));
         write_atomic(&path, b"[1]").unwrap();
         assert_eq!(read_state(&path).unwrap(), Some(serde_json::json!([1])));
+    }
+
+    #[test]
+    fn a_cache_miss_never_renames_or_repairs_the_callers_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        assert_eq!(optional_json::<Value>(&path), None);
+        for bytes in [&b"{\"partial\":"[..], &[255], b"{}"] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(optional_json::<Vec<u32>>(&path), None);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        std::fs::write(&path, b"[3,2]").unwrap();
+        assert_eq!(optional_json::<Vec<u32>>(&path), Some(vec![3, 2]));
     }
 
     #[test]

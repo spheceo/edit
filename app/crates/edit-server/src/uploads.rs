@@ -84,9 +84,7 @@ impl Uploaded {
 
 /// What was uploaded to the project whose media folder is `dir`, oldest first.
 pub fn list(dir: &Path) -> Vec<Uploaded> {
-    std::fs::read(list_of(dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+    crate::files::optional_json::<Vec<Value>>(list_of(dir))
         .map(|rows| {
             rows.into_iter()
                 .filter_map(|row| serde_json::from_value(row).ok())

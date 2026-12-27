@@ -51,9 +51,7 @@ fn keep(dir: &Path, research: &Value) {
 
 /// The case folder's documents as research, ahead of what the web gave.
 pub fn with_documents(dir: &Path, mut research: Value) -> Value {
-    let documents: Vec<Value> = std::fs::read_to_string(dir.join("documents.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    let documents: Vec<Value> = crate::files::optional_json::<Value>(dir.join("documents.json"))
         .and_then(|found| found.array("read").cloned())
         .unwrap_or_default();
     if documents.is_empty() {
@@ -347,10 +345,8 @@ pub fn kept_for_build(dir: &Path) -> Option<Value> {
     if let Some(kept) = load(dir).filter(|kept| usable(kept) && searched(kept)) {
         return Some(kept);
     }
-    let reported = std::fs::read_to_string(dir.join("documents.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .is_some_and(|found| {
+    let reported =
+        crate::files::optional_json::<Value>(dir.join("documents.json")).is_some_and(|found| {
             found
                 .items("read")
                 .iter()

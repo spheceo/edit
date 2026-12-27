@@ -83,10 +83,7 @@ fn state_path(home: &Path) -> PathBuf {
 }
 
 fn read_state(home: &Path) -> Shipped {
-    let Some(value) = std::fs::read(state_path(home))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    else {
+    let Some(value) = crate::files::optional_json::<Value>(state_path(home)) else {
         return Shipped::default();
     };
     Shipped {

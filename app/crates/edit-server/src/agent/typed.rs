@@ -60,10 +60,7 @@ pub(crate) struct Typed {
 impl Typed {
     pub fn open(dir: &Path) -> Self {
         let file = dir.join("typed.json");
-        let all = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let all = crate::files::optional_json(&file).unwrap_or_default();
         Self {
             file,
             all: Mutex::new(all),

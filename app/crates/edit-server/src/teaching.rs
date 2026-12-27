@@ -806,9 +806,7 @@ pub fn draft_path(home: &Path, project: &str) -> PathBuf {
 
 /// The project's draft (empty when it has none, or it can't be read).
 pub fn read_draft(home: &Path, project: &str) -> Draft {
-    std::fs::read_to_string(draft_path(home, project))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(draft_path(home, project))
         .map(|value| Draft {
             saved_at: value.unsigned("savedAt").unwrap_or(0),
             lessons: value
@@ -1002,9 +1000,7 @@ struct Queued {
 }
 
 fn read_queue(home: &Path) -> Vec<Queued> {
-    std::fs::read_to_string(home.join(QUEUE))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
+    crate::files::optional_json::<Vec<Value>>(home.join(QUEUE))
         .map(|all| {
             all.into_iter()
                 .filter_map(|one| serde_json::from_value(one).ok())

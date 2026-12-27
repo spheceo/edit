@@ -601,9 +601,7 @@ fn try_lock(home: &Path, tag: &str, stale_ms: u64) -> LockTry {
             LockTry::Taken
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let held = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            let held = crate::files::optional_json::<Value>(&path);
             let stale = held.as_ref().is_none_or(|held| {
                 let age = held
                     .unsigned("at")
@@ -626,9 +624,7 @@ fn try_lock(home: &Path, tag: &str, stale_ms: u64) -> LockTry {
 
 fn release_lock(home: &Path, tag: &str) {
     let path = home.join(".sign-in.lock");
-    let ours = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    let ours = crate::files::optional_json::<Value>(&path)
         .is_some_and(|held| held.string("tag") == Some(tag));
     if ours {
         let _ = std::fs::remove_file(&path);

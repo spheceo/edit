@@ -898,11 +898,7 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
     if !path.is_file() {
         return false;
     }
-    let load = |file: &Path| {
-        std::fs::read(file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    };
+    let load = |file: &Path| crate::files::optional_json::<Value>(file);
     let Some(saved) = load(&path) else {
         return false;
     };

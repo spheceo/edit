@@ -141,9 +141,7 @@ pub(crate) async fn hear(
     let lengths_file = work.join("lengths.json");
     // The work directory is keyed by both source ranges and names. Reuse
     // the exact sample lengths that belong to the paid answer on retry.
-    if let Some(lengths) = std::fs::read(&lengths_file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<f64>>(&bytes).ok())
+    if let Some(lengths) = crate::files::optional_json::<Vec<f64>>(&lengths_file)
         .filter(|v| v.len() == spans.len() && v.iter().all(|s| s.is_finite() && *s > 0.))
     {
         if let Some(words) = Transcript::read(&target) {

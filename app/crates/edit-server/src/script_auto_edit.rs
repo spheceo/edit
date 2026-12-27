@@ -26,9 +26,7 @@ fn file_of(home: &Path) -> PathBuf {
 }
 
 fn read(home: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(file_of(home))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(file_of(home))
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
 }

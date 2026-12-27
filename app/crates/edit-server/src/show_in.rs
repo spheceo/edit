@@ -43,9 +43,7 @@ pub fn in_menu_bar(place: &str) -> bool {
 
 /// The place picked on this computer.
 pub fn read(home: &Path) -> &'static str {
-    std::fs::read(home.join("show_in.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    crate::files::optional_json::<Value>(home.join("show_in.json"))
         .and_then(|value| value.string("show_in").and_then(place))
         .unwrap_or(DEFAULT)
 }

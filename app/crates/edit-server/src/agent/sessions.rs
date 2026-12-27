@@ -48,9 +48,7 @@ pub fn threads(home: &Path) -> HashSet<String> {
         if !name.ends_with(".chat.json") {
             continue;
         }
-        let thread = std::fs::read_to_string(entry.path())
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        let thread = crate::files::optional_json::<Value>(entry.path())
             .and_then(|value| value.owned_string("thread"));
         if let Some(thread) = thread.filter(|one| !one.is_empty()) {
             out.insert(thread);

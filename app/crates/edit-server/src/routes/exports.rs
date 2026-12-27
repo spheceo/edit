@@ -498,9 +498,7 @@ async fn exported_file(
 
 /// When Home's Exports view was last opened; the first ask starts it now.
 pub(super) fn viewed_at(home: &FilePath, now: u64) -> u64 {
-    std::fs::read(home.join(VIEWED))
-        .ok()
-        .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(home.join(VIEWED))
         .and_then(|value| value.number("at"))
         .filter(|at| at.is_finite())
         .map_or_else(|| mark_viewed(home, now), |at| at as u64)
@@ -517,10 +515,8 @@ fn mark_viewed(home: &FilePath, now: u64) -> u64 {
 /// Every export on this computer whose file is still here, newest first (exports_view.ts `exportsHere`).
 pub(super) fn exports_here(app: &App) -> Vec<Value> {
     let home = app.store.home();
-    let records: serde_json::Map<String, Value> = std::fs::read(home.join("exports.json"))
-        .ok()
-        .and_then(|text| serde_json::from_slice(&text).ok())
-        .unwrap_or_default();
+    let records: serde_json::Map<String, Value> =
+        crate::files::optional_json(home.join("exports.json")).unwrap_or_default();
     let mut seen = HashSet::new();
     let mut out: Vec<(f64, Value)> = Vec::new();
     for (project, own) in records {
@@ -652,10 +648,8 @@ fn busy(app: &App, project: Option<&str>, path: &str) -> bool {
 /// Edit's export folders. Largest first.
 fn stored_exports(app: &App) -> Vec<Stored> {
     let home = app.store.home();
-    let records: serde_json::Map<String, Value> = std::fs::read(home.join("exports.json"))
-        .ok()
-        .and_then(|text| serde_json::from_slice(&text).ok())
-        .unwrap_or_default();
+    let records: serde_json::Map<String, Value> =
+        crate::files::optional_json(home.join("exports.json")).unwrap_or_default();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (project, own) in &records {

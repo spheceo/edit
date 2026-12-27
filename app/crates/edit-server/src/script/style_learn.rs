@@ -840,9 +840,7 @@ async fn read_video(
         .join("style-references")
         .join(id);
     let kept_at = dir.join("reference.json");
-    let kept: Option<Value> = std::fs::read(&kept_at)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let kept: Option<Value> = crate::files::optional_json(&kept_at);
     if let Some(kept) = kept.filter(|one| !one.text("text").is_empty()) {
         let read = Read {
             about: kept.text("about").to_owned(),

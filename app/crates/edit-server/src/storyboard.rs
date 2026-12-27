@@ -161,9 +161,7 @@ pub fn board(app: &Arc<App>, id: &str, stamp: &str) -> Answer {
     if ready != stamp {
         return Answer::None;
     }
-    let saved: Option<Board> = std::fs::read(folder(&path, stamp).join("board.json"))
-        .ok()
-        .and_then(|text| serde_json::from_slice(&text).ok());
+    let saved: Option<Board> = crate::files::optional_json(folder(&path, stamp).join("board.json"));
     if let Some(saved) = saved {
         return Answer::Ready(saved);
     }

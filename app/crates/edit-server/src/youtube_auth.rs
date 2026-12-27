@@ -201,10 +201,8 @@ fn is_profile(dir: &str) -> bool {
 fn find_profile() -> Result<Option<Profile>, ()> {
     let root = chrome_root();
     let entries = std::fs::read_dir(&root).map_err(|_| ())?;
-    let state: serde_json::Value = std::fs::read(root.join("Local State"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let state: serde_json::Value =
+        crate::files::optional_json(root.join("Local State")).unwrap_or_default();
     let names = state.pointer("/profile/info_cache");
     let last_used = state
         .pointer("/profile/last_used")

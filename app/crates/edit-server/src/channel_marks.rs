@@ -916,9 +916,7 @@ pub fn offer_for(
 
 /// The watermark each project's last share went with on this computer (`<home>/reviews.json` `shareWatermark`).
 pub fn share_watermarks(home: &Path) -> Vec<String> {
-    std::fs::read_to_string(home.join("reviews.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(home.join("reviews.json"))
         .and_then(|value| value.object("shareWatermark").cloned())
         .map(|picked| {
             picked

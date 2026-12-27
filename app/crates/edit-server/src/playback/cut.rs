@@ -158,10 +158,7 @@ fn remember(app: &App, key: &str, cut: &Value) -> ApiResult<()> {
     .map_err(|e| failed(e.to_string()))
 }
 fn read_cuts(path: &Path) -> Vec<Value> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(path).unwrap_or_default()
 }
 
 pub(crate) fn clock(app: &App, key: &str, rev: Option<u64>) -> ApiResult<Value> {

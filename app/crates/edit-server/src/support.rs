@@ -301,10 +301,7 @@ fn asked_file(app: &App) -> PathBuf {
 }
 
 fn read_later(app: &App) -> Vec<Later> {
-    std::fs::read_to_string(asked_file(app))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(asked_file(app)).unwrap_or_default()
 }
 
 fn write_later(app: &App, all: &[Later]) {

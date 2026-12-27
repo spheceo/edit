@@ -1790,9 +1790,7 @@ impl Inner {
 
     /// Work an admin held back: its kinds aren't started again after a restart, nor woken, until `release`.
     pub fn held(&self) -> Vec<String> {
-        std::fs::read_to_string(self.held_file())
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        crate::files::optional_json::<Value>(self.held_file())
             .and_then(|value| match value.get("kinds") {
                 Some(Value::Array(kinds)) => Some(
                     kinds

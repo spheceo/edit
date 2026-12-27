@@ -134,22 +134,18 @@ async fn cases_of(app: &App, file: &str, words: &[Word], length: f64) -> Result<
         lane
     };
     let _hold = lane.lock().await;
-    if let Some(answer) = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Answer>(&bytes).ok())
-        .filter(|a| {
-            a.version == 2
-                && a.cases.iter().enumerate().all(|(index, case)| {
-                    case.number == index as u64 + 1
-                        && case.start >= 0.
-                        && case.start < case.end
-                        && case.end <= length + 0.05
-                })
-                && a.cases
-                    .windows(2)
-                    .all(|pair| matches!(pair,[a,b] if a.end<=b.start))
-        })
-    {
+    if let Some(answer) = crate::files::optional_json::<Answer>(&path).filter(|a| {
+        a.version == 2
+            && a.cases.iter().enumerate().all(|(index, case)| {
+                case.number == index as u64 + 1
+                    && case.start >= 0.
+                    && case.start < case.end
+                    && case.end <= length + 0.05
+            })
+            && a.cases
+                .windows(2)
+                .all(|pair| matches!(pair,[a,b] if a.end<=b.start))
+    }) {
         return Ok(answer.cases);
     }
     let lines = lines_of(words);

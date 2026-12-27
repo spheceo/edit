@@ -165,11 +165,7 @@ fn read(path: &Path) -> Arc<Map<String, Value>> {
             return Arc::clone(kept);
         }
     }
-    let Some(all) = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
-        .map(Arc::new)
-    else {
+    let Some(all) = crate::files::optional_json::<Map<String, Value>>(path).map(Arc::new) else {
         // Not kept: a read that failed for a moment (no file handles left) is tried again at the next ask.
         return Arc::default();
     };

@@ -57,10 +57,7 @@ fn rooms(entries: &[Entry], known: &BTreeMap<String, String>) -> Twins {
 }
 
 fn read(cache: &Path) -> BTreeMap<String, String> {
-    std::fs::read(cache.join("twins.json"))
-        .ok()
-        .and_then(|text| serde_json::from_slice(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(cache.join("twins.json")).unwrap_or_default()
 }
 
 /// Told to the ledger before its first count.

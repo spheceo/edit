@@ -384,10 +384,7 @@ pub fn spent_now(sessions: &mut Vec<(String, f64)>, session: Option<&str>, total
 static USAGE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(super) fn read_usage(home: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(home.join("claude-usage.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::files::optional_json(home.join("claude-usage.json")).unwrap_or_default()
 }
 
 /// Edit's API-price spend in (from, to]. A call straddling the interval
@@ -448,9 +445,7 @@ pub fn days_kept(home: &Path) -> Vec<Value> {
 pub fn record(home: &Path, label: &str, usd: f64, now: u64, ms: u64, session: Option<&str>) -> f64 {
     let _held = USAGE.lock();
     let sessions_file = home.join("claude-sessions.json");
-    let mut sessions: Vec<(String, f64)> = std::fs::read_to_string(&sessions_file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    let mut sessions: Vec<(String, f64)> = crate::files::optional_json::<Value>(&sessions_file)
         .and_then(|value| value.as_array().cloned())
         .unwrap_or_default()
         .into_iter()

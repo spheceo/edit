@@ -105,13 +105,9 @@ pub(crate) fn script(app: &Arc<App>, dir: &Path, script: &Value, stop: Arc<Atomi
 }
 
 fn script_paths(dir: &Path, cache: &Path, parts: &[Value]) -> Vec<PathBuf> {
-    let shared = std::fs::read(dir.join("edit-shared.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
-        .unwrap_or_default();
-    let manifest = std::fs::read(dir.join("drive/manifest.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let shared =
+        crate::files::optional_json::<Vec<Value>>(dir.join("edit-shared.json")).unwrap_or_default();
+    let manifest = crate::files::optional_json::<Value>(dir.join("drive/manifest.json"));
     let mut paths = Vec::new();
     for part in parts {
         if store::truthy(part.get("reuse")) {

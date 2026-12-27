@@ -887,10 +887,8 @@ fn stopped_file(home: &Path) -> PathBuf {
 /// The fetches people cancelled here lately, read once as Edit starts.
 fn load_stopped(home: &Path) {
     let now = now_ms();
-    let kept: HashMap<String, u64> = std::fs::read_to_string(stopped_file(home))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let kept: HashMap<String, u64> =
+        crate::files::optional_json(stopped_file(home)).unwrap_or_default();
     let kept = kept
         .into_iter()
         .filter(|(_, at)| now.saturating_sub(*at) < STOPPED_MS)

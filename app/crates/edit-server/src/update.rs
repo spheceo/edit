@@ -216,9 +216,7 @@ pub fn read_channel(home: &Path) -> String {
 }
 
 fn channel_for(home: &Path, build: &str) -> String {
-    let set = std::fs::read(home.join("update.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    let set = crate::files::optional_json::<Value>(home.join("update.json"))
         .and_then(|value| Some(value.string("channel")? == "stable"));
     let stable = set.unwrap_or_else(|| newer(build, BEFORE_STABLE));
     if stable { "stable" } else { "nightly" }.to_owned()

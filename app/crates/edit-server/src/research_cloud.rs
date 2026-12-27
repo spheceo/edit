@@ -50,10 +50,7 @@ fn sent_file(home: &Path, project: &str) -> PathBuf {
 }
 
 fn sent_of(home: &Path, project: &str) -> (Map<String, Value>, Vec<String>) {
-    let value: Value = std::fs::read_to_string(sent_file(home, project))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or(Value::Null);
+    let value: Value = crate::files::optional_json(sent_file(home, project)).unwrap_or(Value::Null);
     let lists = value.object("lists").cloned().unwrap_or_default();
     let images = value
         .array("images")

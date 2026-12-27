@@ -125,9 +125,7 @@ pub fn purge(dir: &Path) -> u64 {
 
 /// What of the script is in Edit's originals: its file (by its path in the folder) and key.
 pub fn shared(dir: &Path) -> HashMap<String, String> {
-    std::fs::read_to_string(dir.join("edit-shared.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    crate::files::optional_json::<Value>(dir.join("edit-shared.json"))
         .and_then(|value| value.as_array().cloned())
         .map(|entries| {
             entries

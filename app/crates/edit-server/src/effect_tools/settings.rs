@@ -48,9 +48,7 @@ fn read(dir: &Path) -> Result<Files, String> {
 pub(crate) fn managed(dir: &Path) -> bool {
     let path = dir.join(SPEC);
     fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= FILE_LIMIT as u64)
-        && fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        && crate::files::optional_json::<Value>(path)
             .is_some_and(|spec| spec.string("format") == Some("edit.effect"))
 }
 

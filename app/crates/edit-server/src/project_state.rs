@@ -1635,10 +1635,8 @@ async fn script_outline_route(Target(app, id): Target) -> Reply {
 
 /// Every review note script mode keeps (`<data>/reviews/notes.json`), each with the script it's on.
 fn known_script_notes(data: &Path) -> Vec<(Option<String>, Value)> {
-    let known: Value = std::fs::read_to_string(data.join("reviews").join("notes.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or(Value::Null);
+    let known: Value =
+        crate::files::optional_json(data.join("reviews").join("notes.json")).unwrap_or(Value::Null);
     let links = known.object("links");
     known
         .object("notes")

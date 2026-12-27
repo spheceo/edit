@@ -383,9 +383,7 @@ impl Store {
     /// The revision project `id`'s file `text` is: the one kept beside it, else the next.
     fn rev_on_disk(&self, id: &str, text: &str) -> u64 {
         let hash = file_hash(text);
-        let kept = std::fs::read_to_string(self.rev_path(id))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let kept = crate::files::optional_json::<Value>(self.rev_path(id));
         let rev = kept
             .as_ref()
             .and_then(|kept| kept.get("rev"))
@@ -407,9 +405,7 @@ impl Store {
     }
 
     fn kept_rev(&self, id: &str) -> u64 {
-        std::fs::read_to_string(self.rev_path(id))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        crate::files::optional_json::<Value>(self.rev_path(id))
             .and_then(|kept| kept.unsigned("rev"))
             .unwrap_or(0)
     }
@@ -513,9 +509,7 @@ impl Store {
 
     /// Takes up the summaries the last run kept. One that can't be read is as if there were none.
     fn take_kept_summaries(&self) {
-        let kept = std::fs::read(self.summaries_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<KeptSummaries>(&bytes).ok())
+        let kept = crate::files::optional_json::<KeptSummaries>(self.summaries_path())
             .filter(|kept| kept.by == summaries_by());
         let mut summaries = self.summaries.lock();
         for (id, cached) in kept.map(|kept| kept.projects).unwrap_or_default() {
@@ -618,9 +612,7 @@ impl Store {
             Read::Missing => None,
             Read::Found { project, .. } => Some(summary_of(&project, modified_ms)),
             Read::Problem(problem) => {
-                let name = std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                let name = crate::files::optional_json::<Value>(path)
                     .and_then(|value| value.owned_string("name"))
                     .unwrap_or_else(|| id.to_owned());
                 let summary = ProjectSummary {

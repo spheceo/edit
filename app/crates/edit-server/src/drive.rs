@@ -97,9 +97,7 @@ fn uploaded_key(project: &str, folder: &str, name: &str) -> String {
 }
 
 fn uploaded_read(home: &Path) -> HashMap<String, String> {
-    std::fs::read(home.join(UPLOADS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
+    crate::files::optional_json::<Map<String, Value>>(home.join(UPLOADS_FILE))
         .map(|map| {
             map.into_iter()
                 .filter_map(|(key, value)| value.as_str().map(|id| (key, id.to_owned())))

@@ -1566,6 +1566,20 @@ async fn a_share_right_after_an_export_shares_that_file() {
     let made = client.app.exports.list(home.path(), id);
     assert_eq!(made.len(), 1, "exported over the last one's file");
     assert_eq!(made[0].0.frames, 150, "and it's the edit as it is now");
+    // In and out points left on the timeline: an export made from them was refused for not being whole (#268).
+    client
+        .app
+        .store
+        .update(id, "test", |edit| {
+            (edit.mark_in, edit.mark_out) = (Some(30), Some(89));
+            edit.clips.retain(|clip| clip.start < 120);
+            Ok(())
+        })
+        .unwrap();
+    let whole = client.app.store.get(id).unwrap().project.duration();
+    share().await;
+    let (made, _) = client.app.exports.list(home.path(), id).remove(0);
+    assert!(made.whole && made.frames == whole, "{made:?}");
 }
 
 /// The finished edit made before anyone asks (exports/ahead.rs) is the file, and the review copy, its share sends.

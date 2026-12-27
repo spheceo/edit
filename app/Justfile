@@ -356,6 +356,10 @@ check-engine:
     # The server's tests and the window's (built on the server) are check-server's, so this never compiles the server.
     cargo test {{rust_crates}} --exclude edit-server --exclude edit-window -- --nocapture
 
+# Run selected integration suites in the shared server test program, e.g. just test-server s6a s6b s6c.
+test-server +suites:
+    @bun scripts/server-tests.ts --only "$@"
+
 # Link the server integration suites once, then run each in its own process. `all` runs both CI
 # parts locally. `tests` keeps Cargo's separate binaries available for comparison and debugging.
 check-server part="all":

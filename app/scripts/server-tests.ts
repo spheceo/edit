@@ -3,7 +3,8 @@
 // with the same working directory, temporary homes, libtest defaults, watchdog and --no-fail-fast.
 // On the Mac, --prepare runs the binary tests here and sends the integration test executable
 // to the other runners. Each --shard selects its share from the same complete list of tests.
-// cargo test --test <name> and just check-server tests keep using each file directly.
+// just test-server s6a s6b selects suites from that same binary. cargo test --test <name>
+// and just check-server tests keep using each file directly.
 import { availableParallelism } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 
@@ -101,19 +102,30 @@ async function programs(): Promise<Program[]> {
   }
   const prepare = args[0] === "--prepare";
   if (prepare) args.shift();
-  const output = await compile(args);
+  const only = args[0] === "--only" ? new Set(args.slice(1)) : undefined;
+  if (only) {
+    if (!only.size) throw new Error("Name at least one server suite");
+    for (const name of only) {
+      if (!server.some(t => t.name === name)) throw new Error(`Unknown server suite: ${name}`);
+    }
+  }
+  // Select the same Cargo targets as check-server, including the window binary.
+  // Even omitting --bins changes dependency features and recompiles the server.
+  const output = await compile(only ? ["cargo", "test", "--no-fail-fast", "-p", "edit-server", "-p", "edit-window", "--bins"] : args);
   const tests: Program[] = [];
   for (const line of output.trim().split("\n")) {
     const message = JSON.parse(line);
     if (message.reason !== "compiler-artifact" || !message.profile.test || !message.executable) continue;
     tests.push({ name: message.target.name, cwd: dirname(message.manifest_path), path: message.executable });
   }
-  if (!["edit-window", "edit-server", "ci_suites"].every(name => tests.some(test => test.name === name))) {
+  const program = tests.find(test => test.name === "ci_suites");
+  if (!program) throw new Error("Cargo did not build the combined server tests");
+  if (only) return ordered(split(program).filter(test => only.has(test.name)));
+  if (!["edit-window", "edit-server"].every(name => tests.some(test => test.name === name))) {
     throw new Error("Cargo did not build the server, window and integration test programs");
   }
   if (prepare) {
     // Keep the name Cargo gave it so the test watchdog recognises it on the other runners.
-    const program = tests.find(test => test.name === "ci_suites")!;
     await Bun.$`zstd -q -f -1 ${program.path} -o target/${basename(program.path)}.zst`;
     return tests.filter(test => test !== program);
   }

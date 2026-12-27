@@ -70,6 +70,7 @@ struct World {
     metadata: HashMap<String, Value>,
     reject_transcript: bool,
     open: HashMap<String, Value>,
+    incomplete: bool,
     review_notes: Vec<Value>,
     // Notes on an edit.
     edit_notes: Vec<Value>,
@@ -375,7 +376,11 @@ async fn convex(State(mock): State<Mock>, Json(body): Json<Value>) -> Response {
         }
         "reviews:open" => {
             let rows: Vec<Value> = world.open.values().cloned().collect();
-            json!(rows)
+            if args["withCoverage"] == true {
+                json!({"rows":rows,"complete":!world.incomplete})
+            } else {
+                json!(rows)
+            }
         }
         "reviews:get" => {
             let notes: Vec<Value> = world
@@ -1386,6 +1391,44 @@ async fn an_edit(home: &Home, base: &str, cuts: i64, size: (u32, u32)) -> Option
     .await
     .expect("the share fixture's footage must be checked without overriding warnings");
     Some((client, id))
+}
+
+#[tokio::test]
+async fn a_partial_listing_neither_deletes_local_notes_nor_approves_a_different_link() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    let project = "kept";
+    reviews::update(app, |state| {
+        state.insert(
+            "shared".into(),
+            json!({"kept":{"reviewId":"live","approved":{"version":2}}}),
+        );
+        state.insert(
+            "notes".into(),
+            json!({"n":{"id":"n","project":"kept","status":"open"}}),
+        );
+    });
+    {
+        let mut world = mock.world.lock().unwrap();
+        world.incomplete = true;
+        world.open.insert(
+            project.into(),
+            json!({"sourceId":project,"reviewId":"old","approved":{"version":1}}),
+        );
+    }
+    reviews::poll(app).await.unwrap();
+    assert_eq!(reviews::approved_version(app, project), Some(2));
+    assert_eq!(reviews::read(app)["notes"]["n"]["status"], "open");
+    mock.world.lock().unwrap().open.clear();
+    reviews::poll(app).await.unwrap();
+    assert_eq!(reviews::approved_version(app, project), Some(2));
+    mock.world.lock().unwrap().incomplete = false;
+    reviews::poll(app).await.unwrap();
+    assert_eq!(reviews::approved_version(app, project), None);
+    assert!(reviews::read(app)["notes"].get("n").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

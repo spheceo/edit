@@ -125,6 +125,7 @@ pub struct Reviews {
     fulls: Mutex<HashMap<String, crate::cloud::growing::Growing>>,
     started: AtomicBool,
     last_poll: AtomicU64,
+    polling: tokio::sync::Mutex<()>,
     timing: parking_lot::RwLock<Timing>,
 }
 
@@ -3880,83 +3881,42 @@ pub fn heard(
             notes.remove(id);
             continue;
         }
-        let anchor = one.get("anchor").cloned().unwrap_or_else(|| json!({}));
-        let timed = anchor.string("kind") == Some("time");
-        let was = notes.get(id).cloned();
+        let fresh_note = !notes.contains_key(id);
+        let mut note = match notes.remove(id) {
+            Some(Value::Object(note)) => note,
+            _ => Map::new(),
+        };
         let status = if one.string("status") == Some("done") {
             "done"
         } else {
             "open"
         };
-        let reopened = was
-            .as_ref()
-            .is_some_and(|was| was.string("status") == Some("done"))
-            && status == "open";
-        let mut note = match (&was, reopened) {
-            (Some(Value::Object(was)), false) => was.clone(),
-            (Some(Value::Object(was)), true) => {
-                let mut was = was.clone();
-                for gone in ["fix", "unfixed", "claimed", "attempts", "pending"] {
-                    was.remove(gone);
-                }
-                was
+        let reopened = status == "open" && note.string("status") == Some("done");
+        if reopened {
+            for key in ["fix", "unfixed", "claimed", "attempts", "pending"] {
+                note.remove(key);
             }
-            _ => Map::new(),
-        };
-        note.insert("id".to_owned(), json!(id));
-        let review = one
-            .get("reviewId")
-            .filter(|value| !value.is_null())
-            .map(|value| match value {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
-            })
-            .or_else(|| {
-                was.as_ref()
-                    .and_then(|was| was.string("reviewId"))
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
-        note.insert("reviewId".to_owned(), json!(review));
-        note.insert("project".to_owned(), json!(project));
-        let version = one
-            .signed("version")
-            .or_else(|| {
-                was.as_ref()
-                    .and_then(|was| was.get("version"))
-                    .and_then(Value::as_i64)
-            })
-            .unwrap_or(1);
-        note.insert("version".to_owned(), json!(version));
-        let at = |name: &str| {
-            if timed {
-                anchor
-                    .get(name)
-                    .filter(|value| value.is_number())
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            }
-        };
-        note.insert("ms".to_owned(), at("ms"));
-        note.insert("endMs".to_owned(), at("endMs"));
-        let words = |name: &str, otherwise: &str| match one.get(name) {
-            Some(Value::String(text)) => text.clone(),
+        }
+        let words = |key: &str, otherwise: &str| match one.get(key) {
+            Some(Value::String(s)) => s.clone(),
             None | Some(Value::Null) => otherwise.to_owned(),
             Some(other) => other.to_string(),
         };
-        note.insert("text".to_owned(), json!(words("text", "")));
-        note.insert("author".to_owned(), json!(words("author", "someone")));
-        note.insert("status".to_owned(), json!(status));
-        note.insert(
-            "parentId".to_owned(),
-            one.get("parentId")
-                .filter(|value| value.is_string())
+        let review = words("reviewId", note.text("reviewId"));
+        let version = one
+            .signed("version")
+            .or_else(|| note.signed("version"))
+            .unwrap_or(1);
+        let anchor = one
+            .object("anchor")
+            .filter(|a| a.string("kind") == Some("time"));
+        let time = |name: &str| anchor?.get(name).filter(|v| v.is_number()).cloned();
+        let updated = |key: &str| {
+            one.get(key)
+                .filter(|v| v.is_number())
                 .cloned()
-                .unwrap_or(Value::Null),
-        );
-        note.insert("fromApp".to_owned(), json!(false));
+                .unwrap_or_else(|| json!(now_ms()))
+        };
         let mut asks = Map::new();
         for name in ["intent", "scope"] {
             if let Some(text) = one.get(name).filter(|value| value.is_string()) {
@@ -3980,21 +3940,28 @@ pub fn heard(
         if let Some(language) = one.string("language").filter(|code| !code.is_empty()) {
             asks.insert("language".to_owned(), json!(language));
         }
-        note.insert("asks".to_owned(), Value::Object(asks));
-        let time = |name: &str| {
-            one.get(name)
-                .filter(|value| value.is_number())
-                .cloned()
-                .unwrap_or_else(|| json!(now_ms()))
-        };
-        note.insert("createdAt".to_owned(), time("createdAt"));
-        note.insert("updatedAt".to_owned(), time("updatedAt"));
+        note.extend([
+            ("id".into(), id.into()),
+            ("reviewId".into(), review.into()),
+            ("project".into(), project.into()),
+            ("version".into(), version.into()),
+            ("ms".into(), time("ms").unwrap_or_default()),
+            ("endMs".into(), time("endMs").unwrap_or_default()),
+            ("text".into(), words("text", "").into()),
+            ("author".into(), words("author", "someone").into()),
+            ("status".into(), status.into()),
+            ("parentId".into(), json!(one.string("parentId"))),
+            ("fromApp".into(), false.into()),
+            ("asks".into(), Value::Object(asks)),
+            ("createdAt".into(), updated("createdAt")),
+            ("updatedAt".into(), updated("updatedAt")),
+        ]);
         let note = Value::Object(note);
         let top = is_root(&note);
         notes.insert(id.to_owned(), note);
         if top
             && status == "open"
-            && (was.is_none() || reopened)
+            && (fresh_note || reopened)
             && projects.contains(project)
             && !fresh.iter().any(|one| one == project)
         {
@@ -4053,82 +4020,55 @@ pub fn clear_others(app: &App, project: &str, kept: i64) -> Vec<String> {
 
 /// One look at the reviews: new notes kept, approvals and deleted links taken in.
 pub async fn poll(app: &Arc<App>) -> Result<(), String> {
+    // A background refresh and a share can both ask. Apply pages in sequence.
+    let _turn = app.reviews.polling.lock().await;
+    let inbox = review_notes::Inbox::Edit(app);
     let projects: HashSet<String> = app
         .store
         .visible()
         .into_iter()
         .map(|summary| summary.id)
         .collect();
-    for _page in 0..20 {
-        let cursor = read(app).get("cursor").cloned().unwrap_or_else(|| json!(0));
-        let answer = app
-            .cloud
-            .query("reviews:changes", &json!({ "cursor": cursor }))
-            .await
-            .map_err(|error| error.message())?;
-        let given = answer.items("notes").to_vec();
-        if given.is_empty()
-            && answer.get("more") != Some(&Value::Bool(true))
-            && answer
-                .get("cursor")
-                .is_none_or(|next| !next.is_number() || next == &cursor)
-        {
-            break;
-        }
-        let fresh = try_update(app, |state| {
-            let fresh = heard(state, &given, &projects);
-            if let Some(cursor) = answer.get("cursor").filter(|cursor| cursor.is_number()) {
-                state.insert("cursor".to_owned(), cursor.clone());
+    let cursor = read(app).signed("cursor").unwrap_or(0);
+    inbox
+        .changes(cursor, |given, next| {
+            let fresh = try_update(app, |state| {
+                let fresh = heard(state, given, &projects);
+                state.insert("cursor".into(), next.into());
+                fresh
+                    .into_iter()
+                    .map(|project| {
+                        let url = state
+                            .get("shared")
+                            .and_then(|shared| shared.get(&project))
+                            .and_then(|shared| shared.get("url"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        (project, url)
+                    })
+                    .collect::<Vec<_>>()
+            })?;
+            for (project, url) in fresh {
+                app.feed.publish_about(
+                    "notes",
+                    "new review notes",
+                    Some(&project),
+                    Severity::Info,
+                    Some(json!({ "url": url })),
+                );
             }
-            fresh
-                .into_iter()
-                .map(|project| {
-                    let url = state
-                        .get("shared")
-                        .and_then(|shared| shared.get(&project))
-                        .and_then(|shared| shared.get("url"))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    (project, url)
-                })
-                .collect::<Vec<_>>()
-        })?;
-        for (project, url) in fresh {
-            app.feed.publish_about(
-                "notes",
-                "new review notes",
-                Some(&project),
-                Severity::Info,
-                Some(json!({ "url": url })),
-            );
-        }
-        if answer.get("more") != Some(&Value::Bool(true)) {
-            break;
-        }
-    }
+            Ok(())
+        })
+        .await?;
     let before = read(app);
-    let rows = app
-        .cloud
-        .query("reviews:open", &json!({}))
-        .await
-        .map_err(|error| error.message())?;
-    let Some(rows) = rows.as_array() else {
-        return Err("the open reviews list was invalid".to_owned());
-    };
-    // A link deleted on another computer or the review page: forgotten here too (only from a whole list).
-    if rows.len() < 1000 {
-        let alive: HashSet<&str> = rows
-            .iter()
-            .filter_map(|row| row.string("reviewId"))
-            .collect();
+    let listed = inbox.open().await?;
+    // A link deleted elsewhere can be forgotten only after a whole listing.
+    if let Some(alive) = listed.alive {
         for (project, was) in before.object("shared").into_iter().flatten() {
             let review = was.string("reviewId").unwrap_or_default();
-            let still = shared_of(&read(app), project)
-                .and_then(|now| now.string("reviewId"))
-                .map(str::to_owned);
             if alive.contains(review)
                 || share_going(app, project)
-                || still.as_deref() != Some(review)
+                || shared_of(&read(app), project) != Some(was)
             {
                 continue;
             }
@@ -4152,28 +4092,38 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
             });
         }
     }
-    for row in rows {
+    for row in &listed.rows {
         let Some(project) = row.string("sourceId") else {
             continue;
         };
-        let Some(was) = shared_of(&read(app), project).cloned() else {
+        let Some(was) = shared_of(&before, project) else {
             continue;
         };
-        let approved = row.value_or_null("approved");
-        let version = |value: &Value| value.signed("version");
-        if was.get("approved").and_then(version) == version(&approved) {
+        // Never apply a stale approval to a replacement link or to a version
+        // published while this poll was in flight.
+        if row.string("reviewId") != was.string("reviewId") {
             continue;
         }
-        update(app, |state| {
-            if let Some(shared) = state
+        let Some(approved) = row.get("approved") else {
+            continue;
+        };
+        let version = |value: &Value| value.signed("version");
+        if was.get("approved").and_then(version) == version(approved) {
+            continue;
+        }
+        let changed = try_update(app, |state| {
+            let Some(shared) = state
                 .get_mut("shared")
-                .and_then(|shared| shared.get_mut(project))
+                .and_then(|s| s.get_mut(project))
+                .filter(|now| *now == was)
                 .and_then(Value::as_object_mut)
-            {
-                shared.insert("approved".to_owned(), approved.clone());
-            }
-        });
-        if let Some(version) = version(&approved) {
+            else {
+                return false;
+            };
+            shared.insert("approved".to_owned(), approved.clone());
+            true
+        })?;
+        if let Some(version) = version(approved).filter(|_| changed) {
             clear_others(app, project, version);
         }
     }

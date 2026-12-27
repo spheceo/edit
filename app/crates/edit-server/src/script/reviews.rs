@@ -375,7 +375,7 @@ impl Reviews {
 // ---------------------------------------------------------------- Repack's functions
 
 /// A `reviews:` function's value (null as `{}`); its refusal in words.
-async fn call(app: &App, kind: &str, path: &str, args: Value) -> Result<Value, String> {
+pub(crate) async fn call(app: &App, kind: &str, path: &str, args: Value) -> Result<Value, String> {
     match cloud::convex(app, kind, path, args).await {
         Ok(cloud::Answer::Ok(value)) => Ok(if value.is_null() { json!({}) } else { value }),
         Ok(cloud::Answer::Refused { code, data }) => Err(format!(
@@ -461,46 +461,37 @@ pub fn note_of(value: &Value) -> Option<Value> {
         "updatedAt": number("updatedAt").or_else(|| number("createdAt")).unwrap_or(0),
     });
     let fields = store::object(&mut note);
-    if let Some(intent) = text("intent").filter(|one| !one.trim().is_empty()) {
-        fields.insert("intent".to_owned(), json!(intent));
-    }
-    for key in ["scope", "suggestion", "replacement", "outcome"] {
-        if let Some(one) = text(key) {
-            fields.insert(key.to_owned(), json!(one));
+    for key in [
+        "intent",
+        "scope",
+        "suggestion",
+        "replacement",
+        "outcome",
+        "group",
+        "action",
+    ] {
+        if let Some(text) = value.string(key).filter(|s| match key {
+            "intent" | "action" => !s.trim().is_empty(),
+            "group" => !s.is_empty(),
+            _ => true,
+        }) {
+            fields.insert(key.into(), text.into());
         }
     }
-    if let Some(group) = text("group").filter(|one| !one.is_empty()) {
-        fields.insert("group".to_owned(), json!(group));
-    }
-    if let Some(action) = text("action").filter(|one| !one.trim().is_empty()) {
-        fields.insert("action".to_owned(), json!(action));
-    }
     if let Some(context) = object("context") {
-        fields.insert("context".to_owned(), context.clone());
+        fields.insert("context".into(), context.clone());
     }
-    if let Some(who) = object("confirmed")
-        .and_then(|one| one.get("by"))
-        .and_then(Value::as_str)
-    {
-        fields.insert("confirmedBy".to_owned(), json!(who));
+    if let Some(who) = object("confirmed").and_then(|one| one.string("by")) {
+        fields.insert("confirmedBy".into(), who.into());
     }
-    if let Some(at) = object("notFixed")
-        .and_then(|one| one.get("at"))
-        .and_then(Value::as_f64)
-    {
-        fields.insert("notFixedAt".to_owned(), json!(at.trunc() as i64));
-    }
-    if let Some(version) = object("notFixed")
-        .and_then(|one| one.get("version"))
-        .and_then(Value::as_f64)
-    {
-        fields.insert("notFixedVersion".to_owned(), json!(version.trunc() as i64));
-    }
-    if let Some(at) = object("attempt")
-        .and_then(|one| one.get("at"))
-        .and_then(Value::as_f64)
-    {
-        fields.insert("attemptAt".to_owned(), json!(at.trunc() as i64));
+    for (from, key, to) in [
+        ("notFixed", "at", "notFixedAt"),
+        ("notFixed", "version", "notFixedVersion"),
+        ("attempt", "at", "attemptAt"),
+    ] {
+        if let Some(n) = object(from).and_then(|one| one.number(key)) {
+            fields.insert(to.into(), (n.trunc() as i64).into());
+        }
     }
     Some(note)
 }
@@ -620,57 +611,50 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
     let owed = std::mem::take(owed);
     drop(snapshot);
     pay_owed(app, data, owed).await?;
-    let listed = call(app, "query", "reviews:open", json!({}))
-        .await
-        .ok()
-        .and_then(|value| value.as_array().cloned());
-    let mut approved = Map::new();
-    for row in listed.iter().flatten() {
-        if let (Some(source), Some(found)) = (
-            row.string("sourceId"),
-            row.get("approved").and_then(approval_of),
-        ) {
-            approved.insert(source.to_owned(), found);
-        }
-    }
-    let mut moved = try_change(data, |known| {
-        // A failed listing must not clear the last known approvals.
-        if listed.is_none() {
-            return false;
-        }
-        let moved = known.get("approved") != Some(&Value::Object(approved.clone()));
-        known.insert("approved".to_owned(), Value::Object(approved));
-        let Some(listed) = listed.as_ref().filter(|listed| listed.len() < 1000) else {
-            return moved;
-        };
-        let alive: HashSet<&str> = listed
-            .iter()
-            .filter_map(|row| row.string("reviewId"))
-            .collect();
-        let gone: Vec<String> = field(known, "notes")
-            .iter()
-            .filter(|(_, note)| !alive.contains(note.text("reviewId")))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &gone {
-            field(known, "notes").remove(id);
-            field(known, "tried").remove(id);
-            field(known, "attempts").remove(id);
-        }
-        moved || !gone.is_empty()
-    })?;
-    let mut at = cursor;
+    let inbox = review_notes::Inbox::Script(app);
+    let mut moved = if let Ok(listed) = inbox.open().await {
+        try_change(data, |known| {
+            let complete = listed.alive.is_some();
+            let kept = field(known, "approved");
+            let mut next = if complete { Map::new() } else { kept.clone() };
+            for row in listed.rows {
+                let Some(source) = row.string("sourceId") else {
+                    continue;
+                };
+                if let Some(approval) = row.get("approved").and_then(approval_of) {
+                    next.insert(source.to_owned(), approval);
+                } else if row.get("approved") == Some(&Value::Null) {
+                    next.remove(source);
+                }
+            }
+            let moved = *kept != next;
+            *kept = next;
+            let Some(alive) = listed.alive else {
+                return moved;
+            };
+            let gone: Vec<String> = field(known, "notes")
+                .iter()
+                .filter(|(_, note)| !alive.contains(note.text("reviewId")))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &gone {
+                field(known, "notes").remove(id);
+                field(known, "tried").remove(id);
+                field(known, "attempts").remove(id);
+            }
+            moved || !gone.is_empty()
+        })?
+    } else {
+        // A failed listing leaves the last known approvals alone.
+        false
+    };
     let mut notes: Vec<Value> = Vec::new();
-    for _ in 0..50 {
-        let value = call(app, "query", "reviews:changes", json!({"cursor": at})).await?;
-        notes.extend(value.items("notes").iter().filter_map(note_of));
-        if let Some(next) = value.number("cursor") {
-            at = next.trunc() as i64;
-        }
-        if value.get("more") != Some(&json!(true)) {
-            break;
-        }
-    }
+    let at = inbox
+        .changes(cursor, |page, _| {
+            notes.extend(page.iter().filter_map(note_of));
+            Ok(())
+        })
+        .await?;
     if notes.is_empty() && at == cursor {
         return Ok(moved);
     }

@@ -104,10 +104,146 @@ impl<'a> Replies<'a> {
     }
 }
 
+use crate::App;
+use std::collections::HashSet;
+
+/// Review reads use different grants and app names. Only the two read
+/// operations below share the response contract.
+pub(crate) enum Inbox<'a> {
+    Edit(&'a App),
+    Script(&'a App),
+}
+
+pub(crate) struct Listing {
+    pub rows: Vec<Value>,
+    pub alive: Option<HashSet<String>>,
+}
+
+impl Listing {
+    fn parse(mut result: Value) -> Result<Self, String> {
+        let complete = result.is_array() || result.boolean("complete") == Some(true);
+        let rows = if let Some(row) = result.get_mut("rows") {
+            row.take()
+        } else {
+            result
+        };
+        let Value::Array(rows) = rows else {
+            return Err("Invalid open reviews list".into());
+        };
+        let alive = rows
+            .iter()
+            .map(|row| {
+                row.string("reviewId")
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .ok_or("Invalid review in the open reviews list")
+            })
+            .collect::<Result<HashSet<_>, _>>()?;
+        // Older relays send an array. A full page never proves a deletion.
+        let whole = complete && rows.len() < 1000;
+        Ok(Self {
+            rows,
+            alive: whole.then_some(alive),
+        })
+    }
+}
+
+impl Inbox<'_> {
+    async fn query(&self, path: &str, args: Value) -> Result<Value, String> {
+        match self {
+            Self::Edit(app) => app.cloud.query(path, &args).await.map_err(|e| e.message()),
+            Self::Script(app) => crate::script::reviews::call(app, "query", path, args).await,
+        }
+    }
+    pub async fn open(&self) -> Result<Listing, String> {
+        let value = match self
+            .query("reviews:open", json!({"withCoverage":true}))
+            .await
+        {
+            Err(e) if e.contains("withCoverage") => {
+                json!({"rows":self.query("reviews:open",json!({})).await?, "complete":false})
+            }
+            other => other?,
+        };
+        Listing::parse(value)
+    }
+
+    /// Filtered pages may be empty and still advance. Never skip unseen
+    /// notes on a malformed response, rewind a cursor or spin on the same page.
+    pub async fn changes(
+        &self,
+        mut cursor: i64,
+        mut save: impl FnMut(&[Value], i64) -> Result<(), String>,
+    ) -> Result<i64, String> {
+        let pages = match self {
+            Self::Edit(_) => 20,
+            Self::Script(_) => 50,
+        };
+        for _ in 0..pages {
+            let value = self
+                .query("reviews:changes", json!({"cursor":cursor}))
+                .await?;
+            let (notes, next, more) = page(&value, cursor)?;
+            if cursor != next || !notes.is_empty() {
+                save(notes, next)?;
+            }
+            cursor = next;
+            if !more {
+                break;
+            }
+        }
+        Ok(cursor)
+    }
+}
+
+fn page(value: &Value, cursor: i64) -> Result<(&[Value], i64, bool), String> {
+    let notes = value
+        .array("notes")
+        .ok_or("The review page has no notes list")?;
+    let next = value
+        .get("cursor")
+        .and_then(crate::mcp::registry::int_of)
+        .ok_or("Missing review cursor")?;
+    let more = value.boolean("more").ok_or("Incomplete review page")?;
+    if next < cursor || (more && next == cursor) || !notes.iter().all(Value::is_object) {
+        return Err("Invalid review page. Kept the previous notes.".into());
+    }
+    Ok((notes, next, more))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_filtered_page_must_advance_and_an_incomplete_list_cannot_delete_links() {
+        let empty = json!({"notes":[],"cursor":4,"more":true});
+        assert_eq!(page(&empty, 2).unwrap(), (&[][..], 4, true));
+        for bad in [
+            empty,
+            json!({"notes":[],"cursor":2,"more":false}),
+            json!({"cursor":5,"more":false}),
+            json!({"notes":[null],"cursor":5,"more":false}),
+        ] {
+            assert!(page(&bad, 4).is_err());
+        }
+        for partial in [
+            json!({"rows":[],"complete":false}),
+            json!({"rows":[]}),
+            Value::Array(vec![json!({"reviewId":"present"}); 1000]),
+        ] {
+            assert!(Listing::parse(partial).unwrap().alive.is_none());
+        }
+        assert!(Listing::parse(json!([{"reviewId":"a"},{}])).is_err());
+        assert!(
+            Listing::parse(json!({"rows":[{"reviewId":"kept"}],"complete":true}))
+                .unwrap()
+                .alive
+                .unwrap()
+                .contains("kept")
+        );
+    }
 
     #[test]
     fn an_idle_poll_leaves_the_file_alone_and_a_failed_read_cannot_replace_it() {

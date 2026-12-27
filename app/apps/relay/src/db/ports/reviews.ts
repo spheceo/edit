@@ -184,12 +184,14 @@ const setAccess: Port = {
 const open: Port = {
   kind: "query",
   async run(ctx, raw) {
-    const args = validate<Args & { app: string }>(raw, { app: v.string(), ...CALLER });
+    const args = validate<Args & { app: string; withCoverage?: boolean }>(raw, {
+      app: v.string(), withCoverage: v.optional(v.boolean()), ...CALLER,
+    });
     return read(ctx, async (docs) => {
       const app = appOf(args.app);
       const all = await docs.query("reviews", 'SELECT * FROM "reviews" WHERE "app" = ? ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT 1000', [app], (doc) => doc.app === app, byIndex(["app", "updatedAt"], true));
       const rows = await onlyTheirs(docs, callerOf(raw), app, all);
-      return rows.map((row) => ({
+      const visible = rows.map((row) => ({
         sourceId: row.sourceId,
         reviewId: row._id,
         title: row.title,
@@ -200,6 +202,9 @@ const open: Port = {
         approved: approvalView(row),
         updatedAt: row.updatedAt,
       }));
+      // Access checks can turn 1,000 matches into a short list. Only the
+      // unfiltered query can tell a client when absence means deletion.
+      return args.withCoverage ? { rows: visible, complete: all.length < 1000 } : visible;
     });
   },
 };

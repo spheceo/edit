@@ -232,6 +232,18 @@ describe("a channel's visibility by creator", () => {
     }
     expect((await edit("reviews:get", { sourceId: "peer" }, "mixed")).status).toBe(403);
     expect((await value(edit("reviews:open", {}, "mixed"))).map((r) => r.sourceId)).toEqual(["mine"]);
+    const listed = await value<{ rows: {sourceId: string}[]; complete: boolean }>(edit("reviews:open", { withCoverage: true }, "mixed"));
+    expect(listed.rows.map((row) => row.sourceId)).toEqual(["mine"]);
+    expect(listed.complete).toBe(true);
+    expect(await value(scripts("reviews:open", { withCoverage: true }))).toEqual({ rows: [], complete: true });
+
+    // The raw query reaches its cap before filtering. An empty visible
+    // page cannot authorize a computer to forget its older reviews.
+    await d1.db.prepare(`WITH RECURSIVE copies(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM copies WHERE n < 1000)
+      INSERT INTO "reviews" ("_id","_creationTime","app","sourceId","title","token","access","currentVersion","openCount","noteCount","createdBy","createdAt","updatedAt")
+      SELECT _id || n, _creationTime, app, sourceId, title, token || n, access, currentVersion, openCount, noteCount, createdBy, createdAt, 2000000000000+n
+      FROM "reviews", copies WHERE sourceId = 'peer'`).run();
+    expect(await value(edit("reviews:open", { withCoverage: true }, "mixed"))).toEqual({ rows: [], complete: false });
     expect((await mutate("edit:setLater", { key: "edit:peer" })).status).toBe(403);
     expect((await value(edit("edit:listLater", {}, "mixed"))).map((r) => r.key).sort()).toEqual(["edit:mine", "idea:mine", "script:mine"]);
   });

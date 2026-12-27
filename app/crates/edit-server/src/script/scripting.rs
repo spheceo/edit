@@ -30,8 +30,8 @@ use serde_json::{json, Value};
 
 use super::jobs::{Job, Outcome};
 use super::{
-    archive, audit, build, chat, edits, fixing, media, missing, naming, ready, research, reuse,
-    reviews, revise, stamp, store, styles, tidy, turn_tools, versions,
+    archive, audit, build, chat, edits, fixing, long, media, missing, naming, ready, research,
+    reuse, reviews, revise, stamp, store, styles, tidy, turn_tools, versions,
 };
 use crate::mcp::scoped::Server;
 use crate::{channels, diag, lanes, App};
@@ -438,18 +438,24 @@ async fn build_once(
     } else {
         format!("{}\n\n{}", note.trim(), brought.writer)
     };
+    let long = long::reading(app, job, dir, &script, Some(note))
+        .await
+        .map_err(|error| failed(job, dir, error, None))?;
+    let (reading, read_cost) = long.map_or((None, 0.0), |(reading, cost)| (Some(reading), cost));
     let brief = build::Brief {
         // Footage not in the case is said with the note, so the writer never writes around it unsaid.
         note: archive::with_gone(missing::with_missing(&told, &script), dir),
         script,
         research: Some(found),
         names,
+        reading,
         peaks,
         review: asked.review,
     };
-    let built = build::build(app, job, &brief, dir)
+    let mut built = build::build(app, job, &brief, dir)
         .await
         .map_err(|error| failed(job, dir, error, None))?;
+    built.cost += read_cost;
     job.check()?;
     let now = read(dir)?;
     let duration = now.get("durationMs").and_then(Value::as_f64).unwrap_or(0.0);
@@ -820,19 +826,25 @@ async fn turn(
     let found = (!found.is_null()).then_some(found);
     let names = or_stopped(job, super::names::of(app, dir, script, found.as_ref())).await?;
     let request = archive::with_gone(missing::with_missing(&asked.request, script), dir);
+    let long = long::reading(app, job, dir, script, None)
+        .await
+        .map_err(|error| failed(job, dir, error, None))?;
+    let (reading, read_cost) = long.map_or((None, 0.0), |(reading, cost)| (Some(reading), cost));
     let ask = revise::Ask {
         request: &request,
         focus: &asked.focus,
         chat: earlier,
         research: found.as_ref(),
         names: &names,
+        reading: reading.as_ref(),
         peaks: &peaks,
         direct: asked.own,
         tools,
     };
-    let done = revise::revise(app, job, script, &ask)
+    let mut done = revise::revise(app, job, script, &ask)
         .await
         .map_err(|error| failed(job, dir, error, None))?;
+    done.cost += read_cost;
     job.check()?;
     let noted = revise::keep_lesson(app, script, done.lesson.as_ref()).await;
     job.check()?;

@@ -27,6 +27,7 @@ use super::asking::{self, Answer, Trouble, Turn};
 use super::audit::{self, Format};
 use super::blocks::stamp as clock;
 use super::jobs::Job;
+use super::long::{self, Reading};
 use super::names;
 use super::plan::{self, Compiled, Refusal, Source};
 use super::ready;
@@ -59,6 +60,8 @@ pub struct Brief {
     pub note: String,
     pub research: Option<Value>,
     pub names: Vec<String>,
+    /// A transcript too long to give whole, as read in parts (long.rs).
+    pub reading: Option<Reading>,
     /// The sound, so pauses with speech the transcript missed are kept.
     pub peaks: Vec<f32>,
     /// Whether the joined plan gets its own last turn.
@@ -138,6 +141,8 @@ struct Shared {
     peaks: Vec<f32>,
     /// The case's names as its titles and reports spell them.
     names: Vec<String>,
+    /// The evidence isn't the whole transcript: every phase can read the rest.
+    long: bool,
 }
 
 #[derive(Clone, Default)]
@@ -801,6 +806,9 @@ impl scoped::Session for Draft {
             }), &["sections", "report"]));
             tools.push(tool("finish_section", "A section's phase: your section is written. note: what the joining needs to know, if anything.", &json!({ "note": { "type": "string" } }), &[]));
         }
+        if self.shared.long {
+            tools.push(long::tool());
+        }
         tools
     }
 
@@ -808,7 +816,14 @@ impl scoped::Session for Draft {
         // Checking a long plan is work: off the server's threads.
         let (draft, name) = (self.clone(), name.to_owned());
         Box::pin(async move {
-            let done = tokio::task::spawn_blocking(move || draft.take(&name, &args)).await;
+            let done = tokio::task::spawn_blocking(move || {
+                // Reading writes nothing, so it isn't one of the draft's calls.
+                if name == long::TOOL && draft.shared.long {
+                    return long::read(&draft.shared.script, &args);
+                }
+                draft.take(&name, &args)
+            })
+            .await;
             match done {
                 Ok(Ok(said)) => ToolResult::text(said, false),
                 Ok(Err(said)) => ToolResult::text(said, true),
@@ -834,7 +849,7 @@ pub fn check_note(note: &str, composed: bool) -> Result<(), String> {
 }
 
 /// A build note's own words, before the notes Edit adds to it ("(Edit's note…").
-fn producer_part(note: &str) -> &str {
+pub(super) fn producer_part(note: &str) -> &str {
     const OURS: &str = "(Edit's note";
     if note.starts_with(OURS) {
         return "";
@@ -885,6 +900,16 @@ fn fast_system(app: &App, script: &Value, format: &Format) -> String {
     )
 }
 
+fn evidence(brief: &Brief) -> String {
+    plan::evidence(
+        &brief.script,
+        brief.research.as_ref(),
+        &brief.names,
+        brief.reading.as_ref(),
+        true,
+    )
+}
+
 /// A fast build's system prompt: the evidence and the ask close it, the same for every call of the build with only the
 /// phase in the message, so the outline writes it to Claude's cache once and the sections read it at a tenth of the
 /// price.
@@ -892,7 +917,7 @@ fn fast_system_for(app: &App, brief: &Brief, format: &Format) -> String {
     format!(
         "{}\n\nTHE EVIDENCE AND THE ASK (the same for every phase)\n\n{}\n\n{}\n\n{}",
         fast_system(app, &brief.script, format),
-        plan::evidence(&brief.script, brief.research.as_ref(), &brief.names),
+        evidence(brief),
         ready::told(&brief.script),
         request(&brief.note)
     )
@@ -967,7 +992,7 @@ fn finish_phase(outline: &Outline, notes: &[String], empty: &[usize]) -> String 
 /// (every one of Mathias's six outlines, Dec 17-19, then asked again at xhigh by `asking`'s `Overthought`; the Dec 19
 /// trial on a 20,155-word 911 Calls case the same, $2.59 and its minutes for nothing), so starting at xhigh keeps the
 /// outline the team got and drops the wasted turn.
-fn outline_effort(effort: &str) -> &str {
+pub(super) fn outline_effort(effort: &str) -> &str {
     if effort == "max" {
         "xhigh"
     } else {
@@ -1049,7 +1074,7 @@ async fn in_steps(
         system: steps_system(app, &brief.script, &shared.format),
         prompt: format!(
             "{}\n\n{}\n\n{}",
-            plan::evidence(&brief.script, brief.research.as_ref(), &brief.names),
+            evidence(brief),
             ready::told(&brief.script),
             request(&brief.note)
         ),
@@ -1152,6 +1177,7 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
         script: brief.script.clone(),
         peaks: brief.peaks.clone(),
         names: brief.names.clone(),
+        long: brief.reading.is_some(),
     });
     let system = fast_system_for(app, brief, &shared.format);
     let key = crate::effects::fingerprint(&[&app.agent.choice().effort, &system]);
@@ -1171,7 +1197,7 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
             let turn = Turn {
                 system: system.clone(),
                 prompt: outline_phase(shared.format.taught),
-                max_turns: Some(12),
+                max_turns: Some(if shared.long { 40 } else { 12 }),
                 label: "Claude opus outlining".to_owned(),
                 ..Turn::default()
             };
@@ -1221,7 +1247,7 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
             let turn = Turn {
                 system: system.clone(),
                 prompt: section_phase(&outline, index),
-                max_turns: Some(40),
+                max_turns: Some(if shared.long { 60 } else { 40 }),
                 label: format!("Claude opus writing section {} of {count}", index + 1),
                 ..Turn::default()
             };

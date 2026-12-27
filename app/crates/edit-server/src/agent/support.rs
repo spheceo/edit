@@ -4,7 +4,7 @@
 //! checking, signing_in, ready, needs_login or error. A turn waits while one runs; once it ends ready, the messages
 //! waiting for a sign-in go (`agent::resume_after_login`).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -244,14 +244,10 @@ impl Support {
 
     fn persist(&self, inner: &Inner) {
         let mut state = serde_json::to_value(&inner.status).unwrap_or(Value::Null);
-        if let Some(fields) = state.as_object_mut() {
-            fields.insert("url".into(), Value::Null);
-        }
+        state.put_if_object("url", Value::Null);
         let mut saved = json!({ "build": inner.build, "stored": inner.stored, "state": state });
         if inner.unverified {
-            if let Some(fields) = saved.as_object_mut() {
-                fields.insert("unverified".into(), json!(true));
-            }
+            saved.put_if_object("unverified", json!(true));
         }
         if let Some(parent) = self.file.parent() {
             let _ = std::fs::create_dir_all(parent);

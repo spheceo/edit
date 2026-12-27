@@ -6,7 +6,7 @@
 //! source's resolution holds (sharpness.rs), a box blur over a moving picture moving with it (checks/blurs.rs), and a
 //! sound that plays only a silent stretch of its file named (checks/sounds.rs).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -87,19 +87,15 @@ pub async fn get_project(call: ToolCall) -> Answer {
     super::work::report_background(&call.app, &call.project, &mut head);
     let mut whole = serde_json::to_value(&**project).unwrap_or(Value::Null);
     let with_clips = |whole: &mut Value, clips: &[&Clip]| {
-        if let Some(fields) = whole.as_object_mut() {
-            fields.insert(
-                "clips".to_owned(),
-                Value::Array(clips.iter().map(|clip| clip_json(clip)).collect()),
-            );
-        }
+        whole.put_if_object(
+            "clips",
+            Value::Array(clips.iter().map(|clip| clip_json(clip)).collect()),
+        );
     };
     with_clips(&mut whole, &clips);
     let joined = |head: &Value, project: &Value| {
         let mut all = head.clone();
-        if let Some(fields) = all.as_object_mut() {
-            fields.insert("project".to_owned(), project.clone());
-        }
+        all.put_if_object("project", project.clone());
         stable_stringify(&all)
     };
     let said = joined(&head, &whole);
@@ -122,17 +118,12 @@ pub async fn get_project(call: ToolCall) -> Answer {
     let next = ordered
         .get(shown.len())
         .map_or(Value::Null, |next| json!(next.start as f64 / fps));
-    if let Some(fields) = head.as_object_mut() {
-        fields.insert(
-            "clips_shown".to_owned(),
-            json!({
+    head.put_if_object("clips_shown", json!({
                 "shown": shown.len(),
                 "of": clips.len(),
                 "next_start_seconds": next,
                 "note": "The project is too big to send whole: call again with start (seconds) for the clips after these, or use get_edit_context.",
-            }),
-        );
-    }
+            }));
     with_clips(&mut whole, &shown);
     Ok(text(joined(&head, &whole)))
 }
@@ -327,15 +318,11 @@ pub async fn update_clip(call: ToolCall) -> Answer {
         if asked.string("track") == Some("new") {
             let kind = super::project::kind_of(&current);
             let track = project.add_track(kind);
-            if let Some(fields) = asked.as_object_mut() {
-                fields.insert("track".to_owned(), Value::String(track));
-            }
+            asked.put_if_object("track", Value::String(track));
         }
         let mut value = clip_json(&current);
         merge_clip(&mut value, &asked);
-        if let Some(fields) = value.as_object_mut() {
-            fields.insert("id".to_owned(), Value::String(id.clone()));
-        }
+        value.put_if_object("id", Value::String(id.clone()));
         let next = clip_from(value, "patched clip is invalid: ")?;
         if let Some(compounded) = crate::slowed::compounded_slowdown(project, &next, Some(&current))
         {
@@ -595,9 +582,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
             };
             let mut value = clip_json(&current);
             merge_clip(&mut value, &patch);
-            if let Some(fields) = value.as_object_mut() {
-                fields.insert("id".to_owned(), Value::String(id.clone()));
-            }
+            value.put_if_object("id", Value::String(id.clone()));
             let next = clip_from(value, &format!("patched {id} is invalid: "))?;
             if let Some(compounded) =
                 crate::slowed::compounded_slowdown(project, &next, Some(&current))

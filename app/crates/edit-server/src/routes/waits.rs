@@ -6,7 +6,7 @@
 //!   POST   /api/watches                 {what, …, notify, until} → the watch + title (this machine's command only)
 //!   DELETE /api/watches/{id}            {removed} (this machine's command only)
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::{Reply, Target};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -219,9 +219,7 @@ async fn add(State(app): State<Arc<App>>, request: Request) -> Reply {
         "what", "project", "script", "task", "job", "effect", "since", "idle_ms", "idleMs", "open",
         "notify", "until",
     ] {
-        if let Some(value) = body.value(name)? {
-            given.insert(name.to_owned(), value);
-        }
+        given.put_value(name, body.value(name)?);
     }
     let spec = spec_from(&given)?;
     let now = now_ms();

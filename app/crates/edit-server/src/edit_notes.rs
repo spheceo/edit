@@ -13,7 +13,7 @@
 //! minute" (503). Signed out, every route says notes need the cloud (400). Sending notes to the agent and settling
 //! them (`take`, `done`, `left`, `reopen`) are the agent's (Slice 6).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 
@@ -220,9 +220,7 @@ pub async fn add(app: &Arc<App>, project: &str, given: Given) -> ApiResult<Value
     }
     args.insert("fps".to_owned(), json!(live.fps()));
     args.extend(pin_at(&live, frame));
-    if let Some(box_) = given.box_ {
-        args.insert("box".to_owned(), box_);
-    }
+    args.put_value("box", given.box_);
     let row = app
         .cloud
         .mutation("edit:addNote", &Value::Object(args))

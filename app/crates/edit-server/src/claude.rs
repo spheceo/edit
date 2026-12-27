@@ -13,7 +13,7 @@
 //! `EDIT_CLAUDE` names the binary outright (a dev setup, the trials); tests give each server its own
 //! (`agent::Agents::use_claude`), so the whole stdin/stdout loop runs against a stand-in script.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -190,9 +190,7 @@ pub fn check(binary: Option<PathBuf>) -> Value {
     out.insert("provider".into(), json!("claude"));
     out.insert("path".into(), json!(binary.to_string_lossy()));
     out.insert("version".into(), json!(version));
-    if let Some(email) = said.string("email") {
-        out.insert("email".into(), json!(email));
-    }
+    out.put_some("email", said.string("email"));
     if let Some(subscription) = said.string("subscriptionType") {
         out.insert("plan".into(), json!(plan_name(subscription)));
     } else if matches!(said.string("authMethod"), Some("api_key" | "apiKey")) {

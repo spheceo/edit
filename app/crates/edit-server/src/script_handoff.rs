@@ -15,7 +15,7 @@
 //! transition, its ranges and words as written (`read_cases`: the text its import kept, else the Doc read again); one
 //! given as its finished video plays whole. Research comes with the script and a channel grant is checked before creating a project.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::Target;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -434,9 +434,7 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
                 "project": made.string(id).filter(|project| app.store.get(project).is_some() && app.store.unavailable(project).is_none()),
             });
             if let Some(fields) = entry.as_object_mut() {
-                if let Some(built_at) = built_at {
-                    fields.insert("builtAt".to_owned(), built_at);
-                }
+                fields.put_value("builtAt", built_at);
                 for key in ["note", "channel"] {
                     if !summary.text(key).is_empty() {
                         fields.insert(key.to_owned(), json!(summary.text(key)));

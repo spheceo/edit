@@ -17,7 +17,7 @@
 //!   GET  /api/projects/{id}/storyboard                ?v=<stamp>: {state: "making"} | {state: "ready", …board}
 //!   GET  /api/projects/{id}/storyboard/{n}            `<n>.jpg?v=<stamp>`: sheet n
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::{Reply, Target};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -427,9 +427,7 @@ async fn board(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     match answer {
         Answer::Ready(board) => {
             let mut value = serde_json::to_value(board).unwrap_or_else(|_| json!({}));
-            if let Some(map) = value.as_object_mut() {
-                map.insert("state".to_owned(), json!("ready"));
-            }
+            value.put_if_object("state", json!("ready"));
             Ok(Json(value).into_response())
         }
         Answer::Making => Ok(Json(json!({ "state": "making" })).into_response()),

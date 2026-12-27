@@ -34,6 +34,7 @@ pub mod prints;
 mod replace;
 mod turns;
 
+use crate::fields::{ObjectField as _, OptionalFields as _};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -215,9 +216,7 @@ impl Running {
         if let Some(fps) = pace.fps {
             fields.insert("per_second".to_owned(), json!(round(fps)));
         }
-        if let Some(left) = pace.left_s {
-            fields.insert("eta_seconds".to_owned(), json!(left));
-        }
+        fields.put_some("eta_seconds", pace.left_s);
         let (times, why) = self.started_over();
         if times > 0 {
             fields.insert("started_over".to_owned(), json!({"times":times,"why":why}));
@@ -806,9 +805,7 @@ pub async fn start_renders(
         .map(|(name, fonts)| json!({ "name": name, "fonts": fonts }))
         .collect();
     if !missing.is_empty() {
-        if let Some(object) = answer.as_object_mut() {
-            object.insert("fonts_missing".into(), Value::Array(missing));
-        }
+        answer.put_if_object("fonts_missing", Value::Array(missing));
     }
     Ok(answer)
 }

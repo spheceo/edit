@@ -40,7 +40,7 @@
 //! wait keeps the request in jobs.json until the rendered timeline replaces it. `begin` itself refuses an edit with a graphic
 //! never rendered (`undrawn`), so none goes out with a clear picture in its place whoever starts it.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 pub use crate::http::uri::component as encode;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -363,9 +363,7 @@ pub fn shown(activity: &Activity) -> Value {
             ("waiting", &activity.waiting),
             ("phase", &activity.phase),
         ] {
-            if let Some(value) = value {
-                map.insert(name.to_owned(), Value::String(value.clone()));
-            }
+            map.put_some(name, value.as_ref());
         }
     }
     out
@@ -1493,15 +1491,9 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
         for (key, value) in extra {
             map.insert(key, value);
         }
-        if let Some(phase) = phase {
-            map.insert("phase".to_owned(), Value::String(phase));
-        }
-        if let Some(waiting) = waiting {
-            map.insert("waiting".to_owned(), Value::String(waiting));
-        }
-        if let Some(eta) = activity.eta_s {
-            map.insert("eta_s".to_owned(), Value::from(eta));
-        }
+        map.put_some("phase", phase.map(Value::String));
+        map.put_some("waiting", waiting.map(Value::String));
+        map.put_some("eta_s", activity.eta_s.map(Value::from));
         if let Some((position, behind, length)) = activity.queue_position.map(|position| {
             (
                 position,
@@ -1511,9 +1503,7 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
         }) {
             map.insert("queue_position".to_owned(), Value::from(position));
             map.insert("queue_length".to_owned(), json!(length));
-            if let Some(behind) = behind {
-                map.insert("queue_behind".to_owned(), Value::String(behind));
-            }
+            map.put_some("queue_behind", behind.map(Value::String));
         }
     }
     app.store.events.emit_value(&event);
@@ -1756,9 +1746,7 @@ async fn prepare(
     args.insert("options".into(), json!(options));
     args.insert("output".into(), json!(expected));
     args.insert("extra".into(), json!(extra));
-    if let Some(note) = &extra.note {
-        args.insert("note".into(), json!(note));
-    }
+    args.put_some("note", extra.note.as_ref());
     app.jobs.begin("export", id, args, "", Some(&first));
     say_unstarted(app, id, &expected, "queued", Some(first));
     let shown = expected.clone();
@@ -2546,9 +2534,7 @@ fn begin(
         serde_json::to_value(&options).unwrap_or(Value::Null),
     );
     args.insert("output".to_owned(), Value::String(shown_path.clone()));
-    if let Some(drive) = extra.drive {
-        args.insert("drive".to_owned(), Value::Bool(drive));
-    }
+    args.put_some("drive", extra.drive.map(Value::Bool));
     if let Some(snapshot) = &snapshot {
         args.insert(
             "snapshot".to_owned(),
@@ -2571,9 +2557,7 @@ fn begin(
         ("watermark", &extra.watermark),
         ("language", &extra.language),
     ] {
-        if let Some(value) = value {
-            args.insert(name.to_owned(), Value::String(value.clone()));
-        }
+        args.put_some(name, value.as_ref());
     }
     // A stretch's key is never written, so settling or ending it changes nothing in the job table.
     let key = if extra.stretch {
@@ -2885,9 +2869,7 @@ fn run(app: &Arc<App>, job: Render) {
             }
             ended = Some(("done", 1.0, done));
             let mut attrs = Map::new();
-            if let Some(bytes) = bytes {
-                attrs.insert("bytes".to_owned(), json!(bytes));
-            }
+            attrs.put_some("bytes", bytes);
             attrs.insert(
                 "fps".to_owned(),
                 json!((frames as f64 / took.max(1e-3) * 10.0).round() / 10.0),

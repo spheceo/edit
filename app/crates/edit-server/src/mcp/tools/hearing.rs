@@ -5,7 +5,7 @@
 //! heard over a stretch of a file from its loudness and transcript (`listen`).
 //! A transcript hit also carries a warning when the cached picture shows the uploader's own text.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -535,9 +535,7 @@ pub fn find(
                             .unwrap_or_default()
                     });
                     if let Some(warning) = creator_warning(ranges, *start, *end) {
-                        if let Some(hit) = hit.as_object_mut() {
-                            hit.insert("creator_text".to_owned(), Value::String(warning));
-                        }
+                        hit.put_if_object("creator_text", Value::String(warning));
                     }
                     Some(hit)
                 })

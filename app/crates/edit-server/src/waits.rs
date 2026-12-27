@@ -15,7 +15,7 @@
 //! turn waited on is that message's own, queued behind another or not.
 //! `connect` links waits to the same live state as the project, script and review routes.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 mod live;
 
 use std::collections::{HashMap, HashSet};
@@ -620,12 +620,8 @@ fn job_data(job: &Job) -> Value {
     let (share, now) = progress_of(job);
     let mut data = json!({ "job": job.key });
     if let Some(map) = data.as_object_mut() {
-        if let Some(share) = share {
-            map.insert("progress".to_owned(), json!(share));
-        }
-        if let Some(eta) = now.and_then(|now| now.eta_s) {
-            map.insert("eta_s".to_owned(), json!(eta));
-        }
+        map.put_some("progress", share);
+        map.put_some("eta_s", now.and_then(|now| now.eta_s));
     }
     data
 }

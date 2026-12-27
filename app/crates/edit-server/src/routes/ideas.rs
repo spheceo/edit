@@ -21,7 +21,7 @@
 //!
 //! Claude's tools are served at /mcp/ideas/<token> (mcp/scoped.rs), for the runs on this Mac only.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
 use crate::http::{Reply, Target};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -318,9 +318,7 @@ async fn home(State(app): State<Arc<App>>) -> Reply {
                 .map(|mut lane| {
                     if let Some(object) = lane.as_object_mut() {
                         object.insert("workspace".to_owned(), json!(at.workspace));
-                        if let Some(channel) = &at.channel {
-                            object.insert("channel".to_owned(), json!(channel));
-                        }
+                        object.put_some("channel", at.channel.as_ref());
                     }
                     lane
                 })
@@ -349,9 +347,7 @@ async fn home(State(app): State<Arc<App>>) -> Reply {
                 .and_then(Value::as_str)
                 .and_then(|id| placed.get(id).cloned())
                 .unwrap_or(Value::Null);
-            if let Some(object) = row.as_object_mut() {
-                object.insert("place".to_owned(), place);
-            }
+            row.put_if_object("place", place);
             row
         })
         .collect();
@@ -739,9 +735,7 @@ async fn page(Target(app, id): Target) -> Reply {
     // Footage nobody has checked, named as it's opened.
     name_footage(&app, &idea.id, &by(&app), Some(&idea));
     if app.ideas.docs.take_undone(&idea.id) {
-        if let Some(object) = shown.as_object_mut() {
-            object.insert("undone".to_owned(), json!(true));
-        }
+        shown.put_if_object("undone", json!(true));
     }
     Ok(Json(shown).into_response())
 }

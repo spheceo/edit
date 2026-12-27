@@ -15,7 +15,7 @@
 //!
 //! Confirm candidate cuts at frame precision before interpolating a slowed clip.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -589,9 +589,7 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
     let mut out = Map::new();
     let string = |name: &str| args.string(name);
     let number = |name: &str| args.number(name);
-    if let Some(media) = string("media") {
-        out.insert("media".to_owned(), json!(media));
-    }
+    out.put_some("media", string("media"));
     for key in ["only", "keep"] {
         if let Some(Value::Array(items)) = args.get(key) {
             let kept: Vec<&str> = items
@@ -627,9 +625,7 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
                 "end".to_owned(),
                 rec.number("end").map_or(Value::Null, |end| json!(end)),
             );
-            if let Some(selector) = rec.string("selector") {
-                one.insert("selector".to_owned(), json!(selector));
-            }
+            one.put_some("selector", rec.string("selector"));
             one.insert("method".to_owned(), json!(clean_method(method)?));
             Ok(Some(Value::Object(one)))
         }
@@ -661,18 +657,12 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
                 || method.is_some_and(|method| method.eq_ignore_ascii_case("subs"));
             let mut one = Map::new();
             one.insert("bbox".to_owned(), json!(bbox));
-            if let Some(start) = time("from", "start") {
-                one.insert("start".to_owned(), json!(start));
-            }
-            if let Some(end) = time("to", "end") {
-                one.insert("end".to_owned(), json!(end));
-            }
+            one.put_some("start", time("from", "start"));
+            one.put_some("end", time("to", "end"));
             if let Some(method) = method.filter(|method| !method.eq_ignore_ascii_case("subs")) {
                 one.insert("method".to_owned(), json!(clean_method(method)?));
             }
-            if let Some(id) = rec.string("id") {
-                one.insert("id".to_owned(), json!(id));
-            }
+            one.put_some("id", rec.string("id"));
             if subs {
                 one.insert("subs".to_owned(), json!(true));
             }
@@ -727,9 +717,12 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
             out.insert("removeTimestamp".into(), json!(options.remove_timestamp));
         }
     }
-    if let Some(threads) = args.get("threads").filter(|value| value.is_number()) {
-        out.insert("threads".to_owned(), threads.clone());
-    }
+    out.put_value(
+        "threads",
+        args.get("threads")
+            .filter(|value| value.is_number())
+            .cloned(),
+    );
     if let Some(device) = string("device") {
         out.insert("device".to_owned(), json!(clean_device(device)?));
     }
@@ -739,9 +732,12 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
     if args.get("reset") == Some(&Value::Bool(true)) {
         out.insert("reset".to_owned(), json!(true));
     }
-    if let Some(chunk) = args.get("chunk_seconds").filter(|value| value.is_number()) {
-        out.insert("chunkSeconds".to_owned(), chunk.clone());
-    }
+    out.put_value(
+        "chunkSeconds",
+        args.get("chunk_seconds")
+            .filter(|value| value.is_number())
+            .cloned(),
+    );
     Ok(out)
 }
 

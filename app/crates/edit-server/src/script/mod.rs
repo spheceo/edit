@@ -13,7 +13,7 @@
 //! - `set_edit_project` answers which Edit project a script became (`GET .../edit`; none: `null`).
 //! - `write`, `update` and `assign_channel` save a body as the routes do (the lock checked, listeners told).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 pub mod archive;
 pub mod asking;
 pub mod audit;
@@ -354,18 +354,12 @@ impl ScriptMode {
                 Value::Null
             },
         );
-        if let Some(check) = work::speaker_check(&dir) {
-            fields.insert("speakerCheck".to_owned(), check);
-        }
-        if let Some(away) = away {
-            fields.insert("archive".to_owned(), away);
-        }
+        fields.put_value("speakerCheck", work::speaker_check(&dir));
+        fields.put_value("archive", away);
         if coming {
             fields.insert("footageComing".to_owned(), json!(true));
         }
-        if let Some(line) = preview_up {
-            fields.insert("previewUp".to_owned(), json!(line));
-        }
+        fields.put_some("previewUp", preview_up);
         if let Some(share) = share.as_object() {
             for (name, value) in share {
                 fields.insert(name.clone(), value.clone());

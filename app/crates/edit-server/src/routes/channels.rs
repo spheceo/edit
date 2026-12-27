@@ -28,7 +28,7 @@
 //!   GET    /api/seen                    {on, seen};   POST {key, at?} → {ok}
 //!   GET    /api/later                   {entries};    POST {key, done | back}
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::uri::component as url_encode;
 use crate::http::{Reply, Target};
 use std::sync::Arc;
@@ -369,9 +369,7 @@ async fn read(Target(app, key): Target) -> Reply {
                         })
                         .cloned()
                         .collect();
-                    if let Some(fields) = found.as_object_mut() {
-                        fields.insert("channels".to_owned(), Value::Array(kept));
-                    }
+                    found.put_if_object("channels", Value::Array(kept));
                     found
                 })
         }
@@ -382,9 +380,7 @@ async fn read(Target(app, key): Target) -> Reply {
         Some(mut group) => {
             let group_key = group.text("key").to_owned();
             let taught = channels::taught_of(&app, &group_key).await?;
-            if let Some(fields) = group.as_object_mut() {
-                fields.insert("taught".to_owned(), taught);
-            }
+            group.put_if_object("taught", taught);
             group
         }
         None => Value::Null,
@@ -519,9 +515,7 @@ async fn restore(Target(app, key): Target) -> Reply {
         "{} ({channel_key}) brought back",
         title_of(&channel)
     );
-    if let Some(fields) = channel.as_object_mut() {
-        fields.insert("archived".to_owned(), Value::Bool(false));
-    }
+    channel.put_if_object("archived", Value::Bool(false));
     Ok(ok(json!({ "channel": channel })))
 }
 

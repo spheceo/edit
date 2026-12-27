@@ -26,7 +26,7 @@
 //!   GET    /api/script/progress · claude · trello/{list} · POST trello/card · move · remember
 //!   POST   /api/scripts/preview                        {url}: a Doc's (or card's) script as it would import
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::Target;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -243,9 +243,7 @@ async fn list(State(app): State<Arc<App>>) -> Response {
                             fields.insert(name.clone(), value.clone());
                         }
                     }
-                    if let Some(refusal) = refusal {
-                        fields.insert("cloudRefused".to_owned(), json!(refusal));
-                    }
+                    fields.put_some("cloudRefused", refusal);
                     row
                 })
                 .collect();

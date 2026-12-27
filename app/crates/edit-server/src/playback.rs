@@ -24,7 +24,7 @@
 //! Cloud edits first check R2 for the exact picture. Stream a hit through the shared block cache and fill its
 //! local copy after the preview rests. A miss waits for playback to stop before taking an export slot.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 pub(crate) mod cut;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -150,9 +150,7 @@ pub struct Status {
 /// What's seen and heard: the project but its script, and the file's layout.
 pub fn picture_hash(project: &Project) -> String {
     let mut value = serde_json::to_value(project).unwrap_or(Value::Null);
-    if let Some(map) = value.as_object_mut() {
-        map.insert("script".to_owned(), Value::Null);
-    }
+    value.put_if_object("script", Value::Null);
     hash_json(&value.to_string())
 }
 

@@ -18,7 +18,7 @@
 //!
 //! Everything still ends up in the cloud: what's here is a copy that can be ahead of it, never one kept only here.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::uri::decode_segment as decode;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -1410,9 +1410,7 @@ pub fn number(value: &Value) -> Option<i64> {
 
 fn without_time<T: Doc>(body: &T) -> Value {
     let mut value = serde_json::to_value(body).unwrap_or(Value::Null);
-    if let Some(object) = value.as_object_mut() {
-        object.insert("updatedAt".to_owned(), Value::from(0));
-    }
+    value.put_if_object("updatedAt", Value::from(0));
     value
 }
 

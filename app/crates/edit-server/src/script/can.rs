@@ -3,7 +3,7 @@
 //! write is hidden from them: not listed, not opened, no agent work on it. A channel's script (Edit V2) is the
 //! channel's alone: the channel given is all it takes to make, see and write it.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::HashSet;
 
 use serde_json::Value;
@@ -97,9 +97,7 @@ pub fn require_script(script: &Value, who: &SignedIn) -> Result<(), String> {
 /// ask for.
 pub fn require_kind(script: &Value, kind: &str, who: &SignedIn) -> Result<(), String> {
     let mut asked = script.clone();
-    if let Some(fields) = asked.as_object_mut() {
-        fields.insert("kind".to_owned(), Value::String(kind.to_owned()));
-    }
+    asked.put_if_object("kind", Value::String(kind.to_owned()));
     if is_channel_script(script) {
         return require_script(&asked, who);
     }

@@ -27,7 +27,7 @@
 //!
 //! Claude's tools are served at /mcp/thumbnails/<token> (mcp/scoped.rs), for the turns on this Mac only.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 
@@ -387,15 +387,11 @@ async fn page(Target(app, id): Target) -> Reply {
         if let (Some(Value::Object(live)), Some(object)) = (live, run_value.as_object_mut()) {
             object.extend(live);
         }
-        if let Some(object) = shown.as_object_mut() {
-            object.insert("run".to_owned(), run_value);
-        }
+        shown.put_if_object("run", run_value);
     }
     let mut out = json!({ "thumb": shown, "rev": rev });
     if app.thumbnails.docs.take_undone(&thumb.id) {
-        if let Some(object) = out.as_object_mut() {
-            object.insert("undone".to_owned(), json!(true));
-        }
+        out.put_if_object("undone", json!(true));
     }
     Ok(Json(out).into_response())
 }

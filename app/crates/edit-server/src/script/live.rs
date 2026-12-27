@@ -3,7 +3,7 @@
 //! the page reads it with the job's status while it runs (`shown`), and the chat keeps the tools and how long it
 //! worked with the answer (`worked`).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use serde_json::{json, Map, Value};
 
 use super::store;
@@ -103,9 +103,7 @@ impl Turn {
                 "state".to_owned(),
                 json!(if failed { "error" } else { "done" }),
             );
-            if let Some(detail) = detail_of(said) {
-                fields.insert("detail".to_owned(), json!(detail));
-            }
+            fields.put_some("detail", detail_of(said));
         }
     }
 

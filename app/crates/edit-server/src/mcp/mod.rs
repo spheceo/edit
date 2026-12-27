@@ -13,7 +13,7 @@
 //! Guest-driven turns are limited by review_guard, and the files Edit's agents name by path by path_guard. Footage
 //! looks bring a cloud-only project here through the same read-only fetch as the editor before they start drawing.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::Target;
 pub mod instructions;
 mod look_wait;
@@ -710,9 +710,7 @@ pub async fn call(
         .worked_on(&project, crate::files::now_ms());
     let key = LONG.contains(&name).then(|| {
         let mut keyed = given.clone();
-        if let Some(fields) = keyed.as_object_mut() {
-            fields.insert("project_id".to_owned(), Value::Null);
-        }
+        keyed.put_if_object("project_id", Value::Null);
         format!("{project}|{name}|{}", stable_stringify(&keyed))
     });
     let call = ToolCall {

@@ -13,7 +13,7 @@
 //!   page's events are said on it as they happen (`attach`, waits.ts
 //!   `fromStore`): exports, agent turns, locks, the sign-in.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -341,12 +341,8 @@ impl Feed {
         let mut data =
             json!({ "job": notice.key, "state": if failed { "failed" } else { "waiting" } });
         if let Some(map) = data.as_object_mut() {
-            if let Some(why) = &notice.why {
-                map.insert("why".to_owned(), Value::String(why.clone()));
-            }
-            if let Some(at) = notice.retry_at.filter(|at| *at > 0) {
-                map.insert("retry_at".to_owned(), json!(at));
-            }
+            map.put_some("why", notice.why.as_ref());
+            map.put_some("retry_at", notice.retry_at.filter(|at| *at > 0));
         }
         self.publish_about(
             named,

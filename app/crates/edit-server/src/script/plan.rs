@@ -12,7 +12,7 @@
 //!   targets a count can find (`off_target`). A channel's script is held to its shape alone: no em-dash rule, no
 //!   replayed-intro rule, no house flags, except `court-script`'s relaxed second half.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -498,9 +498,7 @@ pub fn item_clip(
             if !narration.is_empty() {
                 body.insert("narration".to_owned(), json!(narration));
             }
-            if let Some(link) = reuse {
-                body.insert("reuse".to_owned(), json!(link));
-            }
+            body.put_some("reuse", reuse);
             let clip = Clip {
                 start: 0.0,
                 end: CUT_IN_MS,

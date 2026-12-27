@@ -16,7 +16,7 @@
 //! were, and one the Claude plan would hold is passed over at once and said, never waited hours for. Retry unfinished
 //! speaker checks reads them again.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -757,9 +757,7 @@ async fn read(
                     fields.remove("speaker");
                 }
             }
-            if let Some(text) = respelt {
-                fields.insert("text".to_owned(), json!(text));
-            }
+            fields.put_some("text", respelt);
         }
         last = current;
     }
@@ -956,9 +954,7 @@ pub async fn read_new(app: &App, dir: &Path, script: &mut Value, prior: usize) {
     let fields = store::object(script);
     fields.insert("words".to_owned(), json!(words));
     fields.insert("speakers".to_owned(), Value::Object(speakers));
-    if let Some(suspects) = saved.get("suspects") {
-        fields.insert("suspects".to_owned(), suspects.clone());
-    }
+    fields.put_value("suspects", saved.get("suspects").cloned());
 }
 
 // --------------------------------------------------------------------------------------------------- the spills

@@ -21,7 +21,7 @@
 //! Preparing local copies can take longer than fetching them. Show the queue and the current encode separately
 //! from layout. If space runs out, keep the media already prepared and resume the missing work on the room timer.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 mod reuse_cases;
 mod streamed;
 
@@ -95,12 +95,8 @@ pub fn register(app: &Arc<App>) {
                     "failed"
                 }),
             );
-            if let Some(at) = listed.retry_at {
-                fields.insert("retry_at".into(), json!(at));
-            }
-            if let Some(error) = listed.error {
-                fields.insert("error".into(), json!(error));
-            }
+            fields.put_some("retry_at", listed.retry_at);
+            fields.put_some("error", listed.error);
         }
         app.project_scripts.set(&listed.project, shown);
     }
@@ -286,12 +282,11 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
         0
     };
     let mut args = Map::from_iter([("recut".to_owned(), json!(recut))]);
-    if let Some(tries) = saved.and_then(|args| args.get("file_tries")) {
-        args.insert("file_tries".into(), tries.clone());
-    }
-    if let Some(shown) = app.project_scripts.get(&id) {
-        args.insert("import".into(), shown);
-    }
+    args.put_value(
+        "file_tries",
+        saved.and_then(|args| args.get("file_tries")).cloned(),
+    );
+    args.put_value("import", app.project_scripts.get(&id));
     if voice_only {
         args.extend(voice_args(case, tries));
     } else if let Some(request) = case {

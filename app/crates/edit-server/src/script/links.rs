@@ -21,7 +21,7 @@
 //! again, so a restart after it went in adds nothing twice; what's made on the way (`.added/segments/`, the hearing under
 //! `transcript/added-<key>/`) is kept until it's in, so a restart neither makes nor hears it again.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -999,9 +999,7 @@ async fn join_on(
             ("upload", &one.piece.upload),
             ("reuse", &one.piece.reuse),
         ] {
-            if let Some(value) = value {
-                fields.insert(field.to_owned(), json!(value));
-            }
+            fields.put_some(field, value.as_ref());
         }
         if let Some((source, key)) = &one.shared {
             fields.insert("mediaSource".to_owned(), json!(source));
@@ -1095,9 +1093,7 @@ async fn join_on(
                 fields.insert("durationMs".to_owned(), json!(duration));
                 fields.insert("originalPath".to_owned(), json!(original));
                 fields.insert("overview".to_owned(), json!(tidy::overview(&peaks, 800)));
-                if let Some(speakers) = &speakers {
-                    fields.insert("speakers".to_owned(), speakers.clone());
-                }
+                fields.put_value("speakers", speakers.as_ref().cloned());
                 if !exact.is_empty() {
                     let mut spans = fields.items("exact").to_vec();
                     if spans.is_empty() {

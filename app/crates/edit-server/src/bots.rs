@@ -42,7 +42,7 @@
 //! or the review link's full-quality file. Each says whether the edit's agent is still at work (`agent_working`) and
 //! the edit's revision (`rev`).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::{Reply, Target};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -1197,9 +1197,7 @@ fn watch_questions(app: &Arc<App>) {
             .unwrap_or_default();
             for (id, name, questions) in found {
                 for mut event in asked.new_ones(&id, &name, &questions, now_ms()) {
-                    if let Some(event) = event.as_object_mut() {
-                        event.insert("at".to_owned(), json!(now_ms()));
-                    }
+                    event.put_if_object("at", json!(now_ms()));
                     send_on(&app, event);
                 }
             }

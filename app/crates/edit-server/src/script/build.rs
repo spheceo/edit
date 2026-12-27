@@ -17,7 +17,7 @@
 //!   carries on from there; it goes once the build ends well.
 //! - The case's names keep narration to one spelling of each person (`names::one_spelling`).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -705,9 +705,7 @@ fn plan_value(state: &State) -> Value {
     let items: Vec<&Value> = state.items.iter().map(|(_, item)| item).collect();
     let mut plan = json!({ "items": items });
     let fields = store::object(&mut plan);
-    if let Some(opening) = &state.opening {
-        fields.insert("opening".to_owned(), json!(opening));
-    }
+    fields.put_some("opening", state.opening.as_ref());
     if state.undated_finishes >= 2 {
         fields.insert("undated".to_owned(), json!(true));
     }

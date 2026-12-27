@@ -9,7 +9,7 @@
 //! The other edits' names are read in the background, kept a quarter of an hour by channel; until then none is known
 //! and nothing waits.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -274,9 +274,7 @@ impl Shown<'_> {
     fn issue(&self, kind: &str, more: Value) -> Value {
         let mut issue = json!({ "kind": kind, "clip": self.clip.id, "start": self.clip.start });
         if let Some(fields) = issue.as_object_mut() {
-            if let Some(effect) = self.effect {
-                fields.insert("effect".to_owned(), json!(effect));
-            }
+            fields.put_some("effect", self.effect);
             if let Value::Object(more) = more {
                 fields.extend(more);
             }

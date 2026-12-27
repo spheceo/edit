@@ -8,7 +8,7 @@
 //! timeline moves on; given clips and `seconds`, it lengthens those anyway. Only transcripts already made are read:
 //! nothing is transcribed here.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -783,15 +783,13 @@ pub async fn extend_clip(call: ToolCall) -> Answer {
         "timeline_longer_by_seconds": format!("{added:.2}"),
     });
     if !spans.is_empty() {
-        if let Some(fields) = out.as_object_mut() {
-            fields.insert(
-                "then".into(),
-                json!(format!(
-                    "add_subtitles over each span ({}), then mute_house_words over the whole timeline",
-                    spans.join(", ")
-                )),
-            );
-        }
+        out.put_if_object(
+            "then",
+            json!(format!(
+                "add_subtitles over each span ({}), then mute_house_words over the whole timeline",
+                spans.join(", ")
+            )),
+        );
     }
     Ok(text(crate::mcp::stable_stringify(&out)))
 }

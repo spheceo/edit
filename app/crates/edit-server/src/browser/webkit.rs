@@ -22,7 +22,7 @@
 //! The helper: beside Edit's executable (`edit-webkit`, `../Resources/edit-webkit`), or a dev run's
 //! `app/target/webkit/edit-webkit`, built by `scripts/build-webkit.sh` when its sources are newer.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -250,9 +250,7 @@ impl WebKitPage {
         self.pending.lock().insert(id, answer);
         let op = command.text("op").to_owned();
         let mut message = command;
-        if let Some(object) = message.as_object_mut() {
-            object.insert("id".into(), json!(id));
-        }
+        message.put_if_object("id", json!(id));
         let line = format!("{message}\n");
         let wrote = match self.stdin.lock().as_mut() {
             Some(stdin) => stdin

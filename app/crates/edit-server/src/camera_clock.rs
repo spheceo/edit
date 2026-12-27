@@ -13,6 +13,7 @@
 //! only around its answer. One ask reads 600 frames at most, over every file. Reads run off the async workers; tests
 //! stand in for the engine's reads (`stand_in`).
 
+use crate::fields::OptionalFields as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -1407,9 +1408,7 @@ pub async fn find(media: &[Media], times: &[String]) -> Result<Value, String> {
                 None => minute.to_owned(),
             });
         }
-        if let Some(note) = note {
-            result.insert("note".to_owned(), json!(note));
-        }
+        result.put_some("note", note);
         results.push(Value::Object(result));
     }
     let mut answer = Map::new();

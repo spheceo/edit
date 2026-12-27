@@ -23,7 +23,7 @@
 //! One Edit per computer holds the tunnel of a relay: a lock in `~/.edit-tunnels` names the holder, and the default
 //! home's Edit (prod) comes before `~/.edit-dev`'s, which comes before any other (a trial's, a test's).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -480,12 +480,8 @@ async fn ask(app: &Arc<App>) -> Result<(String, String), String> {
         "guards": true,
     });
     if let Some(object) = body.as_object_mut() {
-        if let Some(kind) = kind {
-            object.insert("kind".to_owned(), json!(kind));
-        }
-        if let Some(model) = model {
-            object.insert("model".to_owned(), json!(model));
-        }
+        object.put_some("kind", kind);
+        object.put_some("model", model);
     }
     let answer = app
         .relay

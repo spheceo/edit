@@ -9,7 +9,7 @@
 //!
 //! The footage watcher is reported while it holds this project’s watch lock.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -357,12 +357,7 @@ pub(super) fn report_background(app: &App, project: &str, report: &mut Value) {
     } else {
         "Go on with other work. When you need it done, use wait once."
     };
-    if let Some(fields) = report.as_object_mut() {
-        fields.insert(
-            "background".into(),
-            Value::String(format!("{line}. {next}")),
-        );
-    }
+    report.put_if_object("background", Value::String(format!("{line}. {next}")));
 }
 
 pub async fn wait(call: ToolCall) -> Answer {

@@ -8,7 +8,7 @@
 //! until it lands: now, then a minute or more apart, and after a restart by its resumer. A failed save is never
 //! forgotten, so the page never shows the run "running" for good.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -207,13 +207,9 @@ impl Runs {
             ("endedAt".into(), json!(now())),
         ]);
         for key in ["holder", "by", "startedAt", "what"] {
-            if let Some(value) = job.args.get(key) {
-                note.insert(key.into(), value.clone());
-            }
+            note.put_value(key, job.args.get(key).cloned());
         }
-        if let Some(error) = &ending.error {
-            note.insert("error".into(), json!(error));
-        }
+        note.put_some("error", ending.error.as_ref());
         note
     }
 

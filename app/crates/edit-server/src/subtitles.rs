@@ -20,7 +20,7 @@
 //! A word that spilled into the line of whoever spoke next is put back first (turns.rs), and each person has one colour
 //! across the whole video (people.rs).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -2467,9 +2467,7 @@ async fn listen(
                 "clip": clip.id,
             });
             if voice_over {
-                if let Some(fields) = listed.as_object_mut() {
-                    fields.insert("voice_over".into(), json!(true));
-                }
+                listed.put_if_object("voice_over", json!(true));
                 out.listed.push(listed);
                 continue;
             }

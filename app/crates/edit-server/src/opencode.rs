@@ -10,7 +10,7 @@
 //! and tokens. A stored chat's thread is OpenCode's session id, resumed with `--session`. Stopping interrupts the
 //! whole process group, as Claude Code's turns do.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -140,9 +140,7 @@ pub fn config(system: &str, mcp_url: &str, token: Option<&str>) -> Value {
         "codemode": false,
     });
     if let Some(token) = token {
-        if let Some(fields) = mcp.as_object_mut() {
-            fields.insert("headers".into(), json!({ "X-Edit-Token": token }));
-        }
+        mcp.put_if_object("headers", json!({ "X-Edit-Token": token }));
     }
     let permissions = json!([
         { "action": "execute", "resource": "*", "effect": "deny" },

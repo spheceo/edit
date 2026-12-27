@@ -6,6 +6,7 @@
 //! cloud, and without it the library is empty: a layer already on a design keeps its overlay (run.rs `sources_of`)
 //! and a drawing that can't fetch one says it's missing rather than failing.
 
+use crate::fields::ObjectField as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -91,9 +92,7 @@ pub async fn add(
     cloud::put_asset(app, new.id, &body, &crate::ideas::by(app)).await?;
     *app.thumbnails.team_assets.lock() = None;
     let mut asset = body;
-    if let Some(object) = asset.as_object_mut() {
-        object.insert("id".to_owned(), json!(new.id));
-    }
+    asset.put_if_object("id", json!(new.id));
     Ok(asset)
 }
 

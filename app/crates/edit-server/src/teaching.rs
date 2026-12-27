@@ -14,7 +14,7 @@
 //! - **The queue** (`<home>/teaching-queue.json`): a lesson remembered while what's taught can't be read yet is kept
 //!   here and saved once it reads, with its id as the version's source so it's never saved twice.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -1187,12 +1187,7 @@ pub async fn flush_queue(app: &Arc<App>) -> bool {
     let due = due.clone();
     write_queue(&home, &entries);
     let mut args = due.args.clone();
-    if let Some(fields) = args.as_object_mut() {
-        fields.insert(
-            "queued_source".into(),
-            json!(format!("teaching-queue:{}", due.id)),
-        );
-    }
+    args.put_if_object("queued_source", json!(format!("teaching-queue:{}", due.id)));
     let kept =
         crate::library_tools::remember_edit_lesson(app, &due.project, args, due.channel.as_deref())
             .await;

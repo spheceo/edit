@@ -16,7 +16,7 @@
 //! The tool (`watch_footage`) and `POST /api/projects/{id}/watch` `{force?, segments?}` answer the same report.
 //! One watch of a project at a time: a second waits for it, then answers from its cache.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::Reply;
 pub mod bridges;
 pub mod cast;
@@ -1657,9 +1657,7 @@ pub fn completed_key(
                         out.insert("text".to_owned(), json!(word.text));
                         out.insert("start".to_owned(), json!(word.start));
                         out.insert("end".to_owned(), json!(word.end));
-                        if let Some(speaker) = &word.speaker {
-                            out.insert("speaker".to_owned(), json!(speaker));
-                        }
+                        out.put_some("speaker", word.speaker.as_ref());
                         Value::Object(out)
                     })
                     .collect(),

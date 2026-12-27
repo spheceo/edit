@@ -20,7 +20,7 @@
 //!
 //! Not here yet: reading a pieced cloud proxy from its original (S5's `analysisInput`).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 pub(crate) mod joined;
 
 use std::collections::BTreeMap;
@@ -1317,9 +1317,7 @@ async fn start_job(
 ) -> Result<(String, String), AskError> {
     let mut body = json!({ "key": key, "again": again });
     if !keyterms.is_empty() {
-        if let Some(fields) = body.as_object_mut() {
-            fields.insert("keyterms".to_owned(), json!(keyterms));
-        }
+        body.put_if_object("keyterms", json!(keyterms));
     }
     let answer = relay_request(
         app,

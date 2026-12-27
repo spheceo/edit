@@ -33,7 +33,7 @@
 //! original here. The upload queue sends the original and working copy after
 //! the project has accepted its new footage.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 pub(crate) mod drive_copy;
 pub(crate) mod local_first;
 mod masters;
@@ -934,9 +934,7 @@ fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Va
     }
     if let Some(resumed) = resumed {
         for field in ["driveJob", "driveFile"] {
-            if let Some(value) = resumed.get(field) {
-                args.insert(field.into(), value.clone());
-            }
+            args.put_value(field, resumed.get(field).cloned());
         }
     }
     let key = app

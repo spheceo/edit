@@ -3,7 +3,7 @@
 //! other one carries `_meta["anthropic/alwaysLoad"]: false` so Claude Code defers its schema behind ToolSearch), the
 //! handler each tool name runs (`crate::mcp::tools`).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -256,9 +256,7 @@ fn with_meta(tool: &Value) -> Value {
         let meta = fields
             .entry("_meta")
             .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(meta) = meta.as_object_mut() {
-            meta.insert("anthropic/alwaysLoad".to_owned(), Value::Bool(false));
-        }
+        meta.put_if_object("anthropic/alwaysLoad", Value::Bool(false));
     }
     tool
 }

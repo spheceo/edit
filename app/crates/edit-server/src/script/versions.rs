@@ -3,7 +3,7 @@
 //! saying what changed. Restoring one saves it as the script again, itself a new version. Kept beside the script
 //! (`versions/index.json` and `versions/<id>.json`, compact JSON), so they sync with it.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -374,12 +374,8 @@ fn record(
                 "Restored an earlier version".to_owned()
             }),
         );
-        if let Some(base) = last_id {
-            version.insert("base".to_owned(), json!(base));
-        }
-        if let Some(restored) = restored {
-            version.insert("restored".to_owned(), json!(restored));
-        }
+        version.put_some("base", last_id);
+        version.put_some("restored", restored);
         versions.push(Value::Object(version));
     }
     trim(&root, &mut versions);

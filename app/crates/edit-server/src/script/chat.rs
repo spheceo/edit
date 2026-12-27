@@ -3,7 +3,7 @@
 //! with the script and goes back to Claude as context on the next request. A turn's live work (the tools Claude ran,
 //! how long it worked) is added by the job that writes it (Slice 7b).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
@@ -71,9 +71,7 @@ pub fn turn(
     turn.insert("role".to_owned(), json!(role));
     turn.insert("text".to_owned(), json!(text.trim()));
     turn.insert("at".to_owned(), json!(now_ms()));
-    if let Some(cost) = cost_usd {
-        turn.insert("costUsd".to_owned(), json!(cost));
-    }
+    turn.put_some("costUsd", cost_usd);
     if failed {
         turn.insert("failed".to_owned(), json!(true));
     }
@@ -122,17 +120,13 @@ pub fn ask_reset(dir: &Path, text: &str, cost_usd: Option<f64>) -> std::io::Resu
         .into_iter()
         .map(|mut turn| {
             if turn.string("reset") == Some("pending") {
-                if let Some(fields) = turn.as_object_mut() {
-                    fields.insert("reset".to_owned(), json!("declined"));
-                }
+                turn.put_if_object("reset", json!("declined"));
             }
             turn
         })
         .collect();
     let mut asking = turn("editor", text, cost_usd, false, &[]);
-    if let Some(fields) = asking.as_object_mut() {
-        fields.insert("reset".to_owned(), json!("pending"));
-    }
+    asking.put_if_object("reset", json!("pending"));
     turns.push(asking);
     write(dir, &turns)
 }
@@ -147,12 +141,10 @@ pub fn settle_reset(dir: &Path, accepted: bool) -> Result<(), String> {
     else {
         return Err("Claude hasn't asked to start over.".to_owned());
     };
-    if let Some(fields) = turn.as_object_mut() {
-        fields.insert(
-            "reset".to_owned(),
-            json!(if accepted { "accepted" } else { "declined" }),
-        );
-    }
+    turn.put_if_object(
+        "reset",
+        json!(if accepted { "accepted" } else { "declined" }),
+    );
     write(dir, &turns).map_err(|error| error.to_string())
 }
 

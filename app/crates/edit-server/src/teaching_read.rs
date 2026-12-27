@@ -19,7 +19,7 @@
 //! its file beside the project and the cloud's copy (chat_sync.rs mirrors every save); a project neither here nor in
 //! the cloud is said to be on the machine that edits it. Nothing here opens a project, takes its lock or starts work.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
 use crate::http::{Reply, Target};
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -153,9 +153,7 @@ pub fn entries_of(text: &str) -> Result<Vec<Value>, String> {
             entry.insert("text".to_owned(), json!(text_of_entry(one)));
             entry.insert("at".to_owned(), json!(one.number_or_zero("at")));
             for key in ["tool", "status", "detail", "result", "by"] {
-                if let Some(value) = one.get(key).filter(|value| value.is_string()) {
-                    entry.insert(key.to_owned(), value.clone());
-                }
+                entry.put_value(key, one.get(key).filter(|value| value.is_string()).cloned());
             }
             Value::Object(entry)
         })
@@ -909,16 +907,12 @@ pub fn draft_items(draft: &Draft, entries: &[Value]) -> Vec<Value> {
         .iter()
         .map(|one| {
             let mut value = serde_json::to_value(one).unwrap_or_else(|_| json!({}));
-            if let Some(fields) = value.as_object_mut() {
-                fields.insert("type".to_owned(), json!("lesson"));
-            }
+            value.put_if_object("type", json!("lesson"));
             (one.name.clone(), value, one.asked == Some(true))
         })
         .chain(draft.effects.iter().map(|one| {
             let mut value = serde_json::to_value(one).unwrap_or_else(|_| json!({}));
-            if let Some(fields) = value.as_object_mut() {
-                fields.insert("type".to_owned(), json!("effect"));
-            }
+            value.put_if_object("type", json!("effect"));
             (one.name.clone(), value, one.asked == Some(true))
         }))
         .collect();
@@ -956,9 +950,7 @@ pub fn draft_items(draft: &Draft, entries: &[Value]) -> Vec<Value> {
                 }
             }
         }
-        if let Some(fields) = value.as_object_mut() {
-            fields.insert("question".to_owned(), question);
-        }
+        value.put_if_object("question", question);
     }
     items.into_iter().map(|(_, value, _)| value).collect()
 }
@@ -1709,9 +1701,7 @@ async fn lessons_route(Target(app, channel): Target, RawQuery(query): RawQuery) 
             json!({ "saved_ms": given.saved_at, "items": draft_items(&given, &entries) })
         }
     };
-    if let Some(fields) = taught.as_object_mut() {
-        fields.insert("draft".to_owned(), draft);
-    }
+    taught.put_if_object("draft", draft);
     Ok(Json(taught).into_response())
 }
 
@@ -1841,16 +1831,14 @@ async fn add_lesson_route(Target(app, channel): Target, request: Request) -> Rep
         .to_owned();
     let mut args = json!({ "skill": name, "text": lesson, "reason": reason });
     if let Some(fields) = args.as_object_mut() {
-        if let Some(note) = given
-            .string("note")
-            .map(str::trim)
-            .filter(|note| !note.is_empty())
-        {
-            fields.insert("note".to_owned(), json!(note));
-        }
-        if let Some(scope) = given.get("for") {
-            fields.insert("for".to_owned(), scope.clone());
-        }
+        fields.put_some(
+            "note",
+            given
+                .string("note")
+                .map(str::trim)
+                .filter(|note| !note.is_empty()),
+        );
+        fields.put_value("for", given.get("for").cloned());
     }
     let said = crate::library_tools::remember_edit_lesson(&app, "", args, Some(&channel))
         .await

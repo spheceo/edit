@@ -1,6 +1,7 @@
 //! Estimate whether the timeline can start before every cloud preview lands.
 //! A file may play several times, or as picture and sound on different tracks.
 //! Count each missing source interval only at its first use.
+use crate::fields::ObjectField as _;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -580,9 +581,7 @@ pub(super) async fn readiness(app: &Arc<App>, id: &str, waiting: bool) -> ApiRes
         };
         let mut value = json!({"kind":kind,"state":state,"left_s":time(bytes)});
         if (!keeping && bytes > 0.) || streams {
-            if let Some(row) = value.as_object_mut() {
-                row.insert("streams".to_owned(), json!(true));
-            }
+            value.put_if_object("streams", json!(true));
         }
         value
     };

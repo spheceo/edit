@@ -10,7 +10,7 @@
 //! tool use + result, token usage → summed tokens, and `turn/completed` → a result. A stored chat's thread is Codex's
 //! thread id, resumed with `thread/resume`. Stopping interrupts the turn (`turn/interrupt`) and kills the process group.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
 pub(crate) mod confine;
 pub(crate) mod media;
 
@@ -320,9 +320,7 @@ impl Session {
         self.notify("initialized", json!({})).await?;
         let mut edit = json!({ "url": self.options.mcp_url });
         if self.options.token.is_some() {
-            if let Some(fields) = edit.as_object_mut() {
-                fields.insert("bearer_token_env_var".into(), json!("EDIT_CODEX_TOKEN"));
-            }
+            edit.put_if_object("bearer_token_env_var", json!("EDIT_CODEX_TOKEN"));
         }
         let config = if self.media.is_none() {
             // Only Edit's own server runs in Edit's sessions: switch off every
@@ -449,9 +447,7 @@ impl Session {
             "baseInstructions": instructions,
         });
         let method = if let Some(fields) = params.as_object_mut() {
-            if let Some(sandbox) = sandbox {
-                fields.insert("sandbox".into(), json!(sandbox));
-            }
+            fields.put_some("sandbox", sandbox);
             if let Some(resume) = &self.options.resume {
                 fields.insert("threadId".into(), json!(resume));
                 fields.insert("excludeTurns".into(), json!(true));
@@ -1184,9 +1180,7 @@ fn tool_spec(item: &Value) -> Option<(String, Value)> {
             let command = item.text("command");
             let mut args = json!({ "command": command });
             if let Some(cwd) = item.string("cwd") {
-                if let Some(fields) = args.as_object_mut() {
-                    fields.insert("cwd".into(), json!(cwd));
-                }
+                args.put_if_object("cwd", json!(cwd));
             }
             Some(("Bash".to_owned(), args))
         }

@@ -17,7 +17,7 @@
 //! The teaching draft holds lessons for any of the channel's lanes, and effects: an edit lesson is kept as `remember`
 //! keeps one, another lane's (script, ideas, thumbnails) as that lane's own agent does (lanes.rs).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use crate::tool_work as blocking;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2614,12 +2614,8 @@ pub async fn teach_drafted(call: Call) -> Answer {
         }
         let mut given = json!({ "skill": one.name, "text": one.text, "reason": reason });
         if let Some(fields) = given.as_object_mut() {
-            if let Some(note) = &one.note {
-                fields.insert("note".into(), json!(note));
-            }
-            if let Some(scope) = &one.for_ {
-                fields.insert("for".into(), json!(scope));
-            }
+            fields.put_some("note", one.note.as_ref());
+            fields.put_some("for", one.for_.as_ref());
         }
         let saved = match one.lane.as_str() {
             "edit" => remember_edit_lesson(app, &project, given, None).await,
@@ -2663,12 +2659,8 @@ pub async fn teach_drafted(call: Call) -> Answer {
             "reason": one.said,
         });
         if let Some(fields) = given.as_object_mut() {
-            if let Some(as_name) = &one.as_ {
-                fields.insert("as".into(), json!(as_name));
-            }
-            if let Some(scope) = &one.for_ {
-                fields.insert("for".into(), json!(scope));
-            }
+            fields.put_some("as", one.as_.as_ref());
+            fields.put_some("for", one.for_.as_ref());
         }
         let saved = save_to_library(Call {
             app: Arc::clone(app),

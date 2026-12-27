@@ -25,7 +25,7 @@
 //! The same job brings back what a live project's cloud lost, when someone
 //! gives a link for it or presses Retry: those sources only.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -595,9 +595,7 @@ async fn bring_back_now(
 }
 
 fn set(value: &mut Value, key: &str, to: Value) {
-    if let Some(map) = value.as_object_mut() {
-        map.insert(key.to_owned(), to);
-    }
+    value.put_if_object(key, to);
 }
 
 fn file_at(job: &mut Value, at: usize, key: &str, to: Value) {

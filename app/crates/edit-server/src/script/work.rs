@@ -11,7 +11,7 @@
 //!
 //! Rough transcripts are split into speaking turns. Scribe turns are checked for words assigned to a neighbour.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -382,9 +382,7 @@ pub(super) async fn complete_now(
                 fields.insert("words".to_owned(), json!(words));
                 if before == 0 {
                     for key in ["speakers", "suspects", "notes"] {
-                        if let Some(value) = checked.get(key) {
-                            fields.insert(key.into(), value.clone());
-                        }
+                        fields.put_value(key, checked.get(key).cloned());
                     }
                     fields.remove("rough");
                     fields.remove("exact");

@@ -19,6 +19,7 @@
 //!   only its closest point at the cap) and says so (`zoom_capped`); the audit's `zoom_past_source` names footage
 //!   resting or punched in past it, a soft source's issue saying what it really is (`effective`).
 
+use crate::fields::ObjectField as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -789,16 +790,11 @@ pub fn zoom_past_source_issues(project: &Project) -> Vec<Value> {
             });
             let fix = match soft_share(media) {
                 Some(share) => {
-                    if let Some(fields) = issue.as_object_mut() {
-                        fields.insert(
-                            "effective".to_owned(),
-                            json!({
+                    issue.put_if_object("effective", json!({
                                 "height": effective_height(media, share),
                                 "share": round(share, 2),
                                 "declared": format!("{}×{}", media.width, media.height),
-                            }),
-                        );
-                    }
+                            }));
                     format!(
                         "a soft source: the {}×{} file's picture is really about {}p (an upscaled re-upload), so it goes soft past {holds}× the filled frame (clip scale {}): rest it at fill and keep any punch-in at or under that; clean_footage a watermark or subtitles rather than cropping past them",
                         media.width,
@@ -812,9 +808,7 @@ pub fn zoom_past_source_issues(project: &Project) -> Vec<Value> {
                     media.width, media.height, over.most
                 ),
             };
-            if let Some(fields) = issue.as_object_mut() {
-                fields.insert("fix".to_owned(), json!(fix));
-            }
+            issue.put_if_object("fix", json!(fix));
             issue
         })
         .collect()

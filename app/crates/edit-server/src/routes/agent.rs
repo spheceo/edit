@@ -16,6 +16,7 @@
 //! A message sent again with the same `send_id` (its answer lost on the way) gets the first one's answer, not a
 //! second message.
 
+use crate::fields::OptionalFields as _;
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -141,9 +142,7 @@ async fn pick_model(State(app): State<Arc<App>>, request: Request) -> Reply {
                 Value::Object(map) => map,
                 _ => Map::new(),
             };
-            if let Some(model) = model {
-                merged.insert("model".to_owned(), model);
-            }
+            merged.put_value("model", model);
             merged.extend(given);
             ModelChoice::read(&Value::Object(merged))
         }

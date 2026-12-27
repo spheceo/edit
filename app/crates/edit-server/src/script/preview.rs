@@ -11,7 +11,7 @@
 //! (`sources::same_source`) and said as `duplicatesDropped`. `summary` is what the import dialog shows: files, footage
 //! ranges, cut-ins and seconds.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -1633,9 +1633,7 @@ pub fn join_cases<'a>(
             .find(|one| !one.is_empty());
             let mut entry = Map::new();
             entry.insert("doc".to_owned(), json!(doc));
-            if let Some(title) = &title {
-                entry.insert("title".to_owned(), json!(title));
-            }
+            entry.put_some("title", title.as_ref());
             if !inner.blocks.iter().any(is_footage) {
                 entry.insert(
                     "why".to_owned(),
@@ -2622,15 +2620,11 @@ pub fn summary(parsed: &Parsed) -> Value {
     if !parsed.skipped.is_empty() {
         fields.insert("skipped".to_owned(), json!(parsed.skipped));
     }
-    if let Some(style) = parsed.style {
-        fields.insert("style".to_owned(), json!(style));
-    }
+    fields.put_some("style", parsed.style);
     if !finished.is_empty() {
         fields.insert("finished".to_owned(), json!(finished));
     }
-    if let Some(card) = &parsed.card_script {
-        fields.insert("cardScript".to_owned(), card.clone());
-    }
+    fields.put_value("cardScript", parsed.card_script.as_ref().cloned());
     if !parsed.dropped.is_empty() {
         fields.insert("duplicatesDropped".to_owned(), json!(parsed.dropped));
     }

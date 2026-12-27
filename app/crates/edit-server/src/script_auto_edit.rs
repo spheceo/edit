@@ -4,7 +4,7 @@
 //! (`<home>/script-auto-edits.json`), so a restart carries the queue on; with `start`, its first message goes once the
 //! edit's own import is in (agent/first_prompt.rs); with `hold`, its narration is held for approval first.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::Target;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -66,9 +66,7 @@ pub fn queue(app: &Arc<App>, id: &str, given: &Value) {
         entry.insert("hold".to_owned(), json!(true));
     }
     for key in ["prompt", "card"] {
-        if let Some(text) = given.string(key) {
-            entry.insert(key.to_owned(), json!(text));
-        }
+        entry.put_some(key, given.string(key));
     }
     entry.insert("at".to_owned(), json!(now_ms()));
     let mut waiting = read(home);

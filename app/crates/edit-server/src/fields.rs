@@ -69,10 +69,57 @@ impl Fields for Map<String, Value> {
     }
 }
 
+/// Omit a missing property, preserving an explicit null, false or zero.
+/// A value already encoded by the caller can be moved without serializing it again.
+pub(crate) trait OptionalFields {
+    fn put_value(&mut self, key: &str, value: Option<Value>);
+    fn put_some(&mut self, key: &str, value: Option<impl serde::Serialize>) {
+        self.put_value(key, value.map(|v| serde_json::json!(v)));
+    }
+}
+impl OptionalFields for Map<String, Value> {
+    fn put_value(&mut self, key: &str, value: Option<Value>) {
+        if let Some(v) = value {
+            self.insert(key.to_owned(), v);
+        }
+    }
+}
+
+/// Some tool responses can be either a record or a scalar. Only annotate records.
+pub(crate) trait ObjectField {
+    fn put_if_object(&mut self, key: &str, value: Value);
+}
+impl ObjectField for Value {
+    fn put_if_object(&mut self, key: &str, value: Value) {
+        if let Some(object) = self.as_object_mut() {
+            object.insert(key.to_owned(), value);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn omitted_fields_leave_existing_values_alone() {
+        let mut map = Map::new();
+        map.put_some("ok", Some(false));
+        map.put_some("count", Some(0));
+        map.put_value("ok", None);
+        map.put_some("missing", None::<String>);
+        map.put_value("empty", Some(Value::Null));
+        let mut object = Value::Object(map);
+        object.put_if_object("id", json!("kept"));
+        assert_eq!(
+            object,
+            json!({"ok":false,"count":0,"empty":null,"id":"kept"})
+        );
+        let mut scalar = json!("hello");
+        scalar.put_if_object("id", json!("ignored"));
+        assert_eq!(scalar, "hello");
+    }
 
     #[test]
     fn object_and_value_have_the_same_strict_fields() {

@@ -22,7 +22,7 @@
 //! Every plan is also held to what Edit sets by itself: zooms inside what their source holds, the vignettes it laid
 //! fading in and out, typing sounds exactly as long as their lines type.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 #[path = "looks.rs"]
 mod looks;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -676,9 +676,7 @@ fn operation_on(
                 let (start, duration) = (clip.start, clip.duration);
                 let mut value = clip_json(&clip);
                 merge_clip(&mut value, &patch);
-                if let Some(fields) = value.as_object_mut() {
-                    fields.insert("id".to_owned(), json!(clip.id));
-                }
+                value.put_if_object("id", json!(clip.id));
                 let mut next = clip_from(value, "clip: ")?;
                 keep_left_edge(&clip, &mut next, &patch);
                 if let Some(compounded) = crate::slowed::compounded_slowdown(project, &next, Some(&clip)) {
@@ -1187,38 +1185,26 @@ async fn apply(
         "smoothing_started": smoothing,
     });
     if !applied.zoom_capped.is_empty() {
-        if let Some(fields) = report.as_object_mut() {
-            fields.insert(
-                "zoom_capped".to_owned(),
-                json!(applied
-                    .zoom_capped
-                    .iter()
-                    .map(crate::sharpness::ZoomCap::said)
-                    .collect::<Vec<_>>()),
-            );
-        }
+        report.put_if_object(
+            "zoom_capped",
+            json!(applied
+                .zoom_capped
+                .iter()
+                .map(crate::sharpness::ZoomCap::said)
+                .collect::<Vec<_>>()),
+        );
     }
     if !applied.bound.is_empty() {
-        if let Some(fields) = report.as_object_mut() {
-            fields.insert(
-                "moving_with_picture".to_owned(),
-                json!(format!(
+        report.put_if_object("moving_with_picture", json!(format!(
                     "{} blur part of a picture that moves, so each now moves with it (parent) and stops at its edges",
                     applied.bound.join(", ")
-                )),
-            );
-        }
+                )));
     }
     if !applied.separated.is_empty() {
-        if let Some(fields) = report.as_object_mut() {
-            fields.insert(
-                "moved_to_own_track".to_owned(),
-                json!(format!(
+        report.put_if_object("moved_to_own_track", json!(format!(
                     "{} overlapped another clip on its track, so each went onto a track of its own just above",
                     applied.separated.join(", ")
-                )),
-            );
-        }
+                )));
     }
     with_review(&call.app, &saved, frames, report).await
 }

@@ -8,7 +8,7 @@
 //! in that file, read only to undo: read whole, 303 MB of these files (61
 //! projects, Dec 25) held 2.7 GB for as long as the server ran.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -532,9 +532,7 @@ fn clips_changed(before: &Value, forward: &Value) -> (Vec<String>, Vec<(i64, i64
         .collect();
     let unmoved = |clip: &Value| {
         let mut clip = clip.clone();
-        if let Some(object) = clip.as_object_mut() {
-            object.insert("start".to_owned(), Value::from(0));
-        }
+        clip.put_if_object("start", Value::from(0));
         clip
     };
     let (mut clips, mut spans) = (Vec::new(), Vec::new());

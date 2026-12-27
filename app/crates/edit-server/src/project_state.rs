@@ -22,7 +22,7 @@
 //! an id that's the same every time it's asked (its file's short id), so `edit answer <p> <id> <value>` finds it.
 //! `/api/host/agents` is the agent's (routes/agent.rs).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::{Reply, Target};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1568,12 +1568,10 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
                     .iter()
                     .find(|one| one.get("cutIn") == clip.get("id"))
                 {
-                    if let Some(fields) = item.as_object_mut() {
-                        fields.insert(
-                            "proposal".to_owned(),
-                            json!({ "id": proposal.get("id"), "after": proposal.get("after") }),
-                        );
-                    }
+                    item.put_if_object(
+                        "proposal",
+                        json!({ "id": proposal.get("id"), "after": proposal.get("after") }),
+                    );
                 }
                 if let Some(fields) = item.as_object_mut() {
                     fields.insert("notes".to_owned(), json!(notes_of(clip)));

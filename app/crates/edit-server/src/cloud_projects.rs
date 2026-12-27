@@ -26,7 +26,7 @@
 //! An agent turn or a script's import running here keeps the lock (`working_here`); a turn stops when someone else
 //! takes over (agent.rs). Preparing, queued and running effects keep a held lock through placement.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::uri::decode_segment as percent_decode;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -916,12 +916,11 @@ pub fn summary(project: &Project) -> Value {
                 map.insert("shown".to_owned(), Value::Bool(true));
             }
         }
-        if let Some(channel) = project.channel.as_ref().filter(|one| !one.is_empty()) {
-            map.insert("channel".to_owned(), json!(channel));
-        }
-        if let Some(note) = project.note.as_ref().filter(|one| !one.is_empty()) {
-            map.insert("note".to_owned(), json!(note));
-        }
+        map.put_some(
+            "channel",
+            project.channel.as_ref().filter(|one| !one.is_empty()),
+        );
+        map.put_some("note", project.note.as_ref().filter(|one| !one.is_empty()));
     }
     out
 }

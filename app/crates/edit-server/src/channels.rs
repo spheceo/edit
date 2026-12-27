@@ -14,7 +14,7 @@
 //! accessors: the page reads every field, and a field mamagi adds reaches
 //! it without a change here.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -178,9 +178,7 @@ impl Channels {
                     return None;
                 }
                 let mut shown = group.clone();
-                if let Some(fields) = shown.as_object_mut() {
-                    fields.insert("channels".to_owned(), Value::Array(channels));
-                }
+                shown.put_if_object("channels", Value::Array(channels));
                 Some(shown)
             })
             .collect()

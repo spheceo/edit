@@ -7,7 +7,7 @@
 //! `finish_edit` puts one-sided speech in both ears (ears.rs) and does the house words (house_pass.rs) and
 //! the gunfire (gunfire_pass.rs) first.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
 use std::collections::{BTreeMap, HashSet};
 
 use edit_core::{Clip, ClipContent, MediaKind, Project, ScriptBlock};
@@ -481,9 +481,7 @@ fn context_for(
                             }),
                         );
                         row.insert("cut_in".to_owned(), json!(number));
-                        if let Some(on) = &comment.on {
-                            row.insert("on".to_owned(), json!(on));
-                        }
+                        row.put_some("on", comment.on.as_ref());
                         row.insert("text".to_owned(), json!(comment.text));
                         comments.push(Value::Object(row));
                     }
@@ -524,9 +522,7 @@ fn context_for(
                             )),
                         );
                         row.insert("footage_block".to_owned(), json!(index));
-                        if let Some(on) = &comment.on {
-                            row.insert("on".to_owned(), json!(on));
-                        }
+                        row.put_some("on", comment.on.as_ref());
                         row.insert("text".to_owned(), json!(comment.text));
                         comments.push(Value::Object(row));
                     }
@@ -817,9 +813,7 @@ pub async fn with_review(
         match sheet {
             Ok(picture) => content.extend(picture),
             Err(error) => {
-                if let Some(fields) = report.as_object_mut() {
-                    fields.insert("review_error".to_owned(), json!(error));
-                }
+                report.put_if_object("review_error", json!(error));
             }
         }
     }

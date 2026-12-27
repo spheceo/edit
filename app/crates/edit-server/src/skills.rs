@@ -9,7 +9,7 @@
 //! group's (`for_place`, `nearness`): an edit made without a channel knows the global skill alone. A version read is
 //! held for an hour (`current`): a saved version never changes, so the cloud is asked only for what isn't held.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -552,15 +552,9 @@ pub async fn save_skill(
         .unwrap_or_else(|| library::skill_key(name));
     let mut args = json!({ "key": key, "name": name, "text": text, "reason": reason });
     if let Some(fields) = args.as_object_mut() {
-        if let Some(note) = note {
-            fields.insert("note".into(), json!(note));
-        }
-        if let Some(latest) = keeping.latest {
-            fields.insert("latest".into(), json!(latest));
-        }
-        if let Some(source) = &keeping.source {
-            fields.insert("source".into(), json!(source));
-        }
+        fields.put_some("note", note);
+        fields.put_some("latest", keeping.latest);
+        fields.put_some("source", keeping.source.as_ref());
     }
     library::note_project(&mut args);
     let saved = app.cloud.mutation("edit:saveLibraryVersion", &args).await?;
@@ -597,20 +591,14 @@ pub async fn copy_item(app: &App, from: &Item, to_key: &str, reason: &str) -> Re
         "from": { "key": from.key, "n": kept.n },
     });
     if let Some(fields) = args.as_object_mut() {
-        if let Some(files) = &kept.files {
-            fields.insert("files".into(), json!(files));
-        }
-        if let Some(text) = &kept.text {
-            fields.insert("text".into(), json!(text));
-        }
+        fields.put_some("files", kept.files.as_ref());
+        fields.put_some("text", kept.text.as_ref());
         for (field, value) in [
             ("note", &from.note),
             ("brief", &from.brief),
             ("category", &from.category),
         ] {
-            if let Some(value) = value {
-                fields.insert(field.into(), json!(value));
-            }
+            fields.put_some(field, value.as_ref());
         }
     }
     library::note_project(&mut args);

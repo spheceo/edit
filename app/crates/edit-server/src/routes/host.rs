@@ -8,7 +8,7 @@
 //!   GET  /api/host/jobs          {jobs: [job + short]}
 //!   POST /api/host/jobs/cancel   {key} → {cancelled, ended, kept?}: the work stopped, not only its row crossed off
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
 use crate::http::Reply;
 use std::sync::Arc;
 
@@ -350,9 +350,7 @@ async fn jobs(State(app): State<Arc<App>>) -> Reply {
                 let short = short_id(&job.project);
                 let mut row = serde_json::to_value(&job).unwrap_or_else(|_| json!({}));
                 if let Some(row) = row.as_object_mut() {
-                    if let Some(progress) = progress {
-                        row.insert("progress".to_owned(), json!(progress));
-                    }
+                    row.put_some("progress", progress);
                     row.insert("short".to_owned(), Value::String(short));
                 }
                 row
@@ -457,9 +455,7 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> Reply {
             crate::diag::info!("jobs", "{key} cancelled from the edit command");
             let mut answer =
                 serde_json::to_value(&done).unwrap_or_else(|_| json!({ "cancelled": key }));
-            if let Some(fields) = answer.as_object_mut() {
-                fields.insert("ended".to_owned(), json!(false));
-            }
+            answer.put_if_object("ended", json!(false));
             return Ok(Json(answer).into_response());
         }
         return Err(bad(format!("no job {key} (edit jobs lists them)")));
@@ -506,9 +502,7 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> Reply {
         let mut answer = done
             .and_then(|done| serde_json::to_value(done).ok())
             .unwrap_or_else(|| json!({ "cancelled": job.key }));
-        if let Some(fields) = answer.as_object_mut() {
-            fields.insert("ended".to_owned(), json!(false));
-        }
+        answer.put_if_object("ended", json!(false));
         Ok(Json(answer).into_response())
     })
     .await?
@@ -517,15 +511,13 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> Reply {
 fn dropped_answer(key: &str, dropped: usize) -> Value {
     let mut answer = json!({ "cancelled": key, "ended": false });
     if dropped > 0 {
-        if let Some(fields) = answer.as_object_mut() {
-            fields.insert(
-                "kept".to_owned(),
-                json!(format!(
-                    "{dropped} queued message{} dropped with it",
-                    if dropped == 1 { "" } else { "s" }
-                )),
-            );
-        }
+        answer.put_if_object(
+            "kept",
+            json!(format!(
+                "{dropped} queued message{} dropped with it",
+                if dropped == 1 { "" } else { "s" }
+            )),
+        );
     }
     answer
 }

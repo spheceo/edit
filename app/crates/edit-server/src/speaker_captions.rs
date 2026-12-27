@@ -16,7 +16,7 @@
 //!
 //! Subtitles burned into the footage (burned_subtitles.rs) are one more thing a caption keeps off, as it keeps off faces.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::Reply;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -1244,9 +1244,7 @@ pub async fn caption_speakers(
         "speakers": speakers,
     });
     if removed > 0 {
-        if let Some(fields) = out.as_object_mut() {
-            fields.insert("subtitles_removed".into(), json!(removed));
-        }
+        out.put_if_object("subtitles_removed", json!(removed));
     }
     Ok(out)
 }

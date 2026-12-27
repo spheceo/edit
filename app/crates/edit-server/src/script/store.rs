@@ -8,7 +8,7 @@
 //! test.json changed (inode, size, mtime in ns), and keeps the rows in `scripts-index.json` (`{v: 1, entries}`, the
 //! Bun server's own) so a start skips parsing unchanged multi-MB scripts.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -415,9 +415,7 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     let cut_ins = all.iter().filter(|clip| is_cut_in(clip)).count();
     let mut row = Map::new();
     let mut copy = |name: &str| {
-        if let Some(value) = script.get(name) {
-            row.insert(name.to_owned(), value.clone());
-        }
+        row.put_value(name, script.get(name).cloned());
     };
     for name in [
         "id",
@@ -461,12 +459,8 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     if truthy(script.get("firstBuild")) {
         row.insert("firstBuild".to_owned(), json!(true));
     }
-    if let Some(built) = script.get("builtAt") {
-        row.insert("builtAt".to_owned(), built.clone());
-    }
-    if let Some(readiness) = super::ready::of(script) {
-        row.insert("readiness".to_owned(), readiness);
-    }
+    row.put_value("builtAt", script.get("builtAt").cloned());
+    row.put_value("readiness", super::ready::of(script));
     if script.text("status") == "error" && script.text("stuckOn") == crate::config::current_build()
     {
         row.insert("retryHelps".to_owned(), json!(false));
@@ -482,9 +476,10 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
         );
     }
     let export = script.get("docExport").filter(|one| truthy(Some(one)));
-    if let Some(at) = export.and_then(|one| one.get("exportedAt")) {
-        row.insert("docExportedAt".to_owned(), at.clone());
-    }
+    row.put_value(
+        "docExportedAt",
+        export.and_then(|one| one.get("exportedAt")).cloned(),
+    );
     let behind = export.is_some_and(|one| {
         one.number("revision").unwrap_or(f64::NAN) < script.number("revision").unwrap_or(f64::NAN)
     });

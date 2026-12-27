@@ -17,7 +17,7 @@
 //! Turn scopes carry the source project through an async tool call. The
 //! lessons and add-ons read for a turn are held in skills.rs.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -215,9 +215,7 @@ async fn mutation(app: &App, path: &str, args: Value) -> Result<Value, String> {
 pub async fn list(app: &App, kind: &str, archived: bool) -> Result<Vec<Item>, String> {
     let mut args = json!({ "kind": kind, "owned": true });
     if archived {
-        if let Some(object) = args.as_object_mut() {
-            object.insert("archived".into(), Value::Bool(true));
-        }
+        args.put_if_object("archived", Value::Bool(true));
     }
     query(app, "edit:listLibrary", args).await
 }
@@ -419,9 +417,7 @@ pub async fn save_if(
     let mut args = json!({ "key": key, "name": name, "files": files });
     if let Some(object) = args.as_object_mut() {
         let mut put = |field: &str, value: Option<Value>| {
-            if let Some(value) = value {
-                object.insert(field.to_owned(), value);
-            }
+            object.put_value(field, value);
         };
         put("reason", saving.reason.map(Value::String));
         put(

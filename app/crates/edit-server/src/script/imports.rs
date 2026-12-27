@@ -41,7 +41,7 @@
 //! `DOWNLOADS` of them are here at a time; it's fetched again from its link when something needs it (storage.rs). With
 //! no room even for that, the import waits, saying how much it needs, and carries on by itself once there is.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,12 +234,8 @@ pub fn progress(app: &App) -> Vec<Value> {
             "detail": format!("{}: Edit tries again by itself{when}.", job.why.clone().unwrap_or_else(|| "Waiting for the connection".to_owned()).trim_end_matches('.')),
         });
         let fields = store::object(&mut one);
-        if let Some(moved) = job.args.get("moved_ms") {
-            fields.insert("movedAt".to_owned(), moved.clone());
-        }
-        if let Some(at) = job.retry_at {
-            fields.insert("retryAt".to_owned(), json!(at));
-        }
+        fields.put_value("movedAt", job.args.get("moved_ms").cloned());
+        fields.put_some("retryAt", job.retry_at);
         out.push(one);
     }
     out
@@ -498,12 +494,8 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     let given = &who.granted;
     {
         let fields = store::object(&mut script);
-        if let Some(note) = first_build(body).map_err(bad)? {
-            fields.insert("firstBuild".to_owned(), note);
-        }
-        if let Some(trello) = &made.trello {
-            fields.insert("trello".to_owned(), json!(trello));
-        }
+        fields.put_value("firstBuild", first_build(body).map_err(bad)?);
+        fields.put_some("trello", made.trello.as_ref());
     }
     let compilation = script.boolean("compilation");
     if let Some(channel) = &made.channel {
@@ -2678,9 +2670,7 @@ async fn pipeline(
                     },
                 );
                 for key in ["speakers", "suspects", "notes"] {
-                    if let Some(value) = checked.get(key) {
-                        fields.insert(key.into(), value.clone());
-                    }
+                    fields.put_value(key, checked.get(key).cloned());
                 }
                 fields.insert(
                     "clips".to_owned(),

@@ -6,7 +6,7 @@
 //! the lock call or can't be reached, scripts sync as they did: pushed, the overtaken one kept in its versions.
 //! The tokens held are kept in `<home>/script/cloud/locks.json` (`{id: token}`), so a restart takes them back.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -277,9 +277,7 @@ impl Locks {
             "writable".to_owned(),
             json!(holder.is_none() && paused.is_none()),
         );
-        if let Some(message) = paused {
-            out.insert("message".to_owned(), json!(message));
-        }
+        out.put_some("message", paused);
         if let Some(unrenewed) = unrenewed {
             out.insert(
                 "unrenewed_s".to_owned(),

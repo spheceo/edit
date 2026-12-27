@@ -19,7 +19,7 @@
 //!
 //! Translated shares start with a fresh export in each requested language.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -681,9 +681,7 @@ pub fn mark_carried(app: &Arc<App>, project: &str, version: i64, taken: u64) {
                     .and_then(Value::as_u64)
                     .is_some_and(|at| at <= taken);
             if due {
-                if let Some(fields) = note.as_object_mut() {
-                    fields.insert("pending".to_owned(), json!({ "version": version }));
-                }
+                note.put_if_object("pending", json!({ "version": version }));
             }
         }
     });

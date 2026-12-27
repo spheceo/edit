@@ -9,7 +9,7 @@
 //!   POST /api/projects/{id}/clean/detect   {media?, force?} → {items}
 //!   POST /api/projects/{id}/clean/remove   {…args} → {items}: the clean, held by the request (cancelled with it)
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::{Reply, Target};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -107,9 +107,7 @@ async fn status(Target(app, id): Target) -> Reply {
         if let Some((done, total)) = now.chunks {
             row.insert("chunks".to_owned(), json!({"done": done, "total": total}));
         }
-        if let Some(eta) = now.eta_s {
-            row.insert("eta_s".to_owned(), json!(eta));
-        }
+        row.put_some("eta_s", now.eta_s);
     }
     Ok(answer(&row))
 }

@@ -15,7 +15,7 @@
 //! The ledger (`<home>/script/cloud/ledger.json`): `{scripts: {id: {rev, body (sha256), files: {name: {key, size,
 //! mtime}}, summary}}, copied?, attempts?: {id: {base, bodyKey, known}}}`, as the Bun server keeps it.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -197,9 +197,7 @@ fn known_json(known: &Known) -> Value {
     out.insert("rev".to_owned(), json!(known.rev));
     out.insert("body".to_owned(), json!(known.body));
     out.insert("files".to_owned(), Value::Object(files));
-    if let Some(summary) = known.summary {
-        out.insert("summary".to_owned(), json!(summary));
-    }
+    out.put_some("summary", known.summary);
     Value::Object(out)
 }
 
@@ -492,9 +490,7 @@ impl Default for Sync {
 }
 
 fn set(status: &mut Value, field: &str, value: Value) {
-    if let Some(fields) = status.as_object_mut() {
-        fields.insert(field.to_owned(), value);
-    }
+    status.put_if_object(field, value);
 }
 
 impl Sync {

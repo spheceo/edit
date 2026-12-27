@@ -3,7 +3,7 @@
 //! and pushed behind (team_docs.rs). Pictures go to R2 under `edit/thumbnails/<id>/`, the team's overlays under
 //! `edit/thumbnails/assets/`.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -136,9 +136,7 @@ impl Spec for ThumbnailsSpec {
             object.insert("summary".to_owned(), summarize(thumb));
             object.insert("updatedAt".to_owned(), json!(thumb.updated_at));
             object.insert("updatedBy".to_owned(), json!(updated_by));
-            if let Some(workspace) = &thumb.workspace {
-                object.insert("workspace".to_owned(), json!(workspace));
-            }
+            object.put_some("workspace", thumb.workspace.as_ref());
         }
         row
     }

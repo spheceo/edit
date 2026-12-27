@@ -22,7 +22,7 @@
 //! in one pass. The script remains available if the hearing fails.
 //! The build log times evidence gathering and footage refinement alongside the model stages (asking.rs).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -323,9 +323,7 @@ async fn named_voices(app: &App, dir: &Path, script: Value, job: &Job) -> Result
                     |now| {
                         let fields = store::object(now);
                         fields.insert("speakers".into(), Value::Object(speakers));
-                        if let Some(suspects) = suspects {
-                            fields.insert("suspects".into(), json!(suspects));
-                        }
+                        fields.put_some("suspects", suspects);
                     },
                     true,
                 )

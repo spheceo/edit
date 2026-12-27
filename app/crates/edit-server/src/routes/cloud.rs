@@ -23,7 +23,7 @@
 //!   POST /api/projects/{id}/footage/pull[?force=1]   its originals brought here
 //!   POST /api/projects/{id}/footage/evict     its footage here let go
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::{Reply, Target};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -252,13 +252,9 @@ fn importing(job: &Value) -> Option<Value> {
         "share": (total > 0.0).then_some(received / total), "error": job.get("error"),
     });
     let fields = status.as_object_mut()?;
-    if let Some(why) = waiting_on {
-        fields.insert("waiting_on".into(), json!(why));
-    }
+    fields.put_some("waiting_on", waiting_on);
     for name in ["retry_at", "preparing"] {
-        if let Some(value) = job.get(name).filter(|v| !v.is_null()) {
-            fields.insert(name.into(), value.clone());
-        }
+        fields.put_value(name, job.get(name).filter(|v| !v.is_null()).cloned());
     }
     Some(status)
 }

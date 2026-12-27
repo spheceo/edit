@@ -56,6 +56,17 @@ pub async fn readable(path: &Path) -> bool {
             .is_ok_and(|found| found.video || found.audio)
 }
 
+/// FFmpeg's options reading `source`, a file or a cloud address. An address needs `url_args`: the shipped FFmpeg knows no
+/// certificates of its own, so without them every HTTPS read is refused (Dec 27: a script made from a YouTube video the
+/// cloud already had tried its preview ten times over four hours, "Input/output error" each time).
+fn reading(source: &Path) -> Vec<String> {
+    edit_engine::util::url_args(source)
+        .iter()
+        .map(|part| (*part).to_owned())
+        .chain(["-i".to_owned(), source.to_string_lossy().into_owned()])
+        .collect()
+}
+
 /// The 480p preview of `source` at `dest`: 30 fps H.264 and AAC, moov first. Up to four times the footage's length
 /// (at least ten minutes); `stop` ends it early.
 pub async fn encode_proxy(
@@ -64,9 +75,15 @@ pub async fn encode_proxy(
     duration_ms: f64,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    let source = source.to_string_lossy().into_owned();
-    let input = vec!["-i".to_owned(), source];
-    encode(&input, "scale=-2:480,fps=30", &[], dest, duration_ms, stop).await
+    encode(
+        &reading(source),
+        "scale=-2:480,fps=30",
+        &[],
+        dest,
+        duration_ms,
+        stop,
+    )
+    .await
 }
 
 /// One recording's piece of a joined preview: 854×480 (letterboxed), 30 fps, stereo 48 kHz, so pieces join without
@@ -77,12 +94,11 @@ pub async fn encode_piece(
     found: &Streams,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    let source = source.to_string_lossy().into_owned();
     let seconds = format!("{:.3}", (found.duration_ms / 1000.0).max(0.1));
     let mut input: Vec<String> = Vec::new();
     let mut maps: Vec<String> = Vec::new();
     if found.video {
-        input.extend(["-i".to_owned(), source]);
+        input.extend(reading(source));
         if !found.audio {
             input.extend(
                 [
@@ -111,12 +127,11 @@ pub async fn encode_piece(
                 &seconds,
                 "-i",
                 "color=c=black:s=854x480:r=30",
-                "-i",
             ]
             .iter()
             .map(|part| (*part).to_owned()),
         );
-        input.push(source);
+        input.extend(reading(source));
         maps.extend(
             ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
                 .iter()
@@ -174,14 +189,13 @@ pub async fn cut_piece(
     duration_ms: f64,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    let input = [
+    let mut input = vec![
         "-ss".to_owned(),
         format!("{:.3}", start_ms / 1000.0),
         "-t".to_owned(),
         format!("{:.3}", duration_ms / 1000.0),
-        "-i".to_owned(),
-        preview.to_string_lossy().into_owned(),
     ];
+    input.extend(reading(preview));
     let tail = ["-ar", "48000", "-ac", "2"].map(str::to_owned);
     encode(
         &input,
@@ -390,25 +404,10 @@ pub async fn peaks(source: String, stop: Option<Arc<AtomicBool>>) -> Result<Vec<
         .await
         .map_or(0.0, |found| found.duration_ms);
     let limit = Duration::from_millis(((length * 4.0) as u64).max(600_000));
-    let argv: Vec<String> = [
-        tool("ffmpeg").as_str(),
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        &source,
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "24000",
-        "-f",
-        "s16le",
-        "pipe:1",
-    ]
-    .iter()
-    .map(|part| (*part).to_owned())
-    .collect();
+    let mut argv = vec![tool("ffmpeg")];
+    argv.extend(["-hide_banner", "-loglevel", "error"].map(str::to_owned));
+    argv.extend(reading(Path::new(&source)));
+    argv.extend(["-vn", "-ac", "1", "-ar", "24000", "-f", "s16le", "pipe:1"].map(str::to_owned));
     tokio::task::spawn_blocking(move || read_peaks(&argv, limit, stop.as_deref()))
         .await
         .map_err(|error| format!("reading the sound: {error}"))?
@@ -532,6 +531,24 @@ pub(super) async fn playable_ms(path: &Path, claimed: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn a_cloud_original_is_read_with_the_systems_certificates_and_a_file_as_it_is() {
+        let cloud = super::reading(Path::new("https://cloud.example/a%20b.mp4?sig=1"));
+        if let Some(file) = edit_engine::util::certificates() {
+            assert!(
+                cloud.windows(2).any(|pair| pair == ["-ca_file", file]),
+                "{cloud:?}"
+            );
+        }
+        assert_eq!(
+            cloud[cloud.len() - 2..],
+            ["-i", "https://cloud.example/a%20b.mp4?sig=1"]
+        );
+        assert_eq!(super::reading(Path::new("/a b.mp4")), ["-i", "/a b.mp4"]);
+    }
+
     #[tokio::test]
     async fn playable_ms_uses_packets_instead_of_an_overstated_duration() {
         let dir = tempfile::tempdir().unwrap();

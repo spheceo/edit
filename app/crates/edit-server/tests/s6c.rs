@@ -1000,6 +1000,9 @@ async fn a_page_is_rendered_in_webkit() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // The mock draws flat colours without a GPU. An unrelated render can hold all slots
+    // for longer than this test's deadline, on both the live frame and the render.
+    client.app.effects.browsers.allow_gpu(false);
     client.app.effects.browsers.use_webkit(Some(helper.clone()));
 
     let id = project(&client, "WebKit", 320, 180, false).await;

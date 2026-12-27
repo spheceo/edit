@@ -2562,6 +2562,13 @@ async fn footage_import(
     edit_server::script_import::register(&client.app);
     let id = client.new_project("The interview").await;
     if cloud {
+        // This measures overlap on tiny fixtures. A tmpfs smaller than the production
+        // reserve would park the import forever. Disk admission is exercised in s5a/s5b.
+        client
+            .app
+            .cloud_media
+            .keep_free
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         client.app.cloud_projects.adopt(&id);
     }
     let began = std::time::Instant::now();

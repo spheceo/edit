@@ -60,6 +60,8 @@ jobs:
     steps: &checks
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ matrix.part == 'ts' && 2 || 1 }}
       - id: keys
         run: |
           scripts/ci-keys.sh ${{ matrix.part != 'ts' && matrix.target || '' }} >> "$GITHUB_OUTPUT"
@@ -174,6 +176,17 @@ jobs:
       - name: Dependencies
         if: matrix.part == 'ts'
         run: bun install --frozen-lockfile
+      - name: Shared behaviour and code growth
+        if: matrix.shard == '1/2'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
+            BASE=HEAD^
+          elif ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+          fi
+          just changes "$BASE"
       # A test program that runs past 8 minutes is stopped with its threads' stacks (scripts/watch-tests.sh).
       - name: Check
         if: matrix.part == 'ts' || steps.passed.outputs.cache-hit != 'true'

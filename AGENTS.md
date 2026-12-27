@@ -34,6 +34,12 @@ We need to be on the same page with terminology. When communicating, use this la
 # In-app agent improvement
 When I hand you a project to take through Edit, pass on the team's feedback on the agent's work, ask for a trial or teaching loop, or you change the in-app agent's inline operating prompts, use the `in-app-agent` skill in `.agents/skills`. Its core rule is to go through Edit as a real user would and fix what breaks in the product, never by hand.
 
+# Changing Edit
+- For a screenshot or bug report, reproduce the problem, follow the action from the screen to the code that makes the decision, and find the other callers. Add a regression test that fails before the fix where practical. If you cannot reproduce it, say what you verified.
+- Share behaviour by default across Ideas, Thumbnails, Scripts and Edits. Fix the decision in one place. Let each workspace supply its own tools, permissions and data. Keep access checks on the server. A new chat feature should reach every compatible chat without a new setting.
+- Reuse existing code before adding a second queue, retry loop, store, component or provider implementation. Remove the path your change replaces. Keep saved projects readable. Ask Sphe before retiring a feature.
+- Test the shared behaviour and each affected workspace, including failure and recovery. Check a change with `just changes <base>` from `app/`. Explain substantial growth or duplication and report production and test line changes separately. Keep tests and readable code even when that adds lines.
+
 # General Rules
 - Feature details go in a comment at the top of the code they describe, not in a separate doc. Work not yet done goes in `TODO.md` and is deleted when done. Do not add a second `AGENTS.md` or log feature/incident history here.
 - Try not to kill a running dev server unless absolutely necessary.
@@ -61,7 +67,7 @@ T3 Code can also render an HTML page inline in the chat, which is the way to sho
 You may be running in a worktree. Don't create worktrees yourself; I make them. If you're not in one, work on the branch you find yourself on and commit as the rules above say. If you are, you're probably on a separate branch: commit when you're done, and once we're happy with the work we'll open a pull request.
 
 # Development & Releases
-Rust is for the engine, player, and project model; TypeScript is for what waits on networks, disks, and people.
+The Rust server lives in `app/crates/edit-server/src`. Start with `routes/` for HTTP, `jobs.rs` for background work, and `mcp/` for agent tools. The engine, player and project model are Rust too. The web UI and relay are TypeScript in `app/apps/web` and `app/apps/relay`.
 
 ## Commands (`just` from repo root or `app/`)
 - `just dev` — server (`:7700`) + Vite (`:5173`); `just dev-server` — server alone (auto-restarts on change/exit/hang)
@@ -82,10 +88,10 @@ Rust is for the engine, player, and project model; TypeScript is for what waits 
 Deploy dev relay manually (`npx wrangler deploy --env dev` in `app/apps/relay/`). **Never deploy the prod relay by hand** — tagging a nightly deploys it via `release.yml`.
 
 ## Releases & Team-Mac Rules
-- **Nightlies only** unless told to bump a version (`just publish`). Push to `main`, wait for green CI (`check.yml`), then `just nightly` (max 1/day unless `--force "<reason>"`). Nightlies build Apple Silicon macOS; Linux builds on `v*` releases. Commit first clause becomes the nightly note (`app/scripts/nightly-notes.ts`).
-- **Changed limits/thresholds:** add to `apps/server/test/storage_machines.test.ts` and paste the per-Mac lines into the commit message.
-- **Every wait names what ends it** (checked by `apps/server/test/census.test.ts` and `remote_actions.ts` `selfCheck`); run relevant `just bad-day` cases before shipping.
-- **Never block the server's single thread:** no sync media I/O, sync subprocesses, or long loops without `breather()` (`apps/server/src/thread.ts`). Any ≥2 s hold logs `[thread]`.
+- **Nightlies only** unless told to bump a version (`just publish`). Push to `main`, wait for green CI (`check.yml`), then `just nightly` with permission (max 1/day unless `--force "<reason>"`). Nightlies build Apple Silicon macOS and x86-64 Linux. Commit first clause becomes the nightly note (`app/scripts/nightly-notes.ts`).
+- For changed resource limits, extend the machine cases in `crates/edit-server/src/cache_cleanup/storage.rs` and paste the per-Mac results into the commit message.
+- Every wait names what ends it. Check the relevant failure, cancellation and restart cases in the Rust tests. See `waits.rs` and `failure.rs` for the shared rules.
+- Keep blocking media I/O, subprocess waits and CPU-heavy loops off Tokio's async worker threads. Reuse the server's blocking helpers and resource limits.
 - **Run CI-style tests before pushing:** `just check-server` in `app/` and `vitest run` in `app/apps/web`.
 
 ## By hand on a Mac (before nightlies touching playback, sync, or imports)

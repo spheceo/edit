@@ -332,7 +332,12 @@ lint:
 rust_crates := "--workspace"
 
 # What CI's Check runs: the Rust (the server's tests too), the generated types, and the web app's tests and lint.
-check: check-rust check-server types-committed check-web lint
+check: changes check-rust check-server types-committed check-web lint
+
+# Check shared boundaries and show production growth and possible copies since a commit.
+changes base="HEAD":
+    bun test scripts/changes.test.ts
+    @bun scripts/changes.ts "$1"
 
 # The web app's typecheck and tests.
 check-web: web-install

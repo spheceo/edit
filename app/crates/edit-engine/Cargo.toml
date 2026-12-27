@@ -12,6 +12,7 @@ description = "Edit's native engine: frame renders, exports, previews, sound mea
 ts = ["dep:ts-rs", "edit-core/ts"]
 
 [dependencies]
+edit-shared-features.workspace = true
 edit-core.workspace = true
 edit-clean.workspace = true
 edit-render = { workspace = true, features = ["bundled-fonts"] }

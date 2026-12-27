@@ -40,6 +40,7 @@ const KINDS: Record<string, StepKind> = {
   update_clips: "edit",
   delete_clips: "edit",
   apply_edit_plan: "edit",
+  Agent: "edit",
   extend_clip: "edit",
   cover_cut_in: "edit",
   add_cut_in: "edit",
@@ -114,6 +115,9 @@ export function stepTitle(entry: AgentEntry): string {
       return `Searched for “${str(a.pattern)}”`;
     case "Glob":
       return `Listed ${str(a.pattern) || "files"}`;
+    // A section of a full edit, built beside the others by an agent of its own (agent/sections.rs).
+    case "Agent":
+      return `Built ${str(a.description) || "a section"}`;
     case "look_at_media":
       return `Studied the reference${span(a)}${a.every_frame === true ? ", frame by frame" : ""}${a.zoom !== undefined ? ", zoomed in" : ""}`;
     case "media_transcript":
@@ -138,6 +142,12 @@ export function stepTitle(entry: AgentEntry): string {
       return "Looked at a YouTube video";
     case "channel_videos":
       return "Looked at a YouTube channel";
+    case "read_kanban":
+      return "Looked at Kanban";
+    case "change_card":
+      return str(a.move_to) ? `Moved the card to ${str(a.move_to)}` : "Changed the card on Kanban";
+    case "add_card":
+      return `Added ${str(a.name) || "a card"} to Kanban`;
     case "get_edit_context":
       return count(a.clip_ids) > 0 ? `Read ${many(count(a.clip_ids), "clip")} of the edit` : "Read the edit";
     case "read_skill":

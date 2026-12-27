@@ -132,6 +132,7 @@ pub(super) fn with_shadow(frames: &[&Frame], points: Vec<usize>) -> Vec<usize> {
 #[derive(Clone)]
 pub(super) struct Patch {
     pub rect: Rect,
+    width: usize,
     brush: Brush,
     data: Vec<u8>,
 }
@@ -157,9 +158,14 @@ impl Patch {
         let brush = Brush::masked(size, rect, points)?;
         Some(Self {
             rect,
+            width: size.0,
             brush,
             data: Vec::new(),
         })
+    }
+    /// The picture's.
+    pub fn width(&self) -> usize {
+        self.width
     }
     pub fn apply(&mut self, f: &mut Frame) -> Result<(), String> {
         self.apply_at(f, (0, 0))

@@ -720,6 +720,31 @@ describe("relay cloud endpoints", () => {
     expect(sizes["edit/reviews/p1/v1/full.mp4"]).toBe(size);
   });
 
+  it("copies an archive in the folder the Rust server keeps it in, and one back into such a folder (Dec 25)", async () => {
+    const [short, long] = ["0123456789abcdef".repeat(2), "0123456789abcdef".repeat(4)];
+    await r2With({ [`edit/exports/p1/${short}/edit.mp4`]: 10, "edit/reviews/p1/v1/full.mp4": 10 });
+    expect((await call("r2/copy", { from: `edit/exports/p1/${short}/edit.mp4`, to: "edit/reviews/p1/v2/full.mp4" })).status).toBe(200);
+    expect((await call("r2/copy", { from: "edit/reviews/p1/v1/full.mp4", to: `edit/exports/p1/${long}/edit.mp4` })).status).toBe(200);
+  });
+
+  it("takes a part of an upload out of another of the project's files, by its range (Dec 25)", async () => {
+    const { sent } = await r2With({});
+    const asked = { key: "edit/reviews/p1/v2/full.mp4", uploadId: "u1", part: 3, from: "edit/reviews/p1/v1/full.mp4", start: 100, length: 50 };
+    const answer = await call("r2/multipart/copy", asked);
+    expect(await answer.json()).toEqual({ etag: '"e3"' });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ method: "PUT", key: asked.key, headers: { "x-amz-copy-source": "/bucket/edit/reviews/p1/v1/full.mp4", "x-amz-copy-source-range": "bytes=100-149" } });
+    expect(sent[0]!.query.get("X-Amz-SignedHeaders")).toBe("host;x-amz-copy-source;x-amz-copy-source-range");
+    for (const wrong of [{ start: -1 }, { length: 0 }, { length: 1.5 }, { part: 0 }, { uploadId: "" }, { from: "edit/originals/drive/f/a.mp4" }, { from: "edit/reviews/p2/v1/full.mp4" }, { key: "edit/originals/drive/f/b.mp4" }]) {
+      expect((await call("r2/multipart/copy", { ...asked, ...wrong })).status).toBe(400);
+    }
+    expect((await call("r2/multipart/copy", asked, { token: SUBS })).status).toBe(403);
+    expect(sent).toHaveLength(1);
+    // The file it's in was swept meanwhile: said as that, for its bytes to be sent.
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 })));
+    expect(await (await call("r2/multipart/copy", asked)).json()).toEqual({ gone: true });
+  });
+
   it("copies only within one project's own exports and reviews, for who may work on it", async () => {
     await r2With({ "edit/exports/p1/edit.mp4": 10, "edit/originals/drive/f/a.mp4": 10, "edit/exports/p2/edit.mp4": 10 });
     for (const [from, to] of [

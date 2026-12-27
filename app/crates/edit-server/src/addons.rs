@@ -660,6 +660,11 @@ mod advertised {
     }
     #[test]
     fn every_advertised_option_is_read() {
+        // Kanban's go on to the relay as they are, which reads them.
+        let relay = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/relay/src/kanban.ts"),
+        )
+        .unwrap();
         for tool in crate::mcp::registry::declared() {
             let Some(props) = tool
                 .pointer("/inputSchema/properties")
@@ -667,9 +672,16 @@ mod advertised {
             else {
                 continue;
             };
+            let relayed = tool["name"]
+                .as_str()
+                .is_some_and(|name| crate::kanban::NAMES.contains(&name));
             for field in props.keys() {
+                let there = || {
+                    relay.contains(&format!("\"{field}\""))
+                        || relay.contains(&format!("given.{field}"))
+                };
                 assert!(
-                    READ.contains(field),
+                    READ.contains(field) || (relayed && there()),
                     "unread option {}.{field}",
                     tool["name"]
                 );

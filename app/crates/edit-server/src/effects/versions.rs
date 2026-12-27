@@ -14,12 +14,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, SemaphorePermit};
 
+/// The fonts an edit held here had when they were last synchronized, and which handoff that was in: nobody else adds
+/// one until the next.
+type Fonts = (u64, Vec<String>);
+
 #[derive(Default)]
 pub(super) struct Versions {
     projects: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     publishing: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     checked: Mutex<HashMap<String, Instant>>,
-    fonts: Mutex<HashMap<String, Instant>>,
+    fonts: Mutex<HashMap<String, (Instant, Option<Fonts>)>>,
     alike: Mutex<HashMap<String, String>>,
     slots: Slots,
     takeovers: Mutex<HashMap<String, Takeover>>,
@@ -50,6 +54,14 @@ impl Versions {
             if change.epoch == epoch {
                 change.finished.insert(name.to_owned());
             }
+        }
+    }
+
+    pub(super) fn forget(&self) {
+        self.checked.lock().clear();
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60));
+        for (asked, _) in self.fonts.lock().values_mut() {
+            *asked = long_ago.unwrap_or(*asked);
         }
     }
 
@@ -160,6 +172,12 @@ async fn one(app: &Arc<App>, project: &str, own: &super::Needed) -> Result<(), S
     let state = &app.effects.versions;
     let epoch = state.epoch(project);
     let editing = app.cloud_projects.holds_here(project);
+    // Nobody else publishes a graphic of an edit held here, and nothing kept may replace the code here once it was
+    // looked at since the handoff (`replace_known`): one whose render is of that code has nothing to ask. An export
+    // asked twice for each, a minute after the last time.
+    if editing && own.fresh && here.is_some() && !state.pending(project, name) {
+        return Ok(());
+    }
     let item = library::effect_key(project, name);
     let asked = format!("{item}/{rendered:?}/{here:?}/{editing}/{epoch}");
     if app
@@ -310,16 +328,23 @@ pub(crate) async fn bring(app: &Arc<App>, project: &str) {
                 || app.agent.running_projects().iter().any(|id| id == project)
         })
         .await;
-    let fonts_due = state
-        .fonts
-        .lock()
-        .get(project)
-        .is_none_or(|asked| asked.elapsed() >= Duration::from_secs(60));
+    let fonts = app.cloud_projects.holds_here(project).then(|| {
+        let own = super::fonts::project_fonts(&app.store, project);
+        (
+            state.epoch(project),
+            own.into_iter().map(|font| font.slug).collect::<Vec<_>>(),
+        )
+    });
+    let fonts_due = state.fonts.lock().get(project).is_none_or(|(asked, had)| {
+        asked.elapsed() >= Duration::from_secs(60) && (fonts.is_none() || *had != fonts)
+    });
     if fonts_due {
-        state.fonts.lock().insert(project.into(), Instant::now());
-        if let Err(why) = super::fonts::project::sync_project(app, project).await {
+        let synced = super::fonts::project::sync_project(app, project).await;
+        if let Err(why) = &synced {
             crate::diag::warn("effects", &format!("{project}: synchronizing fonts: {why}"));
         }
+        let done = (Instant::now(), fonts.filter(|_| synced.is_ok()));
+        state.fonts.lock().insert(project.into(), done);
     }
     let (worker, id) = (app.clone(), project.to_owned());
     let Ok(needed) =

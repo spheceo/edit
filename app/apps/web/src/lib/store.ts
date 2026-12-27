@@ -250,7 +250,12 @@ async function restoreUnsaved(id: string) {
   const state = useEditor.getState();
   const current = state.project;
   // Read-only here (another Mac has it): kept until it can be saved here.
-  if (!current || current.id !== id || state.gestureBase || readOnly(state.cloud)) return;
+  if (!current || current.id !== id || state.gestureBase) return;
+  if (state.cloud?.asking) {
+    heldBack = id;
+    return;
+  }
+  if (readOnly(state.cloud)) return;
   // Kept because it met someone else's change to the same thing: offered, never put back by itself.
   if (entry.collided === true) {
     state.toast("A change of yours that met an edit from elsewhere is still kept on this computer.", "info", { label: "Use mine", run: () => void putBack(id) });
@@ -335,6 +340,17 @@ async function putBack(id: string) {
   scheduleSave(0);
 }
 
+/** The project whose kept edits wait to hear whether it can be changed here. */
+let heldBack: string | null = null;
+
+/** What the cloud said of the project just opened (null: it can't be reached, so it's edited here as before). */
+export function lockAnswered(id: string, cloud: CloudStatus | null) {
+  useEditor.setState({ cloud });
+  if (heldBack !== id) return;
+  heldBack = null;
+  void restoreUnsaved(id);
+}
+
 let readOnlySaid = 0;
 
 /** A cloud project someone else is editing can't be changed here: says so (now and then) and refuses. */
@@ -343,7 +359,7 @@ function refuseReadOnly() {
   if (!readOnly(cloud)) return false;
   if (Date.now() - readOnlySaid > 4000) {
     readOnlySaid = Date.now();
-    useEditor.getState().toast(`${cloud?.holder ?? "Someone"} is editing this project. Take over to make changes here.`, "info");
+    useEditor.getState().toast(cloud?.asking ? "One moment: checking nobody else is editing this." : `${cloud?.holder ?? "Someone"} is editing this project. Take over to make changes here.`, "info");
   }
   return true;
 }

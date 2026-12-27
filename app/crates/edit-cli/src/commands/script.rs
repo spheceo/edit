@@ -14,6 +14,7 @@
 //!   edit script delete <id|link> --yes                   the script and its footage deleted, for the team too
 
 use crate::client::Client;
+use crate::commands::card::card_id;
 use crate::commands::new::{
     channel_from_card, channel_named, default_channel, needs_first_build, read_trello_card,
     start_script, Start,
@@ -30,7 +31,7 @@ pub const SCRIPTS_USAGE: &str = "usage: edit scripts [--all] [--json]";
 pub const SCRIPT_USAGE: &str = "usage:
   edit script <id|review link> [--outline] [--json]
   edit script pull <id|title|review link> [--json]
-  edit script new <youtube|drive|trello url…> [--channel <name>] [--title <title>] [--note <note>] [--wait] [--timeout 8h] [--notify] [--json]
+  edit script new <youtube|drive|card url…> [--channel <name>] [--title <title>] [--note <note>] [--wait] [--timeout 8h] [--notify] [--json]
   edit script build <id|review link> [--note <note>] [--no-review] [--wait] [--timeout 8h] [--notify] [--json]
   edit script revise <id|review link> \"<request>\" [--wait] [--timeout 1h] [--notify] [--json]
   edit script proposals <id|review link> [accept|reject] [<pid>…] [--json]
@@ -571,10 +572,10 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 .cloned()
                 .collect();
             if inputs.is_empty() {
-                return Err(Fail::new("usage: edit script new <youtube|drive|trello url…> [--channel <name>] [--title <title>] [--note <note>] [--wait]"));
+                return Err(Fail::new("usage: edit script new <youtube|drive|card url…> [--channel <name>] [--title <title>] [--note <note>] [--wait]"));
             }
             // Read once: its channel picks the channel here, and the start reuses the same read.
-            let peek = match inputs.iter().find(|one| one.contains("trello.com/c/")) {
+            let peek = match inputs.iter().find(|one| card_id(one).is_some()) {
                 Some(link) => Some(read_trello_card(client, link).await?),
                 None => None,
             };

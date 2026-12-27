@@ -126,6 +126,7 @@ mod tests {
                         bytes: 1,
                         at: n,
                         file: (0, n),
+                        room: (0, n),
                         disk: 0,
                         kind: crate::ledger::Kind::Original,
                         owners: Vec::new(),

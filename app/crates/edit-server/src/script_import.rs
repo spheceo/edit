@@ -415,11 +415,19 @@ async fn import(
             pending.push((index, file.clone(), tries));
         }
     }
-    // Poll at most three downloads at a time. Collect errors and successful excerpts in script order.
+    // Poll at most three downloads at a time. Collect errors and successful excerpts in script order. Each file is got
+    // ready as it lands, while the rest still come.
+    let arrived = Arc::new(crate::import::Arrived::default());
     let downloads = stream::iter(pending).map(|(index, file, tries)| {
-        let project = Arc::clone(&project);
+        let (project, arrived) = (Arc::clone(&project), Arc::clone(&arrived));
         async move {
             let outcome = download_file(app, key, id, &project, &file).await;
+            if let Ok((_, cut)) = &outcome {
+                for excerpt in cut {
+                    let hear = timed_by_words(&project, &file, excerpt);
+                    arrived.get_ready(app, id, &excerpt.path, hear);
+                }
+            }
             (index, file, tries, outcome)
         }
     });
@@ -566,7 +574,7 @@ async fn import(
             }));
         }
     }
-    match place(app, key, id, &done, &origins, recut).await {
+    match place(app, key, id, &done, &origins, &arrived, recut).await {
         Err(error) if crate::failure::surely_words(&error) == Some(crate::failure::Kind::Room) => {
             let kind = crate::failure::Kind::Room;
             let retry_at = crate::failure::next_try(kind, 0, now_ms(), None, false);
@@ -1436,6 +1444,35 @@ async fn words_for(
 
 // ------------------------------------------------------------------------------------------------- the layout
 
+/// Whether one of the script's ranges in `excerpt` is cut by the words said in it.
+fn timed_by_words(project: &Project, file: &str, excerpt: &Excerpt) -> bool {
+    project
+        .script
+        .iter()
+        .flat_map(|script| &script.blocks)
+        .any(|block| {
+            let ScriptBlock::Footage {
+                file: from,
+                start,
+                end,
+                label,
+                notes,
+                words,
+                ..
+            } = block
+            else {
+                return false;
+            };
+            from == file
+                && excerpt.from <= *start + 1e-6
+                && *end <= excerpt.to + 1e-6
+                && (words.is_some()
+                    || preview::reuse_case_of(label).is_some()
+                    || preview::cue_words(notes).is_some())
+                && !(pending_case(project) && placed(project, block))
+        })
+}
+
 /// Imports the excerpts, finds each range's media and exact cut, and lays out every block it can.
 async fn place(
     app: &Arc<App>,
@@ -1443,6 +1480,7 @@ async fn place(
     id: &str,
     done: &[(String, Vec<Excerpt>)],
     origins: &HashMap<PathBuf, String>,
+    arrived: &Arc<crate::import::Arrived>,
     recut: bool,
 ) -> Result<(), String> {
     let paths: Vec<(String, Option<String>)> = done
@@ -1461,10 +1499,17 @@ async fn place(
         app.jobs.step(key, "preparing footage", Map::new());
         let imported = {
             let (app, id, key) = (Arc::clone(app), id.to_owned(), key.to_owned());
+            let arrived = Arc::clone(arrived);
             tokio::task::spawn_blocking(move || {
-                crate::import::script_media(&app, &id, &paths, &|current, total, stage| {
-                    preparing(&app, &id, &key, current, total, stage);
-                })
+                crate::import::script_media(
+                    &app,
+                    &id,
+                    &paths,
+                    &arrived,
+                    &|current, total, stage| {
+                        preparing(&app, &id, &key, current, total, stage);
+                    },
+                )
             })
             .await
             .map_err(|error| error.to_string())??
@@ -1583,12 +1628,23 @@ async fn place(
     // One budget for the whole layout. A slow file must not add another
     // half hour of waiting to each remaining file.
     let began = Instant::now();
+    // All of them heard side by side, not each once the one before it is.
+    for media in wanted.iter().filter_map(|id| live.project.media(id)) {
+        if media.has_audio {
+            crate::hearing::transcribe(app, &media.path, true, &[], false, true);
+        }
+    }
     for media_id in &wanted {
         let Some(media) = live.project.media(media_id) else {
             continue;
         };
         match words_for(app, &media.path, media.has_audio, began).await {
             Some(words) => {
+                // The waveform places a cut between two words: it's begun with the words, and can be the later one.
+                while app.media.waveform_coming(&media.path) && began.elapsed() < *WORDS_WAIT.lock()
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 if let Ok(peaks) = std::fs::read(app.media.paths(&media.path).peaks) {
                     waveforms.insert(media_id.clone(), peaks);
                 }

@@ -1,7 +1,7 @@
 <script>
 // What Edit watches while an effect's page gets ready (effects.ts, `settle`), put in after the runtime
 // (effect_runtime.html) and ahead of the effect's own code. Kept apart from the runtime because it changes no
-// picture: the runtime's text is part of every render's key, and this isn't.
+// picture a page meant to draw: the runtime's text is part of every render's key, and this isn't.
 //
 // Edit waits as long as a page is getting somewhere (a painting of thousands of strokes, a map's tiles) and gives
 // up on one that isn't. Its main thread's work Chrome counts itself; a file arriving, a font loading and a worker's
@@ -73,6 +73,16 @@
   try {
     document.fonts.addEventListener("loadingdone", worked);
   } catch {}
+  // A page's first use of a font only starts it loading, and that picture has another face in it: the first frame of a
+  // render flashed Times. Drawn again once the font is here, for what Edit draws from; the viewer draws on anyway.
+  const seek = window.__edit.seek;
+  window.__edit.seek = (t) => {
+    const drawn = seek(t);
+    void document.documentElement.offsetWidth; // Text in the page asks for its font as it's laid out.
+    if (document.fonts.status !== "loading") return drawn;
+    const loaded = Promise.race([document.fonts.ready, new Promise((resolve) => setTimeout(resolve, 10000))]);
+    return Promise.resolve(drawn).then(() => loaded).then(() => seek(t));
+  };
   if (typeof window.Worker === "function") {
     const Original = window.Worker;
     const Watched = function Worker(...given) {

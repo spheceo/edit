@@ -46,7 +46,7 @@ export function stillTooLong(mark: { bytes: number; at: number }, now: number): 
 export type Phase = "checking" | "dialog" | "open";
 
 /**
- * Where project `id`'s opening stands, once it's `loaded`: "checking" (the editor waits, at most a couple of seconds),
+ * Where project `id`'s opening stands, once it's `loaded`: "checking" (asked, a couple of seconds at most, the edit shown meanwhile),
  * "dialog" (it isn't ready to play smoothly), "open". `card`: the answer the top bar's cloud follows while the rest still comes.
  */
 export function useFootage(id: string, loaded: boolean) {

@@ -1,5 +1,6 @@
 # Bun, Rust and just for mise (and asdf) shells, so `just`, the tests and scripts/remote.ts run as written (#192: mandalorian has
-# 1.4.4 and 1.4.5 and no version chosen). CI sets its own (check.yml); Homebrew Macs ignore this file.
+# 1.4.4 and 1.4.5 and no version chosen). CI takes its Rust from here too (app/scripts/ci-keys.sh) and
+# sets its own Bun (check.yml); Homebrew Macs ignore this file.
 bun 1.4.5
 rust 1.100.1
 just 1.59.0

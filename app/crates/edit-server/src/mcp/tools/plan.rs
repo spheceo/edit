@@ -11,14 +11,24 @@
 //! copy, and any requested smoothing starts only once a plan lands.
 //! V1 hardcoded graphics are refused as retired, as the Bun server does.
 //!
+//! A refused plan says every operation that's wrong, not only the first, and is kept: the next call gives `fixes` (the
+//! corrected operations by number) in place of the whole plan. Written out again a plan is thousands of tokens, 20 to
+//! 60 s each time, and 46 of 201 were refused (December, eight edits).
+//!
+//! An edit's sections are built side by side (agent/sections.rs): a plan with `section`, the frames it's for, is refused
+//! whole when it touches a clip outside them, and is kept apart from the other sections' when it's refused. Plans of
+//! one edit are worked out one at a time, each on the edit the last one left, so two never give two clips one id.
+//!
 //! Every plan is also held to what Edit sets by itself: zooms inside what their source holds, the vignettes it laid
 //! fading in and out, typing sounds exactly as long as their lines type.
 
 #[path = "looks.rs"]
 mod looks;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use edit_core::{Clip, ClipContent, Keyframe, Project, SoundChannel, TrackKind};
+use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use super::common::{clip_from, clip_json, live};
@@ -27,7 +37,7 @@ use super::project::{
     every_overlap, free_track, merge_clip, placed_key, play_key, runs_out, separate_overlaps,
     tidy_tracks, touches_people, track_above,
 };
-use super::review::{scoped_audit, with_review};
+use super::review::{scoped_audit, section_audit, with_review};
 use crate::checks::{framing, sounds, vignettes};
 use crate::mcp::registry::{int_of, Answer, ToolCall};
 use crate::store::UpdateError;
@@ -55,6 +65,152 @@ const RETIRED: [&str; 17] = [
     "title_collage",
     "place_label",
 ];
+
+/// What a refusal ends with once its plan is kept.
+pub const KEPT: &str = "The plan is kept: call again with base_rev and fixes, an object of operation number to that whole operation corrected (or null to leave it out); don't write the others again";
+/// Wrong operations a refused plan says at most.
+const SAID: usize = 12;
+
+/// Each edit's last refused plan, or each of its sections', for `fixes` (`Section::key`).
+static REFUSED: LazyLock<Mutex<HashMap<String, Vec<Value>>>> = LazyLock::new(Mutex::default);
+
+/// One plan of an edit at a time: the next waits until it's saved or refused.
+static PLANNING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
+
+/// Keeps `operations` as the refused plan of `key`.
+pub fn keep(key: &str, operations: Vec<Value>) {
+    REFUSED.lock().insert(key.to_owned(), operations);
+}
+
+/// The stretch of the edit a call is for, in frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub start: i64,
+    pub end: i64,
+}
+
+impl Section {
+    /// `section` as a call gives it, if it does.
+    pub fn of(call: &ToolCall) -> Result<Option<Self>, String> {
+        let Some(given) = call.arg("section") else {
+            return Ok(None);
+        };
+        let at = |name: &str| given.get(name).and_then(int_of);
+        match (at("start"), at("end")) {
+            (Some(start), Some(end)) if start >= 0 && end > start => Ok(Some(Self { start, end })),
+            _ => Err("section: {start, end} in timeline frames, end past start".to_owned()),
+        }
+    }
+
+    pub fn value(self) -> Value {
+        json!({ "start": self.start, "end": self.end })
+    }
+
+    /// What the plans refused of `section` (the whole edit's without one) are kept by.
+    pub fn key(project: &str, section: Option<Self>) -> String {
+        section.map_or_else(
+            || project.to_owned(),
+            |one| format!("{project} {}-{}", one.start, one.end),
+        )
+    }
+
+    /// The clips changed between two looks at the edit that aren't this section's. A transition reaches a little over
+    /// its cut.
+    fn outside(
+        self,
+        before: &HashMap<String, (i64, i64, String)>,
+        after: &HashMap<String, (i64, i64, String)>,
+        fps: f64,
+    ) -> Vec<String> {
+        #[allow(clippy::cast_possible_truncation)]
+        let over = fps.round() as i64;
+        let within = |one: Option<&(i64, i64, String)>| {
+            one.is_none_or(|(from, to, _)| *from >= self.start - over && *to <= self.end + over)
+        };
+        let mut out: Vec<(i64, String)> = before
+            .iter()
+            .chain(after)
+            .filter(|(id, _)| before.get(*id) != after.get(*id))
+            .filter(|(id, _)| !within(before.get(*id)) || !within(after.get(*id)))
+            .map(|(id, (from, to, _))| (*from, format!("{id} (frames {from} to {to})")))
+            .collect();
+        out.sort();
+        out.dedup_by(|a, b| a.1.split(' ').next() == b.1.split(' ').next());
+        out.into_iter().map(|(_, said)| said).collect()
+    }
+
+    /// Whether anything of this section changed between two looks at the edit.
+    pub fn changed(self, before: &Project, after: &Project) -> bool {
+        let (before, after) = (clip_spans(before), clip_spans(after));
+        let here = |one: Option<&(i64, i64, String)>| {
+            one.is_some_and(|(from, to, _)| *from < self.end && *to > self.start)
+        };
+        before
+            .keys()
+            .chain(after.keys())
+            .filter(|id| before.get(*id) != after.get(*id))
+            .any(|id| here(before.get(id)) || here(after.get(id)))
+    }
+}
+
+/// The operations a call asks for: its own, or the refused plan's with its `fixes` in place (null leaves one out, its
+/// number kept so the next refusal still counts from the same plan).
+fn asked(call: &ToolCall) -> Result<Vec<Value>, String> {
+    let Some(fixes) = call.arg("fixes") else {
+        return call
+            .args
+            .get("operations")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| "operations must be a list".to_owned());
+    };
+    if call.arg("operations").is_some() {
+        return Err(
+            "give operations (a new plan) or fixes (to the one refused), not both".to_owned(),
+        );
+    }
+    let section = Section::of(call)?;
+    let mut operations = REFUSED
+        .lock()
+        .get(&Section::key(&call.project, section))
+        .cloned()
+        .ok_or(if section.is_some() {
+            "no refused plan is kept for this section (it saved, or its start and end aren't those it was given with): give operations"
+        } else {
+            "no refused plan is kept for this edit (it saved, or Edit restarted): give operations"
+        })?;
+    let fixes = fixes
+        .as_object()
+        .ok_or("fixes: an object of operation number to the corrected operation, or null")?;
+    for (number, fixed) in fixes {
+        let place = number
+            .parse::<usize>()
+            .ok()
+            .and_then(|number| operations.get_mut(number.checked_sub(1)?))
+            .ok_or_else(|| format!("fixes: the refused plan has no operation {number}"))?;
+        *place = fixed.clone();
+    }
+    Ok(operations)
+}
+
+/// The aliases `value` refers to.
+fn refers_to<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::Object(fields) => {
+            if let (1, Some(Value::String(reference))) = (fields.len(), fields.get("$ref")) {
+                out.push(
+                    reference
+                        .split_once('/')
+                        .map_or(reference, |(name, _)| name),
+                );
+            }
+            fields.values().for_each(|one| refers_to(one, out));
+        }
+        Value::Array(items) => items.iter().for_each(|one| refers_to(one, out)),
+        _ => {}
+    }
+}
 
 /// What a plan did.
 pub struct Applied {
@@ -622,7 +778,7 @@ fn operation_on(
         }
         "blur_marks" => Err("blur_marks was retired. For recurring source marks use the separate media_masks tool with measured source boxes and times. Keep wanted masks when replacing the list.".to_owned()),
         op if RETIRED.contains(&op) => Err(format!(
-            "{op} is retired: V1 hardcoded graphics were removed in favor of V2 coded effects (use make_effect)"
+            "{op} is retired: V1 hardcoded graphics were removed in favor of V2 coded effects (find one in the library, or write it and add_effect, then place it with op add)"
         )),
         op if ["drop", "flash", "red_flash", "dip", "open", "light_leak", "burn"].contains(&op) => Err(format!(
             "unknown op {op}: it's a transition, {{\"op\": \"transition\", \"kind\": \"{op}\", \"at\": <frame>}}"
@@ -654,6 +810,51 @@ pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied
         &sounds::Waves::new(),
     )
 }
+/// The operations one after another on `project`, those in `skip` (and any that lean on them) left out; the first that
+/// can't be done, by its place, with why.
+fn run_operations(
+    project: &mut Project,
+    operations: &[Value],
+    skip: &BTreeSet<usize>,
+    sides: &Sides,
+    shutter: Option<&(String, f64)>,
+    smooth: &mut Vec<String>,
+) -> Result<Vec<Value>, (usize, String)> {
+    let mut refs: HashMap<String, Value> = HashMap::new();
+    let mut gone: HashSet<&str> = HashSet::new();
+    let mut results = Vec::with_capacity(operations.len());
+    for (index, original) in operations.iter().enumerate() {
+        let alias = original.get("as").and_then(Value::as_str);
+        let mut leans_on = Vec::new();
+        if !gone.is_empty() {
+            refers_to(original, &mut leans_on);
+        }
+        if original.is_null()
+            || skip.contains(&index)
+            || leans_on.iter().any(|name| gone.contains(name))
+        {
+            gone.extend(alias);
+            results.push(Value::Null);
+            continue;
+        }
+        let applied = (|| -> Result<Value, String> {
+            let operation = resolve(original.clone(), &refs)?;
+            let empty = Map::new();
+            let fields = operation.as_object().unwrap_or(&empty);
+            let result = operation_on(project, fields, sides, smooth, shutter)?;
+            if let Some(alias) = alias {
+                if alias.is_empty() || refs.contains_key(alias) {
+                    return Err(format!("duplicate or empty alias {alias}"));
+                }
+                refs.insert(alias.to_owned(), result.clone());
+            }
+            Ok(result)
+        })();
+        results.push(applied.map_err(|error| (index, error))?);
+    }
+    Ok(results)
+}
+
 fn apply_measured(
     project: &mut Project,
     operations: &[Value],
@@ -664,9 +865,7 @@ fn apply_measured(
     if operations.is_empty() || operations.len() > 2000 {
         return Err("give 1 to 2000 operations".to_owned());
     }
-    let mut refs: HashMap<String, Value> = HashMap::new();
     let mut smooth = Vec::new();
-    let mut results = Vec::with_capacity(operations.len());
     let placed: HashMap<String, String> = project
         .clips
         .iter()
@@ -686,25 +885,35 @@ fn apply_measured(
     // Clips already over their source's resolution come back inside it before the plan's own fitting: a fill placed
     // from here works with the scale that will really play, not one undone after its x/y were clamped.
     let mut zoom_capped = crate::sharpness::cap_zooms(project);
-    for (index, original) in operations.iter().enumerate() {
-        let applied = (|| -> Result<Value, String> {
-            let operation = resolve(original.clone(), &refs)?;
-            let empty = Map::new();
-            let fields = operation.as_object().unwrap_or(&empty);
-            let result = operation_on(project, fields, sides, &mut smooth, shutter)?;
-            if let Some(alias) = fields.get("as").and_then(Value::as_str) {
-                if alias.is_empty() || refs.contains_key(alias) {
-                    return Err(format!("duplicate or empty alias {alias}"));
+    let fresh = project.clone();
+    let mut wrong = BTreeSet::new();
+    let ran = run_operations(project, operations, &wrong, sides, shutter, &mut smooth);
+    let results = match ran {
+        Ok(results) => results,
+        Err((index, error)) => {
+            // The others that can't be done said with it, each found on the plan without the ones before.
+            let mut said = vec![format!("operation {}: {error}", index + 1)];
+            wrong.insert(index);
+            while said.len() < SAID {
+                let mut trial = fresh.clone();
+                let Err((index, error)) = run_operations(
+                    &mut trial,
+                    operations,
+                    &wrong,
+                    sides,
+                    shutter,
+                    &mut Vec::new(),
+                ) else {
+                    break;
+                };
+                said.push(format!("operation {}: {error}", index + 1));
+                if !wrong.insert(index) {
+                    break;
                 }
-                refs.insert(alias.to_owned(), result.clone());
             }
-            Ok(result)
-        })();
-        match applied {
-            Ok(result) => results.push(result),
-            Err(error) => return Err(format!("operation {}: {error}; nothing saved", index + 1)),
+            return Err(format!("{}; nothing saved", said.join("; ")));
         }
-    }
+    };
     // Text placed or relabelled (a quote, a caption's speaker): one colour per person, as add_subtitles leaves it.
     if operations.iter().any(says_who) {
         crate::people::one_colour_per_person(project);
@@ -841,19 +1050,42 @@ fn as_value(project: &Project) -> Value {
 }
 
 pub async fn apply_edit_plan(call: ToolCall) -> Answer {
+    let operations = asked(&call)?;
+    let section = Section::of(&call)?;
+    let key = Section::key(&call.project, section);
+    let mut landed = false;
+    let answer = {
+        let turn = Arc::clone(PLANNING.lock().entry(call.project.clone()).or_default());
+        let _turn = turn.lock().await;
+        apply(&call, operations.clone(), section, &mut landed).await
+    };
+    let mut kept = REFUSED.lock();
+    match answer {
+        Err(failure) if !landed => {
+            kept.insert(key, operations);
+            Err(format!("{}. {KEPT}", failure.message().trim_end_matches('.')).into())
+        }
+        answer => {
+            if landed {
+                kept.remove(&key);
+            }
+            answer
+        }
+    }
+}
+
+/// Applies `operations` as one save; `landed` once it's saved.
+async fn apply(
+    call: &ToolCall,
+    mut operations: Vec<Value>,
+    section: Option<Section>,
+    landed: &mut bool,
+) -> Answer {
     let Some(base) = call.int("base_rev").filter(|base| *base >= 0) else {
         return Err("base_rev is required".into());
     };
     let base = u64::try_from(base).unwrap_or(0);
-    let Some(mut operations) = call
-        .args
-        .get("operations")
-        .and_then(Value::as_array)
-        .cloned()
-    else {
-        return Err("operations must be a list".into());
-    };
-    let frames = review_frames_of(&call)?;
+    let frames = review_frames_of(call)?;
     let current = live(&call.app, &call.project)?;
     let was = call.app.mcp.shown(&call.project, base);
     if current.rev != base && was.is_none() {
@@ -874,7 +1106,7 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
             super::cutin::trim_openings(&project, args).await?;
         }
     }
-    let sides = measure(&call, &project, &operations).await;
+    let sides = measure(call, &project, &operations).await;
     let shutter = if operations.iter().any(|op| {
         op.get("op").and_then(Value::as_str) == Some("evidence_board")
             && op.get("shutters") != Some(&Value::Bool(false))
@@ -918,11 +1150,25 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
         return Err(format!("{reserved} Nothing saved.").into());
     }
     let fps = project.fps();
-    let scoped = scoped_audit(
-        &crate::checks::of_copy(&call.app, project.clone()).await?,
-        changed_span(&spans, &clip_spans(&project)),
-        fps,
-    );
+    let now = clip_spans(&project);
+    if let Some(section) = section {
+        let outside = section.outside(&spans, &now, fps);
+        if !outside.is_empty() {
+            return Err(format!(
+                "this section is frames {} to {}, and the plan changes {}{}: leave what's in another section to it; nothing saved",
+                section.start,
+                section.end,
+                outside.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
+                if outside.len() > 6 { format!(" and {} more", outside.len() - 6) } else { String::new() },
+            )
+            .into());
+        }
+    }
+    let audit = crate::checks::of_copy(&call.app, project.clone()).await?;
+    let scoped = match section {
+        Some(section) => section_audit(&audit, section, fps),
+        None => scoped_audit(&audit, changed_span(&spans, &now), fps),
+    };
     let dry_run = call.flag("dry_run").unwrap_or(false);
     let saved = if dry_run {
         crate::store::Live {
@@ -931,9 +1177,10 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
             project: std::sync::Arc::new(project),
         }
     } else {
-        let landed = save_plan(&call, current.rev, (*before).clone(), project, base)?;
-        call.app.mcp.show_agent(&landed, false);
-        landed
+        let saved = save_plan(call, current.rev, (*before).clone(), project, base)?;
+        *landed = true;
+        call.app.mcp.show_agent(&saved, false);
+        saved
     };
     let smoothing = if dry_run || applied.smooth.is_empty() {
         Vec::new()
@@ -1059,6 +1306,55 @@ fn review_frames_of(call: &ToolCall) -> Result<Vec<i64>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_says_everything_wrong_once() {
+        let clip = |start: i64| json!({"type":"solid","track":"v1","start":start,"duration":10});
+        let mut p = Project::new("p".into(), "one".into(), Default::default());
+        let refused = apply_with(
+            &mut p,
+            &[
+                json!({"op":"add","as":"a","clip":clip(0)}),
+                json!({"op":"desktop","as":"screen","start":0}),
+                json!({"op":"update","select":{"ids":[{"$ref":"screen"}]},"patch":{"start":5}}),
+                json!({"op":"spin"}),
+                json!({"op":"update","select":{"ids":[{"$ref":"a"}]},"patch":{"start":20}}),
+            ],
+        )
+        .err()
+        .unwrap();
+        assert!(
+            refused.starts_with("operation 2: desktop is retired"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("; operation 4: unknown op spin"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("operation 3") && !refused.contains("operation 5"),
+            "{refused}"
+        );
+        assert!(refused.ends_with("; nothing saved"));
+    }
+
+    /// The guide offers nothing the tool always refuses.
+    #[test]
+    fn no_retired_operation_is_offered() {
+        let declared: Value = serde_json::from_str(include_str!("../tools.json")).unwrap();
+        for name in ["apply_edit_plan", "build_edit_stage"] {
+            let tool = declared
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            let words = tool.to_string();
+            for op in RETIRED.iter().filter(|op| op.contains('_')) {
+                assert!(!words.contains(op), "{name} offers {op}");
+            }
+        }
+    }
 
     #[test]
     fn restored_plan_operations_are_offered() {

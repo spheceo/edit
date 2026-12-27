@@ -54,7 +54,7 @@ use edit_core::Creator;
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::Method;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, watch, Notify};
@@ -79,7 +79,7 @@ pub const WAKE_RENEW_UNDER_MS: u64 = 5 * 60_000;
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// Who's signed in.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Person {
     /// The account's id (the token's `sub`).
     pub sub: String,
@@ -339,12 +339,6 @@ pub struct Status {
     renewal: Option<Trouble>,
     accounts: String,
     required: bool,
-}
-
-impl Status {
-    pub fn signed_in(&self) -> bool {
-        self.signed_in
-    }
 }
 
 /// The sign-in of one Edit home.
@@ -657,7 +651,7 @@ impl Accounts {
             .connect_timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_default();
-        Self {
+        let me = Self {
             home: home.to_path_buf(),
             http,
             settings: RwLock::new(Settings::from_env()),
@@ -684,7 +678,10 @@ impl Accounts {
             devices: AtomicU64::new(0),
             polling: watch::channel(false).0,
             noticed: Mutex::new(Vec::new()),
-        }
+        };
+        // The lists answered before the sign-in is restored are its person's alone too.
+        me.publish_signed();
+        me
     }
 
     pub fn home(&self) -> &Path {
@@ -736,6 +733,11 @@ impl Accounts {
         state.access.is_some() || state.kept
     }
 
+    /// Whether the person signed in now is an admin: never one only shown from the last run (`seen`).
+    pub fn is_admin(&self) -> bool {
+        self.has_session() && self.state.lock().admin
+    }
+
     /// Who's signed in, as a new project records its creator; `None` signed out.
     pub fn creator(&self) -> Option<Creator> {
         creator_of(self.state.lock().person.as_ref())
@@ -775,8 +777,28 @@ impl Accounts {
         }
     }
 
-    fn keep_who(&self, sub: Option<&str>) {
-        match who::write(&self.home, sub) {
+    /// Who's signed in and what they may do: while the token kept is still being renewed (Edit's start, or no network
+    /// yet), as they were when Edit last ran. The page opens on their work at once, and nothing leaves this computer
+    /// for them before the renewal (`token_when_ready`).
+    fn seen(&self) -> Option<who::Shown> {
+        let last = self
+            .kept_who
+            .lock()
+            .as_ref()
+            .and_then(|kept| kept.shown.clone());
+        let state = self.state.lock();
+        match &state.person {
+            Some(person) => Some(who::Shown {
+                person: person.clone(),
+                perms: state.perms.clone(),
+                admin: state.admin,
+            }),
+            None => last.filter(|_| state.kept || state.restoring),
+        }
+    }
+
+    fn keep_who(&self, sub: Option<&str>, shown: Option<who::Shown>) {
+        match who::keep(&self.home, sub, shown) {
             Ok(kept) => *self.kept_who.lock() = Some(kept),
             Err(error) => diag::warn("accounts", &format!("keeping who's signed in: {error}")),
         }
@@ -840,19 +862,24 @@ impl Accounts {
     pub fn status(&self) -> Status {
         let now = now_ms();
         let trouble = self.renewal_trouble();
+        let (person, perms, admin) = self.seen().map_or_else(Default::default, |seen| {
+            (Some(seen.person), seen.perms, seen.admin)
+        });
         let settings = self.settings.read();
         let state = self.state.lock();
         Status {
-            signed_in: (state.person.is_some() && state.access.is_some()) || state.kept,
+            signed_in: (state.person.is_some() && state.access.is_some())
+                || state.kept
+                || (state.restoring && person.is_some()),
             restoring: state.restoring,
             available: if state.person.is_some() {
                 Some(true)
             } else {
                 state.available
             },
-            person: state.person.clone(),
-            perms: state.perms.clone(),
-            admin: state.admin,
+            person,
+            perms,
+            admin,
             signing_in: state
                 .pending
                 .as_ref()
@@ -1092,7 +1119,10 @@ impl Accounts {
         if !had_good {
             crate::offboard::signed_in(&self.home);
         }
-        self.keep_who(text("sub").as_deref().filter(|sub| !sub.is_empty()));
+        self.keep_who(
+            text("sub").as_deref().filter(|sub| !sub.is_empty()),
+            self.seen(),
+        );
         self.publish_signed();
         self.ensure_renewer();
         self.wake.notify_one();
@@ -1106,17 +1136,13 @@ impl Accounts {
 
     /// Who's signed in, as the store reads it.
     fn publish_signed(&self) {
-        let (granted, creator) = {
-            let state = self.state.lock();
-            let granted = match &state.person {
-                Some(_) if !state.admin => {
-                    Some(state.perms.iter().cloned().collect::<HashSet<_>>())
-                }
-                _ => None,
-            };
-            (granted, creator_of(state.person.as_ref()))
-        };
-        self.signed.set(granted, creator);
+        let seen = self.seen();
+        let granted = seen
+            .as_ref()
+            .filter(|seen| !seen.admin)
+            .map(|seen| seen.perms.iter().cloned().collect::<HashSet<_>>());
+        self.signed
+            .set(granted, creator_of(seen.as_ref().map(|seen| &seen.person)));
     }
 
     fn forget(&self, problem: Option<String>) {
@@ -1132,7 +1158,7 @@ impl Accounts {
             state.refused_token = None;
             state.due = None;
         }
-        self.keep_who(None);
+        self.keep_who(None, None);
         self.publish_signed();
         self.changed(SessionChange::SignedOut);
     }

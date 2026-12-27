@@ -4,10 +4,17 @@
 //!
 //! A cloud project's first video chooses local-first storage. Build its files before writing the project,
 //! then enqueue their uploads. Existing projects with legacy cloud video stay on their original path.
+//!
+//! A script's footage is got ready file by file as its downloads land (`Arrived`), while the rest still come: its
+//! master and working copy made, its thumbnails and waveform begun, and its words heard when the script times a cut by
+//! them. The import then only takes what's there. Before, every download came first, then every copy, and then each
+//! file was heard once the one before it had been.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use edit_core::{MediaKind, Project, TrackKind};
 use edit_engine::media::Probe;
@@ -80,10 +87,135 @@ pub(crate) enum Preparation {
 
 pub(crate) type Progress<'a> = Option<&'a dyn Fn(Preparation)>;
 
+/// A script's footage being got ready, by the file each was cut into.
+#[derive(Default)]
+pub(crate) struct Arrived(parking_lot::Mutex<HashMap<PathBuf, Coming>>);
+
+struct Coming {
+    ready: mpsc::Receiver<Ready>,
+    /// The copy's percent, or `PREPARING` or `QUEUED`.
+    stage: Arc<AtomicU8>,
+}
+
+struct Ready {
+    item: Made,
+    prepared: local_first::Prepared,
+    pins: crate::file_pins::Pins,
+}
+
+const PREPARING: u8 = 254;
+const QUEUED: u8 = 255;
+
+impl Arrived {
+    /// Gets `file` ready for project `id` beside the downloads still coming, its words too when `hear`. One that can't
+    /// be is left for the import itself, which says why.
+    pub fn get_ready(&self, app: &Arc<App>, id: &str, file: &Path, hear: bool) {
+        let (made, ready) = mpsc::channel();
+        let stage = Arc::new(AtomicU8::new(QUEUED));
+        let coming = Coming {
+            ready,
+            stage: Arc::clone(&stage),
+        };
+        self.0.lock().insert(file.to_path_buf(), coming);
+        let (app, id, file) = (Arc::clone(app), id.to_owned(), file.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            let report = |now| {
+                let now = match now {
+                    Preparation::Queued => QUEUED,
+                    Preparation::Preparing => PREPARING,
+                    Preparation::Encoding(percent) => percent.min(100),
+                };
+                stage.store(now, Ordering::Relaxed);
+            };
+            let begin = |item: &Made, whole: bool| {
+                app.media.ensure(&item.path, &item.probe, whole);
+                if hear && item.probe.has_audio {
+                    crate::hearing::transcribe(&app, &item.path, true, &[], false, true);
+                }
+            };
+            let Some(item) = arrived_video(&file) else {
+                return;
+            };
+            // A project only this computer has plays the file where it is.
+            if !crate::cloud_media::cloud_project(&app, &id) {
+                return begin(&item, false);
+            }
+            if let Some(ready) = ready_one(&app, &id, item, &report) {
+                begin(&ready.item, true);
+                let _ = made.send(ready);
+            }
+        });
+    }
+
+    fn has(&self, file: &Path) -> bool {
+        self.0.lock().contains_key(file)
+    }
+
+    /// `file` once it's ready; `None` when it isn't one of these or couldn't be. Ends with that file's own work, which
+    /// lets go of its side however it ends.
+    fn take(&self, file: &Path, report: &dyn Fn(Preparation)) -> Option<Ready> {
+        let coming = self.0.lock().remove(file)?;
+        let mut last = None;
+        loop {
+            match coming.ready.recv_timeout(Duration::from_millis(250)) {
+                Ok(ready) => return Some(ready),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let now = coming.stage.load(Ordering::Relaxed);
+            if last.replace(now) != Some(now) {
+                report(match now {
+                    QUEUED => Preparation::Queued,
+                    PREPARING => Preparation::Preparing,
+                    percent => Preparation::Encoding(percent),
+                });
+            }
+        }
+    }
+}
+
+/// The video at `file`, as an import finds it.
+fn arrived_video(file: &Path) -> Option<Made> {
+    let path = crate::drives::file_blocking(file, |path| path.canonicalize()).ok()?;
+    let probe = is_media_path(&path)
+        .then(|| edit_engine::media::probe(&path).ok())
+        .flatten()
+        .filter(|probe| probe.kind == MediaKind::Video)?;
+    Some(Made {
+        name: file_name(&path),
+        path: path.to_string_lossy().into_owned(),
+        probe,
+    })
+}
+
+fn ready_one(app: &App, id: &str, mut item: Made, report: &dyn Fn(Preparation)) -> Option<Ready> {
+    if !local_first::eligible(&app.store.get(id)?.project) {
+        return None;
+    }
+    let _active = Importing::new(&app.cloud_media.importing);
+    crate::cache_cleanup::admit_video_batch(app, working_bytes(&item.probe)).ok()?;
+    let prepared = local_first::prepare(app, &mut item, "script", Some(report)).ok()?;
+    let pins = prepared.pin_uploads();
+    Some(Ready {
+        item,
+        prepared,
+        pins,
+    })
+}
+
+/// About how much a video's working copy takes.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+#[allow(clippy::cast_sign_loss)]
+fn working_bytes(probe: &Probe) -> u64 {
+    let rate = edit_engine::media::cloud_proxy_bitrate(probe.width, probe.height)
+        + if probe.has_audio { 160_000 } else { 0 };
+    (probe.duration.max(0.) * rate as f64 / 8.).ceil() as u64
+}
+
 #[derive(Clone, Copy)]
 enum Placement<'a> {
     Bin,
-    Script(&'a dyn Fn(usize, usize, Preparation)),
+    Script(&'a dyn Fn(usize, usize, Preparation), &'a Arrived),
     Timeline,
     Earlier(Option<&'a str>),
     /// The clear picture standing in for the effect of this name until its render lands.
@@ -95,9 +227,11 @@ pub(crate) fn script_media(
     app: &App,
     id: &str,
     paths: &[(String, Option<String>)],
+    arrived: &Arrived,
     report: &dyn Fn(usize, usize, Preparation),
 ) -> Result<Imported, String> {
-    import_files(app, id, paths, Placement::Script(report), "script")
+    let placement = Placement::Script(report, arrived);
+    import_files(app, id, paths, placement, "script")
 }
 
 /// A regenerated earlier-video excerpt keeps its media ID so every clip
@@ -251,17 +385,22 @@ fn import_files(
     let _inputs = crate::file_pins::pin(items.iter().map(|item| &item.path));
     let mut staged = Vec::new();
     if crate::cloud_media::cloud_project(app, id) {
+        let arrived = match placement {
+            Placement::Script(_, arrived) => Some(arrived),
+            _ => None,
+        };
+        // What arrived already has its room.
         let bytes = items
             .iter()
-            .map(|item| &item.probe)
-            .filter(|p| p.kind == MediaKind::Video)
-            .map(|p| {
-                let rate = edit_engine::media::cloud_proxy_bitrate(p.width, p.height)
-                    + if p.has_audio { 160_000 } else { 0 };
-                p.duration.max(0.) * rate as f64 / 8.
+            .zip(&inputs)
+            .filter(|(item, _)| item.probe.kind == MediaKind::Video)
+            .filter(|(_, input)| {
+                !arrived
+                    .zip(input.as_ref())
+                    .is_some_and(|(arrived, input)| arrived.has(input))
             })
-            .sum::<f64>()
-            .ceil() as u64;
+            .map(|(item, _)| working_bytes(&item.probe))
+            .sum();
         crate::cache_cleanup::admit_video_batch(app, bytes)?;
         let local = app
             .store
@@ -274,14 +413,23 @@ fn import_files(
         items.retain_mut(|item| {
             current += 1;
             let report = |stage| {
-                if let Placement::Script(report) = placement {
+                if let Placement::Script(report, _) = placement {
                     report(current, total, stage);
                 }
             };
-            let progress: Progress = matches!(placement, Placement::Script(_)).then_some(&report);
+            let progress: Progress = arrived.is_some().then_some(&report);
             let input = paths.next();
             let source = item.path.clone();
-            let incoming = if local && item.probe.kind == MediaKind::Video {
+            let video = local && item.probe.kind == MediaKind::Video;
+            let there = arrived
+                .zip(input.as_ref().and_then(|input| input.as_ref()))
+                .and_then(|(arrived, input)| arrived.take(input, &report))
+                .filter(|ready| ready.prepared.local_video == video);
+            let incoming = if let Some(ready) = there {
+                *item = ready.item;
+                staged.push(ready.pins);
+                Ok(ready.prepared)
+            } else if video {
                 local_first::prepare(app, item, origin, progress)
             } else {
                 local_first::shared(
@@ -315,7 +463,7 @@ fn import_files(
         });
     }
     // A disk-space retry with no completed media must not save an empty revision every five minutes.
-    if items.is_empty() && matches!(placement, Placement::Script(_)) {
+    if items.is_empty() && matches!(placement, Placement::Script(..)) {
         return Ok(Imported {
             rev: app.store.get(id).ok_or("the project is gone")?.rev,
             errors,

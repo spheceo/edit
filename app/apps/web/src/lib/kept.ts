@@ -1,21 +1,49 @@
 import { useCallback, useState } from "react";
 
-/** The last answer each screen had, kept for this tab (and its reloads). */
-const memory = new Map<string, unknown>();
+import { hosted, selected } from "./devices";
 
-function load<T>(key: string, initial: T): T {
+/**
+ * The last answer each screen had: at once on coming back to it, on a reload, and in Edit on this computer the next time
+ * it opens too, so Home is there as it was left while the team's lists are read again. The website and another
+ * computer's Edit keep it for the tab alone (a browser that may not be this person's).
+ */
+const memory = new Map<string, unknown>();
+const store = (): Storage => (hosted || selected !== null ? sessionStorage : localStorage);
+/** Longer than this isn't kept (characters): drafts and settings share the same few MB. */
+const MOST = 1_000_000;
+/** What each key holds in the store now: a poll that brought nothing new writes nothing. */
+const written = new Map<string, string>();
+/** Whose it is has been said (`keepFor`): until then nothing kept from an earlier time is shown. */
+let known = false;
+
+export function load<T>(key: string, initial: T): T {
   if (memory.has(key)) return memory.get(key) as T;
+  if (!known) return initial;
   try {
-    const saved = sessionStorage.getItem(`edit.kept.${key}`);
+    const saved = store().getItem(`edit.kept.${key}`);
     if (saved !== null) {
       const value = JSON.parse(saved) as T;
       memory.set(key, value);
+      written.set(key, saved);
       return value;
     }
   } catch {
     // Nothing kept, or not readable: start from `initial`.
   }
   return initial;
+}
+
+export function keep(key: string, value: unknown) {
+  memory.set(key, value);
+  try {
+    const text = JSON.stringify(value);
+    if (written.get(key) === text) return;
+    written.set(key, text);
+    if (text.length > MOST) store().removeItem(`edit.kept.${key}`);
+    else store().setItem(`edit.kept.${key}`, text);
+  } catch {
+    // No room: kept in memory only.
+  }
 }
 
 const WHO = "edit.kept.who";
@@ -28,15 +56,18 @@ const WHO = "edit.kept.who";
 export function keepFor(who: string): boolean {
   let was: string | null = null;
   try {
-    was = sessionStorage.getItem(WHO);
+    was = store().getItem(WHO);
   } catch {
-    // No session storage: memory only.
+    // No storage: memory only.
   }
+  known = true;
   if (was === who) return false;
   memory.clear();
+  written.clear();
   try {
-    for (const key of Object.keys(sessionStorage)) if (key.startsWith("edit.kept.")) sessionStorage.removeItem(key);
-    sessionStorage.setItem(WHO, who);
+    const kept = store();
+    for (const key of Object.keys(kept)) if (key.startsWith("edit.kept.")) kept.removeItem(key);
+    kept.setItem(WHO, who);
   } catch {
     // As above.
   }
@@ -55,12 +86,7 @@ export function useKept<T>(key: string, initial: T): [T, (next: T | ((previous: 
     (next: T | ((previous: T) => T)) => {
       setValue((previous) => {
         const value = typeof next === "function" ? (next as (previous: T) => T)(previous) : next;
-        memory.set(key, value);
-        try {
-          sessionStorage.setItem(`edit.kept.${key}`, JSON.stringify(value));
-        } catch {
-          // Too big for the session: kept in memory only.
-        }
+        keep(key, value);
         return value;
       });
     },

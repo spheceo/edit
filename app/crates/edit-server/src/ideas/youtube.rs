@@ -207,7 +207,9 @@ pub(crate) fn turned_away_by(error: &str) {
     }
 }
 
-/// Up to three more rounds over fifteen minutes. Wait out a direct cooldown before the next round.
+/// More rounds over fifteen minutes. Straight from this computer, up to three, each after the cooldown. Through the
+/// proxy, sooner and as many as fit: a round there is three addresses YouTube hasn't turned away, so this computer's
+/// own cooldown is nothing to wait for. Waiting it out held three scripts up for 44, 56 and 62 minutes (#244).
 pub(crate) struct Retry {
     deadline: Instant,
     round: usize,
@@ -225,14 +227,19 @@ impl Retry {
         self.deadline
     }
 
-    pub(crate) fn next(&mut self, cooldown: Duration) -> Option<u64> {
-        let wait = self.delay(Instant::now(), cooldown)?;
+    /// How long the next round waits (`proxied`: it has addresses of its own to ask from); `None` once they're done.
+    pub(crate) fn next(&mut self, cooldown: Duration, proxied: bool) -> Option<u64> {
+        let wait = self.delay(Instant::now(), cooldown, proxied)?;
         self.round += 1;
         u64::try_from(wait.as_millis()).ok()
     }
 
-    fn delay(&self, now: Instant, cooldown: Duration) -> Option<Duration> {
-        let wait = Duration::from_secs(*[10, 60, 120].get(self.round)?).max(cooldown);
+    fn delay(&self, now: Instant, cooldown: Duration, proxied: bool) -> Option<Duration> {
+        let wait = if proxied {
+            Duration::from_secs(*[5, 10, 20, 40, 60, 90].get(self.round).unwrap_or(&120))
+        } else {
+            Duration::from_secs(*[10, 60, 120].get(self.round)?).max(cooldown)
+        };
         (now + wait < self.deadline).then_some(wait)
     }
 }
@@ -1294,19 +1301,32 @@ mod tests {
     #[test]
     fn retry_schedule_allows_three_more_rounds_within_fifteen_minutes() {
         let mut retry = Retry::new();
-        assert_eq!(retry.next(Duration::ZERO), Some(10_000));
-        assert_eq!(retry.next(COOLDOWN), Some(600_000));
-        assert_eq!(retry.next(Duration::ZERO), Some(120_000));
-        assert_eq!(retry.next(Duration::ZERO), None);
+        assert_eq!(retry.next(Duration::ZERO, false), Some(10_000));
+        assert_eq!(retry.next(COOLDOWN, false), Some(600_000));
+        assert_eq!(retry.next(Duration::ZERO, false), Some(120_000));
+        assert_eq!(retry.next(Duration::ZERO, false), None);
+
+        // Through the proxy this computer's cooldown isn't waited for, and the rounds go on to the deadline.
+        let mut retry = Retry::new();
+        let waits: Vec<_> = (0..8).map(|_| retry.next(COOLDOWN, true)).collect();
+        assert_eq!(
+            waits,
+            [5, 10, 20, 40, 60, 90, 120, 120].map(|seconds| Some(seconds * 1000))
+        );
+        let late = retry.deadline - Duration::from_secs(100);
+        assert_eq!(retry.delay(late, COOLDOWN, true), None);
 
         let retry = Retry::new();
         let late = retry.deadline - Duration::from_secs(9);
-        assert_eq!(retry.delay(late, Duration::ZERO), None);
+        assert_eq!(retry.delay(late, Duration::ZERO, false), None);
         assert_eq!(
-            retry.delay(late - Duration::from_secs(2), Duration::ZERO),
+            retry.delay(late - Duration::from_secs(2), Duration::ZERO, false),
             Some(Duration::from_secs(10))
         );
-        assert_eq!(retry.delay(late - Duration::from_secs(2), COOLDOWN), None);
+        assert_eq!(
+            retry.delay(late - Duration::from_secs(2), COOLDOWN, false),
+            None
+        );
     }
 
     #[test]

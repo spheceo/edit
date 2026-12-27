@@ -32,7 +32,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/projects/{id}/effects", get(list))
         .route("/api/projects/{id}/effects/render", post(start))
         .route("/api/projects/{id}/effects/cancel", post(cancel))
-        .route("/api/effects/{*rest}", get(file))
+        .route("/api/effects/{*rest}", get(file).post(picture))
         .route("/v1/3dtiles/{*rest}", get(tiles))
 }
 
@@ -127,6 +127,13 @@ async fn file(
         &segments,
     )
     .await
+}
+
+/// A frame a render's own page hands back.
+async fn picture(State(app): State<Arc<App>>, uri: Uri, request: Request) -> ApiResult<Response> {
+    let rest = uri.path().strip_prefix("/api/effects/").unwrap_or("");
+    let segments: Vec<String> = rest.split('/').map(effects::decode_segment).collect();
+    effects::serve::picture(&app, &segments, request.into_body()).await
 }
 
 async fn tiles(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {

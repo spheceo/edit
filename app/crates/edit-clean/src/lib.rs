@@ -15,7 +15,7 @@ pub mod remove;
 
 pub use detect::{Detection, Kind, Span};
 pub use frame::{Frame, Gray, Time};
-pub use pipeline::{PipelineStats, RegionStats, Repair, Searches};
+pub use pipeline::{Found, PipelineStats, RegionStats, Repair, Searches, Times};
 pub use remove::{
     parse_custom_region, parse_override, parse_range_override, parse_time, smooth_fill_region,
     smooth_fill_temporal, texture_fill_region, texture_fill_temporal, ComputeDevice, CustomRegion,

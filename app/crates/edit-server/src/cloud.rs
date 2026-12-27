@@ -13,7 +13,11 @@
 //!   keeps), so after a restart only the rest go up. Journals older than R2
 //!   keeps an upload (7 days) are let go at start.
 //! - Downloads go through `dest.partial` (`dest.partial.etag` says which
-//!   version it holds), carried on with Range and If-Range.
+//!   version it holds): 4 MiB pieces, eight at once over all of them (two
+//!   while somebody watches a play), as one connection gets a fraction of a
+//!   far line. They're written in order, so what's there is always the
+//!   file's start and a later call carries on from its end; each piece is
+//!   tried four times, from where it got to.
 //! - A transfer that moves under 1 KB/s for a minute is given up on.
 //! - A Convex query is tried three times (30 s each); a mutation or an action
 //!   once (120 s), as its answer may have been lost after it landed.
@@ -63,6 +67,13 @@ const JOURNAL_KEPT_MS: u64 = 7 * 86_400_000;
 const LANDED_KEPT: usize = 20_000;
 /// How much of a request's body is handed over at a time.
 const PUT_CHUNK: usize = 256 * 1024;
+/// A download's piece, held in memory until those before it are written.
+const PIECE: u64 = 4 * MIB;
+const PIECES_AT_ONCE: usize = 8;
+/// How many pieces' worth one takes while somebody watches a play, which reads the same line.
+const PIECE_BESIDE_PLAY: u32 = 4;
+/// A signed link is used this long, of the hour it lasts.
+const SIGNED_MS: u64 = 50 * 60 * 1000;
 const NOT_THERE: &str = " isn't in the cloud";
 const RELAY: &str = "Edit's relay";
 
@@ -754,6 +765,8 @@ pub fn convex_value(answer: Value) -> Result<Value, ConvexFailure> {
     }
 }
 
+pub mod growing;
+mod known;
 mod pace;
 
 /// Edit's cloud, for one server.
@@ -770,6 +783,10 @@ pub struct Cloud {
     asked_r2: Mutex<HashMap<String, u64>>,
     /// R2 sizes used by cache eviction. Backfill and cleanup share answers.
     pub(crate) original_checks: crate::cache_cleanup::Originals,
+    /// What's in the exports and review files sent before.
+    known: Arc<known::Store>,
+    /// Every download's pieces take their turns from this.
+    pieces: tokio::sync::Semaphore,
 }
 
 impl Cloud {
@@ -785,6 +802,8 @@ impl Cloud {
             never_up: Mutex::new(HashSet::new()),
             asked_r2: Mutex::new(HashMap::new()),
             original_checks: Default::default(),
+            known: Arc::default(),
+            pieces: tokio::sync::Semaphore::new(PIECES_AT_ONCE),
         }
     }
 
@@ -816,6 +835,7 @@ impl Cloud {
         let Some(dir) = self.journals_dir() else {
             return;
         };
+        known::prune(&dir, Duration::from_secs(30 * 24 * 60 * 60));
         let Ok(names) = std::fs::read_dir(&dir) else {
             return;
         };
@@ -1246,7 +1266,7 @@ impl Cloud {
         Ok(etag)
     }
 
-    /// One part, retried with a fresh URL; its ETag.
+    /// One part, retried with a fresh URL, or copied from a file that has it already (known.rs); its ETag.
     async fn put_part(
         &self,
         key: &str,
@@ -1256,6 +1276,10 @@ impl Cloud {
         progress: &Progress,
     ) -> Result<String, CloudError> {
         let length = u64::try_from(data.len()).unwrap_or(0);
+        if let Some(etag) = self.part_there(key, upload_id, number, &data).await {
+            progress.add(length);
+            return Ok(etag);
+        }
         self.retry(&format!("part {number} of {key}"), || {
             let data = Arc::clone(&data);
             async move {
@@ -1288,6 +1312,7 @@ impl Cloud {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        self.never_whole(upload_id);
         let me = Arc::clone(self);
         let (key, upload_id) = (key.to_owned(), upload_id.to_owned());
         runtime.spawn(async move {
@@ -1434,6 +1459,8 @@ impl Cloud {
                 )));
             }
         }
+        self.landed_whole(&done.key, &done.upload_id, done.part, count)
+            .await;
         Ok(())
     }
 
@@ -1705,6 +1732,26 @@ impl Cloud {
         }
     }
 
+    /// The upload of `key` begun here goes on from `path`: another file of the very same bytes.
+    pub(crate) async fn hand_upload(&self, key: &str, path: &Path) {
+        let (Some(file), Ok(meta)) = (self.journal_path(key), tokio::fs::metadata(path).await)
+        else {
+            return;
+        };
+        let _ = blocking(move || {
+            if let Some(held) = read_journal(&file).filter(|held| held.size == meta.len()) {
+                let _ = write_journal(
+                    &file,
+                    &Journal {
+                        mtime_ms: mtime_ms(&meta),
+                        ..held
+                    },
+                );
+            }
+        })
+        .await;
+    }
+
     /// Lets go of a resumable upload of `key` begun here (the object got there another way).
     pub async fn forget_upload(self: &Arc<Self>, key: &str) {
         let Some(file) = self.journal_path(key) else {
@@ -1773,10 +1820,8 @@ impl Cloud {
             })
             .await??;
         }
-        self.retry(&format!("download of {key}"), || {
-            self.fetch_rest(key, &object, &partial, report.as_ref())
-        })
-        .await?;
+        self.fetch_rest(key, &object, &partial, report.as_ref())
+            .await?;
         let (partial_now, dest_now, version_now, size) = (
             partial.clone(),
             dest.to_path_buf(),
@@ -1804,7 +1849,7 @@ impl Cloud {
         Ok(())
     }
 
-    /// One try at getting the rest of `object` into `partial`.
+    /// Gets the rest of `object` into `partial`, several pieces at once and written in order.
     async fn fetch_rest(
         &self,
         key: &str,
@@ -1812,36 +1857,106 @@ impl Cloud {
         partial: &Path,
         report: Option<&Report>,
     ) -> Result<(), CloudError> {
-        let sizing = partial.to_path_buf();
-        let size = object.size;
-        let have = blocking(move || {
-            let meta = std::fs::metadata(&sizing).ok();
-            let have = meta.as_ref().map_or(0, std::fs::Metadata::len);
-            if have > size {
-                let _ = std::fs::remove_file(&sizing);
-                return (0, false);
+        let (opening, size) = (partial.to_path_buf(), object.size);
+        let (file, have) = blocking(move || {
+            let have = std::fs::metadata(&opening).map_or(0, |meta| meta.len());
+            // More than there is isn't its start.
+            let have = if have > size { 0 } else { have };
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(have > 0)
+                .write(true)
+                .truncate(have == 0)
+                .open(&opening)
+                .map(|file| (Arc::new(Mutex::new(file)), have))
+                .map_err(|error| CloudError::Local(io_message(&error, &opening)))
+        })
+        .await??;
+        let signed = tokio::sync::Mutex::new((String::new(), 0));
+        let starts = std::iter::successors((have < size).then_some(have), |from| {
+            Some(from + PIECE).filter(|next| *next < size)
+        });
+        let mut pieces = futures_util::stream::iter(
+            starts.map(|from| self.piece(key, object, &signed, from, PIECE.min(size - from))),
+        )
+        .buffered(PIECES_AT_ONCE);
+        let mut received = have;
+        while let Some(piece) = pieces.next().await {
+            let bytes = match piece {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    // It isn't the object that was begun: nothing here is any use.
+                    if matches!(error, CloudError::Service(ServiceError::Mismatch { .. })) {
+                        let removing = partial.to_path_buf();
+                        let _ = blocking(move || std::fs::remove_file(&removing)).await;
+                    }
+                    return Err(error);
+                }
+            };
+            received += bytes.len() as u64;
+            let (writing, path) = (Arc::clone(&file), partial.to_path_buf());
+            blocking(move || {
+                use std::io::Write;
+                writing
+                    .lock()
+                    .write_all(&bytes)
+                    .map_err(|error| CloudError::Local(io_message(&error, &path)))
+            })
+            .await??;
+            if let Some(report) = report {
+                report(received, size);
             }
-            (have, meta.is_some())
+        }
+        Ok(())
+    }
+
+    /// `length` bytes of `object` from `from`. What a failed try got is kept for the next.
+    async fn piece(
+        &self,
+        key: &str,
+        object: &Head,
+        signed: &tokio::sync::Mutex<(String, u64)>,
+        from: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, CloudError> {
+        let turns = if edit_engine::util::playing() {
+            PIECE_BESIDE_PLAY
+        } else {
+            1
+        };
+        // A file of one piece never waits behind a video's hundreds.
+        let _turn = if object.size > PIECE {
+            Some(self.pieces.acquire_many(turns).await)
+        } else {
+            None
+        };
+        let got = Mutex::new(Vec::new());
+        self.retry(&format!("download of {key}"), || {
+            self.piece_once(key, object, signed, from, length, &got)
         })
         .await?;
-        if have.0 == object.size && have.1 {
-            return Ok(());
-        }
-        let have = have.0;
-        let url = self.presign(key, Verb::Get, Some(3600), false).await?;
-        let mut headers = HeaderMap::new();
-        if have > 0 {
-            if let Ok(range) = HeaderValue::from_str(&format!("bytes={have}-")) {
-                headers.insert("range", range);
+        Ok(got.into_inner())
+    }
+
+    async fn piece_once(
+        &self,
+        key: &str,
+        object: &Head,
+        signed: &tokio::sync::Mutex<(String, u64)>,
+        from: u64,
+        length: u64,
+        got: &Mutex<Vec<u8>>,
+    ) -> Result<(), CloudError> {
+        let url = {
+            let mut signed = signed.lock().await;
+            if now_ms().saturating_sub(signed.1) > SIGNED_MS {
+                let url = self.presign(key, Verb::Get, Some(3600), false).await?;
+                *signed = (url, now_ms());
             }
-            if let Some(etag) = object
-                .etag
-                .as_deref()
-                .and_then(|etag| HeaderValue::from_str(etag).ok())
-            {
-                headers.insert("if-range", etag);
-            }
-        }
+            signed.0.clone()
+        };
+        let begins = from + got.lock().len() as u64;
+        let last = from + length - 1;
         let window = self.timing().stall;
         let unreached = |said: String, stalled: bool| -> CloudError {
             if stalled {
@@ -1859,6 +1974,10 @@ impl Cloud {
                 .into()
             }
         };
+        let mut headers = HeaderMap::new();
+        if let Ok(range) = HeaderValue::from_str(&format!("bytes={begins}-{last}")) {
+            headers.insert("range", range);
+        }
         // A server can accept a connection without sending even the headers.
         // Bound that wait too, without a wall-clock limit on a moving download.
         let request = self.line.client().get(&url).headers(headers).send();
@@ -1883,32 +2002,32 @@ impl Cloud {
             }
         };
         let status = response.status().as_u16();
-        let answered = response
-            .headers()
-            .get("etag")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_owned();
-        let mismatch_of = |message: String| CloudError::mismatch(message);
-        let removing = partial.to_path_buf();
-        let start_over = || async move {
-            let _ = blocking(move || std::fs::remove_file(&removing)).await;
+        let header = |name: &str| {
+            let value = response.headers().get(name)?;
+            value.to_str().ok().map(str::trim).map(str::to_owned)
         };
+        let answered = header("etag").unwrap_or_default();
         if let Some(etag) = object.etag.as_deref() {
             if !answered.is_empty() && strong_etag(&answered) != strong_etag(etag) {
-                start_over().await;
-                return Err(mismatch_of(format!(
+                return Err(CloudError::mismatch(format!(
                     "{key} changed while downloading; download it again"
                 )));
             }
         }
+        if status == 416 {
+            return Err(CloudError::mismatch(format!(
+                "downloading {key} (416): The requested range was past the object; starting again"
+            )));
+        }
         if status >= 400 {
-            if status == 416 {
-                start_over().await;
-                return Err(mismatch_of(format!(
-                    "downloading {key} (416): The requested range was past the object; starting again"
-                )));
+            // A link that ran out, on a computer that slept: the next try has a new one.
+            let mut signed = signed.lock().await;
+            if status == 403 && now_ms().saturating_sub(signed.1) > 60_000 {
+                signed.1 = 0;
+                return Err(unreached(
+                    format!("downloading {key} (403): its link ran out"),
+                    false,
+                ));
             }
             return Err(ServiceError::Refused {
                 service: "R2".to_owned(),
@@ -1920,109 +2039,61 @@ impl Cloud {
             }
             .into());
         }
-        if have > 0 && status != 206 {
-            start_over().await;
-            return Err(mismatch_of(format!(
-                "downloading {key} ({status}): HTTP server doesn't seem to support byte ranges. Cannot resume."
+        let whole = begins == 0 && last + 1 == object.size;
+        let ranged = status == 206
+            && header("content-range").is_some_and(|range| {
+                let size = Some(object.size);
+                crate::drive_import::ranged::valid_range(&range, begins, Some(last), size)
+            });
+        if !ranged && !(status == 200 && whole) {
+            return Err(CloudError::mismatch(format!(
+                "downloading {key} ({status}): the server sent a different byte range"
             )));
         }
-        if status == 206
-            && !response
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| {
-                    crate::drive_import::ranged::valid_range(v, have, None, Some(object.size))
-                })
-        {
-            start_over().await;
-            return Err(mismatch_of(format!(
-                "downloading {key}: the server sent a different byte range"
-            )));
-        }
-        let opening = partial.to_path_buf();
-        let file = blocking(move || {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(have > 0)
-                .write(true)
-                .truncate(have == 0)
-                .open(&opening)
-                .map_err(|error| CloudError::Local(io_message(&error, &opening)))
-        })
-        .await??;
-        let file = Arc::new(Mutex::new(file));
         let moved = AtomicU64::new(0);
-        let handed = AtomicBool::new(false);
         let mut stream = response.bytes_stream();
-        let received = AtomicU64::new(have);
         let streamed = watched(
             async {
-                let mut pending: Vec<u8> = Vec::new();
-                let mut reported = std::time::Instant::now();
-                loop {
-                    let next = stream.next().await;
-                    let flush = match &next {
-                        Some(Ok(chunk)) => {
-                            pending.extend_from_slice(chunk);
-                            moved.fetch_add(
-                                u64::try_from(chunk.len()).unwrap_or(0),
-                                Ordering::AcqRel,
-                            );
-                            pending.len() >= 1024 * 1024
-                        }
-                        Some(Err(_)) | None => !pending.is_empty(),
-                    };
-                    if flush {
-                        let bytes = std::mem::take(&mut pending);
-                        let length = u64::try_from(bytes.len()).unwrap_or(0);
-                        let writing = Arc::clone(&file);
-                        let path = partial.to_path_buf();
-                        blocking(move || {
-                            use std::io::Write;
-                            writing
-                                .lock()
-                                .write_all(&bytes)
-                                .map_err(|error| CloudError::Local(io_message(&error, &path)))
-                        })
-                        .await??;
-                        let now = received.fetch_add(length, Ordering::AcqRel) + length;
-                        if let Some(report) = report {
-                            if reported.elapsed() >= Duration::from_millis(250) {
-                                reported = std::time::Instant::now();
-                                report(now, object.size);
-                            }
-                        }
-                    }
-                    match next {
-                        Some(Ok(_)) => {}
-                        Some(Err(error)) => {
-                            return Err(unreached(
-                                format!("downloading {key} ({status}): {}", service::words(&error)),
-                                false,
-                            ))
-                        }
-                        None => return Ok(()),
-                    }
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|error| {
+                        unreached(
+                            format!("downloading {key} ({status}): {}", service::words(&error)),
+                            false,
+                        )
+                    })?;
+                    moved.fetch_add(chunk.len() as u64, Ordering::AcqRel);
+                    got.lock().extend_from_slice(&chunk);
                 }
+                Ok::<(), CloudError>(())
             },
             &moved,
-            &handed,
-            object.size,
+            &AtomicBool::new(false),
+            length,
             window,
             "R2",
         )
         .await;
-        match streamed {
-            Ok(done) => done,
-            Err(stalled) => Err(unreached(
+        streamed.map_err(|stalled| {
+            unreached(
                 format!(
                     "downloading {key} ({status}): {}",
                     stalled.message().trim_start_matches("could not reach R2: ")
                 ),
                 true,
-            )),
+            )
+        })??;
+        let mut got = got.lock();
+        let bytes = got.len() as u64;
+        if bytes == length {
+            return Ok(());
         }
+        if bytes > length {
+            got.clear();
+        }
+        Err(unreached(
+            format!("downloading {key} ({status}): it sent {bytes} bytes of {length}"),
+            false,
+        ))
     }
 
     // ── Convex ──

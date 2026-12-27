@@ -29,8 +29,10 @@ use base64::Engine;
 use common::{Client, Home};
 use edit_core::ScriptBlock;
 use edit_server::cloud::SCRIPT_KEYS;
+use edit_server::mcp::scoped::Server;
 use edit_server::script::docs::{KIND_PROPERTY, SCRIPT_PROPERTY};
 use edit_server::script::locks::{State as LockState, LOCK_PREFIX};
+use edit_server::script::turn_tools;
 use edit_server::script::{cloud as script_cloud, speech, storage, streamed};
 use serde_json::{json, Value};
 
@@ -83,6 +85,8 @@ struct World {
     scripts: BTreeMap<String, Value>,
     calls: Vec<(String, Value)>,
     moves: Vec<Value>,
+    /// What Kanban was asked: ("read", the arguments).
+    kanban: Vec<(String, Value)>,
     /// Docs a script is read from: id → (name, HTML).
     docs: HashMap<String, (String, String)>,
     spoken_audio: HashMap<String, Vec<u8>>,
@@ -94,6 +98,80 @@ struct World {
     hits: Vec<(String, String, String)>,
     /// Requests the relay heard without the person's sign-in.
     unsigned: Vec<String>,
+    /// Drive files' bytes, sent one piece at a time down one line, `line` bytes a second (0: at once).
+    footage: HashMap<String, Vec<u8>>,
+    line: u64,
+    /// The file held back until something was heard, and whether that came while it was.
+    held: Option<String>,
+    overlapped: bool,
+    /// How long a hearing takes, and how many were asked for.
+    hearing: Duration,
+    heard: usize,
+}
+
+/// One internet connection: a file's piece waits for the one before it, whichever file that was.
+static LINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn footage_sent(world: Shared, id: String, bytes: Vec<u8>) -> Response {
+    let sent = footage_stream(world, id, bytes);
+    Body::from_stream(sent).into_response()
+}
+
+/// Whether `id` waits on for a hearing, 20 seconds at most.
+fn still_held(world: &Shared, id: &str, began: std::time::Instant) -> bool {
+    let mut world = world.lock().unwrap();
+    if world.held.as_deref() != Some(id) {
+        return false;
+    }
+    let heard = world.heard > 0;
+    if heard || began.elapsed() > Duration::from_secs(20) {
+        world.overlapped = heard;
+        world.held = None;
+    }
+    world.held.is_some()
+}
+
+fn footage_stream(
+    world: Shared,
+    id: String,
+    bytes: Vec<u8>,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    const PIECE: usize = 256 << 10;
+    futures_util::stream::unfold(
+        (world, id, bytes, 0usize),
+        |(world, id, bytes, at)| async move {
+            if at >= bytes.len() {
+                return None;
+            }
+            let began = std::time::Instant::now();
+            while at == 0 && still_held(&world, &id, began) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let piece = Bytes::copy_from_slice(&bytes[at..(at + PIECE).min(bytes.len())]);
+            let line = world.lock().unwrap().line;
+            if line > 0 {
+                let _turn = LINE.lock().await;
+                tokio::time::sleep(Duration::from_secs_f64(piece.len() as f64 / line as f64)).await;
+            }
+            Some((Ok(piece), (world, id, bytes, at + PIECE)))
+        },
+    )
+}
+
+/// Scribe's answer: the same few words for every file, after `hearing`.
+async fn transcribe(State(world): State<Shared>, _body: Bytes) -> Response {
+    let takes = {
+        let mut world = world.lock().unwrap();
+        world.heard += 1;
+        world.hearing
+    };
+    tokio::time::sleep(takes).await;
+    let word = |text: &str, start: f64, end: f64| json!({"text": text, "start": start, "end": end, "type": "word", "speaker_id": "speaker_0", "logprob": 0.0});
+    Json(json!({
+        "language_code": "eng",
+        "words": [word("Hello", 0.2, 0.5), word("there", 0.6, 0.9), word("officer.", 1.0, 1.4)],
+    }))
+    .into_response()
 }
 
 type Shared = Arc<StdMutex<World>>;
@@ -543,6 +621,20 @@ async fn trello_move(
     Json(json!({ "ok": true, "list": "Scripted" })).into_response()
 }
 
+async fn kanban(
+    State(world): State<Shared>,
+    headers: HeaderMap,
+    Path(does): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    signed(&world, &headers, "kanban");
+    if body["move_to"] == "Nowhere" {
+        return refused(StatusCode::NOT_FOUND, "There's no list called Nowhere.");
+    }
+    world.lock().unwrap().kanban.push((does, body));
+    Json(json!({ "card": "Two stops", "list": "Scripted" })).into_response()
+}
+
 fn google_refused(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": { "message": message } }))).into_response()
 }
@@ -559,6 +651,14 @@ async fn google(
 ) -> Response {
     signed(&world, &headers, &rest);
     let query = decoded(&query.unwrap_or_default());
+    if query.contains("alt=media") {
+        let id = rest.rsplit('/').next().unwrap_or_default().to_owned();
+        let bytes = world.lock().unwrap().footage.get(&id).cloned();
+        return match bytes {
+            Some(bytes) => footage_sent(Arc::clone(&world), id, bytes),
+            None => google_refused(StatusCode::NOT_FOUND, "File not found"),
+        };
+    }
     let mut world = world.lock().unwrap();
     let files = "www.googleapis.com/drive/v3/files";
     if rest == "www.googleapis.com/upload/drive/v3/files" && method == Method::POST {
@@ -709,8 +809,10 @@ async fn mock() -> (String, Shared) {
         .route("/v1/trello/cards", get(trello_cards))
         .route("/v1/trello/card", get(trello_card))
         .route("/v1/trello/card/move", post(trello_move))
+        .route("/v1/kanban/{does}", post(kanban))
         .route("/v1/google/{*rest}", any(google))
         .route("/v1/speech", post(speak))
+        .route("/v1/transcribe", post(transcribe))
         .route("/bing/images/search", get(bing_search))
         .route("/bing/images/async", get(bing_more))
         .route("/img/{name}", get(image))
@@ -745,8 +847,22 @@ fn no_claude(home: &FsPath) -> PathBuf {
 }
 
 /// An Edit on a temporary home with the cloud on, asking the mock, with short waits.
+/// Answering on a port of its own, as cloud footage is read back through it.
+async fn open_served(home: &Home, base: &str) -> Client {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = home.config();
+    config.port = listener.local_addr().unwrap().port();
+    let client = Client::opened(&config);
+    let router = client.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    settled(client, home, base)
+}
+
 fn open(home: &Home, base: &str) -> Client {
-    let client = Client::open(home);
+    settled(Client::open(home), home, base)
+}
+
+fn settled(client: Client, home: &Home, base: &str) -> Client {
     sign_in(&client, base, true);
     let app = &client.app;
     app.agent.use_claude(Some(no_claude(home.path())));
@@ -1033,7 +1149,20 @@ async fn job_of(client: &Client, id: &str) -> Value {
 }
 
 /// Asks with `ask` until `done` holds of the answer: that answer.
-async fn poll<F, Fut>(what: &str, mut ask: F, done: impl Fn(&Value) -> bool) -> Value
+async fn poll<F, Fut>(what: &str, ask: F, done: impl Fn(&Value) -> bool) -> Value
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Value>,
+{
+    poll_for(PATIENCE, what, ask, done).await
+}
+
+async fn poll_for<F, Fut>(
+    most: Duration,
+    what: &str,
+    mut ask: F,
+    done: impl Fn(&Value) -> bool,
+) -> Value
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Value>,
@@ -1044,10 +1173,7 @@ where
         if done(&answer) {
             return answer;
         }
-        assert!(
-            began.elapsed() < PATIENCE,
-            "never happened: {what}: {answer}"
-        );
+        assert!(began.elapsed() < most, "never happened: {what}: {answer}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -2084,8 +2210,16 @@ async fn trello_and_google_docs_answer_through_the_relay() {
         .await;
     assert_eq!(
         error_of(&not_trello),
-        "That isn't a Trello card link (trello.com/c/…)."
+        "That isn't a card's link: open the card on Kanban or Trello and copy its link."
     );
+
+    // The same card by its link on Kanban.
+    let there = "https://kanban.spheceo.com/b/BoArD123/a-board?card=AbCdEf12";
+    let same = client
+        .post("/api/script/trello/card", json!({ "link": there }))
+        .await;
+    assert_eq!(same.json()["url"], card["url"], "{}", same.text());
+    assert_eq!(same.json()["lines"], card["lines"]);
 
     // A card moved to another list; a list the board doesn't have says which it has.
     let moved = client
@@ -2259,7 +2393,9 @@ async fn finish_recording_import(client: &Client, id: &str, error: Option<String
         )
         .await;
     assert_eq!(attached.status, StatusCode::OK, "{}", attached.text());
-    let ended = poll(
+    let ended = poll_for(
+        // `import_speed` waits on a slow line.
+        PATIENCE * 10,
         "the script import finishes",
         || job_of(client, id),
         |reply| {
@@ -2348,6 +2484,148 @@ fn fake_recording_voice(home: &Home, world: &Shared) {
             .spoken_audio
             .insert(text.to_owned(), std::fs::read(path).unwrap());
     }
+}
+
+/// `count` videos of `seconds`, each linked once in a script whose comment names the words it's cut by, imported:
+/// how long that took.
+async fn footage_import(
+    client: &Client,
+    world: &Shared,
+    count: usize,
+    size: &str,
+    seconds: u32,
+    cloud: bool,
+) -> Duration {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut html = String::from("<html><body><p>The Interview</p>");
+    let mut comments = String::new();
+    for n in 0..count {
+        let id = format!("1Footage{n:02}bCdEfGhIjKl");
+        let path = scratch.path().join(format!("{n}.mp4"));
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(format!(
+                "testsrc2=size={size}:rate=30,noise=alls=12:allf=t,eq=gamma=1.{n}"
+            ))
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency={}", 300 + 40 * n))
+            .args(["-t", &seconds.to_string()])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "30",
+                "-g",
+                "30",
+            ])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut world = world.lock().unwrap();
+        world
+            .footage
+            .insert(id.clone(), std::fs::read(&path).unwrap());
+        world
+            .docs
+            .insert(id.clone(), (format!("{n}.mp4"), String::new()));
+        html.push_str(&format!(
+            r##"<p><a href="https://drive.google.com/file/d/{id}/view">(00:00 - 00:02)</a><a href="#cmnt{n}" id="cmnt_ref{n}">[{n}]</a></p>"##
+        ));
+        comments.push_str(&format!(
+            r##"<div><p><a href="#cmnt_ref{n}" id="cmnt{n}">[{n}]</a>Hello....officer</p></div>"##
+        ));
+    }
+    html.push_str(&comments);
+    html.push_str("</body></html>");
+    world
+        .lock()
+        .unwrap()
+        .docs
+        .insert(DOC.to_owned(), ("The Interview".to_owned(), html));
+    client
+        .app
+        .hearing
+        .set_timing(|timing| *timing = edit_server::transcribe::Timing::instant());
+    client.app.hearing.set_poll(Duration::from_millis(50));
+    edit_server::script_import::register(&client.app);
+    let id = client.new_project("The interview").await;
+    if cloud {
+        client.app.cloud_projects.adopt(&id);
+    }
+    let began = std::time::Instant::now();
+    finish_recording_import(client, &id, None).await;
+    let took = began.elapsed();
+    let live = client.app.store.get(&id).unwrap();
+    let blocks = &live.project.script.as_ref().unwrap().blocks;
+    let mut placed = 0;
+    for block in blocks {
+        if let ScriptBlock::Footage { words, clip, .. } = block {
+            assert!(words.is_some(), "{block:?}");
+            let clip = live.project.clip(clip.as_deref().unwrap()).unwrap();
+            let media = live.project.media(clip.media_id().unwrap()).unwrap();
+            assert_eq!(media.cloud.is_some(), cloud);
+            // From "Hello" to "officer.", not the two seconds the script names.
+            assert!(
+                (1.0..1.9).contains(&(f64::from(clip.duration as i32) / live.project.fps())),
+                "cloud {cloud}: {clip:?}"
+            );
+            placed += 1;
+        }
+    }
+    assert_eq!(placed, count);
+    assert_eq!(world.lock().unwrap().heard, count, "each is heard once");
+    took
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scripts_footage_is_made_ready_and_heard_while_the_rest_still_downloads() {
+    if !media_tools() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    for cloud in [true, false] {
+        let (base, world) = mock().await;
+        let home = Home::new();
+        let client = open_served(&home, &base).await;
+        // The last file's first byte waits for a hearing: only an import that gets on with the others has one by then.
+        world.lock().unwrap().held = Some("1Footage02bCdEfGhIjKl".to_owned());
+        footage_import(&client, &world, 3, "320x240", 3, cloud).await;
+        assert!(world.lock().unwrap().overlapped, "cloud {cloud}");
+    }
+}
+
+/// How long a script's import takes over a slow line, for comparing two versions of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn import_speed() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open_served(&home, &base).await;
+    {
+        let mut world = world.lock().unwrap();
+        world.line = 2_300_000;
+        world.hearing = Duration::from_secs(6);
+    }
+    let took = footage_import(&client, &world, 6, "1280x720", 60, true).await;
+    let bytes: usize = world.lock().unwrap().footage.values().map(Vec::len).sum();
+    println!(
+        "import: 6 files, {:.1} MB, all placed after {:.1} s",
+        bytes as f64 / 1e6,
+        took.as_secs_f64()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2535,6 +2813,118 @@ async fn a_failed_recording_upload_is_reported_and_held_narration_pays_for_nothi
             .count(),
         2
     );
+}
+
+/// A chat's tool called at `path`: (failed, its words).
+async fn told(client: &Client, path: &str, name: &str, args: Value) -> (bool, String) {
+    let answer = client
+        .post(
+            path,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }),
+        )
+        .await
+        .json();
+    let result = &answer["result"];
+    assert!(result.is_object(), "{answer}");
+    (
+        result["isError"] == json!(true),
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chats_see_and_move_their_card_on_kanban() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let asked = || std::mem::take(&mut world.lock().unwrap().kanban);
+    let card = "https://trello.com/c/AbCdEf12/two-stops";
+    let there = "https://kanban.spheceo.com/b/BoArD123/a-board?card=ZzYyXx99";
+
+    // A script's chat: its own card when none is named, another by its link, whichever tool the link is given to.
+    let session = Arc::new(turn_tools::Session::new(
+        &client.app,
+        home.path(),
+        &json!({ "id": SCRIPT, "title": "Two stops", "trello": card }),
+    ));
+    let chat = "/mcp/script-turn/kanban";
+    client.app.mcp.scoped.open(
+        Server::ScriptTurn,
+        "kanban",
+        Arc::new(turn_tools::Tools(Arc::clone(&session))),
+    );
+    let (failed, said) = told(&client, chat, "read_kanban", json!({})).await;
+    assert!(!failed && said.contains("Scripted"), "{said}");
+    told(&client, chat, "read_kanban", json!({ "boards": true })).await;
+    told(&client, chat, "read_page", json!({ "url": there })).await;
+    assert!(!session.touched()());
+    told(&client, chat, "change_card", json!({ "move_to": "Done" })).await;
+    // Something was changed, so the turn isn't asked again from the start.
+    assert!(session.touched()());
+    assert_eq!(
+        asked(),
+        [
+            ("read".to_owned(), json!({ "link": card })),
+            ("read".to_owned(), json!({})),
+            ("read".to_owned(), json!({ "link": there })),
+            (
+                "change".to_owned(),
+                json!({ "card": card, "move_to": "Done" })
+            ),
+        ]
+    );
+    let (failed, said) = told(
+        &client,
+        chat,
+        "change_card",
+        json!({ "move_to": "Nowhere" }),
+    )
+    .await;
+    assert!(
+        failed && said == "There's no list called Nowhere.",
+        "{said}"
+    );
+    // The review's notes come from outside the team: not in a turn that has read the board.
+    let (failed, said) = told(&client, chat, "pull_feedback", json!({})).await;
+    assert!(
+        failed && said.contains("read another project or Kanban"),
+        "{said}"
+    );
+    client.app.mcp.scoped.close(Server::ScriptTurn, "kanban");
+
+    // An edit's: the card it was made from, and none for a pasted script that only mentions one.
+    let id = local_project(&client, &base, "Two stops").await;
+    let sourced = |source: &str| {
+        let source = source.to_owned();
+        client
+            .app
+            .store
+            .update(&id, "test", |project| {
+                project.script.get_or_insert_default().source = Some(source);
+                Ok(())
+            })
+            .unwrap();
+    };
+    let edit = format!("/mcp?project={id}&by=edit");
+    sourced(there);
+    let (failed, said) = told(&client, &edit, "read_kanban", json!({})).await;
+    assert!(!failed, "{said}");
+    assert_eq!(
+        asked(),
+        [(
+            "read".to_owned(),
+            json!({ "link": "https://trello.com/c/ZzYyXx99" })
+        )]
+    );
+    sourced(&format!("The first case.\nREUSE {card} case 4"));
+    let (failed, said) = told(&client, &edit, "change_card", json!({ "comment": "hi" })).await;
+    assert!(failed && said.contains("isn't from a card"), "{said}");
+    assert_eq!(asked(), []);
+    assert!(world.lock().unwrap().unsigned.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

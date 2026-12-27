@@ -41,6 +41,8 @@ pub struct Session {
     data: PathBuf,
     id: String,
     title: String,
+    /// The card it was started from, by its link.
+    card: Option<String>,
     /// A channel's script: its Script lane, which the lane's tools keep and read.
     place: Option<Place>,
     pulled: Mutex<Vec<Value>>,
@@ -58,6 +60,7 @@ impl Session {
             data: data.to_path_buf(),
             id: store::text(script, "id").to_owned(),
             title: store::text(script, "title").to_owned(),
+            card: Some(store::text(script, "trello").to_owned()).filter(|link| !link.is_empty()),
             place: Place::of(
                 Some(store::text(script, "channel")),
                 "script",
@@ -103,8 +106,8 @@ impl Session {
     fn reading(&self, wanted: Read) -> Result<(), String> {
         let mut read = self.read.lock();
         match (*read, wanted) {
-            (Some(Read::Notes), Read::Other) => Err("A turn fixing the review's notes works on this script alone: other_projects isn't here. Say so, and ask the producer to point you at the other project in a message of its own.".to_owned()),
-            (Some(Read::Other), Read::Notes) => Err("This turn read another project, so it doesn't take the review's notes as well (they come from whoever holds the review link). Say so, and ask the producer to ask for the feedback in a message of its own.".to_owned()),
+            (Some(Read::Notes), Read::Other) => Err("A turn fixing the review's notes works on this script alone: other projects and Kanban aren't here. Say so, and ask the producer to ask for that in a message of its own.".to_owned()),
+            (Some(Read::Other), Read::Notes) => Err("This turn read another project or Kanban, so it doesn't take the review's notes as well (they come from whoever holds the review link). Say so, and ask the producer to ask for the feedback in a message of its own.".to_owned()),
             _ => {
                 *read = Some(wanted);
                 Ok(())
@@ -128,6 +131,16 @@ pub struct Tools(pub Arc<Session>);
 impl scoped::Session for Tools {
     fn channel(&self) -> Option<String> {
         self.0.place.as_ref().map(|place| place.channel.clone())
+    }
+
+    fn card(&self, name: &str) -> Result<Option<String>, String> {
+        // The notes come from whoever holds the review link: they neither write on the team's boards nor are answered
+        // by a turn that has read them.
+        self.0.reading(Read::Other)?;
+        if name != crate::kanban::READ {
+            self.0.touched.store(true, Ordering::Relaxed);
+        }
+        Ok(self.0.card.clone())
     }
 
     fn tools(&self) -> Vec<Value> {

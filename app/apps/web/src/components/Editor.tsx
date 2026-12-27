@@ -4,9 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import { useAgent } from "../lib/agent";
 import { playhead, preview } from "../lib/playback";
 import { api, ApiError } from "../lib/api";
-import { cloudApi } from "../lib/cloud";
+import { ASKING, cloudApi } from "../lib/cloud";
 import { loadEffects } from "../lib/effects";
-import { clientId, connectEvents, leave, settled, syncExport, syncScriptJob, useEditor } from "../lib/store";
+import { clientId, connectEvents, leave, lockAnswered, settled, syncExport, syncScriptJob, useEditor } from "../lib/store";
 import { clearIn, clearInOut, clearOut, markIn, markOut } from "../lib/inOut";
 import { goToEnd, goToStart } from "../lib/timelineView";
 import { useFootageBack } from "../lib/footageBack";
@@ -81,24 +81,32 @@ export function Editor({ id }: { id: string }) {
           .catch(() => alive && left > 0 && setTimeout(() => void readMedia(left - 1), 3000));
       void readMedia(3);
     };
-    // The project left last saves everything first (reopening it shows its last edits).
-    // A cloud project: downloaded first if it’s only in the cloud, and its
-    // lock asked for, so the editor knows whether it’s read-only.
-    settled()
-      .then(() => cloudApi.open(id, clientId))
-      .then((cloud) => alive && useEditor.setState({ cloud }))
-      .catch((error) => {
-        // Unreachable server: the project request below says so.
-        // Or not this account’s kind of video (403): says so instead of opening.
+    const open = async () => {
+      // The project left last saves everything first (reopening it shows its last edits).
+      await settled();
+      if (!alive) return;
+      // A cloud project’s lock asked for, so the editor knows whether it’s read-only. One that’s here shows meanwhile
+      // (cloud.ts `ASKING`); one only in the cloud is downloaded by this first.
+      useEditor.setState({ cloud: ASKING });
+      const answer = cloudApi.open(id, clientId).catch((error: unknown) => {
+        // Not this account’s kind of video (403), or gone: said instead of opening. An unreachable server: the
+        // project's own request says so.
         if (error instanceof ApiError && (error.status === 404 || error.status === 403)) throw error;
-      })
-      .then(() => api.project(id))
-      .then((current) => {
-        if (!alive) return;
-        if ((typeof current.project.channel === "string" && current.project.channel !== "") || current.project.origin === "dev") load(current);
-        else setPreparation({ id, ready: async () => load(await api.project(id)) });
-      })
-      .catch((error: unknown) => alive && setError(error ?? new Error("Can't reach Edit's server")));
+        return null;
+      });
+      answer.catch(() => {});
+      let current = await api.project(id).catch(() => null);
+      if (current === null) {
+        await answer;
+        current = await api.project(id);
+      }
+      if (!alive) return;
+      if ((typeof current.project.channel === "string" && current.project.channel !== "") || current.project.origin === "dev") load(current);
+      else setPreparation({ id, ready: async () => load(await api.project(id)) });
+      const cloud = await answer;
+      if (alive) lockAnswered(id, cloud);
+    };
+    open().catch((error: unknown) => alive && setError(error ?? new Error("Can't reach Edit's server")));
     // Still open (an editor that stops saying so lets the lock go).
     const heartbeat = setInterval(() => {
       void cloudApi
@@ -150,7 +158,8 @@ export function Editor({ id }: { id: string }) {
       </div>
     );
   }
-  if (!project || project.id !== id || footage.phase === "checking") {
+  // Shown while its footage is looked at too: the dialog comes over it only if it has to.
+  if (!project || project.id !== id) {
     return (
       // Said, not just a dot: a long edit takes a while to open (the user, Oct 30: "we need a better loading view").
       <div className="flex h-full items-center justify-center">

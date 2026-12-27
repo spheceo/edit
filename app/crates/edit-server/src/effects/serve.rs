@@ -37,6 +37,14 @@ pub struct Served {
     /// What a page asked of the network through Edit (its map's tiles, its place, the map's library), by
     /// `project/name`: requests not answered yet, and the last that failed.
     reaching: Mutex<HashMap<String, Reach>>,
+    /// Where the pictures of a page being rendered go, by the render's own key (`render::pixels`).
+    pixels: Mutex<HashMap<String, Sink>>,
+}
+
+/// One page's pictures: how many bytes each has, and who waits for them.
+struct Sink {
+    size: usize,
+    to: std::sync::mpsc::Sender<(u64, axum::body::Bytes)>,
 }
 
 #[derive(Default)]
@@ -69,6 +77,20 @@ impl Served {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Pictures of `size` bytes posted to `PIXELS/<key>/<frame>` go to `to`, until `close_pixels`.
+    pub(super) fn open_pixels(
+        &self,
+        key: &str,
+        size: usize,
+        to: std::sync::mpsc::Sender<(u64, axum::body::Bytes)>,
+    ) {
+        self.pixels.lock().insert(key.to_owned(), Sink { size, to });
+    }
+
+    pub(super) fn close_pixels(&self, key: &str) {
+        self.pixels.lock().remove(key);
     }
 
     /// A still handed to the page that drew it: served once at `edit-look/<handle>`.
@@ -204,8 +226,13 @@ pub fn own_source(host: &str, address: &str) -> String {
 
 /// The page with Edit's runtime and faces ahead of its own code (just after its doctype, if it has one).
 pub fn with_runtime(page: &str, more: &str) -> String {
+    with_scripts(page, more, "")
+}
+
+/// `with_runtime`, and `scripts` between it and the page's own code.
+fn with_scripts(page: &str, more: &str, scripts: &str) -> String {
     let ahead = format!(
-        "<style>\n{}{}\n</style>\n{RUNTIME}\n{WATCH}",
+        "<style>\n{}{}\n</style>\n{RUNTIME}\n{WATCH}{scripts}",
         FACES.as_str(),
         if more.is_empty() {
             String::new()
@@ -252,6 +279,34 @@ fn font_type(path: &str) -> &'static str {
     } else {
         "font/ttf"
     }
+}
+
+/// A picture its own page hands back (`segments`: the path after `/api/effects/`).
+pub async fn picture(
+    app: &Arc<App>,
+    segments: &[String],
+    body: axum::body::Body,
+) -> ApiResult<Response> {
+    let gone = || not_found("no such render");
+    let [key, _, _, kind, render, frame] = segments else {
+        return Err(gone());
+    };
+    let frame: u64 = frame.parse().map_err(|_| gone())?;
+    if *key != app.effects.key || kind != super::PIXELS {
+        return Err(gone());
+    }
+    let (size, to) = {
+        let pixels = app.effects.served.pixels.lock();
+        let sink = pixels.get(render).ok_or_else(gone)?;
+        (sink.size, sink.to.clone())
+    };
+    let bytes = axum::body::to_bytes(body, size)
+        .await
+        .ok()
+        .filter(|bytes| bytes.len() == size)
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "not a whole picture"))?;
+    to.send((frame, bytes)).map_err(|_| gone())?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// An effect's file (`segments`: the path after `/api/effects/`, each percent-decoded).
@@ -407,9 +462,17 @@ pub async fn file(
             std::borrow::Cow::Borrowed(page.as_str())
         };
         let faces = fonts::faces_of(&effects.fonts_for(&app.store, project));
+        // A render's own page names what it draws.
+        let prints = if joined == super::ENTRY
+            && query.split('&').any(|one| one == super::render::NAMED)
+        {
+            super::render::pixels::SCRIPT.to_owned() + &super::render::prints::script(effects, &dir)
+        } else {
+            String::new()
+        };
         let response = (
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            with_runtime(&page, &faces),
+            with_scripts(&page, &faces, &prints),
         )
             .into_response();
         let mut response = with_headers(response, &csp, false);

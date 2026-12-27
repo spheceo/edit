@@ -4,15 +4,18 @@
 //! scan/encode boundary. A cache hit needs no decoder and no model state.
 
 use super::{
-    is_cancelled, overlays, run_with_cancel, stream_samples, DetectOutput, Detection, Time,
-    USED_MARGIN_SECONDS,
+    is_cancelled, overlays, run_with_cancel, DetectOutput, Detection, Unsure, USED_MARGIN_SECONDS,
 };
-use edit_clean::overlays::{Options, Plan, Reference};
+use edit_clean::overlays::{Flashes, Options, Plan, Reference};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc, OnceLock},
 };
+
+/// The fills kept between the scan and the removal, in pixels over all windows: about 130 MB. A window that isn't
+/// kept is decoded and fitted a second time.
+const KEPT_AREA: usize = 5_000_000;
 
 /// Divide on frame indices. Give short tails enough context to verify strokes
 /// and let a caption straddling two windows seed both masks.
@@ -32,6 +35,9 @@ pub struct Prepared {
     window: usize,
     refs: OnceLock<Result<Option<Reference<'static>>, String>>,
     fitted: HashMap<usize, Arc<Plan>>,
+    /// What every frame of a window showed, by its first frame. The same whatever is asked for, so a window fitted
+    /// again for a guide only reads its samples.
+    seen: parking_lot::Mutex<HashMap<usize, Arc<Flashes>>>,
 }
 
 impl Prepared {
@@ -46,6 +52,7 @@ impl Prepared {
             window,
             refs: OnceLock::new(),
             fitted: HashMap::new(),
+            seen: parking_lot::Mutex::default(),
         }
     }
 
@@ -159,25 +166,18 @@ impl Prepared {
         let rate = (capacity as f64 / duration)
             .min(6_f64.max(4. / duration))
             .min(self.fps);
-        let mut shot = Vec::with_capacity(capacity);
         let reference = self.reference(cancel)?;
-        stream_samples(
+        let seen = self.seen.lock().get(&section.first).cloned();
+        let (shot, found) = overlays::look(
             &self.input,
             self.size,
+            self.fps,
             rate,
-            false,
             Some(section.offset),
+            duration,
+            capacity,
+            seen.is_none(),
             cancel,
-            |i, mut f| {
-                let index = (((i as f64 + 0.5) * self.fps / rate).ceil() - 1.)
-                    .min((duration * self.fps).round() - 1.);
-                f.pts = Time {
-                    value: (1_000_000. * index / self.fps).round() as i64,
-                    scale: 1_000_000,
-                };
-                shot.push(f);
-                shot.len() < capacity && shot.len() < (duration * rate).round() as usize
-            },
         )?;
         if is_cancelled(cancel) {
             return Err("cancelled".into());
@@ -193,7 +193,16 @@ impl Prepared {
                 expected
             ));
         }
-        let plan = Plan::fit_window(reference, &shot, duration, options)?;
+        let seen = seen.unwrap_or_else(|| {
+            let found = Arc::new(found);
+            let mut seen = self.seen.lock();
+            let kept = seen.values().map(|s| s.area()).sum::<usize>();
+            if kept + found.area() <= KEPT_AREA {
+                seen.insert(section.first, Arc::clone(&found));
+            }
+            found
+        });
+        let plan = Plan::fit_window(reference, &shot, duration, options, &seen)?;
         if is_cancelled(cancel) {
             return Err("cancelled".into());
         }
@@ -235,8 +244,9 @@ pub fn detect_ranges(
         covered.retain(|i| *i < source.total && i.is_multiple_of(source.window));
         let sections = source.missing(used, &covered).collect::<Vec<_>>();
         // Compact brushes and blend coefficients are shared between workers.
-        // Bound retained coverage as well as window count, especially on 4K.
-        let mut budget = 1_000_000usize;
+        // Bound retained coverage, especially on 4K.
+        let mut budget = KEPT_AREA;
+        let mut unsure = Vec::new();
         for (i, &s) in sections.iter().enumerate() {
             let plan = source.fit(s, &Options::default(), cancel)?;
             edit_clean::detect::record(
@@ -245,6 +255,14 @@ pub fn detect_ranges(
                 s.offset,
                 [s.first as f64 / fps, s.last as f64 / fps],
             );
+            unsure.extend(plan.unsure.iter().filter_map(|one| {
+                let [start, end] = one.span.map(|at| at + s.offset);
+                (start >= s.first as f64 / fps && start < s.last as f64 / fps).then_some(Unsure {
+                    start,
+                    end,
+                    bbox: one.bounds,
+                })
+            }));
             covered.push(s.first);
             let area = plan
                 .regions
@@ -254,7 +272,7 @@ pub fn detect_ranges(
                     (x - l) * (y - t)
                 })
                 .sum::<usize>();
-            if source.fitted.len() < 12 && area <= budget && area > 0 {
+            if area <= budget && area > 0 {
                 budget -= area;
                 source.fitted.insert(s.first, plan);
             }
@@ -272,6 +290,7 @@ pub fn detect_ranges(
                 fps,
                 duration,
                 detections,
+                unsure,
             },
             source,
             coverage,

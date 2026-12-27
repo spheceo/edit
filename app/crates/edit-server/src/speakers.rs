@@ -493,7 +493,7 @@ pub fn pinkish(hex: &str) -> bool {
     } else {
         60.0 * ((r - g) / chroma + 4.0)
     };
-    (285.0..=350.0).contains(&hue) || ((hue > 350.0 || hue < 8.0) && low > 0.45)
+    (285.0..=350.0).contains(&hue) || (!(8.0..=350.0).contains(&hue) && low > 0.45)
 }
 
 /// Whether `color` may go to someone in `role`.

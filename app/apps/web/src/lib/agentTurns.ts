@@ -139,6 +139,9 @@ export const WEB_TOOLS: Record<string, [string, string]> = {
   search_youtube: ["Searching YouTube", "Searched YouTube"],
   read_page: ["Reading a page", "Read a page"],
   search_web: ["Searching the web", "Searched the web"],
+  read_kanban: ["Looking at Kanban", "Looked at Kanban"],
+  change_card: ["Changing the card on Kanban", "Changed the card on Kanban"],
+  add_card: ["Adding a card to Kanban", "Added a card to Kanban"],
 };
 
 /** A thumbnail tool, as what it is doing and what it did. */

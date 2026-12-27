@@ -136,7 +136,7 @@ fn remember(key: String, blocks: Arc<Blocks>) {
 }
 
 /// The computer's whole memory, where the OS says it; None where neither call exists.
-fn total_memory_bytes() -> Option<usize> {
+pub(crate) fn total_memory_bytes() -> Option<usize> {
     #[cfg(target_os = "macos")]
     {
         let mut bytes: u64 = 0;

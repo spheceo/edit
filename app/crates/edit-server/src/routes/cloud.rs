@@ -317,6 +317,7 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
                     .map(str::to_owned)
             })
             .collect();
+        let listed = app.exports.all_listed(&home);
         let mut out = Map::new();
         for summary in app.store.visible() {
             if summary.problem.is_some() {
@@ -337,14 +338,9 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
             });
             let job = app.project_scripts.get(&summary.id);
             let complete = !working && crate::agent::workflow_finished(&app, &summary.id);
-            let now = crate::exports::timeline_hash(&live.project);
-            let exported =
-                app.exports
-                    .list(&home, &summary.id)
-                    .into_iter()
-                    .any(|(record, missing)| {
-                        record.whole && !missing && record.timeline.as_deref() == Some(now.as_str())
-                    });
+            let exported = listed
+                .get(&summary.id)
+                .is_some_and(|own| app.exports.exported_now(own, &summary.id, &live.project));
             let archived = here
                 .get(&summary.id)
                 .map(|one| json!({ "restoring": one.restoring == Some(true), "error": one.error }));

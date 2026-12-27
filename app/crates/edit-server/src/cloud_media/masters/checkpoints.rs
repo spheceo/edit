@@ -1,7 +1,7 @@
 //! Standalone working copies survive quit/restart at each minute boundary.
 //! Only join stretches from the same source bytes, dimensions and encoder.
 //! A directory left by Bun without per-stretch hashes is left untouched.
-use super::{inspect, run_encode, verify, working_size, Rate};
+use super::{inspect, needs_master, rate_for, run_encode, verify, working_size, Rate};
 use crate::{
     cloud_media::{local_first::room, sha256_file},
     App,
@@ -68,7 +68,7 @@ fn run(app: &App, options: &[&str], out: &Path) -> Result<(), String> {
         .chain(["-f", "mp4", path.as_ref()])
         .map(str::to_owned),
     );
-    run_encode(app, &args, None, out, None)
+    run_encode(app, &args, &[out], None)
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {
@@ -88,10 +88,16 @@ pub(in crate::cloud_media) fn make(
 ) -> Result<PathBuf, String> {
     room(app, 0)?;
     let info = inspect(input)?;
-    let rate = if info.average.fps() > 30. {
+    let plain = if info.average.fps() > 30. {
         Rate(30, 1)
     } else {
         info.average
+    };
+    // One made while its master still is has the master's frames, not the recording's.
+    let rate = if needs_master(&info) {
+        rate_for(info.rate, info.average)
+    } else {
+        plain
     };
     let size = working_size(info.shown.0, info.shown.1);
     let (w, h) = size;
@@ -100,7 +106,11 @@ pub(in crate::cloud_media) fn make(
     let bps = ((bytes as f64 * 8. / info.length) - 128000.)
         .clamp(400000., 1800000.)
         .round() as u64;
-    let dir = directory(app, key, hash)?;
+    let dir = if rate == plain {
+        directory(app, key, hash)?
+    } else {
+        directory(app, key, &format!("{hash}-{}-{}", rate.0, rate.1))?
+    };
     let _pin = crate::file_pins::pin([&dir]);
     let mut list = String::new();
     let mut total_bytes = 0u64;

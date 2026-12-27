@@ -11,6 +11,19 @@
     <title>Edit</title>
   </head>
   <body>
+    <script>
+      // What a launch needs first, asked for while the app's code still loads (src/lib/early.ts takes the answers).
+      (() => {
+        // The website and a computer chosen in the address have other ways to their work (src/lib/devices.ts).
+        if (location.hostname === "edit.spheceo.com" || location.search.includes("machine=")) return;
+        const project = /^\/p\/([\w-]+)/.exec(location.pathname);
+        window.editEarly = new Map(["/api/account", project ? "/api/projects/" + project[1] : "/api/projects"].map((path) => {
+          const answer = fetch(path, { signal: AbortSignal.timeout(15000) });
+          answer.catch(() => {});
+          return [path, answer];
+        }));
+      })();
+    </script>
     <!-- Edit's loader (Logo.tsx Loader) while the app's code comes: React replaces it. -->
     <style>
       .boot { position: fixed; inset: 0; display: grid; place-items: center; }

@@ -96,7 +96,8 @@ impl Default for SyncTiming {
             check_every: 30_000,
             backoff_max: 60_000,
             nap: 1_000,
-            prefetch_after: 3_000,
+            // The page's own first asks go out first; what's read ahead gives way to them after (blocks.rs).
+            prefetch_after: 250,
         }
     }
 }

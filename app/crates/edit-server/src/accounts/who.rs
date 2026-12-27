@@ -1,4 +1,4 @@
-//! Whose this Edit is, kept across restarts (`<home>/signed-in.json`: {sub, last, others}, ids only): work a restart
+//! Whose this Edit is, kept across restarts (`<home>/signed-in.json`: {sub, last, others, shown}): work a restart
 //! finds is the person's who left it, and never goes on for anyone else.
 //!
 //! - Someone signing out, or their sign-in ending, starts Edit over (`Accounts::when_ended`): every agent, export,
@@ -8,6 +8,8 @@
 //!   neither runs nor sends them.
 //! - `others` are the people who were ever signed in here: a removed person's files are cleared more carefully when
 //!   someone else has used the same Edit (offboard/clear.rs).
+//! - `shown` is the person signed in and what they may do, so the next start shows their work before the accounts site
+//!   has renewed their sign-in (`Accounts::seen`). It goes with the sign-in.
 //!
 //! No file, or nobody in it: an Edit from before this, or one nobody has signed in to. Nothing is refused there.
 
@@ -44,6 +46,16 @@ pub struct Kept {
     pub last: Option<String>,
     #[serde(default)]
     pub others: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<Shown>,
+}
+
+/// The person signed in, as the page and the lists know them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub person: super::Person,
+    pub perms: Vec<String>,
+    pub admin: bool,
 }
 
 fn file(home: &Path) -> PathBuf {
@@ -56,6 +68,11 @@ pub fn read(home: &Path) -> Option<Kept> {
 
 /// Keeps who's signed in now (`None`: nobody).
 pub fn write(home: &Path, sub: Option<&str>) -> std::io::Result<Kept> {
+    keep(home, sub, None)
+}
+
+/// The same, with what the next start shows of them.
+pub fn keep(home: &Path, sub: Option<&str>, shown: Option<Shown>) -> std::io::Result<Kept> {
     let before = read(home).unwrap_or_default();
     let last = before.sub.clone().or(before.last.clone());
     let mut others = before.others.clone();
@@ -71,6 +88,7 @@ pub fn write(home: &Path, sub: Option<&str>) -> std::io::Result<Kept> {
         sub: sub.map(str::to_owned),
         last: sub.is_none().then_some(last).flatten(),
         others,
+        shown: shown.filter(|_| sub.is_some()),
     };
     if next != before || !file(home).exists() {
         crate::files::write_atomic(&file(home), &serde_json::to_vec(&next)?)?;

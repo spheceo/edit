@@ -10,6 +10,7 @@ members = [
     "crates/edit-window",
     "crates/edit-server",
     "crates/edit-cli",
+    "crates/edit-shared-features",
 ]
 
 [workspace.package]
@@ -24,6 +25,7 @@ edit-effect-spec = { path = "crates/edit-effect-spec" }
 edit-clean = { path = "crates/edit-clean" }
 edit-render = { path = "crates/edit-render" }
 edit-engine = { path = "crates/edit-engine" }
+edit-shared-features = { path = "crates/edit-shared-features" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wgpu = "30"

@@ -1,8 +1,8 @@
 //! Subtitles over an edit's footage (captions.ts `subtitles`, the agent's `add_subtitles`) and speakers separated
 //! again (`redo_speakers`). Every line said in the footage's own sound between two times (after the intro by
 //! default) becomes a plain subtitle in the house look at the bottom middle: white words in a pure black box, the
-//! speaker's name above in their colour. Throwaway lines ("um"), radio, dispatch and background talk are left out (a
-//! source's narrator stays in a full edit), as is a line the intro's speaker captions already show. Each word ends
+//! speaker's name above in their colour. Throwaway lines ("um"), police radio and background talk are left out (a
+//! source's narrator stays in a full edit, a 911 call's dispatcher in any: calls.rs), as is a line the intro's speaker captions already show. Each word ends
 //! when it could have been said, crammed lines get time to be read, lines start on a cut just before them and leave
 //! no hairline gaps, and crosstalk gets room. The house words (and the channel's) are muted in the footage's sound
 //! and starred out on screen. A re-run replaces the subtitles in its span, keeping who's who (a relabel and its
@@ -66,6 +66,8 @@ pub(crate) struct Line {
     pub color: Option<String>,
     /// Their role (officer, narrator, dispatch…; "other" when unknown).
     pub role: String,
+    /// The narrator, police radio or talk behind the conversation (`calls::Calls::hides`): left out of the subtitles.
+    pub hidden: bool,
     /// The word before it was stretched over the silence, so its own times are doubtful (`subtitles::uncram`).
     pub doubtful: bool,
 }
@@ -160,6 +162,7 @@ fn lines_of(clip: &str, words: &[Word], room: Room) -> Vec<Line> {
                 name: None,
                 color: None,
                 role: "other".into(),
+                hidden: false,
                 doubtful: false,
             }),
         }
@@ -184,7 +187,11 @@ fn lines_of(clip: &str, words: &[Word], room: Room) -> Vec<Line> {
 }
 
 /// A line with its speaker's name, colour and role from the transcript.
-fn named(mut line: Line, transcript: &crate::transcribe::Transcript) -> Line {
+fn named(
+    mut line: Line,
+    transcript: &crate::transcribe::Transcript,
+    calls: &crate::calls::Calls,
+) -> Line {
     let Some(voice) = line.voice.clone() else {
         return line;
     };
@@ -192,6 +199,7 @@ fn named(mut line: Line, transcript: &crate::transcribe::Transcript) -> Line {
     line.color = transcript.colors.get(&voice).cloned();
     let name = line.name.clone().unwrap_or_else(|| voice.clone());
     line.role = crate::subtitles::role_of(transcript.roles.get(&voice), &name);
+    line.hidden = calls.hides(&line.role, line.start());
     line
 }
 
@@ -255,6 +263,7 @@ pub(crate) fn hold_speaker_flips(lines: &mut [Line]) -> usize {
                 flip.voice = current.voice.clone();
                 flip.name = current.name.clone();
                 flip.role = current.role.clone();
+                flip.hidden = current.hidden;
                 flip.color = current.color.clone();
                 held += 1;
             }
@@ -337,9 +346,13 @@ pub(crate) async fn spoken_lines(
         }
     }
     futures_util::future::join_all(work).await;
+    let calls: HashMap<&String, crate::calls::Calls> = transcripts
+        .iter()
+        .map(|(media, transcript)| (media, crate::calls::Calls::of(transcript)))
+        .collect();
     let mut lines: Vec<Line> = Vec::new();
     for (clip, media, heard, turns) in spoken {
-        let Some(transcript) = transcripts.get(&media) else {
+        let (Some(transcript), Some(calls)) = (transcripts.get(&media), calls.get(&media)) else {
             continue;
         };
         let words: Vec<Word> = heard
@@ -359,7 +372,7 @@ pub(crate) async fn spoken_lines(
             at += line.words.len();
             lines.push(Line {
                 doubtful,
-                ..named(line, transcript)
+                ..named(line, transcript, calls)
             });
         }
     }
@@ -722,12 +735,16 @@ pub async fn subtitles(
     let mut lines = spoken_lines(app, &project, &sound, from, to).await?;
     let said = lines.len();
     lines.retain(|line| !throwaway(line));
-    let before = lines.len();
     let edited = crate::subtitles::full_edit(&project);
+    // Who was left out, by name: somebody who belongs on screen is seen missing (#277).
+    let mut hidden: BTreeMap<String, usize> = BTreeMap::new();
     lines.retain(|line| {
-        !crate::subtitles::hidden_role(&line.role) || (edited && line.role == "narrator")
+        let shown = !line.hidden || (edited && line.role == "narrator");
+        if !shown {
+            *hidden.entry(line.who()).or_default() += 1;
+        }
+        shown
     });
-    let hidden = before - lines.len();
     // A line the intro's speaker captions already show gets no subtitle under it as well.
     let captions: Vec<&Clip> = project
         .clips
@@ -1092,12 +1109,17 @@ pub async fn subtitles(
         "rev": live.rev,
         "off_faces": off_faces,
         "lines": said,
-        "hidden": hidden,
+        "hidden": hidden.values().sum::<usize>(),
         "placed": done.placed,
         "kept_hand_adjustments": kept,
         "texts_starred": done.texts,
         "mutes": if missing_only { &[][..] } else { house.listed.as_slice() },
     });
+    note(
+        &mut summary,
+        "hidden_speakers",
+        (!hidden.is_empty()).then(|| json!(hidden)),
+    );
     note(
         &mut summary,
         "left_to_the_intro_captions",

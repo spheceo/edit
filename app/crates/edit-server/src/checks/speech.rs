@@ -14,7 +14,7 @@ use super::view::{
     float, head, is_audio, is_narration, is_subtitle, is_text, is_video, joined, name, one,
     pattern, shared, source_of, text_of, two, whole, View,
 };
-use crate::subtitles::{hidden_role, role_of, tokens};
+use crate::subtitles::{role_of, tokens};
 use crate::transcribe::{Transcript, Word};
 
 /// Transcripts by media id; a cleaned sound's are its footage's.
@@ -419,6 +419,7 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
     };
     let reused = joined(view.reused(), 0);
     let mut missing: Vec<(f64, f64, &Clip, String, &Word)> = Vec::new();
+    let mut calls: HashMap<&str, crate::calls::Calls> = HashMap::new();
     for clip in view.footage_sound() {
         let Some(media) = clip.media_id() else {
             continue;
@@ -429,6 +430,9 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
         };
         let (from, to, speed) = span(view, clip);
         let base = view.seconds(clip.start);
+        let calls = calls
+            .entry(media)
+            .or_insert_with(|| crate::calls::Calls::of(transcript));
         for word in &transcript.words {
             let at = middle(word);
             if at < from || at >= to || tokens(&word.text).is_empty() {
@@ -450,7 +454,7 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
                 .and_then(|voice| transcript.speakers.get(voice))
                 .map_or("Speaker", String::as_str);
             let role = voice.and_then(|voice| transcript.roles.get(voice));
-            if hidden_role(&role_of(role, called)) {
+            if calls.hides(&role_of(role, called), word.start) {
                 continue;
             }
             checked += 1;

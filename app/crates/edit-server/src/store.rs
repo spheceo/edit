@@ -23,13 +23,14 @@
 //! Callers run these on a blocking thread (`App::blocking`): they read and
 //! write files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use edit_core::{ClipContent, Creator, DriveFile, MediaKind, Project, Settings, Style};
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -83,7 +84,7 @@ impl std::fmt::Display for UpdateError {
 }
 
 /// A project's summary for Home (store.ts `summaryOf`), field for field.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectSummary {
     pub id: String,
     pub name: String,
@@ -94,39 +95,68 @@ pub struct ProjectSummary {
     pub fps: u32,
     pub duration_frames: i64,
     pub clips: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subtitles: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub footage_only: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<DriveFile>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<Creator>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dev: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shown: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_source: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_used: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<usize>,
 }
 
 /// A project file's summary, kept by the file's size and modified time.
+#[derive(Clone, Serialize, Deserialize)]
 struct Cached {
-    stamp: (u64, u128),
+    stamp: (u64, u64),
     summary: ProjectSummary,
+    /// The files its clips play, and whether each is in the cloud too: whether they're here can change with the
+    /// project's file as it was, so they're looked for once a run.
+    media: Vec<(String, bool)>,
+    #[serde(skip)]
+    looked: bool,
 }
+
+/// `<home>/cache/summaries.json`: every project's summary as last read, so a start reads only the projects that changed
+/// since (someone's edits are hundreds of files of a megabyte or two each).
+#[derive(Serialize, Deserialize)]
+struct KeptSummaries {
+    /// `SUMMARY_VERSION` and the build that wrote it: another one's are read afresh.
+    by: (u32, String),
+    projects: HashMap<String, Cached>,
+}
+
+/// Raise when `summary_of` says something else of the same project (a release starts afresh by itself).
+const SUMMARY_VERSION: u32 = 1;
+
+/// A project's file whose summary isn't kept yet, or was of another version of it.
+struct Unread {
+    id: String,
+    path: PathBuf,
+    stamp: (u64, u64),
+    modified_ms: u64,
+}
+
+/// How many project files are read at once for their summaries, on a computer with as many cores.
+const READ_AT_ONCE: usize = 8;
 
 /// What reading a project's file found.
 enum Read {
@@ -141,6 +171,9 @@ pub struct Store {
     /// Each project's write lock (held from the revision read to the swap).
     writing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     summaries: Mutex<HashMap<String, Cached>>,
+    /// Held while files are read for their summaries, so whoever asks meanwhile gets the same reading; whether the
+    /// last run's were looked at.
+    reading: Mutex<bool>,
     /// The project the UI opened last; agent tools default to it.
     active: Mutex<Option<String>>,
     pub events: Events,
@@ -175,6 +208,7 @@ impl Store {
             projects: Mutex::new(HashMap::new()),
             writing: Mutex::new(HashMap::new()),
             summaries: Mutex::new(HashMap::new()),
+            reading: Mutex::new(false),
             active: Mutex::new(None),
             events: Events::default(),
             signed: crate::kinds::Signed::default(),
@@ -372,7 +406,8 @@ impl Store {
             return Vec::new();
         };
         let mut out = Vec::new();
-        let mut seen = Vec::new();
+        let mut seen = HashSet::new();
+        let mut unread = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -400,41 +435,149 @@ impl Store {
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .unwrap_or_default();
             let modified_ms = u64::try_from(modified.as_millis()).unwrap_or(u64::MAX);
-            seen.push(id.clone());
+            seen.insert(id.clone());
             let live = self.cached(&id);
             if let Some(live) = live {
-                out.push(summary_of(&live.project, modified_ms));
+                out.push(summary_of(&live.project, modified_ms).0);
                 continue;
             }
-            let stamp = (meta.len(), modified.as_nanos());
-            if let Some(cached) = self
-                .summaries
-                .lock()
-                .get(&id)
-                .filter(|cached| cached.stamp == stamp)
-            {
-                out.push(cached.summary.clone());
-                continue;
-            }
-            let Some(summary) = self.read_summary(&id, &path, modified_ms) else {
-                continue;
-            };
-            self.summaries.lock().insert(
-                id,
-                Cached {
-                    stamp,
-                    summary: summary.clone(),
-                },
+            let stamp = (
+                meta.len(),
+                u64::try_from(modified.as_nanos()).unwrap_or(u64::MAX),
             );
-            out.push(summary);
+            match self.kept_summary(&id, stamp) {
+                Some(summary) => out.push(summary),
+                None => unread.push(Unread {
+                    id,
+                    path,
+                    stamp,
+                    modified_ms,
+                }),
+            }
+        }
+        if !unread.is_empty() {
+            out.extend(self.read_summaries(&unread));
         }
         self.summaries.lock().retain(|id, _| seen.contains(id));
         out.sort_by_key(|summary| std::cmp::Reverse(summary.modified_ms));
         out
     }
 
+    fn kept_summary(&self, id: &str, stamp: (u64, u64)) -> Option<ProjectSummary> {
+        self.summaries
+            .lock()
+            .get(id)
+            .filter(|cached| cached.stamp == stamp && cached.looked)
+            .map(|cached| cached.summary.clone())
+    }
+
+    fn summaries_path(&self) -> PathBuf {
+        self.cache_dir().join("summaries.json")
+    }
+
+    /// Takes up the summaries the last run kept. One that can't be read is as if there were none.
+    fn take_kept_summaries(&self) {
+        let kept = std::fs::read(self.summaries_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<KeptSummaries>(&bytes).ok())
+            .filter(|kept| kept.by == summaries_by());
+        let mut summaries = self.summaries.lock();
+        for (id, cached) in kept.map(|kept| kept.projects).unwrap_or_default() {
+            summaries.entry(id).or_insert(cached);
+        }
+    }
+
+    /// Keeps the summaries for the next run. A project that wouldn't open is tried again then.
+    fn keep_summaries(&self) {
+        let kept = KeptSummaries {
+            by: summaries_by(),
+            projects: self
+                .summaries
+                .lock()
+                .iter()
+                .filter(|(_, cached)| cached.summary.problem.is_none())
+                .map(|(id, cached)| (id.clone(), cached.clone()))
+                .collect(),
+        };
+        let written = serde_json::to_vec(&kept)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| write_atomic(&self.summaries_path(), &bytes));
+        if let Err(error) = written {
+            crate::diag::warn("store", &format!("keeping the summaries: {error}"));
+        }
+    }
+
+    /// The summaries of `unread`, read side by side. When Edit starts that's every project there is, and Home, its
+    /// counts and the exports ask for them at the same moment: one after another, and once for each who asked, 200
+    /// edits kept the list off the screen for most of a second.
+    fn read_summaries(&self, unread: &[Unread]) -> Vec<ProjectSummary> {
+        let mut taken = self.reading.lock();
+        if !*taken {
+            *taken = true;
+            self.take_kept_summaries();
+        }
+        let next = AtomicUsize::new(0);
+        let files_read = AtomicUsize::new(0);
+        let read = Mutex::new(Vec::with_capacity(unread.len()));
+        let work = || {
+            while let Some(file) = unread.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let summary = match self.kept_summary(&file.id, file.stamp) {
+                    Some(summary) => summary,
+                    None => {
+                        let before = self.summaries.lock().get(&file.id).cloned();
+                        let cached = match before.filter(|before| before.stamp == file.stamp) {
+                            Some(mut kept) => {
+                                (kept.summary.missing, kept.summary.remote) = absent(&kept.media);
+                                kept.looked = true;
+                                kept
+                            }
+                            None => {
+                                let Some((summary, media)) =
+                                    self.read_summary(&file.id, &file.path, file.modified_ms)
+                                else {
+                                    continue;
+                                };
+                                files_read.fetch_add(1, Ordering::Relaxed);
+                                Cached {
+                                    stamp: file.stamp,
+                                    summary,
+                                    media,
+                                    looked: true,
+                                }
+                            }
+                        };
+                        let summary = cached.summary.clone();
+                        self.summaries.lock().insert(file.id.clone(), cached);
+                        summary
+                    }
+                };
+                read.lock().push(summary);
+            }
+        };
+        let hands = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(READ_AT_ONCE)
+            .min(unread.len());
+        std::thread::scope(|scope| {
+            for _ in 1..hands {
+                // One that can't start leaves its share to the others.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+            }
+            work();
+        });
+        if files_read.into_inner() > 0 {
+            self.keep_summaries();
+        }
+        read.into_inner()
+    }
+
     /// A project file's summary (shown, not hidden, when it won't open: it mustn't look deleted).
-    fn read_summary(&self, id: &str, path: &Path, modified_ms: u64) -> Option<ProjectSummary> {
+    fn read_summary(
+        &self,
+        id: &str,
+        path: &Path,
+        modified_ms: u64,
+    ) -> Option<(ProjectSummary, Vec<(String, bool)>)> {
         match self.read(id) {
             Read::Missing => None,
             Read::Found { project, .. } => Some(summary_of(&project, modified_ms)),
@@ -444,7 +587,7 @@ impl Store {
                     .and_then(|text| serde_json::from_str::<Value>(&text).ok())
                     .and_then(|value| value.get("name").and_then(Value::as_str).map(str::to_owned))
                     .unwrap_or_else(|| id.to_owned());
-                Some(ProjectSummary {
+                let summary = ProjectSummary {
                     id: id.to_owned(),
                     name,
                     style: Style::Bodycam,
@@ -467,7 +610,8 @@ impl Store {
                     media_used: None,
                     missing: None,
                     remote: None,
-                })
+                };
+                Some((summary, Vec::new()))
             }
         }
     }
@@ -1046,32 +1190,47 @@ fn is_subtitled(project: &Project) -> bool {
             .all(|clip| is_subtitle_clip(clip) || is_footage_clip(project, clip))
 }
 
-fn summary_of(project: &Project, modified_ms: u64) -> ProjectSummary {
+fn summaries_by() -> (u32, String) {
+    (SUMMARY_VERSION, crate::config::current_build().to_owned())
+}
+
+/// How many of `media` aren't on this computer: nowhere else, and in the cloud.
+fn absent(media: &[(String, bool)]) -> (Option<usize>, Option<usize>) {
+    let (mut missing, mut remote) = (0, 0);
+    for (path, cloud) in media {
+        if !crate::drives::present_blocking(Path::new(path)).is_ok_and(|here| !here) {
+            continue;
+        }
+        if *cloud {
+            remote += 1;
+        } else {
+            missing += 1;
+        }
+    }
+    (
+        (missing > 0).then_some(missing),
+        (remote > 0).then_some(remote),
+    )
+}
+
+/// A project's summary, and the files its clips play (`Cached::media`).
+fn summary_of(project: &Project, modified_ms: u64) -> (ProjectSummary, Vec<(String, bool)>) {
     let subtitles = is_subtitled(project);
     let footage_only = !subtitles
         && project
             .clips
             .iter()
             .all(|clip| is_footage_clip(project, clip));
-    let used: Vec<&str> = project.clips.iter().filter_map(clip_media).collect();
-    let used_media: Vec<&edit_core::Media> = project
+    let used: HashSet<&str> = project.clips.iter().filter_map(clip_media).collect();
+    let media: Vec<(String, bool)> = project
         .media
         .iter()
-        .filter(|media| used.contains(&media.id.as_str()))
+        .filter(|media| used.contains(media.id.as_str()))
+        .map(|media| (media.path.clone(), media.cloud.is_some()))
         .collect();
-    let (mut missing, mut remote) = (0, 0);
-    for media in &used_media {
-        if !crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here) {
-            continue;
-        }
-        if media.cloud.is_some() {
-            remote += 1;
-        } else {
-            missing += 1;
-        }
-    }
+    let (missing, remote) = absent(&media);
     let dev = project.origin.as_deref() == Some("dev");
-    ProjectSummary {
+    let summary = ProjectSummary {
         id: project.id.clone(),
         name: project.name.clone(),
         style: project.style,
@@ -1098,10 +1257,11 @@ fn summary_of(project: &Project, modified_ms: u64) -> ProjectSummary {
             .as_ref()
             .and_then(|script| script.source.clone())
             .filter(|source| !source.is_empty()),
-        media_used: (!used_media.is_empty()).then_some(used_media.len()),
-        missing: (missing > 0).then_some(missing),
-        remote: (remote > 0).then_some(remote),
-    }
+        media_used: (!media.is_empty()).then_some(media.len()),
+        missing,
+        remote,
+    };
+    (summary, media)
 }
 
 /// Point an overlapping edit at a free lane, excluding the main picture,
@@ -1152,6 +1312,103 @@ fn overlap_hint(before: &Project, after: &Project, why: &str) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn everyone_asking_at_once_gets_every_project_from_one_reading() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(home.path()).unwrap();
+        for n in 0..40 {
+            let project = Project::new(format!("p-{n}"), format!("Cut {n}"), Settings::default());
+            store.put(project, "test").unwrap();
+        }
+        drop(store);
+
+        let store = Store::open(home.path()).unwrap();
+        std::fs::write(home.path().join("projects/p-7.json"), "not a project").unwrap();
+        let ids = |list: &[ProjectSummary]| {
+            let mut ids: Vec<String> = list.iter().map(|one| one.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let list = store.list();
+                    assert_eq!(ids(&list).len(), 40);
+                    assert!(list
+                        .windows(2)
+                        .all(|two| two[0].modified_ms >= two[1].modified_ms));
+                    let broken = list.iter().find(|one| one.id == "p-7").unwrap();
+                    assert!(broken.problem.is_some());
+                });
+            }
+        });
+        // What changed since is read again, and what's gone isn't listed.
+        std::fs::remove_file(home.path().join("projects/p-3.json")).unwrap();
+        let mut saved = (*store.get("p-5").unwrap().project).clone();
+        saved.name = "A longer name than it had".into();
+        store.replace("p-5", None, saved, "test").unwrap();
+        let list = store.list();
+        assert_eq!(ids(&list).len(), 39);
+        assert!(list
+            .iter()
+            .any(|one| one.name == "A longer name than it had"));
+    }
+
+    #[test]
+    fn the_next_start_reads_only_what_changed_and_looks_for_the_footage_again() {
+        let home = tempfile::tempdir().unwrap();
+        let projects = home.path().join("projects");
+        let footage = home.path().join("clip.mp4");
+        std::fs::create_dir_all(&projects).unwrap();
+        for id in ["same", "changed", "broken"] {
+            let mut project = json!({"version":1,"id":id,"name":"Before","settings":{"width":1280,"height":720,"fps":30},"next_id":9,
+                "tracks":[{"id":"v1","kind":"video"}],
+                "media":[{"id":"m","name":"clip","path":footage,"kind":"video","duration":120,"width":1280,"height":720,"fps":30,"has_audio":false}],
+                "clips":[{"id":"c","type":"video","media":"m","track":"v1","start":0,"duration":30,"source_in":0,"color":"blue","fade_in":0,"fade_out":0,"keyframes":{}}]});
+            if id == "broken" {
+                project = json!({"id": id});
+            }
+            std::fs::write(projects.join(format!("{id}.json")), project.to_string()).unwrap();
+        }
+        let listed = || {
+            let list = Store::open(home.path()).unwrap().list();
+            move |id: &str| list.iter().find(|one| one.id == id).unwrap().clone()
+        };
+        let first = listed();
+        assert_eq!((first("same").missing, first("same").clips), (Some(1), 1));
+        assert!(first("broken").problem.is_some());
+
+        // The same size and date: taken for the file it was, without opening it.
+        let same = projects.join("same.json");
+        let was = std::fs::metadata(&same).unwrap();
+        std::fs::write(&same, "x".repeat(usize::try_from(was.len()).unwrap())).unwrap();
+        std::fs::File::options()
+            .append(true)
+            .open(&same)
+            .unwrap()
+            .set_modified(was.modified().unwrap())
+            .unwrap();
+        let changed = projects.join("changed.json");
+        let text = std::fs::read_to_string(&changed).unwrap();
+        std::fs::write(&changed, text.replace("Before", "Afterwards")).unwrap();
+        std::fs::write(&footage, "here now").unwrap();
+        let second = listed();
+        assert_eq!(second("same").name, "Before");
+        assert_eq!(
+            (second("same").missing, second("same").media_used),
+            (None, Some(1))
+        );
+        assert_eq!(second("changed").name, "Afterwards");
+        assert!(second("broken").problem.is_some());
+
+        // Kept summaries that can't be read are as if there were none.
+        std::fs::write(home.path().join("cache/summaries.json"), "{").unwrap();
+        let third = listed();
+        assert!(third("same").problem.is_some());
+        assert_eq!(third("changed").name, "Afterwards");
+    }
 
     #[test]
     fn visibility_applies_to_cached_edits_and_survives_another_person_saving() {

@@ -15,6 +15,8 @@ use serde_json::{json, Map, Value};
 use super::{read_records, retention, write_records, ExportRecord};
 
 const SAVED: &str = "saved";
+/// One the agent made only to check its work (export's `check`).
+pub(super) const CHECK: &str = "agentCheck";
 const MANAGED: &str = "managed";
 /// How far a removable drive's rounding may move a file's time.
 const DRIVE_SECONDS: u64 = 2;
@@ -108,6 +110,22 @@ pub(crate) fn edits_own(home: &Path, record: &ExportRecord) -> bool {
 }
 
 impl super::Exports {
+    /// Deletes the exports the agent said were only to check its work, now that its turn is over (#234: an hour of them
+    /// took 23 GB): the bytes freed. One `used` says the edit plays stays.
+    pub fn drop_checks(&self, home: &Path, id: &str, used: impl Fn(&str) -> bool) -> u64 {
+        self.list(home, id)
+            .iter()
+            .filter(|(one, missing)| !missing && one.rest.contains_key(CHECK) && !used(&one.path))
+            .filter_map(|(one, _)| match self.delete_managed(home, id, &one.path) {
+                Ok(freed) => freed,
+                Err(error) => {
+                    crate::diag::warn("export", &format!("{id}: a check stays: {error}"));
+                    None
+                }
+            })
+            .sum()
+    }
+
     /// Deletes one of project `id`'s listed exports if it's Edit's own, not one someone saved: the bytes freed, or
     /// `None` when it stays. A file already gone leaves the list with nothing freed.
     pub fn delete_managed(&self, home: &Path, id: &str, path: &str) -> Result<Option<u64>, String> {
@@ -168,6 +186,30 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, b"edit").unwrap();
         path
+    }
+
+    #[test]
+    fn the_agents_checks_go_and_what_it_made_for_someone_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let exports = super::super::Exports::default();
+        let made = |name: &str, check: bool| {
+            let path = file(&home.join("exports"), name);
+            let mut rest = marks(&path, false, true);
+            if check {
+                rest.insert(CHECK.to_owned(), Value::Bool(true));
+            }
+            exports.remember(&home, "p", record(&path, rest));
+            path
+        };
+        let (check, clip, played) = (
+            made("check.mp4", true),
+            made("clip.mp4", false),
+            made("played.mp4", true),
+        );
+        let freed = exports.drop_checks(&home, "p", |path| path.ends_with("played.mp4"));
+        assert_eq!(freed, 4);
+        assert!(!check.exists() && clip.exists() && played.exists());
     }
 
     fn deleted(exports: &super::super::Exports, home: &Path, path: &Path) -> bool {

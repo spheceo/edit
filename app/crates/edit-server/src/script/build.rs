@@ -765,6 +765,15 @@ impl scoped::Session for Draft {
         (!channel.is_empty()).then(|| channel.to_owned())
     }
 
+    /// Read alone while it's being written: a build that starts again would write on the card twice.
+    fn card(&self, name: &str) -> Result<Option<String>, String> {
+        if name != crate::kanban::READ {
+            return Err("Cards aren't changed while the script is being written. Say so in the report: the producer can ask for it in the script's chat.".to_owned());
+        }
+        let card = store::text(&self.shared.script, "trello");
+        Ok((!card.is_empty()).then(|| card.to_owned()))
+    }
+
     /// The same list in every phase of a fast build, so the tools stay in the prompt cache from one to the next.
     fn tools(&self) -> Vec<Value> {
         let items = json!({ "type": "array", "minItems": 1, "maxItems": MAX_ITEMS_PER_CALL, "items": plan::item_schema() });

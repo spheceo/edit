@@ -14,7 +14,7 @@ export function CloudBanner() {
   const toast = useEditor((state) => state.toast);
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
-  if (!readOnly(cloud)) return null;
+  if (!readOnly(cloud) || cloud?.asking) return null;
   const holder = cloud?.holder ?? "Someone";
 
   const takeOver = async () => {

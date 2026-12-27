@@ -353,6 +353,52 @@ fn grouped<'a>(
         .collect()
 }
 
+/// The most of an answer that's uses, in characters: every graphic of 15 edits took 131,804, more than Claude is shown at
+/// once and read again with each of its later steps. The rest are named, to be asked for.
+const LISTED_MOST: usize = 14_000;
+
+/// `lines` whole, the most used first, while they fit; then only the names of the rest.
+fn listed(lines: &[String]) -> String {
+    let mut size = 0;
+    let whole = lines
+        .iter()
+        .take_while(|line| {
+            size += line.len() + 1;
+            size <= LISTED_MOST
+        })
+        .count()
+        .max(1);
+    let (shown, rest) = lines.split_at(whole.min(lines.len()));
+    let mut said = shown.join("\n");
+    if rest.is_empty() {
+        return said;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    let mut size = 0;
+    for line in rest {
+        let first = line.lines().next().unwrap_or_default();
+        let name = first.trim_start_matches("- ");
+        let name = name.split(" (").next().unwrap_or(name);
+        let name = name.split(": ").next().unwrap_or(name);
+        size += name.len() + 2;
+        if size > LISTED_MOST / 4 {
+            break;
+        }
+        names.push(name);
+    }
+    let unnamed = rest.len() - names.len();
+    said.push_str(&format!(
+        "\nUsed less, by name (query with one's words shows its uses): {}{}",
+        names.join(", "),
+        if unnamed > 0 {
+            format!(", and {unnamed} more")
+        } else {
+            String::new()
+        }
+    ));
+    said
+}
+
 fn has_words(name: &str, words: &[String]) -> bool {
     let lower = name.to_lowercase();
     words.iter().all(|word| lower.contains(word.as_str()))
@@ -573,7 +619,7 @@ pub async fn channel_uses(call: Call) -> Answer {
                 )
             },
         );
-        return Ok(text(format!("Graphics in {read}:\n{}", lines.join("\n"))));
+        return Ok(text(format!("Graphics in {read}:\n{}", listed(&lines))));
     }
     let uses: Vec<_> = edits
         .iter()
@@ -611,7 +657,7 @@ pub async fn channel_uses(call: Call) -> Answer {
             })
         },
     );
-    let listed: Vec<String> = if words.is_empty() {
+    let lines: Vec<String> = if words.is_empty() {
         lines.into_iter().take(SOUNDS_LISTED).collect()
     } else {
         lines
@@ -623,13 +669,31 @@ pub async fn channel_uses(call: Call) -> Answer {
         } else {
             ""
         },
-        listed.join("\n")
+        listed(&lines)
     )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_list_names_what_it_has_no_room_for() {
+        let few = ["- a (renders: x): 2 uses\n  0:01.00".to_owned()];
+        assert_eq!(listed(&few), few[0]);
+        let many: Vec<String> = (0..600)
+            .map(|n| format!("- card-{n} (renders: r{n}): 1 use\n{}", "x".repeat(500)))
+            .collect();
+        let said = listed(&many);
+        assert!(said.len() < 20_000, "{}", said.len());
+        assert!(said.starts_with("- card-0 (renders: r0): 1 use\n"));
+        assert!(
+            said.contains("shows its uses): card-26, card-27,"),
+            "{said}"
+        );
+        assert!(!said.contains("renders: r26"));
+        assert!(said.ends_with(" more"));
+    }
 
     #[test]
     fn times_read_as_the_timeline_shows_them() {

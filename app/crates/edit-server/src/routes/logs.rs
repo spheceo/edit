@@ -198,15 +198,14 @@ async fn mac_of(app: &App, query: &HashMap<String, String>) -> ApiResult<Option<
     let Some(name) = query.get("mac").filter(|name| !name.is_empty()) else {
         return Ok(None);
     };
-    let status = app.accounts.status_json();
-    if status.get("signed_in") != Some(&Value::Bool(true)) {
+    if !app.accounts.has_session() {
         return Err(bad(log_read::NOT_SIGNED_IN));
     }
-    if status.get("admin") != Some(&Value::Bool(true)) {
-        let who = status
-            .pointer("/person/email")
-            .and_then(Value::as_str)
-            .unwrap_or("this sign-in");
+    if !app.accounts.is_admin() {
+        let who = app
+            .accounts
+            .email()
+            .unwrap_or_else(|| "this sign-in".to_owned());
         return Err(bad(format!(
             "{who} isn't an admin: only an admin reads another computer's log"
         )));
@@ -452,7 +451,7 @@ async fn reports(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult<
         .and_then(|days| days.trim().parse::<f64>().ok())
         .filter(|days| days.is_finite())
         .unwrap_or(7.0);
-    if !app.accounts.status().signed_in() {
+    if !app.accounts.has_session() {
         return Err(bad(crate::problem_reports::ADMINS_ONLY));
     }
     let pulled = crate::problem_reports::pull(&app, days.max(0.0) as u64)
@@ -463,7 +462,7 @@ async fn reports(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult<
 
 /// Every Mac's latest report, whether it's on or not.
 async fn latest_reports(State(app): State<Arc<App>>) -> ApiResult<Response> {
-    if !app.accounts.status().signed_in() {
+    if !app.accounts.has_session() {
         return Err(bad(crate::problem_reports::ADMINS_ONLY));
     }
     let pulled = crate::problem_reports::latest(&app).await.map_err(bad)?;

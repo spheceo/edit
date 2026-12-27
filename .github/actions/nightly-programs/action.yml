@@ -9,7 +9,7 @@ inputs:
     description: Target, compiler and native source fingerprint from scripts/ci-keys.sh
   compiler:
     required: true
-    description: Stable toolchain fingerprint
+    description: Rust version from scripts/ci-keys.sh
   warm:
     description: Save compiler snapshots on the branch that prepares future nightlies
     default: 'false'
@@ -27,6 +27,7 @@ runs:
     - if: steps.programs.outputs.cache-hit != 'true'
       uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       with:
+        toolchain: ${{ inputs.compiler }}
         targets: ${{ inputs.target }}
     # shared-key replaces rust-cache's per-job prefix. Both workflows must see the same dependencies.
     - if: steps.programs.outputs.cache-hit != 'true'

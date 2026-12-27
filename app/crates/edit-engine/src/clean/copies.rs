@@ -247,7 +247,6 @@ mod tests {
             has_work: false,
             chunk_path: dir.join(format!("chunk-{i}.mp4")),
             cached: false,
-            guided: false,
             first_played: usize::MAX,
         }
     }

@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-pub use edit_clean::{remove::plan::CHUNK_VERSION, RemoveOptions};
+pub use edit_clean::{remove::plan::CHUNK_VERSION, Found, RemoveOptions, Times};
 use edit_clean::{
     ComputeDevice, Detection, Frame, PipelineStats, RemovePlan, Repair, Searches, Time,
 };
@@ -47,7 +47,6 @@ struct PlannedChunk {
     has_work: bool,
     chunk_path: PathBuf,
     cached: bool,
-    guided: bool,
     /// Where in `req.used` it's first played (`usize::MAX` when it isn't, or there's no `used`).
     first_played: usize,
 }
@@ -60,6 +59,16 @@ pub struct DetectOutput {
     pub fps: f64,
     pub duration: f64,
     pub detections: Vec<Detection>,
+    /// Brief lettering in the windows just looked at that may be part of the scene, so it's left alone.
+    pub unsure: Vec<Unsure>,
+}
+
+/// Where and when it is, in frame pixels and source seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Unsure {
+    pub start: f64,
+    pub end: f64,
+    pub bbox: (usize, usize, usize, usize),
 }
 
 /// Request parameters for chunked video cleaning.
@@ -778,9 +787,8 @@ fn clean_video_with_encoder(
             // actually matched. Never turn a failed guide into success on retry.
             let guided = has_work && hinted;
             let cached = valid_chunk(&chunk_path, f_end - f_start)
-                && (!guided || matches_in(&chunk_path).is_some());
+                && (!guided || found_in(&chunk_path).is_some());
             PlannedChunk {
-                guided,
                 ci,
                 f_start,
                 f_end,
@@ -987,11 +995,7 @@ fn clean_video_with_encoder(
         let st = if pc.cached {
             reused_count.fetch_add(1, Ordering::Relaxed);
             PipelineStats {
-                verified: if pc.guided {
-                    matches_in(&chunk_path).unwrap_or_default()
-                } else {
-                    Default::default()
-                },
+                found: found_in(&chunk_path).unwrap_or_default(),
                 ..PipelineStats::default()
             }
         } else if !pc.has_work {
@@ -999,7 +1003,7 @@ fn clean_video_with_encoder(
             copied_count.fetch_add(job.len(), Ordering::Relaxed);
             PipelineStats::default()
         } else {
-            let st = clean_chunk(
+            let mut st = clean_chunk(
                 &req.input,
                 &chunk_path,
                 f_start,
@@ -1022,10 +1026,9 @@ fn clean_video_with_encoder(
                 cancel,
             )
             .map_err(chunk_error)?;
-            if pc.guided {
-                if let Ok(data) = serde_json::to_vec(&st.verified) {
-                    let _ = std::fs::write(chunk_path.with_extension("matches"), data);
-                }
+            st.found.settle(1. / fps);
+            if let Ok(data) = serde_json::to_vec(&st.found) {
+                let _ = std::fs::write(chunk_path.with_extension("found"), data);
             }
             cleaned_count.fetch_add(1, Ordering::Relaxed);
             st
@@ -1073,12 +1076,13 @@ fn clean_video_with_encoder(
         total_stats.add(&st);
         chunk_files.push(path);
     }
+    total_stats.found.settle(1. / fps);
 
     let unmatched = unmatched(
         &options.guides,
         options.remove_timestamp,
         req.used.as_deref(),
-        &total_stats.verified,
+        &total_stats.found.verified,
     )?;
 
     concat_chunks_with_audio(
@@ -1614,8 +1618,8 @@ fn valid_chunk(path: &Path, frames: usize) -> bool {
     path.is_file() && crate::probe::indexed_picture_count(path).is_ok_and(|n| n == frames as i64)
 }
 
-fn matches_in(path: &Path) -> Option<std::collections::BTreeSet<usize>> {
-    serde_json::from_slice(&std::fs::read(path.with_extension("matches")).ok()?).ok()
+fn found_in(path: &Path) -> Option<Found> {
+    serde_json::from_slice(&std::fs::read(path.with_extension("found")).ok()?).ok()
 }
 
 /// What this build's chunk names start with: `chunk-v<CHUNK_VERSION>-`.
@@ -2241,7 +2245,14 @@ mod tests {
                 scale: 6,
             };
         }
-        let plan = overlays::Plan::fit(None, &samples, 2., &overlays::Options::default()).unwrap();
+        let plan = overlays::Plan::fit(
+            None,
+            &samples,
+            2.,
+            &overlays::Options::default(),
+            &Default::default(),
+        )
+        .unwrap();
         assert!(
             plan.regions.iter().any(|r| r.kind == "subtitle"
                 && r.bounds.0 <= x0 + 20

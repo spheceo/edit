@@ -766,7 +766,7 @@ pub async fn caption_speakers(
     captions::hold_speaker_flips(&mut spoken);
     let mut lines: Vec<Spoken> = Vec::new();
     for (line, original) in spoken.into_iter().zip(originals) {
-        if captions::throwaway(&line) || crate::subtitles::hidden_role(&line.role) {
+        if captions::throwaway(&line) || line.hidden {
             continue;
         }
         let Some(heard) = sound.iter().find(|clip| clip.id == line.clip) else {

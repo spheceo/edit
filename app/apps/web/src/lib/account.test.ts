@@ -31,10 +31,14 @@ describe("a channel given", () => {
 describe("the sign-in gate", () => {
   const answer = (fields: Partial<Account>) => ({ signed_in: false, required: true, restoring: false, ...fields }) as Account;
   it("waits on the loader while the server restores its kept sign-in, asking again soon, never the sign-in screen", () => {
-    const restoring = answer({ restoring: true });
+    const restoring = answer({ restoring: true, person: null });
     expect(accountGate(restoring, true)).toBe("waiting");
     expect(accountAskAgainMs("waiting", restoring)).toBe(500);
     expect(accountGate(answer({ restoring: false, signed_in: true }), true)).toBe("app");
+    // A server that knows whose it was shows their work meanwhile, and says so again once it's restored.
+    const known = answer({ ...signedIn(["use"]), restoring: true, signed_in: true });
+    expect(accountGate(known, true)).toBe("app");
+    expect(accountAskAgainMs("app", known)).toBe(500);
   });
   it("on the sign-in screen asks again by itself, so a sign-in that comes good shows without a reload", () => {
     const out = answer({});
@@ -55,7 +59,7 @@ describe("the sign-in gate", () => {
       .mockResolvedValueOnce(Response.json(approved));
     vi.stubGlobal("fetch", request);
     vi.stubGlobal("window", { location: { reload } });
-    vi.stubGlobal("sessionStorage", { getItem: () => who, setItem: (_key: string, value: string) => { who = value; } });
+    vi.stubGlobal("localStorage", { getItem: () => who, setItem: (_key: string, value: string) => { who = value; } });
     try {
       useAccount.setState({ account: out });
       const earlier = loadAccount();

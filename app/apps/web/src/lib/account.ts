@@ -4,6 +4,7 @@
 import { create } from "zustand";
 
 import { discardFiles } from "./chatFiles";
+import { early } from "./early";
 import { keepFor } from "./kept";
 import { readSetting, writeSetting } from "./storage";
 import { hosted, selected } from "./devices";
@@ -66,13 +67,16 @@ export function whoOf(account: Account): string {
   return [account.person.sub || account.person.email, account.admin ? "admin" : "", ...[...account.perms].sort()].join("|");
 }
 
+/** Still being restored, by a server that can't say yet whose it was (it knows from the last time it ran). */
+const unknown = (account: Account) => account.restoring === true && account.person === null;
+
 const idOf = ({ person }: Account) => person?.sub || person?.email || null;
 
 // Another account signed in on this Mac (or new kinds given): the page starts
 // over, so it shows only what this account may see, nothing kept from the last.
 useAccount.subscribe((state, previous) => {
   // The server started again and doesn't know yet who's signed in: nobody's changed until it does.
-  if (state.account === null || state.account === previous.account || state.account.restoring === true) return;
+  if (state.account === null || state.account === previous.account || unknown(state.account)) return;
   const id = idOf(state.account);
   if (id !== null) writeSetting(LAST, id);
   const changed = keepFor(JSON.stringify([whoOf(state.account), selected]));
@@ -86,28 +90,28 @@ useAccount.subscribe((state, previous) => {
 
 /**
  * What the app shows for who's signed in: Edit's loader while that isn't known (the page's first ask on its way, or the
- * server still restoring its kept sign-in), the sign-in screen only once the server says it has none, else the app.
+ * server still restoring its kept sign-in and not knowing whose), the sign-in screen only once the server says it has none, else the app.
  * The M1 trial, Nov 22: a page loaded in the seconds a cold start took to restore it stayed on "Sign in to Edit".
  */
 export function accountGate(account: Account | null, loaded: boolean): "waiting" | "sign-in" | "app" {
   if (account === null) return loaded ? "app" : "waiting";
-  if (account.restoring === true) return "waiting";
+  if (unknown(account)) return "waiting";
   return account.signed_in || !account.required ? "app" : "sign-in";
 }
 
 /**
  * How soon the gate asks the server again (ms): soon while it restores, every few seconds on the sign-in screen (a
- * sign-in that lands by itself, a renewal that comes good, the accounts site answering again), never in the app.
+ * sign-in that lands by itself, a renewal that comes good, the accounts site answering again), else never in the app.
  */
 export function accountAskAgainMs(gate: ReturnType<typeof accountGate>, account: Account | null): number | null {
   if (gate === "sign-in") return 2000;
-  return gate === "waiting" && account !== null ? 500 : null;
+  return account?.restoring === true ? 500 : null;
 }
 
 export async function loadAccount(): Promise<Account | null> {
   const previous = useAccount.getState().account;
   try {
-    const response = await fetch("/api/account", { signal: AbortSignal.timeout(15_000) });
+    const response = await early("/api/account", () => fetch("/api/account", { signal: AbortSignal.timeout(15_000) }));
     if (!response.ok) return null;
     const account = (await response.json()) as Account;
     // The user may have started a new code or signed out while this poll was in flight.

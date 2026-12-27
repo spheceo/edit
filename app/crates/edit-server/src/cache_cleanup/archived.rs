@@ -34,6 +34,7 @@ fn entry_of(path: &Path) -> Option<Entry> {
         path: text(path),
         bytes: meta.len(),
         file,
+        room: file,
         disk,
         kind: ledger::Kind::Original,
         at: mtime(&meta),
@@ -129,6 +130,7 @@ pub(crate) fn free(
         gone: HashSet::new(),
         gone_dirs: HashSet::new(),
         links: HashMap::new(),
+        twins: cleaner.ledger.twins(),
         why: HashMap::new(),
     };
     let now = now_ms();

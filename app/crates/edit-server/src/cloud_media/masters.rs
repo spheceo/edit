@@ -5,6 +5,11 @@
 //! H.264 that's already small for its picture (`COMPACT_BITS`: what YouTube serves) is the original as it came.
 //! Dec 22: seven YouTube videos, 115 minutes at 1.6-3.4 Mbps, held an import for 110 minutes while each was encoded
 //! in turn to save a quarter of its bytes; the working copy they need is made behind the import.
+//!
+//! What a camera or a phone records in H.264 or H.265 (`stands_in`) plays as it is too, so nobody waits for its master:
+//! the project has the master's size, rate and key from the start, the recording is read in its place, and the master
+//! is made and sent up behind the import (local_first.rs `make_master`). Before, an hour of 1080p60 held its import for
+//! the whole encode.
 //! Dec 18: The Rust port still called ffprobe to inspect cloud masters after
 //! Edit stopped shipping it. Read the same fields with the engine probe.
 pub(super) mod checkpoints;
@@ -130,6 +135,8 @@ struct Info {
     /// 8-bit 4:2:0, which every player and encoder here takes.
     plain: bool,
     shown: (u32, u32),
+    /// Square pixels, not turned: its picture is `shown` as it's decoded.
+    upright: bool,
     rate: Rate,
     average: Rate,
     length: f64,
@@ -175,9 +182,8 @@ fn inspect(path: &Path) -> Result<Info, String> {
         .or_else(|| number(info.get("format")?, "duration"))
         .filter(|v| *v > 0.)
         .ok_or("missing length")?;
-    let width = (number(video, "width").ok_or("missing width")?
-        * ratio("sample_aspect_ratio").unwrap_or(Rate(1, 1)).fps())
-    .round() as u32;
+    let pixel = ratio("sample_aspect_ratio").unwrap_or(Rate(1, 1)).fps();
+    let width = (number(video, "width").ok_or("missing width")? * pixel).round() as u32;
     let height = number(video, "height").ok_or("missing height")? as u32;
     let turn = video
         .get("side_data_list")
@@ -207,6 +213,7 @@ fn inspect(path: &Path) -> Result<Info, String> {
         h264: video.get("codec_name").and_then(Value::as_str) == Some("h264"),
         plain: video.get("pix_fmt").and_then(Value::as_str) == Some("yuv420p"),
         shown,
+        upright: turn == 0. && (pixel - 1.).abs() < 1e-9,
         rate,
         average: ratio("avg_frame_rate").unwrap_or(rate),
         length,
@@ -287,30 +294,60 @@ fn compact(info: &Info) -> bool {
             .is_some_and(|bits| bits > 0. && bits <= pixels * COMPACT_BITS)
 }
 
+/// Frames at one steady rate.
+fn steady(info: &Info) -> bool {
+    (info.rate.fps() - info.average.fps()).abs() / info.rate.fps() <= 0.005
+}
+
 fn needs_master(info: &Info) -> bool {
     let rate = rate_for(info.rate, info.average);
     !(info.hevc || compact(info))
         || master_size(info.shown.0, info.shown.1) != info.shown
         || (rate.fps() - info.rate.fps()).abs() > 0.001
-        || (info.rate.fps() - info.average.fps()).abs() / info.rate.fps() > 0.005
+        || !steady(info)
+}
+
+/// What the master of `input` will be, when `input` can be read in its place until it's made: a recording every player
+/// here takes, whose pictures the master keeps the times of.
+pub(super) fn stands_in(input: &Path) -> Option<Probe> {
+    let container = input.extension().and_then(|ext| ext.to_str())?;
+    if !["mp4", "mov", "m4v"].contains(&container.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+    let info = inspect(input).ok()?;
+    if !((info.h264 || info.hevc) && info.plain && info.upright && steady(&info)) {
+        return None;
+    }
+    let (width, height) = master_size(info.shown.0, info.shown.1);
+    let fps = rate_for(info.rate, info.average).fps();
+    let mut probe = edit_engine::media::probe(input).ok()?;
+    // Whole frames of the master, so no clip runs past its last one.
+    probe.duration = ((probe.duration * fps + 1e-6).floor() / fps).min(probe.duration);
+    Some(Probe {
+        width,
+        height,
+        fps,
+        ..probe
+    })
 }
 pub(super) fn already_master(input: &Path) -> bool {
     inspect(input).is_ok_and(|info| !needs_master(&info))
 }
 
+/// Makes `input`'s master, its working copy, or both in one reading. Whether the master is the one to keep: smaller, or
+/// another size or rate.
 pub(super) fn converted(
     app: &crate::App,
     input: &Path,
     master: Option<&Path>,
-    working: &Path,
+    working: Option<&Path>,
     progress: Progress<'_>,
 ) -> Result<bool, String> {
     let info = inspect(input)?;
     let size = master_size(info.shown.0, info.shown.1);
     let rate = rate_for(info.rate, info.average);
-    let resized = size != info.shown
-        || (rate.fps() - info.rate.fps()).abs() > 0.001
-        || (info.rate.fps() - info.average.fps()).abs() / info.rate.fps() > 0.005;
+    let resized =
+        size != info.shown || (rate.fps() - info.rate.fps()).abs() > 0.001 || !steady(&info);
     let master = master.filter(|_| !info.hevc || resized);
     let picture = if master.is_some() { size } else { info.shown };
     let work = working_size(picture.0, picture.1);
@@ -351,11 +388,15 @@ pub(super) fn converted(
     let fps = format!("fps={}/{}", desired.0, desired.1);
     let scale = |(w, h)| format!("scale={w}:{h},setsar=1,format=yuv420p");
     if let Some(master) = master {
-        let graph = format!(
-            "[0:V:0]{fps},{},split=2[m][w];[w]{}[p]",
-            scale(size),
-            scale(work)
-        );
+        let graph = if working.is_some() {
+            format!(
+                "[0:V:0]{fps},{},split=2[m][w];[w]{}[p]",
+                scale(size),
+                scale(work)
+            )
+        } else {
+            format!("[0:V:0]{fps},{}[m]", scale(size))
+        };
         add(&[
             "-filter_complex",
             &graph,
@@ -397,47 +438,55 @@ pub(super) fn converted(
             "-f",
             "mp4",
             &master.to_string_lossy(),
-            "-map",
-            "[p]",
         ]);
-    } else {
-        add(&["-map", "0:V:0", "-vf", &format!("{fps},{}", scale(work))]);
     }
-    add(&[
-        "-map",
-        "0:a:0?",
-        "-map_chapters",
-        "-1",
-        "-c:v",
-        "libx264",
-        "-threads",
-        "2",
-        "-preset",
-        "veryfast",
-        "-g",
-        &desired.fps().round().max(1.).to_string(),
-        "-b:v",
-        &bps.to_string(),
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-ac",
-        "2",
-        "-movflags",
-        "+faststart",
-        "-f",
-        "mp4",
-        &working.to_string_lossy(),
-    ]);
+    if let Some(working) = working {
+        if master.is_some() {
+            add(&["-map", "[p]"]);
+        } else {
+            add(&["-map", "0:V:0", "-vf", &format!("{fps},{}", scale(work))]);
+        }
+        add(&[
+            "-map",
+            "0:a:0?",
+            "-map_chapters",
+            "-1",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "2",
+            "-preset",
+            "veryfast",
+            "-g",
+            &desired.fps().round().max(1.).to_string(),
+            "-b:v",
+            &bps.to_string(),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            &working.to_string_lossy(),
+        ]);
+    }
+    let outputs: Vec<&Path> = master.into_iter().chain(working).collect();
+    if outputs.is_empty() {
+        return Ok(false);
+    }
     run_encode(
         app,
         &args,
-        master,
-        working,
+        &outputs,
         progress.map(|report| (info.length, report)),
     )?;
-    verify(&info, working, work, desired, false)?;
+    if let Some(working) = working {
+        verify(&info, working, work, desired, false)?;
+    }
     if let Some(master) = master {
         verify(&info, master, size, rate, true)?;
         return Ok(resized || master.metadata().map_err(|e| e.to_string())?.len() < bytes);
@@ -478,8 +527,7 @@ fn encode_percent(
 fn run_encode(
     app: &crate::App,
     args: &[String],
-    master: Option<&Path>,
-    working: &Path,
+    outputs: &[&Path],
     progress: Option<(f64, &dyn Fn(Preparation))>,
 ) -> Result<(), String> {
     let encoder = crate::encoder::background_with_wait(
@@ -551,9 +599,9 @@ fn run_encode(
             }
         }
         let stamp = |p: &Path| p.metadata().ok().map(|m| (m.len(), m.modified().ok()));
-        let current = (stamp(working), master.and_then(stamp));
+        let current: Vec<_> = outputs.iter().map(|path| stamp(path)).collect();
         let now = std::time::Instant::now();
-        if last != Some(current) {
+        if last.as_ref() != Some(&current) {
             last = Some(current);
             changed = now;
             alone = Duration::ZERO;
@@ -654,6 +702,7 @@ mod tests {
             h264: true,
             plain: true,
             shown,
+            upright: true,
             rate: Rate(30, 1),
             average: Rate(30, 1),
             length: 60.,

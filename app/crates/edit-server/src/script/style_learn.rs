@@ -1168,7 +1168,11 @@ async fn read_all(
         }
         had_reads = done.load(Ordering::Relaxed) > 0;
         let cooldown = youtube::cooldown_left();
-        let Some(wait) = retry.get_or_insert_with(youtube::Retry::new).next(cooldown) else {
+        let proxied = !youtube::proxy_url(app).await.is_empty();
+        let Some(wait) = retry
+            .get_or_insert_with(youtube::Retry::new)
+            .next(cooldown, proxied)
+        else {
             break;
         };
         let reason = if cooldown.is_zero() {

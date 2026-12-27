@@ -27,6 +27,7 @@
 // Research did. The Trello key and token (Repack's root TRELLO_*: Sphe
 // Research's own token) and the YouTube key never leave the relay.
 
+import { placeOf, type Place } from "@edit/types/cards";
 import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { actorOf, portCtx, type CloudEnv } from "./cloud";
 import { isObject, Upstream } from "./http";
@@ -942,11 +943,11 @@ const onBoard = (board: Board) => (board.name === "" ? "the channel's board" : `
 /** The lists ideas are sent to, as a board names them. */
 export const IDEA_LANE = /idea|repackag|draft/i;
 
-/** A pasted Trello link: a board's (`trello.com/b/<short>/…`), a card's (its board), or a board's bare short link or id. */
-export function trelloLink(text: string): { board: string } | { card: string } | null {
+/** A pasted Trello or Kanban link (a board's, or a card's: its board), or a board's bare short link or id. */
+export function trelloLink(text: string): Place | null {
   const given = text.trim();
-  const link = /^(?:https?:\/\/)?(?:www\.)?trello\.com\/([bc])\/([A-Za-z0-9]{6,32})(?:[/?#]|$)/i.exec(given);
-  if (link !== null) return link[1]!.toLowerCase() === "b" ? { board: link[2]! } : { card: link[2]! };
+  const place = placeOf(given);
+  if (place !== null) return place;
   return /^[A-Za-z0-9]{6,32}$/.test(given) ? { board: given } : null;
 }
 
@@ -966,7 +967,7 @@ async function linkRead<T>(env: IdeasEnv, path: string, params: Record<string, s
 async function boardLookup(given: string, env: IdeasEnv, found: Caller) {
   if (found.kind !== "person" || !(found.admin || found.perms.includes("agent.teach"))) throw new Refused(403, "Only a teacher sets a channel's Trello board: an admin can make you one at accounts.spheceo.com.");
   const link = trelloLink(given);
-  if (link === null) throw new Refused(400, "That isn't a Trello link: paste the board's link, trello.com/b/… from its address bar.");
+  if (link === null) throw new Refused(400, "That isn't a board's link: open the board on Kanban or Trello and paste the address.");
   const short = "card" in link ? (await linkRead<{ idBoard: string }>(env, `cards/${link.card}`, { fields: "idBoard" })).idBoard : link.board;
   const board = await linkRead<{ id: string; name: string; url: string; shortUrl?: string; closed: boolean; lists?: List[] }>(env, `boards/${short}`, { fields: "id,name,url,shortUrl,closed", lists: "open", list_fields: "id,name,closed,pos" });
   if (board.closed) throw new Refused(409, "That Trello board is closed: reopen it in Trello, or paste another board's link.");

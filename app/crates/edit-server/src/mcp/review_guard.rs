@@ -152,6 +152,9 @@ impl Guard {
             | "read_broll_source"
             | "capture_evidence"
             | "read_page"
+            | "read_kanban"
+            | "change_card"
+            | "add_card"
             | "read_review"
             | "add_article"
             | "collect_images"
@@ -342,6 +345,7 @@ mod tests {
             "share_for_review",
             "list_projects",
             "read_page",
+            "change_card",
             "import_media",
         ] {
             assert!(guard.check("p", tool, &json!({})).is_err());

@@ -689,6 +689,8 @@ func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ seekMs: Int, _ sink: S
   var writingNow = 0
   var drawing = false
   var ended = false
+  /// The picture before, for a frame its page says is the same one (effect_prints.html).
+  var last: CGImage?
   var fifoFd: Int32 = -1
   var fifoOpenErr: String? = nil
   /// The sink let go of (on its own queue, after what's queued there), then `then` on the main thread with what that said.
@@ -748,9 +750,10 @@ func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ seekMs: Int, _ sink: S
       let when = String(format: "%.2f", time)
       if let error { return fail("its page threw at \(when) s: \(error)") }
       if let thrown = (value as? [String: Any])?["error"] as? String { return fail("its page threw at \(when) s: \(thrown)") }
-      page.snapshot(NSRect(x: 0, y: 0, width: page.width, height: page.height), 1) { image, error in
+      let drawn = { (image: CGImage?, error: String?) in
         drawing = false
         guard let image else { return fail(error ?? "WebKit drew nothing at \(when) s") }
+        last = image
         let shot = DispatchTime.now()
         at += 1
         writingNow += 1
@@ -808,6 +811,8 @@ func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ seekMs: Int, _ sink: S
         }
         next()
       }
+      if (value as? [String: Any])?["same"] as? Bool == true, let last { return drawn(last, nil) }
+      page.snapshot(NSRect(x: 0, y: 0, width: page.width, height: page.height), 1, drawn)
     }
   }
   next()

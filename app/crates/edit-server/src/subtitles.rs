@@ -991,7 +991,8 @@ pub fn readable(
 }
 
 /// Whether a role's lines are hidden: the narrator, radio traffic and
-/// background talk (a second conversation behind the one followed).
+/// background talk (a second conversation behind the one followed). A
+/// dispatcher on a 911 call isn't radio: `calls::Calls::hides` says so.
 pub(crate) fn hidden_role(role: &str) -> bool {
     matches!(role, "narrator" | "dispatch" | crate::speakers::BACKGROUND)
 }
@@ -1018,6 +1019,12 @@ pub(crate) fn role_of(role: Option<&String>, name: &str) -> String {
     } else {
         "other".into()
     }
+}
+
+/// The role of a transcript's `voice` ([`role_of`]).
+fn voice_role(transcript: &crate::transcribe::Transcript, voice: &str) -> String {
+    let name = transcript.speakers.get(voice).map_or(voice, String::as_str);
+    role_of(transcript.roles.get(voice), name)
 }
 
 /// Repack's house style at this project's size, in `color`: Montserrat
@@ -1746,6 +1753,7 @@ pub async fn repack_subtitles(
         let Some(transcript) = transcripts.get(&media.id) else {
             continue;
         };
+        let calls = crate::calls::Calls::of(transcript);
         let on_timeline = |source_ms: f64| {
             (clip.start as f64 / fps + (source_ms / 1000.0 - source_in) / speed) * 1000.0
         };
@@ -1783,7 +1791,11 @@ pub async fn repack_subtitles(
                 })
                 .collect();
             let voice = cue.speaker.clone().unwrap_or_else(|| "unknown".into());
-            let key = format!("{}/{voice}", media.id);
+            // A dispatcher on a 911 call is shown, as a voice of its own beside the same one on the radio.
+            let on_call =
+                voice_role(transcript, &voice) == "dispatch" && calls.at(cue.start_ms / 1000.0);
+            let call = if on_call { "#call" } else { "" };
+            let key = format!("{}/{voice}{call}", media.id);
             voices.entry(key.clone()).or_insert_with(|| {
                 let name = transcript
                     .speakers
@@ -1791,7 +1803,11 @@ pub async fn repack_subtitles(
                     .cloned()
                     .unwrap_or_else(|| voice.clone());
                 Voice {
-                    role: role_of(transcript.roles.get(&voice), &name),
+                    role: if on_call {
+                        "other".into()
+                    } else {
+                        role_of(transcript.roles.get(&voice), &name)
+                    },
                     color: transcript
                         .colors
                         .get(&voice)

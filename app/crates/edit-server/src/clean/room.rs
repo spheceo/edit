@@ -1,6 +1,9 @@
 //! Admit all targets before detection starts, then recheck each once its
 //! visible ranges are known. A resumed clean already has some chunk bytes.
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use super::{
     chunk_dir_of, derived_of, ids_of, state_path_of, used_ranges, App, Media, Project, USED_MARGIN,
@@ -115,9 +118,54 @@ pub(super) fn job<'a>(
     )
 }
 
+/// What the disk is short of, in the words a clean stops with (an import's, or `export_bar::room_line`).
+fn short_of(why: &str) -> u64 {
+    static SHORT: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"(\d+) MB (?:more needed|short\))").ok());
+    static NEEDS: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"needs about ([\d.]+) GB free and .* has ([\d.]+) GB").ok());
+    let numbers = |pattern: &Option<Regex>| -> Option<Vec<f64>> {
+        let found = pattern.as_ref()?.captures(why)?;
+        let texts = found.iter().skip(1).flatten();
+        Some(texts.filter_map(|one| one.as_str().parse().ok()).collect())
+    };
+    let bytes = match (numbers(&SHORT).as_deref(), numbers(&NEEDS).as_deref()) {
+        (Some([short]), _) => short * 1e6,
+        (_, Some([needs, has])) => (needs - has).max(0.0) * 1e9,
+        _ => 0.0,
+    };
+    bytes as u64
+}
+
+/// A clean's failure for want of room, with how much its next try needs: it waits for that, since a try that can't end
+/// joins the whole file again only to throw it away. `None` for any other failure.
+pub(super) fn waits(app: &App, why: &str) -> Option<crate::failure::Failure> {
+    use crate::failure::{surely_words, Failure, Kind};
+    if surely_words(why) != Some(Kind::Room) {
+        return None;
+    }
+    let room_bytes = match short_of(why) {
+        0 => 0,
+        short => crate::cache_cleanup::with_room_for(app, short),
+    };
+    Some(Failure {
+        room_bytes,
+        ..Failure::of(Kind::Room, why)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_disk_is_short_of_is_read_from_every_refusal() {
+        assert_eq!(short_of("a.mp4 couldn't be imported: not enough disk space to keep the source and its working copy (at least 889 MB more needed for this file)"), 889_000_000);
+        let line = |need, has| crate::export_bar::room_line("This clean", need, has, "clean again");
+        assert_eq!(short_of(&line(12.5e9, 10.5e9)), 2_000_000_000);
+        assert_eq!(short_of(&line(3.44e9, 3.40e9)), 40_000_000);
+        assert_eq!(short_of("No space left on device"), 0);
+    }
 
     #[test]
     fn room_counts_merged_played_margins_and_only_the_current_builds_finished_chunks() {

@@ -5,6 +5,7 @@ import { create } from "zustand";
 
 import { machineFetch, machinePath, selected, type Machine } from "./devices";
 import { note, routeOf } from "./diagnostics";
+import { early } from "./early";
 import type { ExportOptions } from "./exporting";
 import type { Patch } from "@edit/types/patch";
 import type { PlaybackStatus } from "./store";
@@ -44,7 +45,8 @@ export async function fetchRetrying(url: string, init?: RequestInit, patienceMs 
     let response: Response | null = null;
     const route = routeOf(init?.method ?? "GET", url);
     try {
-      response = await machineFetch(url, init, machine);
+      const ask = () => machineFetch(url, init, machine);
+      response = await (retryable ? early(machinePath(url, machine), ask) : ask());
       if (!retryable) return response;
       if (!(await restarting(response))) {
         if (active && useConnection.getState().down) useConnection.setState({ down: false });

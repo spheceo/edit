@@ -4,7 +4,8 @@
 //! answers that the session has ended. During initialization the default protocol version is offered when the client
 //! leaves it out or asks for one these tools don't support.
 //!
-//! Every session also has the web's tools (web_tools.rs), added here so no chat can be without them.
+//! Every session also has the web's tools (web_tools.rs) and Kanban's (kanban.rs), added here so no chat can be without
+//! them.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -20,7 +21,7 @@ use axum::Router;
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 
-use crate::{web_tools, App};
+use crate::{kanban, web_tools, App};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", DEFAULT_PROTOCOL_VERSION];
@@ -94,6 +95,10 @@ pub trait Session: Send + Sync {
     /// The channel it works for, by its key: the one `channel_videos` means when none is named.
     fn channel(&self) -> Option<String> {
         None
+    }
+    /// The card its work is from, by its link, for the Kanban tool `name`; or why that tool isn't for it now.
+    fn card(&self, _name: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
 }
 
@@ -173,8 +178,21 @@ pub async fn answer_scoped(
                 .filter(|args| args.is_object())
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result = if web_tools::NAMES.contains(&name) {
-                match web_tools::answer(app, session.channel().as_deref(), name, &args).await {
+            // Opened as what it is, by the same rule on who may as if it had been asked for by name.
+            let (name, args) =
+                kanban::opened(name, &args).map_or((name, args), |args| (kanban::READ, args));
+            let shared = if web_tools::NAMES.contains(&name) {
+                Some(web_tools::answer(app, session.channel().as_deref(), name, &args).await)
+            } else if kanban::NAMES.contains(&name) {
+                Some(match session.card(name) {
+                    Ok(own) => kanban::answer(app, own.as_deref(), name, &args).await,
+                    Err(why) => Err(why),
+                })
+            } else {
+                None
+            };
+            let result = if let Some(shared) = shared {
+                match shared {
                     Ok(content) => ToolResult {
                         content: content.iter().map(web_tools::Content::to_json).collect(),
                         is_error: false,

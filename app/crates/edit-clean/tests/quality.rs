@@ -165,7 +165,14 @@ fn iou(a: Rect, b: Rect) -> f64 {
 }
 
 fn measure(frames: &[Frame], duration: f64) -> (Plan, Vec<Detection>) {
-    let plan = Plan::fit_window(None, frames, duration, &Options::default()).unwrap();
+    let plan = Plan::fit_window(
+        None,
+        frames,
+        duration,
+        &Options::default(),
+        &Default::default(),
+    )
+    .unwrap();
     let mut found = vec![];
     detect::record(&mut found, &plan, 0., [0., duration]);
     (plan, found)
@@ -372,7 +379,14 @@ fn run(opts: &RemoveOptions, samples: &[Frame], frames: &[Frame]) -> (Vec<Frame>
     let mut plan = if search.options.guides.is_empty() {
         automatic
     } else {
-        Plan::fit_window(None, samples, duration, &search.options).unwrap()
+        Plan::fit_window(
+            None,
+            samples,
+            duration,
+            &search.options,
+            &Default::default(),
+        )
+        .unwrap()
     };
     let tracked =
         Repair::fit_tracked_marks(size, samples, &dets.iter().collect::<Vec<_>>(), &methods);

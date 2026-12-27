@@ -285,6 +285,7 @@ fn rendered_by_hand(
             })
             .collect(),
         sound: None,
+        whole: None,
     };
     let dir = playback_stream::chunk_dir(&app.store.cache_dir(), id);
     std::fs::create_dir_all(&dir).unwrap();

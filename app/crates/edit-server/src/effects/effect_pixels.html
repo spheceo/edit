@@ -1,0 +1,142 @@
+<script>
+// A frame's pixels read from the page's own canvases and handed to Edit (render/pixels.rs), where a browser's
+// screenshot of the same frame takes several times as long: only for a page that shows canvases and nothing else, each
+// as it is, one pixel to a pixel. Put in ahead of effect_prints.html, which wraps what a canvas does: Edit's own
+// reading isn't the effect's drawing. Only a render's own page gets this; it's outside RENDERER, as it changes no
+// picture.
+(() => {
+  const { drawImage, getImageData, clearRect, fillRect } = CanvasRenderingContext2D.prototype;
+  const setFill = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, "fillStyle").set;
+  const { getContext } = HTMLCanvasElement.prototype;
+  const make = document.createElement.bind(document);
+  const styled = window.getComputedStyle.bind(window);
+
+  /** What each canvas is drawn with: one drawn with none yet may still be drawn in a way that can't be read. */
+  const kinds = new WeakMap();
+  HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+    const context = getContext.call(this, kind, ...rest);
+    // A WebGL picture is gone once it's shown, unless it was asked to stay.
+    if (context) kinds.set(this, kind === "2d" || (/^webgl/.test(kind) && context.getContextAttributes()?.preserveDrawingBuffer === true));
+    return context;
+  };
+
+  const CLEAR = "rgba(0, 0, 0, 0)";
+  const HOLDS = "script, style, link, meta, title, template, noscript, br";
+  const SHOWS = /^(video|img|svg|picture|audio|iframe|object|embed|input|button|select|textarea|progress|meter|hr|li|summary|details|dialog|math|marquee|fieldset)$/;
+  /** Whether an element paints nothing of its own and changes nothing of what's in it. */
+  const bare = (style) =>
+    style.opacity === "1" &&
+    [style.filter, style.backdropFilter || "none", style.transform, style.clipPath, style.maskImage || style.webkitMaskImage || "none", style.backgroundImage, style.boxShadow, style.outlineStyle, style.borderImageSource, style.perspective, style.rotate || "none", style.scale || "none", style.translate || "none"].every((one) => one === "none") &&
+    style.mixBlendMode === "normal" &&
+    style.clip === "auto" &&
+    [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle].every((one) => one === "none");
+  const beside = (element) => ["::before", "::after"].some((one) => !["none", "normal"].includes(styled(element, one).content));
+
+  /** What keeps a page's pixels from being read, for Edit's log. */
+  let why = "";
+  const no = (reason) => {
+    why = reason;
+    return null;
+  };
+
+  /** The page's canvases in the order they're painted with the colour behind them, or null when it shows more. */
+  const found = (width, height) => {
+    const { documentElement: root, body } = document;
+    const every = [...document.getElementsByTagName("*")];
+    // An element of its own kind may change how it looks without a word of it in the page.
+    if (!body || every.length > 300) return no(`${every.length} elements`);
+    if (every.some((one) => one.localName.includes("-"))) return no("an element of its own kind");
+    const canvases = [];
+    /** Whether everything `element` shows is a canvas, each noted. */
+    const only = (element) => {
+      const page = element === root || element === body;
+      if (!page && element.matches(HOLDS)) return true;
+      const style = styled(element);
+      // Neither it nor anything in it is seen.
+      if (style.display === "none" || style.opacity === "0") return !page || no("nothing shown");
+      if (!bare(style) || beside(element)) return no(`a styled ${element.localName}`);
+      const at = element.getBoundingClientRect();
+      const seen = style.visibility === "visible" && at.right > 0 && at.bottom > 0 && at.left < width && at.top < height && at.width > 0 && at.height > 0;
+      if (element.localName === "canvas") {
+        if (!seen) return true;
+        const padded = [style.paddingTop, style.paddingLeft].some((one) => one !== "0px");
+        if (!kinds.get(element)) return no("a canvas that isn't 2D");
+        if (padded || at.width !== element.width || at.height !== element.height || at.left % 1 || at.top % 1 || style.backgroundColor !== CLEAR || Number(style.zIndex) < 0) return no("a canvas that isn't shown as it is");
+        canvases.push({ canvas: element, left: at.left, top: at.top, right: at.right, bottom: at.bottom });
+        return true;
+      }
+      if (seen && (SHOWS.test(element.localName) || (!page && style.backgroundColor !== CLEAR))) return no(`a ${element.localName}`);
+      if (style.visibility === "visible" && [...element.childNodes].some((node) => node.nodeType === 3 && /\S/.test(node.data))) return no("words");
+      return [...element.children].every(only);
+    };
+    if (!only(root)) return null;
+    if (!canvases.length) return no("no canvas");
+    // Nothing clips them (their corners are there to be hit), and they lie over each other in the page's order.
+    const hit = (x, y) => document.elementsFromPoint(x, y);
+    const whole = ({ canvas, left, top, right, bottom }) => {
+      const [x1, y1, x2, y2] = [Math.max(left, 0), Math.max(top, 0), Math.min(right, width) - 1, Math.min(bottom, height) - 1];
+      return [[x1, y1], [x2, y1], [x1, y2], [x2, y2]].every(([x, y]) => hit(x, y).includes(canvas));
+    };
+    const over = (one, two) => {
+      const [x1, y1, x2, y2] = [Math.max(one.left, two.left, 0), Math.max(one.top, two.top, 0), Math.min(one.right, two.right, width), Math.min(one.bottom, two.bottom, height)];
+      if (x1 >= x2 || y1 >= y2) return true;
+      const both = hit(Math.floor((x1 + x2) / 2), Math.floor((y1 + y2) / 2));
+      return both.indexOf(two.canvas) < both.indexOf(one.canvas);
+    };
+    if (!canvases.every(whole) || !canvases.every((one, at) => canvases.slice(at + 1).every((two) => over(one, two)))) return no("a canvas partly covered");
+    // The page's background, all over it: the root's, else the body's. Both, and the body's is a box of its own.
+    const [behind, own] = [root, body].map((one) => styled(one).backgroundColor);
+    if (behind !== CLEAR && own !== CLEAR && (behind !== own || !behind.startsWith("rgb("))) return no("two backgrounds");
+    const back = behind !== CLEAR ? behind : own;
+    return { canvases, back: back === CLEAR ? null : back };
+  };
+
+  let known = { dom: null, shows: null };
+  let board = null;
+  const read = (dom, width, height) => {
+    if (dom !== known.dom) known = { dom, shows: found(width, height) };
+    if (!known.shows) return null;
+    if (!board) {
+      const canvas = make("canvas");
+      Object.assign(canvas, { width, height });
+      board = getContext.call(canvas, "2d", { willReadFrequently: true });
+    }
+    clearRect.call(board, 0, 0, width, height);
+    if (known.shows.back) {
+      setFill.call(board, known.shows.back);
+      fillRect.call(board, 0, 0, width, height);
+    }
+    for (const { canvas, left, top } of known.shows.canvases) drawImage.call(board, canvas, left, top);
+    try {
+      return getImageData.call(board, 0, 0, width, height).data;
+    } catch {
+      return no("a picture that can be shown but not read");
+    }
+  };
+
+  let sending = Promise.resolve();
+  let lost = null;
+  window.__editPixels = {
+    /**
+     * What a seek `said`, and the picture it left on its way to `to`: `dom` then says what the elements were, null when
+     * its pixels can't be read. One that's the picture before it isn't sent, unless it's asked for (`again`).
+     */
+    async send(said, again, width, height, to) {
+      if (!said || said.error || (said.same && !again)) return said;
+      const dom = window.__editPrints ? window.__editPrints.dom() : null;
+      const pixels = dom === null ? no("elements that can't be told") : read(dom, width, height);
+      if (!pixels) return { ...said, dom: null, why };
+      const body = new Blob([pixels]);
+      await sending;
+      if (lost) return { error: lost };
+      sending = fetch(to, { method: "POST", mode: "no-cors", body }).then(
+        () => {},
+        (error) => {
+          lost = `Edit didn't get its picture: ${error}`;
+        },
+      );
+      return { ...said, dom };
+    },
+  };
+})();
+</script>

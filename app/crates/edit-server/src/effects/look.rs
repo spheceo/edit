@@ -92,6 +92,13 @@ impl Looks {
         self.close_one_free(|slot| slot.page.as_ref().is_some_and(Page::holds_gpu_slot));
     }
 
+    /// The page longest unused goes, for a render to draw in its place, once nobody has looked at anything in it for a
+    /// moment. A look finds a place again the instant it asks (`render::hands`).
+    pub(crate) fn release_for_render(&self) {
+        const REST: Duration = Duration::from_secs(5);
+        self.close_one_free(|slot| slot.used.elapsed() >= REST);
+    }
+
     fn close_one_free(&self, eligible: impl Fn(&Slot) -> bool) {
         let closed = {
             let mut kept = self.kept.lock();

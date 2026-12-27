@@ -10,7 +10,6 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::config::current_build;
 use crate::files::now_ms;
@@ -108,7 +107,7 @@ async fn send_report(app: &App, report: &str, keep_copy: bool) -> Result<String,
     if report.trim().is_empty() {
         return Err("the report is empty".to_owned());
     }
-    if !app.accounts.status().signed_in() {
+    if !app.accounts.has_session() {
         return Err("Sign in to Edit to send a report.".to_owned());
     }
     let now = now_ms();
@@ -154,7 +153,7 @@ pub async fn publish_latest(app: &App, report: &str) -> Result<(), String> {
 }
 
 fn admin(app: &App) -> bool {
-    app.accounts.status_json().get("admin") == Some(&Value::Bool(true))
+    app.accounts.is_admin()
 }
 
 fn pulled(key: &str, path: &Path) -> Pulled {

@@ -123,6 +123,7 @@ async fn from_youtube(app: &App, id: &str, args: &[&str]) -> Result<(), String> 
         .collect();
     given.extend(args.iter().map(|arg| (*arg).to_owned()));
     let mut retry = youtube::Retry::new();
+    let began = std::time::Instant::now();
     loop {
         let refused =
             match youtube::ask_signed_in_last(app, id, &given, |asked| asked.code == 0, None).await
@@ -134,8 +135,11 @@ async fn from_youtube(app: &App, id: &str, args: &[&str]) -> Result<(), String> 
             return Err(youtube::with_way_in(app.store.home(), refused.message).await);
         }
         let left = youtube::cooldown_left();
-        let wait = retry.next(left).map(Duration::from_millis);
-        let Some(wait) = wait.filter(|wait| *wait <= LET_UP) else {
+        // Through the proxy it's soon asked from other addresses, over and over: for as long as a round may wait in all.
+        let proxied = !youtube::proxy_url(app).await.is_empty();
+        let over = proxied && began.elapsed() > LET_UP;
+        let wait = retry.next(left, proxied).map(Duration::from_millis);
+        let Some(wait) = wait.filter(|wait| *wait <= LET_UP && !over) else {
             let at = left.max(Duration::from_secs(10 * 60));
             return Err(later(crate::files::now_ms() + at.as_millis() as u64));
         };

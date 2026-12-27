@@ -2888,6 +2888,12 @@ async fn chats_see_and_move_their_card_on_kanban() {
         failed && said == "There's no list called Nowhere.",
         "{said}"
     );
+    // The review's notes come from outside the team: not in a turn that has read the board.
+    let (failed, said) = told(&client, chat, "pull_feedback", json!({})).await;
+    assert!(
+        failed && said.contains("read another project or Kanban"),
+        "{said}"
+    );
     client.app.mcp.scoped.close(Server::ScriptTurn, "kanban");
 
     // An edit's: the card it was made from, and none for a pasted script that only mentions one.

@@ -43,7 +43,7 @@ const names = (description: string): Schema => ({ type: "array", items: { type: 
 /** What a card takes, new or old. */
 const CARD: Schema = {
   position: { type: "string", enum: ["top", "bottom"], description: "Where in its list. The bottom unless said." },
-  description: string("Its description. Replaces the one there."),
+  description: string("Its description. Replaces the one there; empty takes it off."),
   due: string('When it\'s due: a day (2026-12-30), a time (2026-12-30T17:00:00+02:00), or "none" to take it off.'),
   assign: names("People to put on it, by name."),
   attach: names("Links to attach."),

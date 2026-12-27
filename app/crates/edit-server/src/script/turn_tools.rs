@@ -106,8 +106,8 @@ impl Session {
     fn reading(&self, wanted: Read) -> Result<(), String> {
         let mut read = self.read.lock();
         match (*read, wanted) {
-            (Some(Read::Notes), Read::Other) => Err("A turn fixing the review's notes works on this script alone: other_projects isn't here. Say so, and ask the producer to point you at the other project in a message of its own.".to_owned()),
-            (Some(Read::Other), Read::Notes) => Err("This turn read another project, so it doesn't take the review's notes as well (they come from whoever holds the review link). Say so, and ask the producer to ask for the feedback in a message of its own.".to_owned()),
+            (Some(Read::Notes), Read::Other) => Err("A turn fixing the review's notes works on this script alone: other projects and Kanban aren't here. Say so, and ask the producer to ask for that in a message of its own.".to_owned()),
+            (Some(Read::Other), Read::Notes) => Err("This turn read another project or Kanban, so it doesn't take the review's notes as well (they come from whoever holds the review link). Say so, and ask the producer to ask for the feedback in a message of its own.".to_owned()),
             _ => {
                 *read = Some(wanted);
                 Ok(())
@@ -134,10 +134,9 @@ impl scoped::Session for Tools {
     }
 
     fn card(&self, name: &str) -> Result<Option<String>, String> {
-        // The notes come from whoever holds the review link: they neither read the team's boards nor write on them.
-        if *self.0.read.lock() == Some(Read::Notes) {
-            return Err("A turn fixing the review's notes works on this script alone: Kanban isn't here. Say so, and ask the producer to ask for it in a message of its own.".to_owned());
-        }
+        // The notes come from whoever holds the review link: they neither write on the team's boards nor are answered
+        // by a turn that has read them.
+        self.0.reading(Read::Other)?;
         if name != crate::kanban::READ {
             self.0.touched.store(true, Ordering::Relaxed);
         }

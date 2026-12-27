@@ -181,6 +181,12 @@ describe("changing a card", () => {
     ]);
   });
 
+  it("takes the description off when it's given empty, and leaves it alone when it isn't given", async () => {
+    expect((await changeCard(as("cases"), { card: LINK, description: "" })).changed).toEqual(["description taken off"]);
+    await changeCard(as("cases"), { card: LINK, done: true });
+    expect(wrote.map((one) => one.body)).toEqual([{ desc: "" }, { dueComplete: true }]);
+  });
+
   it("changes nothing when any of it can't be found", async () => {
     await expect(changeCard(as("cases"), { card: LINK, comment: "hi", move_to: "Published" })).rejects.toThrow("There's no list called Published. The lists on Cases: Ready for script, ✅ In review, Done.");
     await expect(changeCard(as("cases"), { card: LINK, comment: "hi", tick: ["Fly"] })).rejects.toThrow("no checklist item called Fly");

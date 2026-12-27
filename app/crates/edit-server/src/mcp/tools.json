@@ -1695,7 +1695,7 @@
         },
         "description": {
           "type": "string",
-          "description": "Its description. Replaces the one there."
+          "description": "Its description. Replaces the one there; empty takes it off."
         },
         "due": {
           "type": "string",
@@ -1819,7 +1819,7 @@
         },
         "description": {
           "type": "string",
-          "description": "Its description. Replaces the one there."
+          "description": "Its description. Replaces the one there; empty takes it off."
         },
         "due": {
           "type": "string",

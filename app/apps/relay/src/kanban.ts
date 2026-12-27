@@ -348,7 +348,9 @@ export async function changeCard(on: On, given: Given): Promise<Given> {
   const { card, board } = await open(on, person, id);
   const steps: Step[] = [];
 
-  const [name, description, to, position] = ["name", "description", "move_to", "position"].map((key) => said(given, key));
+  const [name, to, position] = ["name", "move_to", "position"].map((key) => said(given, key));
+  // Empty is one of its own: it takes the card's words off.
+  const description = typeof given.description === "string" ? given.description.trim() : null;
   if (position !== null && position !== "top" && position !== "bottom") throw new KanbanError(400, "position is top or bottom.");
   const list = to === null ? null : oneOf("list", to, board.lists, (one) => one.name, `The lists on ${board.name}`);
   const moves = list !== null && list.id !== card.idList;
@@ -364,7 +366,7 @@ export async function changeCard(on: On, given: Given): Promise<Given> {
   const words = [
     moves ? `moved to ${list.name}` : position === null ? "" : `put at the ${position} of its list`,
     name === null ? "" : `renamed ${quoted(name)}`,
-    description === null ? "" : "description changed",
+    description === null ? "" : description === "" ? "description taken off" : "description changed",
     due === null ? "" : due === "" ? "due date taken off" : `due ${due}`,
     typeof given.done === "boolean" ? (given.done ? "marked done" : "marked not done") : "",
     typeof given.archive === "boolean" ? (given.archive ? "archived" : "brought back from the archive") : "",

@@ -92,6 +92,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("PUT", "/api/bots/computer"),
     ("POST", "/api/bots/update"),
     ("POST", "/api/bots/restart"),
+    ("GET", "/api/bots/drives"),
+    ("POST", "/api/bots/drives"),
     ("GET", "/api/bots/space"),
     ("POST", "/api/bots/space"),
     ("GET", "/api/bots/projects/*/frame"),
@@ -199,6 +201,8 @@ const FIELDS: &[&str] = &[
     "for",
     "settled",
     "reviewed",
+    "drive",
+    "confirm",
 ];
 
 /// The most a bot's call may send.
@@ -329,6 +333,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/bots/computer", get(computer).put(change_computer))
         .route("/api/bots/update", post(update))
         .route("/api/bots/restart", post(restart))
+        .route("/api/bots/drives", get(drives).post(move_storage))
         .route("/api/bots/space", get(space).post(free_space))
         .route("/api/bots/projects/{id}/frame", get(frame))
         .route("/api/bots/projects/{id}/clip", post(clip))
@@ -444,7 +449,7 @@ async fn computer(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let (machine, disk, agents, exports, login) = blocking(move || {
         (
             crate::accounts::machine_id(),
-            crate::cache_cleanup::disk_space(worker.store.home()),
+            crate::cache_cleanup::disk_space(&worker.store.cache_dir()),
             worker.agent.running_projects().len(),
             worker.exports.running().len(),
             crate::platform::host_on(worker.store.home()),
@@ -523,6 +528,44 @@ async fn restart(State(app): State<Arc<App>>, request: Request) -> ApiResult<Res
     Ok(Json(said).into_response())
 }
 
+/// The relay authenticates the person, and the tunnel checks both the owner and machine again.
+async fn drives(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let report = app
+        .storage
+        .report()
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    Ok(Json(report).into_response())
+}
+async fn move_storage(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+    let caller = request.extensions().get::<crate::tunnel::Caller>();
+    if !caller.is_some_and(|who| {
+        who.bot.is_some()
+            && app
+                .accounts
+                .person()
+                .is_some_and(|person| person.sub == who.sub)
+    }) {
+        return Err(crate::http::error::ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Only the signed-in person's bot on this computer can move its storage.",
+        ));
+    }
+    let body = Body::read(request).await?;
+    if body.boolean("confirm")? != Some(true) {
+        return Err(bad(
+            "Confirm the drive with the person before moving Edit's files.",
+        ));
+    }
+    let drive = body.required_string("drive")?;
+    // Once confirmed, finish recording and scheduling the move even if the tool disconnects.
+    let answer = tokio::spawn(async move { crate::storage::select(&app, &drive).await })
+        .await
+        .map_err(|e| failed(e.to_string()))?
+        .map_err(bad)?;
+    Ok(Json(answer).into_response())
+}
+
 /// The projects named when a computer's room is asked after: those that hold the most.
 const SPACE_PROJECTS: usize = 15;
 
@@ -555,7 +598,7 @@ async fn space(State(app): State<Arc<App>>) -> ApiResult<Response> {
             .collect();
         json!({
             "free": could.free,
-            "total": crate::cache_cleanup::disk_space(app.store.home()).map(|(_, total)| total),
+            "total": crate::cache_cleanup::disk_space(&app.store.cache_dir()).map(|(_, total)| total),
             "could_free": could.bytes,
             "held": view.get("bytes"),
             "projects": projects,
@@ -1382,6 +1425,8 @@ mod tests {
             (Method::POST, "/api/projects/p1/agent/queue/q1/steer"),
             (Method::GET, "/api/bots/projects/p1/frame"),
             (Method::POST, "/api/script/scripts/youtube"),
+            (Method::GET, "/api/bots/drives"),
+            (Method::POST, "/api/bots/drives"),
             (Method::POST, "/api/bots/update"),
             (Method::POST, "/api/bots/restart"),
             (Method::GET, "/api/host/lessons/c1"),

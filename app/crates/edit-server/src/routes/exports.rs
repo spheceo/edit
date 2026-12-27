@@ -796,7 +796,7 @@ pub fn stored_paths(app: &App) -> Vec<String> {
 
 async fn stored(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let answer = blocking(move || {
-        let free = crate::cache_cleanup::free_bytes(app.store.home());
+        let free = crate::cache_cleanup::free_bytes(&app.store.cache_dir());
         json!({ "exports": stored_exports(&app), "free": free })
     })
     .await?;

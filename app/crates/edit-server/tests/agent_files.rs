@@ -390,3 +390,98 @@ async fn a_project_can_import_its_clean_range_without_borrowing_access_from_chat
         );
     }
 }
+
+#[tokio::test]
+async fn only_a_confirmed_request_through_the_owners_device_can_choose_storage() {
+    let home = Home::new();
+    let client = open(&home);
+    person(&client);
+    const URL: &str = "/api/bots/drives";
+    let choice = json!({"drive":"internal","confirm":true});
+    assert_eq!(
+        client.post(URL, choice.clone()).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let door = edit_server::tunnel::door_router(Arc::clone(&client.app));
+    client
+        .app
+        .tunnel
+        .trust_bot_for_tests("mine", "person-test", false);
+    client
+        .app
+        .tunnel
+        .trust_bot_for_tests("other", "other-test", true);
+    let machine = edit_server::accounts::machine_id();
+    let ask = |token: &str, device: &str, body: Value| {
+        let request = Request::post(URL)
+            .header("content-type", "application/json")
+            .header("host", common::HOST)
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-edit-device", device)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        door.clone().oneshot(request)
+    };
+    assert_eq!(
+        ask("other", &machine, choice.clone())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ask("mine", "wrong", choice.clone()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    for invalid in [
+        json!({"drive":"internal"}),
+        json!({"drive":"/tmp","confirm":true}),
+        json!({"path":"/tmp","confirm":true}),
+    ] {
+        assert_eq!(
+            ask("mine", &machine, invalid).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    // The already-selected drive is a no-op, never a restart.
+    assert_eq!(
+        ask("mine", &machine, choice).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert!(!home.path().join("storage-drive.json").exists());
+}
+
+#[tokio::test]
+async fn a_missing_data_drive_keeps_status_available_but_pauses_project_reads_and_writes() {
+    let home = Home::new();
+    let root = home.path().join("drive away");
+    std::fs::write(
+        home.path().join("storage-drive.json"),
+        json!({
+            "active":{"root":root,"id":"a".repeat(32),"proof":"b".repeat(32)},"moving":null
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let client = open(&home);
+    person(&client);
+    let answer = client.get("/api/bots/drives").await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.json()["connected"], false);
+    assert!(answer.json()["free"].is_null());
+    assert!(answer.json()["paused"]
+        .as_str()
+        .unwrap()
+        .contains("Reconnect"));
+    for answer in [
+        client.get("/api/projects").await,
+        client
+            .post("/api/projects", json!({"name":"Blocked"}))
+            .await,
+    ] {
+        assert_eq!(answer.status, StatusCode::LOCKED);
+        assert_eq!(answer.json()["storage_paused"], true);
+    }
+    assert!(!root.exists());
+    assert!(!home.path().join("projects").exists());
+}

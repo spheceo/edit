@@ -20,8 +20,40 @@ const REMOVAL: Duration = Duration::from_secs(10);
 /// A file check, including its turn behind another check on the same drive.
 pub(crate) const FILE_CHECK: Duration = Duration::from_secs(5);
 
+/// The stable local names can point to a managed volume. Recognize them without a stat on a
+/// potentially stalled drive. Unrelated paths under the same Edit home remain local.
+struct Managed {
+    home: PathBuf,
+    root: PathBuf,
+    areas: &'static [&'static str],
+}
+static DATA: parking_lot::RwLock<Vec<Managed>> = parking_lot::RwLock::new(Vec::new());
+
+pub(crate) fn register(home: &Path, root: &Path, folders: &'static [&'static str]) {
+    let mut all = DATA.write();
+    all.retain(|drive| drive.home != home);
+    if home != root {
+        all.push(Managed {
+            home: home.to_owned(),
+            root: root.to_owned(),
+            areas: folders,
+        });
+    }
+}
+
 pub fn drive_of(path: impl AsRef<Path>) -> Option<PathBuf> {
     let path = path.as_ref();
+    for Managed { home, root, areas } in DATA.read().iter() {
+        if let Some(Component::Normal(folder)) = path
+            .strip_prefix(home)
+            .ok()
+            .and_then(|p| p.components().next())
+        {
+            if areas.iter().any(|name| folder == *name) {
+                return Some(root.clone());
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(root) = linux_mount(path) {
         return Some(root);
@@ -565,7 +597,7 @@ pub async fn remove(path: impl AsRef<Path>) -> bool {
 
 /// Scan mount parents concurrently. A hung listing cannot hold startup or
 /// shutdown. All drives share a single startup deadline.
-pub async fn warm() {
+pub(crate) async fn mounted() -> Vec<PathBuf> {
     let mut holders = vec![PathBuf::from("/Volumes"), PathBuf::from("/mnt")];
     if let Some(user) = std::env::var_os("USER")
         .filter(|u| !u.is_empty() && Path::new(u).file_name() == Some(u.as_os_str()))
@@ -592,13 +624,21 @@ pub async fn warm() {
                     }
                 }
                 for root in roots {
-                    check(&root, true);
+                    if check(&root, true) {
+                        let _ = done.send(root);
+                    }
                 }
-                let _ = done.send(());
             });
     }
     drop(done);
-    let _ = tokio::time::timeout(PROBE, async { while finished.recv().await.is_some() {} }).await;
+    let mut found = Vec::new();
+    let _ = tokio::time::timeout(PROBE, async {
+        while let Some(root) = finished.recv().await {
+            found.push(root);
+        }
+    })
+    .await;
+    found
 }
 
 #[cfg(test)]

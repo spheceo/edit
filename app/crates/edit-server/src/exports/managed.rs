@@ -22,7 +22,7 @@ const MANAGED: &str = "managed";
 const DRIVE_SECONDS: u64 = 2;
 
 /// What a finished render's record says of its file. `archived`: retention.rs may weigh it too.
-pub(super) fn marks(path: &Path, saved: bool, archived: bool) -> Map<String, Value> {
+pub(crate) fn marks(path: &Path, saved: bool, archived: bool) -> Map<String, Value> {
     if saved {
         return marked_saved();
     }
@@ -107,6 +107,32 @@ pub(crate) fn edits_own(home: &Path, record: &ExportRecord) -> bool {
                 .any(|root| Some(root.as_path()) == path.parent())
             && path.canonicalize().is_ok_and(|real| real == path)
     })
+}
+
+/// Only files verified as Edit's before copying get a new ownership stamp. Preserve all saved
+/// files and refuse a malformed ledger instead of dropping an unreadable record during the move.
+pub(crate) fn relocated<'a>(
+    home: &Path,
+    moved: impl Iterator<Item = (&'a ExportRecord, std::path::PathBuf)>,
+) -> std::io::Result<()> {
+    let bytes = std::fs::read(home.join("exports.json"))?;
+    let mut records: std::collections::BTreeMap<String, Vec<ExportRecord>> =
+        serde_json::from_slice(&bytes)?;
+    for (was, path) in moved {
+        if let Some(record) = records.values_mut().flatten().find(|row| **row == *was) {
+            let kept = record.rest.contains_key(retention::STAMP);
+            record.path = path.to_string_lossy().into_owned();
+            let fresh = marks(&path, false, kept);
+            if !fresh.contains_key(MANAGED) {
+                return Err(std::io::Error::other(
+                    "could not verify the relocated export",
+                ));
+            }
+            record.rest.remove(retention::STAMP);
+            record.rest.extend(fresh);
+        }
+    }
+    write_records(home, &records).map_err(std::io::Error::other)
 }
 
 impl super::Exports {

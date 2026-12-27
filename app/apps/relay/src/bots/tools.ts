@@ -101,6 +101,13 @@ export const TOOLS = [
     ["computer"],
     "write",
   ),
+  tool("list_drives", "List storage drives",
+    "Shows the named computer's connected drives, their IDs and free space, which one holds Edit's files, and the progress or reason for a paused storage move.",
+    { computer: COMPUTER }, ["computer"], "read"),
+  tool("move_storage", "Move Edit's files",
+    "Only when the person has explicitly chosen the drive and confirmed the move. Restarts Edit while idle, moves and verifies its projects, media, cache and managed exports, and keeps using that drive for new work. Saved files outside Edit's folders stay where they are. Disconnecting the drive pauses work until it returns. Use list_drives to check progress.",
+    { computer: COMPUTER, drive: string("An ID from list_drives on this computer, never a path. Use internal to move back, retry to resume an interrupted move, or cancel to leave the original in place if can_cancel."), confirm: { type: "boolean", const: true } },
+    ["computer", "drive", "confirm"], "stop"),
   tool(
     "computer_storage",
     "See or free up a computer's disk space",
@@ -342,6 +349,29 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const now = await look(ctx, computer);
     if (typeof now !== "string" && now.restarts !== true) throw new Refused(`Edit on ${computer.name} is too old to be restarted from here. Update it first (update_computer): that starts it again too.`);
     return { computer: computer.name, ...(await ask(ctx, computer, "POST", "/api/bots/restart", { now: given.now === true })) };
+  },
+
+  async list_drives(ctx, given) {
+    const computer = await forNew(ctx, must(given, "computer"));
+    const disk = await ask(ctx, computer, "GET", "/api/bots/drives");
+    return {
+      computer: computer.name,
+      selected: disk.selected, connected: disk.connected, free_gb: gigabytes(disk.free),
+      paused: disk.paused, moving_to: disk.moving_to, copied_gb: gigabytes(disk.copied), can_cancel: disk.can_cancel,
+      drives: rows(disk.drives).map((entry) => ({
+        id: entry.id, name: entry.name, external: entry.external, selected: entry.selected,
+        free_gb: gigabytes(entry.free), total_gb: gigabytes(entry.total),
+      })),
+    };
+  },
+
+  async move_storage(ctx, given) {
+    const drive = must(given, "drive");
+    if (given.confirm !== true) throw new Refused("Confirm the drive and the move with the person first.");
+    if (!/^(?:internal|cancel|retry|[a-f0-9]{16})$/.test(drive)) throw new Refused("Choose a drive ID from list_drives.");
+    const computer = await forNew(ctx, must(given, "computer"));
+    const answer = await ask(ctx, computer, "POST", "/api/bots/drives", { drive, confirm: true }, 100_000);
+    return { computer: computer.name, now: answer.now };
   },
 
   async computer_storage(ctx, given) {

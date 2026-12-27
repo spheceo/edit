@@ -83,7 +83,7 @@ pub fn read_export_folder(home: &Path) -> ExportFolder {
         .map(PathBuf::from)
         // Keep a saved choice while its drive is silent. Redirecting an
         // export to a different disk could overwrite a file there.
-        .filter(|path| !crate::drives::answering(path) || path.is_dir());
+        .filter(|path| path.is_symlink() || !crate::drives::answering(path) || path.is_dir());
     let chosen = saved.is_some();
     let path = saved.unwrap_or_else(|| suggested.clone());
     ExportFolder {
@@ -162,12 +162,21 @@ pub fn save_export_folder(home: &Path, given: &str) -> Result<ExportFolder, Stri
     }
     let real = std::fs::canonicalize(&path).map_err(|error| error.to_string())?;
     std::fs::create_dir_all(home).map_err(|error| error.to_string())?;
+    remember(home, &real).map_err(|e| e.to_string())?;
+    Ok(read_export_folder(home))
+}
+
+/// Keep the stable home-relative spelling so an unplugged drive never becomes a new export folder.
+pub(crate) fn use_storage(home: &Path) -> std::io::Result<()> {
+    remember(home, &home.join("exports"))
+}
+
+fn remember(home: &Path, real: &Path) -> std::io::Result<()> {
     let text = format!(
         "{}\n",
         serde_json::json!({ "path": real.to_string_lossy() })
     );
-    write_atomic(&home.join(FILE), text.as_bytes()).map_err(|error| error.to_string())?;
-    Ok(read_export_folder(home))
+    write_atomic(&home.join(FILE), text.as_bytes())
 }
 
 #[cfg(test)]

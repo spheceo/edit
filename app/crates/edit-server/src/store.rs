@@ -196,12 +196,18 @@ pub trait WriteGate: Send + Sync {
 impl Store {
     /// The store of `home` (made if it isn't there), its path made canonical.
     pub fn open(home: &Path) -> std::io::Result<Self> {
-        std::fs::create_dir_all(home.join("projects"))?;
-        let home = std::fs::canonicalize(home)?;
-        // A cache that can't be made isn't a server that can't start.
-        if let Err(error) = std::fs::create_dir_all(home.join("cache")) {
-            crate::diag::warn("store", &format!("the cache folder: {error}"));
+        Self::with_folders(home, true)
+    }
+
+    pub(crate) fn with_folders(home: &Path, create: bool) -> std::io::Result<Self> {
+        if create {
+            std::fs::create_dir_all(home.join("projects"))?;
+            // A cache that can't be made isn't a server that can't start.
+            if let Err(error) = std::fs::create_dir_all(home.join("cache")) {
+                crate::diag::warn("store", &format!("the cache folder: {error}"));
+            }
         }
+        let home = std::fs::canonicalize(home)?;
         Ok(Self {
             changes: Changes::new(&home),
             home,

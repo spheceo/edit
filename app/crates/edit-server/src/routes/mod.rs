@@ -149,6 +149,17 @@ pub async fn project_guard(
         )
         .into_response();
     }
+    if let Some(reason) = app.storage.pause().filter(|_| {
+        !matches!(pattern, "/api/bots/drives" | "/api/health" | "/api/status")
+            && !pattern.starts_with("/api/accounts/")
+            && !pattern.starts_with("/api/auth/")
+    }) {
+        return (
+            StatusCode::LOCKED,
+            axum::Json(serde_json::json!({"error":reason,"storage_paused":true})),
+        )
+            .into_response();
+    }
     if !pattern.starts_with("/api/projects/{id}") {
         return next.run(request).await;
     }

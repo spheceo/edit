@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchRetrying, mediaHostFor, mediaUrl } from "./api";
+import { fetchRetrying, mediaHostFor, mediaUrl, useConnection } from "./api";
 
 describe("media host", () => {
   it("reads media from the other loopback name, so media and API get separate connection pools", () => {
@@ -17,6 +17,21 @@ describe("media host", () => {
 
 describe("request retries", () => {
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+  it("shows a storage pause without replaying a save, and keeps it until work is available", async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ storage_paused: true, error: "Reconnect Studio" }, { status: 423 }))
+      .mockResolvedValueOnce(Response.json({ ok: true }))
+      .mockResolvedValueOnce(Response.json([]));
+    vi.stubGlobal("fetch", fetch);
+    expect((await fetchRetrying("/api/projects/p", { method: "PUT" })).status).toBe(423);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(useConnection.getState().storage).toBe("Reconnect Studio");
+    await fetchRetrying("/api/status");
+    expect(useConnection.getState().storage).toBe("Reconnect Studio");
+    await fetchRetrying("/api/projects");
+    expect(useConnection.getState().storage).toBeNull();
+  });
+
   it("does not replay a mutation after losing its response", async () => {
     const fetch = vi.fn().mockRejectedValue(new Error("connection reset")); vi.stubGlobal("fetch", fetch);
     await expect(fetchRetrying("/api/projects", { method: "POST", body: "{}" })).rejects.toThrow("connection reset");

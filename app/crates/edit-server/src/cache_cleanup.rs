@@ -179,6 +179,10 @@ pub(crate) fn disk_space(dir: &Path) -> Option<(u64, u64)> {
                 }
                 return None;
             }
+            // A missing mounted data tree must never report the internal disk's free space.
+            if path.is_symlink() {
+                return None;
+            }
             at = path.parent();
         }
         None

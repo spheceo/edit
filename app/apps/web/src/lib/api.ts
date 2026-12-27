@@ -25,7 +25,7 @@ export class ApiError extends Error {
  * `down`: Edit's server can't be reached (while it restarts). `vpnDead`: this computer's VPN is connected but nothing
  * gets through it (the server's network.rs), said on every screen (Toasts.tsx).
  */
-export const useConnection = create<{ down: boolean; vpnDead: boolean }>(() => ({ down: false, vpnDead: false }));
+export const useConnection = create<{ down: boolean; vpnDead: boolean; storage: string | null }>(() => ({ down: false, vpnDead: false, storage: null }));
 
 const restarting = async (response: Response) =>
   response.status === 502 ||
@@ -47,6 +47,12 @@ export async function fetchRetrying(url: string, init?: RequestInit, patienceMs 
     try {
       const ask = () => machineFetch(url, init, machine);
       response = await (retryable ? early(machinePath(url, machine), ask) : ask());
+      if (active && response.status === 423) {
+        const paused = await response.clone().json().catch(() => null);
+        if (paused?.storage_paused && typeof paused.error === "string") useConnection.setState({ storage: paused.error, down: false });
+      } else if (active && response.ok && useConnection.getState().storage && /^\/api\/(projects|ideas|thumbnails|script|channels)(?:[/?]|$)/.test(url)) {
+        useConnection.setState({ storage: null });
+      }
       if (!retryable) return response;
       if (!(await restarting(response))) {
         if (active && useConnection.getState().down) useConnection.setState({ down: false });

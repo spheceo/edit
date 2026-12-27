@@ -171,6 +171,7 @@ pub mod speaker_captions;
 pub mod speakers;
 pub mod stalls;
 pub mod stills;
+mod storage;
 pub mod store;
 pub mod storyboard;
 pub mod subtitle_fixes;
@@ -238,6 +239,7 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// Everything a request can reach.
 pub struct App {
+    pub(crate) storage: storage::Storage,
     pub store: store::Store,
     pub jobs: jobs::Jobs,
     pub feed: events::Feed,
@@ -323,11 +325,15 @@ pub struct App {
 impl App {
     /// The app on `config`'s home: its store opened, the engine pointed at its cache and tools.
     pub fn open(config: &Config) -> std::io::Result<Arc<Self>> {
-        let store = store::Store::open(&config.home)?;
+        std::fs::create_dir_all(&config.home)?;
+        let storage = storage::Storage::open(&config.home)?;
+        let store = store::Store::with_folders(&config.home, storage.pause().is_none())?;
         let home = store.home().to_path_buf();
         diag::open(&home);
         trace::open_file(&home);
-        script::store::move_old_names(&home);
+        if storage.pause().is_none() {
+            script::store::move_old_names(&home);
+        }
         // Process-wide in the engine: the first server in a process sets them.
         edit_engine::util::use_tools(config::tool("ffmpeg"));
         edit_engine::util::use_cache_dir(store.cache_dir());
@@ -339,6 +345,7 @@ impl App {
         let cloud_projects = Arc::new(cloud_projects::CloudProjects::open(&home, &machine));
         let whose = Arc::downgrade(&accounts);
         let app = Arc::new_cyclic(|weak| Self {
+            storage,
             accounts,
             relay,
             network: network::Network::default(),
@@ -575,11 +582,11 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     // Someone removed from the team: the copies Edit keeps here go before anything opens them (offboard.rs).
     let home = config.home.clone();
     let _ = tokio::task::spawn_blocking(move || offboard::clear_if_told(&home)).await;
-    let app = App::open(&config)?;
+    let options = config.clone();
+    let app = tokio::task::spawn_blocking(move || App::open(&options))
+        .await
+        .map_err(std::io::Error::other)??;
     offboard::mark_left(&app);
-    // Read while the page loads, so Home's list is there when it asks.
-    let ahead = Arc::clone(&app);
-    drop(tokio::task::spawn_blocking(move || ahead.store.list()));
     if let Some((before, after)) = files.filter(|(before, after)| after > before) {
         diag::info("server", &format!("open files allowed: {before} → {after}"));
     }
@@ -621,6 +628,39 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             app.store.home().display()
         ),
     );
+    if app.storage.pause().is_none() {
+        start_work(Arc::clone(&app), &config);
+    } else {
+        // Keep the owner and drive status reachable. No project sync, cleanup or recovered work.
+        accounts::attach(&app);
+        tunnel::start(&app);
+    }
+    storage::start(&app);
+    let router = http::router(Arc::clone(&app));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    Ok(Server {
+        addr,
+        app,
+        stop: Some(stop),
+        task,
+        owns_process: config.port != 0,
+    })
+}
+
+fn start_work(app: Arc<App>, config: &Config) {
+    // Read while the page loads, so Home's list is there when it asks.
+    let ahead = Arc::clone(&app);
+    drop(tokio::task::spawn_blocking(move || ahead.store.list()));
     events::attach(&app);
     stalls::start(&app);
     outages::attach(&app);
@@ -652,7 +692,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     tokio::spawn({
         let app = Arc::clone(&app);
         async move {
-            drives::warm().await;
+            drives::mounted().await;
             let mut resumers = exports::resumers(&app);
             resumers.extend(missing_media::resumers(&app));
             resumers.extend(clean::resumers(&app));
@@ -706,27 +746,8 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     remote_actions::watch_idle(&app);
     update_paused::start(&app);
     launcher::start(app.store.home());
-    let router = http::router(Arc::clone(&app));
     platform::Platform::start(&app);
     effects::start(&app);
-    let (stop, stopped) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = stopped.await;
-        })
-        .await
-    });
-    Ok(Server {
-        addr,
-        app,
-        stop: Some(stop),
-        task,
-        owns_process: config.port != 0,
-    })
 }
 
 /// How long paid requests in flight get to be answered before Edit starts again.

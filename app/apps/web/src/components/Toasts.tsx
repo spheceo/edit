@@ -28,11 +28,18 @@ function useVpnDead(): [boolean, () => void] {
 
 export function Toasts() {
   const [vpnDead, closeVpn] = useVpnDead();
+  const storage = useConnection((state) => state.storage);
   const toasts = useEditor((state) => state.toasts);
   const dismiss = useEditor((state) => state.dismiss);
   return (
     <div className="pointer-events-none fixed bottom-5 left-1/2 z-[60] flex -translate-x-1/2 flex-col items-center gap-2">
       <AnimatePresence>
+        {storage && (
+          <motion.div layout key="storage" role="alert" {...look}>
+            <CircleAlert size={16} className="mt-px shrink-0 text-warning" />
+            <span>{storage}</span>
+          </motion.div>
+        )}
         {vpnDead && (
           <motion.div layout key="vpn" role="status" onClick={closeVpn} {...look}>
             <WifiOff size={16} className="mt-px shrink-0 text-warning" />

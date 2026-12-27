@@ -444,6 +444,27 @@ describe("its tools", () => {
     });
   });
 
+  it("lists storage on the named computer and requires a confirmed drive selection without paths", async () => {
+    const path = "/api/bots/drives";
+    answers[`GET ${path}`] = () => ({
+      drives: [{ id: "d010203040506070", name: "Studio", external: true, selected: true, free: 260e9, total: 500e9 }],
+      free: 260e9, selected: "Studio", connected: true, paused: null, moving_to: null,
+    });
+    expect(await use("list_drives", { computer: "mini" })).toMatchObject({
+      computer: "Mac mini", selected: "Studio", free_gb: 260, connected: true,
+      drives: [{ name: "Studio", id: "d010203040506070", selected: true, free_gb: 260, total_gb: 500 }],
+    });
+    const args = { computer: "mini", drive: "d010203040506070" };
+    expect((await use("move_storage", args)).refused).toMatch(/confirm/i);
+    expect((await use("move_storage", { ...args, drive: "/tmp/wrong", confirm: true })).refused).toBeTruthy();
+    expect(asked.some((one) => one.method === "POST" && one.path === path)).toBe(false);
+    answers[`POST ${path}`] = () => ({ now: "Restarting" });
+    expect(await use("move_storage", { ...args, confirm: true })).toEqual({ computer: "Mac mini", now: "Restarting" });
+    expect(asked.at(-1)).toMatchObject({ host: MINI, path, body: { drive: "d010203040506070", confirm: true } });
+    answers[`GET ${path}`] = () => ({ selected: "Studio", connected: false, drives: [], free: null, paused: "Reconnect Studio" });
+    expect(await use("list_drives", { computer: "mini" })).toMatchObject({ connected: false, free_gb: null, paused: "Reconnect Studio" });
+  });
+
   it("see and free a computer's disk space, and only when asked", async () => {
     answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), frees: true, storage: { free: 6_200_000_000, total: 245_000_000_000 } });
     answers["GET /api/bots/space"] = () => ({ free: 6_200_000_000, total: 245_000_000_000, held: 90e9, could_free: 41_260_000_000, projects: [{ work: "edit:p1", name: "A", bytes: 30e9, state: "idle", why: "opened 9 days ago" }] });

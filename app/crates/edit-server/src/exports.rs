@@ -774,7 +774,7 @@ fn missing(record: &ExportRecord) -> bool {
 }
 
 /// `<home>/exports.json`: each project's exports, oldest first.
-fn read_records(home: &Path) -> std::collections::BTreeMap<String, Vec<ExportRecord>> {
+pub(crate) fn read_records(home: &Path) -> std::collections::BTreeMap<String, Vec<ExportRecord>> {
     std::fs::read_to_string(home.join("exports.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())

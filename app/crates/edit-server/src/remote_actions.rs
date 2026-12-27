@@ -43,7 +43,7 @@ fn gb(bytes: f64) -> String {
 }
 
 fn free_disk(app: &App) -> Option<u64> {
-    Some(crate::cache_cleanup::free_bytes(app.store.home())).filter(|free| *free > 0)
+    Some(crate::cache_cleanup::free_bytes(&app.store.cache_dir())).filter(|free| *free > 0)
 }
 
 /// This computer checked against Edit's own rules, as its report says them: what Edit keeps free here against what

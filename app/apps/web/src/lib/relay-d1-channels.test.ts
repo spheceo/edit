@@ -94,6 +94,8 @@ describe("the library, channels and groups on D1", () => {
       // A refusal writes nothing, its log neither.
       const refused = await answerOf("channels:setChannel", "mutation", ctxOf(d1.db), { key: answer.value.key, label: "x".repeat(61), caller: { ...TEACH, sub: id } });
       expect(refused).toMatchObject({ status: "error", errorData: { code: "invalid" } });
+      const retired = await answerOf("channels:setChannel", "mutation", ctxOf(d1.db), { key: answer.value.key, style: "shorts", caller: { ...TEACH, sub: id } });
+      expect(retired).toMatchObject({ status: "error", errorMessage: expect.stringMatching(/^ArgumentValidationError:.*\.style/u) });
       expect(await count(d1.db, 'SELECT max("seq") AS n FROM "_changes"')).toBe(before + 3);
     });
 

@@ -35,6 +35,8 @@ describe("Channels' table (Sphe, Nov 15: a group is one row, its channels not un
   it("makes the kind of video set on it, else its narration's (Nov 27: Sam's Compilations, a voice's, makes interrogations)", () => {
     const voice = { kind: "voice", id: "v", name: "Andrew" } as const;
     expect(channelStyle({ narration: voice })).toBe("bodycam");
+    expect(channelStyle({ narration: voice, style: "shorts" })).toBe("bodycam");
+    expect(channelStyle({ narration: { kind: "recorded" }, style: "shorts" })).toBe("interrogation");
     expect(channelStyle({ narration: { kind: "recorded" } })).toBe("interrogation");
     expect(channelStyle({ narration: voice, style: "interrogation" })).toBe("interrogation");
     expect(channelStyle({ narration: { kind: "recorded" }, style: null })).toBe("interrogation");

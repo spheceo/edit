@@ -50,7 +50,7 @@ fn flat(text: &str) -> String {
 }
 
 fn replies(note: &J) -> String {
-    let count = note.get("replies").arr().len();
+    let count = note.items("replies").len();
     if count == 0 {
         String::new()
     } else {
@@ -60,7 +60,7 @@ fn replies(note: &J) -> String {
 
 /// One line for a script review note (#50).
 pub fn script_note_line(note: &J, width: usize) -> String {
-    let id = note.get("id").text();
+    let id = note.text_at("id");
     let id = if chars(id) > 12 {
         take(id, 10)
     } else {
@@ -68,14 +68,13 @@ pub fn script_note_line(note: &J, width: usize) -> String {
     };
     let head = format!("v{}  {id}  ", note.get("version").cell());
     let quote = note
-        .get("quote")
-        .str()
+        .string("quote")
         .filter(|quote| !quote.is_empty())
         .map(|quote| format!("on “{}”: ", take(&flat(quote), 32)))
         .unwrap_or_default();
-    let text = note.get("text").text();
-    let body = match note.get("replacement").str() {
-        Some(replacement) if note.get("intent").str() == Some("suggestion") => format!(
+    let text = note.text_at("text");
+    let body = match note.string("replacement") {
+        Some(replacement) if note.string("intent") == Some("suggestion") => format!(
             "{}“{replacement}”",
             if text.is_empty() {
                 "suggest: ".to_owned()
@@ -85,7 +84,7 @@ pub fn script_note_line(note: &J, width: usize) -> String {
         ),
         _ => text.to_owned(),
     };
-    let author = note.get("author").text();
+    let author = note.text_at("author");
     let said = format!(
         "{}{quote}{}{}",
         if author.is_empty() {
@@ -121,30 +120,28 @@ pub fn clock(seconds: f64) -> String {
 
 /// Whether a note is still to do: open on the review or in Edit, or left open with a reason.
 pub fn is_open(note: &J) -> bool {
-    let status = note.get("status").text();
+    let status = note.text_at("status");
     status == "open" || status == "queued" || status.starts_with("left open")
 }
 
 /// One line a note, cut to `width` columns: "0:14  abc123  Dave's bodycam  Marc: cut the pause here  [open]". What
 /// was said always shows: a long status ("left open: <its reason>") is what's shortened (#41).
 pub fn note_line(note: &J, width: usize) -> String {
-    let id = note.get("id").text();
-    let id = if note.get("on").str() == Some("review") && chars(id) > 12 {
+    let id = note.text_at("id");
+    let id = if note.string("on") == Some("review") && chars(id) > 12 {
         take(id, 10)
     } else {
         id.to_owned()
     };
     let at = note
-        .get("at")
-        .num()
+        .number("at")
         .map_or_else(|| "    ".to_owned(), |at| format!("{:>5}", clock(at)));
     let clip = note
-        .get("clip")
-        .str()
+        .string("clip")
         .map(|clip| format!("{}  ", take(clip, 28)))
         .unwrap_or_default();
     let head = format!("{at}  {id}  {clip}");
-    let author = note.get("author").text();
+    let author = note.text_at("author");
     let said = format!(
         "{}{}{}",
         if author.is_empty() {
@@ -156,7 +153,7 @@ pub fn note_line(note: &J, width: usize) -> String {
         replies(note)
     );
     let room = width.saturating_sub(chars(&head)).max(16);
-    let status = flat(note.get("status").text());
+    let status = flat(note.text_at("status"));
     // The words come first; the status takes the rest, up to 30 columns, more when the words leave it room.
     let need = chars(&status) + 4;
     let words = chars(&said).min(room.saturating_sub(need.min(30)).max(10));
@@ -185,7 +182,7 @@ pub fn said_line(said: &str) -> String {
     let Ok(value @ J::Obj(_)) = J::parse(said) else {
         return said.to_owned();
     };
-    let changed: Vec<String> = value.get("changed").arr().iter().map(J::cell).collect();
+    let changed: Vec<String> = value.items("changed").iter().map(J::cell).collect();
     let changed = if changed.is_empty() {
         String::new()
     } else {
@@ -260,7 +257,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         };
         if let Some(script) = given.get("script") {
             let script = client.resolve_script(&script).await?;
-            return mark_script_note(client, script.get("id").text(), first, note, words, &given)
+            return mark_script_note(client, script.text_at("id"), first, note, words, &given)
                 .await;
         }
         let (project, id) = match given.get("project") {
@@ -274,11 +271,11 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
                 let found = client
                     .get(&format!("/api/host/note-project?note={}", encode(note)))
                     .await?;
-                if let Some(script) = found.get("script").str() {
-                    let note = found.get("note").text();
+                if let Some(script) = found.string("script") {
+                    let note = found.text_at("note");
                     return mark_script_note(client, script, first, note, words, &given).await;
                 }
-                (found.get("id").cell(), found.get("note").cell())
+                (found.cell_at("id"), found.cell_at("note"))
             }
         };
         let mut body = obj! { "project_id" => project.as_str(), "note" => id.as_str() };
@@ -289,7 +286,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         let parts = call_tool(client, tool, body, Some(&project)).await?;
         let said = parts
             .iter()
-            .map(|part| part.get("text").cell())
+            .map(|part| part.cell_at("text"))
             .collect::<Vec<_>>()
             .join("\n")
             .trim()
@@ -328,7 +325,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
                 ))
                 .await?;
             let script = answer.get("script");
-            let notes = answer.get("notes").arr();
+            let notes = answer.items("notes");
             if given.json {
                 out(&obj! { "script" => script.get("id").clone(), "title" => script.get("title").clone(), "editProject" => script.get("editProject").clone(), "notes" => J::Arr(notes.to_vec()) }.pretty());
                 return Ok(());
@@ -339,14 +336,14 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             } else {
                 format!(" · edit: {}", project.get("short").text())
             };
-            let (title, short) = (script.get("title").text(), script.get("short").text());
+            let (title, short) = (script.text_at("title"), script.text_at("short"));
             if notes.is_empty() {
                 out(&format!("{title} ({short}, script{linked}): no notes"));
                 return Ok(());
             }
             let open = notes
                 .iter()
-                .filter(|note| note.get("status").str() != Some("done"))
+                .filter(|note| note.string("status") != Some("done"))
                 .count();
             out(&format!(
                 "{title} ({short}, script{linked}): {} note{}, {open} open",
@@ -367,7 +364,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             encode(&found.id)
         ))
         .await?;
-    let notes = answer.get("notes").arr();
+    let notes = answer.items("notes");
     if given.json {
         out(&obj! { "project" => found.id.as_str(), "notes" => J::Arr(notes.to_vec()) }.pretty());
         return Ok(());

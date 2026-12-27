@@ -22,11 +22,11 @@ fn mark(key: &str, undo: bool) -> J {
 
 /// A script no edit was made from, marked done (or reopened) by itself.
 async fn script_done(client: &Client, script: &J, undo: bool, json: bool) -> Res<()> {
-    let id = script.get("id").text();
+    let id = script.text_at("id");
     client
         .post("/api/later", &mark(&format!("script:{id}"), undo))
         .await?;
-    let title = script.get("title").text();
+    let title = script.text_at("title");
     if json {
         out(&obj! { "script" => id, "name" => title, "done" => !undo }.pretty());
     } else {
@@ -67,22 +67,17 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         .await?;
     let scripts = client.get("/api/host/scripts").await.unwrap_or(J::Null);
     let script = scripts
-        .get("scripts")
-        .arr()
+        .items("scripts")
         .iter()
-        .find(|one| one.get("editProject").get("id").str() == Some(project.id.as_str()))
-        .map(|one| one.get("id").cell());
+        .find(|one| one.get("editProject").string("id") == Some(project.id.as_str()))
+        .map(|one| one.cell_at("id"));
     if let Some(script) = &script {
         let _ = client
             .post("/api/later", &mark(&format!("script:{script}"), undo))
             .await;
     }
-    let moved = marked
-        .get("trello")
-        .get("listName")
-        .str()
-        .map(str::to_owned);
-    let problem = marked.get("trello").get("problem").str().map(str::to_owned);
+    let moved = marked.get("trello").string("listName").map(str::to_owned);
+    let problem = marked.get("trello").string("problem").map(str::to_owned);
     if given.json {
         out(&obj! { "project" => project.id.as_str(), "name" => project.name.as_str(), "done" => !undo, "script" => script, "trelloMovedTo" => moved, "trelloMoveProblem" => problem }.pretty());
     } else {

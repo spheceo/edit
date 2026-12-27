@@ -52,7 +52,7 @@ pub async fn report(client: &Client, args: &[String]) -> Res<()> {
         body.set("work", J::from(format!("edit:{}", found.id).as_str()));
     }
     let res = client.post("/api/report", &body).await?;
-    let words = if res.get("added_to_existing").is_true() {
+    let words = if res.flag("added_to_existing") {
         format!("Added to the open report: {}", res.get("issue").text())
     } else {
         format!("Reported: {}", res.get("issue").text())
@@ -82,7 +82,7 @@ pub async fn export(client: &Client, args: &[String]) -> Res<()> {
         let res = client
             .post(&format!("/api/projects/{path}/share"), &body)
             .await?;
-        let words = res.get("url").str().map_or_else(
+        let words = res.string("url").map_or_else(
             || format!("Sharing {} ({}) for review.", found.name, found.short),
             str::to_owned,
         );
@@ -100,7 +100,7 @@ pub async fn export(client: &Client, args: &[String]) -> Res<()> {
     let res = client
         .post(&format!("/api/projects/{path}/export"), &obj! {})
         .await?;
-    let words = res.get("path").str().map_or_else(
+    let words = res.string("path").map_or_else(
         || format!("Exporting {} ({}).", found.name, found.short),
         str::to_owned,
     );
@@ -157,8 +157,7 @@ async fn attach(client: &Client, project: &str, pictures: &[PathBuf]) -> Res<Vec
             .unwrap_or_default();
         let answer = super::transfer::upload(client, project, path, false).await?;
         let media = answer
-            .get("added")
-            .arr()
+            .items("added")
             .first()
             .and_then(J::str)
             .ok_or_else(|| Fail::new(format!("{name}: Edit couldn't read it as a picture")))?;
@@ -299,11 +298,10 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
         .await?;
     // Fonts an effect names that Edit couldn't fetch (#107): drawn in a stand-in, so said whatever else is.
     let fonts = done
-        .get("fonts_missing")
-        .arr()
+        .items("fonts_missing")
         .iter()
         .map(|one| {
-            let names = one.get("fonts").arr().iter().map(J::cell).collect::<Vec<_>>().join(", ");
+            let names = one.items("fonts").iter().map(J::cell).collect::<Vec<_>>().join(", ");
             format!("{} names fonts it hasn't, drawn in a stand-in: {names} (not on Google Fonts by that name: fetch_font the closest, or use one of Edit's faces)", one.get("name").text())
         })
         .collect::<Vec<_>>()
@@ -321,7 +319,7 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
     if !given.has("wait") {
         let list = |key: &str| done.get(key).arr().iter().map(J::cell).collect::<Vec<_>>();
         let (started, rendering, fresh) = (list("started"), list("rendering"), list("fresh"));
-        let failed = done.get("failed").arr();
+        let failed = done.items("failed");
         let mut parts = Vec::new();
         if !started.is_empty() {
             parts.push(format!(

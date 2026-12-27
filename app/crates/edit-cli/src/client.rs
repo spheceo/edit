@@ -164,10 +164,10 @@ pub fn said(value: &J, fallback: &str) -> String {
             return text.trim().to_owned();
         }
     }
-    if let Some(error) = value.get("error").str() {
+    if let Some(error) = value.string("error") {
         return error.to_owned();
     }
-    if let Some(message) = value.get("message").str() {
+    if let Some(message) = value.string("message") {
         return message.to_owned();
     }
     fallback.to_owned()
@@ -252,16 +252,15 @@ impl Client {
         let text =
             std::fs::read_to_string(Path::new(home).join("logs").join("running.json")).ok()?;
         let value = J::parse(&text).ok()?;
-        let pid = value.get("pid").num()?;
-        let started = value.get("started").num()?;
+        let pid = value.number("pid")?;
+        let started = value.number("started")?;
         let mark = Mark {
             pid: pid as i32,
             started,
-            build: value.get("build").cell(),
-            port: value.get("port").num().map(|port| port as u16),
+            build: value.cell_at("build"),
+            port: value.number("port").map(|port| port as u16),
             token: value
-                .get("token")
-                .str()
+                .string("token")
                 .filter(|token| !token.is_empty())
                 .map(str::to_owned),
         };
@@ -349,13 +348,13 @@ impl Client {
                         return None;
                     }
                     let value = J::parse(&response.text().await.ok()?).ok()?;
-                    if value.get("name").str() != Some("edit") {
+                    if value.string("name") != Some("edit") {
                         return None;
                     }
                     return Some(Health {
-                        machine: value.get("machine").text().to_owned(),
-                        version: value.get("version").text().to_owned(),
-                        busy: value.get("busy").arr().iter().map(J::cell).collect(),
+                        machine: value.text_at("machine").to_owned(),
+                        version: value.text_at("version").to_owned(),
+                        busy: value.items("busy").iter().map(J::cell).collect(),
                     });
                 }
                 Err(error) if error.is_timeout() => return None,
@@ -511,13 +510,13 @@ impl Client {
         else {
             return SignIn::Unknown;
         };
-        if now.get("sign_in_restoring").is_true() {
+        if now.flag("sign_in_restoring") {
             return SignIn::Unknown;
         }
-        if now.get("signed_in").is_true() {
+        if now.flag("signed_in") {
             SignIn::In {
-                person: now.get("person").str().map(str::to_owned),
-                pid: now.get("pid").num().unwrap_or(0.0),
+                person: now.string("person").map(str::to_owned),
+                pid: now.number("pid").unwrap_or(0.0),
             }
         } else {
             SignIn::Out
@@ -692,11 +691,7 @@ impl Client {
                 .timeout(grace);
             Some(tokio::spawn(async move {
                 let answer = request.send().await.ok()?.text().await.ok()?;
-                J::parse(&answer)
-                    .ok()?
-                    .get("pid")
-                    .num()
-                    .map(|pid| pid as i32)
+                J::parse(&answer).ok()?.number("pid").map(|pid| pid as i32)
             }))
         };
         let gone = |within: Duration, pid: Option<i32>| async move {
@@ -913,22 +908,22 @@ impl Client {
                     encode(query.trim())
                 ))
                 .await?;
-            let id = found.get("id").text().to_owned();
+            let id = found.text_at("id").to_owned();
             return Ok(Project {
                 short: short_id(&id),
-                name: found.get("name").text().to_owned(),
+                name: found.text_at("name").to_owned(),
                 id,
             });
         }
         let listed = self.get("/api/host/projects").await?;
-        let projects = listed.get("projects").arr();
-        let ids: Vec<&str> = projects.iter().map(|one| one.get("id").text()).collect();
+        let projects = listed.items("projects");
+        let ids: Vec<&str> = projects.iter().map(|one| one.text_at("id")).collect();
         let found = match_projects(query, &ids);
         let name_of = |id: &str| {
             projects
                 .iter()
-                .find(|one| one.get("id").text() == id)
-                .map(|one| one.get("name").text().to_owned())
+                .find(|one| one.text_at("id") == id)
+                .map(|one| one.text_at("name").to_owned())
                 .unwrap_or_default()
         };
         match found.as_slice() {
@@ -943,9 +938,9 @@ impl Client {
                     let project = found.get("editProject");
                     if !project.is_null() {
                         return Ok(Project {
-                            id: project.get("id").text().to_owned(),
-                            short: project.get("short").text().to_owned(),
-                            name: project.get("name").text().to_owned(),
+                            id: project.text_at("id").to_owned(),
+                            short: project.text_at("short").to_owned(),
+                            name: project.text_at("name").to_owned(),
                         });
                     }
                     return Err(Fail::new(format!(
@@ -975,13 +970,12 @@ impl Client {
     pub async fn channel_names(&self) -> Vec<(String, String)> {
         match self.get("/api/channels").await {
             Ok(answer) => answer
-                .get("channels")
-                .arr()
+                .items("channels")
                 .iter()
                 .map(|one| {
                     (
-                        one.get("key").text().to_owned(),
-                        one.get("title").text().to_owned(),
+                        one.text_at("key").to_owned(),
+                        one.text_at("title").to_owned(),
                     )
                 })
                 .collect(),
@@ -993,11 +987,10 @@ impl Client {
     pub async fn done_keys(&self) -> Vec<String> {
         match self.get("/api/later").await {
             Ok(answer) => answer
-                .get("entries")
-                .arr()
+                .items("entries")
                 .iter()
-                .filter(|one| one.get("done").is_true())
-                .map(|one| one.get("key").text().to_owned())
+                .filter(|one| one.flag("done"))
+                .map(|one| one.text_at("key").to_owned())
                 .collect(),
             Err(_) => Vec::new(),
         }

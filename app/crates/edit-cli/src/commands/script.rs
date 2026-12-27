@@ -48,9 +48,9 @@ const DETACH_USAGE: &str = "usage: edit script detach <project> [--json]";
 /// What `edit script detach` says it did (#195): the edit kept, its script let go.
 pub fn detach_words(name: &str, short: &str, answer: &J) -> String {
     let detached = answer.get("detached");
-    let blocks = detached.get("blocks").num().unwrap_or(0.0) as u64;
-    let source = detached.get("source").str().unwrap_or("a pasted script");
-    let scripts = answer.get("scripts").arr();
+    let blocks = detached.number("blocks").unwrap_or(0.0) as u64;
+    let source = detached.string("source").unwrap_or("a pasted script");
+    let scripts = answer.items("scripts");
     let named = if scripts.is_empty() {
         String::new()
     } else {
@@ -115,26 +115,26 @@ pub fn scripts_table(scripts: &[J], room: usize, channels: &[(String, String)]) 
     let rows: Vec<J> = scripts
         .iter()
         .map(|one| {
-            let channel = match one.get("channel").str() {
+            let channel = match one.string("channel") {
                 None => String::new(),
                 Some(key) => channels.iter().find(|(id, _)| id == key).map_or_else(|| key.to_owned(), |(_, title)| title.clone()),
             };
-            let proposals = one.get("proposalsCount").num().unwrap_or(0.0);
-            let status = if one.get("done").is_true() {
+            let proposals = one.number("proposalsCount").unwrap_or(0.0);
+            let status = if one.flag("done") {
                 "done".to_owned()
-            } else if one.get("building").is_true() {
+            } else if one.flag("building") {
                 "writing".to_owned()
-            } else if one.get("sharing").is_true() {
+            } else if one.flag("sharing") {
                 "sharing".to_owned()
             } else if proposals > 0.0 {
                 format!("{} ({} prop.)", one.get("status").text(), J::number_text(proposals))
             } else {
-                one.get("status").cell()
+                one.cell_at("status")
             };
             let mut row = obj! { "short" => one.get("short").clone(), "id" => one.get("id").clone(), "title" => one.get("title").clone(), "channel" => channel, "status" => status };
             if show_where {
                 let place = if one.get("here").bool() == Some(false) {
-                    match one.get("holder").str().filter(|holder| !holder.is_empty()) {
+                    match one.string("holder").filter(|holder| !holder.is_empty()) {
                         Some(holder) => format!("cloud ({holder})"),
                         None => "cloud".to_owned(),
                     }
@@ -143,7 +143,7 @@ pub fn scripts_table(scripts: &[J], room: usize, channels: &[(String, String)]) 
                 };
                 row.set("where", J::from(place));
             }
-            row.set("review", J::from(one.get("reviewUrl").str().unwrap_or("")));
+            row.set("review", J::from(one.string("reviewUrl").unwrap_or("")));
             row.set("changed", J::from(ago_of(one.get("updatedAt"))));
             row
         })
@@ -194,10 +194,9 @@ pub fn versions_text(versions: &[J], short: &str, room: usize) -> String {
     }
     let mut sorted: Vec<&J> = versions.iter().collect();
     sorted.sort_by(|a, b| {
-        b.get("at")
-            .num()
+        b.number("at")
             .unwrap_or(0.0)
-            .total_cmp(&a.get("at").num().unwrap_or(0.0))
+            .total_cmp(&a.number("at").unwrap_or(0.0))
     });
     let rows: Vec<J> = sorted.iter().map(|one| obj! { "version" => one.get("id").clone(), "changed" => ago_of(one.get("at")), "by" => author(one.get("author").text()), "what" => one.get("summary").clone() }).collect();
     format!(
@@ -217,19 +216,19 @@ pub fn versions_text(versions: &[J], short: &str, room: usize) -> String {
 
 /// Pending proposals with before → after and the accept command.
 pub fn proposals_text(script: &J, short: &str) -> String {
-    let list = script.get("proposals").arr();
+    let list = script.items("proposals");
     if list.is_empty() {
         return "No pending proposals".to_owned();
     }
-    let clips = script.get("clips").arr();
+    let clips = script.items("clips");
     let mut lines = vec![format!("Pending proposals ({}):", list.len())];
     for one in list {
-        let before = match one.get("before").str() {
+        let before = match one.string("before") {
             Some(before) => before.to_owned(),
             None => clips
                 .iter()
-                .find(|clip| clip.get("id").str() == one.get("cutIn").str())
-                .map(|clip| clip.get("narration").text().trim().to_owned())
+                .find(|clip| clip.string("id") == one.string("cutIn"))
+                .map(|clip| clip.text_at("narration").trim().to_owned())
                 .unwrap_or_default(),
         };
         let before = flat(&before);
@@ -255,16 +254,14 @@ pub fn script_detail_text(
     found: &J,
     channels: &[(String, String)],
 ) -> String {
-    let short = short_id(script.get("id").text());
+    let short = short_id(script.text_at("id"));
     let stage = script
-        .get("stage")
-        .str()
+        .string("stage")
         .filter(|stage| !stage.is_empty())
         .map(|stage| format!(" ({stage})"))
         .unwrap_or_default();
     let footage = script
-        .get("durationMs")
-        .num()
+        .number("durationMs")
         .map(|ms| format!(" · footage {}", clock(ms)))
         .unwrap_or_default();
     let mut lines = vec![
@@ -308,7 +305,7 @@ pub fn script_detail_text(
     }
     let importing = found.get("importing");
     if !importing.is_null() {
-        let detail = importing.get("detail").text();
+        let detail = importing.text_at("detail");
         lines.push(format!(
             "Importing: {} {}%{}",
             importing.get("stage").text(),
@@ -320,10 +317,10 @@ pub fn script_detail_text(
             }
         ));
     }
-    if let Some(up) = script.get("previewUp").str() {
+    if let Some(up) = script.string("previewUp") {
         lines.push(format!("Preview: not in the cloud yet, {up}"));
     }
-    if build.get("running").is_true() {
+    if build.flag("running") {
         lines.push(format!(
             "Working: {}",
             build
@@ -332,19 +329,15 @@ pub fn script_detail_text(
                 .filter(|stage| !stage.is_empty())
                 .unwrap_or("running")
         ));
-    } else if let Some(error) = build.get("error").str().filter(|error| !error.is_empty()) {
+    } else if let Some(error) = build.string("error").filter(|error| !error.is_empty()) {
         lines.push(format!("Last run failed: {error}"));
-    } else if let Some(report) = build
-        .get("report")
-        .str()
-        .filter(|report| !report.is_empty())
-    {
+    } else if let Some(report) = build.string("report").filter(|report| !report.is_empty()) {
         lines.push(format!(
             "Last report: {}",
             spaced(report).chars().take(240).collect::<String>()
         ));
     }
-    if !script.get("proposals").arr().is_empty() {
+    if !script.items("proposals").is_empty() {
         lines.push(String::new());
         lines.push(proposals_text(script, &short));
     }
@@ -358,16 +351,16 @@ pub fn outline_text(outline: &J, room: usize) -> String {
         outline.get("title").text(),
         outline.get("short").text()
     );
-    let items = outline.get("items").arr();
+    let items = outline.items("items");
     let mut lines = vec![format!(
         "{title} — {} · {} items",
         clock(outline.get("durationMs").num().unwrap_or(0.0)),
         items.len()
     )];
     for item in items {
-        let index = item.get("index").cell();
-        if item.get("kind").str() == Some("cut-in") {
-            let narration = item.get("narration").text();
+        let index = item.cell_at("index");
+        if item.string("kind") == Some("cut-in") {
+            let narration = item.text_at("narration");
             let text = if narration.is_empty() {
                 "(empty)".to_owned()
             } else {
@@ -395,12 +388,11 @@ pub fn outline_text(outline: &J, room: usize) -> String {
                 to_fixed(item.get("durationMs").num().unwrap_or(0.0) / 1000.0, 1)
             );
             let part = item
-                .get("part")
-                .str()
+                .string("part")
                 .filter(|part| !part.is_empty())
                 .map(|part| format!(" · {}", clip(part, 24)))
                 .unwrap_or_default();
-            let said = item.get("words").text();
+            let said = item.text_at("words");
             let words = if said.is_empty() {
                 "(no words)".to_owned()
             } else {
@@ -414,7 +406,7 @@ pub fn outline_text(outline: &J, room: usize) -> String {
                 clip(&words, room.saturating_sub(48).max(32))
             ));
         }
-        for note in item.get("notes").arr() {
+        for note in item.items("notes") {
             lines.push(format!("       note: {}", note.text()));
         }
     }
@@ -431,20 +423,17 @@ async fn channel_for_new(
         client.get("/api/channels"),
         client.get("/api/host/projects")
     );
-    let channels = channels?.get("channels").arr().to_vec();
+    let channels = channels?.items("channels").to_vec();
     let projects = projects?;
     if let Some(name) = given {
         return channel_named(name, &channels);
     }
     if let Some(key) = card_channel {
-        if let Some(found) = channels
-            .iter()
-            .find(|one| one.get("key").str() == Some(key))
-        {
+        if let Some(found) = channels.iter().find(|one| one.string("key") == Some(key)) {
             return Ok(found.clone());
         }
     }
-    default_channel(&channels, projects.get("projects").arr())
+    default_channel(&channels, projects.items("projects"))
         .map(|(channel, _)| channel)
         .ok_or_else(|| Fail::new("Choose a channel with --channel."))
 }
@@ -503,8 +492,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         let (listed, done) = tokio::join!(client.get(url), client.done_keys());
         let listed = listed?;
         let rows: Vec<J> = listed
-            .get("scripts")
-            .arr()
+            .items("scripts")
             .iter()
             .map(|one| {
                 let project = one.get("editProject");
@@ -586,7 +574,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             let title = given.get("title");
             let note = given.get("note");
             let options = Start {
-                channel: channel.get("key").cell(),
+                channel: channel.cell_at("key"),
                 one_case: channel.get("compilation").bool() == Some(false),
                 title: title.as_deref(),
                 note: note.as_deref(),
@@ -594,7 +582,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 card: peek,
             };
             let (script, card) = start_script(client, &inputs, options).await?;
-            let id = script.get("id").text().to_owned();
+            let id = script.text_at("id").to_owned();
             let short = short_id(&id);
             if !given.has("wait") {
                 let trello = card
@@ -613,7 +601,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 });
                 return Ok(());
             }
-            follow(client, &given, &id, script.get("title").text()).await
+            follow(client, &given, &id, script.text_at("title")).await
         }
         "build" => {
             given.check(
@@ -625,9 +613,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             };
             let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
-                found.get("id").text(),
-                found.get("short").text(),
-                found.get("title").text(),
+                found.text_at("id"),
+                found.text_at("short"),
+                found.text_at("title"),
             );
             let started = client.post(&format!("{}/build", script_path(id)), &obj! { "note" => given.get("note").unwrap_or_default(), "review" => !given.has("no-review") }).await?;
             if !given.has("wait") {
@@ -651,9 +639,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             }
             let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
-                found.get("id").text(),
-                found.get("short").text(),
-                found.get("title").text(),
+                found.text_at("id"),
+                found.text_at("short"),
+                found.text_at("title"),
             );
             let before = client.get(&script_path(id)).await?;
             if needs_first_build(&before) {
@@ -677,7 +665,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             follow(client, &given, id, title).await?;
             if !given.json {
                 if let Ok(after) = client.get(&script_path(id)).await {
-                    if !after.get("proposals").arr().is_empty() {
+                    if !after.items("proposals").is_empty() {
                         out(&format!("\n{}", proposals_text(&after, short)));
                     }
                 }
@@ -693,12 +681,12 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             };
             let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
-                found.get("id").text(),
-                found.get("short").text(),
-                found.get("title").text(),
+                found.text_at("id"),
+                found.text_at("short"),
+                found.text_at("title"),
             );
             let detail = client.get(&script_path(id)).await?;
-            let pending = detail.get("proposals").arr();
+            let pending = detail.items("proposals");
             let Some((action, pids)) = rest.split_first() else {
                 let value = obj! { "script" => id, "revision" => detail.get("revision").clone(), "proposals" => J::Arr(pending.to_vec()) };
                 out(&if given.json {
@@ -723,7 +711,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 return Ok(());
             }
             let chosen: Vec<String> = if pids.is_empty() {
-                pending.iter().map(|one| one.get("id").cell()).collect()
+                pending.iter().map(|one| one.cell_at("id")).collect()
             } else {
                 pids.to_vec()
             };
@@ -731,7 +719,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             let updated = client
                 .post(&format!("{}/proposals", script_path(id)), &body)
                 .await?;
-            let left = updated.get("proposals").arr().len();
+            let left = updated.items("proposals").len();
             let value = obj! { "script" => id, "action" => action.as_str(), "count" => chosen.len(), "revision" => updated.get("revision").clone(), "remaining" => left };
             out(&if given.json {
                 value.pretty()
@@ -779,9 +767,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             };
             let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
-                found.get("id").text(),
-                found.get("short").text(),
-                found.get("title").text(),
+                found.text_at("id"),
+                found.text_at("short"),
+                found.text_at("title"),
             );
             let versions = client.get(&format!("{}/versions", script_path(id))).await?;
             out(&if given.json {
@@ -803,9 +791,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             };
             let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
-                found.get("id").text(),
-                found.get("short").text(),
-                found.get("title").text(),
+                found.text_at("id"),
+                found.text_at("short"),
+                found.text_at("title"),
             );
             let (path, listed) = (script_path(id), format!("{}/versions", script_path(id)));
             let (detail, versions) = tokio::join!(
@@ -816,7 +804,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             let Some(chosen) = versions
                 .arr()
                 .iter()
-                .find(|one| one.get("id").str() == Some(version.as_str()))
+                .find(|one| one.string("id") == Some(version.as_str()))
             else {
                 return Err(Fail::new(format!("{title} ({short}) has no version {version}. See them with: edit script versions {short}")));
             };
@@ -826,7 +814,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     &obj! { "revision" => detail.get("revision").clone() },
                 )
                 .await?;
-            let clips = restored.get("clips").arr().len();
+            let clips = restored.items("clips").len();
             let value = obj! { "script" => id, "restored" => version.as_str(), "revision" => restored.get("revision").clone(), "clips" => clips };
             out(&if given.json {
                 value.pretty()
@@ -849,15 +837,15 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             };
             let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
-                found.get("id").text(),
-                found.get("short").text(),
-                found.get("title").text(),
+                found.text_at("id"),
+                found.text_at("short"),
+                found.text_at("title"),
             );
             let path = script_path(id);
             let (answer, words) = match what {
                 "stop" => {
                     let answer = client.api("POST", &format!("{path}/stop"), None).await?;
-                    let stopped = answer.get("import").is_true() || answer.get("claude").is_true();
+                    let stopped = answer.flag("import") || answer.flag("claude");
                     (
                         answer,
                         if stopped {
@@ -905,9 +893,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             };
             let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
-                found.get("id").text(),
-                found.get("short").text(),
-                found.get("title").text(),
+                found.text_at("id"),
+                found.text_at("short"),
+                found.text_at("title"),
             );
             let started = client
                 .post(&format!("{}/share", script_path(id)), &obj! {})
@@ -956,7 +944,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 return Err(Fail::new(SCRIPT_USAGE));
             }
             let found = client.resolve_script(first).await?;
-            let id = found.get("id").text();
+            let id = found.text_at("id");
             if given.has("outline") {
                 let outline = client
                     .get(&format!("/api/host/scripts/{}/outline", encode(id)))

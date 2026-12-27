@@ -35,10 +35,10 @@ pub fn channel_named(name: &str, channels: &[J]) -> Res<J> {
     let wanted = slug(name);
     let names = |one: &J| -> Vec<String> {
         [
-            one.get("key").text(),
-            one.get("title").text(),
-            one.get("label").text(),
-            one.get("handle").text(),
+            one.text_at("key"),
+            one.text_at("title"),
+            one.text_at("label"),
+            one.text_at("handle"),
         ]
         .iter()
         .map(|one| slug(one))
@@ -47,7 +47,7 @@ pub fn channel_named(name: &str, channels: &[J]) -> Res<J> {
     };
     let exact: Vec<&J> = channels
         .iter()
-        .filter(|one| one.get("key").str() == Some(name) || names(one).contains(&wanted))
+        .filter(|one| one.string("key") == Some(name) || names(one).contains(&wanted))
         .collect();
     if let [one] = exact.as_slice() {
         return Ok((*one).clone());
@@ -74,7 +74,7 @@ pub fn channel_named(name: &str, channels: &[J]) -> Res<J> {
     }
     let listed = channels
         .iter()
-        .map(|one| one.get("title").text())
+        .map(|one| one.text_at("title"))
         .collect::<Vec<_>>()
         .join(", ");
     Err(Fail::new(format!(
@@ -105,19 +105,19 @@ pub fn default_channel(channels: &[J], projects: &[J]) -> Option<(J, &'static st
     let mut known: Vec<&J> = projects
         .iter()
         .filter(|one| {
-            one.get("channel").str().is_some_and(|key| {
+            one.string("channel").is_some_and(|key| {
                 channels
                     .iter()
-                    .any(|channel| channel.get("key").str() == Some(key))
+                    .any(|channel| channel.string("key") == Some(key))
             })
         })
         .collect();
-    known.sort_by(|a, b| made_at(b.get("id").text()).total_cmp(&made_at(a.get("id").text())));
+    known.sort_by(|a, b| made_at(b.text_at("id")).total_cmp(&made_at(a.text_at("id"))));
     if let Some(newest) = known.first() {
-        let key = newest.get("channel").text();
+        let key = newest.text_at("channel");
         return channels
             .iter()
-            .find(|one| one.get("key").str() == Some(key))
+            .find(|one| one.string("key") == Some(key))
             .map(|one| (one.clone(), "the last one used"));
     }
     match channels {
@@ -130,10 +130,9 @@ pub fn default_channel(channels: &[J], projects: &[J]) -> Option<(J, &'static st
 pub fn needs_first_build(script: &J) -> bool {
     script.get("builtAt").is_null()
         && !script
-            .get("clips")
-            .arr()
+            .items("clips")
             .iter()
-            .any(|clip| clip.get("kind").str() == Some("cut-in"))
+            .any(|clip| clip.string("kind") == Some("cut-in"))
 }
 
 /// Reads the Trello card `link` through the server, as the New script dialog does.
@@ -195,7 +194,7 @@ pub async fn start_script(
             Some(given) => given.clone(),
             None => read_trello_card(client, input).await?,
         };
-        lines.extend(read.get("lines").arr().iter().map(J::cell));
+        lines.extend(read.items("lines").iter().map(J::cell));
         card = Some(read);
     }
     let usable: Vec<String> = lines
@@ -213,7 +212,7 @@ pub async fn start_script(
         .map(str::to_owned)
         .or_else(|| {
             card.as_ref()
-                .map(|card| card.get("name").cell())
+                .map(|card| card.cell_at("name"))
                 .filter(|name| !name.is_empty())
         })
         .unwrap_or_default();
@@ -230,7 +229,7 @@ pub async fn start_script(
     let unlinked: Vec<J> = card
         .as_ref()
         .filter(|_| !options.one_case)
-        .map(|card| card.get("unlinked").arr().to_vec())
+        .map(|card| card.items("unlinked").to_vec())
         .unwrap_or_default();
     let script = match usable.as_slice() {
         [url] if !url.starts_with("REUSE ") && unlinked.is_empty() => {
@@ -256,13 +255,10 @@ pub async fn start_script(
                     .arr()
                     .iter()
                     .find(|one| {
-                        !one.get("reuse").is_true()
-                            && one
-                                .get("title")
-                                .str()
-                                .is_some_and(|title| !title.is_empty())
+                        !one.flag("reuse")
+                            && one.string("title").is_some_and(|title| !title.is_empty())
                     })
-                    .map_or_else(|| "Compilation".to_owned(), |one| one.get("title").cell());
+                    .map_or_else(|| "Compilation".to_owned(), |one| one.cell_at("title"));
             }
             let body = common.spread(&obj! { "title" => title.as_str(), "urls" => J::Arr(usable.iter().map(J::from).collect()), "case" => options.one_case, "unlinked" => J::Arr(unlinked) });
             client
@@ -275,7 +271,7 @@ pub async fn start_script(
 
 /// The channel a Trello card says it's for, when none was named.
 pub fn channel_from_card(card: Option<&J>) -> Option<String> {
-    card.and_then(|card| card.get("channel").str())
+    card.and_then(|card| card.string("channel"))
         .filter(|key| !key.is_empty())
         .map(str::to_owned)
 }
@@ -381,7 +377,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
     let name = how.name.map(str::trim).filter(|name| !name.is_empty());
     let channel_title = |fallback: Option<String>| {
         if how.explicit {
-            how.channel.map(|channel| channel.get("title").cell())
+            how.channel.map(|channel| channel.cell_at("title"))
         } else {
             fallback
         }
@@ -395,7 +391,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             resolved.ok()
         };
         if let Some(found) = found {
-            let status = found.get("status").text();
+            let status = found.text_at("status");
             if status != "ready" {
                 let why = match status {
                     "writing" => "Its script is still being written".to_owned(),
@@ -417,13 +413,13 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                     &handoff_body(how),
                 )
                 .await?;
-            let project = imported.get("project").text().to_owned();
+            let project = imported.text_at("project").to_owned();
             first_steps(client, &project, how).await?;
             return Ok(Made {
                 url: url.to_owned(),
                 short: short_id(&project),
-                name: name.map_or_else(|| found.get("title").cell(), str::to_owned),
-                channel: channel_title(found.get("channel").str().map(str::to_owned)),
+                name: name.map_or_else(|| found.cell_at("title"), str::to_owned),
+                channel: channel_title(found.string("channel").map(str::to_owned)),
                 started: how.start,
                 script: None,
                 id: project,
@@ -433,22 +429,20 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
     if card_id(url).is_some() {
         let card = read_trello_card(client, url).await?;
         let listed = client.get("/api/host/scripts").await?;
-        let scripts = listed.get("scripts").arr();
+        let scripts = listed.items("scripts");
         let existing = scripts
             .iter()
-            .find(|one| {
-                one.get("trello").str() == card.get("url").str() && !card.get("url").is_null()
-            })
+            .find(|one| one.string("trello") == card.string("url") && !card.get("url").is_null())
             .or_else(|| {
-                if card.get("scripted").is_true() {
+                if card.flag("scripted") {
                     scripts
                         .iter()
-                        .find(|one| one.get("title").str() == card.get("name").str())
+                        .find(|one| one.string("title") == card.string("name"))
                 } else {
                     None
                 }
             });
-        let card_channel = card.get("channel").str().map(str::to_owned);
+        let card_channel = card.string("channel").map(str::to_owned);
         let mut auto = obj! { "start" => how.start };
         if how.start {
             auto.set("prompt", J::from(START));
@@ -458,15 +452,14 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             auto.set("hold", J::Bool(true));
         }
         if let Some(existing) = existing {
-            let id = existing.get("id").text().to_owned();
+            let id = existing.text_at("id").to_owned();
             // A script already made from the card is the one script mode finishes; an unwritten one is never laid out as a mute edit (#135).
             let detail = client
                 .get(&format!("/api/script/scripts/{}", encode(&id)))
                 .await?;
             let footage = detail
-                .get("importStatus")
-                .str()
-                .or_else(|| detail.get("status").str())
+                .string("importStatus")
+                .or_else(|| detail.string("status"))
                 .map(str::to_owned);
             if needs_first_build(&detail) {
                 if footage.as_deref() != Some("ready") && !detail.has("firstBuild") {
@@ -474,7 +467,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                 }
                 if footage.as_deref() == Some("ready")
                     && !detail.has("firstBuild")
-                    && !existing.get("building").is_true()
+                    && !existing.flag("building")
                 {
                     client
                         .post(
@@ -492,7 +485,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                 return Ok(Made {
                     url: url.to_owned(),
                     short: short_id(&id),
-                    name: existing.get("title").cell(),
+                    name: existing.cell_at("title"),
                     channel: channel_title(card_channel),
                     started: how.start,
                     script: Some(id.clone()),
@@ -505,12 +498,12 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                     &handoff_body(how),
                 )
                 .await?;
-            let project = imported.get("project").text().to_owned();
+            let project = imported.text_at("project").to_owned();
             first_steps(client, &project, how).await?;
             return Ok(Made {
                 url: url.to_owned(),
                 short: short_id(&project),
-                name: name.map_or_else(|| existing.get("title").cell(), str::to_owned),
+                name: name.map_or_else(|| existing.cell_at("title"), str::to_owned),
                 channel: channel_title(card_channel),
                 started: how.start,
                 script: None,
@@ -518,11 +511,11 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             });
         }
         let key = if how.explicit {
-            how.channel.map(|channel| channel.get("key").cell())
+            how.channel.map(|channel| channel.cell_at("key"))
         } else {
             card_channel
                 .clone()
-                .or_else(|| how.channel.map(|channel| channel.get("key").cell()))
+                .or_else(|| how.channel.map(|channel| channel.cell_at("key")))
         };
         let Some(key) = key else {
             return Err(Fail::new("say which channel with --channel"));
@@ -534,7 +527,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
         let one_case = how
             .channels
             .iter()
-            .find(|one| one.get("key").str() == Some(key.as_str()))
+            .find(|one| one.string("key") == Some(key.as_str()))
             .is_some_and(|one| one.get("compilation").bool() == Some(false));
         let (script, _) = start_script(
             client,
@@ -549,7 +542,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             },
         )
         .await?;
-        let id = script.get("id").text().to_owned();
+        let id = script.text_at("id").to_owned();
         client
             .post(
                 &format!("/api/script/scripts/{}/auto-edit", encode(&id)),
@@ -559,12 +552,12 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
         let title = how
             .channels
             .iter()
-            .find(|one| one.get("key").str() == Some(key.as_str()))
-            .map_or(key.clone(), |one| one.get("title").cell());
+            .find(|one| one.string("key") == Some(key.as_str()))
+            .map_or(key.clone(), |one| one.cell_at("title"));
         return Ok(Made {
             url: url.to_owned(),
             short: short_id(&id),
-            name: script.get("title").cell(),
+            name: script.cell_at("title"),
             channel: Some(title),
             started: how.start,
             script: Some(id.clone()),
@@ -576,19 +569,14 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
         .await?;
     let title = name
         .map(str::to_owned)
-        .or_else(|| {
-            preview
-                .get("title")
-                .str()
-                .map(|title| title.trim().to_owned())
-        })
+        .or_else(|| preview.string("title").map(|title| title.trim().to_owned()))
         .filter(|title| !title.is_empty())
         .unwrap_or_else(|| "Untitled".to_owned());
     let mut body = obj! { "name" => title.as_str() };
     match how.channel {
         Some(channel) => body.set("channel", channel.get("key").clone()),
         None => {
-            if let Some(style) = preview.get("style").str() {
+            if let Some(style) = preview.string("style") {
                 body.set("style", J::from(style));
             }
         }
@@ -597,7 +585,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
     body.set("person", J::Bool(true));
     let made = client.post("/api/projects", &body).await?;
     let project = made.get("project");
-    let id = project.get("id").text().to_owned();
+    let id = project.text_at("id").to_owned();
     let attach = async {
         if how.hold {
             client
@@ -634,8 +622,8 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
     Ok(Made {
         url: url.to_owned(),
         short: short_id(&id),
-        name: project.get("name").cell(),
-        channel: how.channel.map(|channel| channel.get("title").cell()),
+        name: project.cell_at("name"),
+        channel: how.channel.map(|channel| channel.cell_at("title")),
         started: how.start,
         script: None,
         id,
@@ -683,8 +671,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let channels = client
         .get("/api/channels")
         .await?
-        .get("channels")
-        .arr()
+        .items("channels")
         .to_vec();
     let asked = given.get("channel");
     let mut channel: Option<J> = None;
@@ -693,7 +680,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             channel = Some(channel_named(asked, &channels)?);
         } else {
             let listed = client.get("/api/host/projects").await?;
-            let picked = default_channel(&channels, listed.get("projects").arr());
+            let picked = default_channel(&channels, listed.items("projects"));
             let needs = blank
                 || urls
                     .iter()
@@ -727,13 +714,13 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             body.set("channel", one.get("key").clone());
         }
         let answer = client.post("/api/projects", &body).await?;
-        let id = answer.get("project").get("id").text().to_owned();
+        let id = answer.get("project").text_at("id").to_owned();
         let made = Made {
             url: String::new(),
             short: short_id(&id),
             id,
             name: title.to_owned(),
-            channel: channel.map(|one| one.get("title").cell()),
+            channel: channel.map(|one| one.cell_at("title")),
             started: false,
             script: None,
         };

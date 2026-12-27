@@ -59,12 +59,11 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let newest = exports
         .arr()
         .iter()
-        .filter(|one| one.get("whole").is_true() && !one.get("missing").is_true())
+        .filter(|one| one.flag("whole") && !one.flag("missing"))
         .max_by(|a, b| {
-            a.get("finished_ms")
-                .num()
+            a.number("finished_ms")
                 .unwrap_or(0.0)
-                .total_cmp(&b.get("finished_ms").num().unwrap_or(0.0))
+                .total_cmp(&b.number("finished_ms").unwrap_or(0.0))
         });
     let Some(newest) = newest else {
         return Err(Fail::new(format!(
@@ -72,7 +71,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             project.name
         )));
     };
-    let path = newest.get("path").text();
+    let path = newest.text_at("path");
     let done = client
         .post(
             &format!("/api/projects/{id}/review/share"),
@@ -81,7 +80,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         .await?;
     out(&if given.json {
         done.pretty()
-    } else if let Some(url) = done.get("url").str() {
+    } else if let Some(url) = done.string("url") {
         format!(
             "Uploaded as v{} on the review link: {url}",
             done.get("version").cell()

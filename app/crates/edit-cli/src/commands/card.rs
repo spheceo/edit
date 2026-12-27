@@ -41,23 +41,21 @@ pub fn source_is_card(source: Option<&str>, id: &str) -> bool {
 pub fn script_for_card<'a>(card: &J, scripts: &'a [J]) -> Option<&'a J> {
     scripts
         .iter()
-        .find(|one| {
-            one.get("trello").str().is_some() && one.get("trello").str() == card.get("url").str()
-        })
+        .find(|one| one.string("trello").is_some() && one.string("trello") == card.string("url"))
         .or_else(|| {
-            let name = card.get("name").text().to_lowercase();
+            let name = card.text_at("name").to_lowercase();
             scripts
                 .iter()
-                .find(|one| one.get("title").text().to_lowercase() == name)
+                .find(|one| one.text_at("title").to_lowercase() == name)
         })
 }
 
 fn text(card: &J, script: Option<&J>, project: &J, channel: Option<&J>) -> String {
-    let labels: Vec<String> = card.get("labels").arr().iter().map(J::cell).collect();
+    let labels: Vec<String> = card.items("labels").iter().map(J::cell).collect();
     let whose = match channel {
         Some(channel)
-            if card.get("channel").str().is_some()
-                && card.get("channel").str() == channel.get("key").str() =>
+            if card.string("channel").is_some()
+                && card.string("channel") == channel.string("key") =>
         {
             " (the card's)"
         }
@@ -90,8 +88,7 @@ fn text(card: &J, script: Option<&J>, project: &J, channel: Option<&J>) -> Strin
     match script {
         Some(script) => {
             let stage = script
-                .get("stage")
-                .str()
+                .string("stage")
                 .filter(|stage| !stage.is_empty())
                 .map(|stage| format!(" ({stage})"))
                 .unwrap_or_default();
@@ -128,17 +125,13 @@ fn text(card: &J, script: Option<&J>, project: &J, channel: Option<&J>) -> Strin
     }
     lines.push(String::new());
     lines.push("Links:".to_owned());
-    let links = card.get("lines").arr();
+    let links = card.items("lines");
     if links.is_empty() {
         lines.push("  none found".to_owned());
     } else {
         lines.extend(links.iter().map(|line| format!("  {}", line.text())));
     }
-    if let Some(problem) = card
-        .get("problem")
-        .str()
-        .filter(|problem| !problem.is_empty())
-    {
+    if let Some(problem) = card.string("problem").filter(|problem| !problem.is_empty()) {
         lines.push(String::new());
         lines.push(problem.to_owned());
     }
@@ -168,8 +161,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             )
             .await?;
         let board = moved
-            .get("boardName")
-            .str()
+            .string("boardName")
             .filter(|board| !board.is_empty())
             .map(|board| format!(" on {board}"))
             .unwrap_or_default();
@@ -191,27 +183,22 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         client.get("/api/channels")
     );
     let (card, scripts, projects, channels) = (card?, scripts?, projects?, channels?);
-    let script = script_for_card(&card, scripts.get("scripts").arr());
-    let projects = projects.get("projects").arr();
+    let script = script_for_card(&card, scripts.items("scripts"));
+    let projects = projects.items("projects");
     let project = if script.is_some() {
         J::Null
     } else {
-        let name = card.get("name").text().to_lowercase();
+        let name = card.text_at("name").to_lowercase();
         projects
             .iter()
-            .find(|one| source_is_card(one.get("script_source").str(), card.get("id").text()))
-            .or_else(|| projects.iter().find(|one| one.get("name").text().to_lowercase() == name))
+            .find(|one| source_is_card(one.string("script_source"), card.text_at("id")))
+            .or_else(|| projects.iter().find(|one| one.text_at("name").to_lowercase() == name))
             .map_or(J::Null, |one| obj! { "id" => one.get("id").clone(), "short" => one.get("short").clone(), "name" => one.get("name").clone() })
     };
-    let channels = channels.get("channels").arr();
+    let channels = channels.items("channels");
     let own = card
-        .get("channel")
-        .str()
-        .and_then(|key| {
-            channels
-                .iter()
-                .find(|one| one.get("key").str() == Some(key))
-        })
+        .string("channel")
+        .and_then(|key| channels.iter().find(|one| one.string("key") == Some(key)))
         .cloned();
     let rows: Vec<J> = projects
         .iter()

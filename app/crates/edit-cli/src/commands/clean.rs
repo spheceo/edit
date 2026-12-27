@@ -209,7 +209,7 @@ fn region_of(item: &J) -> Res<J> {
         })
         .collect();
     let mut region = parse_region(&format!("{}{timed}{suffix}", corners.join(",")))?;
-    if let Some(id) = item.get("id").str() {
+    if let Some(id) = item.string("id") {
         region.set("id", J::from(id));
     }
     Ok(region)
@@ -320,8 +320,8 @@ fn detections_text(detections: &[J]) -> String {
     let rows: Vec<J> = detections
         .iter()
         .map(|one| {
-            let corners: Vec<String> = one.get("bbox").arr().iter().map(J::cell).collect();
-            let spans = one.get("spans").arr();
+            let corners: Vec<String> = one.items("bbox").iter().map(J::cell).collect();
+            let spans = one.items("spans");
             let spans = match (spans.first(), spans.last()) {
                 (Some(first), Some(last)) => format!("{} ({}–{})", spans.len(), time_text(first.get("start").num().unwrap_or(0.0)), time_text(last.get("end").num().unwrap_or(0.0))),
                 _ => "static".to_owned(),
@@ -338,17 +338,16 @@ pub fn started_line(started: &J) -> String {
     let farm = if task.is_null() {
         String::new()
     } else {
-        let place = match task.get("machine").str() {
+        let place = match task.string("machine") {
             Some(machine) => format!("on {machine}"),
             None => task
-                .get("why")
-                .str()
-                .unwrap_or(task.get("state").text())
+                .string("why")
+                .unwrap_or(task.text_at("state"))
                 .to_owned(),
         };
         format!(" · on the farm as {}: {place}", task.get("shortId").text())
     };
-    let queued = if started.get("queued").is_true() {
+    let queued = if started.flag("queued") {
         "queued behind the clean running".to_owned()
     } else {
         started.get("options").compact()
@@ -369,20 +368,15 @@ pub fn status_line(job: &J) -> String {
         )
     };
     let left = job
-        .get("eta_s")
-        .num()
+        .number("eta_s")
         .map(|eta| format!(" · about {} min left", js_round(eta / 60.0).max(1.0)))
         .unwrap_or_default();
     let args = job.get("args");
     let place = if args.get("task").is_null() {
         String::new()
-    } else if let Some(machine) = args
-        .get("machine")
-        .str()
-        .filter(|machine| !machine.is_empty())
-    {
+    } else if let Some(machine) = args.string("machine").filter(|machine| !machine.is_empty()) {
         format!(" · on {machine}")
-    } else if let Some(why) = args.get("why").str().filter(|why| !why.is_empty()) {
+    } else if let Some(why) = args.string("why").filter(|why| !why.is_empty()) {
         format!(" · {why}")
     } else {
         " · waiting for a machine".to_owned()
@@ -424,14 +418,14 @@ fn verification_lines(verified: &J) -> Vec<String> {
         "Before/after sheet: {}",
         verified.get("sheet").text()
     )];
-    let windows = verified.get("windows").arr();
+    let windows = verified.items("windows");
     if windows.is_empty() {
         lines.push("No text or logos found in the cleaned copy.".to_owned());
         return lines;
     }
     lines.push("Still showing in the cleaned copy:".to_owned());
     for one in windows {
-        let text = one.get("text").text();
+        let text = one.text_at("text");
         lines.push(format!(
             "  {} ({}) {}–{}{}",
             one.get("id").text(),
@@ -642,11 +636,11 @@ async fn watermark(client: &Client, args: &[String]) -> Res<()> {
             result.get("before").text(),
             result.get("file").text()
         ));
-        if !result.get("reviewWarning").text().is_empty() {
-            out(result.get("reviewWarning").text());
+        if !result.text_at("reviewWarning").is_empty() {
+            out(result.text_at("reviewWarning"));
         }
         if asked.astra {
-            out(result.get("astra").get("review").text());
+            out(result.get("astra").text_at("review"));
         }
     }
     Ok(())
@@ -758,10 +752,10 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
                     item.get("height").cell(),
                     to_fixed(item.get("duration").num().unwrap_or(0.0), 1)
                 ));
-                if !item.get("playedRanges").arr().is_empty() {
+                if !item.items("playedRanges").is_empty() {
                     out("Showing the parts of this recording used in the edit.");
                 }
-                out(&detections_text(item.get("detections").arr()));
+                out(&detections_text(item.items("detections")));
             }
         }
         return Ok(());
@@ -871,16 +865,14 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     }
     let started = client.post(&format!("{route}/start"), &start).await?;
     let ticket = started
-        .get("ticket")
-        .str()
+        .string("ticket")
         .filter(|ticket| !ticket.is_empty())
         .map(str::to_owned);
     let Some(ticket) = ticket.filter(|_| asked.wait) else {
         out(&if asked.json {
             started.compact()
         } else if started
-            .get("ticket")
-            .str()
+            .string("ticket")
             .is_some_and(|ticket| !ticket.is_empty())
         {
             started_line(&started)
@@ -890,7 +882,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         return Ok(());
     };
     err(&started_line(&started));
-    let key = started.get("key").text().to_owned();
+    let key = started.text_at("key").to_owned();
     let items = follow_clean(client, &format!("{route}/status"), &key, &ticket).await?;
     if asked.json {
         out(&J::Arr(items).pretty());
@@ -906,7 +898,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             out(&format!("  {line}"));
         }
         // What the clean skipped or touched besides (a detection cropped out by a zoom, stills grabbed again, effects gone stale).
-        for note in item.get("notes").arr() {
+        for note in item.items("notes") {
             out(&format!("  {}", note.text()));
         }
     }
@@ -916,10 +908,9 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
 /// A cleaned footage's line.
 pub fn removed_line(item: &J) -> String {
     let stats = item.get("stats");
-    let clips = item.get("clipsUpdated").num().unwrap_or(0.0);
+    let clips = item.number("clipsUpdated").unwrap_or(0.0);
     let unused = item
-        .get("chunksUnused")
-        .num()
+        .number("chunksUnused")
         .filter(|unused| *unused > 0.0)
         .map(|unused| {
             format!(
@@ -970,27 +961,25 @@ async fn follow_clean(client: &Client, status: &str, key: &str, ticket: &str) ->
             }
         };
         let args = job.get("args");
-        if args.get("ticket").str() != Some(ticket) {
+        if args.string("ticket") != Some(ticket) {
             // How it went, when it ended before the run now in the row (`previous`: an Edit from before Dec 10).
             let previous = args
-                .get("ended")
-                .arr()
+                .items("ended")
                 .iter()
-                .find(|one| one.get("ticket").str() == Some(ticket))
+                .find(|one| one.string("ticket") == Some(ticket))
                 .unwrap_or(args.get("previous"));
-            if previous.get("ticket").str() == Some(ticket) {
-                if previous.get("state").str() == Some("failed") {
+            if previous.string("ticket") == Some(ticket) {
+                if previous.string("state") == Some("failed") {
                     return Err(Fail::new(
-                        previous.get("error").str().unwrap_or("the clean failed"),
+                        previous.string("error").unwrap_or("the clean failed"),
                     ));
                 }
-                return Ok(previous.get("items").arr().to_vec());
+                return Ok(previous.items("items").to_vec());
             }
             if !args
-                .get("queue")
-                .arr()
+                .items("queue")
                 .iter()
-                .any(|one| one.get("ticket").str() == Some(ticket))
+                .any(|one| one.string("ticket") == Some(ticket))
             {
                 return Err(Fail::new("clean job was replaced"));
             }
@@ -998,15 +987,14 @@ async fn follow_clean(client: &Client, status: &str, key: &str, ticket: &str) ->
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
-        let state = job.get("state").text();
+        let state = job.text_at("state");
         if state == "done" {
-            return Ok(args.get("items").arr().to_vec());
+            return Ok(args.items("items").to_vec());
         }
         // A farm clean whose task can't be followed now waits, and is followed again by itself.
         if state != "running" && state != "waiting" {
             return Err(Fail::new(
-                job.get("error")
-                    .str()
+                job.string("error")
                     .map_or_else(|| format!("clean job {state}"), str::to_owned),
             ));
         }

@@ -61,7 +61,7 @@ pub fn where_text(footage: &J, room: usize, now: f64, name: &str) -> String {
     for one in listed
         .arr()
         .iter()
-        .filter(|one| one.get("machine").str() != Some(name))
+        .filter(|one| one.string("machine") != Some(name))
     {
         rows.push(obj! { "machine" => one.get("machine").clone(), "footage" => gb(num(one.get("bytes"))), "all" => yes(one.get("complete")), "seen" => ago(num(one.get("lastSeen")), now) });
     }
@@ -95,11 +95,11 @@ pub fn where_text(footage: &J, room: usize, now: f64, name: &str) -> String {
 }
 
 fn idle_text(report: &J) -> String {
-    let since = report.get("trackingSince").num().map_or_else(
+    let since = report.number("trackingSince").map_or_else(
         || "?".to_owned(),
         |ms| iso_utc(ms).chars().take(10).collect(),
     );
-    let at = report.get("at").num().map_or_else(
+    let at = report.number("at").map_or_else(
         || "?".to_owned(),
         |ms| {
             iso_utc(ms)
@@ -109,14 +109,14 @@ fn idle_text(report: &J) -> String {
                 .replace('T', " ")
         },
     );
-    let days = report.get("idleDays").num().unwrap_or(14.0);
+    let days = report.number("idleDays").unwrap_or(14.0);
     let mut lines = vec![format!(
         "R2 footage nobody has read in {} days: {} objects, {} (reads counted since {since}; report of {at} UTC). Nothing is deleted.",
         J::number_text(days),
         J::number_text(num(report.get("count"))),
         gb(num(report.get("bytes")))
     )];
-    let biggest = report.get("biggest").arr();
+    let biggest = report.items("biggest");
     if !biggest.is_empty() {
         let now = now_ms();
         let rows: Vec<J> = biggest.iter().map(|one| obj! { "key" => one.get("key").clone(), "size" => gb(num(one.get("bytes"))), "last read" => one.get("lastUsed").num().map_or_else(|| "never seen".to_owned(), |at| ago(at, now)) }).collect();
@@ -134,8 +134,8 @@ fn pull_words(one: &J) -> String {
     if files == 0.0 {
         return "its originals are here; its proxies come down behind".to_owned();
     }
-    let end = if one.get("finished").is_true() {
-        match one.get("error").str() {
+    let end = if one.flag("finished") {
+        match one.string("error") {
             None => ", done".to_owned(),
             Some(error) => format!(", stopped: {error}"),
         }
@@ -205,7 +205,7 @@ async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) 
     }
     if what == "evict" {
         let done = client.api("POST", &format!("{path}/evict"), None).await?;
-        let held = held_text(done.get("held").arr());
+        let held = held_text(done.items("held"));
         let files = num(done.get("files"));
         let let_go = if files > 0.0 {
             format!(
@@ -216,7 +216,7 @@ async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) 
         } else {
             "nothing let go".to_owned()
         };
-        let kept = match done.get("kept").str() {
+        let kept = match done.string("kept") {
             Some(kept) if held.is_empty() => format!("; {kept}."),
             _ => ".".to_owned(),
         };
@@ -241,8 +241,7 @@ async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) 
         .await?;
     if !given.has("wait") {
         let warning = state
-            .get("warning")
-            .str()
+            .string("warning")
             .map(|warning| format!(" {warning}"))
             .unwrap_or_default();
         say(
@@ -253,7 +252,7 @@ async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) 
         return Ok(());
     }
     // Followed until the originals are down (or it stopped): the server says how far it's got every few seconds.
-    while !state.get("finished").is_true() {
+    while !state.flag("finished") {
         if !given.json {
             out(&format!("{}: {}", project.name, pull_words(&state)));
         }
@@ -280,22 +279,22 @@ async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) 
 
 /// What `edit take` did, in words: brought or already here, and who's editing it when it isn't this machine.
 pub fn taken_text(project: &Project, taken: &J) -> String {
-    let place = if !taken.get("cloud").is_true() {
+    let place = if !taken.flag("cloud") {
         "is on this machine (only here, not a cloud project)"
-    } else if taken.get("brought").is_true() {
+    } else if taken.flag("brought") {
         "is brought here from the cloud"
     } else {
         "was here already"
     };
-    let who = taken.get("holder").str().map(|holder| format!("\n{holder} is editing it: what's changed here waits until they let go (Take over in Edit's window takes it from them)")).unwrap_or_default();
+    let who = taken.string("holder").map(|holder| format!("\n{holder} is editing it: what's changed here waits until they let go (Take over in Edit's window takes it from them)")).unwrap_or_default();
     format!("{} ({}) {place}{who}", project.name, project.short)
 }
 
 fn kept_words(one: &J) -> String {
-    let keeping: Vec<String> = one.get("keeping").arr().iter().map(J::cell).collect();
+    let keeping: Vec<String> = one.items("keeping").iter().map(J::cell).collect();
     if !keeping.is_empty() {
         keeping.join("; ")
-    } else if one.get("confirmed").is_true() {
+    } else if one.flag("confirmed") {
         "nothing: let go within a minute".to_owned()
     } else {
         "a lock from before a restart: renewed or let go now".to_owned()
@@ -382,7 +381,7 @@ pub async fn hold(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 None,
             )
             .await?;
-        let words = if done.get("released").is_true() {
+        let words = if done.flag("released") {
             format!(
                 "Let go of {} ({}){}",
                 project.name,
@@ -410,7 +409,7 @@ pub async fn hold(client: &Client, command: &str, args: &[String]) -> Res<()> {
             .arr()
             .iter()
             .map(|one| {
-                let unrenewed = one.get("unrenewed_s").num().map(|seconds| format!(" · NOT RENEWED for {} s of its 120 s lease (the cloud isn't answering)", J::number_text(seconds))).unwrap_or_default();
+                let unrenewed = one.number("unrenewed_s").map(|seconds| format!(" · NOT RENEWED for {} s of its 120 s lease (the cloud isn't answering)", J::number_text(seconds))).unwrap_or_default();
                 obj! { "id" => short_id(one.get("id").text()), "name" => one.get("name").str().unwrap_or(""), "rev" => one.get("rev").clone(), "kept" => format!("{}{unrenewed}", kept_words(one)) }
             })
             .collect();

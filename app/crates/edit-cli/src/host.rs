@@ -674,11 +674,10 @@ pub fn end_once(home: &str) {
 /// `edit status`'s words for how the running server was started (host.ts `startedWords`).
 pub fn started_words(started: &crate::json::J) -> String {
     let unit = started
-        .get("unit")
-        .str()
+        .string("unit")
         .map(|unit| format!(" ({unit})"))
         .unwrap_or_default();
-    match started.get("how").text() {
+    match started.text_at("how") {
         "service" => format!("serving as its login service{unit}"),
         "start" => format!("started by edit start{unit}"),
         "app" => "inside Edit's window (edit app)".to_owned(),

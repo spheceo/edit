@@ -151,16 +151,16 @@ impl Chosen {
 }
 
 pub fn choose(directory: &J, name: &str) -> Res<Chosen> {
-    let devices = directory.get("devices").arr();
+    let devices = directory.items("devices");
     let by_id = devices
         .iter()
-        .find(|row| row.get("machine").str() == Some(name));
+        .find(|row| row.string("machine") == Some(name));
     let row = if let Some(row) = by_id {
         row
     } else {
         let mut matches = devices
             .iter()
-            .filter(|row| row.get("name").text().eq_ignore_ascii_case(name));
+            .filter(|row| row.text_at("name").eq_ignore_ascii_case(name));
         let found = matches.next().ok_or_else(|| {
             Fail::new(format!(
                 "No computer called {name}. Run edit devices to see your computers."
@@ -173,11 +173,11 @@ pub fn choose(directory: &J, name: &str) -> Res<Chosen> {
         }
         found
     };
-    let id = row.get("machine").text();
+    let id = row.text_at("machine");
     if !valid_id(id) {
         return Err(Fail::new("Edit returned an invalid computer id."));
     }
-    let local = directory.get("local").str() == Some(id);
+    let local = directory.string("local") == Some(id);
     if !local && row.get("online").bool() == Some(false) {
         return Err(Fail::new(format!(
             "{name} is offline. Open Edit there and try again."
@@ -201,7 +201,7 @@ pub async fn list(client: &Client, args: &[String]) -> Res<()> {
         return Err(Fail::new(usage));
     }
     let directory = client.get("/api/devices").await?;
-    let rows = directory.get("devices").arr().iter().map(|one| {
+    let rows = directory.items("devices").iter().map(|one| {
         let local = one.get("machine") == directory.get("local");
         let status = if local { "here" } else { match one.get("online").bool() {
             Some(true) => "online", Some(false) => "offline", None => "unknown",

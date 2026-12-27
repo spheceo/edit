@@ -209,30 +209,29 @@ async fn import_given(client: &Client, args: &[String]) -> Res<()> {
     }
     let media = done
         .last()
-        .map(|one| one.get("project").get("media").arr().to_vec())
+        .map(|one| one.get("project").items("media").to_vec())
         .unwrap_or_default();
     let name_of = |id: &str| {
         media
             .iter()
-            .find(|one| one.get("id").str() == Some(id))
-            .map_or_else(|| id.to_owned(), |one| one.get("name").cell())
+            .find(|one| one.string("id") == Some(id))
+            .map_or_else(|| id.to_owned(), |one| one.cell_at("name"))
     };
     let added: Vec<J> = done
         .iter()
         .flat_map(|one| {
-            one.get("added")
-                .arr()
+            one.items("added")
                 .iter()
                 .map(|id| obj! { "id" => id.text(), "name" => name_of(id.text()) })
         })
         .collect();
     let files: Vec<J> = done
         .iter()
-        .filter_map(|one| one.get("file").str().map(J::from))
+        .filter_map(|one| one.string("file").map(J::from))
         .collect();
     let errors: Vec<String> = done
         .iter()
-        .flat_map(|one| one.get("errors").arr().iter().map(J::cell))
+        .flat_map(|one| one.items("errors").iter().map(J::cell))
         .collect();
     if given.json {
         let mut result = obj! { "project" => found.id.as_str(), "added" => J::Arr(added.clone()), "errors" => J::Arr(errors.iter().map(J::from).collect()) };
@@ -242,7 +241,7 @@ async fn import_given(client: &Client, args: &[String]) -> Res<()> {
         out(&result.pretty());
     } else {
         for one in &added {
-            out(one.get("name").text());
+            out(one.text_at("name"));
         }
         for error in &errors {
             err(&format!("edit: {error}"));

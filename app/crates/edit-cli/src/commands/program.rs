@@ -123,7 +123,7 @@ pub async fn app(client: &Client, args: &[String]) -> Res<()> {
         && client
             .post("/api/host/open", &obj! { "focus" => true })
             .await
-            .is_ok_and(|answer| answer.get("shown").is_true())
+            .is_ok_and(|answer| answer.flag("shown"))
     {
         return Ok(());
     }
@@ -359,11 +359,11 @@ pub async fn update(client: &Client, args: &[String]) -> Res<()> {
                 ),
             )
         })?;
-    let current = answer.get("current").text().to_owned();
-    let channel = answer.get("channel").text().to_owned();
+    let current = answer.text_at("current").to_owned();
+    let channel = answer.text_at("channel").to_owned();
     if given.has("check") {
-        let newest = answer.get("newest").str().unwrap_or_default().to_owned();
-        let due = answer.get("update").is_true();
+        let newest = answer.string("newest").unwrap_or_default().to_owned();
+        let due = answer.flag("update");
         let how = match (given.get("to"), given.get("channel")) {
             (Some(to), _) => format!(" --to {to}"),
             (None, Some(asked)) => format!(" --channel {asked}"),
@@ -381,18 +381,18 @@ pub async fn update(client: &Client, args: &[String]) -> Res<()> {
         );
         return Ok(());
     }
-    let source = answer.get("says").str();
+    let source = answer.string("says");
     if let Some(says) = source.filter(|_| !restart) {
         say(given.json, &answer, says);
         return Ok(());
     }
     let mut value = answer.clone();
     let mut words = Vec::new();
-    let updated = answer.get("updated").is_true();
+    let updated = answer.flag("updated");
     if updated {
-        let installed = answer.get("installed").text().to_owned();
-        let previous = answer.get("previous").text().to_owned();
-        words.push(match answer.get("bundle").str() {
+        let installed = answer.text_at("installed").to_owned();
+        let previous = answer.text_at("previous").to_owned();
+        words.push(match answer.string("bundle") {
             Some(bundle) => format!("Installed {current} at {bundle}"),
             None => {
                 let name = Path::new(&installed)
@@ -490,13 +490,12 @@ async fn restart_running(client: &Client, old: Option<i32>, expected: &str) -> R
             continue;
         };
         let Some(pid) = now
-            .get("pid")
-            .num()
+            .number("pid")
             .filter(|n| *n > 1. && Some(*n as i32) != old)
         else {
             continue;
         };
-        let Some(build) = now.get("build").str() else {
+        let Some(build) = now.string("build") else {
             continue;
         };
         if build == expected {

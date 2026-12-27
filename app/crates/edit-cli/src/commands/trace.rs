@@ -193,7 +193,7 @@ async fn timeline(client: &Client, given: &Flags) -> Res<()> {
     if given.json {
         out(&answer.pretty());
     } else {
-        out(answer.get("text").text());
+        out(answer.text_at("text"));
     }
     Ok(())
 }
@@ -257,8 +257,8 @@ pub fn said(ms: f64) -> String {
 /// `edit timings`: each kind of job in a line, then the stages as a table, in `width` columns (trace_read's
 /// `stats_text`, over the server's answer).
 pub fn stats_text(found: &J, width: usize, limit: usize) -> String {
-    let jobs = found.get("jobs").arr();
-    let stages = found.get("stages").arr();
+    let jobs = found.items("jobs");
+    let stages = found.items("stages");
     if jobs.is_empty() && stages.is_empty() {
         return "No timings in that range".to_owned();
     }
@@ -267,8 +267,7 @@ pub fn stats_text(found: &J, width: usize, limit: usize) -> String {
         .iter()
         .map(|one| {
             let on = |lead: &str| {
-                one.get("waits_on")
-                    .str()
+                one.string("waits_on")
                     .map_or(String::new(), |what| format!(" ({lead}{what})"))
             };
             let share = num(one, "wait_share");
@@ -287,7 +286,7 @@ pub fn stats_text(found: &J, width: usize, limit: usize) -> String {
             .into_iter()
             .flatten()
             .collect();
-            let (kind, name) = (one.get("kind").text(), one.get("name").text());
+            let (kind, name) = (one.text_at("kind"), one.text_at("name"));
             let what = if kind == name {
                 kind.to_owned()
             } else {
@@ -316,9 +315,9 @@ pub fn stats_text(found: &J, width: usize, limit: usize) -> String {
         .map(|one| {
             (
                 [
-                    one.get("count").cell(),
+                    one.cell_at("count"),
                     if num(one, "failed") > 0.0 {
-                        one.get("failed").cell()
+                        one.cell_at("failed")
                     } else {
                         String::new()
                     },
@@ -652,10 +651,10 @@ async fn logs(client: &Client, given: &Flags) -> Res<()> {
         let (matched, lines) = pick(client, now_ms() - back, count, &matcher);
         obj! { "matched" => matched, "lines" => J::Arr(lines.iter().map(J::from).collect()), "job" => J::Null, "notes" => J::Arr(Vec::new()) }
     };
-    for note in picked.get("notes").arr() {
+    for note in picked.items("notes") {
         err(&format!("edit: {}", note.text()));
     }
-    let lines: Vec<String> = picked.get("lines").arr().iter().map(J::cell).collect();
+    let lines: Vec<String> = picked.items("lines").iter().map(J::cell).collect();
     if given.json {
         for entry in entries(&lines) {
             out(&entry.compact());
@@ -664,7 +663,7 @@ async fn logs(client: &Client, given: &Flags) -> Res<()> {
         out(&lines.join("\n"));
     }
     if !given.json {
-        let matched = picked.get("matched").num().unwrap_or(0.0) as usize;
+        let matched = picked.number("matched").unwrap_or(0.0) as usize;
         let cut = if matched > lines.len() {
             format!(" (the last {} shown; -n more)", lines.len())
         } else {

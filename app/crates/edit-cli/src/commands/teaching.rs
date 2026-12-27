@@ -184,7 +184,7 @@ pub fn last_of(messages: &[J], last: bool, n: Option<usize>) -> Vec<J> {
         return messages
             .iter()
             .rev()
-            .find(|one| one.get("who").str() == Some("agent"))
+            .find(|one| one.string("who") == Some("agent"))
             .cloned()
             .into_iter()
             .collect();
@@ -203,7 +203,7 @@ pub fn talk_text(messages: &[J], room: usize) -> String {
     messages
         .iter()
         .map(|one| {
-            let count = one.get("tools").num().unwrap_or(0.0);
+            let count = one.number("tools").unwrap_or(0.0);
             let tools = if count > 0.0 {
                 format!(
                     "  ({} tool call{})\n",
@@ -213,14 +213,14 @@ pub fn talk_text(messages: &[J], room: usize) -> String {
             } else {
                 String::new()
             };
-            let who = match one.get("who").text() {
+            let who = match one.text_at("who") {
                 "person" => "Person",
                 "agent" => "Agent",
                 _ => "Edit",
             };
             let head = format!("{}  {who}: ", when(one.get("at").num().unwrap_or(0.0)));
-            let said = one.get("text").text();
-            let text = if one.get("who").str() == Some("agent") && room != ANY {
+            let said = one.text_at("text");
+            let text = if one.string("who") == Some("agent") && room != ANY {
                 let joined = said
                     .split('\n')
                     .map(str::trim)
@@ -244,9 +244,9 @@ pub fn calls_text(calls: &[J], room: usize) -> String {
     let rows: Vec<J> = calls
         .iter()
         .map(|call| {
-            let first = call.get("result").text().split('\n').find(|line| !line.trim().is_empty()).unwrap_or("").trim().to_owned();
+            let first = call.text_at("result").split('\n').find(|line| !line.trim().is_empty()).unwrap_or("").trim().to_owned();
             let answer = format!("{}{}{}", call.get("status").text(), if call.get("in_batch").is_true() { " (batch)" } else { "" }, if first.is_empty() { String::new() } else { format!(": {first}") });
-            let quote = call.get("quote").str().map(|quote| format!("\"{quote}\"")).unwrap_or_default();
+            let quote = call.string("quote").map(|quote| format!("\"{quote}\"")).unwrap_or_default();
             obj! { "when" => when(call.get("at").num().unwrap_or(0.0)), "tool" => call.get("tool").clone(), "of" => call.get("name").clone(), "answer" => answer, "what" => call.get("what").clone(), "quote" => quote }
         })
         .collect();
@@ -304,19 +304,18 @@ async fn chat(client: &Client, given: &Flags) -> Res<()> {
     let mut answer = client.get(&path).await?;
     let n = count.as_ref().and_then(|count| count.parse::<usize>().ok());
     if answer.has("messages") {
-        let kept = last_of(answer.get("messages").arr(), last, n);
+        let kept = last_of(answer.items("messages"), last, n);
         answer.set("messages", J::Arr(kept));
     }
     print(given, &answer, || {
         let project = answer.get("project");
-        let from = if answer.get("from").str() == Some("cloud") {
+        let from = if answer.string("from") == Some("cloud") {
             "the cloud's copy (not on this machine)"
         } else {
             "this machine"
         };
         let saved = answer
-            .get("saved_ms")
-            .num()
+            .number("saved_ms")
             .map(|saved| format!(", saved {} ago", ago(Some(saved))))
             .unwrap_or_default();
         let mut lines = vec![format!(
@@ -325,10 +324,10 @@ async fn chat(client: &Client, given: &Flags) -> Res<()> {
             project.get("short").text()
         )];
         if answer.has("messages") {
-            let messages = answer.get("messages").arr();
+            let messages = answer.items("messages");
             let person = messages
                 .iter()
-                .filter(|one| one.get("who").str() == Some("person"))
+                .filter(|one| one.string("who") == Some("person"))
                 .count();
             if last {
                 lines.push(String::new());
@@ -363,7 +362,7 @@ async fn chat(client: &Client, given: &Flags) -> Res<()> {
             if answer.has("messages") {
                 lines.push(String::new());
             }
-            let calls = answer.get("calls").arr();
+            let calls = answer.items("calls");
             lines.push(format!("Teaching calls ({}):", calls.len()));
             lines.push(calls_text(calls, width()));
         }
@@ -413,8 +412,7 @@ async fn channels(client: &Client) -> Res<Vec<J>> {
     Ok(client
         .get("/api/channels")
         .await?
-        .get("channels")
-        .arr()
+        .items("channels")
         .to_vec())
 }
 
@@ -452,16 +450,15 @@ async fn channel_or_project(client: &Client, query: &str) -> Res<(String, Option
         .filter(|one| names_of(one).contains(&want))
         .collect();
     if let [one] = exact.as_slice() {
-        return Ok((one.get("key").cell(), None));
+        return Ok((one.cell_at("key"), None));
     }
     if let Ok(project) = client.resolve_project(query).await {
         let listed = client.get("/api/host/projects").await?;
         let channel = listed
-            .get("projects")
-            .arr()
+            .items("projects")
             .iter()
-            .find(|one| one.get("id").str() == Some(project.id.as_str()))
-            .and_then(|one| one.get("channel").str())
+            .find(|one| one.string("id") == Some(project.id.as_str()))
+            .and_then(|one| one.string("channel"))
             .map(str::to_owned);
         let Some(channel) = channel else {
             return Err(Fail::new(format!("{} ({}) isn't a channel's project: nothing is taught to it but Edit's own workings", project.name, project.short)));
@@ -476,7 +473,7 @@ async fn channel_or_project(client: &Client, query: &str) -> Res<(String, Option
         ));
     }
     match one_channel(query, &list)? {
-        Some(found) => Ok((found.get("key").cell(), None)),
+        Some(found) => Ok((found.cell_at("key"), None)),
         None => Err(Fail::new(format!(
             "no channel or project matches \"{query}\" (edit projects lists projects)"
         ))),
@@ -484,7 +481,7 @@ async fn channel_or_project(client: &Client, query: &str) -> Res<(String, Option
 }
 
 fn version(one: &J) -> String {
-    let (version, latest) = (one.get("version").cell(), one.get("latest").cell());
+    let (version, latest) = (one.cell_at("version"), one.cell_at("latest"));
     format!(
         "v{version}{}",
         if latest != version {
@@ -496,19 +493,14 @@ fn version(one: &J) -> String {
 }
 
 fn state(one: &J) -> String {
-    let obsolete: Vec<String> = one
-        .get("obsolete_tools")
-        .arr()
-        .iter()
-        .map(J::cell)
-        .collect();
-    if one.get("archived").is_true() {
+    let obsolete: Vec<String> = one.items("obsolete_tools").iter().map(J::cell).collect();
+    if one.flag("archived") {
         "put away".to_owned()
-    } else if one.get("dormant").is_true() {
+    } else if one.flag("dormant") {
         "dormant (obsolete removal)".to_owned()
     } else if !obsolete.is_empty() {
         format!("obsolete tools: {}", obsolete.join(", "))
-    } else if one.get("shadowed").is_true() {
+    } else if one.flag("shadowed") {
         "overridden".to_owned()
     } else {
         String::new()
@@ -531,15 +523,13 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
     let channel = taught.get("channel");
     let group = taught.get("group");
     let others: Vec<String> = group
-        .get("channels")
-        .arr()
+        .items("channels")
         .iter()
-        .filter(|one| one.get("key").str() != channel.get("key").str())
-        .map(|one| one.get("title").cell())
+        .filter(|one| one.string("key") != channel.string("key"))
+        .map(|one| one.cell_at("title"))
         .collect();
     let handle = channel
-        .get("handle")
-        .str()
+        .string("handle")
         .filter(|handle| !handle.is_empty())
         .map(|handle| format!(" (@{handle})"))
         .unwrap_or_default();
@@ -560,10 +550,7 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
         clip(&grouped, room),
     ];
     let active = |items: &[J]| {
-        let away = items
-            .iter()
-            .filter(|one| one.get("archived").is_true())
-            .count();
+        let away = items.iter().filter(|one| one.flag("archived")).count();
         format!(
             "{}{}",
             items.len() - away,
@@ -574,13 +561,13 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
             }
         )
     };
-    let lessons = taught.get("lessons").arr();
+    let lessons = taught.items("lessons");
     let rows: Vec<J> = lessons
         .iter()
         .map(|one| {
-            let says = match one.get("note").str() {
+            let says = match one.string("note") {
                 Some(note) => format!("(a part, read when: {note})"),
-                None => flat(one.get("text").text()),
+                None => flat(one.text_at("text")),
             };
             obj! { "name" => one.get("name").clone(), "lane" => one.get("lane").clone(), "from" => one.get("scope").clone(), "v" => version(one), "changed" => changed(one), "state" => state(one), "says" => says }
         })
@@ -601,7 +588,7 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
             },
         )
     });
-    let effects = taught.get("effects").arr();
+    let effects = taught.items("effects");
     let pieces: Vec<J> = effects
         .iter()
         .map(|one| obj! { "name" => one.get("name").clone(), "kind" => one.get("kind").clone(), "lane" => one.get("lane").clone(), "from" => one.get("scope").clone(), "v" => version(one), "changed" => changed(one), "state" => state(one), "use when" => one.get("note").str().unwrap_or("") })
@@ -626,7 +613,7 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
     });
     let draft = taught.get("draft");
     if let (false, Some((short, name))) = (draft.is_null(), project) {
-        let items = draft.get("items").arr();
+        let items = draft.items("items");
         lines.push(String::new());
         lines.push(clip(
             &format!(
@@ -643,16 +630,16 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
             let rows: Vec<J> = items
                 .iter()
                 .map(|one| {
-                    let lesson = one.get("type").str() == Some("lesson");
+                    let lesson = one.string("type") == Some("lesson");
                     let question = one.get("question");
                     let asked = if !question.is_null() {
                         format!("{}: {}", when(question.get("at").num().unwrap_or(0.0)), question.get("text").text())
-                    } else if one.get("asked").is_true() {
+                    } else if one.flag("asked") {
                         "asked".to_owned()
                     } else {
                         "not asked".to_owned()
                     };
-                    let answer = if question.is_null() { String::new() } else { question.get("answer").str().unwrap_or("none yet").to_owned() };
+                    let answer = if question.is_null() { String::new() } else { question.string("answer").unwrap_or("none yet").to_owned() };
                     obj! {
                         "name" => one.get("name").clone(),
                         "what" => if lesson { format!("lesson [{}]", one.get("lane").str().unwrap_or("edit")) } else { one.get("kind").str().unwrap_or("effect").to_owned() },
@@ -690,7 +677,7 @@ fn kept_in(one: &J) -> String {
 }
 
 fn changed_line(one: &J) -> String {
-    let at = one.get("changed_ms").num().unwrap_or(0.0);
+    let at = one.number("changed_ms").unwrap_or(0.0);
     format!(
         "Last changed {} ago ({}){}{}",
         ago(Some(at)),
@@ -723,35 +710,29 @@ fn head_line(one: &J) -> String {
 /// One lesson whole: where it's kept, its version and last change, the words it was kept with, its text.
 pub fn lesson_text(lesson: &J) -> String {
     let mut lines = vec![head_line(lesson), changed_line(lesson)];
-    if lesson.get("dormant").is_true() {
+    if lesson.flag("dormant") {
         lines.push(
             "Dormant: not loaded into agent turns (references the removed old removal system)."
                 .to_owned(),
         );
     }
-    let obsolete: Vec<String> = lesson
-        .get("obsolete_tools")
-        .arr()
-        .iter()
-        .map(J::cell)
-        .collect();
+    let obsolete: Vec<String> = lesson.items("obsolete_tools").iter().map(J::cell).collect();
     if !obsolete.is_empty() {
         lines.push(format!(
             "Warning: references removed tools ({}) — update or put away.",
             obsolete.join(", ")
         ));
     }
-    if let Some(note) = lesson.get("note").str() {
+    if let Some(note) = lesson.string("note") {
         lines.push(format!("Read when: {note}"));
     }
-    if let Some(reason) = lesson.get("reason").str() {
+    if let Some(reason) = lesson.string("reason") {
         lines.push(format!("Kept with: {reason}"));
     }
     lines.push(String::new());
     lines.push(
         lesson
-            .get("text")
-            .str()
+            .string("text")
             .unwrap_or("(its words couldn't be read)")
             .to_owned(),
     );
@@ -807,7 +788,7 @@ async fn lessons(client: &Client, given: &Flags) -> Res<()> {
                 .get(key)
                 .arr()
                 .iter()
-                .filter(|one| test(&one.get("name").text().to_lowercase()))
+                .filter(|one| test(&one.text_at("name").to_lowercase()))
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -839,7 +820,7 @@ async fn lessons(client: &Client, given: &Flags) -> Res<()> {
 /// The check's findings, grouped: missing, over-scoped, overriding, clashing, awaiting, then taught.
 pub fn check_text(answer: &J, room: usize) -> String {
     let project = answer.get("project");
-    let channel = answer.get("channel").get("title").text();
+    let channel = answer.get("channel").text_at("title");
     let head = if project.is_null() {
         format!("{channel}'s edit style: its lessons' references to the library")
     } else {
@@ -851,7 +832,7 @@ pub fn check_text(answer: &J, room: usize) -> String {
         )
     };
     let mut lines = vec![clip(&head, room)];
-    let findings = answer.get("findings").arr();
+    let findings = answer.items("findings");
     if findings.is_empty() {
         lines.push(String::new());
         lines.push(
@@ -874,7 +855,7 @@ pub fn check_text(answer: &J, room: usize) -> String {
     for (status, label) in heads {
         let found: Vec<&J> = findings
             .iter()
-            .filter(|one| one.get("status").str() == Some(status))
+            .filter(|one| one.string("status") == Some(status))
             .collect();
         if found.is_empty() {
             continue;
@@ -887,7 +868,7 @@ pub fn check_text(answer: &J, room: usize) -> String {
             .map(|one| {
                 let mut row = obj! { "said" => one.get("said").clone(), "instruction" => format!("\"{}\"", one.get("instruction").text()), "lesson" => one.get("lesson").clone() };
                 if quoted {
-                    let line = one.get("line").text();
+                    let line = one.text_at("line");
                     row.set("its line", J::from(if line.is_empty() { String::new() } else { format!("\"{line}\"") }));
                 }
                 row.set("why", one.get("why").clone());
@@ -936,7 +917,7 @@ async fn check(client: &Client, given: &Flags) -> Res<()> {
         let Some(channel) = one_channel(&named, &list)? else {
             return Err(Fail::new(format!("no channel matches \"{named}\"")));
         };
-        return channel_check(channel.get("key").cell()).await;
+        return channel_check(channel.cell_at("key")).await;
     }
     let Some(query) = query else {
         return Err(Fail::new(LESSONS_USAGE));
@@ -992,7 +973,7 @@ async fn add_lesson(client: &Client, given: &Flags) -> Res<()> {
             &body,
         )
         .await?;
-    print(given, &answer, || answer.get("said").cell());
+    print(given, &answer, || answer.cell_at("said"));
     Ok(())
 }
 
@@ -1010,8 +991,7 @@ async fn waiting(client: &Client, given: &Flags) -> Res<()> {
 
 fn waiting_text(answer: &J) -> String {
     let lines: Vec<String> = answer
-        .get("waiting")
-        .arr()
+        .items("waiting")
         .iter()
         .map(|one| {
             format!(
@@ -1049,7 +1029,7 @@ async fn export(client: &Client, given: &Flags) -> Res<()> {
             let Some(channel) = one_channel(name, &list)? else {
                 return Err(Fail::new(format!("no channel matches \"{name}\"")));
             };
-            keys.push(J::from(channel.get("key").text()));
+            keys.push(J::from(channel.text_at("key")));
         }
         body.set("channels", J::Arr(keys));
     }
@@ -1060,7 +1040,7 @@ async fn export(client: &Client, given: &Flags) -> Res<()> {
         .api_wait("POST", "/api/lessons/export", Some(&body), EXPORT_WAIT)
         .await?;
     if let Some(to) = to {
-        let from = PathBuf::from(answer.get("path").text());
+        let from = PathBuf::from(answer.text_at("path"));
         let to = std::path::absolute(&to).map_err(|error| Fail::new(format!("{to}: {error}")))?;
         // Another disk's can't be renamed across.
         if std::fs::rename(&from, &to).is_err() {
@@ -1072,7 +1052,7 @@ async fn export(client: &Client, given: &Flags) -> Res<()> {
     }
     print(given, &answer, || {
         let count = |key: &str| answer.get(key).cell();
-        let missing: Vec<&str> = answer.get("missing").arr().iter().map(J::text).collect();
+        let missing: Vec<&str> = answer.items("missing").iter().map(J::text).collect();
         let without = if missing.is_empty() {
             String::new()
         } else {
@@ -1154,7 +1134,7 @@ async fn remember(client: &Client, given: &Flags) -> Res<()> {
     .await?;
     let said = parts
         .iter()
-        .map(|part| part.get("text").cell())
+        .map(|part| part.cell_at("text"))
         .collect::<Vec<_>>()
         .join("\n")
         .trim()
@@ -1204,7 +1184,7 @@ fn counted(items: &J) -> String {
         items
             .arr()
             .iter()
-            .filter(|one| one.get("kind").str() == Some(kind))
+            .filter(|one| one.string("kind") == Some(kind))
             .count()
     };
     let parts: Vec<String> = [
@@ -1241,10 +1221,10 @@ fn look_words(look: &J) -> String {
         HOUSE_LOOK
     } else {
         (
-            look.get("opacity").num().unwrap_or(0.0),
-            look.get("size").num().unwrap_or(0.0),
-            look.get("speed").num().unwrap_or(0.0),
-            look.get("motion").is_true(),
+            look.number("opacity").unwrap_or(0.0),
+            look.number("size").unwrap_or(0.0),
+            look.number("speed").unwrap_or(0.0),
+            look.flag("motion"),
         )
     };
     format!(
@@ -1260,14 +1240,14 @@ fn look_words(look: &J) -> String {
 pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String {
     let channel = page.get("channel");
     let narration = channel.get("narration");
-    let narration_words = match narration.get("kind").str() {
+    let narration_words = match narration.string("kind") {
         _ if narration.is_null() => "not set up yet".to_owned(),
         Some("voice") => format!("{} (a voice)", narration.get("name").text()),
         _ => "the editor's own recording".to_owned(),
     };
-    let style = channel.get("style").str().map_or_else(
+    let style = channel.string("style").map_or_else(
         || {
-            if narration.get("kind").str() == Some("recorded") {
+            if narration.string("kind") == Some("recorded") {
                 "interrogation".to_owned()
             } else {
                 "bodycam".to_owned()
@@ -1281,11 +1261,7 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
             "uploaded on its page ({})",
             channel.get("watermarkUpload").get("ext").text()
         )
-    } else if let Some(file) = channel
-        .get("watermark")
-        .str()
-        .filter(|file| !file.is_empty())
-    {
+    } else if let Some(file) = channel.string("watermark").filter(|file| !file.is_empty()) {
         format!("from the Watermarks folder in Drive ({file})")
     } else {
         "none".to_owned()
@@ -1307,8 +1283,8 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
             }
         )
     };
-    let youtube = match channel.get("youtubeId").str() {
-        None if channel.get("masked").is_true() => "seen by its label alone".to_owned(),
+    let youtube = match channel.string("youtubeId") {
+        None if channel.flag("masked") => "seen by its label alone".to_owned(),
         None => "not on YouTube yet".to_owned(),
         Some(id) => format!(
             "https://www.youtube.com/channel/{id}{}{}",
@@ -1329,11 +1305,10 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
         "none".to_owned()
     } else {
         let others: Vec<String> = group
-            .get("channels")
-            .arr()
+            .items("channels")
             .iter()
             .filter_map(J::str)
-            .filter(|key| Some(*key) != channel.get("key").str())
+            .filter(|key| Some(*key) != channel.string("key"))
             .map(|key| {
                 names
                     .iter()
@@ -1356,10 +1331,9 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
         "none".to_owned()
     } else {
         let lanes: Vec<String> = trello
-            .get("lanes")
-            .arr()
+            .items("lanes")
             .iter()
-            .map(|one| one.get("name").cell())
+            .map(|one| one.cell_at("name"))
             .collect();
         format!(
             "{} {}{}",
@@ -1373,8 +1347,7 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
         )
     };
     let competitors = channel
-        .get("competitors")
-        .str()
+        .string("competitors")
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .unwrap_or("none")
@@ -1382,15 +1355,13 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
     let makes: Vec<String> = std::iter::once("long form".to_owned())
         .chain(
             channel
-                .get("scripts")
-                .arr()
+                .items("scripts")
                 .iter()
                 .map(|one| format!("{} scripts", one.text())),
         )
         .collect();
     let handle = channel
-        .get("handle")
-        .str()
+        .string("handle")
         .filter(|handle| !handle.is_empty())
         .map(|handle| format!(" (@{handle})"))
         .unwrap_or_default();
@@ -1462,8 +1433,7 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
         "added by".to_owned(),
         channel
             .get("addedBy")
-            .get("name")
-            .str()
+            .string("name")
             .unwrap_or("?")
             .to_owned(),
     ));
@@ -1503,13 +1473,12 @@ pub fn channels_table(list: &[J], room: usize) -> String {
         })
         .collect();
     rows.sort_by(|a, b| {
-        (a.get("state").str() != Some("active"))
-            .cmp(&(b.get("state").str() != Some("active")))
+        (a.string("state") != Some("active"))
+            .cmp(&(b.string("state") != Some("active")))
             .then_with(|| {
-                a.get("name")
-                    .text()
+                a.text_at("name")
                     .to_lowercase()
-                    .cmp(&b.get("name").text().to_lowercase())
+                    .cmp(&b.text_at("name").to_lowercase())
             })
     });
     table_fit(
@@ -1532,7 +1501,7 @@ async fn channel(client: &Client, given: &Flags) -> Res<()> {
     let Some(found) = one_channel(query, &list)? else {
         return Err(Fail::new(format!("no channel matches \"{query}\"")));
     };
-    let (key, title) = (found.get("key").cell(), found.get("title").cell());
+    let (key, title) = (found.cell_at("key"), found.cell_at("title"));
     if given.has("open") {
         open_page(client, &format!("/channels/{}", encode(&key))).await?;
         print(
@@ -1547,7 +1516,7 @@ async fn channel(client: &Client, given: &Flags) -> Res<()> {
         .await?;
     let names: Vec<(String, String)> = list
         .iter()
-        .map(|one| (one.get("key").cell(), one.get("title").cell()))
+        .map(|one| (one.cell_at("key"), one.cell_at("title")))
         .collect();
     print(given, &page, || channel_text(&page, &names, width()));
     Ok(())
@@ -1717,10 +1686,10 @@ async fn watermark_preview(
 
 fn preview_caption(title: &str, preview: &J) -> String {
     let (time, frame) = (
-        to_fixed(preview.get("time").num().unwrap_or(0.0), 2),
-        preview.get("frame").cell(),
+        to_fixed(preview.number("time").unwrap_or(0.0), 2),
+        preview.cell_at("frame"),
     );
-    let on = match preview.get("projectName").str() {
+    let on = match preview.string("projectName") {
         Some(name) => format!("{name} at {time}s (frame {frame})"),
         None => format!("1080p backdrop at {time}s (frame {frame})"),
     };
@@ -1743,7 +1712,7 @@ async fn channel_watermark(client: &Client, given: &Flags) -> Res<()> {
     let Some(found) = one_channel(query, &list)? else {
         return Err(Fail::new(format!("no channel matches \"{query}\"")));
     };
-    let (key, title) = (found.get("key").cell(), found.get("title").cell());
+    let (key, title) = (found.cell_at("key"), found.cell_at("title"));
     let looks = look_flags(given)?;
     let reset = given.has("reset-look");
     if reset && !looks.is_empty() {
@@ -1876,7 +1845,7 @@ async fn channel_watermark(client: &Client, given: &Flags) -> Res<()> {
             ));
         }
         if let Some(preview) = &preview {
-            lines.push(preview.get("file").cell());
+            lines.push(preview.cell_at("file"));
             lines.push(preview_caption(&title, preview));
         }
         if open {

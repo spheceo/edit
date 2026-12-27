@@ -70,7 +70,7 @@ pub fn size(bytes: f64) -> String {
 
 /// What a cancel or Stop kept and didn't, after its first words: ": 92 cleaned pieces kept; 15 pieces not done…".
 pub fn cancel_words(done: &J) -> String {
-    let said: Vec<&str> = [done.get("kept").text(), done.get("dropped").text()]
+    let said: Vec<&str> = [done.text_at("kept"), done.text_at("dropped")]
         .into_iter()
         .filter(|one| !one.is_empty())
         .collect();
@@ -84,13 +84,12 @@ pub fn cancel_words(done: &J) -> String {
 /// "opus · high · $0.84": a turn's model, effort and spend.
 pub fn turn_words(turn: &J) -> String {
     let money = turn
-        .get("spent_usd")
-        .num()
+        .number("spent_usd")
         .map(|spent| format!("${}", to_fixed(spent, 2)))
         .unwrap_or_default();
     [
-        turn.get("model").text().to_owned(),
-        turn.get("effort").text().to_owned(),
+        turn.text_at("model").to_owned(),
+        turn.text_at("effort").to_owned(),
         money,
     ]
     .into_iter()

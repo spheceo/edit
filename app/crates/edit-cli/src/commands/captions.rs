@@ -40,20 +40,19 @@ async fn tool_text(client: &Client, name: &str, args: J, project: &str) -> Res<S
     let error = answer.get("error");
     if !error.is_null() {
         return Err(Fail::new(
-            error.get("message").str().unwrap_or("the tool call failed"),
+            error.string("message").unwrap_or("the tool call failed"),
         ));
     }
     let result = answer.get("result");
     let text = result
-        .get("content")
-        .arr()
+        .items("content")
         .iter()
-        .filter(|part| part.get("type").str() == Some("text"))
-        .filter_map(|part| part.get("text").str())
+        .filter(|part| part.string("type") == Some("text"))
+        .filter_map(|part| part.string("text"))
         .filter(|one| !one.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    if result.get("isError").is_true() {
+    if result.flag("isError") {
         err(&if text.is_empty() {
             format!("{name} failed")
         } else {
@@ -106,19 +105,17 @@ async fn transcribe(client: &Client, given: &Flags) -> Res<()> {
         .await?;
     let audible: Vec<&J> = project
         .get("project")
-        .get("media")
-        .arr()
+        .items("media")
         .iter()
-        .filter(|one| {
-            one.get("has_audio").is_true() && matches!(one.get("kind").text(), "video" | "audio")
-        })
+        .filter(|one| one.flag("has_audio") && matches!(one.get("kind").text(), "video" | "audio"))
         .collect();
     let wanted = given.get("media");
     let media = match &wanted {
         None => audible.first().copied(),
-        Some(wanted) => audible.iter().copied().find(|one| {
-            one.get("id").str() == Some(wanted) || one.get("name").str() == Some(wanted)
-        }),
+        Some(wanted) => audible
+            .iter()
+            .copied()
+            .find(|one| one.string("id") == Some(wanted) || one.string("name") == Some(wanted)),
     };
     let Some(media) = media else {
         return Err(Fail::new(match wanted {
@@ -140,8 +137,7 @@ async fn channel_key(client: &Client, query: &str) -> Res<String> {
     let channels = client
         .get("/api/channels")
         .await?
-        .get("channels")
-        .arr()
+        .items("channels")
         .to_vec();
     let clean = |name: &str| {
         name.trim()
@@ -152,9 +148,9 @@ async fn channel_key(client: &Client, query: &str) -> Res<String> {
     let want = clean(query);
     let names = |one: &J| {
         [
-            one.get("key").cell(),
-            one.get("title").cell(),
-            one.get("handle").str().unwrap_or("").to_owned(),
+            one.cell_at("key"),
+            one.cell_at("title"),
+            one.string("handle").unwrap_or("").to_owned(),
         ]
         .map(|name| clean(&name))
     };
@@ -171,7 +167,7 @@ async fn channel_key(client: &Client, query: &str) -> Res<String> {
         exact
     };
     match found.as_slice() {
-        [one] => Ok(one.get("key").cell()),
+        [one] => Ok(one.cell_at("key")),
         [] => Err(Fail::new(format!("no channel matches \"{query}\""))),
         many => {
             let rows: Vec<J> = many.iter().map(|one| obj! { "key" => one.get("key").clone(), "name" => one.get("title").clone() }).collect();
@@ -186,7 +182,7 @@ async fn channel_key(client: &Client, query: &str) -> Res<String> {
 
 /// The word list as rows: where each word comes from, and whether it's starred and muted.
 pub fn word_rows(list: &J) -> Vec<J> {
-    let on = list.get("on").is_true();
+    let on = list.flag("on");
     let yes = |set: bool| if set { "yes" } else { "no" };
     let row = |word: &J, place: &str, starred: bool, muted: bool| obj! { "word" => word.clone(), "where" => place, "starred" => yes(starred), "muted" => yes(muted) };
     let place = |name: &str| {
@@ -197,26 +193,22 @@ pub fn word_rows(list: &J) -> Vec<J> {
         }
     };
     let mut rows: Vec<J> = list
-        .get("built_in")
-        .arr()
+        .items("built_in")
         .iter()
         .map(|word| row(word, "built in", true, true))
         .collect();
     rows.extend(
-        list.get("list_additions")
-            .arr()
+        list.items("list_additions")
             .iter()
             .map(|word| row(word, &place("channel list"), on, on)),
     );
     rows.extend(
-        list.get("channel_additions")
-            .arr()
+        list.items("channel_additions")
             .iter()
             .map(|word| row(word, &place("channel"), on, on)),
     );
     rows.extend(
-        list.get("starred_additions")
-            .arr()
+        list.items("starred_additions")
             .iter()
             .map(|word| row(word, &place("channel"), on, false)),
     );
@@ -237,8 +229,8 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
         Some(channel) => channel,
         None => {
             let channels = client.get("/api/channels").await?;
-            match channels.get("channels").arr() {
-                [one] => one.get("key").cell(),
+            match channels.items("channels") {
+                [one] => one.cell_at("key"),
                 _ => {
                     return Err(Fail::new(
                         "--channel is required when there isn't exactly one channel",
@@ -275,11 +267,10 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
     }
     let projects = client.get("/api/host/projects").await?;
     let Some(project) = projects
-        .get("projects")
-        .arr()
+        .items("projects")
         .iter()
-        .find(|one| one.get("channel").str() == Some(key.as_str()))
-        .map(|one| one.get("id").cell())
+        .find(|one| one.string("channel") == Some(key.as_str()))
+        .map(|one| one.cell_at("id"))
     else {
         return Err(Fail::new(format!(
             "{key} has no project on this machine to set the word through"
@@ -287,10 +278,9 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
     };
     let before = client.get(&list_path).await?;
     let own: Vec<String> = before
-        .get("channel_additions")
-        .arr()
+        .items("channel_additions")
         .iter()
-        .chain(before.get("starred_additions").arr())
+        .chain(before.items("starred_additions"))
         .map(|one| {
             one.text()
                 .split('=')

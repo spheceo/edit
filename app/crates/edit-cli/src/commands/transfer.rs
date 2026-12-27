@@ -87,8 +87,8 @@ pub async fn upload(client: &Client, project: &str, path: &Path, place: bool) ->
         .map_err(|err| if matches!(err.status, Some(404 | 405)) {
             Fail::new("Update Edit on the selected computer to transfer large files or place them on the timeline.")
         } else { err })?;
-    let key = start.get("transfer").text();
-    let chunk = start.get("chunk").num().unwrap_or_default() as u64;
+    let key = start.text_at("transfer");
+    let chunk = start.number("chunk").unwrap_or_default() as u64;
     if key.len() != 32
         || !key.bytes().all(|b| b.is_ascii_hexdigit())
         || !(1..=SMALL).contains(&chunk)
@@ -104,7 +104,7 @@ pub async fn upload(client: &Client, project: &str, path: &Path, place: bool) ->
             file.read_exact(&mut data).map_err(problem)?;
             let answer = part(client, &format!("{endpoint}?offset={offset}"), &data).await?;
             offset += length;
-            if answer.get("next").num() != Some(offset as f64) {
+            if answer.number("next") != Some(offset as f64) {
                 return Err(Fail::new(format!(
                     "{name}: the computer didn’t confirm the upload."
                 )));
@@ -120,7 +120,7 @@ pub async fn upload(client: &Client, project: &str, path: &Path, place: bool) ->
             )
             .await?;
         let mut misses = 0;
-        while answer.get("job").text() == key {
+        while answer.text_at("job") == key {
             tokio::time::sleep(Duration::from_secs(1)).await;
             answer = match client.get(&endpoint).await {
                 Ok(answer) => answer,

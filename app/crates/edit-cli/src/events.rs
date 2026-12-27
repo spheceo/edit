@@ -10,14 +10,14 @@ pub fn line(event: &J) -> String {
     let name = if project.is_null() {
         String::new()
     } else {
-        let name = project.get("name").text();
+        let name = project.text_at("name");
         if chars(name) > 28 {
             format!("{}…", name.chars().take(27).collect::<String>())
         } else {
             name.to_owned()
         }
     };
-    let severity = event.get("severity").text().to_uppercase();
+    let severity = event.text_at("severity").to_uppercase();
     format!(
         "{} {:<5} {:<7} {:<28} {}",
         clock(event.get("at").num().unwrap_or(0.0)),

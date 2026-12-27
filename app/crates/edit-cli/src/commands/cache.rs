@@ -89,8 +89,7 @@ fn head(view: &J) -> String {
 /// The cache by area and by project.
 pub fn view_text(view: &J, now: f64, room: usize) -> String {
     let areas: Vec<J> = view
-        .get("areas")
-        .arr()
+        .items("areas")
         .iter()
         .filter(|one| num(one.get("bytes")) >= 1_000_000.0)
         .map(
@@ -98,12 +97,11 @@ pub fn view_text(view: &J, now: f64, room: usize) -> String {
         )
         .collect();
     let projects: Vec<J> = view
-        .get("projects")
-        .arr()
+        .items("projects")
         .iter()
         .filter(|one| num(one.get("bytes")) >= 1_000_000.0)
         .map(|one| {
-            let id = one.get("id").text();
+            let id = one.text_at("id");
             let opened = num(one.get("opened"));
             obj! {
                 "project" => if id.is_empty() { "(none)".to_owned() } else { short_id(id) },
@@ -139,8 +137,7 @@ pub fn view_text(view: &J, now: f64, room: usize) -> String {
 /// The footage each script holds here (its own folder, not the cache), and why it stays.
 fn scripts_text(view: &J, now: f64, room: usize) -> Option<String> {
     let scripts: Vec<&J> = view
-        .get("scripts")
-        .arr()
+        .items("scripts")
         .iter()
         .filter(|one| num(one.get("bytes")) >= 1_000_000.0)
         .collect();
@@ -180,13 +177,13 @@ fn pad_end(text: &str, width: usize) -> String {
 /// What stayed, by what keeps it, when the disk is still short of what Edit keeps free: the reason a clean freed little.
 pub fn kept_text(view: &J) -> Vec<String> {
     let mut by_why: Vec<(String, f64, usize)> = Vec::new();
-    for one in view.get("projects").arr() {
+    for one in view.items("projects") {
         let copies = num(one.get("copies"));
         if copies < 1_000_000.0 {
             continue;
         }
-        let why = one.get("why").text().to_owned();
-        let counted = usize::from(!one.get("id").text().is_empty());
+        let why = one.text_at("why").to_owned();
+        let counted = usize::from(!one.text_at("id").is_empty());
         match by_why.iter_mut().find(|kept| kept.0 == why) {
             Some(kept) => {
                 kept.1 += copies;
@@ -230,7 +227,7 @@ pub fn held_text(held: &[J]) -> Vec<String> {
             pad_end(&size(num(one.get("bytes"))), 8),
             one.get("why").text()
         ));
-        for path in one.get("examples").arr() {
+        for path in one.items("examples") {
             lines.push(format!("         {}", path.text()));
         }
     }
@@ -241,8 +238,7 @@ pub fn held_text(held: &[J]) -> Vec<String> {
 /// disk has free, or the disk is short of what Edit keeps free.
 pub fn cache_status_line(cache: &J) -> String {
     let areas: Vec<String> = cache
-        .get("areas")
-        .arr()
+        .items("areas")
         .iter()
         .filter(|one| num(one.get("bytes")) >= 1e9)
         .map(|one| format!("{} {}", one.get("area").text(), size(num(one.get("bytes")))))
@@ -287,8 +283,8 @@ pub fn clean_text(done: &J, project: Option<&str>) -> String {
             if files == 1.0 { "" } else { "s" }
         )
     };
-    let held_files = done.get("held").arr();
-    let kept_said = match done.get("kept").str() {
+    let held_files = done.items("held");
+    let kept_said = match done.string("kept") {
         Some(kept) if held_files.is_empty() => format!("; {kept}"),
         _ => String::new(),
     };
@@ -309,12 +305,9 @@ pub fn clean_text(done: &J, project: Option<&str>) -> String {
         size(num(view.get("keepFree")))
     );
     let leftover: Vec<&J> = view
-        .get("projects")
-        .arr()
+        .items("projects")
         .iter()
-        .filter(|one| {
-            one.get("state").str() == Some("done") && num(one.get("copies")) >= 1_000_000.0
-        })
+        .filter(|one| one.string("state") == Some("done") && num(one.get("copies")) >= 1_000_000.0)
         .collect();
     if num(view.get("free")) >= num(view.get("keepFree")) {
         if leftover.is_empty() && held.is_empty() {
@@ -344,8 +337,7 @@ pub fn clean_text(done: &J, project: Option<&str>) -> String {
         lines.extend(kept);
     }
     let scripts: f64 = view
-        .get("scripts")
-        .arr()
+        .items("scripts")
         .iter()
         .map(|one| num(one.get("bytes")))
         .sum();
@@ -430,7 +422,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     }
     if let Some(script) = &script {
         body.set("script", script.get("id").clone());
-        name = Some(script.get("title").text().to_owned());
+        name = Some(script.text_at("title").to_owned());
     }
     if let Some(ms) = older_ms {
         body.set("older_than_ms", J::Num(ms));

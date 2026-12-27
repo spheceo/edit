@@ -94,10 +94,10 @@ fn first_line(text: &str, most: usize) -> String {
 
 /// A value of `schema`'s type to show in an example.
 fn sample(name: &str, schema: &J) -> J {
-    if let Some(first) = schema.get("enum").arr().first() {
+    if let Some(first) = schema.items("enum").first() {
         return first.clone();
     }
-    match schema.get("type").str() {
+    match schema.string("type") {
         Some("number") => J::Num(match name {
             "end" => 10.0,
             "start" | "time" => 2.5,
@@ -134,12 +134,7 @@ pub fn example_of(one: &J) -> String {
         .iter()
         .filter(|(name, _)| name != "project_id")
         .collect();
-    let required: Vec<&str> = schema
-        .get("required")
-        .arr()
-        .iter()
-        .filter_map(J::str)
-        .collect();
+    let required: Vec<&str> = schema.items("required").iter().filter_map(J::str).collect();
     let shown: Vec<&&(String, J)> = if required.is_empty() {
         properties.iter().take(2).collect()
     } else {
@@ -173,18 +168,13 @@ pub fn example_of(one: &J) -> String {
 /// `edit tool <name> --help`: what it does, its arguments, an example.
 pub fn help_of(one: &J) -> String {
     let schema = one.get("inputSchema");
-    let required: Vec<&str> = schema
-        .get("required")
-        .arr()
-        .iter()
-        .filter_map(J::str)
-        .collect();
+    let required: Vec<&str> = schema.items("required").iter().filter_map(J::str).collect();
     let type_of = |schema: &J| -> String {
-        let options = schema.get("enum").arr();
+        let options = schema.items("enum");
         if !options.is_empty() {
             return options.iter().map(J::compact).collect::<Vec<_>>().join("|");
         }
-        match schema.get("type").str() {
+        match schema.string("type") {
             Some("array") => format!(
                 "{}[]",
                 schema.get("items").get("type").str().unwrap_or("any")
@@ -198,7 +188,7 @@ pub fn help_of(one: &J) -> String {
         .entries()
         .iter()
         .map(|(name, schema)| {
-            let what = if name == "project_id" { "The project (or --project <id>).".to_owned() } else { schema.get("description").str().unwrap_or("").to_owned() };
+            let what = if name == "project_id" { "The project (or --project <id>).".to_owned() } else { schema.string("description").unwrap_or("").to_owned() };
             obj! { "argument" => format!("{name}{}", if required.contains(&name.as_str()) { "" } else { "?" }), "type" => type_of(schema), "what" => what }
         })
         .collect();
@@ -222,7 +212,7 @@ pub fn help_of(one: &J) -> String {
         String::new(),
         format!("Example: {}", example_of(one)),
     ];
-    if let Some(read) = read_with(one.get("name").text()) {
+    if let Some(read) = read_with(one.text_at("name")) {
         lines.push(format!("To read it: {read}"));
     }
     lines.join("\n")
@@ -252,7 +242,7 @@ async fn tool(client: &Client, given: &Flags) -> Res<()> {
     };
     let one = tools()
         .iter()
-        .find(|candidate| candidate.get("name").str() == Some(name));
+        .find(|candidate| candidate.string("name") == Some(name));
     if given.want_help() {
         let Some(one) = one else {
             return Err(Fail::new(format!(
@@ -317,7 +307,7 @@ fn mcp_path(project: Option<&str>) -> String {
 async fn ask(client: &Client, name: &str, args: J, project: Option<&str>) -> Res<J> {
     if client.remote() {
         let id = project
-            .or_else(|| args.get("project_id").str())
+            .or_else(|| args.string("project_id"))
             .ok_or_else(|| Fail::new(format!("{name} needs a project")))?;
         let path = format!("/api/projects/{}/tools/{name}", encode(id));
         return client.post(&path, &args).await;
@@ -326,7 +316,7 @@ async fn ask(client: &Client, name: &str, args: J, project: Option<&str>) -> Res
     let error = answer.get("error");
     if !error.is_null() {
         return Err(Fail::new(
-            error.get("message").str().unwrap_or("the tool call failed"),
+            error.string("message").unwrap_or("the tool call failed"),
         ));
     }
     Ok(answer.get("result").clone())
@@ -336,13 +326,12 @@ async fn ask(client: &Client, name: &str, args: J, project: Option<&str>) -> Res
 async fn call_json(client: &Client, name: &str, args: J) -> Res<(J, Vec<String>)> {
     let result = ask(client, name, args, None).await?;
     let texts: Vec<String> = result
-        .get("content")
-        .arr()
+        .items("content")
         .iter()
-        .filter(|part| part.get("type").str() == Some("text"))
-        .map(|part| part.get("text").cell())
+        .filter(|part| part.string("type") == Some("text"))
+        .map(|part| part.cell_at("text"))
         .collect();
-    if result.get("isError").is_true() {
+    if result.flag("isError") {
         err(&texts
             .last()
             .cloned()
@@ -361,11 +350,11 @@ async fn call_json(client: &Client, name: &str, args: J) -> Res<(J, Vec<String>)
 /// as an error (cli_stills.ts `callTool`).
 pub async fn call_tool(client: &Client, name: &str, args: J, project: Option<&str>) -> Res<Vec<J>> {
     let result = ask(client, name, args, project).await?;
-    let parts = result.get("content").arr().to_vec();
-    if result.get("isError").is_true() {
+    let parts = result.items("content").to_vec();
+    if result.flag("isError") {
         let words = parts
             .iter()
-            .map(|part| part.get("text").cell())
+            .map(|part| part.cell_at("text"))
             .collect::<Vec<_>>()
             .join("\n")
             .trim()
@@ -419,7 +408,7 @@ pub fn format_brief(brief: &J) -> String {
             running.get("since").text()
         ));
     }
-    let lessons = brief.get("memories").arr();
+    let lessons = brief.items("memories");
     if !lessons.is_empty() {
         lines.extend([String::new(), "## Channel lessons".into()]);
         for item in lessons {
@@ -431,11 +420,11 @@ pub fn format_brief(brief: &J) -> String {
             ));
         }
     }
-    let sounds = brief.get("required_intro_sounds").arr();
+    let sounds = brief.items("required_intro_sounds");
     if !sounds.is_empty() {
         lines.extend([String::new(), "## Required intro sounds".into()]);
         for item in sounds {
-            let details = if let Some(error) = item.get("error").str() {
+            let details = if let Some(error) = item.string("error") {
                 error.to_string()
             } else {
                 format!(
@@ -452,7 +441,7 @@ pub fn format_brief(brief: &J) -> String {
             ));
         }
     }
-    let notes = brief.get("open_notes").arr();
+    let notes = brief.items("open_notes");
     if !notes.is_empty() {
         lines.push(String::new());
         lines.push("## Open In-App Notes".to_owned());
@@ -467,8 +456,7 @@ pub fn format_brief(brief: &J) -> String {
                 )
             };
             let by = note
-                .get("by")
-                .str()
+                .string("by")
                 .filter(|by| !by.is_empty())
                 .map(|by| format!(", {by}"))
                 .unwrap_or_default();
@@ -481,12 +469,11 @@ pub fn format_brief(brief: &J) -> String {
         }
     }
     lines.push(String::new());
-    lines.push(brief.get("instructions").cell());
+    lines.push(brief.cell_at("instructions"));
     let skills: Vec<&J> = brief
-        .get("skills")
-        .arr()
+        .items("skills")
         .iter()
-        .filter(|skill| skill.get("text").str().is_some_and(|text| !text.is_empty()))
+        .filter(|skill| skill.string("text").is_some_and(|text| !text.is_empty()))
         .collect();
     if !skills.is_empty() {
         lines.push(String::new());
@@ -498,12 +485,12 @@ pub fn format_brief(brief: &J) -> String {
                 skill.get("name").text(),
                 skill.get("scope").text()
             ));
-            lines.push(skill.get("text").cell());
+            lines.push(skill.cell_at("text"));
         }
     }
     lines.push(String::new());
     lines.push("## Workflow".to_owned());
-    lines.extend(brief.get("workflow").arr().iter().map(J::cell));
+    lines.extend(brief.items("workflow").iter().map(J::cell));
     lines.join("\n")
 }
 
@@ -533,15 +520,15 @@ async fn brief(client: &Client, given: &Flags) -> Res<()> {
 /// `edit finish <project>`'s words.
 pub fn format_finish(project: &str, finish: &J) -> String {
     let audit = finish.get("audit");
-    let issues = audit.get("issues").arr();
-    let audit_line = if audit.get("audit_pending").is_true() {
+    let issues = audit.items("issues");
+    let audit_line = if audit.flag("audit_pending") {
         format!("pending ({} issue(s) so far)", issues.len())
     } else if issues.is_empty() {
         "clean".to_owned()
     } else {
         format!("{} issue(s) remaining", issues.len())
     };
-    let fixed = finish.get("stereo_clips_fixed").num().unwrap_or(0.0);
+    let fixed = finish.number("stereo_clips_fixed").unwrap_or(0.0);
     let house = finish.get("house_words");
     let mut lines = vec![
         format!("Finished {project} (rev {})", finish.get("rev").cell()),
@@ -564,15 +551,14 @@ pub fn format_finish(project: &str, finish: &J) -> String {
         format!("- Audit: {audit_line}"),
     ];
     for issue in issues.iter().take(10) {
-        let label: Vec<&str> = [issue.get("kind").str(), issue.get("at").str()]
+        let label: Vec<&str> = [issue.string("kind"), issue.string("at")]
             .into_iter()
             .flatten()
             .filter(|one| !one.is_empty())
             .collect();
         let label = label.join(" @ ");
         let detail = issue
-            .get("detail")
-            .str()
+            .string("detail")
             .map_or_else(|| issue.compact(), str::to_owned);
         lines.push(format!(
             "  - {}{detail}",
@@ -691,17 +677,17 @@ async fn call(
     project: Option<&str>,
 ) -> Res<()> {
     let result = ask(client, name, args, project).await?;
-    let content = result.get("content").arr();
+    let content = result.items("content");
     let to = given.get("o").or_else(|| given.get("out"));
     let parts = picture_files(content, to.as_deref(), &client.home_path())?;
-    let refused = result.get("isError").is_true();
+    let refused = result.flag("isError");
     // A refusal's words as `error` too, so a script reads it without looking for it (#109).
     let refusal = refused.then(|| {
         content
             .iter()
             .rev()
-            .find(|part| part.get("type").str() == Some("text"))
-            .map_or_else(|| format!("{name} failed"), |part| part.get("text").cell())
+            .find(|part| part.string("type") == Some("text"))
+            .map_or_else(|| format!("{name} failed"), |part| part.cell_at("text"))
     });
     if given.json {
         let mut value = result.clone();
@@ -715,9 +701,9 @@ async fn call(
         // project, not the tool's answer, so it goes to stderr.
         let mut kept: Vec<String> = Vec::new();
         for part in &parts {
-            let row = match part.get("type").str() {
-                Some("text") => part.get("text").cell(),
-                Some("image") => part.get("file").cell(),
+            let row = match part.string("type") {
+                Some("text") => part.cell_at("text"),
+                Some("image") => part.cell_at("file"),
                 other => format!("[{}]", other.unwrap_or("")),
             };
             if let Ok(value) = J::parse(&row) {
@@ -787,8 +773,8 @@ pub fn picture_files(content: &[J], to: Option<&str>, home: &Path) -> Res<Vec<J>
     let mut at = 0;
     while let Some(part) = content.get(at) {
         at += 1;
-        let data = part.get("data").str();
-        let (Some("image"), Some(data)) = (part.get("type").str(), data) else {
+        let data = part.string("data");
+        let (Some("image"), Some(data)) = (part.string("type"), data) else {
             parts.push(part.clone());
             continue;
         };
@@ -796,8 +782,8 @@ pub fn picture_files(content: &[J], to: Option<&str>, home: &Path) -> Res<Vec<J>
             .ok_or_else(|| Fail::new("a picture the tool answered isn't base64"))?;
         let next = content
             .get(at)
-            .filter(|next| next.get("type").str() == Some("text"))
-            .map(|next| next.get("text").text())
+            .filter(|next| next.string("type") == Some("text"))
+            .map(|next| next.text_at("text"))
             .unwrap_or("");
         let kept = next
             .strip_prefix("(file: ")
@@ -808,7 +794,7 @@ pub fn picture_files(content: &[J], to: Option<&str>, home: &Path) -> Res<Vec<J>
             at += 1;
         }
         pictures += 1;
-        let mime = part.get("mimeType").str();
+        let mime = part.string("mimeType");
         let extension = match mime {
             Some("image/png") => "png",
             Some("image/webp") => "webp",

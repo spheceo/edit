@@ -115,10 +115,10 @@ pub fn whoami_line(email: &str, admin: bool, renewal: Option<&str>) -> String {
 
 /// The sign-in line of `edit status`: "checking" until a kept sign-in's first renewal has answered (#172).
 pub fn sign_in_status_line(now: &J) -> String {
-    if now.get("sign_in_restoring").is_true() {
+    if now.flag("sign_in_restoring") {
         return "Checking sign-in…".to_owned();
     }
-    if now.get("signed_in").is_true() {
+    if now.flag("signed_in") {
         return format!(
             "Signed in as {}",
             whoami_line(
@@ -129,8 +129,7 @@ pub fn sign_in_status_line(now: &J) -> String {
         );
     }
     let problem = now
-        .get("sign_in_problem")
-        .str()
+        .string("sign_in_problem")
         .filter(|problem| !problem.is_empty())
         .map(|problem| format!(" ({problem})"))
         .unwrap_or_default();
@@ -145,7 +144,7 @@ pub fn host_line(now: &J) -> String {
     } else {
         format!(" · {}", started_words(started))
     };
-    let stale = now.get("stale_unit").str().map(|stale| format!(" · {stale} isn't enabled, so it isn't host mode (edit host on replaces it, edit host off removes it)")).unwrap_or_default();
+    let stale = now.string("stale_unit").map(|stale| format!(" · {stale} isn't enabled, so it isn't host mode (edit host on replaces it, edit host off removes it)")).unwrap_or_default();
     format!(
         "Host mode {}{how}{}{stale}",
         if now.get("host").is_true() {
@@ -163,17 +162,17 @@ pub fn host_line(now: &J) -> String {
 
 /// `edit status`'s machine-contention line: load, Edit's heavy-work budget, and the jobs competing for it (#123).
 pub fn heavy_line(heavy: &J) -> Option<String> {
-    let entries = heavy.get("entries").arr();
-    let waits = heavy.get("memoryWaits").arr();
-    let load = heavy.get("load").num().unwrap_or(0.0);
-    let cores = heavy.get("cores").num().unwrap_or(0.0);
+    let entries = heavy.items("entries");
+    let waits = heavy.items("memoryWaits");
+    let load = heavy.number("load").unwrap_or(0.0);
+    let cores = heavy.number("cores").unwrap_or(0.0);
     if entries.is_empty() && waits.is_empty() && load < cores * 0.7 {
         return None;
     }
     let work = entries
         .iter()
         .take(4)
-        .map(|one| one.get("label").cell())
+        .map(|one| one.cell_at("label"))
         .collect::<Vec<_>>()
         .join(", ");
     let more = if entries.len() > 4 {
@@ -218,25 +217,23 @@ pub fn memory_line(rss: f64, memory: &J) -> String {
         J::Str(text) => format!("Memory: {} · {text}", size(rss)),
         J::Obj(_) => {
             let minute = memory.get("now");
-            let (Some(available), Some(total_bytes)) = (
-                minute.get("availableBytes").num(),
-                minute.get("totalBytes").num(),
-            ) else {
+            let (Some(available), Some(total_bytes)) =
+                (minute.number("availableBytes"), minute.number("totalBytes"))
+            else {
                 return format!("Memory: {}", size(rss));
             };
             let children: Vec<&J> = minute
-                .get("parts")
-                .arr()
+                .items("parts")
                 .iter()
-                .filter(|one| one.get("bytes").num().unwrap_or(0.0) >= 10_000_000.0)
+                .filter(|one| one.number("bytes").unwrap_or(0.0) >= 10_000_000.0)
                 .collect();
-            let held = match minute.get("total").num() {
+            let held = match minute.number("total") {
                 Some(total) if total > rss && !children.is_empty() => {
                     let parts = children
                         .iter()
                         .take(3)
                         .map(|one| {
-                            let count = one.get("count").num().unwrap_or(1.0);
+                            let count = one.number("count").unwrap_or(1.0);
                             format!(
                                 "{}{} {}",
                                 one.get("kind").cell(),
@@ -255,8 +252,7 @@ pub fn memory_line(rss: f64, memory: &J) -> String {
                 _ => size(rss),
             };
             let level = minute
-                .get("level")
-                .str()
+                .string("level")
                 .map(|level| format!(" · {level}"))
                 .unwrap_or_default();
             format!(
@@ -274,11 +270,11 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut said = |line: String| lines.push(format!("{pad}{line}"));
     let import = state.get("import");
-    if !import.is_null() && import.get("state").str() != Some("done") {
+    if !import.is_null() && import.string("state") != Some("done") {
         said(format!("Import: {}", import.get("line").text()));
     }
     let agent = state.get("agent");
-    let queued = agent.get("queued").num().unwrap_or(0.0);
+    let queued = agent.number("queued").unwrap_or(0.0);
     let queued_words = |queued: f64| {
         format!(
             "{} message{} queued",
@@ -286,8 +282,8 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
             if queued == 1.0 { "" } else { "s" }
         )
     };
-    if agent.get("running").is_true() {
-        let working = match agent.get("line").str() {
+    if agent.flag("running") {
+        let working = match agent.string("line") {
             Some(line) => line.to_owned(),
             None => format!(
                 "working{}",
@@ -313,7 +309,7 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
         said(format!("Agent: {}", queued_words(queued)));
     }
     let lock = state.get("lock");
-    if lock.get("cloud").is_true() && !lock.get("holder").is_null() {
+    if lock.flag("cloud") && !lock.get("holder").is_null() {
         said(format!(
             "Lock: {}",
             if lock.get("here").is_true() {
@@ -323,23 +319,23 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
             }
         ));
     }
-    if let Some(renders) = state.get("renders").str() {
+    if let Some(renders) = state.string("renders") {
         said(format!("Renders: {renders}"));
     }
-    for line in state.get("library").arr() {
+    for line in state.items("library") {
         said(format!("Library: {}", line.text()));
     }
     let export = state.get("export");
     if !export.is_null() {
         said(format!("Export: {}", export.get("line").text()));
     }
-    if let Some(share) = state.get("share").str() {
+    if let Some(share) = state.string("share") {
         said(format!("Share: {share}"));
     }
-    for why in state.get("waiting").arr() {
+    for why in state.items("waiting") {
         said(format!("Waiting: {}", why.text()));
     }
-    for question in state.get("questions").arr() {
+    for question in state.items("questions") {
         said(format!(
             "Question {}: {}\n{pad}  edit answer {} {} <{}>",
             question.get("id").text(),
@@ -357,7 +353,7 @@ async fn in_flight(client: &Client) -> Res<(J, Vec<String>)> {
     let answer = client.get("/api/host/inflight").await?;
     let mut projects = Vec::new();
     let mut lines = Vec::new();
-    for state in answer.get("projects").arr() {
+    for state in answer.items("projects") {
         lines.push(format!(
             "{} ({})",
             state.get("name").text(),
@@ -405,8 +401,7 @@ fn runs(list: &[f64]) -> String {
 /// Which voice spoke each cut-in's take, against the channel's voice now (cli_narration.ts, #45).
 pub fn narration_lines(narration: &J) -> Vec<String> {
     let voiced: Vec<&J> = narration
-        .get("cut_ins")
-        .arr()
+        .items("cut_ins")
         .iter()
         .filter(|row| !row.get("media").is_null())
         .collect();
@@ -417,22 +412,21 @@ pub fn narration_lines(narration: &J) -> Vec<String> {
     let whose = |row: &J| {
         let spoken = row.get("spoken_by");
         if spoken.is_null() {
-            row.get("voice").text().to_owned()
+            row.text_at("voice").to_owned()
         } else {
             spoken
-                .get("voice_name")
-                .str()
-                .unwrap_or(spoken.get("voice_id").text())
+                .string("voice_name")
+                .unwrap_or(spoken.text_at("voice_id"))
                 .to_owned()
         }
     };
     let mut groups: Vec<(String, Vec<f64>, bool)> = Vec::new();
     for row in &voiced {
         let name = whose(row);
-        let number = row.get("cut_in").num().unwrap_or(0.0);
+        let number = row.number("cut_in").unwrap_or(0.0);
         match groups.iter_mut().find(|(one, _, _)| *one == name) {
             Some(group) => group.1.push(number),
-            None => groups.push((name, vec![number], row.get("mismatch").is_true())),
+            None => groups.push((name, vec![number], row.flag("mismatch"))),
         }
     }
     let said = |name: &str, mismatch: bool| {
@@ -441,7 +435,7 @@ pub fn narration_lines(narration: &J) -> Vec<String> {
                 "{name} (not the channel's voice, {}: revoice_cut_in speaks them again)",
                 channel.get("name").text()
             )
-        } else if !channel.is_null() && name == channel.get("name").text() {
+        } else if !channel.is_null() && name == channel.text_at("name") {
             format!("{name} (the channel's)")
         } else {
             name.to_owned()
@@ -507,7 +501,7 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
         Found::Answering { health, .. } => health.busy,
     };
     let now = client.get("/api/host/status").await?;
-    let running = now.get("running").arr();
+    let running = now.items("running");
     let heavy = now.get("heavy");
     let mut lines = vec![
         format!(
@@ -520,11 +514,11 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
         sign_in_status_line(&now),
         host_line(&now),
     ];
-    if let Some(gpu) = now.get("gpu").str() {
+    if let Some(gpu) = now.string("gpu") {
         lines.push(gpu.to_owned());
     }
-    let load = heavy.get("load").num().unwrap_or(0.0);
-    let cores = heavy.get("cores").num().unwrap_or(0.0);
+    let load = heavy.number("load").unwrap_or(0.0);
+    let cores = heavy.number("cores").unwrap_or(0.0);
     lines.push(if !running.is_empty() {
         format!(
             "Running: {}",
@@ -532,7 +526,7 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
         )
     } else if !busy.is_empty() {
         format!("Busy: {}", busy.join("; "))
-    } else if !heavy.is_null() && heavy.get("entries").arr().is_empty() && load >= cores * 0.7 {
+    } else if !heavy.is_null() && heavy.items("entries").is_empty() && load >= cores * 0.7 {
         format!(
             "Nothing of Edit's is running; the machine is loaded by other processes (load {}/{})",
             to_fixed(load, 1),
@@ -544,7 +538,7 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
     if !heavy.is_null() {
         lines.extend(heavy_line(heavy));
     }
-    let jobs = now.get("jobs").num().unwrap_or(0.0);
+    let jobs = now.number("jobs").unwrap_or(0.0);
     if jobs > 0.0 {
         lines.push(format!(
             "{} job{} to do (edit jobs)",
@@ -552,11 +546,11 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
             if jobs == 1.0 { "" } else { "s" }
         ));
     }
-    for one in now.get("replaced").arr() {
+    for one in now.items("replaced") {
         lines.push(format!("Media replaced: {}", one.cell()));
     }
     lines.push(memory_line(
-        now.get("rss").num().unwrap_or(0.0),
+        now.number("rss").unwrap_or(0.0),
         now.get("memory"),
     ));
     if !now.get("cache").is_null() {
@@ -686,7 +680,7 @@ async fn host_mode(client: &Client, given: &Flags, what: Option<&str>) -> Res<()
             // The service's server really stops (its window closes with it); a window's own server is left as it is.
             if client.health(Duration::from_secs(5)).await.is_some() {
                 let now = client.get("/api/host/status").await?;
-                if now.get("service").is_true() {
+                if now.flag("service") {
                     client.api("POST", "/api/host/stop", None).await?;
                     client.wait_for(true, Duration::from_secs(20)).await;
                 }
@@ -724,7 +718,7 @@ async fn show_in(client: &Client, given: &Flags, place: &str) -> Res<()> {
     let now = client
         .api("PUT", "/api/show-in", Some(&obj! { "show_in" => place }))
         .await?;
-    let words = match (now.get("show_in").text(), cfg!(target_os = "macos")) {
+    let words = match (now.text_at("show_in"), cfg!(target_os = "macos")) {
         ("both", true) => "Edit shows in the Dock and the menu bar",
         ("menu-bar", true) => "Edit shows in the menu bar, not the Dock",
         (_, true) => "Edit shows in the Dock",
@@ -737,7 +731,7 @@ async fn show_in(client: &Client, given: &Flags, place: &str) -> Res<()> {
 
 /// A headless computer can be set up in one command. Only install a login service after approval.
 fn signed_in(client: &Client, given: &Flags, mut account: J, already: bool) -> Res<()> {
-    let email = account.get("person").get("email").str().unwrap_or("?");
+    let email = account.get("person").string("email").unwrap_or("?");
     let mut words = format!(
         "{} as {email}",
         if already {
@@ -765,7 +759,7 @@ fn signed_in(client: &Client, given: &Flags, mut account: J, already: bool) -> R
 /// Signs in through the running Edit: its browser sign-in on this machine's screen, else a code for any browser.
 async fn login(client: &Client, given: &Flags) -> Res<()> {
     let before = client.get("/api/account").await?;
-    if before.get("signed_in").is_true() {
+    if before.flag("signed_in") {
         return signed_in(client, given, before, true);
     }
     let env = |name: &str| std::env::var_os(name).is_some();
@@ -787,8 +781,7 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
         .unwrap_or_default();
     if !device.is_null() {
         let complete = device
-            .get("verification_uri_complete")
-            .str()
+            .string("verification_uri_complete")
             .map(|uri| format!(" (or open {uri})"))
             .unwrap_or_default();
         lines.push(format!(
@@ -800,8 +793,7 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
     if lines.is_empty() {
         let why = match &asked {
             Ok(asked) => asked
-                .get("problem")
-                .str()
+                .string("problem")
                 .unwrap_or("couldn't start signing in")
                 .to_owned(),
             Err(error) => error.message.clone(),
@@ -813,15 +805,11 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
     while Instant::now() < until {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let now = client.get("/api/account").await?;
-        if now.get("signed_in").is_true() {
+        if now.flag("signed_in") {
             return signed_in(client, given, now, false);
         }
-        if !now.get("signing_in").is_true() {
-            if let Some(problem) = now
-                .get("problem")
-                .str()
-                .filter(|problem| !problem.is_empty())
-            {
+        if !now.flag("signing_in") {
+            if let Some(problem) = now.string("problem").filter(|problem| !problem.is_empty()) {
                 return Err(Fail::new(problem));
             }
         }
@@ -833,11 +821,11 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
 
 async fn whoami(client: &Client, given: &Flags) -> Res<()> {
     let account = client.get("/api/account").await?;
-    if account.get("restoring").is_true() {
+    if account.flag("restoring") {
         say(given.json, &account, "Checking sign-in…");
         return Ok(());
     }
-    if !account.get("signed_in").is_true() {
+    if !account.flag("signed_in") {
         say(given.json, &account, "Not signed in (edit login)");
         return Err(Fail::silent(1));
     }
@@ -845,9 +833,9 @@ async fn whoami(client: &Client, given: &Flags) -> Res<()> {
         given.json,
         &account,
         &whoami_line(
-            account.get("person").get("email").str().unwrap_or("?"),
-            account.get("admin").is_true(),
-            account.get("renewal").get("words").str(),
+            account.get("person").string("email").unwrap_or("?"),
+            account.flag("admin"),
+            account.get("renewal").string("words"),
         ),
     );
     Ok(())
@@ -858,15 +846,14 @@ pub async fn channel_list(client: &Client) -> Vec<J> {
     client
         .get("/api/channels")
         .await
-        .map(|answer| answer.get("channels").arr().to_vec())
+        .map(|answer| answer.items("channels").to_vec())
         .unwrap_or_default()
 }
 
 /// A project as `--json` gives it: its channel's title beside the id (#64).
 fn named(one: &J, names: &[(String, String)]) -> J {
     let title = one
-        .get("channel")
-        .str()
+        .string("channel")
         .and_then(|key| names.iter().find(|(name, _)| name == key))
         .map(|(_, title)| title.clone());
     one.clone().spread(&obj! { "channel_name" => title })
@@ -876,21 +863,16 @@ fn named(one: &J, names: &[(String, String)]) -> J {
 pub fn projects_on_channel(projects: &[J], wanted: &str, channels: &[J]) -> Res<Vec<J>> {
     let by_id = projects
         .iter()
-        .any(|one| one.get("channel").str() == Some(wanted))
-        && !channels
-            .iter()
-            .any(|one| one.get("key").str() == Some(wanted));
+        .any(|one| one.string("channel") == Some(wanted))
+        && !channels.iter().any(|one| one.string("key") == Some(wanted));
     let key = if by_id {
         wanted.to_owned()
     } else {
-        channel_named(wanted, channels)?
-            .get("key")
-            .text()
-            .to_owned()
+        channel_named(wanted, channels)?.text_at("key").to_owned()
     };
     Ok(projects
         .iter()
-        .filter(|one| one.get("channel").str() == Some(key.as_str()))
+        .filter(|one| one.string("channel") == Some(key.as_str()))
         .cloned()
         .collect())
 }
@@ -905,13 +887,13 @@ pub fn projects_table(projects: &[J], channels: &[(String, String)], room: usize
     let rows: Vec<J> = projects
         .iter()
         .map(|one| {
-            let mut machines: Vec<&J> = one.get("machines").arr().iter().collect();
+            let mut machines: Vec<&J> = one.items("machines").iter().collect();
             // Those holding all of it first: a cell cut in the middle keeps its end, and a partial one's `*` with it.
-            machines.sort_by_key(|where_| !where_.get("complete").is_true());
+            machines.sort_by_key(|where_| !where_.flag("complete"));
             let machines: Vec<String> = machines
                 .iter()
                 .map(|where_| {
-                    let complete = where_.get("complete").is_true();
+                    let complete = where_.flag("complete");
                     partly |= !complete;
                     format!(
                         "{}{}",
@@ -920,7 +902,7 @@ pub fn projects_table(projects: &[J], channels: &[(String, String)], room: usize
                     )
                 })
                 .collect();
-            let channel = match one.get("channel").str() {
+            let channel = match one.string("channel") {
                 None => String::new(),
                 Some(key) => channels
                     .iter()
@@ -929,7 +911,7 @@ pub fn projects_table(projects: &[J], channels: &[(String, String)], room: usize
             };
             let footage = if !machines.is_empty() {
                 machines.join(", ")
-            } else if one.get("here").is_true() {
+            } else if one.flag("here") {
                 format!(
                     "{}{}",
                     this_machine(),
@@ -986,12 +968,12 @@ async fn projects(client: &Client, given: &Flags) -> Res<()> {
         .iter()
         .map(|one| {
             (
-                one.get("key").text().to_owned(),
-                one.get("title").text().to_owned(),
+                one.text_at("key").to_owned(),
+                one.text_at("title").to_owned(),
             )
         })
         .collect();
-    let all = answer.get("projects").arr();
+    let all = answer.items("projects");
     let picked = match given.get("channel") {
         None => all.to_vec(),
         Some(wanted) => projects_on_channel(all, &wanted, &channels)?,
@@ -1030,12 +1012,11 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
         .await
         .unwrap_or(J::Null);
     let channels = client.channel_names().await;
-    let one = listed.get("projects").arr().iter().find(|row| row.get("id").str() == Some(found.id.as_str())).cloned().unwrap_or_else(|| obj! { "id" => found.id.as_str(), "short" => found.short.as_str(), "name" => found.name.as_str() });
+    let one = listed.items("projects").iter().find(|row| row.string("id") == Some(found.id.as_str())).cloned().unwrap_or_else(|| obj! { "id" => found.id.as_str(), "short" => found.short.as_str(), "name" => found.name.as_str() });
     let own: Vec<J> = jobs
-        .get("jobs")
-        .arr()
+        .items("jobs")
         .iter()
-        .filter(|job| job.get("project").str() == Some(found.id.as_str()))
+        .filter(|job| job.string("project") == Some(found.id.as_str()))
         .cloned()
         .collect();
     let review_url = review.get("review").get("url").clone();
@@ -1048,7 +1029,7 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
         "narration" => narration.clone(),
     });
     let locked = one.get("locked_by");
-    let place = if one.get("cloud").is_true() {
+    let place = if one.flag("cloud") {
         format!(
             "cloud{}",
             if locked.is_null() {
@@ -1067,8 +1048,7 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
         format!(" on {}", machine_words(one.get("edited_on")))
     };
     let footage = one
-        .get("machines")
-        .arr()
+        .items("machines")
         .iter()
         .map(|where_| {
             format!(
@@ -1086,9 +1066,9 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
         .join(", ");
     let footage = if !footage.is_empty() {
         footage
-    } else if one.get("here").is_true() {
+    } else if one.flag("here") {
         this_machine()
-    } else if one.get("cloud").is_true() {
+    } else if one.flag("cloud") {
         "in the cloud, on no computer whole".to_owned()
     } else {
         "not on any machine yet".to_owned()
@@ -1120,16 +1100,16 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
             .iter()
             .take(5)
             .map(|made| {
-                let place = made.get("place").str();
+                let place = made.string("place");
                 let file = if place == Some("cloud-only") {
                     format!("{} (cloud only)", made.get("name").text())
-                } else if made.get("missing").is_true() || place == Some("gone") {
+                } else if made.flag("missing") || place == Some("gone") {
                     format!("{} (gone)", made.get("name").text())
                 } else {
-                    made.get("path").cell()
+                    made.cell_at("path")
                 };
-                let upload = made.get("upload").str();
-                let review = match made.get("version").num() {
+                let upload = made.string("upload");
+                let review = match made.number("version") {
                     Some(version) => format!("v{}", J::number_text(version)),
                     None => match upload {
                         Some(state @ ("uploading" | "failed")) => state.to_owned(),
@@ -1176,13 +1156,13 @@ pub async fn open_page(client: &Client, page: &str) -> Res<()> {
     let shown = client
         .post("/api/host/open", &obj! { "path" => page })
         .await?;
-    if shown.get("shown").is_true() {
+    if shown.flag("shown") {
         return Ok(());
     }
     let url = format!("http://127.0.0.1:{}{page}", client.port);
     let command: Option<Vec<String>> = if cfg!(target_os = "macos") {
         let now = client.get("/api/host/status").await?;
-        Some(match now.get("bundle").str() {
+        Some(match now.string("bundle") {
             Some(bundle) => vec![
                 "/usr/bin/open".to_owned(),
                 "-a".to_owned(),
@@ -1295,7 +1275,7 @@ pub fn shown_jobs(jobs: &[J], all: bool, now: f64) -> (Vec<J>, usize) {
         jobs.iter()
             .filter(|job| {
                 matches!(job.get("state").text(), "queued" | "running" | "waiting")
-                    || now - job.get("updated_ms").num().unwrap_or(0.0) < JOBS_ENDED_SHOWN_MS
+                    || now - job.number("updated_ms").unwrap_or(0.0) < JOBS_ENDED_SHOWN_MS
             })
             .cloned()
             .collect()
@@ -1322,7 +1302,7 @@ pub fn jobs_table(jobs: &[J], room: usize, hidden: usize) -> String {
     let rows: Vec<J> = jobs
         .iter()
         .map(|job| {
-            let progress = job.get("progress").num().map(|share| format!(" {}%", js_round(share * 100.0))).unwrap_or_default();
+            let progress = job.number("progress").map(|share| format!(" {}%", js_round(share * 100.0))).unwrap_or_default();
             let why = [job.get("error"), job.get("why"), job.get("given_up")].into_iter().find_map(J::str).unwrap_or("");
             obj! {
                 "key" => job_key_shown(job.get("key").text()),
@@ -1354,21 +1334,21 @@ pub fn jobs_table(jobs: &[J], room: usize, hidden: usize) -> String {
 
 async fn jobs(client: &Client, given: &Flags, what: Option<&str>, key: Option<&str>) -> Res<()> {
     let answer = client.get("/api/host/jobs").await?;
-    let jobs = answer.get("jobs").arr();
+    let jobs = answer.items("jobs");
     if what == Some("cancel") {
         let Some(key) = key else {
             return Err(Fail::new("usage: edit jobs cancel <key>"));
         };
         let exact = jobs
             .iter()
-            .filter(|job| job.get("key").str() == Some(key))
+            .filter(|job| job.string("key") == Some(key))
             .count()
             == 1;
         let mut matches: Vec<String> = if exact {
             vec![key.to_owned()]
         } else {
             jobs.iter()
-                .map(|job| job.get("key").text().to_owned())
+                .map(|job| job.text_at("key").to_owned())
                 .filter(|one| one.starts_with(key))
                 .collect()
         };
@@ -1388,7 +1368,7 @@ async fn jobs(client: &Client, given: &Flags, what: Option<&str>, key: Option<&s
         let done = client
             .post("/api/host/jobs/cancel", &obj! { "key" => chosen })
             .await?;
-        let words = if done.get("ended").is_true() {
+        let words = if done.flag("ended") {
             format!("Already ended {}", done.get("cancelled").cell())
         } else {
             format!(

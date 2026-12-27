@@ -59,8 +59,8 @@ pub async fn agents(client: &Client, args: &[String]) -> Res<()> {
 
 /// `edit agents`' words for what the server says runs and waits here.
 pub fn agents_text(here: &J, room: usize) -> String {
-    let running = here.get("running").arr();
-    let waiting = here.get("waiting").arr();
+    let running = here.items("running");
+    let waiting = here.items("waiting");
     let mut lines = vec![format!(
         "Agent turns here: {} running, at most {} at once on this machine",
         running.len(),
@@ -70,7 +70,7 @@ pub fn agents_text(here: &J, room: usize) -> String {
         let rows: Vec<J> = running
             .iter()
             .map(|one| {
-                let working = match one.get("line").str() {
+                let working = match one.string("line") {
                     Some(line) => line.to_owned(),
                     None => ago_of(one.get("since")),
                 };
@@ -135,15 +135,14 @@ pub async fn models(client: &Client, args: &[String]) -> Res<()> {
 /// `edit models`' words.
 pub fn models_text(models: &J, room: usize) -> String {
     let default = models.get("default");
-    let model = default.get("model").str();
+    let model = default.string("model");
     let rows: Vec<J> = models
-        .get("rows")
-        .arr()
+        .items("rows")
         .iter()
         .map(|row| {
-            let resolved = row.get("resolved").str();
-            let is_default = model.is_some() && (resolved == model || row.get("alias").str() == model);
-            let efforts: Vec<String> = row.get("efforts").arr().iter().map(J::cell).collect();
+            let resolved = row.string("resolved");
+            let is_default = model.is_some() && (resolved == model || row.string("alias") == model);
+            let efforts: Vec<String> = row.items("efforts").iter().map(J::cell).collect();
             obj! {
                 "model" => format!("{}{}", row.get("alias").text(), if is_default { " (default)" } else { "" }),
                 "id" => match resolved { Some(id) if Some(id) != row.get("alias").str() => id.to_owned(), _ => String::new() },
@@ -159,11 +158,11 @@ pub fn models_text(models: &J, room: usize) -> String {
         format!("Default for an edit's turn: {} ({}), effort {}; a project's own pick in the app's menu holds for it", default.get("name").text(), default.get("model").text(), default.get("effort").text()),
         format!("Listed by Claude Code {} ago (edit models --refresh asks again); edit do --model <model> --effort <level> picks one for a turn", if fetched.is_empty() { "just now" } else { fetched.as_str() }),
     ];
-    let used = models.get("used").arr();
+    let used = models.items("used");
     if !used.is_empty() {
         // A project's id or its sub-agent's ("<id>~review"): the project's short id, the sub-agent's name beside it.
         let label = |one: &J| {
-            let (chat, project) = (one.get("chat").text(), one.get("project").text());
+            let (chat, project) = (one.text_at("chat"), one.text_at("project"));
             if chat == project {
                 short_id(project)
             } else {
@@ -359,7 +358,7 @@ async fn queue(client: &Client, given: &Flags) -> Res<()> {
     let found = client.resolve_project(query).await?;
     let at = format!("/api/projects/{}/agent", encode(&found.id));
     let before = client.get(&at).await?;
-    let queued = before.get("queue").arr();
+    let queued = before.items("queue");
     let Some(drop) = given.get("drop") else {
         let value = obj! { "project" => found.id.as_str(), "running" => before.get("running").is_true(), "queue" => J::Arr(queued.to_vec()) };
         out(&if given.json {
@@ -395,12 +394,12 @@ async fn queue(client: &Client, given: &Flags) -> Res<()> {
                 &obj! {},
             )
             .await?;
-        if done.get("cancelled").is_true() {
+        if done.flag("cancelled") {
             dropped += 1;
         }
     }
     let after = client.get(&at).await?;
-    let left = after.get("queue").arr();
+    let left = after.items("queue");
     let value = obj! { "project" => found.id.as_str(), "dropped" => dropped, "queue" => J::Arr(left.to_vec()) };
     out(&if given.json {
         value.pretty()

@@ -128,8 +128,8 @@ pub fn time_label(at: At, fps: f64) -> String {
 pub fn live_notices(parts: &[J]) -> Vec<String> {
     parts
         .iter()
-        .filter(|part| part.get("type").str() == Some("text"))
-        .filter_map(|part| part.get("text").str())
+        .filter(|part| part.string("type") == Some("text"))
+        .filter_map(|part| part.string("text"))
         .flat_map(|text| text.split('\n').map(str::trim))
         .filter(|line| line.starts_with("LIVE:"))
         .map(str::to_owned)
@@ -150,25 +150,21 @@ pub struct GraphicState {
 pub fn sweep_plan(project: &J, effects: &[J], every_minutes: f64) -> (Vec<f64>, Vec<GraphicState>) {
     let settings_fps = project
         .get("settings")
-        .get("fps")
-        .num()
+        .number("fps")
         .filter(|fps| *fps != 0.0)
         .unwrap_or(30.0);
     let fps = settings_fps.max(1.0);
-    let clips = project.get("clips").arr();
+    let clips = project.items("clips");
     let end = clips
         .iter()
-        .map(|clip| {
-            clip.get("start").num().unwrap_or(0.0) + clip.get("duration").num().unwrap_or(0.0)
-        })
+        .map(|clip| clip.number("start").unwrap_or(0.0) + clip.number("duration").unwrap_or(0.0))
         .fold(0.0, f64::max);
     let duration = end / fps;
     let hidden: Vec<&str> = project
-        .get("tracks")
-        .arr()
+        .items("tracks")
         .iter()
-        .filter(|track| track.get("hidden").is_true())
-        .filter_map(|track| track.get("id").str())
+        .filter(|track| track.flag("hidden"))
+        .filter_map(|track| track.string("id"))
         .collect();
     let mut times = Vec::new();
     let step = every_minutes.max(0.1) * 60.0;
@@ -178,22 +174,21 @@ pub fn sweep_plan(project: &J, effects: &[J], every_minutes: f64) -> (Vec<f64>, 
         time += step;
     }
     let mut states = Vec::new();
-    for media in project.get("media").arr().iter().filter(|media| {
-        media
-            .get("effect")
-            .str()
-            .is_some_and(|name| !name.is_empty())
-    }) {
-        let name = media.get("effect").text().to_owned();
-        let id = media.get("id").str();
+    for media in project
+        .items("media")
+        .iter()
+        .filter(|media| media.string("effect").is_some_and(|name| !name.is_empty()))
+    {
+        let name = media.text_at("effect").to_owned();
+        let id = media.string("id");
         let mine: Vec<&J> = clips
             .iter()
-            .filter(|clip| clip.get("type").str() == Some("video") && clip.get("media").str() == id)
+            .filter(|clip| clip.string("type") == Some("video") && clip.string("media") == id)
             .collect();
         for clip in &mine {
             times.push(
-                (clip.get("start").num().unwrap_or(0.0)
-                    + clip.get("duration").num().unwrap_or(0.0) / 2.0)
+                (clip.number("start").unwrap_or(0.0)
+                    + clip.number("duration").unwrap_or(0.0) / 2.0)
                     / fps,
             );
         }
@@ -202,11 +197,11 @@ pub fn sweep_plan(project: &J, effects: &[J], every_minutes: f64) -> (Vec<f64>, 
         }
         let effect = effects
             .iter()
-            .find(|one| one.get("name").str() == Some(name.as_str()));
-        let key = media.get("effect_key").str();
+            .find(|one| one.string("name") == Some(name.as_str()));
+        let key = media.string("effect_key");
         let fresh = match (key, effect) {
             (Some(key), Some(effect)) => {
-                effect.get("key").str() == Some(key) || effect.get("old").str() == Some(key)
+                effect.string("key") == Some(key) || effect.string("old") == Some(key)
             }
             _ => false,
         };
@@ -223,8 +218,7 @@ pub fn sweep_plan(project: &J, effects: &[J], every_minutes: f64) -> (Vec<f64>, 
             });
         }
         if mine.iter().all(|clip| {
-            clip.get("track")
-                .str()
+            clip.string("track")
                 .is_some_and(|track| hidden.contains(&track))
         }) {
             let count = mine.len();
@@ -238,10 +232,10 @@ pub fn sweep_plan(project: &J, effects: &[J], every_minutes: f64) -> (Vec<f64>, 
                 ),
             });
         }
-        if media.get("duration").num().unwrap_or(0.0) <= 0.0
+        if media.number("duration").unwrap_or(0.0) <= 0.0
             || mine
                 .iter()
-                .all(|clip| clip.get("duration").num().unwrap_or(0.0) <= 0.0)
+                .all(|clip| clip.number("duration").unwrap_or(0.0) <= 0.0)
         {
             states.push(GraphicState {
                 name,
@@ -363,15 +357,13 @@ async fn stills(client: &Client, given: &Flags) -> Res<()> {
         .clone();
     let settings = live.get("settings");
     let fps = settings
-        .get("fps")
-        .num()
+        .number("fps")
         .filter(|fps| *fps != 0.0)
         .unwrap_or(30.0);
     let longest = settings
-        .get("width")
-        .num()
+        .number("width")
         .unwrap_or(0.0)
-        .max(settings.get("height").num().unwrap_or(0.0));
+        .max(settings.number("height").unwrap_or(0.0));
     let mut ats = times
         .iter()
         .map(|time| parse_time(time))
@@ -387,7 +379,7 @@ async fn stills(client: &Client, given: &Flags) -> Res<()> {
         let effects = client
             .get(&format!("/api/projects/{}/effects", encode(&found.id)))
             .await
-            .map(|answer| answer.get("effects").arr().to_vec())
+            .map(|answer| answer.items("effects").to_vec())
             .unwrap_or_default();
         let (swept, states) = sweep_plan(&live, &effects, every);
         graphics = states;
@@ -435,9 +427,9 @@ async fn stills(client: &Client, given: &Flags) -> Res<()> {
                 asked.set("language", J::from(language.as_str()));
             }
             let parts = call_tool(client, "render_frame", asked, Some(&found.id)).await?;
-            let picture = parts.iter().find(|part| {
-                part.get("type").str() == Some("image") && part.get("data").str().is_some()
-            });
+            let picture = parts
+                .iter()
+                .find(|part| part.string("type") == Some("image") && part.string("data").is_some());
             let Some(picture) = picture else {
                 let named = times
                     .get(index)
@@ -445,13 +437,13 @@ async fn stills(client: &Client, given: &Flags) -> Res<()> {
                     .unwrap_or_else(|| time_label(at, fps));
                 let said = parts
                     .first()
-                    .and_then(|part| part.get("text").str())
+                    .and_then(|part| part.string("text"))
                     .filter(|text| !text.is_empty())
                     .map(|text| format!(" ({text})"))
                     .unwrap_or_default();
                 return Err(Fail::new(format!("{named}: no picture came back{said}")));
             };
-            let extension = match picture.get("mimeType").text() {
+            let extension = match picture.text_at("mimeType") {
                 "image/jpeg" => "jpg",
                 "image/webp" => "webp",
                 _ => "png",
@@ -465,7 +457,7 @@ async fn stills(client: &Client, given: &Flags) -> Res<()> {
                     .unwrap_or_default(),
                 time_name(at)
             ));
-            let bytes = base64_decode(picture.get("data").text())
+            let bytes = base64_decode(picture.text_at("data"))
                 .ok_or_else(|| Fail::new("render_frame's picture isn't base64"))?;
             std::fs::write(&file, bytes)
                 .map_err(|error| Fail::new(format!("{}: {error}", file.display())))?;
@@ -488,8 +480,8 @@ async fn stills(client: &Client, given: &Flags) -> Res<()> {
     while let Some(still) = drawn.next().await {
         let still = still?;
         if !given.json {
-            out(still.get("path").text());
-            for notice in still.get("live").arr() {
+            out(still.text_at("path"));
+            for notice in still.items("live") {
                 err(&format!("  {}", notice.text()));
             }
         }
@@ -525,20 +517,17 @@ async fn edit_of(client: &Client, query: &str) -> Res<Edit> {
         .get(&format!("/api/projects/{}", encode(&project.id)))
         .await?;
     let settings = live.get("project").get("settings");
-    let fps = settings.get("fps").num().unwrap_or(30.0).max(1.0)
-        * if settings.get("ntsc").is_true() {
+    let fps = settings.number("fps").unwrap_or(30.0).max(1.0)
+        * if settings.flag("ntsc") {
             1000.0 / 1001.0
         } else {
             1.0
         };
     let length = live
         .get("project")
-        .get("clips")
-        .arr()
+        .items("clips")
         .iter()
-        .map(|clip| {
-            clip.get("start").num().unwrap_or(0.0) + clip.get("duration").num().unwrap_or(0.0)
-        })
+        .map(|clip| clip.number("start").unwrap_or(0.0) + clip.number("duration").unwrap_or(0.0))
         .fold(0.0, f64::max);
     Ok(Edit {
         project,
@@ -647,7 +636,7 @@ async fn frames(client: &Client, given: &Flags) -> Res<()> {
             .await;
         bar.end();
         let answer = answer?;
-        for (frame, file) in batch.iter().zip(answer.get("files").arr()) {
+        for (frame, file) in batch.iter().zip(answer.items("files")) {
             if !given.json {
                 out(file.text());
             }
@@ -662,7 +651,7 @@ async fn frames(client: &Client, given: &Flags) -> Res<()> {
 
 /// A wait's share done, when its status says one.
 pub fn share_of(status: &J) -> Option<f64> {
-    status.get("data").get("progress").num()
+    status.get("data").number("progress")
 }
 
 async fn clip(client: &Client, given: &Flags) -> Res<()> {
@@ -695,7 +684,7 @@ async fn clip(client: &Client, given: &Flags) -> Res<()> {
             &body,
         )
         .await?;
-    if asked.get("cancelled").is_true() {
+    if asked.flag("cancelled") {
         return Err(Fail::new(
             "another export of it took its place before it started",
         ));
@@ -706,7 +695,7 @@ async fn clip(client: &Client, given: &Flags) -> Res<()> {
         ("project".to_owned(), edit.project.id.clone()),
         ("since".to_owned(), J::number_text(since)),
     ];
-    let mut hear = |status: &J| bar.say(share_of(status), status.get("line").text());
+    let mut hear = |status: &J| bar.say(share_of(status), status.text_at("line"));
     let Waited { code, outcome } = wait_on(client, &query, None, Some(&mut hear)).await;
     bar.end();
     if code != 0 {
@@ -715,9 +704,8 @@ async fn clip(client: &Client, given: &Flags) -> Res<()> {
     }
     let file = outcome
         .get("data")
-        .get("path")
-        .str()
-        .or_else(|| asked.get("path").str())
+        .string("path")
+        .or_else(|| asked.string("path"))
         .unwrap_or("")
         .to_owned();
     if given.json {

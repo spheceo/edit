@@ -50,6 +50,26 @@ impl J {
         }
     }
 
+    // Read command fields with one rule for missing, null or mistyped data.
+    pub fn string(&self, key: &str) -> Option<&str> {
+        self.get(key).str()
+    }
+    pub fn text_at(&self, key: &str) -> &str {
+        self.get(key).text()
+    }
+    pub fn number(&self, key: &str) -> Option<f64> {
+        self.get(key).num()
+    }
+    pub fn flag(&self, key: &str) -> bool {
+        self.get(key).is_true()
+    }
+    pub fn items(&self, key: &str) -> &[J] {
+        self.get(key).arr()
+    }
+    pub fn cell_at(&self, key: &str) -> String {
+        self.get(key).cell()
+    }
+
     /// Whether the object has `key` at all (`"key" in value`).
     pub fn has(&self, key: &str) -> bool {
         matches!(self, J::Obj(pairs) if pairs.iter().any(|(name, _)| name == key))

@@ -69,9 +69,10 @@ fn clip_row(project: &J, clip: &J) -> J {
     let duration = num(clip.get("duration"));
     let timed = is_timed(clip);
     let media = if timed {
-        project.get("media").arr().iter().find(|one| {
-            one.get("id").str().is_some() && one.get("id").str() == clip.get("media").str()
-        })
+        project
+            .items("media")
+            .iter()
+            .find(|one| one.string("id").is_some() && one.string("id") == clip.string("media"))
     } else {
         None
     };
@@ -97,7 +98,7 @@ fn clip_row(project: &J, clip: &J) -> J {
         );
         row.set("speed", clip.get("speed").clone());
     }
-    if clip.get("type").str() == Some("video") {
+    if clip.string("type") == Some("video") {
         row.set("scale", clip.get("transform").get("scale").clone());
     }
     if let Some(effect) = media
@@ -118,7 +119,7 @@ pub fn clips_table(rows: &[J], room: usize) -> String {
         .iter()
         .map(|row| {
             let source = if row.has("source_in_s") { format!("{}–{}s", row.get("source_in_s").cell(), row.get("source_out_s").cell()) } else { String::new() };
-            let name = if row.has("name") { row.get("name").cell() } else { row.get("media_name").cell() };
+            let name = if row.has("name") { row.cell_at("name") } else { row.cell_at("media_name") };
             obj! {
                 "id" => row.get("id").clone(), "type" => row.get("type").clone(), "track" => row.get("track").clone(),
                 "timeline" => format!("{}–{}s ({}–{}f)", row.get("start_s").cell(), row.get("end_s").cell(), row.get("start_frame").cell(), row.get("end_frame").cell()),
@@ -145,13 +146,12 @@ pub fn clips_table(rows: &[J], room: usize) -> String {
 /// Each footage: where its file is, and which parts of its source the timeline plays.
 fn media_rows(project: &J) -> Vec<J> {
     let fps = num(project.get("settings").get("fps")).max(1.0);
-    let clips = project.get("clips").arr();
+    let clips = project.items("clips");
     project
-        .get("media")
-        .arr()
+        .items("media")
         .iter()
         .map(|media| {
-            let used: Vec<&J> = clips.iter().filter(|clip| is_timed(clip) && clip.get("media").str().is_some() && clip.get("media").str() == media.get("id").str()).collect();
+            let used: Vec<&J> = clips.iter().filter(|clip| is_timed(clip) && clip.string("media").is_some() && clip.string("media") == media.string("id")).collect();
             let ranges: Vec<J> = used
                 .iter()
                 .map(|clip| {
@@ -197,7 +197,7 @@ pub fn media_table(rows: &[J], room: usize) -> String {
     let shown: Vec<J> = rows
         .iter()
         .map(|row| {
-            let used = row.get("used_source_ranges_s").arr().iter().map(|range| format!("{}–{}", range.at(0).cell(), range.at(1).cell())).collect::<Vec<_>>().join(", ");
+            let used = row.items("used_source_ranges_s").iter().map(|range| format!("{}–{}", range.at(0).cell(), range.at(1).cell())).collect::<Vec<_>>().join(", ");
             obj! {
                 "id" => row.get("id").clone(), "name" => row.get("name").clone(), "kind" => row.get("kind").clone(),
                 "length" => format!("{}s", row.get("duration_s").cell()), "clips" => row.get("clips").clone(), "used" => used,
@@ -260,8 +260,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let project = project_of(client, query).await?;
     let fps = num(project.get("settings").get("fps")).max(1.0);
     let mut rows: Vec<J> = project
-        .get("clips")
-        .arr()
+        .items("clips")
         .iter()
         .map(|clip| clip_row(&project, clip))
         .collect();
@@ -299,15 +298,15 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         });
     }
     if let Some(kind) = given.get("type") {
-        rows.retain(|row| row.get("type").str() == Some(kind.as_str()));
+        rows.retain(|row| row.string("type") == Some(kind.as_str()));
     }
     if let Some(effect) = given.get("effect") {
-        rows.retain(|row| row.get("effect").str() == Some(effect.as_str()));
+        rows.retain(|row| row.string("effect") == Some(effect.as_str()));
     }
     rows.sort_by(|a, b| {
         num(a.get("start_frame"))
             .total_cmp(&num(b.get("start_frame")))
-            .then_with(|| a.get("track").cell().cmp(&b.get("track").cell()))
+            .then_with(|| a.cell_at("track").cmp(&b.cell_at("track")))
     });
     out(&if given.json {
         obj! { "project" => project.get("id").clone(), "fps" => fps, "clips" => J::Arr(rows) }
@@ -468,22 +467,18 @@ async fn look(client: &Client, project: &str, name: &str) -> Res<String> {
     let error = answer.get("error");
     if !error.is_null() {
         return Err(Fail::new(
-            error
-                .get("message")
-                .str()
-                .unwrap_or("the effect check failed"),
+            error.string("message").unwrap_or("the effect check failed"),
         ));
     }
     let result = answer.get("result");
     let words = result
-        .get("content")
-        .arr()
+        .items("content")
         .iter()
-        .filter(|part| part.get("type").str() == Some("text"))
-        .map(|part| part.get("text").cell())
+        .filter(|part| part.string("type") == Some("text"))
+        .map(|part| part.cell_at("text"))
         .collect::<Vec<_>>()
         .join("\n");
-    if result.get("isError").is_true() {
+    if result.flag("isError") {
         return Err(Fail::new(if words.is_empty() {
             "the effect check failed".to_owned()
         } else {

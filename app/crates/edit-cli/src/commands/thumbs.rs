@@ -78,11 +78,10 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
 }
 
 fn doing(summary: &J) -> String {
-    match summary.get("run").text() {
+    match summary.text_at("run") {
         "running" | "queued" => summary
-            .get("step")
-            .str()
-            .unwrap_or(summary.get("run").text())
+            .string("step")
+            .unwrap_or(summary.text_at("run"))
             .to_owned(),
         "failed" => format!("failed: {}", summary.get("step").str().unwrap_or("?")),
         _ => String::new(),
@@ -133,7 +132,7 @@ pub fn ideas_table(rows: &[J], names: &[(String, String)], room: usize) -> Strin
         .iter()
         .map(|row| {
             let summary = row.get("summary");
-            let status = row.get("place").get("list").str().map_or_else(|| summary.get("status").cell(), str::to_owned);
+            let status = row.get("place").string("list").map_or_else(|| summary.cell_at("status"), str::to_owned);
             obj! { "id" => row.get("id").clone(), "title" => summary.get("title").clone(), "channel" => channel_of(summary.get("channel"), names), "status" => status, "doing" => doing(summary), "changed" => ago_of(row.get("updatedAt")) }
         })
         .collect();
@@ -171,13 +170,13 @@ async fn list(client: &Client, given: &Flags, what: &str, usage: &str) -> Res<()
 pub fn pick<'a>(reference: &str, rows: &'a [J]) -> Vec<&'a J> {
     let want = reference.trim().to_lowercase();
     let long = want.chars().count();
-    let title = |row: &J| row.get("summary").get("title").text().to_lowercase();
+    let title = |row: &J| row.get("summary").text_at("title").to_lowercase();
     let in_tier = |tier: usize, row: &J| match tier {
-        0 => row.get("id").str() == Some(reference),
+        0 => row.string("id") == Some(reference),
         1 => {
             long >= 3
-                && (row.get("id").text().starts_with(&want)
-                    || (long >= 5 && row.get("id").text().contains(&want)))
+                && (row.text_at("id").starts_with(&want)
+                    || (long >= 5 && row.text_at("id").contains(&want)))
         }
         2 => title(row) == want,
         _ => long >= 3 && title(row).contains(&want),
@@ -232,11 +231,10 @@ async fn named_channel(client: &Client, named: &str) -> Res<String> {
     let list = client
         .get("/api/channels")
         .await?
-        .get("channels")
-        .arr()
+        .items("channels")
         .to_vec();
     match match_channel(named, &list).as_slice() {
-        [one] => Ok(one.get("key").cell()),
+        [one] => Ok(one.cell_at("key")),
         [] => Err(Fail::new(format!("no channel matches \"{named}\""))),
         many => Err(Fail::new(format!(
             "\"{named}\" could be {}",
@@ -297,7 +295,7 @@ async fn thumb(client: &Client, given: &Flags) -> Res<()> {
     }
     given.check(&["out", "o"], THUMB_USAGE)?;
     let row = resolve(client, reference, "thumbnails").await?;
-    let id = row.get("id").cell();
+    let id = row.cell_at("id");
     match words {
         [] => show_thumb(client, given, &id).await,
         [save] if save == "save" => {
@@ -306,7 +304,7 @@ async fn thumb(client: &Client, given: &Flags) -> Res<()> {
                 .await?
                 .get("thumb")
                 .clone();
-            if thumb.get("design").get("layers").arr().is_empty() {
+            if thumb.get("design").items("layers").is_empty() {
                 return Err(Fail::new(format!(
                     "{} has nothing on it yet",
                     thumb.get("title").text()
@@ -328,8 +326,8 @@ async fn thumb(client: &Client, given: &Flags) -> Res<()> {
                     None,
                 )
                 .await?;
-            let stopped = answer.get("stopped").is_true();
-            let title = row.get("summary").get("title").text();
+            let stopped = answer.flag("stopped");
+            let title = row.get("summary").text_at("title");
             out(&if given.json {
                 obj! { "id" => id.as_str(), "stopped" => stopped }.compact()
             } else if stopped {
@@ -361,11 +359,10 @@ async fn make_thumb(client: &Client, given: &Flags, words: &[String]) -> Res<()>
         let found = client.resolve_project(&of).await?;
         let projects = client.get("/api/host/projects").await?;
         channel = projects
-            .get("projects")
-            .arr()
+            .items("projects")
             .iter()
-            .find(|one| one.get("id").str() == Some(found.id.as_str()))
-            .and_then(|one| one.get("channel").str())
+            .find(|one| one.string("id") == Some(found.id.as_str()))
+            .and_then(|one| one.string("channel"))
             .map(str::to_owned);
         title = found.name;
     }
@@ -381,11 +378,7 @@ async fn make_thumb(client: &Client, given: &Flags, words: &[String]) -> Res<()>
     if let Some(channel) = channel {
         body.set("channel", J::from(channel));
     }
-    let id = client
-        .post("/api/thumbnails", &body)
-        .await?
-        .get("id")
-        .cell();
+    let id = client.post("/api/thumbnails", &body).await?.cell_at("id");
     if !given.json {
         err(&format!("edit: made {id} ({title})"));
     }
@@ -447,7 +440,7 @@ async fn overlay(client: &Client, given: &Flags) -> Res<()> {
     let answer = J::parse(&String::from_utf8_lossy(&answer))
         .map_err(|error| Fail::new(format!("the overlay's answer isn't JSON: {error}")))?;
     let asset = answer.get("asset");
-    let id = asset.get("id").cell();
+    let id = asset.cell_at("id");
     let (kept, _) = client
         .api_bytes(
             "GET",
@@ -471,16 +464,16 @@ async fn overlay(client: &Client, given: &Flags) -> Res<()> {
 
 /// Claude's words from this turn (its last since `asked`), else its run's.
 fn said_since(item: &J, asked: f64) -> String {
-    let chat = item.get("chat").arr();
+    let chat = item.items("chat");
     chat.iter()
         .rev()
         .find(|turn| {
-            turn.get("role").str() == Some("claude")
-                && turn.get("at").num().unwrap_or(0.0) >= asked - 5_000.0
+            turn.string("role") == Some("claude")
+                && turn.number("at").unwrap_or(0.0) >= asked - 5_000.0
         })
         .map_or_else(
-            || item.get("run").get("said").str().unwrap_or("").to_owned(),
-            |turn| turn.get("text").cell(),
+            || item.get("run").string("said").unwrap_or("").to_owned(),
+            |turn| turn.cell_at("text"),
         )
 }
 
@@ -521,7 +514,7 @@ async fn ask(client: &Client, given: &Flags, id: &str, text: &str, pictures: &[S
     .await?;
     let run = thumb.get("run");
     let said = said_since(&thumb, asked);
-    let state = run.get("state").text();
+    let state = run.text_at("state");
     if matches!(state, "failed" | "stopped") {
         if given.json {
             out(&obj! { "id" => id, "state" => state, "error" => run.get("error").clone(), "said" => said.as_str() }.pretty());
@@ -545,7 +538,7 @@ async fn ask(client: &Client, given: &Flags, id: &str, text: &str, pictures: &[S
     if !given.json && !said.is_empty() {
         err(&said);
     }
-    let file = if thumb.get("design").get("layers").arr().is_empty() {
+    let file = if thumb.get("design").items("layers").is_empty() {
         None
     } else {
         Some(save_to(client, given, &thumb).await?)
@@ -574,9 +567,9 @@ where
             Err(fail) => break Err(fail),
         };
         let run = now.get("run");
-        let started = run.get("startedAt").num().unwrap_or(0.0);
+        let started = run.number("startedAt").unwrap_or(0.0);
         let ours = !run.is_null() && started >= asked - 2_000.0;
-        let state = run.get("state").text();
+        let state = run.text_at("state");
         if ours && !matches!(state, "queued" | "running") {
             break Ok(now);
         }
@@ -590,7 +583,7 @@ where
             let step = if state == "queued" {
                 "waiting its turn".to_owned()
             } else {
-                run.get("step").str().unwrap_or("working").to_owned()
+                run.string("step").unwrap_or("working").to_owned()
             };
             format!(
                 "{step} · {} s",
@@ -608,7 +601,7 @@ where
 
 /// The thumbnail as it's drawn now, written into --out (or a fresh folder) as `<title>[ <version>].png`: its path.
 async fn save_to(client: &Client, given: &Flags, thumb: &J) -> Res<String> {
-    let id = thumb.get("id").cell();
+    let id = thumb.cell_at("id");
     let (bytes, kind) = client
         .api_bytes(
             "GET",
@@ -619,8 +612,7 @@ async fn save_to(client: &Client, given: &Flags, thumb: &J) -> Res<String> {
         .await?;
     let dir = out_dir(given, "thumb")?;
     let cleaned: String = thumb
-        .get("title")
-        .text()
+        .text_at("title")
         .chars()
         .map(|one| {
             if one.is_alphanumeric() || matches!(one, ' ' | '_' | '-') {
@@ -642,13 +634,12 @@ async fn save_to(client: &Client, given: &Flags, thumb: &J) -> Res<String> {
     } else {
         stem.trim_end().to_owned()
     };
-    let version = thumb.get("activeVersion").str().map(|active| {
+    let version = thumb.string("activeVersion").map(|active| {
         thumb
-            .get("versions")
-            .arr()
+            .items("versions")
             .iter()
-            .find(|one| one.get("id").str() == Some(active))
-            .and_then(|one| one.get("name").str())
+            .find(|one| one.string("id") == Some(active))
+            .and_then(|one| one.string("name"))
             .unwrap_or("")
             .to_owned()
     });
@@ -689,8 +680,7 @@ fn working(item: &J) -> Option<String> {
 /// `edit thumb <id>`'s words.
 pub fn thumb_text(thumb: &J, names: &[(String, String)]) -> String {
     let channel = thumb
-        .get("channel")
-        .str()
+        .string("channel")
         .map(|_| format!(" · {}", channel_of(thumb.get("channel"), names)))
         .unwrap_or_default();
     let mut lines = vec![format!(
@@ -699,16 +689,15 @@ pub fn thumb_text(thumb: &J, names: &[(String, String)]) -> String {
         thumb.get("id").text(),
         changed_ago(thumb)
     )];
-    let brief = thumb.get("brief").text();
+    let brief = thumb.text_at("brief");
     if !brief.is_empty() {
         lines.push(format!("Guide: {brief}"));
     }
     let versions: Vec<String> = thumb
-        .get("versions")
-        .arr()
+        .items("versions")
         .iter()
         .map(|one| {
-            let id = one.get("id").str();
+            let id = one.string("id");
             format!(
                 "{}{}{}",
                 one.get("name").text(),
@@ -726,8 +715,7 @@ pub fn thumb_text(thumb: &J, names: &[(String, String)]) -> String {
         })
         .collect();
     let open = thumb
-        .get("comments")
-        .arr()
+        .items("comments")
         .iter()
         .filter(|one| !one.has("settled"))
         .count();
@@ -748,11 +736,10 @@ pub fn thumb_text(thumb: &J, names: &[(String, String)]) -> String {
     ));
     lines.extend(working(thumb));
     if let Some(last) = thumb
-        .get("chat")
-        .arr()
+        .items("chat")
         .iter()
         .rev()
-        .find(|turn| turn.get("role").str() == Some("claude"))
+        .find(|turn| turn.string("role") == Some("claude"))
     {
         lines.push(format!("Claude said: {}", last.get("text").text()));
     }
@@ -782,16 +769,15 @@ async fn idea(client: &Client, given: &Flags) -> Res<()> {
     }
     given.check(&[], IDEA_USAGE)?;
     let row = resolve(client, reference, "ideas").await?;
-    let id = row.get("id").cell();
+    let id = row.cell_at("id");
     match words {
         [] => show_idea(client, given, &id).await,
         [stop] if stop == "stop" => {
             let stopped = client
                 .api("POST", &format!("/api/ideas/{}/stop", encode(&id)), None)
                 .await?
-                .get("stopped")
-                .is_true();
-            let title = row.get("summary").get("title").text();
+                .flag("stopped");
+            let title = row.get("summary").text_at("title");
             out(&if given.json {
                 obj! { "id" => id.as_str(), "stopped" => stopped }.compact()
             } else if stopped {
@@ -842,11 +828,10 @@ async fn make_ideas(client: &Client, given: &Flags, words: &[String]) -> Res<()>
     }
     let asked = now_ms();
     let made = client.post("/api/ideas", &body).await?;
-    let refused = made.get("refused").arr();
+    let refused = made.items("refused");
     for one in refused {
         let again = one
-            .get("id")
-            .str()
+            .string("id")
             .map(|id| format!(" (edit idea {id})"))
             .unwrap_or_default();
         err(&format!(
@@ -856,8 +841,8 @@ async fn make_ideas(client: &Client, given: &Flags, words: &[String]) -> Res<()>
         ));
     }
     let mut all_done = refused.is_empty();
-    for one in made.get("ideas").arr() {
-        all_done &= ended(client, given, one.get("id").text(), asked).await?;
+    for one in made.items("ideas") {
+        all_done &= ended(client, given, one.text_at("id"), asked).await?;
     }
     if all_done {
         Ok(())
@@ -876,10 +861,9 @@ async fn ended(client: &Client, given: &Flags, id: &str, asked: f64) -> Res<bool
     .await?;
     let run = idea.get("run");
     let said = said_since(&idea, asked);
-    let main = idea.get("main").str();
+    let main = idea.string("main");
     let titles: Vec<String> = idea
-        .get("titles")
-        .arr()
+        .items("titles")
         .iter()
         .map(|one| {
             format!(
@@ -893,7 +877,7 @@ async fn ended(client: &Client, given: &Flags, id: &str, asked: f64) -> Res<bool
             )
         })
         .collect();
-    let state = run.get("state").text();
+    let state = run.text_at("state");
     if given.json {
         out(&obj! { "id" => id, "state" => state, "error" => run.get("error").clone(), "said" => said.as_str(), "titles" => idea.get("titles").clone(), "main" => idea.get("main").clone() }.pretty());
     } else {
@@ -914,17 +898,16 @@ async fn ended(client: &Client, given: &Flags, id: &str, asked: f64) -> Res<bool
 
 /// `edit idea <id>`'s words.
 pub fn idea_text(idea: &J, id: &str, names: &[(String, String)]) -> String {
-    let main = idea.get("main").str();
-    let titles = idea.get("titles").arr();
+    let main = idea.string("main");
+    let titles = idea.items("titles");
     let title = titles
         .iter()
-        .find(|one| one.get("id").str().is_some() && one.get("id").str() == main)
-        .and_then(|one| one.get("text").str())
-        .or_else(|| idea.get("sources").at(0).get("title").str())
+        .find(|one| one.string("id").is_some() && one.string("id") == main)
+        .and_then(|one| one.string("text"))
+        .or_else(|| idea.get("sources").at(0).string("title"))
         .unwrap_or(id);
     let channel = idea
-        .get("channel")
-        .str()
+        .string("channel")
         .map(|_| format!(" · {}", channel_of(idea.get("channel"), names)))
         .unwrap_or_default();
     let mut lines = vec![format!(
@@ -964,7 +947,7 @@ pub fn idea_text(idea: &J, id: &str, names: &[(String, String)]) -> String {
         ));
     }
     lines.extend(working(idea));
-    if let Some(skipped) = idea.get("skipped").str() {
+    if let Some(skipped) = idea.string("skipped") {
         lines.push(format!("Not repackaged: {skipped}"));
     }
     lines.join("\n")

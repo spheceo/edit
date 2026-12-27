@@ -56,8 +56,7 @@ pub fn steady_words(text: &str) -> String {
 pub fn changed(event: &J, seen: &mut Vec<(String, String)>) -> bool {
     let progress = event
         .get("data")
-        .get("progress")
-        .num()
+        .number("progress")
         .map(|share| J::number_text(js_round(share * 1000.0) / 1000.0))
         .unwrap_or_default();
     let now = format!(
@@ -135,7 +134,7 @@ async fn run_given(client: &Client, args: &[String]) -> Res<()> {
         let mut on_line = |line: &J| -> bool {
             let hello = line.get("hello");
             if !hello.is_null() {
-                let said = hello.get("pid").num();
+                let said = hello.number("pid");
                 if let Some(was) = pid.filter(|was| said != Some(*was)) {
                     say(
                         "info",
@@ -154,14 +153,13 @@ async fn run_given(client: &Client, args: &[String]) -> Res<()> {
                 return false;
             }
             // A line once: the replay after a restart starts after the last one heard.
-            since = since.max(event.get("at").num().unwrap_or(0.0) + 1.0);
-            if event.get("kind").str() == Some("server") {
+            since = since.max(event.number("at").unwrap_or(0.0) + 1.0);
+            if event.string("kind") == Some("server") {
                 reason = Some(
                     event
                         .get("data")
-                        .get("why")
-                        .str()
-                        .unwrap_or(event.get("text").text())
+                        .string("why")
+                        .unwrap_or(event.text_at("text"))
                         .to_owned(),
                 );
             }

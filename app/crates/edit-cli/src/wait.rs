@@ -155,7 +155,7 @@ pub async fn ndjson(
         let text = response.text().await.unwrap_or_default();
         let words = J::parse(&text)
             .ok()
-            .and_then(|value| value.get("error").str().map(str::to_owned))
+            .and_then(|value| value.string("error").map(str::to_owned))
             .unwrap_or(text);
         return Err(Unread::Refused(if words.is_empty() {
             format!("{} from {url}", status.as_u16())
@@ -261,7 +261,7 @@ pub async fn wait_on(
                 let mut now = heard.borrow_mut();
                 let hello = line.get("hello");
                 if !hello.is_null() {
-                    let said_pid = hello.get("pid").num();
+                    let said_pid = hello.number("pid");
                     if now.pid.is_some() && said_pid != now.pid {
                         now.back = true;
                     }
@@ -291,7 +291,7 @@ pub async fn wait_on(
                     let words = if now.back {
                         format!("the work carried on: {}", status.get("line").text())
                     } else {
-                        status.get("line").text().to_owned()
+                        status.text_at("line").to_owned()
                     };
                     now.back = false;
                     if words != now.said {
@@ -302,13 +302,12 @@ pub async fn wait_on(
                 }
                 let event = line.get("event");
                 if !event.is_null() {
-                    if event.get("kind").str() == Some("server") {
+                    if event.string("kind") == Some("server") {
                         now.reason = Some(
                             event
                                 .get("data")
-                                .get("why")
-                                .str()
-                                .unwrap_or(event.get("text").text())
+                                .string("why")
+                                .unwrap_or(event.text_at("text"))
                                 .to_owned(),
                         );
                     }
@@ -334,7 +333,7 @@ pub async fn wait_on(
                 let mut now = heard.borrow_mut();
                 match now.ended.take() {
                     Some(ended) => {
-                        let state = ended.get("state").text().to_owned();
+                        let state = ended.text_at("state").to_owned();
                         // Lost to a restart: what was waited on didn't carry on.
                         if now.back && state == "none" {
                             return Waited {
@@ -455,12 +454,12 @@ pub fn then_env(query: &Query, name: Option<&str>, ended: &J) -> Vec<(String, St
 /// Tells the desktop how a wait ended (`--notify`).
 pub fn tell(what: &str, name: Option<&str>, ended: &J) {
     let of = name.map_or_else(|| what.to_owned(), |name| format!("{what} of {name}"));
-    let title = match ended.get("state").text() {
+    let title = match ended.text_at("state") {
         "done" => format!("Edit: {of} done"),
         "none" => format!("Edit: {of} not running"),
         _ => format!("Edit: {of} failed"),
     };
-    events::notify(&title, ended.get("line").text());
+    events::notify(&title, ended.text_at("line"));
 }
 
 /// Whether, and when, the desktop is told how a wait ended.
@@ -484,14 +483,14 @@ pub struct Say<'a> {
 /// told with `notify`, `then` run once it's done. Its exit code.
 pub async fn wait_and_say(client: &Client, query: &Query, how: Say<'_>) -> i32 {
     let Waited { code, outcome } = wait_on(client, query, how.timeout, None).await;
-    let done = outcome.get("state").str() == Some("done");
+    let done = outcome.string("state") == Some("done");
     if how.json {
         out(&outcome
             .clone()
             .spread(&obj! { "code" => i64::from(code) })
             .pretty());
     } else if done {
-        out(outcome.get("line").text());
+        out(outcome.text_at("line"));
     } else {
         err(&format!("edit: {}", outcome.get("line").text()));
     }
@@ -581,7 +580,7 @@ async fn query_of(client: &Client, what: &str, reference: Option<&str>, opts: &O
         let found = client.resolve_script(reference).await?;
         return Ok(Asked {
             query: vec![pair("what", what), pair("script", found.get("id").text())],
-            name: Some(found.get("title").text().to_owned()),
+            name: Some(found.text_at("title").to_owned()),
         });
     }
     let mut extra: Query = Vec::new();
@@ -605,7 +604,7 @@ async fn query_of(client: &Client, what: &str, reference: Option<&str>, opts: &O
                 query.extend(extra);
                 return Ok(Asked {
                     query,
-                    name: Some(found.get("title").text().to_owned()),
+                    name: Some(found.text_at("title").to_owned()),
                 });
             }
         }
@@ -678,10 +677,9 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
         }
         let jobs = client.get("/api/host/jobs").await?;
         let keys: Vec<String> = jobs
-            .get("jobs")
-            .arr()
+            .items("jobs")
             .iter()
-            .map(|one| one.get("key").text().to_owned())
+            .map(|one| one.text_at("key").to_owned())
             .collect();
         match job_key_of(&what, &keys)? {
             Some(key) => {
@@ -768,7 +766,7 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
                         .spread(&outcome)
                         .spread(&obj! { "code" => i64::from(code) })
                         .pretty());
-                } else if outcome.get("state").str() == Some("done") {
+                } else if outcome.string("state") == Some("done") {
                     out(&format!("{shown}: {}", outcome.get("line").text()));
                 } else {
                     err(&format!("edit: {shown}: {}", outcome.get("line").text()));
@@ -811,12 +809,12 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
             );
         }
         let watch = client.post("/api/watches", &body).await?;
-        let told = if watch.get("notify").is_true() {
+        let told = if watch.flag("notify") {
             ": the desktop is told when it's done or fails"
         } else {
             ""
         };
-        let id = watch.get("id").cell();
+        let id = watch.cell_at("id");
         crate::say(given.json, &watch, &format!("Watching {} (watch {id}){told}. edit watches lists it; edit watches rm {id} ends it", watch.get("title").text()));
         return Ok(());
     }
@@ -877,7 +875,7 @@ async fn watches(client: &Client, given: &Flags) -> Res<()> {
         .arr()
         .iter()
         .map(|one| {
-            let minutes = js_round((now - one.get("made").num().unwrap_or(now)) / 60_000.0).max(1.0);
+            let minutes = js_round((now - one.number("made").unwrap_or(now)) / 60_000.0).max(1.0);
             obj! { "id" => one.get("id").cell(), "watching" => one.get("title").text(), "for" => format!("{minutes} min"), "now" => one.get("line").text() }
         })
         .collect();

@@ -73,193 +73,25 @@ const DETECT: Duration = Duration::from_secs(2 * 3600);
 /// How long `--wait` waits on an Edit that restarted under it (an update takes well under a minute).
 pub const RESTART_WAIT: Duration = Duration::from_secs(10 * 60);
 
-// Option parsers, 1-to-1 with clean.ts (and the `edit-clean` Rust CLI).
+// JSON key order is part of the command output. The plan owns the wire
+// fields, aliases, validation and open-ended range representation.
+use edit_clean::remove::plan::{self, parse_device, parse_encoder, parse_method, parse_time};
 
-pub fn parse_method(raw: &str) -> Res<&'static str> {
-    Ok(match raw.trim().to_lowercase().as_str() {
-        "auto" => "auto",
-        "math" => "math",
-        "texture" | "tex" | "textured" => "texture",
-        "smooth" | "soft-fill" | "blur" | "fill" => "smooth",
-        "keep" | "off" | "none" | "skip" => "keep",
-        _ => {
-            return Err(Fail::new(format!(
-                "unknown method '{raw}' (expected auto, math, texture, smooth, or keep)"
-            )))
-        }
-    })
+fn command_value(value: impl serde::Serialize) -> Res<J> {
+    let json = serde_json::to_string(&value).map_err(|e| Fail::new(e.to_string()))?;
+    Ok(J::parse(&json)?)
 }
 
-pub fn parse_device(raw: &str) -> Res<&'static str> {
-    Ok(match raw.trim().to_lowercase().as_str() {
-        "auto" => "auto",
-        "gpu" => "gpu",
-        "cpu" => "cpu",
-        _ => {
-            return Err(Fail::new(format!(
-                "unknown device '{raw}' (expected auto, gpu, or cpu)"
-            )))
-        }
-    })
-}
-
-pub fn parse_encoder(raw: &str) -> Res<&'static str> {
-    Ok(match raw.trim().to_lowercase().as_str() {
-        "hw-videotoolbox" | "vt" | "videotoolbox" => "hw-videotoolbox",
-        "hw-nvenc" | "nvenc" => "hw-nvenc",
-        "sw-x264" | "x264" | "cpu" | "sw" => "sw-x264",
-        _ => {
-            return Err(Fail::new(format!(
-                "unknown encoder '{raw}' (expected hw-videotoolbox, hw-nvenc, or sw-x264)"
-            )))
-        }
-    })
-}
-
-/// Seconds, `mm:ss`, `hh:mm:ss`, or `end` (infinite).
-pub fn parse_time(raw: &str) -> Res<f64> {
-    let text = raw.trim().to_lowercase();
-    if text == "end" || text == "inf" {
-        return Ok(f64::INFINITY);
-    }
-    let numbers: Vec<f64> = text.split(':').map(js_number).collect();
-    if numbers.iter().any(|one| !one.is_finite() || *one < 0.0) {
-        return Err(Fail::new(format!(
-            "invalid timestamp '{raw}' (use seconds, mm:ss, hh:mm:ss, or end)"
-        )));
-    }
-    match numbers.as_slice() {
-        [seconds] => Ok(*seconds),
-        [minutes, seconds] => Ok(minutes * 60.0 + seconds),
-        [hours, minutes, seconds] => Ok(hours * 3600.0 + minutes * 60.0 + seconds),
-        _ => Err(Fail::new(format!("invalid timestamp '{raw}'"))),
-    }
-}
-
-/// `<selector>:<method>` (or `=`).
 pub fn parse_override(raw: &str) -> Res<J> {
-    let at = raw.find(':').or_else(|| raw.find('=')).ok_or_else(|| {
-        Fail::new(format!(
-            "invalid override '{raw}' (expected <selector>:<method>, e.g. subs:smooth)"
-        ))
-    })?;
-    let selector = raw.get(..at).unwrap_or("").trim();
-    let method = raw.get(at + 1..).unwrap_or("").trim();
-    if selector.is_empty() {
-        return Err(Fail::new(format!("missing selector in override '{raw}'")));
-    }
-    Ok(J::Arr(vec![
-        J::from(selector),
-        J::from(parse_method(method)?),
-    ]))
+    command_value(plan::parse_override(raw)?)
 }
 
-/// `[selector@]<start>-<end>=<method>`.
 pub fn parse_range(raw: &str) -> Res<J> {
-    let equals = raw.rfind('=').ok_or_else(|| {
-        Fail::new(format!(
-            "invalid range '{raw}' (expected [selector@]<start>-<end>=<method>)"
-        ))
-    })?;
-    let left = raw.get(..equals).unwrap_or("").trim();
-    let method = parse_method(raw.get(equals + 1..).unwrap_or(""))?;
-    let (selector, span) = match left.find('@') {
-        Some(at) => {
-            let selector = left.get(..at).unwrap_or("").trim();
-            if selector.is_empty() {
-                return Err(Fail::new(format!("empty selector before '@' in '{raw}'")));
-            }
-            (Some(selector), left.get(at + 1..).unwrap_or("").trim())
-        }
-        None => (None, left),
-    };
-    let dash = span.find('-').ok_or_else(|| {
-        Fail::new(format!(
-            "invalid range span '{span}' in '{raw}' (expected <start>-<end>)"
-        ))
-    })?;
-    let start = parse_time(span.get(..dash).unwrap_or(""))?;
-    let end = parse_time(span.get(dash + 1..).unwrap_or(""))?;
-    if end <= start {
-        return Err(Fail::new(format!(
-            "range end must be after start in '{raw}'"
-        )));
-    }
-    let mut range = obj! { "start" => start, "end" => end };
-    if let Some(selector) = selector {
-        range.set("selector", J::from(selector));
-    }
-    range.set("method", J::from(method));
-    Ok(range)
+    command_value(plan::parse_range_override(raw)?)
 }
 
-/// `x0,y0,x1,y1[@start-end][=method|=subs|=track]`.
 pub fn parse_region(raw: &str) -> Res<J> {
-    let mut left = raw.trim().to_owned();
-    let mut method: Option<&str> = None;
-    let (mut subs, mut track) = (false, false);
-    if let Some(equals) = left.rfind('=') {
-        let suffix = left.get(equals + 1..).unwrap_or("").to_owned();
-        match suffix.trim().to_lowercase().as_str() {
-            "subs" => subs = true,
-            "track" => track = true,
-            _ => method = Some(parse_method(&suffix)?),
-        }
-        left = left.get(..equals).unwrap_or("").trim().to_owned();
-    }
-    let (mut start, mut end) = (None, None);
-    if let Some(at) = left.find('@') {
-        let span = left.get(at + 1..).unwrap_or("").trim().to_owned();
-        left = left.get(..at).unwrap_or("").trim().to_owned();
-        match span.find('-') {
-            None if !track => {
-                return Err(Fail::new(format!(
-                    "invalid time span '{span}' in custom region '{raw}'"
-                )))
-            }
-            None => start = Some(parse_time(&span)?),
-            Some(dash) => {
-                let from = parse_time(span.get(..dash).unwrap_or(""))?;
-                let to = parse_time(span.get(dash + 1..).unwrap_or(""))?;
-                if to <= from {
-                    return Err(Fail::new(format!(
-                        "custom region end must be after start in '{raw}'"
-                    )));
-                }
-                start = Some(from);
-                end = Some(to);
-            }
-        }
-    }
-    let numbers: Vec<f64> = left.split(',').map(js_number).collect();
-    let [x0, y0, x1, y1] = numbers.as_slice() else {
-        return Err(Fail::new(format!(
-            "invalid box '{raw}' (expected x0,y0,x1,y1[@start-end][=method|=subs|=track])"
-        )));
-    };
-    if numbers.iter().any(|one| !one.is_finite()) || x1 <= x0 || y1 <= y0 {
-        return Err(Fail::new(format!(
-            "invalid box '{raw}' (expected x0,y0,x1,y1[@start-end][=method|=subs|=track])"
-        )));
-    }
-    let mut region =
-        obj! { "bbox" => J::Arr(vec![J::Num(*x0), J::Num(*y0), J::Num(*x1), J::Num(*y1)]) };
-    if let Some(start) = start {
-        region.set("start", J::Num(start));
-    }
-    if let Some(end) = end {
-        region.set("end", J::Num(end));
-    }
-    if let Some(method) = method {
-        region.set("method", J::from(method));
-    }
-    if subs {
-        region.set("subs", J::Bool(true));
-    }
-    if track {
-        region.set("track", J::Bool(true));
-    }
-    Ok(region)
+    command_value(plan::parse_custom_region(raw)?)
 }
 
 /// The simple `--range a-b` span a preview cleans (seconds).
@@ -1271,6 +1103,17 @@ mod tests {
     }
     #[test]
     fn reads_regions_ranges_and_times() {
+        assert_eq!(parse_time(" : 12.5").unwrap(), 12.5);
+        assert!(parse_time("1:-1").is_err());
+        assert_eq!(
+            parse_range(" 1:00 - end = OFF ").unwrap().compact(),
+            r#"{"start":60,"end":null,"method":"keep"}"#
+        );
+        assert_eq!(
+            parse_region("0,0,100,50@2-end=tex").unwrap().compact(),
+            r#"{"bbox":[0,0,100,50],"start":2,"end":null,"method":"texture"}"#
+        );
+        assert_eq!(parse_method("soft-fill").unwrap(), "smooth");
         assert_eq!(parse_time("1:02").unwrap(), 62.0);
         assert_eq!(parse_time("end").unwrap(), f64::INFINITY);
         assert!(parse_time("x").is_err());

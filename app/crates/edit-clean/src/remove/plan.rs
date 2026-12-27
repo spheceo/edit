@@ -1,4 +1,6 @@
 //! Select what to repair and when. Only affected chunks change identity.
+//! The shell and agent use these same parsers. Legacy names on saved
+//! plans stay readable without accepting them in a new request.
 //! Auto and math both use the fitted overlay masks. Smooth and texture
 //! are explicit requests for a particular fill on a hand box or region.
 
@@ -61,8 +63,8 @@ impl FromStr for Method {
             "texture" | "tex" | "textured" => Ok(Method::Texture),
             "smooth" | "soft-fill" | "blur" | "fill" => Ok(Method::Smooth),
             "keep" | "off" | "none" | "skip" => Ok(Method::Keep),
-            other => Err(format!(
-                "unknown method '{other}' (expected auto, math, texture, smooth, or keep)"
+            _ => Err(format!(
+                "unknown method '{s}' (expected auto, math, texture, smooth, or keep)"
             )),
         }
     }
@@ -102,9 +104,7 @@ impl FromStr for ComputeDevice {
             "auto" => Ok(ComputeDevice::Auto),
             "gpu" => Ok(ComputeDevice::Gpu),
             "cpu" => Ok(ComputeDevice::Cpu),
-            other => Err(format!(
-                "unknown device '{other}' (expected auto, gpu, or cpu)"
-            )),
+            _ => Err(format!("unknown device '{s}' (expected auto, gpu, or cpu)")),
         }
     }
 }
@@ -351,27 +351,15 @@ pub fn parse_custom_region(raw: &str) -> std::result::Result<CustomRegion, Strin
         }
         None => (lhs, None, None),
     };
-    let nums: std::result::Result<Vec<f64>, _> = coords_str
-        .split(',')
-        .map(|p| p.trim().parse::<f64>())
-        .collect();
-    let nums =
-        nums.map_err(|_| format!("invalid box coordinates in '{raw}' (expected x0,y0,x1,y1)"))?;
+    let nums = coords_str.split(',').map(number).collect::<Vec<_>>();
     let [x0, y0, x1, y1] = match nums.as_slice() {
-        &[a, b, c, d] => [a, b, c, d],
-        _ => return Err(format!("expected 4 box numbers x0,y0,x1,y1 in '{raw}'")),
+        &[a, b, c, d] if c > a && d > b && nums.iter().all(|n| n.is_finite()) => [a, b, c, d],
+        _ => {
+            return Err(format!(
+                "invalid box '{raw}' (expected x0,y0,x1,y1[@start-end][=method|=subs|=track])"
+            ))
+        }
     };
-    if !x0.is_finite()
-        || !y0.is_finite()
-        || !x1.is_finite()
-        || !y1.is_finite()
-        || x1 <= x0
-        || y1 <= y0
-    {
-        return Err(format!(
-            "invalid box geometry in '{raw}' (need x1 > x0 and y1 > y0)"
-        ));
-    }
     Ok(CustomRegion {
         bbox: [x0, y0, x1, y1],
         start,
@@ -421,31 +409,52 @@ impl TimeRangeOverride {
     }
 }
 
-/// Parse a timestamp (`90`, `1:30`, `0:01:30.5`, or `end`).
+/// A blank clock component denotes zero, as in the original command and agent.
+fn number(part: &str) -> f64 {
+    let part = part.trim();
+    if part.is_empty() {
+        0.
+    } else {
+        part.parse().unwrap_or(f64::NAN)
+    }
+}
+
+pub fn parse_method(raw: &str) -> std::result::Result<&'static str, String> {
+    raw.parse::<Method>().map(Method::as_str)
+}
+
+pub fn parse_device(raw: &str) -> std::result::Result<&'static str, String> {
+    raw.parse::<ComputeDevice>().map(ComputeDevice::as_str)
+}
+
+pub fn parse_encoder(raw: &str) -> std::result::Result<&'static str, String> {
+    match raw.trim().to_lowercase().as_str() {
+        "hw-videotoolbox" | "vt" | "videotoolbox" => Ok("hw-videotoolbox"),
+        "hw-nvenc" | "nvenc" => Ok("hw-nvenc"),
+        "sw-x264" | "x264" | "cpu" | "sw" => Ok("sw-x264"),
+        _ => Err(format!(
+            "unknown encoder '{raw}' (expected hw-videotoolbox, hw-nvenc, or sw-x264)"
+        )),
+    }
+}
+
 pub fn parse_time(raw: &str) -> std::result::Result<f64, String> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("end") || s.eq_ignore_ascii_case("inf") {
         return Ok(f64::INFINITY);
     }
-    let parts: Vec<&str> = s.split(':').collect();
-    let parse_f = |p: &str| {
-        p.parse::<f64>()
-            .map_err(|_| format!("invalid timestamp '{raw}'"))
-    };
-    let secs = match parts.as_slice() {
-        [s] => parse_f(s)?,
-        [m, s] => parse_f(m)? * 60.0 + parse_f(s)?,
-        [h, m, s] => parse_f(h)? * 3600.0 + parse_f(m)? * 60.0 + parse_f(s)?,
-        _ => {
-            return Err(format!(
-                "invalid timestamp '{raw}' (use seconds or mm:ss / hh:mm:ss)"
-            ))
-        }
-    };
-    if !secs.is_finite() || secs < 0.0 {
-        return Err(format!("timestamp '{raw}' must be >= 0"));
+    let parts = s.split(':').map(number).collect::<Vec<_>>();
+    if parts.iter().any(|n| !n.is_finite() || *n < 0.) {
+        return Err(format!(
+            "invalid timestamp '{raw}' (use seconds, mm:ss, hh:mm:ss, or end)"
+        ));
     }
-    Ok(secs)
+    match parts.as_slice() {
+        [seconds] => Ok(*seconds),
+        [minutes, seconds] => Ok(minutes * 60. + seconds),
+        [hours, minutes, seconds] => Ok(hours * 3600. + minutes * 60. + seconds),
+        _ => Err(format!("invalid timestamp '{raw}'")),
+    }
 }
 
 /// Parse a per-detection override: `<selector>:<method>` or `<selector>=<method>`
@@ -812,6 +821,19 @@ mod tests {
             spans: vec![],
             manual: false,
         }
+    }
+
+    #[test]
+    fn the_same_times_and_overrides_as_the_command_and_agent() {
+        assert_eq!(parse_time(" : 12.5").unwrap(), 12.5);
+        assert!(parse_time("1:-1").is_err());
+        let range = parse_range_override(" 1:00 - end = OFF ").unwrap();
+        assert_eq!(range.method, Method::Keep);
+        assert_eq!(range.start, 60.0);
+        assert!(range.end.is_infinite());
+        let region = parse_custom_region("0,0,100,50@2-end=tex").unwrap();
+        assert_eq!(region.method, Some(Method::Texture));
+        assert_eq!(region.end, Some(f64::INFINITY));
     }
 
     #[test]

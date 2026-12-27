@@ -550,218 +550,21 @@ fn pretty<T: Serialize>(value: &T) -> Result<String, String> {
 /// How long `clean_footage` waits for a clean to end before answering with its job (ms; tests shorten it).
 pub static CLEAN_QUICK_MS: AtomicU64 = AtomicU64::new(60_000);
 
-/// A clean method as the clean names it (clean.ts `parseCleanMethod`).
-pub fn clean_method(raw: &str) -> Result<&'static str, String> {
-    Ok(match raw.trim().to_lowercase().as_str() {
-        "auto" => "auto",
-        "math" => "math",
-        "texture" | "tex" | "textured" => "texture",
-        "smooth" | "soft-fill" | "blur" | "fill" => "smooth",
-        "keep" | "off" | "none" | "skip" => "keep",
-        _ => {
-            return Err(format!(
-                "unknown method '{raw}' (expected auto, math, texture, smooth, or keep)"
-            ))
-        }
-    })
-}
+use edit_clean::remove::plan::{
+    self, parse_device as clean_device, parse_encoder as clean_encoder,
+};
+pub use edit_clean::remove::plan::{parse_method as clean_method, parse_time as time_spec};
 
-fn clean_device(raw: &str) -> Result<String, String> {
-    let said = raw.trim().to_lowercase();
-    if matches!(said.as_str(), "auto" | "gpu" | "cpu") {
-        return Ok(said);
-    }
-    Err(format!(
-        "unknown device '{raw}' (expected auto, gpu, or cpu)"
-    ))
-}
-
-fn clean_encoder(raw: &str) -> Result<&'static str, String> {
-    Ok(match raw.trim().to_lowercase().as_str() {
-        "hw-videotoolbox" | "vt" | "videotoolbox" => "hw-videotoolbox",
-        "hw-nvenc" | "nvenc" => "hw-nvenc",
-        "sw-x264" | "x264" | "cpu" | "sw" => "sw-x264",
-        _ => {
-            return Err(format!(
-                "unknown encoder '{raw}' (expected hw-videotoolbox, hw-nvenc, or sw-x264)"
-            ))
-        }
-    })
-}
-
-/// Seconds, mm:ss, hh:mm:ss or "end" (infinity).
-pub fn time_spec(raw: &str) -> Result<f64, String> {
-    let said = raw.trim().to_lowercase();
-    if said == "end" || said == "inf" {
-        return Ok(f64::INFINITY);
-    }
-    let numbers: Vec<f64> = said
-        .split(':')
-        .map(|part| js_number(part).filter(|n| n.is_finite() && *n >= 0.0))
-        .collect::<Option<_>>()
-        .ok_or_else(|| {
-            format!("invalid timestamp '{raw}' (use seconds, mm:ss, hh:mm:ss, or end)")
-        })?;
-    match numbers.as_slice() {
-        [seconds] => Ok(*seconds),
-        [minutes, seconds] => Ok(minutes * 60.0 + seconds),
-        [hours, minutes, seconds] => Ok(hours * 3600.0 + minutes * 60.0 + seconds),
-        _ => Err(format!("invalid timestamp '{raw}'")),
-    }
-}
-
-/// `Number(text)`: blank is 0, else the whole text as a number.
-fn js_number(text: &str) -> Option<f64> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Some(0.0);
-    }
-    trimmed
-        .parse::<f64>()
-        .ok()
-        .filter(|_| !trimmed.eq_ignore_ascii_case("nan") && !trimmed.to_lowercase().contains("inf"))
-}
-
-/// `<selector>:<method>` or `<selector>=<method>`.
 pub fn override_spec(raw: &str) -> Result<Value, String> {
-    let sep = if raw.contains(':') {
-        ':'
-    } else if raw.contains('=') {
-        '='
-    } else {
-        return Err(format!(
-            "invalid override '{raw}' (expected <selector>:<method>, e.g. subs:smooth)"
-        ));
-    };
-    let (selector, method) = raw.split_once(sep).unwrap_or((raw, ""));
-    let selector = selector.trim();
-    if selector.is_empty() {
-        return Err(format!("missing selector in override '{raw}'"));
-    }
-    Ok(json!([selector, clean_method(method.trim())?]))
+    Ok(json!(plan::parse_override(raw)?))
 }
 
-/// `[selector@]<start>-<end>=<method>`.
 pub fn range_spec(raw: &str) -> Result<Value, String> {
-    let Some((lhs, method)) = raw.rsplit_once('=') else {
-        return Err(format!(
-            "invalid range '{raw}' (expected [selector@]<start>-<end>=<method>)"
-        ));
-    };
-    let lhs = lhs.trim();
-    let method = clean_method(method)?;
-    let (selector, span) = match lhs.split_once('@') {
-        Some((selector, span)) => {
-            let selector = selector.trim();
-            if selector.is_empty() {
-                return Err(format!("empty selector before '@' in '{raw}'"));
-            }
-            (Some(selector), span.trim())
-        }
-        None => (None, lhs),
-    };
-    let Some((from, to)) = span.split_once('-') else {
-        return Err(format!(
-            "invalid range span '{span}' in '{raw}' (expected <start>-<end>)"
-        ));
-    };
-    let start = time_spec(from)?;
-    let end = time_spec(to)?;
-    if end <= start {
-        return Err(format!("range end must be after start in '{raw}'"));
-    }
-    let mut out = Map::new();
-    out.insert("start".to_owned(), json!(start));
-    // Infinity is written as null, as JSON.stringify writes it.
-    out.insert(
-        "end".to_owned(),
-        if end.is_finite() {
-            json!(end)
-        } else {
-            Value::Null
-        },
-    );
-    if let Some(selector) = selector {
-        out.insert("selector".to_owned(), json!(selector));
-    }
-    out.insert("method".to_owned(), json!(method));
-    Ok(Value::Object(out))
+    Ok(json!(plan::parse_range_override(raw)?))
 }
 
-/// `x0,y0,x1,y1[@start-end][=method|=subs|=track]`.
 pub fn region_spec(raw: &str) -> Result<Value, String> {
-    let mut lhs = raw.trim().to_owned();
-    let mut method = None;
-    let (mut subs, mut track) = (false, false);
-    if let Some((before, suffix)) = lhs.clone().rsplit_once('=') {
-        match suffix.trim().to_lowercase().as_str() {
-            "subs" => subs = true,
-            "track" => track = true,
-            _ => method = Some(clean_method(suffix)?),
-        }
-        lhs = before.trim().to_owned();
-    }
-    let (mut start, mut end) = (None, None);
-    if let Some((before, span)) = lhs.clone().split_once('@') {
-        let span = span.trim().to_owned();
-        lhs = before.trim().to_owned();
-        match span.split_once('-') {
-            None => {
-                if !track {
-                    return Err(format!(
-                        "invalid time span '{span}' in custom region '{raw}'"
-                    ));
-                }
-                start = Some(time_spec(&span)?);
-            }
-            Some((from, to)) => {
-                let from = time_spec(from)?;
-                let to = time_spec(to)?;
-                if to <= from {
-                    return Err(format!("custom region end must be after start in '{raw}'"));
-                }
-                (start, end) = (Some(from), Some(to));
-            }
-        }
-    }
-    let numbers: Option<Vec<f64>> = lhs
-        .split(',')
-        .map(|part| js_number(part).filter(|n| n.is_finite()))
-        .collect();
-    let bbox = match numbers.as_deref() {
-        Some(&[x0, y0, x1, y1]) if x1 > x0 && y1 > y0 => vec![x0, y0, x1, y1],
-        _ => {
-            return Err(format!(
-                "invalid box '{raw}' (expected x0,y0,x1,y1[@start-end][=method|=subs|=track])"
-            ))
-        }
-    };
-    let mut out = Map::new();
-    out.insert("bbox".to_owned(), json!(bbox));
-    let mut put = |key: &str, value: Option<f64>| {
-        if let Some(value) = value {
-            out.insert(
-                key.to_owned(),
-                if value.is_finite() {
-                    json!(value)
-                } else {
-                    Value::Null
-                },
-            );
-        }
-    };
-    put("start", start);
-    put("end", end);
-    if let Some(method) = method {
-        out.insert("method".to_owned(), json!(method));
-    }
-    if subs {
-        out.insert("subs".to_owned(), json!(true));
-    }
-    if track {
-        out.insert("track".to_owned(), json!(true));
-    }
-    Ok(Value::Object(out))
+    Ok(json!(plan::parse_custom_region(raw)?))
 }
 
 fn listed(
@@ -1856,6 +1659,16 @@ mod tests {
 
     #[test]
     fn clean_specs_read_as_the_bun_server_reads_them() {
+        assert_eq!(time_spec(" : 12.5").unwrap(), 12.5);
+        assert!(time_spec("1:-1").is_err());
+        assert_eq!(
+            range_spec(" 1:00 - end = OFF ").unwrap(),
+            json!({"start":60.0,"end":null,"method":"keep"})
+        );
+        assert_eq!(
+            region_spec("0,0,100,50@2-end=tex").unwrap(),
+            json!({"bbox":[0.0,0.0,100.0,50.0],"start":2.0,"end":null,"method":"texture"})
+        );
         assert_eq!(time_spec("1:02").unwrap(), 62.0);
         assert_eq!(time_spec("1:00:01").unwrap(), 3601.0);
         assert!(time_spec("end").unwrap().is_infinite());

@@ -1137,6 +1137,7 @@ dependencies = [
 name = "edit-cli"
 version = "0.0.0"
 dependencies = [
+ "edit-clean",
  "edit-shared-features",
  "futures-util",
  "libc",
@@ -1214,6 +1215,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "brotli",
+ "edit-clean",
  "edit-cli",
  "edit-core",
  "edit-effect-spec",

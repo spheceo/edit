@@ -317,6 +317,56 @@ describe.each([
   });
 });
 
+describe("a queued request keeps its context", () => {
+  it.each([
+    "[Quoted from the marked clip: “Narration 1”] Make this shorter",
+    "[Quoted from narration 1 (clip c0, characters 0–2): “It”] Make this shorter",
+  ])("returns the original clip when editing %s", async (text) => {
+    const surface = SURFACES["a script's chat"]!;
+    waiting = [{ id: "first", text, files: [], focus: { selected: ["c0"], pointed: true } }];
+    await open(surface);
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Queued messages"] [title="Edit"]')!.click());
+    await until(() => expect(box().textContent).toContain("Make this shorter"));
+    await send(" please");
+    await until(() => expect(messages(surface)).toHaveLength(1));
+    expect(messages(surface)[0]).toMatchObject({ focus: { selected: ["c0"], pointed: true } });
+    if (text.includes("characters")) expect(messages(surface)[0]).toMatchObject({ request: expect.stringContaining("clip c0, characters 0–2") });
+  });
+
+  it("shows the result of a late upload to a reopened chat even when the first read was empty", async () => {
+    const surface = SURFACES["an idea's chat"]!;
+    waiting = [{ id: "first", text: "Earlier", files: [] }];
+    await open(surface);
+    await attach(surface.file());
+    await send("After the upload");
+    await until(() => expect(Upload.all).toHaveLength(1));
+    await act(async () => root.render(null));
+    waiting = [];
+    await open(surface);
+    await act(async () => Upload.all[0]!.answer(surface.landed));
+    await until(() => expect(waiting).toHaveLength(1));
+    await until(() => expect(container.querySelector('[aria-label="Queued messages"]')?.textContent).toContain("After the upload"));
+  });
+
+  it("never hides an accepted queue entry behind an older reconnect response", async () => {
+    const surface = SURFACES["an idea's chat"]!;
+    waiting = [{ id: "first", text: "Earlier", files: [] }];
+    await open(surface);
+    const fetch = globalThis.fetch;
+    let release!: () => void;
+    const blocked = new Promise<void>((done) => { release = done; });
+    vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/chat-queue/") && init?.method === "POST") await blocked;
+      return fetch(path, init);
+    });
+    await send("After reconnect");
+    await act(async () => window.dispatchEvent(new Event("edit:connected")));
+    await act(async () => release());
+    await until(() => expect(waiting).toHaveLength(2));
+    await until(() => expect(container.querySelector('[aria-label="Queued messages"]')?.textContent).toContain("After reconnect"));
+  });
+});
+
 describe("a message queued behind a turn", () => {
   it("in an edit's chat puts its file up before it joins the server's queue, and × there stops it", async () => {
     const surface = SURFACES["an edit's chat"]!;

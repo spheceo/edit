@@ -21,7 +21,7 @@ import { create } from "zustand";
 import type { AgentEntry } from "./agent";
 import { landFiles, letGo, sentFiles, toLand, uploadedFile, type ChatFile, type Uploader } from "./chatFiles";
 import type { ChatQuote } from "./chatQuotes";
-import { addQuote, parseQuoted } from "./chatQuotes";
+import { parseQuoted, quotesForEdit } from "./chatQuotes";
 
 /** No answer from Edit's server (not a refusal): the message goes again once it's back. */
 export class Unanswered extends Error {}
@@ -93,10 +93,8 @@ export function returnToComposer(composer: string, given: Returned): void {
 }
 
 /** A confirmed removal returns the same words, quote chips and uploaded files in every chat. */
-export function restoreQueued(composer: string, text: string, attached: Parameters<typeof uploadedFile>[0][]): void {
-  const { words, quotes } = parseQuoted(text);
-  for (const quote of quotes) addQuote(composer, quote);
-  returnToComposer(composer, { words, files: attached.map(uploadedFile), quotes: [] });
+export function restoreQueued(composer: string, text: string, attached: Parameters<typeof uploadedFile>[0][], selected?: string[]): void {
+  returnToComposer(composer, { words: parseQuoted(text).words, files: attached.map(uploadedFile), quotes: quotesForEdit(text, selected) });
 }
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, "0")).join("");

@@ -21,6 +21,8 @@ export interface ChatQuote {
   where?: string;
   /** The script clip it's in, which a revision is pointed at. */
   clip?: string;
+  /** Clip IDs behind a single restored selection chip. */
+  clips?: string[];
 }
 
 const useChatQuotes = create<{ chats: Record<string, ChatQuote[]> }>(() => ({ chats: {} }));
@@ -93,20 +95,20 @@ export function inlineQuote(quote: Pick<ChatQuote, "from" | "where" | "text">): 
 }
 
 /** A sent message's pieces in order: its words and its quotes, where they were put. */
-export type Piece = { kind: "words"; text: string } | { kind: "quote"; from: string; text: string };
+export type Piece = { kind: "words"; text: string } | { kind: "quote"; from: string; text: string; where?: string };
 
-export function piecesOf(message: string): Piece[] {
+export function piecesOf(message: string, locations = false): Piece[] {
   const pieces: Piece[] = [];
   let rest = message;
   // A message from before: its quotes in front of the words.
   for (let match = BLOCK.exec(rest); match !== null; match = BLOCK.exec(rest)) {
-    pieces.push({ kind: "quote", from: match[1]!, text: match[3]! });
+    pieces.push({ kind: "quote", from: match[1]!, text: match[3]!, ...(locations && match[2] ? { where: match[2] } : {}) });
     rest = rest.slice(match[0].length);
   }
   let at = 0;
   for (const match of rest.matchAll(INLINE)) {
     if (match.index > at) pieces.push({ kind: "words", text: rest.slice(at, match.index) });
-    pieces.push({ kind: "quote", from: match[1]!, text: match[3]! });
+    pieces.push({ kind: "quote", from: match[1]!, text: match[3]!, ...(locations && match[2] ? { where: match[2] } : {}) });
     at = match.index + match[0].length;
   }
   if (at < rest.length) pieces.push({ kind: "words", text: rest.slice(at) });
@@ -120,4 +122,16 @@ export function parseQuoted(message: string): { quotes: { from: string; text: st
     quotes: pieces.flatMap((piece) => (piece.kind === "quote" ? [{ from: piece.from, text: piece.text }] : [])),
     words: pieces.flatMap((piece) => (piece.kind === "words" ? [piece.text] : [])).join("").replace(/ {2,}/gu, " ").trim(),
   };
+}
+
+/** Keep locations out of the rendered label, but restore them when a queued
+ * request goes back for editing. Only IDs captured at send time can be targeted. */
+export function quotesForEdit(message: string, selected: string[] = []): ChatQuote[] {
+  return piecesOf(message, true).flatMap((piece) => {
+    if (piece.kind !== "quote") return [];
+    const { from, text, where } = piece;
+    const clip = where && selected.find((id) => where.startsWith("clip " + id + ","));
+    const clips = /^the marked clips?$/u.test(from) ? selected : undefined;
+    return [{ id: ++next, from, text, where, clip, clips }];
+  });
 }

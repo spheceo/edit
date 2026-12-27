@@ -35,7 +35,7 @@ import { useEditor } from "../lib/store";
 import { projectDuration } from "../lib/edit";
 import { rate, type Project } from "../lib/types";
 import { useWatching } from "../lib/watching";
-import { addQuote, parseQuoted } from "../lib/chatQuotes";
+import { addQuote, parseQuoted, quotesForEdit } from "../lib/chatQuotes";
 import { QuoteSelection } from "./QuoteSelection";
 import { openMenu, type MenuItem } from "./ContextMenu";
 import { ChatComposer, landingWords, QueueIsland, SentFiles, useLasting, type SendResult } from "./ChatComposer";
@@ -338,7 +338,7 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
         composer,
         files,
         upload: adapter.files?.upload,
-        quotes,
+        quotes: context?.focus?.selected.length ? quotesForEdit(context.text ?? text, context.focus.selected) : quotes,
         queues: () => true,
         resends: true,
         deliver: (id) => follow.add(id, text, files, context),

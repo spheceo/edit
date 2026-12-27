@@ -525,7 +525,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
   // clip's menu names them) and the narrations quoted. Claude changes only
   // those (revise.ts `strays`), and the message shows them as a chip.
   const revisionRequest = (given: string, quotes: ChatQuote[], marked = selected) => {
-    const quotedClips = quotes.flatMap((one) => (one.clip !== undefined ? [one.clip] : []));
+    const quotedClips = quotes.flatMap((one) => one.clips ?? (one.clip !== undefined ? [one.clip] : []));
     const chip = markedQuote(clips, marked, script.parts);
     const request = given.trim() === "" ? "" : chip ? `${inlineQuote(chip)} ${given.trim()}` : given.trim();
     const pointed = [...new Set([...marked.filter((id) => clips.some((clip) => clip.id === id)), ...quotedClips])];

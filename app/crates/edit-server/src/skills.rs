@@ -123,9 +123,7 @@ pub struct Skills {
     pub(crate) audio_meta: Mutex<HashMap<String, crate::library_tools::AudioMeta>>,
 }
 
-fn now_ms() -> u64 {
-    crate::files::now_ms()
-}
+use crate::files::now_ms;
 
 /// Whether a name is a channel's add-on's (`addon-<name>`), never a lesson.
 pub fn is_addon(name: &str) -> bool {

@@ -1179,9 +1179,7 @@ pub struct Stretch {
     pub duration_ms: f64,
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
-}
+use crate::files::read_json;
 
 /// A kept list's skips (`skipped`: manifest ids, or a compilation's places).
 fn skips(kept: Option<&Value>) -> HashSet<String> {

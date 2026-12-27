@@ -333,14 +333,7 @@ pub struct Effect {
 /// A file of a folder: its path inside it, size, and when it changed (ms).
 pub type Listed = (String, u64, u64);
 
-fn modified_ms(meta: &std::fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
-}
+use crate::files::modified_ms;
 
 #[cfg(unix)]
 fn inode(meta: &std::fs::Metadata) -> u64 {
@@ -1043,30 +1036,19 @@ pub fn first_lines(error: &str) -> String {
 }
 
 /// A folder of the cache's for one piece of work, gone with it.
-pub struct Scratch(PathBuf);
+pub struct Scratch(tempfile::TempDir);
 
 impl Scratch {
-    /// A new folder in `cache` named from `prefix`.
     pub fn new(cache: &Path, prefix: &str) -> std::io::Result<Self> {
-        let mut bytes = [0_u8; 6];
-        let _ = getrandom::fill(&mut bytes);
-        let dir = cache.join(format!(
-            "{prefix}{}-{}",
-            crate::files::now_ms(),
-            hex(&bytes)
-        ));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
+        std::fs::create_dir_all(cache)?;
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(cache)
+            .map(Self)
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

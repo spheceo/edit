@@ -211,9 +211,7 @@ async fn ask(
     })
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-}
+use crate::files::read_json;
 
 fn job_path(keep: &Path) -> PathBuf {
     let mut name = keep.as_os_str().to_owned();

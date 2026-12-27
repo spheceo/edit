@@ -17,13 +17,24 @@ pub fn next_file_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Read the document as untyped JSON when a missing or invalid file means no cached data.
+pub(crate) fn read_json(path: &Path) -> Option<Value> {
+    optional_json(path)
+}
+
+pub(crate) fn modified_ms(metadata: &std::fs::Metadata) -> u64 {
+    metadata.modified().map_or(0, time_ms)
+}
+
+pub(crate) fn time_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |time| {
+        u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
+    time_ms(SystemTime::now())
 }
 
 /// Writes `bytes` to `path` through a temporary file beside it, synced and

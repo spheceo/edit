@@ -76,9 +76,7 @@ fn follow_ms() -> u64 {
     FOLLOW_MS.load(Ordering::Relaxed)
 }
 
-fn now_ms() -> u64 {
-    crate::files::now_ms()
-}
+use crate::files::now_ms;
 
 fn fixed(value: f64, places: usize) -> String {
     format!("{value:.places$}")

@@ -299,9 +299,7 @@ fn footage_path(data: &Path) -> PathBuf {
     data.join("cloud").join("footage.json")
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
-}
+use crate::files::read_json;
 
 fn write_json(path: &Path, value: &Value) {
     if let Some(parent) = path.parent() {
@@ -331,12 +329,7 @@ fn file_stamp(path: &Path) -> String {
     }
 }
 
-fn mtime_of(meta: &std::fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(0))
-}
+use crate::files::modified_ms as mtime_of;
 
 /// A file's mtime in whole ms, as `Math.floor(mtimeMs)`.
 pub fn mtime(path: &Path) -> u64 {

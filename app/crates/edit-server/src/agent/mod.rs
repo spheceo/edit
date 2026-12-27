@@ -354,9 +354,7 @@ pub fn new_id(kind: &str) -> String {
     format!("{kind}-{}-{n}", now_ms())
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    crate::files::optional_json(path)
-}
+use crate::files::read_json;
 
 impl Agents {
     /// The agents of `home`, what they keep read back (blocking: small files, once at the start).

@@ -229,12 +229,7 @@ pub fn folder_of(cache: &Path) -> PathBuf {
     cache.join("map-tiles")
 }
 
-fn modified_ms(meta: &std::fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |at| u64::try_from(at.as_millis()).unwrap_or(0))
-}
+use crate::files::modified_ms;
 
 fn set_used(path: &Path, at_ms: u64) {
     let at = UNIX_EPOCH + Duration::from_millis(at_ms);

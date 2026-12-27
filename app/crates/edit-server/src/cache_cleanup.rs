@@ -40,7 +40,7 @@
 use crate::fields::Fields as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -206,22 +206,10 @@ fn retention_target(cache: &Path) -> u64 {
     disk_space(cache).map_or(KEEP_FREE_BYTES, |(_, capacity)| retention_floor(capacity))
 }
 
-fn mtime(meta: &std::fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
-}
+use crate::files::modified_ms as mtime;
 
 fn atime(meta: &std::fs::Metadata) -> u64 {
-    meta.accessed()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
+    meta.accessed().map_or(0, crate::files::time_ms)
 }
 
 fn names_in(dir: &Path) -> Vec<String> {

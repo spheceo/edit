@@ -89,9 +89,6 @@ export const uploadsOf = (files: readonly ChatFile[]): string[] => files.flatMap
 export const importReuses = (id: string, urls: string[] = []) =>
   http<BuildStatus>(`/api/script/scripts/${id}/reuses`, json({ urls }));
 
-/** What a note from script mode says beyond its text: the words it's on, its intent, a suggestion's new words. */
-export type NoteDetails = { anchor?: { kind: "text"; blockId: string; start: number; end: number; quote: string }; intent?: string; replacement?: string };
-
 export const resolveProposals = (id: string, revision: number, proposals: string[], accept: boolean) =>
   http<Script>(`/api/script/scripts/${id}/proposals`, json({ revision, proposals, accept }));
 
@@ -101,28 +98,10 @@ export const retrySpeakers = (id: string) =>
 export const stopJob = (id: string) =>
   http<void>(`/api/script/scripts/${id}/build/stop`, json({}));
 
-/** Leaves a note on the script's review page from script mode: the same note a reviewer leaves there. */
-export const addReviewNote = (id: string, text: string, details?: NoteDetails) =>
-  http<void>(`/api/script/scripts/${id}/review/notes`, json({ text, details }));
-
-/** A reply under a note on the review page, signed with the signed-in person's name. */
-export const replyReviewNote = (id: string, noteId: string, text: string) =>
-  http<void>(`/api/script/scripts/${id}/review/notes/${noteId}/replies`, json({ text }));
-
-/** A person's word on a fix: confirmed, or sent back with what still isn't right (added as a reply). */
-export const checkReviewNote = (id: string, noteId: string, verdict: "confirmed" | "notFixed", text?: string) =>
-  http<void>(`/api/script/scripts/${id}/review/notes/${noteId}/check`, json({ verdict, text }));
-
 /** What a reviewer would flag that a count can find (claude::team_flags), shown before sharing. */
 export const scriptAudit = (id: string) =>
   http<{ flags: string[] }>(`/api/script/scripts/${id}/audit`);
 
-
-/** Deletes a note left from script mode (never a reviewer's), with its replies. */
-export const deleteReviewNote = (id: string, noteId: string) =>
-  http<void>(`/api/script/scripts/${id}/review/notes/${noteId}`, { method: "DELETE" });
-
-/** The script's conversation with the editor. */
 /** The producer's answer to Claude asking to start over: accepted, the built script goes (the transcript and research stay). */
 export const resetScript = (id: string, accept: boolean) =>
   http<Script>(`/api/script/scripts/${id}/reset`, json({ accept }));

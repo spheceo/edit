@@ -89,20 +89,6 @@ export const STYLES: { value: Style; label: string }[] = [
 ];
 
 /**
- * Who narrates each kind of video. Bodycam (FOIA, and its compilations) has
- * Edit's house voice set up; the rest are narrated by the team's own
- * recording, dropped on the new project's Script field, linked in the Doc,
- * or added later in the editor chat.
- */
-export const NARRATION: Record<Style, "house" | "recording" | "none"> = {
-  bodycam: "house",
-  interrogation: "recording",
-  courtroom: "recording",
-  // Legacy edits keep their original audio and format.
-  shorts: "none",
-};
-
-/**
  * A script import (apps/server/src/script.ts `Jobs`), kept in the job table
  * as it changes, so a restart shows the same thing and carries on from it.
  */
@@ -224,13 +210,3 @@ export interface Transcript {
   /** Each voice's colour ("#00e5c7"), from its role. */
   colors?: Record<string, string>;
 }
-
-export const ANIMATABLE: Record<ClipType, string[]> = {
-  video: ["opacity", "x", "y", "scale", "rotation", "shake", "crop.left", "crop.right", "crop.top", "crop.bottom"],
-  audio: ["volume_db"],
-  text: ["opacity", "x", "y", "scale", "rotation", "shake", "size", "tracking", "glow.radius", "glow.strength", "leader.x", "leader.y"],
-  adjustment: ["opacity", "shake", "exposure", "contrast", "saturation", "temperature", "vignette", "vignette_x", "vignette_y", "vignette_size", "leak", "leak_x", "lens", "glitch", "blur", "blur.x", "blur.y", "blur.width", "blur.height"],
-  solid: ["opacity"],
-  waveform: ["opacity", "x", "y", "scale", "rotation", "gain", "glow.radius", "glow.strength"],
-};
-

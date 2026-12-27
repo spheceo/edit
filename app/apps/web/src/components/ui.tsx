@@ -397,37 +397,6 @@ export function ProgressRing({ value, size = 16 }: { value: number; size?: numbe
 // ---------------------------------------------------------------- fields and sections
 
 /**
- * A setting's row: its label and its control. `stacked` puts the label over a
- * wide control (a dialog's name or note); `wide` gives the control the rest of
- * a roomy panel (a dialog's sliders); otherwise the control sits right in a
- * fixed column, with a keyframe slot beside it when `keyframe` is given (the
- * Inspector).
- */
-export function Field({ label, children, keyframe, wide, stacked, className }: { label: ReactNode; children: ReactNode; keyframe?: ReactNode; wide?: boolean; stacked?: boolean; className?: string }) {
-  if (stacked)
-    return (
-      <label className={cx("flex flex-col gap-1.5 text-[12px] text-muted", className)}>
-        {label}
-        {children}
-      </label>
-    );
-  if (wide)
-    return (
-      <div className={cx("grid min-h-8 grid-cols-[88px_minmax(0,1fr)] items-center gap-3 text-[12px]", className)}>
-        <span className="truncate text-muted">{label}</span>
-        <div className="flex min-w-0 items-center">{children}</div>
-      </div>
-    );
-  return (
-    <div className={cx("grid h-7 grid-cols-[1fr_16px_112px] items-center gap-1.5", className)}>
-      <span className="truncate text-muted">{label}</span>
-      <span className="flex justify-center">{keyframe}</span>
-      <div className="flex justify-end">{children}</div>
-    </div>
-  );
-}
-
-/**
  * A titled group of fields, divided from the next. `toggle` puts a switch in
  * its title for something that can be off (a drop shadow) and hides the
  * fields while it is; `roomy` is a dialog's padding.

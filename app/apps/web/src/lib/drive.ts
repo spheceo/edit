@@ -6,15 +6,7 @@ import { useEffect, useState } from "react";
 
 import { api } from "./api";
 import { copyText } from "./clipboard";
-import type { DriveFile, Project } from "./types";
-
-/** A subtitled video: Repack-style subtitles over footage and nothing else (as subtitles::is_subtitled). */
-export function isSubtitled(project: Project) {
-  const subtitle = (clip: Project["clips"][number]) => clip.name?.startsWith("Subtitle · ") ?? false;
-  const footage = (clip: Project["clips"][number]) =>
-    (clip.type === "video" || clip.type === "audio") && project.media.find((media) => media.id === clip.media)?.kind === "video";
-  return project.clips.some(subtitle) && project.clips.every((clip) => subtitle(clip) || footage(clip));
-}
+import type { DriveFile } from "./types";
 
 /** Files asked about this session: the server checks Drive at most every few minutes anyway. */
 const asked = new Set<string>();

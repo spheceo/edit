@@ -231,7 +231,7 @@ export function Grow({
   label?: string;
   /** A single line, such as a heading: Enter commits rather than breaking it. */
   oneLine?: boolean;
-  /** Review bands on the text (review.tsx): drawn under it, their notes shown on hover. */
+  /** Review bands drawn under the text. A click highlights the note. */
   bands?: Band[];
   /** Words selected (snapped to whole words, as the review page snaps them): where, and where on screen; `input` the text or its textarea. */
   onWords?: (start: number, end: number, rect: DOMRect, input: HTMLElement) => void;
@@ -325,7 +325,7 @@ export function Grow({
       onMouseUp={(event) => {
         const node = event.currentTarget;
         if (node.selectionStart !== node.selectionEnd) return picked(node);
-        // A click on noted words opens their comment, as on the review page.
+        // Highlight the same note everywhere its words appear.
         const ids = banded ? markAt(event.clientX, event.clientY) : [];
         if (ids.length) openNote(ids[0]);
       }}

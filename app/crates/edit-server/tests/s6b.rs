@@ -2,7 +2,8 @@
 //! temporary home) speaks the real protocol over stdin/stdout: it answers `--version`, `auth status` and the
 //! `initialize` and `interrupt` control requests, and for each user message streams a turn (system init, partial
 //! text, the assistant's message, its result). Words in the message steer it: `[slow N]` works N seconds (an
-//! interrupt cuts it short), `[tool]` calls Edit's MCP server over HTTP with the `--mcp-config` it was given,
+//! interrupt cuts it short), `[tool]` calls Edit's MCP server over HTTP with the `--mcp-config` it was given
+//! (`[wait]` its wait tool),
 //! `[picture /a/file.png]` answers with that picture, `[error why]` fails the turn. Every start (its argv and cwd),
 //! prompt, interrupt and MCP answer is written to its log for the tests to read. No real Claude is ever asked.
 #![allow(
@@ -179,6 +180,10 @@ def turn(message):
         emit({"type": "user", "session_id": session, "parent_tool_use_id": None,
               "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "is_error": failed,
                                                        "content": [{"type": "text", "text": said}]}]}})
+    if "[wait]" in text:
+        call_edit("wait", {"for": ["clean", "link"]})
+    if "[status]" in text:
+        call_edit("wait", {"for": ["clean"], "at_most": 0})
     answer = "Done."
     if "[ask" in text:
         answer = "Cut it. " + after(text, "[ask") + "?"
@@ -1464,4 +1469,167 @@ async fn only_the_agents_idle_sessions_no_chat_goes_on_with_are_swept() {
         "the person's own sessions stay"
     );
     server.stop().await;
+}
+
+/// #233: an agent stayed in its turn for five hours, looking at a render again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_ends_on_long_work_and_edit_starts_the_next_when_its_over() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home, |timing| {
+        timing.wake = Some((Duration::from_millis(50), Duration::from_millis(150)));
+    })
+    .await;
+    let id = live.project("Long work").await;
+    let estimate = || {
+        // A twentieth done in a minute: 19 more to go.
+        let args = json!({
+            "fraction": 0.05, "chunks_from": 0.0, "chunks_since_ms": edit_server::files::now_ms() - 60_000,
+            "chunks_done": 1, "chunks_total": 100
+        });
+        args.as_object().unwrap().clone()
+    };
+    let begin = |args| {
+        live.app
+            .jobs
+            .begin("clean", &id, args, "", Some("file 1 of 1"))
+    };
+    let waits = |log: &[Value]| log.iter().filter(|line| line["mcp"] == "wait").count();
+    let saved = || {
+        let file = live.app.agent.dir().join("wakes.json");
+        let resume: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        resume.get(&id).is_some()
+    };
+
+    let job = begin(estimate());
+    live.say(&id, "Clean it and finish the edit [wait]").await;
+    let log = live
+        .until_log("the wait's answer", |log| waits(log) == 1)
+        .await;
+    let said = log.iter().find(|line| line["mcp"] == "wait").unwrap();
+    let said = said["text"].as_str().unwrap();
+    assert!(said.contains("Edit starts you again by itself"), "{said}");
+    live.idle(&id).await;
+    live.flush().await;
+    assert!(saved(), "a restart can continue the task");
+    assert_eq!(live.prompts().len(), 1, "nothing starts while it runs");
+    // `edit do --wait` isn't told it ended.
+    let now = edit_server::waits::turn_now(&live.app, &id, None, None);
+    assert!(
+        now.line.contains("goes on once this is over"),
+        "{}",
+        now.line
+    );
+
+    live.app
+        .jobs
+        .settle(&job, edit_server::jobs::State::Done, None, None);
+    live.until_log("the turn Edit starts", |_| live.prompts().len() == 2)
+        .await;
+    let prompt = live.prompts().remove(1);
+    assert!(
+        prompt.contains("What you were waiting for is over"),
+        "{prompt}"
+    );
+    live.idle(&id).await;
+    live.flush().await;
+    assert!(!saved(), "it must only restart once");
+
+    // A job can get its first estimate after the wait began.
+    let job = begin(Default::default());
+    live.say(&id, "And again [wait]").await;
+    live.until_log("a wait without an estimate", |_| {
+        live.app.agent.waits_now(&id)
+    })
+    .await;
+    live.app.jobs.patch(&job, estimate());
+    live.until_log("the second wait", |log| waits(log) == 2)
+        .await;
+    live.idle(&id).await;
+    live.flush().await;
+    assert!(saved(), "the new estimate should release the turn");
+    // A message since then takes its place.
+    live.say(&id, "Leave it").await;
+    live.until_log("that message", |_| live.prompts().len() == 4)
+        .await;
+    live.app
+        .jobs
+        .settle(&job, edit_server::jobs::State::Done, None, None);
+    live.idle(&id).await;
+    live.flush().await;
+    assert!(!saved(), "a new message supersedes the previous task");
+    assert_eq!(live.prompts().len(), 4);
+
+    // Zero asks for status only. It can't schedule a fresh turn.
+    let job = begin(estimate());
+    live.say(&id, "How far? [status]").await;
+    let log = live.until_log("the status", |log| waits(log) == 3).await;
+    let status = log.iter().rev().find(|line| line["mcp"] == "wait").unwrap();
+    let said = status["text"].as_str().unwrap();
+    assert!(said.starts_with("still running: "), "{said}");
+    assert!(!said.contains("Edit starts you again"), "{said}");
+    live.idle(&id).await;
+    live.flush().await;
+    assert!(!saved(), "asking for status must not schedule a turn");
+
+    // A pasted link still gets progress updates, even with a long clean in the same wait.
+    let link = edit_server::coming::begin(&live.app, edit_server::coming::Kind::Link, &id, "link");
+    live.say(&id, "Tell me how far the download is [wait]")
+        .await;
+    live.until_log("the link progress wait", |log| {
+        live.app.agent.waits_now(&id) || waits(log) == 4
+    })
+    .await;
+    assert!(live.app.agent.waits_now(&id));
+    drop(link);
+    live.app
+        .jobs
+        .settle(&job, edit_server::jobs::State::Done, None, None);
+    live.idle(&id).await;
+    live.flush().await;
+    assert!(!saved());
+
+    // Neither a Stop nor a pause can leave a restart request on disk,
+    // even between the turn ending and the next check of the job.
+    let job = begin(estimate());
+    for (count, action) in [(5, "stop"), (6, "pause")] {
+        live.say(&id, "Finish when it's ready [wait]").await;
+        live.until_log("a saved wait", |log| waits(log) == count)
+            .await;
+        live.idle(&id).await;
+        live.flush().await;
+        assert!(saved());
+        live.post(&format!("/api/projects/{id}/agent/{action}"), json!({}))
+            .await;
+        live.flush().await;
+        assert!(!saved(), "{action} left a restart pending");
+    }
+    live.app
+        .jobs
+        .settle(&job, edit_server::jobs::State::Done, None, None);
+    assert_eq!(live.prompts().len(), 8);
+
+    // Reopen the saved chats without starting any agent. Only the other
+    // project's unfinished request should still be pending.
+    let second = live.project("Still working").await;
+    live.app.jobs.begin("clean", &second, estimate(), "", None);
+    live.say(&second, "Finish later [wait]").await;
+    live.until_log("the other project's wait", |log| waits(log) == 7)
+        .await;
+    live.idle(&second).await;
+    live.flush().await;
+    live.stop().await;
+    let reopened = App::open(&home.config()).unwrap();
+    for (key, pending) in [(&id, false), (&second, true)] {
+        agent::ensure_loaded(&reopened, key).await;
+        let now = edit_server::waits::turn_now(&reopened, key, None, None);
+        assert_eq!(
+            now.line.contains("goes on once this is over"),
+            pending,
+            "{}",
+            now.line
+        );
+    }
 }

@@ -1,7 +1,8 @@
 //! Work that runs on after the tool answers (edit_tools.ts): `export` starts one into Edit's exports folder (never over
 //! a file Edit didn't make), and `wait` waits once for what's running on a project (its export, its effects' renders,
 //! its scan for or removal of burned-in text, its slowed clips smoothing) for as long as it says it has left, at most 240 s (below
-//! the model's prompt-cache TTL), instead of the agent reading the project again and again.
+//! the model's prompt-cache TTL), instead of the agent reading the project again and again. A project
+//! chat can finish its turn and resume when a long job ends (agent/wake.rs).
 //!
 //! A pasted link coming in and a B-roll import (`link`, `import`: coming.rs) are waited on too, a link a minute at a
 //! time so the person hears how far it is between waits.
@@ -238,8 +239,12 @@ fn rendering(app: &App, project: &str) -> Option<String> {
                 .unwrap_or("an effect")
                 .to_owned();
             let drawn = one.get("drawn").and_then(Value::as_u64).unwrap_or(0);
+            let left = one.get("eta_s").and_then(Value::as_u64);
+            let left = left.map_or_else(String::new, |s| {
+                format!(", {} left", crate::waits::about(s.saturating_mul(1000)))
+            });
             match one.get("frames").and_then(Value::as_u64) {
-                Some(frames) if frames > 0 => format!("{name} ({drawn}/{frames} frames)"),
+                Some(frames) if frames > 0 => format!("{name} ({drawn}/{frames} frames{left})"),
                 _ => name,
             }
         })
@@ -283,7 +288,19 @@ fn remaining_ms(app: &App, project: &str, kinds: &[&str]) -> Option<u64> {
     remaining
 }
 
-fn running_line(app: &App, project: &str, kinds: &[&str]) -> Option<String> {
+/// How `kinds` came out, for a turn that starts as they end.
+pub(crate) fn ended_lines(app: &App, project: &str, kinds: &[&str]) -> String {
+    let mut said = Vec::new();
+    if kinds.contains(&"clean") {
+        said.extend(cleaned(app, project).map(|ended| format!("The last clean:\n{ended}")));
+    }
+    if kinds.contains(&"render") {
+        said.extend(crate::effects::render::untold_failures(app, project));
+    }
+    said.iter().map(|line| format!("\n{line}")).collect()
+}
+
+pub(crate) fn running_line(app: &App, project: &str, kinds: &[&str]) -> Option<String> {
     let mut said = Vec::new();
     if kinds.contains(&"watch") && crate::watch::watching(app, project) {
         said.push(app.pace.windows(project).map_or_else(
@@ -374,8 +391,12 @@ pub async fn wait(call: ToolCall) -> Answer {
             .collect()
     };
     let (app, project) = (&call.app, call.project.as_str());
+    let own_chat = call.caller.in_app && call.scope.as_deref() == Some(project);
     let running = || running_line(app, project, &kinds);
     let Some(before) = running() else {
+        if own_chat {
+            crate::agent::wake::forget(app, project, &kinds);
+        }
         // Asked for by name: it may have ended between calls.
         let ended = named
             .iter()
@@ -387,18 +408,39 @@ pub async fn wait(call: ToolCall) -> Answer {
             None => "nothing of that is running: go on".to_owned(),
         }));
     };
+    if call.int("at_most") == Some(0) {
+        return Ok(text(format!("still running: {before}")));
+    }
     let cleaning_before = kinds.contains(&"clean")
         && app
             .jobs
             .get(&key_of("clean", project, ""))
             .is_some_and(|row| row.live());
     let estimate = remaining_ms(app, project, &kinds).map(|ms| ms.div_ceil(1000));
+    // While a pasted link downloads the person gets an update every minute,
+    // even if the same call is also waiting on a long render.
+    let linking = kinds.contains(&"link") && crate::coming::linking(app, project);
+    let can_resume = own_chat && !linking;
+    let resume = |seconds: Option<u64>, line: &str| {
+        if can_resume
+            && seconds.is_some_and(|s| s >= crate::agent::wake::LONG.as_secs())
+            && crate::agent::wake::set(app, project, &kinds, line)
+        {
+            Some(text(format!(
+                "still running: {line}. Don't wait for it. Do what can be done without it, then end your turn and tell the person in a line what's still running. Edit starts you again by itself once it's over, and you finish the task then."
+            )))
+        } else {
+            None
+        }
+    };
+    if let Some(answer) = resume(estimate, &before) {
+        return Ok(answer);
+    }
     let asked = call.int("at_most").filter(|most| *most >= 0).map_or_else(
         || estimate.map_or(MOST_S, |eta| eta + 5),
         |most| u64::try_from(most).unwrap_or(MOST_S),
     );
     // A link coming in is waited on a minute at most, so the person hears how far it is in between.
-    let linking = kinds.contains(&"link") && crate::coming::linking(app, project);
     let asked = if linking {
         let given = call.int("at_most").filter(|most| *most >= 0);
         given
@@ -412,19 +454,31 @@ pub async fn wait(call: ToolCall) -> Answer {
     let most = Duration::from_secs(asked.clamp(1, MOST_S));
     let started = Instant::now();
     let mut last = Some(before.clone());
-    crate::agent::while_waiting(app, project, async {
+    let resumed = crate::agent::while_waiting(app, project, async {
         while started.elapsed() < most {
             tokio::time::sleep(Duration::from_millis(250)).await;
             last = running();
-            if last.is_none() {
-                break;
+            let line = last.as_deref()?;
+            // Some jobs only have an estimate after the first few frames.
+            if can_resume && estimate.is_none() {
+                let left = remaining_ms(app, project, &kinds).map(|ms| ms.div_ceil(1000));
+                if let Some(answer) = resume(left, line) {
+                    return Some(answer);
+                }
             }
         }
+        None
     })
     .await;
+    if let Some(answer) = resumed {
+        return Ok(answer);
+    }
     let waited = format!("{} s", started.elapsed().as_secs_f64().round());
     match last {
         None => {
+            if own_chat {
+                crate::agent::wake::forget(app, project, &kinds);
+            }
             let ended = cleaning_before.then(|| cleaned(app, project)).flatten();
             let ended = ended.map_or_else(String::new, |ended| format!("\n{ended}"));
             Ok(text(format!(

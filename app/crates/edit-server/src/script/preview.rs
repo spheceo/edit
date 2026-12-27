@@ -85,8 +85,6 @@ pattern!(
     r"\.([\w-]+)\{[^}]*font-weight:\s*(?:700|800|900|bold)"
 );
 pattern!(BOLD_STYLE, r"font-weight:\s*(?:700|bold)");
-pattern!(PLAIN_START, r"^(\d+(?:\.\d+)?)s?$");
-pattern!(CLOCK_START, r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$");
 pattern!(REVIEW_HOST, r"^feedback\.spheceo\.com$|^feedback\.[\w.-]+$");
 pattern!(REVIEW_PATH, r"^/r/([\w-]{16,64})/?$");
 pattern!(SOURCE_URL, r#"https?://[^\s<>"\]]+"#);
@@ -355,31 +353,12 @@ pub fn footage_file(url: &str) -> Option<String> {
         .or_else(|| post_file(url))
 }
 
-/// A YouTube `t` (`86`, `86s`, `1m26s`, `1h2m3s`) in seconds.
-fn youtube_start(t: &str) -> Option<f64> {
-    if let Some(plain) = group(&PLAIN_START, t) {
-        return plain.parse().ok();
-    }
-    if t.is_empty() {
-        return None;
-    }
-    let parts = CLOCK_START.as_ref()?.captures(t)?;
-    let part = |at: usize| -> f64 {
-        parts
-            .get(at)
-            .and_then(|found| found.as_str().parse::<f64>().ok())
-            .unwrap_or(0.0)
-    };
-    Some(part(1) * 3600.0 + part(2) * 60.0 + part(3))
-}
-
-/// A link's `t=` in seconds: Drive's `91.506`, YouTube's `86`, `86s` or `1m26s`.
+/// A source link's start in seconds.
 fn link_start(url: &str) -> Option<f64> {
-    let t = query(url, "t")?;
     if super::sources::video_id(url).is_some() {
-        youtube_start(&t)
+        crate::links::start_seconds(url)
     } else {
-        t.trim_end_matches('s').parse::<f64>().ok()
+        query(url, "t")?.trim_end_matches('s').parse::<f64>().ok()
     }
 }
 
@@ -2729,8 +2708,6 @@ mod tests {
             &QUOTED,
             &BOLD_CLASS,
             &BOLD_STYLE,
-            &PLAIN_START,
-            &CLOCK_START,
             &REVIEW_HOST,
             &REVIEW_PATH,
             &SOURCE_URL,

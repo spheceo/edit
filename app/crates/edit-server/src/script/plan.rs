@@ -140,37 +140,6 @@ fn ends_sentence(text: &str) -> bool {
         .ends_with(['.', '?', '!'])
 }
 
-/// Where a YouTube link starts, from its `t` (90, 90s, 1m30s, 1h2m3s), in ms.
-pub fn start_hint(url: &str) -> Option<f64> {
-    let query = url.split_once('?')?.1.split('#').next()?;
-    let value = query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("t="))
-        .filter(|value| !value.is_empty())?;
-    if let Ok(seconds) = value.strip_suffix('s').unwrap_or(value).parse::<u32>() {
-        return Some(f64::from(seconds) * 1_000.0);
-    }
-    let (mut total, mut number) = (0.0, String::new());
-    for char in value.chars() {
-        if char.is_ascii_digit() {
-            number.push(char);
-            continue;
-        }
-        let unit = match char {
-            'h' => 3_600.0,
-            'm' => 60.0,
-            's' => 1.0,
-            _ => return None,
-        };
-        total += number.parse::<f64>().ok()? * unit;
-        number.clear();
-    }
-    if !number.is_empty() {
-        total += number.parse::<f64>().ok()?;
-    }
-    Some(total * 1_000.0)
-}
-
 /// A word id ("w12") as its index in the transcript.
 pub fn word_at(count: usize, id: Option<&str>) -> Option<usize> {
     id?.trim()
@@ -248,7 +217,8 @@ pub fn evidence(script: &Value, research: Option<&Value>, case_names: &[String])
                 .get("url")
                 .and_then(Value::as_str)
                 .filter(|_| !compilation)
-                .and_then(start_hint)
+                .and_then(crate::links::start_seconds)
+                .map(|seconds| seconds * 1000.)
                 .filter(|ms| *ms > 0.0 && *ms < num(part, "durationMs"))
                 .map(|ms| {
                     format!(

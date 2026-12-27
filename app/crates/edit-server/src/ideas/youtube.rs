@@ -21,48 +21,7 @@ use crate::team_turn::Stop;
 use crate::transcribe::Transcript;
 use crate::{diag, re, App};
 
-/// The video id in a YouTube link (watch?v=, youtu.be/, /shorts/, /live/, /embed/), else None.
-pub fn video_id(url: &str) -> Option<String> {
-    let url = url.trim();
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let host = authority
-        .rsplit('@')
-        .next()
-        .unwrap_or(authority)
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let host = host
-        .strip_prefix("www.")
-        .or_else(|| host.strip_prefix("m."))
-        .or_else(|| host.strip_prefix("music."))
-        .unwrap_or(&host);
-    let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    let path = path.split('#').next().unwrap_or("");
-    let query = query.split('#').next().unwrap_or("");
-    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    let id = match host {
-        "youtu.be" => path.split('/').next().map(str::to_owned),
-        "youtube.com" | "youtube-nocookie.com" => match parts.first().copied() {
-            Some("watch") => query
-                .split('&')
-                .find_map(|pair| pair.strip_prefix("v="))
-                .map(str::to_owned),
-            Some("shorts" | "live" | "embed" | "v") => parts.get(1).map(|one| (*one).to_owned()),
-            _ => None,
-        },
-        _ => None,
-    }?;
-    (id.len() == 11
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'))
-    .then_some(id)
-}
+pub use crate::links::video_id;
 
 /// Whether a link is to a YouTube channel (its handle, id or name, any of its tabs), not a video.
 pub fn is_channel(url: &str) -> bool {

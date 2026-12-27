@@ -6,7 +6,7 @@ use edit_core::{Project, ScriptBlock};
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::script::{plan::start_hint, preview::drive_file_id, sources::video_id};
+use crate::script::{preview::drive_file_id, sources::video_id};
 
 static URL: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s)<>"'\]]+"#).ok());
@@ -185,7 +185,7 @@ pub(super) fn issues(project: &Project, research: impl FnOnce() -> Value) -> Vec
                     .trim_end_matches(['.', ',', ';', ':', '!', '?']);
                 let Some(key) = source(url) else { continue };
                 let when = if matches!(key, Source::Video(_)) {
-                    start_hint(url).map(|ms| ms / 1000.0)
+                    crate::links::start_seconds(url)
                 } else {
                     None
                 };

@@ -29,6 +29,57 @@ use crate::media::Stage;
 use crate::uploads::{self, Plan, Uploaded};
 use crate::App;
 
+/// The video id of a YouTube link (watch, youtu.be, shorts, live, embed), or `None`.
+pub fn video_id(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let host = ["www.", "m.", "music."]
+        .into_iter()
+        .find_map(|prefix| host.strip_prefix(prefix))
+        .unwrap_or(host);
+    let mut parts = parsed.path_segments()?.filter(|part| !part.is_empty());
+    let id = match host {
+        "youtu.be" => parts.next().map(str::to_owned),
+        "youtube.com" | "youtube-nocookie.com" => match parts.next() {
+            Some("watch") => parsed
+                .query_pairs()
+                .find(|(name, _)| name == "v")
+                .map(|(_, value)| value.into_owned()),
+            Some("shorts" | "live" | "embed" | "v") => parts.next().map(str::to_owned),
+            _ => None,
+        },
+        _ => None,
+    }?;
+    (id.len() == 11
+        && id
+            .chars()
+            .all(|char| char.is_ascii_alphanumeric() || char == '-' || char == '_'))
+    .then_some(id)
+}
+
+/// Seconds into a source link. Use the same offset for deduplication, previews
+/// and the agent's notes, including fractional times and the embed start parameter.
+pub fn start_seconds(url: &str) -> Option<f64> {
+    let url = reqwest::Url::parse(url.trim()).ok()?;
+    let (_, time) = url
+        .query_pairs()
+        .find(|(key, _)| key == "t" || key == "start")?;
+    if time.is_empty() {
+        return None;
+    }
+    let parts = crate::re!(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s?)?$")?.captures(&time)?;
+    let part = |at| {
+        parts
+            .get(at)
+            .map_or(Some(0.0), |v| v.as_str().parse::<f64>().ok())
+    };
+    let seconds = part(1)? * 3600.0 + part(2)? * 60.0 + part(3)?;
+    seconds.is_finite().then_some(seconds)
+}
+
 /// What a link is: a YouTube video, a Drive file, or any other page with a video on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -76,7 +127,7 @@ pub fn link_of(raw: &str) -> Result<Link, String> {
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
         return Err("Give an http or https link.".to_owned());
     }
-    if let Some(id) = crate::script::sources::video_id(url) {
+    if let Some(id) = video_id(url) {
         return Ok(Link::YouTube {
             url: format!("https://www.youtube.com/watch?v={id}"),
             id,
@@ -516,6 +567,30 @@ pub fn map_allowed(
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_sources_agree_on_ids_and_offsets() {
+        for link in [
+            "https://m.youtube.com/shorts/abcDEF_12-3?t=1m26s",
+            "https://www.youtube-nocookie.com/embed/abcDEF_12-3?start=86",
+            "https://music.youtube.com/watch?v=abcDEF_12-3&t=86s",
+            "https://youtu.be/abcDEF_12-3?t=1m26",
+        ] {
+            assert_eq!(video_id(link).as_deref(), Some("abcDEF_12-3"));
+            assert_eq!(start_seconds(link), Some(86.));
+        }
+        assert_eq!(
+            start_seconds("https://youtu.be/abcDEF_12-3?t=1h01m2.5s"),
+            Some(3662.5)
+        );
+        assert_eq!(start_seconds("https://youtu.be/abcDEF_12-3?t=foo"), None);
+        assert_eq!(start_seconds("https://youtu.be/abcDEF_12-3?t="), None);
+        assert_eq!(
+            video_id("https://youtube.com.example/watch?v=abcDEF_12-3"),
+            None
+        );
+        assert_eq!(video_id("file://youtube.com/watch?v=abcDEF_12-3"), None);
+    }
 
     #[test]
     fn a_pasted_link_is_read_whatever_it_is() {

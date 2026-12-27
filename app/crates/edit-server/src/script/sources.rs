@@ -16,66 +16,8 @@ use std::time::Duration;
 use crate::{ideas::youtube, App};
 use serde_json::Value;
 
-/// The video id of a YouTube link (watch, youtu.be, shorts, live, embed), or `None`.
-pub fn video_id(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url.trim()).ok()?;
-    let host = parsed.host_str()?.to_lowercase();
-    let host = ["www.", "m.", "music."]
-        .iter()
-        .find_map(|prefix| host.strip_prefix(prefix))
-        .unwrap_or(&host)
-        .to_owned();
-    let parts: Vec<&str> = parsed
-        .path_segments()
-        .map(|parts| parts.filter(|part| !part.is_empty()).collect())
-        .unwrap_or_default();
-    let id = match host.as_str() {
-        "youtu.be" => parts.first().map(|part| (*part).to_owned()),
-        "youtube.com" | "youtube-nocookie.com" => match parts.first().copied() {
-            Some("watch") => parsed
-                .query_pairs()
-                .find(|(name, _)| name == "v")
-                .map(|(_, value)| value.into_owned()),
-            Some("shorts" | "live" | "embed" | "v") => parts.get(1).map(|part| (*part).to_owned()),
-            _ => None,
-        },
-        _ => None,
-    }?;
-    (id.len() == 11
-        && id
-            .chars()
-            .all(|char| char.is_ascii_alphanumeric() || char == '-' || char == '_'))
-    .then_some(id)
-}
-
-/// A start hint a YouTube link carries (`t=63`, `t=1m3s`, `start=63`), in seconds.
-fn start_hint(url: &str) -> Option<u64> {
-    let parsed = reqwest::Url::parse(url.trim()).ok()?;
-    let given = parsed
-        .query_pairs()
-        .find(|(name, _)| name == "t" || name == "start")
-        .map(|(_, value)| value.into_owned())?;
-    if let Ok(seconds) = given.trim_end_matches('s').parse::<u64>() {
-        return Some(seconds);
-    }
-    let (mut total, mut number) = (0_u64, String::new());
-    for char in given.chars() {
-        match char {
-            '0'..='9' => number.push(char),
-            'h' | 'm' | 's' => {
-                let unit = match char {
-                    'h' => 3600,
-                    'm' => 60,
-                    _ => 1,
-                };
-                total += number.parse::<u64>().ok()? * unit;
-                number.clear();
-            }
-            _ => return None,
-        }
-    }
-    number.is_empty().then_some(total)
-}
+use crate::links::start_seconds;
+pub use crate::links::video_id;
 
 /// What a source link is, however it's written (#201): a YouTube video by its id (`youtu.be/X`,
 /// `watch?v=X&t=10`, `shorts/X`), a Drive file or folder by its id (`?usp=sharing`, `/view`, a trailing slash
@@ -118,7 +60,7 @@ pub fn same_source(a: &str, b: &str) -> bool {
     if canonical(a) != canonical(b) {
         return false;
     }
-    !matches!((start_hint(a), start_hint(b)), (Some(one), Some(other)) if one != other)
+    !matches!((start_seconds(a), start_seconds(b)), (Some(one), Some(other)) if one != other)
 }
 
 /// A link left out as the same source as one kept before it.

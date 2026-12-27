@@ -433,15 +433,32 @@ async fn only_a_confirmed_request_through_the_owners_device_can_choose_storage()
         ask("mine", "wrong", choice.clone()).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
-    for invalid in [
-        json!({"drive":"internal"}),
-        json!({"drive":"/tmp","confirm":true}),
-        json!({"path":"/tmp","confirm":true}),
+    // As on the other bot routes, deny an invalid choice with 400 and a
+    // missing or mistyped required field with 422.
+    for (invalid, status) in [
+        (json!({"drive":"internal"}), StatusCode::BAD_REQUEST),
+        (
+            json!({"drive":"/tmp","confirm":true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"path":"/tmp","confirm":true}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"drive":"internal","confirm":"true"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
     ] {
         assert_eq!(
-            ask("mine", &machine, invalid).await.unwrap().status(),
-            StatusCode::BAD_REQUEST
+            ask("mine", &machine, invalid.clone())
+                .await
+                .unwrap()
+                .status(),
+            status,
+            "{invalid}"
         );
+        assert!(!home.path().join("storage-drive.json").exists());
     }
     // The already-selected drive is a no-op, never a restart.
     assert_eq!(

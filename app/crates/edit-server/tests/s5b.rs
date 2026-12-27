@@ -1364,6 +1364,27 @@ async fn an_edit(home: &Home, base: &str, cuts: i64, size: (u32, u32)) -> Option
             Ok(())
         })
         .unwrap();
+    // These tests measure exporting and sharing a finished edit. Complete the
+    // real picture check before timing either, as a normal edit turn does.
+    // A cold OCR job can outlast Share's interactive wait on a busy runner.
+    let live = client.app.store.get(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            let audit = edit_server::checks::audited(&client.app, &live)
+                .await
+                .unwrap();
+            if audit.get("source_text_unchecked").is_none() {
+                break;
+            }
+            assert!(
+                audit.get("picture_check_pending").is_some(),
+                "source text scan failed: {audit}"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("the share fixture's footage must be checked without overriding warnings");
     Some((client, id))
 }
 

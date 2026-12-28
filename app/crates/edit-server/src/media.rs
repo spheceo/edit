@@ -199,7 +199,6 @@ type Task = Box<dyn FnOnce() + Send>;
 struct Lane {
     name: &'static str,
     sender: Mutex<Option<mpsc::Sender<Task>>>,
-    started: AtomicBool,
 }
 
 impl Lane {
@@ -207,37 +206,37 @@ impl Lane {
         Self {
             name,
             sender: Mutex::new(None),
-            started: AtomicBool::new(false),
         }
     }
 
-    fn push(&self, task: Task) -> bool {
+    fn push(&self, mut task: Task, stopped: &AtomicBool) -> bool {
         let mut sender = self.sender.lock();
-        if sender.is_none() {
-            if self.started.swap(true, Ordering::AcqRel) {
-                // Stopped: nothing new starts.
-                return false;
-            }
-            let (send, receive) = mpsc::channel::<Task>();
-            let spawned = std::thread::Builder::new()
-                .name(self.name.to_owned())
-                .spawn(move || {
-                    edit_engine::util::background_thread();
-                    // Ends once the lane is stopped (its sender dropped) and its queue is done.
-                    while let Ok(task) = receive.recv() {
-                        task();
-                    }
-                });
-            if spawned.is_err() {
-                return false;
-            }
-            *sender = Some(send);
+        if stopped.load(Ordering::Acquire) {
+            return false;
         }
-        sender.as_ref().is_some_and(|send| send.send(task).is_ok())
+        if let Some(send) = sender.as_ref() {
+            // A disconnected channel returns the exact task it didn't deliver.
+            // Only that task can be retried, never one a worker already started.
+            let Err(undelivered) = send.send(task) else {
+                return true;
+            };
+            task = undelivered.0;
+        }
+        let (send, receive) = mpsc::channel::<Task>();
+        let spawned = std::thread::Builder::new()
+            .name(self.name.to_owned())
+            .spawn(move || {
+                edit_engine::util::background_thread();
+                task();
+                for task in receive {
+                    task();
+                }
+            });
+        *sender = spawned.ok().map(|_| send);
+        sender.is_some()
     }
 
     fn stop(&self) {
-        self.started.store(true, Ordering::Release);
         self.sender.lock().take();
     }
 }
@@ -652,7 +651,7 @@ impl Processor {
         } else {
             &self.shared.background
         };
-        if !lane.push(task) {
+        if !lane.push(task, &self.shared.stopped) {
             self.shared.processing.lock().remove(key);
         }
     }
@@ -978,6 +977,34 @@ pub fn statuses_of(processor: &Processor, project: &Project) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disconnected_lane_restarts_for_undelivered_work_but_not_after_stop() {
+        let processor = Processor::new(PathBuf::new(), Events::default());
+        let lane = &processor.shared.background;
+        let (dead, receiver) = mpsc::channel::<Task>();
+        drop(receiver);
+        *lane.sender.lock() = Some(dead);
+        let (done, wait) = mpsc::channel();
+        let submit = |index| {
+            let done = done.clone();
+            lane.push(
+                Box::new(move || done.send(index).unwrap()),
+                &processor.shared.stopped,
+            )
+        };
+        assert!(submit(1));
+        assert!(submit(2));
+        processor.stop();
+        assert!(!submit(3));
+        for index in 1..=2 {
+            assert_eq!(
+                wait.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(index)
+            );
+        }
+        assert!(wait.try_recv().is_err());
+    }
 
     #[test]
     fn cancelling_a_strip_never_deletes_another_decoders_frames() {

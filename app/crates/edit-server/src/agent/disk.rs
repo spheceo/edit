@@ -50,13 +50,11 @@ impl Writer {
                 .spawn(move || run(&inner));
             if spawned.is_err() {
                 queue.started = false;
-                // No thread: written here, now.
-                let now = std::mem::take(&mut queue.waiting);
-                drop(queue);
-                for (path, op) in now {
+                // Keep the lock in the fallback. Otherwise a newer write can
+                // finish first and be overwritten by this older one.
+                for (path, op) in std::mem::take(&mut queue.waiting) {
                     apply(&path, op.as_deref());
                 }
-                return;
             }
         }
         wake.notify_all();
@@ -72,6 +70,16 @@ impl Writer {
     }
 }
 
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // The worker owns the queue, not the writer. Finish pending saves
+        // and exit without waiting on disk from the dropping thread.
+        let (queue, wake) = &*self.inner;
+        queue.lock().started = false;
+        wake.notify_all();
+    }
+}
+
 fn run(inner: &(Mutex<Queue>, Condvar)) {
     let (queue, wake) = inner;
     loop {
@@ -80,6 +88,9 @@ fn run(inner: &(Mutex<Queue>, Condvar)) {
             while queue.waiting.is_empty() {
                 queue.writing = false;
                 wake.notify_all();
+                if !queue.started {
+                    return;
+                }
                 wake.wait(&mut queue);
             }
             queue.writing = true;
@@ -87,11 +98,6 @@ fn run(inner: &(Mutex<Queue>, Condvar)) {
         };
         for (path, op) in now {
             apply(&path, op.as_deref());
-        }
-        let mut queue = queue.lock();
-        if queue.waiting.is_empty() {
-            queue.writing = false;
-            wake.notify_all();
         }
     }
 }
@@ -116,6 +122,25 @@ fn apply(path: &std::path::Path, op: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_the_writer_drains_the_queue_then_releases_the_worker() {
+        use std::time::{Duration, Instant};
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("pending");
+        let writer = Writer::default();
+        let queue = Arc::downgrade(&writer.inner);
+        for i in 0..50 {
+            writer.write(file.clone(), i.to_string());
+        }
+        drop(writer);
+        let until = Instant::now() + Duration::from_secs(5);
+        while queue.strong_count() != 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(queue.strong_count(), 0);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "49");
+    }
 
     #[test]
     fn the_newest_text_of_each_file_lands_in_order() {

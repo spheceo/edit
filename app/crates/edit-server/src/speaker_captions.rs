@@ -612,18 +612,18 @@ fn free_track(project: &mut Project, start: i64, end: i64) -> String {
 }
 
 /// One line to caption: the line, the sound clip it's heard in, the footage showing it and that footage's media.
-struct Spoken {
-    original: Line,
-    line: Line,
-    sound: Clip,
-    video: Clip,
-    media: Media,
+struct Spoken<'a> {
+    line: &'a Line,
+    speaker: &'a Line,
+    sound: &'a Clip,
+    video: &'a Clip,
+    media: &'a Media,
 }
 
-impl Spoken {
+impl Spoken<'_> {
     /// Seconds of the line's sound → frames on the timeline.
     fn on_timeline(&self, seconds: f64, fps: f64) -> f64 {
-        timeline_frame(&self.sound, seconds, fps)
+        timeline_frame(self.sound, seconds, fps)
     }
 
     /// Seconds of the line's sound → seconds of the footage's picture.
@@ -655,12 +655,10 @@ pub async fn caption_speakers(
         .collect();
     let mut sound = crate::subtitles::footage_sound(&project, from, to);
     sound.sort_by_key(|clip| clip.start);
-    let mut spoken = captions::spoken_lines(app, &project, &sound, from, to).await?;
-    let originals = spoken.clone();
-    captions::hold_speaker_flips(&mut spoken);
+    let spoken = captions::spoken_lines(app, &project, &sound, from, to).await?;
     let mut lines: Vec<Spoken> = Vec::new();
-    for (line, original) in spoken.into_iter().zip(originals) {
-        if captions::throwaway(&line) || line.hidden {
+    for (line, speaker) in spoken.iter().zip(captions::held_speakers(&spoken)) {
+        if captions::throwaway(line) || speaker.hidden {
             continue;
         }
         let Some(heard) = sound.iter().find(|clip| clip.id == line.clip) else {
@@ -700,11 +698,11 @@ pub async fn caption_speakers(
             continue;
         };
         lines.push(Spoken {
-            original,
             line,
-            sound: (*heard).clone(),
-            video: video.clone(),
-            media: media.clone(),
+            speaker,
+            sound: heard,
+            video,
+            media,
         });
     }
     if lines.is_empty() {
@@ -755,7 +753,7 @@ pub async fn caption_speakers(
         listing.push(format!(
             "line {n} [{:.1}s, {}] {} (still {})",
             one.on_timeline(a, fps) / fps,
-            voice_label(&one.line),
+            voice_label(one.speaker),
             one.line.text(),
             numbers.join(", still ")
         ));
@@ -765,7 +763,7 @@ pub async fn caption_speakers(
     }
     let mut voices: Vec<String> = lines
         .iter()
-        .flat_map(|one| [voice_label(&one.line), voice_label(&one.original)])
+        .flat_map(|one| [voice_label(one.speaker), voice_label(one.line)])
         .collect();
     voices.sort();
     voices.dedup();
@@ -790,17 +788,13 @@ pub async fn caption_speakers(
     let watched =
         watched.map_err(|error| format!("Claude answered in an unexpected shape: {error}"))?;
 
-    // Keep the continuous speaker unless the original voice alone is seen in the line.
-    for (n, one) in lines.iter_mut().enumerate() {
-        if one.original.voice == one.line.voice {
-            continue;
-        }
-        let people = watched
-            .iter()
-            .filter(|said| stills.get(said.n).is_some_and(|(line, _)| *line == n))
-            .flat_map(|said| said.people.iter().map(|person| person.who.as_str()));
-        if original_only(&voice_label(&one.original), &voice_label(&one.line), people) {
-            one.line = one.original.clone();
+    // Group by line once, retaining the model's reply order and ignoring unknown stills.
+    let mut sightings: Vec<Vec<_>> = (0..lines.len()).map(|_| Vec::new()).collect();
+    for said in &watched {
+        if let Some(&(line, at)) = stills.get(said.n) {
+            if let Some(group) = sightings.get_mut(line) {
+                group.push((said, at));
+            }
         }
     }
     // Where each speaker is: the model's boxes, then the face detector's sightings, then the tracker's path.
@@ -816,34 +810,36 @@ pub async fn caption_speakers(
         clear: bool,
     }
     let mut plans: Vec<Plan> = Vec::new();
-    for (n, one) in lines.iter().enumerate() {
-        let line = &one.line;
+    for (n, (one, seen)) in lines.iter_mut().zip(sightings).enumerate() {
+        if seen.is_empty() {
+            continue;
+        }
+        let line = one.line;
+        // A still showing only the original speaker overrides a held voice.
+        if one.speaker.voice != line.voice {
+            let people = seen
+                .iter()
+                .flat_map(|(said, _)| said.people.iter().map(|person| person.who.as_str()));
+            if original_only(&voice_label(line), &voice_label(one.speaker), people) {
+                one.speaker = line;
+            }
+        }
+        let speaker = one.speaker;
         let names = [
-            voice_label(line),
-            line.name.clone().unwrap_or_default(),
-            line.voice.clone().unwrap_or_default(),
+            voice_label(speaker),
+            speaker.name.clone().unwrap_or_default(),
+            speaker.voice.clone().unwrap_or_default(),
         ];
         let mut anchors: Vec<(f64, Face)> = Vec::new();
-        let mut any = false;
-        for said in &watched {
-            let Some((still_line, at)) = stills.get(said.n) else {
-                continue;
-            };
-            if *still_line != n {
-                continue;
-            }
-            any = true;
+        for (said, at) in seen {
             let seen = said.people.iter().find(|person| {
                 names
                     .iter()
                     .any(|name| !name.is_empty() && same_speaker(&person.who, name))
             });
             if let Some(face) = seen.and_then(|person| box_shares(&person.face)) {
-                anchors.push((one.in_picture(*at, fps), face));
+                anchors.push((one.in_picture(at, fps), face));
             }
-        }
-        if !any {
-            continue;
         }
         anchors.sort_by(|a, b| a.0.total_cmp(&b.0));
         let (start, end) = (
@@ -857,10 +853,10 @@ pub async fn caption_speakers(
             .copied();
         plans.push(Plan {
             line: n,
-            who: line
+            who: speaker
                 .name
                 .clone()
-                .or_else(|| line.voice.clone())
+                .or_else(|| speaker.voice.clone())
                 .unwrap_or_else(|| "Speaker".to_owned()),
             face: nearest.map(|(_, face)| face),
             anchors,
@@ -902,7 +898,7 @@ pub async fn caption_speakers(
             one.in_picture(one.line.end() + HOLD, fps),
         );
         following.push(async move {
-            plan.followed = follow_speaker(&one.media, start, end, &anchors).await;
+            plan.followed = follow_speaker(one.media, start, end, &anchors).await;
             if !plan.clear && !plan.anchors.is_empty() {
                 plan.clear = followed_through(&plan.followed, start, end, one.media.fps);
             }
@@ -937,7 +933,7 @@ pub async fn caption_speakers(
         let Some(one) = lines.get(plan.line) else {
             continue;
         };
-        let footage = &one.video;
+        let footage = one.video;
         let start_at = one
             .on_timeline(one.line.start(), fps)
             .floor()
@@ -959,7 +955,7 @@ pub async fn caption_speakers(
             end = until;
         }
         let end = end.max(start + 1);
-        let shown_text = captions::starred_text(&one.line, &house.found);
+        let shown_text = captions::starred_text(one.line, &house.found);
         let base = footage.transform().copied().unwrap_or_default();
         let timeline_at = |seconds: f64| timeline_frame(footage, seconds, fps);
         let local = |seconds: f64| timeline_at(seconds) - start as f64;
@@ -991,7 +987,7 @@ pub async fn caption_speakers(
             )
         };
         let said = (one.line.start(), one.line.end());
-        keep_off_burned(&mut here, &one.media, &framing, frame, said);
+        keep_off_burned(&mut here, one.media, &framing, frame, said);
         let laid = lay_out(&shown_text, &style, frame, &here, plan.clear, false);
         let mut keyframes = BTreeMap::new();
         if let Some((xs, ys)) = laid.keys.clone() {
@@ -1013,7 +1009,7 @@ pub async fn caption_speakers(
         let mut caption_style = style.clone();
         caption_style.max_width = Some(laid.max_width);
         caption_style.color = one
-            .line
+            .speaker
             .color
             .as_deref()
             .and_then(hex)

@@ -209,65 +209,39 @@ fn capped_end(word: &Word) -> f64 {
         .min(word.start + crate::subtitles::longest_ms(&word.text) / 1000.0)
 }
 
-/// A voice that flips for a line or two inside one person's speech, with no pause either side, held to the speaker
-/// around it (captions.ts `holdSpeakerFlips`): diarisation's slips, not an answer. How many lines were held.
-pub(crate) fn hold_speaker_flips(lines: &mut [Line]) -> usize {
-    let mut held = 0;
-    let mut index = 0;
-    while index < lines.len() {
-        let Some(first) = lines.get(index).cloned() else {
-            break;
-        };
-        if first.voice.is_none() {
-            index += 1;
-            continue;
+/// A short voice change surrounded by one speaker with no pause is usually
+/// a diarisation slip. Borrow only the speaker from that line. Keep the
+/// original words and times, and never compare voice IDs across cuts.
+pub(crate) fn held_speakers(lines: &[Line]) -> Vec<&Line> {
+    let mut speakers = Vec::with_capacity(lines.len());
+    for clip in lines.chunk_by(|a, b| a.clip == b.clip) {
+        let mut current: Option<&Line> = None;
+        let mut runs = clip.chunk_by(|a, b| a.voice == b.voice).peekable();
+        while let Some(run) = runs.next() {
+            let Some(next) = run.first() else { continue };
+            if next.voice.is_some() {
+                current = match current {
+                    Some(before) if before.voice != next.voice => {
+                        let after = runs.peek().and_then(|run| run.first());
+                        if run.len() == 1
+                            && next.end() - next.start() < 2.0
+                            && next.start() - before.end() <= 0.5
+                            && after.is_some_and(|a| {
+                                a.voice == before.voice && a.start() - next.end() <= 0.5
+                            })
+                        {
+                            speakers.push(before);
+                            continue;
+                        }
+                        Some(next)
+                    }
+                    _ => run.last(),
+                };
+            }
+            speakers.extend(run);
         }
-        let mut current = first.clone();
-        let mut at = index + 1;
-        let same_clip =
-            |lines: &[Line], at: usize| lines.get(at).is_some_and(|line| line.clip == first.clip);
-        while same_clip(lines, at) {
-            let Some(next) = lines.get(at).cloned() else {
-                break;
-            };
-            if next.voice.is_none() || next.voice == current.voice {
-                if next.voice == current.voice {
-                    current = next;
-                }
-                at += 1;
-                continue;
-            }
-            let mut end = at + 1;
-            while same_clip(lines, end)
-                && lines.get(end).is_some_and(|line| line.voice == next.voice)
-            {
-                end += 1;
-            }
-            let last_end = lines.get(end - 1).map_or(next.end(), Line::end);
-            let real_change = end - at >= 2 || last_end - next.start() >= 2.0;
-            let before_gap = next.start() - current.end();
-            let after_gap = match lines.get(end) {
-                Some(after) if after.voice == current.voice => after.start() - last_end,
-                _ => f64::INFINITY,
-            };
-            if real_change || before_gap > 0.5 || after_gap > 0.5 {
-                current = next;
-                at = end;
-                continue;
-            }
-            for flip in lines.iter_mut().take(end).skip(at) {
-                flip.voice = current.voice.clone();
-                flip.name = current.name.clone();
-                flip.role = current.role.clone();
-                flip.hidden = current.hidden;
-                flip.color = current.color.clone();
-                held += 1;
-            }
-            at = end;
-        }
-        index = (index + 1).max(at);
     }
-    held
+    speakers
 }
 
 /// The intro (frames), when the project follows a script.
@@ -1201,6 +1175,26 @@ mod tests {
 
     fn said(words: &[Word], room: Room) -> Vec<String> {
         lines_of("c1", words, room).iter().map(Line::text).collect()
+    }
+
+    #[test]
+    fn a_short_speaker_flip_needs_the_same_voice_on_both_sides_in_one_clip() {
+        let voices = |clip: &str, start: f64, end: f64| {
+            let mut lines = lines_of(
+                "first",
+                &[word("Tell", 0., 0.3, "A"), word("me", 0.4, 0.6, "B")],
+                WIDE,
+            );
+            lines.extend(lines_of(clip, &[word("everything", start, end, "A")], WIDE));
+            held_speakers(&lines)
+                .into_iter()
+                .flat_map(|line| line.voice.as_deref())
+                .collect::<String>()
+        };
+        assert_eq!(voices("first", 0.7, 0.9), "AAA");
+        assert_eq!(voices("first", 1.2, 1.5), "ABA");
+        assert_eq!(voices("other", 0.7, 0.9), "ABA");
+        assert_eq!(voices("other", 0., 0.3), "ABA");
     }
 
     #[test]

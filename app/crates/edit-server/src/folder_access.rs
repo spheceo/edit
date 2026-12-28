@@ -445,22 +445,8 @@ pub async fn before_route(
         .filter(|root| !access.answered(root))
         .cloned()
         .collect();
-    if pattern.starts_with("/api/projects/{id}") {
-        let id = request
-            .uri()
-            .path()
-            .strip_prefix("/api/projects/")
-            .and_then(|rest| rest.split('/').next())
-            .unwrap_or("")
-            .to_owned();
-        let live = match app.store.cached(&id) {
-            Some(live) => Some(live),
-            None => {
-                let store_app = Arc::clone(&app);
-                crate::blocking_option(move || store_app.store.get(&id)).await
-            }
-        };
-        if let Some(live) = live {
+    if let Some(id) = crate::routes::project_in_path(&pattern, request.uri().path()) {
+        if let Some(live) = app.store.load(&id).await {
             let found =
                 access.roots_of_paths(live.project.media.iter().map(|media| media.path.as_str()));
             for root in found {

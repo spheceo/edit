@@ -570,7 +570,7 @@ async fn library_import(Target(app, id): Target, request: Request) -> Reply {
     let media = library::import_sound(&app, &id, &sound, &origin)
         .await
         .map_err(bad)?;
-    let found = blocking(move || app.store.get(&id)).await?;
+    let found = super::read_project(&app, &id).await?;
     let live = found.ok_or_else(|| not_found("no such project"))?;
     let project =
         serde_json::to_value(&*live.project).map_err(|error| failed(error.to_string()))?;

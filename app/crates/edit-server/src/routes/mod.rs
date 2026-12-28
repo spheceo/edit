@@ -121,8 +121,11 @@ pub fn live_or_404(app: &App, id: &str) -> ApiResult<Live> {
 }
 
 pub(crate) async fn load_or_404(app: &App, id: &str) -> ApiResult<Live> {
-    let live = app.store.read_live(id).await.map_err(request_failure)?;
-    accessible(app, live)
+    accessible(app, read_project(app, id).await?)
+}
+
+pub(crate) async fn read_project(app: &App, id: &str) -> ApiResult<Option<Live>> {
+    app.store.read_live(id).await.map_err(request_failure)
 }
 
 fn accessible(app: &App, live: Option<Live>) -> ApiResult<Live> {
@@ -131,6 +134,15 @@ fn accessible(app: &App, live: Option<Live>) -> ApiResult<Live> {
         return Err(crate::http::error::ApiError::forbidden(why));
     }
     Ok(live)
+}
+
+/// Use the same path segment for permission checks and folder access as the handler.
+pub(crate) fn project_in_path(pattern: &str, path: &str) -> Option<String> {
+    if !pattern.starts_with("/api/projects/{id}") {
+        return None;
+    }
+    let segment = path.strip_prefix("/api/projects/")?.split('/').next()?;
+    Some(crate::http::uri::decode_segment(segment))
 }
 
 /// Before every `/api/projects/{id}/…` route: a project the signed-in person
@@ -165,16 +177,9 @@ pub async fn project_guard(
         )
             .into_response();
     }
-    if !pattern.starts_with("/api/projects/{id}") {
+    let Some(id) = project_in_path(pattern, request.uri().path()) else {
         return next.run(request).await;
-    }
-    let id = request
-        .uri()
-        .path()
-        .strip_prefix("/api/projects/")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("")
-        .to_owned();
+    };
     if app.cloud_projects.someone_elses(&id, &who) {
         return crate::http::error::ApiError::forbidden("Someone else signed out here with changes to this that aren't in the cloud yet. They need to sign in here once.",
         )
@@ -183,9 +188,9 @@ pub async fn project_guard(
     if !app.store.restricted() {
         return next.run(request).await;
     }
-    let live = match app.store.read_live(&id).await {
+    let live = match read_project(&app, &id).await {
         Ok(live) => live,
-        Err(error) => return request_failure(error).into_response(),
+        Err(error) => return error.into_response(),
     };
     if let Some(why) = live.and_then(|live| app.store.unavailable_of(&live.project)) {
         return crate::http::error::ApiError::forbidden(why).into_response();
@@ -241,6 +246,20 @@ pub fn short_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_project_is_one_path_segment_even_with_a_nested_route() {
+        let pattern = "/api/projects/{id}/media/{file}";
+        assert_eq!(
+            project_in_path(pattern, "/api/projects/cut%2D1/media/name").as_deref(),
+            Some("cut-1")
+        );
+        assert_eq!(
+            project_in_path("/api/projects/{id}", "/api/projects/a+b").as_deref(),
+            Some("a+b")
+        );
+        assert_eq!(project_in_path("/api/projects", "/api/projects"), None);
+    }
 
     #[test]
     fn short_ids_are_five_base32_letters() {

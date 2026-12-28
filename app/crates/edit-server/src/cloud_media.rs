@@ -2918,11 +2918,7 @@ struct Wanted {
 async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>), String> {
     let port = app.port();
     let cache = app.store.cache_dir();
-    let live = {
-        let (app, id) = (Arc::clone(app), id.to_owned());
-        crate::blocking(move || app.store.get(&id)).await?
-    }
-    .ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let mut wanted = Vec::new();
     let mut errors = Vec::new();
     for media in &live.project.media {
@@ -3246,11 +3242,7 @@ async fn backfill_for_peer(app: &Arc<App>, id: &str) -> Result<(), Backfill> {
 }
 
 async fn backfill_now(app: &Arc<App>, id: &str, mode: BackfillMode) -> Result<Value, Backfill> {
-    let live = {
-        let (app, id) = (Arc::clone(app), id.to_owned());
-        crate::blocking(move || app.store.get(&id)).await?
-    }
-    .ok_or_else(|| "no such project".to_owned())?;
+    let live = app.store.require(id).await?;
     let peer_body = if mode == BackfillMode::Peer {
         Some(
             crate::cloud_projects::cloud_body(app, id)
@@ -4045,11 +4037,7 @@ pub fn archive_here(app: &App, id: &str, archived: &HashSet<String>) -> u64 {
 /// is fetched again from where it came from (refetch.rs, failing the restore while it can't, so its mark stays and the
 /// next look tries again); a disk's file the cloud lost that isn't on this machine can't come back (named, returned).
 pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, String> {
-    let live = {
-        let (app, id) = (Arc::clone(app), id.to_owned());
-        crate::blocking(move || app.store.get(&id)).await?
-    }
-    .ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let mut away = Vec::new();
     for media in live
         .project

@@ -328,11 +328,9 @@ async fn latest_batch(Target(app, id): Target) -> Reply {
 }
 
 async fn export_ranges(Target(app, id): Target, request: Request) -> Reply {
-    let live = {
-        let app = Arc::clone(&app);
-        blocking(move || app.store.get(&id)).await?
-    }
-    .ok_or_else(|| bad("no such project"))?;
+    let live = super::read_project(&app, &id)
+        .await?
+        .ok_or_else(|| bad("no such project"))?;
     let body = Body::read(request).await?;
     let mode = match body.value("mode")?.as_ref().and_then(Value::as_str) {
         Some("each") => Mode::Each,

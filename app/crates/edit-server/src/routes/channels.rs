@@ -275,10 +275,7 @@ fn check_move_turn(app: &App, id: &str) -> ApiResult<()> {
 }
 
 async fn move_project(Target(app, (key, id)): Target<(String, String)>) -> Reply {
-    let found = {
-        let (app, id) = (Arc::clone(&app), id.clone());
-        blocking(move || app.store.get(&id)).await?
-    };
+    let found = super::read_project(&app, &id).await?;
     let Some(found) = found else {
         return Err(not_found(
             "This edit isn't on this computer: open it here once, then move it.",
@@ -636,12 +633,9 @@ async fn move_into_group(Target(app, _key): Target, request: Request) -> Reply {
 async fn watermarks(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Reply {
     let id = param(raw.as_deref(), "project").filter(|id| !id.is_empty());
     let channel = match id {
-        Some(id) => {
-            let app = Arc::clone(&app);
-            blocking(move || app.store.get(&id).map(|live| live.project.channel.clone()))
-                .await?
-                .flatten()
-        }
+        Some(id) => super::read_project(&app, &id)
+            .await?
+            .and_then(|live| live.project.channel.clone()),
         None => None,
     };
     let (given, ()) = tokio::join!(

@@ -106,6 +106,9 @@ function rustCode(text: string): string {
 /** `edit/` prefixes a build names without writing there: cloud.rs shapes a script's key as `edit/scripts/` only to check it. */
 const NOT_WRITTEN = new Set(["edit/scripts/"]);
 
+/** Paths a build ends with one of a few words, not an id: each word is asked for, as a made-up one isn't routed. */
+const ENDS_WITH: Record<string, string[]> = { "/v1/kanban/": ["read", "change", "add"] };
+
 export type Route = { method: string | null; path: string };
 export type Call = { kind: string | null; name: string };
 
@@ -118,6 +121,7 @@ export function asks(files: { path: string; text: string }[]): { routes: Route[]
     // A path built on (`/v1/cloud/${path}`, `/v1/remover/jobs/${id}`, Rust's "/v1/cloud/r2/{key}"): its static part, any one segment after it.
     let path = raw.split(/[?${]/u)[0]!;
     if (path === "/v1/" || path === "/v1/cloud/" || path === "/v1/cloud/writer/" || path === "/v1/cloud/scripts/") return;
+    if (Object.hasOwn(ENDS_WITH, path)) return ENDS_WITH[path]!.forEach((word) => route(method, path + word));
     if (path.endsWith("/")) path += "x";
     const key = `${method ?? "*"} ${path}`;
     if (!routes.has(key)) routes.set(key, { method, path });
@@ -288,7 +292,7 @@ it("tells older clients to fall back to local removal", async () => {
 describe("the comb", () => {
   it("finds routes with their methods, built paths, cloud functions with their kinds, and edit/ prefixes", () => {
     const found = asks([
-      { path: `${SERVERS[0]!.dir}a.ts`, text: 'relay.json("GET", `/v1/ideas/lanes?${on}`); relay.call("POST", "/v1/speech", body); fetch(`/v1/remover/jobs/${id}`); relayJson("r2/presign", {}); cloud.mutation("edit:commitProject", {}); const key = `edit/exports/${id}`; const x = "https://api.elevenlabs.io/v1/speech-to-text";' },
+      { path: `${SERVERS[0]!.dir}a.ts`, text: 'relay.json("GET", `/v1/ideas/lanes?${on}`); relay.call("POST", "/v1/speech", body); fetch(`/v1/remover/jobs/${id}`); fetch(`/v1/kanban/${does}`); relayJson("r2/presign", {}); cloud.mutation("edit:commitProject", {}); const key = `edit/exports/${id}`; const x = "https://api.elevenlabs.io/v1/speech-to-text";' },
       { path: `${SERVERS[0]!.dir}writer/cloud.ts`, text: 'call("convex", { kind: "query", path: "writer:getScript" })' },
     ]);
     expect(found.routes).toEqual(
@@ -296,6 +300,9 @@ describe("the comb", () => {
         { method: "GET", path: "/v1/ideas/lanes" },
         { method: "POST", path: "/v1/speech" },
         { method: null, path: "/v1/remover/jobs/x" },
+        { method: null, path: "/v1/kanban/read" },
+        { method: null, path: "/v1/kanban/change" },
+        { method: null, path: "/v1/kanban/add" },
         { method: "POST", path: "/v1/cloud/r2/presign" },
         { method: "POST", path: "/v1/cloud/writer/convex" },
       ]),

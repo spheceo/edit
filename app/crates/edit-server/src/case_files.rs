@@ -11,7 +11,7 @@ use futures_util::future::join_all;
 
 use crate::drive_import::{self, Found};
 use crate::mcp::registry::{text, Answer, Content, ToolCall};
-use crate::mcp::tools::common::{blocking, live, strings};
+use crate::mcp::tools::common::{blocking, strings};
 use crate::{App, ResultMessage};
 
 /// The most files listed, and photos looked at, in one call.
@@ -44,8 +44,8 @@ fn folders_named(script: &str) -> Vec<String> {
 }
 
 /// The folders of the case `project` is an edit of.
-async fn folders_of(app: &App, project: &str) -> Result<Vec<String>, String> {
-    let live = live(app, project)?;
+async fn folders_of(call: &ToolCall) -> Result<Vec<String>, String> {
+    let live = call.live().await?;
     let script = live
         .project
         .script
@@ -57,7 +57,7 @@ async fn folders_of(app: &App, project: &str) -> Result<Vec<String>, String> {
         .as_deref()
         .and_then(crate::project_script::script_of_source)
     {
-        let written = crate::script_handoff::fetch_script(app, id).await?;
+        let written = crate::script_handoff::fetch_script(&call.app, id).await?;
         named = format!("{written}\n{named}");
     }
     let folders = folders_named(&named);
@@ -256,7 +256,7 @@ pub async fn case_files(call: ToolCall) -> Answer {
     }
     let mut all = Vec::new();
     let mut failed = Vec::new();
-    for folder in folders_of(app, &call.project).await? {
+    for folder in folders_of(&call).await? {
         match drive_import::everything_in(app, &folder).await {
             Ok(found) => all.extend(found),
             Err(why) => failed.push(format!("folder {folder}: {why}")),

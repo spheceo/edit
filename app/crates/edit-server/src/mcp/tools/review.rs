@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use edit_core::{Clip, ClipContent, MediaKind, Project, ScriptBlock};
 use serde_json::{json, Map, Value};
 
-use super::common::{fixed, live, round};
+use super::common::{fixed, round};
 use super::edit::marker_listing;
 use super::look::draw;
 use crate::mcp::registry::{image, int_of, text, Answer, Content, ToolCall};
@@ -756,7 +756,7 @@ pub async fn get_edit_context(call: ToolCall) -> Answer {
     let app = std::sync::Arc::clone(&call.app);
     let id = call.project.clone();
     let _ = crate::spawn_blocking(move || crate::script::sync::catch_up_comments(&app, &id)).await;
-    let found = live(&call.app, &call.project)?;
+    let found = call.live().await?;
     call.app.mcp.show_agent(&found, true);
     // The first time, the timeline's footage is looked at for subtitles of its own.
     crate::burned_subtitles::prepare(
@@ -867,7 +867,7 @@ async fn review_sheet(
 
 pub async fn review_edit(call: ToolCall) -> Answer {
     let frames = review_frames(call.args.get("frames"))?;
-    let found = live(&call.app, &call.project)?;
+    let found = call.live().await?;
     // Its footage's real sharpness measured first (bounded), so the audit's zoom check knows a soft source (#161).
     crate::sharpness::ensure(&call.app, &found.project).await;
     call.app.mcp.show_agent(&found, true);
@@ -896,11 +896,11 @@ pub async fn review_edit(call: ToolCall) -> Answer {
 }
 
 pub async fn finish_edit(call: ToolCall) -> Answer {
-    live(&call.app, &call.project)?;
+    call.live().await?;
     let sided = crate::ears::fix(&call.app, &call.project).await?;
     let words = crate::house_pass::pass(&call.app, &call.project).await?;
     let gunfire = crate::gunfire_pass::pass(&call.app, &call.project).await?;
-    let latest = live(&call.app, &call.project)?;
+    let latest = call.live().await?;
     crate::sharpness::ensure(&call.app, &latest.project).await;
     call.app.media.ensure_project(&latest.project);
     Ok(text(stable_stringify(&json!({

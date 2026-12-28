@@ -7,17 +7,6 @@ use serde_json::Value;
 use crate::mcp::registry::ToolCall;
 use crate::mcp::ORIGIN;
 use crate::store::Live;
-use crate::App;
-
-/// The project as it is now; `missing` when it's gone.
-pub fn live(app: &App, id: &str) -> Result<Live, String> {
-    live_or(app, id, "project vanished")
-}
-
-pub fn live_or(app: &App, id: &str, missing: &str) -> Result<Live, String> {
-    app.store.get(id).ok_or_else(|| missing.to_owned())
-}
-
 /// The agent's save of its project: `edit` on a copy under the project's write lock, kept as this tool's change.
 pub fn save<T>(
     call: &ToolCall,

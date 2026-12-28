@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use edit_core::{Clip, ClipContent, Project, ScriptBlock};
 use edit_engine::sheet;
 
-use super::common::{blocking, fixed, live};
+use super::common::{blocking, fixed};
 use super::look::{caption_with, draw, picture, sheet_args};
 use crate::mcp::registry::{Answer, ToolCall};
 
@@ -117,7 +117,7 @@ fn is_voiceover(clip: &Clip, voices: &HashSet<&str>) -> bool {
 }
 
 pub async fn check_shots(call: ToolCall) -> Answer {
-    let found = live(&call.app, &call.project)?;
+    let found = call.live().await?;
     let project = &found.project;
     let fps = project.fps();
     let (Some(start), Some(end)) = (call.number("start"), call.number("end")) else {

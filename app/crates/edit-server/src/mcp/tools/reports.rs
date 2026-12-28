@@ -23,7 +23,7 @@ use crate::addons::{self, CATALOGUE};
 use crate::export_capacity::THIS_MACHINE;
 use crate::log_read::{self, LogQuery};
 use crate::mcp::registry::{text, Answer, ToolCall};
-use crate::mcp::tools::common::{blocking, fixed, live, save};
+use crate::mcp::tools::common::{blocking, fixed, save};
 
 /// `read_render_log`.
 pub async fn read_render_log(call: ToolCall) -> Answer {
@@ -256,7 +256,7 @@ fn cut_in_name(name: &str) -> Option<String> {
 
 /// `set_ranges`.
 pub async fn set_ranges(call: ToolCall) -> Answer {
-    let found = live(&call.app, &call.project).map_err(|_| "no such project".to_owned())?;
+    let found = call.app.store.require(&call.project).await?;
     let fps = found.project.fps();
     let length = found.project.duration();
     let wanted: Vec<Range> = if call.flag("cut_ins") == Some(true) {
@@ -327,7 +327,7 @@ pub async fn set_ranges(call: ToolCall) -> Answer {
 /// `addons`: every add-on this channel could have (its edits' first, then its scripts'), on or off, where that comes
 /// from, and its settings.
 pub async fn list_addons(call: ToolCall) -> Answer {
-    let found = live(&call.app, &call.project)?;
+    let found = call.live().await?;
     let Some(channel) = found
         .project
         .channel

@@ -21,7 +21,7 @@ use edit_engine::render::{self, RgbaImage};
 use edit_engine::sheet;
 use serde_json::Value;
 
-use super::common::{blocking, fixed, floor, live};
+use super::common::{blocking, fixed, floor};
 use crate::effects::look::MediaFrames;
 use crate::mcp::look_wait::{until, Footage, LOOK_WAIT};
 use crate::mcp::path_guard::{self, Want};
@@ -218,7 +218,7 @@ async fn wait_effects(call: &ToolCall, project: &Project, frames: &[i64]) -> Res
 }
 
 pub async fn render_frame(call: ToolCall) -> Answer {
-    let mut found = live(&call.app, &call.project)?;
+    let mut found = call.live().await?;
     let fps = found.project.fps();
     let frame = call
         .int("frame")
@@ -226,7 +226,7 @@ pub async fn render_frame(call: ToolCall) -> Answer {
         .unwrap_or(0);
     if call.flag("wait_for_effects") == Some(true) {
         wait_effects(&call, &found.project, &[frame]).await?;
-        found = live(&call.app, &call.project)?;
+        found = call.live().await?;
     }
     let deadline = Instant::now() + LOOK_WAIT;
     let code = call
@@ -354,7 +354,7 @@ async fn dense_sheets(call: &ToolCall, found: &Live, every: f64) -> Answer {
     let refreshed;
     let found = if call.flag("wait_for_effects") == Some(true) {
         wait_effects(call, &found.project, &frames).await?;
-        refreshed = live(&call.app, &call.project)?;
+        refreshed = call.live().await?;
         &refreshed
     } else {
         found
@@ -432,7 +432,7 @@ async fn dense_sheets(call: &ToolCall, found: &Live, every: f64) -> Answer {
 }
 
 pub async fn contact_sheet(call: ToolCall) -> Answer {
-    let found = live(&call.app, &call.project)?;
+    let found = call.live().await?;
     let fps = found.project.fps();
     // Dense: every `every_s` seconds (or `fps` frames a second), at most two a second.
     let every = call
@@ -486,7 +486,7 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
     };
     let found = if call.flag("wait_for_effects") == Some(true) {
         wait_effects(&call, &found.project, &frames).await?;
-        live(&call.app, &call.project)?
+        call.live().await?
     } else {
         found
     };
@@ -642,7 +642,7 @@ fn media_sheet(
 
 pub async fn look_at_media(call: ToolCall) -> Answer {
     let deadline = Instant::now() + LOOK_WAIT;
-    let found = live(&call.app, &call.project)?;
+    let found = call.live().await?;
     let (mut media, label) = match call.trimmed("path") {
         Some(path) => {
             // Edit's own agents only look at what path_guard lets them read, at its real place.

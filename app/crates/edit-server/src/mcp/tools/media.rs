@@ -14,7 +14,7 @@ use std::sync::Arc;
 use edit_core::{Clip, ClipContent, LibraryKind, Project, TrackKind};
 use serde_json::{json, Value};
 
-use super::common::{blocking, fixed, floor, live, round, save, strings};
+use super::common::{blocking, fixed, floor, round, save, strings};
 use super::project::free_track_from;
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::{App, ResultMessage};
@@ -343,7 +343,7 @@ pub async fn add_from_library(call: ToolCall) -> Answer {
     let Some(sound_id) = call.owned_string("id") else {
         return Err("id is required".into());
     };
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let times = sound_times(&project, &call.args)?;
     let sound = crate::library::find(&call.app, &sound_id).await?;
     let media_id =
@@ -355,7 +355,7 @@ pub async fn add_from_library(call: ToolCall) -> Answer {
     let loudness = call.number("loudness");
     let under = call.number("under_speech");
     let (gain, level) = if loudness.is_some() || under.is_some() {
-        let current = live(&call.app, &call.project)?.project;
+        let current = call.live().await?.project;
         let id = media_id.clone();
         blocking(move||{
         let (target,prefix)=if let Some(value)=loudness{(value,String::new())}else{
@@ -388,10 +388,7 @@ pub async fn add_from_library(call: ToolCall) -> Answer {
     let name = sound.name.clone();
     // Typing is cut to the lines it's placed on, from where its file is heard.
     let waves = {
-        let (app, project) = (
-            Arc::clone(&call.app),
-            live(&call.app, &call.project)?.project,
-        );
+        let (app, project) = (Arc::clone(&call.app), call.live().await?.project);
         blocking(move || Ok(crate::checks::sounds::typing_waves(&app, &project))).await?
     };
     let (_, said) = save(&call, |project| {
@@ -453,7 +450,7 @@ pub async fn add_sound_effect(call: ToolCall) -> Answer {
         )
         .into());
     };
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let times = sound_times(&project, &call.args)?;
     #[allow(clippy::cast_possible_truncation)]
     let volume_db = call.number_or_zero("volume_db") as f32;
@@ -506,7 +503,7 @@ pub async fn voice_polish(call: ToolCall) -> Answer {
     if preset != "crisp" && preset != "none" {
         return Err("preset is \"crisp\" or \"none\" (\"none\" takes it off)".into());
     }
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let mut sounds: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if call.flag("all_voiceovers") == Some(true) {
         for clip in &project.clips {
@@ -593,7 +590,7 @@ pub async fn voice_polish(call: ToolCall) -> Answer {
 }
 
 pub async fn measure_audio(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let fps = project.fps();
     let start = round(call.number_or_zero("start") * fps);
     let end = call
@@ -721,7 +718,7 @@ pub async fn measure_audio(call: ToolCall) -> Answer {
 }
 
 pub async fn media_masks(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let Some(id) = call.owned_string("media_id") else {
         return Err("media_id is required".into());
     };

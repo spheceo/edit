@@ -26,7 +26,7 @@ use serde_json::{json, Map, Value};
 use crate::coming::{self, Kind};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
-use crate::mcp::tools::common::{blocking, live};
+use crate::mcp::tools::common::blocking;
 use crate::{App, ResultMessage};
 
 type Fields = Map<String, Value>;
@@ -297,7 +297,7 @@ pub async fn search_broll(call: ToolCall) -> Answer {
         }
     };
     let (app, project) = (&call.app, call.project.as_str());
-    live(app, project)?;
+    call.live().await?;
     if queries.is_empty() {
         return Ok(text(stable_stringify(&json!({
             "inventory": Value::Object(kept(app, project)),
@@ -571,7 +571,7 @@ pub async fn import_broll(call: ToolCall) -> Answer {
     // The whole batch checked before anything downloads.
     let ranges: Vec<Range> = ranges.iter().map(range_of).collect::<Result<_, _>>()?;
     let (app, project) = (&call.app, call.project.as_str());
-    live(app, project)?;
+    call.live().await?;
     let (posts, videos): (Vec<Range>, Vec<Range>) =
         ranges.into_iter().partition(|range| is_post(&range.url));
     let mut sources: Vec<String> = Vec::new();
@@ -632,7 +632,7 @@ pub async fn record_broll_observations(call: ToolCall) -> Answer {
         return Err("observations must be a list".into());
     };
     let (app, project) = (Arc::clone(&call.app), call.project.clone());
-    let found = live(&app, &project)?;
+    let found = call.live().await?;
     for one in &observations {
         let media = one.string("media");
         let ok = media.is_some_and(|media| found.project.media(media).is_some())

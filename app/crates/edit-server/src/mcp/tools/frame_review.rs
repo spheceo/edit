@@ -1,6 +1,6 @@
 //! Read the public Frame.io print page in a temporary Chrome profile. Translate
 //! timecodes at the asset's own frame rate before finding timeline clips.
-use super::common::{blocking, live};
+use super::common::blocking;
 use crate::fields::Fields as _;
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::ResultMessage;
@@ -127,7 +127,7 @@ fn placed(page: &str, project: &Project) -> Result<Vec<Value>, String> {
 
 pub(super) async fn read(call: ToolCall) -> Answer {
     let url = print_url(call.string("url").ok_or("url is required")?)?;
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let browsers = call.app.effects.browsers.clone();
     let comments = blocking(move || {
         let binary = crate::browser::chrome::headless_binary(&browsers)

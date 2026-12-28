@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::mcp::registry::{text, Answer, Handler, ToolCall};
 use crate::mcp::stable_stringify;
-use crate::mcp::tools::common::{fixed, live, save, strings};
+use crate::mcp::tools::common::{fixed, save, strings};
 use crate::App;
 
 /// How long `reset_edit` waits for the person's answer.
@@ -307,7 +307,7 @@ fn frames_of(project: &Project, seconds: f64) -> i64 {
 }
 
 async fn tighten_voiceover(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let from = call
         .number("start")
         .map_or(0, |start| frames_of(&project, start));
@@ -340,7 +340,7 @@ async fn tighten_voiceover(call: ToolCall) -> Answer {
 }
 
 async fn speed_voiceover(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let fps = project.fps();
     let frame = |key: &str| -> Result<i64, String> {
         call.number(key)
@@ -388,7 +388,7 @@ async fn skip_footage(call: ToolCall) -> Answer {
 }
 
 async fn generate_voiceover(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let home = call.app.store.home().to_path_buf();
     if let Some(hold) = crate::project_script::held_for(&home, &project) {
         let lines: Vec<String> = project
@@ -419,7 +419,7 @@ async fn generate_voiceover(call: ToolCall) -> Answer {
                 listed.join("\n")
             )));
         }
-        let current = live(&call.app, &call.project)?.project;
+        let current = call.live().await?.project;
         if current.script != project.script || current.channel != project.channel {
             return Err(
                 "The narration draft changed. Review the new lines before generating voice.".into(),
@@ -433,7 +433,7 @@ async fn generate_voiceover(call: ToolCall) -> Answer {
 
 async fn recover_project(call: ToolCall) -> Answer {
     let prepare = call.flag("prepare") == Some(true);
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let mut failures = Vec::new();
     let used: Vec<String> = crate::subtitles::footage_sound(&project, 0, project.duration())
         .iter()
@@ -488,7 +488,7 @@ async fn recover_project(call: ToolCall) -> Answer {
             failures.push(json!({"step": "voice-over", "error": error}));
         }
     }
-    let now = live(&call.app, &call.project)?;
+    let now = call.live().await?;
     let present: std::collections::HashSet<_> = now
         .project
         .clips
@@ -554,7 +554,7 @@ async fn insert_compilation_case(call: ToolCall) -> Answer {
     {
         return Err("source must be one complete Drive, YouTube, Google Doc, Trello or review (feedback.spheceo.com/r/…) URL.".into());
     }
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     if call.app.project_scripts.working(&call.project) {
         return Err("Wait for the project's current script import to finish.".into());
     }
@@ -582,14 +582,16 @@ async fn insert_compilation_case(call: ToolCall) -> Answer {
             crate::script_layout::queue_case(project, &parsed, &ask)
         })?;
     }
-    let pending = live(&call.app, &call.project)
+    let pending = call
+        .live()
+        .await
         .is_ok_and(|live| crate::project_script::pending_case(&live.project));
     if pending {
         crate::project_script::start(&call.app, &call.project, false);
     } else {
         crate::voiceover::generate_case(&call.app, &call.project, &request).await?;
     }
-    let saved = live(&call.app, &call.project)?;
+    let saved = call.live().await?;
     Ok(text(stable_stringify(&json!({
         "request_id": request,
         "rev": saved.rev,
@@ -657,7 +659,7 @@ pub async fn reset(app: &std::sync::Arc<App>, id: &str) -> Result<(usize, String
 }
 
 async fn reset_edit(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     if project.script.is_none() {
         return Err(
             "this project wasn't started from a script, so there's no first layout to go back to"

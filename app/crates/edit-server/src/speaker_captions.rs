@@ -1816,7 +1816,7 @@ fn intro_span(project: &Project) -> (i64, i64) {
 }
 
 pub async fn caption_speakers_tool(call: ToolCall) -> Answer {
-    let project = crate::mcp::tools::common::live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let fps = project.fps();
     let (intro_from, intro_to) = intro_span(&project);
     let from = call
@@ -1825,7 +1825,7 @@ pub async fn caption_speakers_tool(call: ToolCall) -> Answer {
     let to = call
         .number("end")
         .map_or(intro_to, |end| frame_of(end, fps));
-    captions::keep_look(&call)?;
+    captions::keep_look(&call).await?;
     let summary = caption_speakers(&call.app, &call.project, from, to).await?;
     Ok(text(format!(
         "captioned {}–{}s: {}",
@@ -1836,7 +1836,7 @@ pub async fn caption_speakers_tool(call: ToolCall) -> Answer {
 }
 
 pub async fn place_captions_tool(call: ToolCall) -> Answer {
-    let project = crate::mcp::tools::common::live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let fps = project.fps();
     let from = call.number("start").map_or(0, |start| frame_of(start, fps));
     let to = call

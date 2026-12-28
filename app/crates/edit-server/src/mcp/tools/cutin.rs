@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use super::{
-    common::{blocking, clip_from, live, round, save},
+    common::{blocking, clip_from, round, save},
     footage,
     project::free_track_from,
 };
@@ -643,7 +643,7 @@ pub fn operation(
 
 pub async fn cover(call: ToolCall) -> Answer {
     let mut args = super::common::object_of(Some(&call.args));
-    trim_openings(&live(&call.app, &call.project)?.project, &mut args).await?;
+    trim_openings(&call.live().await?.project, &mut args).await?;
     let mut smooth = Vec::new();
     let (_, mut report) = save(&call, |project| {
         let report = operation(project, &args, &mut smooth)?;

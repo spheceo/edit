@@ -22,7 +22,7 @@ use edit_core::{ClipContent, MediaKind, Project};
 use edit_engine::mix::{self, RATE};
 use edit_engine::screen_text::{self, Seen};
 
-use super::common::{blocking, fixed, live};
+use super::common::{blocking, fixed};
 use crate::checks::onscreen::{is_of, showings, CLEAN_EDGE as EDGE};
 use crate::clean::Looked;
 use crate::clean_view::{covers_of, pieces_of, seen_rect, Rect};
@@ -168,7 +168,7 @@ fn percents(area: Rect) -> String {
 }
 
 pub async fn find_leftover_text(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let from = call.number_or_zero("start").max(0.0);
     #[allow(clippy::cast_precision_loss)]
     let whole = project.duration() as f64 / project.fps();
@@ -826,7 +826,7 @@ async fn words_in(app: &Arc<App>, samples: Vec<f32>, start: f64) -> Result<Strin
 }
 
 pub async fn check_sound(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     #[allow(clippy::cast_precision_loss)]
     let whole = project.duration() as f64 / project.fps();
     let start = call.number("start").ok_or("start is required")?.max(0.0);

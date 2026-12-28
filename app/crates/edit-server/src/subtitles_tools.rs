@@ -23,7 +23,7 @@ use crate::http::body::{bad_shape, kind_of, Body};
 use crate::http::error::{bad, ApiResult};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
-use crate::mcp::tools::common::{live, save};
+use crate::mcp::tools::common::save;
 use crate::routes::{load_or_404, raw_json};
 use crate::subtitles::{self, Options, UnderFaces, DEFAULT_HOLD_MS};
 use crate::App;
@@ -82,7 +82,7 @@ pub fn questioning(
 
 /// The agent's `repack_subtitles`.
 pub async fn repack_subtitles(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let fps = project.fps();
     let (from, to) = span(&call, fps, 0, project.duration());
     let burned_in = BurnedIn::of(call.arg("burned_in"))?;
@@ -167,7 +167,7 @@ pub fn lock_subtitles(project: &mut Project, from: i64, to: i64) -> usize {
 /// The agent's `place_subtitles`: an edit's (it has a script) subtitles back at the bottom middle; a subtitled video's
 /// off the faces under them (`faces::place_subtitles`).
 pub async fn place_subtitles(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let (from, to) = span(&call, project.fps(), 0, project.duration());
     if project.script.is_none() {
         let report = crate::faces::place_subtitles(&call.app, &call.project, from, to).await?;
@@ -217,7 +217,7 @@ pub async fn one_line_subtitles(call: ToolCall) -> Answer {
 
 /// The agent's `set_segments`: what each stretch of a subtitled video is; the gaps are footage.
 pub async fn set_segments(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let fps = project.fps();
     let total = project.duration();
     let Some(list) = call.arg("segments").and_then(Value::as_array) else {
@@ -261,7 +261,7 @@ pub async fn set_segments(call: ToolCall) -> Answer {
 
 /// The agent's `mute_house_words`.
 pub async fn mute_house_words(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let fps = project.fps();
     let (from, to) = span(&call, fps, 0, project.duration());
     let neglect = call.flag("neglect") == Some(true);

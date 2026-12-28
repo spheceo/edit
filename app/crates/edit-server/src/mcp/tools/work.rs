@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::common::{fixed, live};
+use super::common::fixed;
 use crate::jobs::{chunk_progress, key_of, State};
 use crate::mcp::path_guard::{self, normalize, Want};
 use crate::mcp::registry::{text, Answer, ToolCall};
@@ -32,7 +32,7 @@ const MOST_S: u64 = 240;
 pub async fn export(call: ToolCall) -> Answer {
     let options = crate::exports::options_of(call.arg("options"))
         .map_err(|error| format!("export options: {error}"))?;
-    let found = live(&call.app, &call.project)?;
+    let found = call.live().await?;
     let home = call.app.store.home().to_path_buf();
     let fallback = crate::export_folder::default_export_path(&home, &found.project);
     let folder = fallback
@@ -357,7 +357,7 @@ pub(super) fn report_background(app: &App, project: &str, report: &mut Value) {
 }
 
 pub async fn wait(call: ToolCall) -> Answer {
-    live(&call.app, &call.project)?;
+    call.live().await?;
     let named: Vec<String> = call.args.strings("for");
     let kinds: Vec<&str> = if named.is_empty() {
         WORK.to_vec()

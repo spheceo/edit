@@ -28,7 +28,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use super::common::{blocking, fixed, live, save, strings};
+use super::common::{blocking, fixed, save, strings};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::{diag, App, ResultMessage};
 
@@ -174,7 +174,7 @@ pub(crate) fn footage_loudness(project: &Project) -> Result<f64, String> {
 
 pub async fn set_loudness(call: ToolCall) -> Answer {
     let ids = strings(call.args.get("clip_ids"), "")?;
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let given = call.number("loudness");
     let (target, gains) = blocking(move || {
         let target = match given {
@@ -419,7 +419,7 @@ fn level_footage_of(
 }
 
 pub async fn level_footage(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let untouched = call.flag("only_untouched") == Some(true);
     let target = call.number("loudness");
     let app = Arc::clone(&call.app);

@@ -381,7 +381,7 @@ fn in_video_style(width: u32, height: u32) -> TextStyle {
 
 /// Keeps the look a tool's `look` asks for on the project, when given: what its later subtitle and caption runs
 /// follow.
-pub(crate) fn keep_look(call: &ToolCall) -> Result<(), String> {
+pub(crate) async fn keep_look(call: &ToolCall) -> Result<(), String> {
     let Some(given) = call.arg("look") else {
         return Ok(());
     };
@@ -390,7 +390,7 @@ pub(crate) fn keep_look(call: &ToolCall) -> Result<(), String> {
         Some(IN_VIDEO) => Some(IN_VIDEO.to_owned()),
         _ => return Err(format!("look is \"house\" (words in a box, the speaker's label above) or \"{IN_VIDEO}\" (white Gabarito, no box or label; the intro's captions in each speaker's colour), as the channel's teaching says")),
     };
-    let now = crate::mcp::tools::common::live(&call.app, &call.project)?.project;
+    let now = call.live().await?.project;
     if now.subtitle_look != look {
         crate::mcp::tools::common::save(call, |project| {
             project.subtitle_look = look;
@@ -1070,7 +1070,7 @@ fn frame_of(seconds: f64, fps: f64) -> i64 {
 
 /// The agent's `add_subtitles`: after the intro to the end by default.
 pub async fn add_subtitles(call: ToolCall) -> Answer {
-    let project = crate::mcp::tools::common::live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let fps = project.fps();
     let intro_end = intro(&project).map_or(0, |(_, end)| end);
     let from = call
@@ -1080,7 +1080,7 @@ pub async fn add_subtitles(call: ToolCall) -> Answer {
         .number("end")
         .map_or(project.duration(), |at| frame_of(at, fps));
     let burned_in = BurnedIn::of(call.arg("burned_in"))?;
-    keep_look(&call)?;
+    keep_look(&call).await?;
     let neglect = call.flag("neglect") == Some(true);
     let missing_only = call.flag("missing_only") == Some(true);
     let summary = subtitles(

@@ -34,7 +34,7 @@ use edit_core::{Clip, ClipContent, Keyframe, Project, SoundChannel, TrackKind};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
-use super::common::{clip_from, clip_json, live};
+use super::common::{clip_from, clip_json};
 use super::edit::with_sound;
 use super::project::{
     every_overlap, free_track, merge_clip, placed_key, play_key, runs_out, separate_overlaps,
@@ -1065,7 +1065,7 @@ async fn apply(
     };
     let base = u64::try_from(base).unwrap_or(0);
     let frames = review_frames_of(call)?;
-    let current = live(&call.app, &call.project)?;
+    let current = call.live().await?;
     let was = call.app.mcp.shown(&call.project, base);
     if current.rev != base && was.is_none() {
         return Err(format!(

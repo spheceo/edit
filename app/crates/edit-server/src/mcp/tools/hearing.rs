@@ -14,7 +14,7 @@ use std::time::Duration;
 use edit_core::{ClipContent, Media, MediaKind, Project};
 use serde_json::{json, Value};
 
-use super::common::{blocking, fixed, live};
+use super::common::{blocking, fixed};
 use crate::hearing;
 use crate::hearing_log as log;
 use crate::mcp::registry::{text, Answer, ToolCall};
@@ -40,7 +40,7 @@ fn media_arg<'a>(project: &'a Project, call: &ToolCall) -> Result<&'a Media, Str
 /// The agent asking to transcribe has Scribe hear the file: what's asked (`start`–`end`, else all of it) is heard
 /// where it hasn't been, with the case's names; a file Scribe heard whole says so.
 pub async fn transcribe(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let media = media_arg(&project, &call)?.clone();
     if media.is_sound_effect() {
         return Err(format!(
@@ -241,7 +241,7 @@ pub fn media_words(media: &Media, said: &Transcript, from: f64, to: f64, words: 
 }
 
 pub async fn media_transcript(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let media = media_arg(&project, &call)?.clone();
     let from = number(&call, "start").unwrap_or(0.0);
     let to = number(&call, "end").unwrap_or(f64::MAX);
@@ -337,7 +337,7 @@ pub fn timeline_transcript(app: &App, project: &Project) -> String {
 }
 
 pub async fn read_transcript(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let app = Arc::clone(&call.app);
     Ok(text(
         blocking(move || Ok(timeline_transcript(&app, &project))).await?,
@@ -545,7 +545,7 @@ pub fn find(
 }
 
 pub async fn find_in_footage(call: ToolCall) -> Answer {
-    let project = live(&call.app, &call.project)?.project;
+    let project = call.live().await?.project;
     let query = call
         .string("query")
         .filter(|one| !one.trim().is_empty())

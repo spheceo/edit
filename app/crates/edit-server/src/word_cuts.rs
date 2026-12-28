@@ -379,7 +379,7 @@ fn word_cuts(project: &Project, heard: &HashMap<String, Transcript>) -> Vec<Word
 /// The agent's `extend_clip`.
 pub async fn extend_clip(call: ToolCall) -> Answer {
     let app: &Arc<App> = &call.app;
-    let found = crate::mcp::tools::common::live(app, &call.project)?;
+    let found = call.live().await?;
     let fps = found.project.fps();
     let given: Option<Vec<String>> = match call.args.array("clips") {
         Some(list) => Some(

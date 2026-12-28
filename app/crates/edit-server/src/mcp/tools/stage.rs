@@ -177,8 +177,8 @@ pub fn compact_report(text: &str) -> String {
     }
 }
 
-fn rev_of(call: &ToolCall) -> Option<u64> {
-    call.app.store.get(&call.project).map(|live| live.rev)
+async fn rev_of(call: &ToolCall) -> Option<u64> {
+    call.live().await.ok().map(|live| live.rev)
 }
 
 /// The library sounds named, each fetched once, three at a time (library.ts `prepareSounds`).
@@ -275,7 +275,7 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
         .as_object()
         .is_some_and(|fields| fields.keys().all(|key| REVIEW_ONLY.contains(&key.as_str())));
     let base_rev = call.arg("base_rev").and_then(safe_index);
-    let before = rev_of(&call);
+    let before = rev_of(&call).await;
     // Another section's stage may have saved since this one's agent read the edit: its plan says whether that matters.
     let read = |rev: u64| {
         section.is_some()
@@ -437,8 +437,11 @@ async fn in_tool(call: &ToolCall, tool: &str, args: Value) -> Answer {
 }
 
 /// Whether the edit is still as it was at `rev`: all of it, or a section's stage's own part.
-fn still(call: &ToolCall, section: Option<Section>, rev: u64) -> bool {
-    let Some(now) = call.app.store.get(&call.project) else {
+async fn still(call: &ToolCall, section: Option<Section>, rev: Option<u64>) -> bool {
+    let Some(rev) = rev else {
+        return false;
+    };
+    let Ok(now) = call.live().await else {
         return false;
     };
     now.rev == rev
@@ -469,7 +472,7 @@ async fn run(
         prepare_sounds(call, &ids).await?;
     }
     // A section's plan is held to what changed since it was read as it's applied.
-    if section.is_none() && rev_of(call) != Some(before) {
+    if section.is_none() && rev_of(call).await != Some(before) {
         return Err("Project changed while preparing sounds. Read get_edit_context again.".into());
     }
     for (tool, args) in steps {
@@ -481,7 +484,7 @@ async fn run(
                     .and_then(|report| report.unsigned("rev")),
                 _ => None,
             };
-            if !reported.is_some_and(|rev| still(call, section, rev)) {
+            if !still(call, section, reported).await {
                 return Err(
                     "The edit changed during the audit. Review the latest revision.".into(),
                 );
@@ -497,7 +500,7 @@ async fn run(
         }
         *step += 1;
     }
-    let live = super::common::live(&call.app, &call.project)?;
+    let live = call.live().await?;
     if section.is_some() {
         call.app.mcp.show_agent(&live, true);
     }
@@ -518,7 +521,7 @@ async fn run(
     {
         return Err("No review image returned. Inspect the saved changes again.".into());
     }
-    if !still(call, section, live.rev) {
+    if !still(call, section, Some(live.rev)).await {
         return Err("Timeline changed during review. Recheck the current revision.".into());
     }
     Ok(sheet)

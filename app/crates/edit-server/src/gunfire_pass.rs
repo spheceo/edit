@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
-use crate::mcp::tools::common::{blocking, live};
+use crate::mcp::tools::common::blocking;
 use crate::transcribe::Transcript;
 use crate::App;
 
@@ -487,7 +487,7 @@ fn keep(project: &mut Project, heard: &[Heard], asked: &Asked) -> Vec<Value> {
 /// The agent's `lower_gunfire`.
 #[allow(clippy::cast_precision_loss)]
 pub async fn lower_gunfire(call: ToolCall) -> Answer {
-    let found = live(&call.app, &call.project)?;
+    let found = call.live().await?;
     let end = found.project.duration() as f64 / found.project.fps();
     let (start, stop) = (call.number("start"), call.number("end"));
     let asked = Asked {

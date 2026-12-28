@@ -16,9 +16,7 @@ use edit_core::{
 };
 use serde_json::{json, Map, Value};
 
-use super::common::{
-    self, blocking, clip_from, clip_json, fixed, live, object_of, round, save, strings,
-};
+use super::common::{self, blocking, clip_from, clip_json, fixed, object_of, round, save, strings};
 use super::project::{
     close_gaps, free_track, gap_on_track, gaps_of, linked_with, merge_clip, play_key, runs_out,
     tidy_tracks, touches_people, track_above,
@@ -53,7 +51,7 @@ pub async fn other_projects(call: ToolCall) -> Answer {
 
 /// The project as JSON, a page of its clips at a time when it's big (getProject).
 pub async fn get_project(call: ToolCall) -> Answer {
-    let found = live(&call.app, &call.project)?;
+    let found = call.live().await?;
     call.app.mcp.show_agent(&found, true);
     let project = &found.project;
     let fps = project.fps();
@@ -645,7 +643,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
 
 /// The in and out points (seconds; given as null: cleared).
 pub async fn set_in_out(call: ToolCall) -> Answer {
-    let fps = live(&call.app, &call.project)?.project.fps();
+    let fps = call.live().await?.project.fps();
     let frame = |key: &str| -> Option<Option<i64>> {
         let given = call.args.as_object()?.get(key)?;
         Some(given.as_f64().map(|seconds| round(seconds * fps).max(0)))
@@ -963,7 +961,7 @@ pub async fn still_frame(call: ToolCall) -> Answer {
     let Some(time) = call.number("time") else {
         return Err("time is required".into());
     };
-    let found = common::live_or(&call.app, &call.project, "no such project")?;
+    let found = call.app.store.require(&call.project).await?;
     let Some(media) = found.project.media(&media_id).cloned() else {
         return Err(format!("no media {media_id}").into());
     };
@@ -1355,7 +1353,7 @@ pub fn edit_markers(project: &mut Project, args: &Value) -> Result<Value, String
 /// Marked moments: listed, added and removed (markersTool).
 pub async fn markers(call: ToolCall) -> Answer {
     if call.arg("add").is_none() && call.arg("remove").is_none() {
-        let found = live(&call.app, &call.project)?;
+        let found = call.live().await?;
         return Ok(text(stable_stringify(
             &json!({ "markers": marker_listing(&found.project, None) }),
         )));

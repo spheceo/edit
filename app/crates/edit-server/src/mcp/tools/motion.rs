@@ -17,8 +17,6 @@ use std::time::Duration;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::common::live;
-
 use crate::ask_claude::{self, Question};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
@@ -136,8 +134,8 @@ impl Sample {
     }
 }
 
-fn sample_of(call: &ToolCall) -> Result<(Sample, f64, f64), String> {
-    let found = live(&call.app, &call.project)?;
+async fn sample_of(call: &ToolCall) -> Result<(Sample, f64, f64), String> {
+    let found = call.live().await?;
     let project = &found.project;
     let (start, end) = match (call.number("start"), call.number("end")) {
         (Some(start), Some(end))
@@ -209,13 +207,13 @@ async fn kept(sample: &Sample) -> Option<String> {
 }
 
 pub async fn review_motion(call: ToolCall) -> Answer {
-    let (first, _, _) = sample_of(&call)?;
+    let (first, _, _) = sample_of(&call).await?;
     if let Some(answered) = kept(&first).await {
         return Ok(text(answered));
     }
     drop(first);
     let turn = RENDER.lock().await;
-    let (sample, start, end) = sample_of(&call)?;
+    let (sample, start, end) = sample_of(&call).await?;
     if READING.lock().as_ref() == Some(&sample.saved()) {
         drop(READER.lock().await);
     }

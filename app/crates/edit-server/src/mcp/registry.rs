@@ -139,6 +139,16 @@ impl crate::fields::Fields for ToolCall {
 }
 
 impl ToolCall {
+    /// Get the current stored revision for this tool, including after an
+    /// intervening wait. Cold reads stay off the runtime's worker threads.
+    pub(crate) async fn live(&self) -> Result<crate::store::Live, String> {
+        self.app
+            .store
+            .read_live(&self.project)
+            .await?
+            .ok_or_else(|| "project vanished".to_owned())
+    }
+
     pub fn arg(&self, name: &str) -> Option<&Value> {
         self.args.get(name).filter(|value| !value.is_null())
     }
@@ -295,4 +305,40 @@ pub fn content_json(content: &[Content]) -> Value {
 /// `{type: "text", text}` lines of an answer, joined (tests, `edit tool`).
 pub fn text_of(content: &[Content]) -> String {
     Failure::Refused(content.to_vec()).message()
+}
+
+#[tokio::test]
+async fn a_tool_sees_the_saved_revision_even_after_its_first_read() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::open(&crate::Config::new(home.path())).unwrap();
+    let call = ToolCall {
+        app: app.clone(),
+        tool: "get_project".to_owned(),
+        caller: Caller::in_app(),
+        args: json!({}),
+        project: "case1".to_owned(),
+        scope: Some("case1".to_owned()),
+    };
+    assert_eq!(call.live().await.err().as_deref(), Some("project vanished"));
+    let project = edit_core::Project::new(
+        call.project.clone(),
+        "Draft".into(),
+        edit_core::Settings::default(),
+    );
+    let first = app.store.put(project, "test").unwrap();
+    let cached = call.live().await.unwrap();
+    assert!(Arc::ptr_eq(&first.project, &cached.project));
+    let (saved, ()) = app
+        .store
+        .update(&call.project, "test", |p| {
+            p.name = "Renamed".to_owned();
+            Ok(())
+        })
+        .unwrap();
+    let latest = call.live().await.unwrap();
+    assert_eq!(latest.rev, saved.rev);
+    assert_eq!(latest.project.name, "Renamed");
+    assert_eq!(cached.project.name, "Draft");
+    assert!(app.store.delete(&call.project));
+    assert_eq!(call.live().await.err().as_deref(), Some("project vanished"));
 }

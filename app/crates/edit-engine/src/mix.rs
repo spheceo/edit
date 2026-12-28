@@ -708,9 +708,7 @@ fn mix_windows(
     let mut from = 0;
     let (mut opening, mut reading, mut opened) = (Duration::ZERO, Duration::ZERO, 0);
     while from < total {
-        if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".to_owned());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         let to = (from + window_frames).min(total);
         while let Some(&index) = waiting.peek() {
             let Some(part) = parts.get(index) else {
@@ -1654,9 +1652,7 @@ fn each_block(
             std::thread::sleep(Duration::from_millis(200));
         }
     });
-    if cancel.load(Ordering::Acquire) {
-        return Err("cancelled".to_owned());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     match failure.into_inner() {
         Some(error) => Err(error),
         None => Ok(()),
@@ -2068,9 +2064,7 @@ fn limited_pass(
     let mut raw = vec![0_u8; WINDOW * 8];
     let mut samples = vec![0.0_f32; WINDOW * 2];
     loop {
-        if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".to_owned());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         let mut filled = 0;
         while filled < raw.len() {
             match file.read(raw.get_mut(filled..).unwrap_or_default()) {

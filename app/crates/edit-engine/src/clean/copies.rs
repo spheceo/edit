@@ -85,9 +85,7 @@ impl Encoder<'_> {
     }
 
     fn run(&self, chunks: &[PlannedChunk], hw_dec: bool) -> Result<(), String> {
-        if is_cancelled(self.cancel) {
-            return Err("cancelled".into());
-        }
+        crate::util::check_cancel_flag(self.cancel)?;
         let first = chunks.first().ok_or("No chunks to encode")?;
         let frames = first.f_end - first.f_start;
         let multiple = chunks.len() > 1;
@@ -176,9 +174,7 @@ impl Encoder<'_> {
         let status = child
             .wait()
             .map_err(|e| format!("untouched chunk encode failed: {e}"))?;
-        if is_cancelled(self.cancel) {
-            return Err("cancelled".into());
-        }
+        crate::util::check_cancel_flag(self.cancel)?;
         if !status.success() {
             return Err(format!(
                 "untouched chunk encode failed: {}",

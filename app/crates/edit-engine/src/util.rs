@@ -553,7 +553,16 @@ pub(crate) fn cancelled() -> bool {
 }
 
 pub(crate) fn check_cancel() -> Result<(), String> {
-    if cancelled() {
+    check_cancelled(cancelled())
+}
+
+/// Cleanup jobs may have no stop flag. Exports and mixer workers always have one.
+pub(crate) fn check_cancel_flag<'a>(flag: impl Into<Option<&'a AtomicBool>>) -> Result<(), String> {
+    check_cancelled(flag.into().is_some_and(|flag| flag.load(Ordering::Acquire)))
+}
+
+fn check_cancelled(stopped: bool) -> Result<(), String> {
+    if stopped {
         return Err("cancelled".to_owned());
     }
     Ok(())

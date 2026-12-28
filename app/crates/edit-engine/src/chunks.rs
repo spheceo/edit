@@ -445,9 +445,7 @@ pub fn take(dir: &Path, cancel: &AtomicBool) -> Result<Folder, String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let began = Instant::now();
     loop {
-        if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".to_owned());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         if IN_USE.lock().insert(dir.to_owned()) {
             return Ok(Folder {
                 dir: dir.to_owned(),
@@ -1281,8 +1279,8 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "83b3a788a0c54c1a";
-    const SOUND_SOURCE_SEEN: &str = "41bdc0b75e97ef8b";
+    const RENDER_SOURCE_SEEN: &str = "15e720886ae140ee";
+    const SOUND_SOURCE_SEEN: &str = "3cc0aae0cfbc825b";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {

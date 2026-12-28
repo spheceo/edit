@@ -3360,9 +3360,7 @@ fn export_with_archive_watched(
             return Err(said);
         }
     }
-    if cancel.load(Ordering::Acquire) {
-        return Err("cancelled".to_owned());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     std::fs::rename(&temporary.0, output).map_err(|error| error.to_string())?;
     if let (Some((chunks, sound, whole)), Some(held)) = (made, folder.as_ref()) {
         let dir = held.dir();
@@ -3864,9 +3862,7 @@ fn export_chunked(
             })
         })?,
     };
-    if cancel.load(Ordering::Acquire) {
-        return Err("cancelled".to_owned());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     // Chunks joined without re-encoding need one codec setup: each file's
     // read once (every chunk copied from the last export is the same file,
     // probed again for each: 45 ms a probe).
@@ -4062,9 +4058,7 @@ pub fn render_chunks(
             .map(|chunk| (chunks::made(&dir, &chunk.key, extension), chunk.frames()))
             .collect();
         let incomplete = crate::util::killed_on_cancel(cancel, || chunks::not_whole(&made));
-        if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".to_owned());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         if let Some((file, why)) = incomplete.into_iter().next() {
             let _ = std::fs::remove_file(&file);
             return Err(format!(
@@ -4353,9 +4347,7 @@ fn export_with(
             &mut |done| progress(before + done * (1.0 - before)),
         )?;
     }
-    if cancel.load(Ordering::Acquire) {
-        return Err("cancelled".to_owned());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     if let Some(picture_file) = &picture_file {
         crate::log::time_on("export", "export: join", &project.id, || {
             join(
@@ -5364,9 +5356,7 @@ struct Readback {
 /// and Stop releases the receiver even while the sender is inside a media call.
 fn receive_frame<T>(rx: &mpsc::Receiver<T>, cancel: &AtomicBool) -> Result<Option<T>, String> {
     loop {
-        if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".to_owned());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(item) => return Ok(Some(item)),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
@@ -5544,9 +5534,7 @@ fn side_by_side(
             }
         }
     });
-    if cancel.load(Ordering::Acquire) {
-        return Err("cancelled".to_owned());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     if let Some(error) = failed.into_inner() {
         return Err(error);
     }
@@ -5728,9 +5716,7 @@ fn render_frames_watched(
                     }
                     chunk_frames += 1;
                 }
-                if cancel.load(Ordering::Acquire) {
-                    return Err("cancelled".to_owned());
-                }
+                crate::util::check_cancel_flag(cancel)?;
                 feed_peaks(&mut renderer, project, &planned.scene, cache);
                 for (clip, decode) in &planned.decodes {
                     match decode {
@@ -5843,9 +5829,7 @@ fn render_frames_watched(
                     progress(done as f32 / total as f32);
                 }
             }
-            if cancel.load(Ordering::Acquire) {
-                return Err("cancelled".to_owned());
-            }
+            crate::util::check_cancel_flag(cancel)?;
             chunk_span(chunk_frames, chunk_from, (on_plan, on_decode, on_encode));
             crate::log::info(
                 "export",

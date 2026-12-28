@@ -3,9 +3,7 @@
 //! chunk length. Only a bounded amount of fitted geometry lives across the
 //! scan/encode boundary. A cache hit needs no decoder and no model state.
 
-use super::{
-    is_cancelled, overlays, run_with_cancel, DetectOutput, Detection, Unsure, USED_MARGIN_SECONDS,
-};
+use super::{overlays, run_with_cancel, DetectOutput, Detection, Unsure, USED_MARGIN_SECONDS};
 use edit_clean::overlays::{Flashes, Options, Plan, Reference};
 use std::{
     collections::HashMap,
@@ -152,9 +150,7 @@ impl Prepared {
                 return Ok(Arc::clone(found));
             }
         }
-        if is_cancelled(cancel) {
-            return Err("cancelled".into());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         if self.size.0 < 96 || self.size.1 < 96 || self.total < 4 {
             if !options.guides.is_empty() || options.remove_timestamp {
                 return Err("This footage is too small or too short to verify an overlay".into());
@@ -179,9 +175,7 @@ impl Prepared {
             seen.is_none(),
             cancel,
         )?;
-        if is_cancelled(cancel) {
-            return Err("cancelled".into());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         // One rounding tick at EOF is possible on VFR sources. Losing a
         // whole stretch must never enter the cache as a negative detection.
         let expected = (duration * rate).round() as usize;
@@ -203,9 +197,7 @@ impl Prepared {
             found
         });
         let plan = Plan::fit_window(reference, &shot, duration, options, &seen)?;
-        if is_cancelled(cancel) {
-            return Err("cancelled".into());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         Ok(Arc::new(plan))
     }
 }
@@ -223,9 +215,7 @@ pub fn detect_ranges(
     progress: impl Fn(f64) + Sync,
 ) -> Result<(DetectOutput, Prepared, Coverage), String> {
     run_with_cancel(cancel, || {
-        if is_cancelled(cancel) {
-            return Err("cancelled".into());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         let info = crate::media::probe(path)?;
         let (width, height) = ((info.width & !1).max(2), (info.height & !1).max(2));
         let picture = super::watermark::picture(path)?;

@@ -595,9 +595,7 @@ fn first_encoder<T>(
     let started = Instant::now();
     let mut last = None;
     loop {
-        if is_cancelled(cancel) {
-            return Err("cancelled".into());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         if let Some(slot) = claim() {
             return Ok(slot);
         }
@@ -636,9 +634,7 @@ fn clean_video_with_encoder(
     prepared: Option<&Prepared>,
     enc_profile: ChunkEncoder,
 ) -> Result<CleanOutput, String> {
-    if is_cancelled(cancel) {
-        return Err("cancelled".into());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     let info = crate::media::probe(&req.input)?;
     let (src_w, src_h) = ((info.width & !1).max(2), (info.height & !1).max(2));
     let exact_src_size = src_w == info.width && src_h == info.height;
@@ -691,9 +687,7 @@ fn clean_video_with_encoder(
     // Never let two in-process runs share the same chunk cache directory concurrently (#58).
     let dir_mutex = work_dir_lock(&req.work_dir);
     let _dir_guard = dir_mutex.lock();
-    if is_cancelled(cancel) {
-        return Err("cancelled".into());
-    }
+    crate::util::check_cancel_flag(cancel)?;
 
     let default_chunk = DEFAULT_CHUNK_SECONDS;
     let chunk_len = req.chunk_seconds.unwrap_or(default_chunk).clamp(4.0, 120.0);
@@ -1064,9 +1058,7 @@ fn clean_video_with_encoder(
             format!("{err} ({kept} chunks made this run are kept: cleaning it again reuses them)")
         }
     })?;
-    if is_cancelled(cancel) {
-        return Err("cancelled".into());
-    }
+    crate::util::check_cancel_flag(cancel)?;
 
     let mut ordered = results.into_inner();
     ordered.sort_by_key(|(ci, _, _)| *ci);
@@ -1324,9 +1316,7 @@ fn run_chunks(
             });
         }
     });
-    if is_cancelled(cancel) {
-        return Err("cancelled".into());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     slots.into_inner().failed.map_or(Ok(()), Err)
 }
 
@@ -1524,9 +1514,7 @@ fn clean_chunk_once(
     let mut written = 0;
     let mut stats = PipelineStats::default();
     while at < f_end {
-        if is_cancelled(cancel) {
-            return Err("cancelled".into());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         let section = repair.prepared.section(at);
         let last = section.last.min(f_end);
         let searches = Searches::new(repair.options, repair.selected, section.offset, section.end);
@@ -1585,9 +1573,7 @@ fn clean_chunk_once(
     drop(dec_out);
     let dec_status = dec_child.wait().map_err(|e| format!("decoder wait: {e}"))?;
     let enc_status = enc_child.wait().map_err(|e| format!("encoder wait: {e}"))?;
-    if is_cancelled(cancel) {
-        return Err("cancelled".into());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     if !dec_status.success() || written != target_frames {
         return Err(format!(
             "ffmpeg decode failed for chunk frames {f_start}..{f_end} (written {written}): {}",
@@ -1724,9 +1710,7 @@ fn concat_chunks_with_audio(
     clock: MasterClock,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
-    if is_cancelled(cancel) {
-        return Err("cancelled".into());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -1791,9 +1775,7 @@ fn concat_chunks_with_audio(
     let status = child
         .wait()
         .map_err(|e| format!("concat chunks failed: {e}"))?;
-    if is_cancelled(cancel) {
-        return Err("cancelled".into());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     if !status.success() {
         return Err(format!(
             "concat chunks failed: {}",
@@ -2008,9 +1990,7 @@ fn stream_samples(
             .read_exact(tail)
             .and_then(|_| stdout.read_exact(&mut uv))
             .map_err(|_| "Incomplete video sample")?;
-        if is_cancelled(cancel) {
-            return Err("cancelled".into());
-        }
+        crate::util::check_cancel_flag(cancel)?;
         let frame = Frame {
             w,
             h,
@@ -2027,9 +2007,7 @@ fn stream_samples(
         }
         idx += 1;
     }
-    if is_cancelled(cancel) {
-        return Err("cancelled".into());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     let status = child.wait().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("Unable to decode overlay samples".into());
@@ -2164,9 +2142,7 @@ fn decode_nv12_at_times(
         }
     });
 
-    if is_cancelled(cancel) {
-        return Err("cancelled".into());
-    }
+    crate::util::check_cancel_flag(cancel)?;
     let mut frames = out.into_inner();
     frames.sort_by_key(|(idx, _)| *idx);
     Ok(frames.into_iter().map(|(_, f)| f).collect())

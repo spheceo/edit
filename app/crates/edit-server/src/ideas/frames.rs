@@ -76,11 +76,15 @@ async fn info(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Info, String> {
                 error.message.chars().take(200).collect::<String>()
             )
         })?;
-    let json: Value = serde_json::from_str(&asked.stdout)
+    let mut json: Value = serde_json::from_str(&asked.stdout)
         .map_err(|error| format!("yt-dlp's details: {error}"))?;
     Ok(Info {
         duration: json.number_or_zero("duration"),
-        formats: json.items("formats").to_vec(),
+        formats: json
+            .get_mut("formats")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default(),
         way: asked.way,
         proxy: asked.proxy,
     })
@@ -88,36 +92,34 @@ async fn info(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Info, String> {
 
 /// The video's storyboard and its picture stream, from yt-dlp's formats.
 pub fn video_of(id: &str, info: Info) -> Video {
-    let mut boards: Vec<&Value> = info
-        .formats
-        .iter()
-        .filter(|one| {
-            one.string("format_id")
-                .is_some_and(|format| format.starts_with("sb"))
-                && one.array("fragments").is_some_and(|list| !list.is_empty())
-                && one.number_or_zero("width") > 0.0
-        })
-        .collect();
-    boards.sort_by(|a, b| {
-        b.number_or_zero("width")
-            .partial_cmp(&a.number_or_zero("width"))
-            .unwrap_or(std::cmp::Ordering::Equal)
+    // First matching format wins a tie, like the original stable sort.
+    let best = |by: &str, accept: fn(&Value) -> bool| {
+        info.formats
+            .iter()
+            .rev()
+            .filter(|v| accept(v))
+            .max_by(|a, b| a.number_or_zero(by).total_cmp(&b.number_or_zero(by)))
+    };
+    let board = best("width", |one| {
+        one.string("format_id")
+            .is_some_and(|id| id.starts_with("sb"))
+            && !one.items("fragments").is_empty()
+            && one.number_or_zero("width") > 0.
     });
-    let board = boards.first();
     let mut sheets = Vec::new();
     let mut every = 0.0;
     if let Some(board) = board {
         let per = (board.number_or_zero("rows").max(1.0)
             * board.number_or_zero("columns").max(1.0))
         .max(1.0);
-        let fragments = board.items("fragments").to_vec();
+        let fragments = board.items("fragments");
         let full = fragments
             .first()
             .and_then(|one| one.number("duration"))
             .unwrap_or(info.duration / fragments.len().max(1) as f64);
         every = full / per;
         let mut start = 0.0;
-        for one in &fragments {
+        for one in fragments {
             let span = one.number("duration").unwrap_or(full);
             let tiles = if every > 0.0 {
                 (span / every).round().clamp(1.0, per) as usize
@@ -132,23 +134,14 @@ pub fn video_of(id: &str, info: Info) -> Video {
             start += span;
         }
     }
-    let mut streams: Vec<&Value> = info
-        .formats
-        .iter()
-        .filter(|one| {
-            one.get("url").is_some_and(Value::is_string)
-                && one.string("protocol") == Some("https")
-                && one.string("acodec").is_none_or(|codec| codec == "none")
-                && one
-                    .string("vcodec")
-                    .is_some_and(|codec| codec.starts_with("avc1"))
-                && one.number_or_zero("height") <= 1080.0
-        })
-        .collect();
-    streams.sort_by(|a, b| {
-        b.number_or_zero("height")
-            .partial_cmp(&a.number_or_zero("height"))
-            .unwrap_or(std::cmp::Ordering::Equal)
+    let stream = best("height", |one| {
+        one.string("url").is_some()
+            && one.string("protocol") == Some("https")
+            && one.string("acodec").is_none_or(|codec| codec == "none")
+            && one
+                .string("vcodec")
+                .is_some_and(|codec| codec.starts_with("avc1"))
+            && one.number_or_zero("height") <= 1080.
     });
     Video {
         id: id.to_owned(),
@@ -157,18 +150,27 @@ pub fn video_of(id: &str, info: Info) -> Video {
         columns: board.map_or(0, |one| one.number_or_zero("columns") as u64),
         rows: board.map_or(0, |one| one.number_or_zero("rows") as u64),
         sheets,
-        stream: streams
-            .first()
-            .and_then(|one| one.string("url"))
-            .map(str::to_owned),
+        stream: stream.and_then(|one| one.owned_string("url")),
         way: info.way,
         proxy: info.proxy,
     }
 }
 
-/// The video, looked up once a run.
-pub async fn video(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Video, String> {
-    Ok(video_of(id, info(app, id, stop).await?))
+/// A turn reuses each successful lookup for both scanning and grabbing.
+/// Keep at most one lookup in flight per turn, and allow retries on failure.
+#[derive(Default)]
+pub(crate) struct Videos(tokio::sync::Mutex<std::collections::HashMap<String, Arc<Video>>>);
+impl Videos {
+    pub async fn get(&self, app: &Arc<App>, id: &str, stop: &Stop) -> Result<Arc<Video>, String> {
+        let mut videos = self.0.lock().await;
+        stop.check()?;
+        if let Some(found) = videos.get(id) {
+            return Ok(Arc::clone(found));
+        }
+        let found = Arc::new(video_of(id, info(app, id, stop).await?));
+        videos.insert(id.to_owned(), Arc::clone(&found));
+        Ok(found)
+    }
 }
 
 /// Seconds from "m:ss", "h:mm:ss", "[m:ss]" or a number; None when it's neither.
@@ -733,6 +735,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_turn_retries_failed_video_lookups_then_shares_the_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        app.ideas.hooks.lock().info = Some(Arc::new(move |_| {
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 0 {
+                    return Err("temporary".to_owned());
+                }
+                Ok(Info {
+                    duration: 2.,
+                    formats: vec![],
+                    way: Way::Straight,
+                    proxy: String::new(),
+                })
+            })
+        }));
+        let videos = Videos::default();
+        let stop = Stop::default();
+        let get = || videos.get(&app, "first", &stop);
+        assert!(get().await.is_err());
+        let (one, two) = tokio::join!(get(), get());
+        assert!(Arc::ptr_eq(&one.unwrap(), &two.unwrap()));
+        assert_eq!(
+            videos.get(&app, "second", &stop).await.unwrap().id,
+            "second"
+        );
+        stop.stop();
+        assert!(get().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
     #[test]
     fn storyboards_and_streams_are_found() {
         let found = video_of(
@@ -744,6 +782,7 @@ mod tests {
                         { "url": "https://sb/1", "duration": 45 }, { "url": "https://sb/2", "duration": 45 }, { "url": "https://sb/3", "duration": 10 },
                     ] }),
                     json!({ "format_id": "137", "url": "https://v/1080", "protocol": "https", "vcodec": "avc1.640028", "acodec": "none", "height": 1080 }),
+                    json!({ "format_id": "tie", "url": "https://v/different", "protocol": "https", "vcodec": "avc1", "height": 1080 }),
                     json!({ "format_id": "136", "url": "https://v/720", "protocol": "https", "vcodec": "avc1.4d401f", "acodec": "none", "height": 720 }),
                 ],
                 way: Way::Straight,

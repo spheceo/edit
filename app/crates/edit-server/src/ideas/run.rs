@@ -90,7 +90,7 @@ struct Working {
     case_thumbnail: Option<String>,
     /// The case's YouTube video, looked at for frames: looked up once, on the first look.
     video_id: Option<String>,
-    video: tokio::sync::Mutex<Option<frames::Video>>,
+    videos: frames::Videos,
     folder: PathBuf,
     /// The frames grabbed this run, by the time they show ("4:12"), in order.
     grabbed: Mutex<Vec<(String, f64, PathBuf)>>,
@@ -421,17 +421,11 @@ async fn call(
 }
 
 /// The case's video, looked up on the first look of a run (a failed look is tried again on the next call).
-async fn video_of(app: &Arc<App>, working: &Working) -> Result<frames::Video, String> {
+async fn video_of(app: &Arc<App>, working: &Working) -> Result<Arc<frames::Video>, String> {
     let Some(id) = &working.video_id else {
         return Err("This case has no YouTube video to look at.".to_owned());
     };
-    let mut held = working.video.lock().await;
-    if let Some(found) = held.as_ref() {
-        return Ok(found.clone());
-    }
-    let found = frames::video(app, id, &working.stop).await?;
-    *held = Some(found.clone());
-    Ok(found)
+    working.videos.get(app, id, &working.stop).await
 }
 
 async fn scan_video(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
@@ -1488,7 +1482,7 @@ impl crate::team_chat::Workspace for Idea {
                 .sources
                 .iter()
                 .find_map(|one| one.video_id().map(str::to_owned)),
-            video: tokio::sync::Mutex::new(None),
+            videos: frames::Videos::default(),
             folder: cx.folder.clone(),
             grabbed: Mutex::new(Vec::new()),
             attached,

@@ -10,7 +10,7 @@
 
 use crate::fields::Fields as _;
 use edit_formats::JoinText as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -62,7 +62,7 @@ struct Working {
     /// That channel's Thumbnails lane, with the lane's own tools.
     place: Option<lanes::Place>,
     /// YouTube videos looked up this turn, by id.
-    videos: tokio::sync::Mutex<HashMap<String, frames::Video>>,
+    videos: frames::Videos,
 }
 
 struct Tools {
@@ -1284,16 +1284,9 @@ async fn video_of(
     app: &Arc<App>,
     working: &Working,
     given: Option<&Value>,
-) -> Result<frames::Video, String> {
+) -> Result<Arc<frames::Video>, String> {
     let id = video_id_of(given)?;
-    let mut videos = working.videos.lock().await;
-    if let Some(found) = videos.get(&id) {
-        return Ok(found.clone());
-    }
-    // A failed look is tried again on the next call.
-    let found = frames::video(app, &id, &working.stop).await?;
-    videos.insert(id, found.clone());
-    Ok(found)
+    working.videos.get(app, &id, &working.stop).await
 }
 
 async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
@@ -1855,7 +1848,7 @@ impl crate::team_chat::Workspace for Thumbnail {
             asked: asked.to_owned(),
             channel: channel.clone(),
             place: lanes::Place::of(channel.as_deref(), "thumbnails", &hex_token(8)),
-            videos: tokio::sync::Mutex::new(HashMap::new()),
+            videos: frames::Videos::default(),
         });
         let ask = prompt(app, &working, &thumb, &asked, &given, cx.carried).await;
         let session = Arc::new(Tools {

@@ -70,16 +70,7 @@ pub fn detach_words(name: &str, short: &str, answer: &J) -> String {
 }
 
 /// A length as `m:ss`, or `h:mm:ss` from an hour.
-fn clock(ms: f64) -> String {
-    let seconds = (ms / 1000.0).floor().max(0.0) as u64;
-    let minutes = seconds / 60;
-    let rem = seconds % 60;
-    if minutes >= 60 {
-        format!("{}:{:02}:{rem:02}", minutes / 60, minutes % 60)
-    } else {
-        format!("{minutes}:{rem:02}")
-    }
-}
+use edit_formats::time::clock_ms as clock;
 
 /// Its runs of whitespace as one space.
 fn flat(text: &str) -> String {

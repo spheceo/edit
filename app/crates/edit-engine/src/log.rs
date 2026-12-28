@@ -159,15 +159,7 @@ pub fn time_on<T, E: Display>(
 
 /// "850 ms", "12.4 s", "3 min 05 s".
 pub fn human(took: Duration) -> String {
-    let seconds = took.as_secs_f64();
-    if seconds < 1.0 {
-        format!("{:.0} ms", seconds * 1000.0)
-    } else if seconds < 60.0 {
-        format!("{seconds:.1} s")
-    } else {
-        let whole = seconds.round() as u64;
-        format!("{} min {:02} s", whole / 60, whole % 60)
-    }
+    edit_formats::time::elapsed(took.as_secs_f64())
 }
 
 #[cfg(test)]

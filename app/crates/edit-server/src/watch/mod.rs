@@ -542,12 +542,7 @@ fn schema() -> Value {
 /// "4:05", "1:02:03".
 pub fn clock(seconds: f64) -> String {
     let total = round(seconds.max(0.0)) as i64;
-    let (h, m, s) = (total / 3600, (total / 60) % 60, total % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+    edit_formats::time::hms(total.unsigned_abs())
 }
 
 /// The window's text: the title, where it starts, and its lines with their labels.

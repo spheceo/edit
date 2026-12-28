@@ -258,15 +258,7 @@ fn keep(dir: &Path, hunting: &Hunting) {
 // ------------------------------------------------------------------------------------------------- the clock
 
 /// `ms` as `m:ss`, or `h:mm:ss` from an hour.
-pub fn clock(ms: f64) -> String {
-    let seconds = (ms.max(0.0) / 1000.0).floor() as u64;
-    let minutes = seconds / 60;
-    if minutes >= 60 {
-        format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds % 60)
-    } else {
-        format!("{minutes}:{:02}", seconds % 60)
-    }
-}
+pub use edit_formats::time::clock_ms as clock;
 
 /// `m:ss` or `h:mm:ss` (a tenth after a point kept) as ms.
 pub fn parse_time(text: &str) -> Option<f64> {

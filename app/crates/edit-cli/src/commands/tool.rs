@@ -624,15 +624,7 @@ async fn sheet(client: &Client, given: &Flags) -> Res<()> {
 
 /// "12.5", "1:02.5" or "1:02:03" as seconds.
 pub fn seconds(text: &str) -> Res<f64> {
-    let parts: Vec<&str> = text.strip_suffix('s').unwrap_or(text).split(':').collect();
-    if parts.len() > 3 || !parts.iter().all(|part| crate::words::is_decimal(part)) {
-        return Err(Fail::new(format!(
-            "\"{text}\" isn't a time: 12.5 (seconds), 1:02.5 or 1:02:03"
-        )));
-    }
-    Ok(parts.iter().fold(0.0, |total, part| {
-        total * 60.0 + part.parse::<f64>().unwrap_or(0.0)
-    }))
+    crate::words::seconds_of(text).map_err(Fail::new)
 }
 
 /// Calls tool `name` and prints its answer: its words, and each picture as a file's path. A refusal exits 1.

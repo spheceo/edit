@@ -360,16 +360,7 @@ const LEARN_SYSTEM: &str = "You learn a script style from references, so a scrip
 /// What the learner answers with.
 const ANSWER_RULES: &str = "ANSWER\n- asks_style: false only when the message doesn't ask to learn or use a way of writing from these at all (it brings footage to add, or research to use); then leave the rest empty.\n- name: what the style is called: the producer's name for it, else the creator's (\"Dr Insanity\"). An existing style's name when they ask to add to it or the references are that same creator's: then the guide is that style's guide with what's new worked in, whole.\n- guide: the guide above.\n- default: true when they ask for it to be what the channel's scripts are written in from now on (\"for every script\", \"make it the default\").\n- use_here: true when they ask for this script to be written or rewritten in it, or this script is built next and they name no other style.\n- channel_only: true only when they say it's for this channel alone.\n- also: what the message asks done to this script now besides learning the style, as a request in their words: rewriting it, or a part of it, in the style counts (\"rewrite this script's narration in it\" → \"Rewrite this script's narration in the Dr Insanity style\"). Writing it in the style from now on without a rewrite asked for is use_here, not also. \"\" when nothing else is asked.\n- reply: to the producer, 2 to 5 short sentences in plain words: what the style is and the few numbers that matter most. Nothing about how you worked, no headings.\n- sample: this script's first cut-in written in the style, 2 to 4 sentences, from its title alone (no facts it doesn't give); \"\" when it has no title worth writing from.";
 
-fn clock(seconds: f64) -> String {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let whole = seconds.max(0.0).round() as u64;
-    let (hours, minutes, left) = (whole / 3600, whole % 3600 / 60, whole % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{left:02}")
-    } else {
-        format!("{minutes}:{left:02}")
-    }
-}
+use edit_formats::time::rounded_clock as clock;
 
 /// The `q` quantile, halfway between the two in the middle for an even count's median.
 fn quantile(values: &[f64], q: f64) -> f64 {

@@ -103,15 +103,7 @@ fn runs() -> &'static Mutex<Runs> {
 }
 
 /// "41:12", "1:48:29": a place or a length on the timeline.
-pub fn clock_of(seconds: f64) -> String {
-    let whole = seconds.max(0.0).floor() as u64;
-    let (h, m, s) = (whole / 3600, (whole % 3600) / 60, whole % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
-}
+pub use edit_formats::time::clock as clock_of;
 
 /// A time shown, smoothed: counting down between looks, moving toward a new estimate gradually, rising only when the
 /// estimate is a good deal above it.

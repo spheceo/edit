@@ -39,15 +39,11 @@ pub fn time_of(text: &str, fps: f64) -> Res<f64> {
             return Ok(digits.parse::<f64>().unwrap_or(0.0) / fps);
         }
     }
-    let parts: Vec<&str> = text.strip_suffix('s').unwrap_or(text).split(':').collect();
-    if parts.len() > 3 || !parts.iter().all(|part| crate::words::is_decimal(part)) {
-        return Err(Fail::new(format!(
+    crate::words::seconds_of(text).map_err(|_| {
+        Fail::new(format!(
             "\"{text}\" isn't a time: 12.5 seconds, 1:02.5, or 300f"
-        )));
-    }
-    Ok(parts.iter().fold(0.0, |total, part| {
-        total * 60.0 + part.parse::<f64>().unwrap_or(0.0)
-    }))
+        ))
+    })
 }
 
 fn fixed(value: f64) -> f64 {

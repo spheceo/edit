@@ -387,15 +387,7 @@ pub fn time_on<T, E: std::fmt::Display>(
 
 /// "850 ms", "12.4 s", "3 min 05 s".
 pub fn human(ms: f64) -> String {
-    let seconds = ms / 1000.0;
-    if seconds < 1.0 {
-        return format!("{:.0} ms", seconds * 1000.0);
-    }
-    if seconds < 60.0 {
-        return format!("{seconds:.1} s");
-    }
-    let whole = seconds.round() as u64;
-    format!("{} min {:02} s", whole / 60, whole % 60)
+    edit_formats::time::elapsed(ms / 1000.0)
 }
 
 /// Milliseconds since the server started.

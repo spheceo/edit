@@ -108,15 +108,7 @@ pub fn script_note_line(note: &J, width: usize) -> String {
 }
 
 /// 74 → "1:14".
-pub fn clock(seconds: f64) -> String {
-    let whole = seconds.floor().max(0.0) as u64;
-    let (hours, minutes, rest) = (whole / 3600, (whole % 3600) / 60, whole % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{rest:02}")
-    } else {
-        format!("{minutes}:{rest:02}")
-    }
-}
+pub use edit_formats::time::clock;
 
 /// Whether a note is still to do: open on the review or in Edit, or left open with a reason.
 pub fn is_open(note: &J) -> bool {

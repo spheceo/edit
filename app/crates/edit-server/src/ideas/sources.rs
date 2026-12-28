@@ -78,17 +78,7 @@ pub async fn transcript(
 }
 
 /// "m:ss" (or "h:mm:ss").
-pub fn clock(seconds: f64) -> String {
-    let whole = seconds.max(0.0).floor() as u64;
-    let hours = whole / 3600;
-    let minutes = (whole % 3600) / 60;
-    let rest = whole % 60;
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{rest:02}")
-    } else {
-        format!("{minutes}:{rest:02}")
-    }
-}
+pub use edit_formats::time::clock;
 
 /// Words as lines: each turn its own, its time first.
 pub fn readable(transcript: &Transcript) -> String {

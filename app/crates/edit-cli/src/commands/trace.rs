@@ -222,37 +222,7 @@ async fn timings(client: &Client, given: &Flags) -> Res<()> {
     Ok(())
 }
 
-/// A time short enough for a column: 850ms, 12.4s, 3m05s, 2h04m.
-pub fn short(ms: f64) -> String {
-    if ms < 1000.0 {
-        return format!("{}ms", ms.round());
-    }
-    let seconds = ms / 1000.0;
-    if seconds < 60.0 {
-        return format!("{seconds:.1}s");
-    }
-    let whole = seconds.round() as u64;
-    if whole < 3600 {
-        return format!("{}m{:02}s", whole / 60, whole % 60);
-    }
-    format!("{}h{:02}m", whole / 3600, (whole % 3600) / 60)
-}
-
-/// As people say it: 850 ms, 12.4 s, 3 min 05 s, 2 h 04 min.
-pub fn said(ms: f64) -> String {
-    if ms < 1000.0 {
-        return format!("{} ms", ms.round());
-    }
-    let seconds = ms / 1000.0;
-    if seconds < 60.0 {
-        return format!("{seconds:.1} s");
-    }
-    let whole = seconds.round() as u64;
-    if whole < 3600 {
-        return format!("{} min {:02} s", whole / 60, whole % 60);
-    }
-    format!("{} h {:02} min", whole / 3600, (whole % 3600) / 60)
-}
+pub use edit_formats::time::{said, short};
 
 /// `edit timings`: each kind of job in a line, then the stages as a table, in `width` columns.
 pub fn stats_text(found: &J, width: usize, limit: usize) -> String {

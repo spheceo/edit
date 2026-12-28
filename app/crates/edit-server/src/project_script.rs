@@ -655,16 +655,7 @@ fn clip_of(block: &ScriptBlock) -> Value {
     }
 }
 
-fn clock(seconds: f64) -> String {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let whole = seconds.max(0.0).floor() as u64;
-    let (h, m, s) = (whole / 3600, (whole % 3600) / 60, whole % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
-}
+use edit_formats::time::clock;
 
 /// Why a range's footage can't play all of start–end (what was downloaded covers less), or `None`.
 fn beyond(project: &Project, block: &ScriptBlock, start: f64, end: f64) -> Option<String> {

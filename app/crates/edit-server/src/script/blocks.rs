@@ -169,15 +169,7 @@ pub(crate) fn note_anchor(
 }
 
 /// A moment as the Doc prints it: whole seconds, rounded down.
-pub fn stamp(ms: f64) -> String {
-    let seconds = (ms.max(0.0) / 1000.0).floor() as u64;
-    let minutes = seconds / 60;
-    if minutes >= 60 {
-        format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds % 60)
-    } else {
-        format!("{minutes}:{:02}", seconds % 60)
-    }
-}
+pub use edit_formats::time::clock_ms as stamp;
 
 /// A clip's range as the Doc prints it: on its own recording's clock in a joined case, marked when that recording is
 /// sound only.

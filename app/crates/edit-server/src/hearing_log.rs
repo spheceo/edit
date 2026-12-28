@@ -72,16 +72,7 @@ pub fn label_of(path: &str) -> String {
 }
 
 /// Seconds as a clock: "21:38", "1:02:03".
-pub fn clock(seconds: f64) -> String {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let whole = seconds.round().max(0.0) as u64;
-    let (h, m, s) = (whole / 3600, (whole % 3600) / 60, whole % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
-}
+pub use edit_formats::time::rounded_clock as clock;
 
 /// A count with thousands marked: "4,208".
 pub fn count(n: usize) -> String {

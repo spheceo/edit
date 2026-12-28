@@ -278,9 +278,7 @@ impl Movie {
                 .unwrap_or([0; 4]);
             let mut header = 8;
             if box_size == 1 {
-                if want < 16 {
-                    return Err("a box header past the end".into());
-                }
+                edit_formats::reject_if(want < 16, "a box header past the end")?;
                 box_size = be64(&head, 8).unwrap_or(0);
                 header = 16;
             } else if box_size == 0 {
@@ -310,12 +308,8 @@ impl Movie {
                     });
                 }
                 b"moov" => {
-                    if moov.is_some() {
-                        return Err("two moov boxes".into());
-                    }
-                    if box_size > MOST_MOOV {
-                        return Err("a moov past 512 MB".into());
-                    }
+                    edit_formats::reject_if(moov.is_some(), "two moov boxes")?;
+                    edit_formats::reject_if(box_size > MOST_MOOV, "a moov past 512 MB")?;
                     let mut body = vec![0u8; (box_size - header) as usize];
                     file.seek(SeekFrom::Start(at + header))
                         .map_err(|e| e.to_string())?;
@@ -333,9 +327,7 @@ impl Movie {
                     file.seek(SeekFrom::Start(at + header))
                         .map_err(|e| e.to_string())?;
                     file.read_exact(&mut id).map_err(|e| e.to_string())?;
-                    if id == ISML_MANIFEST {
-                        return Err("a Smooth Streaming manifest".into());
-                    }
+                    edit_formats::reject_if(id == ISML_MANIFEST, "a Smooth Streaming manifest")?;
                 }
                 other => return Err(format!("a top-level {} box", show(*other))),
             }
@@ -379,9 +371,7 @@ impl Movie {
                 _ => {}
             }
         }
-        if movie.tracks.is_empty() {
-            return Err("no tracks".into());
-        }
+        edit_formats::reject_if(movie.tracks.is_empty(), "no tracks")?;
         for track in &mut movie.tracks {
             finish_trak(track, global_scale)?;
         }
@@ -637,9 +627,7 @@ fn read_trak(
     for (kind, body) in boxes(body)? {
         match &kind {
             b"tkhd" => {
-                if seen_tkhd {
-                    return Err("two tkhd".into());
-                }
+                edit_formats::reject_if(seen_tkhd, "two tkhd")?;
                 seen_tkhd = true;
                 read_tkhd(body, &mut track, movie_matrix)?;
             }
@@ -648,9 +636,7 @@ fn read_trak(
                     match &kind {
                         b"mdhd" => {
                             let version = *body.first().ok_or("short mdhd")?;
-                            if version > 1 {
-                                return Err("an mdhd version past 1".into());
-                            }
+                            edit_formats::reject_if(version > 1, "an mdhd version past 1")?;
                             let at = if version == 1 { 20 } else { 12 };
                             track.time_scale =
                                 i64::from(be32(body, at).ok_or("short mdhd")? as i32);
@@ -719,9 +705,7 @@ fn read_trak(
             }
             b"tref" if !picture_only => {
                 for (kind, _) in boxes(body)? {
-                    if &kind == b"chap" {
-                        return Err("a chapter track reference".into());
-                    }
+                    edit_formats::reject_if(&kind == b"chap", "a chapter track reference")?;
                 }
             }
             b"udta" | b"meta" if !picture_only => check_metadata(body)?,
@@ -797,12 +781,8 @@ fn check_dref(body: &[u8]) -> Result<(), Unsure> {
     for _ in 0..entries {
         let size = be32(body, at).ok_or("short dref")? as usize;
         let flags = be32(body, at + 8).ok_or("short dref")? & 0xff_ffff;
-        if flags & 1 == 0 {
-            return Err("its samples are in another file".into());
-        }
-        if size < 12 {
-            return Err("short dref entry".into());
-        }
+        edit_formats::reject_if(flags & 1 == 0, "its samples are in another file")?;
+        edit_formats::reject_if(size < 12, "short dref entry")?;
         at += size;
     }
     Ok(())
@@ -816,19 +796,13 @@ fn read_stbl_box<'a>(
 ) -> Result<(), Unsure> {
     match &kind {
         b"stsd" => {
-            if stsd.is_some() {
-                return Err("two stsd".into());
-            }
+            edit_formats::reject_if(stsd.is_some(), "two stsd")?;
             *stsd = Some(body);
         }
         b"stts" => {
-            if !track.stts.is_empty() {
-                return Err("two stts".into());
-            }
+            edit_formats::reject_if(!track.stts.is_empty(), "two stts")?;
             let entries = be32(body, 4).ok_or("short stts")? as usize;
-            if body.len() < 8 + entries * 8 {
-                return Err("short stts".into());
-            }
+            edit_formats::reject_if(body.len() < 8 + entries * 8, "short stts")?;
             track.stts = (0..entries)
                 .map(|i| {
                     (
@@ -840,9 +814,7 @@ fn read_stbl_box<'a>(
         }
         b"ctts" => {
             let entries = be32(body, 4).ok_or("short ctts")? as usize;
-            if body.len() < 8 + entries * 8 {
-                return Err("short ctts".into());
-            }
+            edit_formats::reject_if(body.len() < 8 + entries * 8, "short ctts")?;
             track.ctts = (0..entries)
                 .map(|i| {
                     (
@@ -854,9 +826,7 @@ fn read_stbl_box<'a>(
         }
         b"stss" => {
             let entries = be32(body, 4).ok_or("short stss")? as usize;
-            if body.len() < 8 + entries * 4 {
-                return Err("short stss".into());
-            }
+            edit_formats::reject_if(body.len() < 8 + entries * 4, "short stss")?;
             track.has_stss = true;
             track.keyframes = (0..entries)
                 .map(|i| be32(body, 8 + i * 4).unwrap_or(0))
@@ -864,9 +834,7 @@ fn read_stbl_box<'a>(
         }
         b"stsc" => {
             let entries = be32(body, 4).ok_or("short stsc")? as usize;
-            if body.len() < 8 + entries * 12 {
-                return Err("short stsc".into());
-            }
+            edit_formats::reject_if(body.len() < 8 + entries * 12, "short stsc")?;
             track.stsc = (0..entries)
                 .map(|i| {
                     (
@@ -892,9 +860,7 @@ fn read_stbl_box<'a>(
             track.stsz_sample_size = size;
             track.sample_count = count;
             if size == 0 {
-                if body.len() < 12 + count as usize * 4 {
-                    return Err("short stsz".into());
-                }
+                edit_formats::reject_if(body.len() < 12 + count as usize * 4, "short stsz")?;
                 track.sizes = (0..count as usize)
                     .map(|i| be32(body, 12 + i * 4).unwrap_or(0))
                     .collect();
@@ -902,18 +868,14 @@ fn read_stbl_box<'a>(
         }
         b"stco" => {
             let entries = be32(body, 4).ok_or("short stco")? as usize;
-            if body.len() < 8 + entries * 4 {
-                return Err("short stco".into());
-            }
+            edit_formats::reject_if(body.len() < 8 + entries * 4, "short stco")?;
             track.chunks = (0..entries)
                 .map(|i| u64::from(be32(body, 8 + i * 4).unwrap_or(0)))
                 .collect();
         }
         b"co64" => {
             let entries = be32(body, 4).ok_or("short co64")? as usize;
-            if body.len() < 8 + entries * 8 {
-                return Err("short co64".into());
-            }
+            edit_formats::reject_if(body.len() < 8 + entries * 8, "short co64")?;
             track.chunks = (0..entries)
                 .map(|i| be64(body, 8 + i * 8).unwrap_or(0))
                 .collect();
@@ -935,9 +897,7 @@ fn read_elst(body: &[u8], track: &mut Track) -> Result<(), Unsure> {
     let version = *body.first().ok_or("short elst")?;
     let count = be32(body, 4).ok_or("short elst")? as usize;
     let size = if version == 1 { 20 } else { 12 };
-    if body.len() - 8 != count * size {
-        return Err("an elst of the wrong size".into());
-    }
+    edit_formats::reject_if(body.len() - 8 != count * size, "an elst of the wrong size")?;
     track.elst.clear();
     for i in 0..count {
         let at = 8 + i * size;
@@ -953,9 +913,7 @@ fn read_elst(body: &[u8], track: &mut Track) -> Result<(), Unsure> {
             )
         };
         let rate = be32(body, at + size - 4).unwrap_or(0);
-        if duration < 0 || rate != 0x10000 {
-            return Err("an edit at another speed".into());
-        }
+        edit_formats::reject_if(duration < 0 || rate != 0x10000, "an edit at another speed")?;
         track.elst.push(Elst { duration, time });
     }
     Ok(())
@@ -969,9 +927,7 @@ fn read_stsd(body: &[u8], track: &mut Track, isom: bool, qt_brand: bool) -> Resu
     }
     let size = be32(body, 8).ok_or("short stsd")? as usize;
     let entry = body.get(8..8 + size).ok_or("short stsd entry")?;
-    if size < 16 {
-        return Err("short stsd entry".into());
-    }
+    edit_formats::reject_if(size < 16, "short stsd entry")?;
     let format: [u8; 4] = entry
         .get(4..8)
         .and_then(|format| format.try_into().ok())
@@ -1000,9 +956,7 @@ fn read_stsd(body: &[u8], track: &mut Track, isom: bool, qt_brand: bool) -> Resu
         let length = usize::from(*entry.get(50).ok_or("short visual entry")?).min(31);
         let name = entry.get(51..51 + length).ok_or("short visual entry")?;
         let name: Vec<u8> = name.iter().copied().take_while(|&byte| byte != 0).collect();
-        if !name.is_ascii() {
-            return Err("a compressor name in MacRoman".into());
-        }
+        edit_formats::reject_if(!name.is_ascii(), "a compressor name in MacRoman")?;
         if !name.is_empty() {
             track.encoder = Some(String::from_utf8_lossy(&name).into_owned());
         }
@@ -1077,9 +1031,7 @@ fn read_entry_children(data: &[u8], track: &mut Track) -> Result<(), Unsure> {
     for (kind, body) in boxes(data)? {
         match &kind {
             b"avcC" | b"hvcC" => {
-                if !track.extradata.is_empty() {
-                    return Err("two codec setups".into());
-                }
+                edit_formats::reject_if(!track.extradata.is_empty(), "two codec setups")?;
                 track.extradata = body.to_vec();
             }
             b"pasp" => {
@@ -1127,9 +1079,7 @@ fn read_entry_children(data: &[u8], track: &mut Track) -> Result<(), Unsure> {
             b"wave" => read_entry_children(body, track)?,
             b"enda" => track.little_endian = be16(body, 0).ok_or("short enda")? & 0xff == 1,
             b"chan" => {
-                if track.chan.is_some() {
-                    return Err("two channel layouts".into());
-                }
+                edit_formats::reject_if(track.chan.is_some(), "two channel layouts")?;
                 let tag = be32(body, 4).ok_or("short chan")?;
                 let bitmap = be32(body, 8).ok_or("short chan")?;
                 track.chan = Some(match (tag, bitmap) {
@@ -1188,9 +1138,7 @@ fn read_esds(body: &[u8], track: &mut Track) -> Result<(), Unsure> {
         at += 2;
     }
     let (tag, _) = descr(&mut at).ok_or("short esds")?;
-    if tag != 4 {
-        return Err("an esds without its decoder config".into());
-    }
+    edit_formats::reject_if(tag != 4, "an esds without its decoder config")?;
     let object = *body.get(at).ok_or("short esds")?;
     at += 13;
     track.codec = match object {
@@ -1415,9 +1363,7 @@ fn build_index(track: &mut Track, global_scale: i64) -> Result<(), Unsure> {
     let sample_count = track.sample_count as usize;
     track.ctts_present = !track.ctts.is_empty();
     if !audio_chunks {
-        if sample_count == 0 {
-            return Err("no samples".into());
-        }
+        edit_formats::reject_if(sample_count == 0, "no samples")?;
         // mov_merge_tts_data: one entry a sample.
         let mut tts = Vec::new();
         if track.ctts_present {
@@ -1486,9 +1432,7 @@ fn build_index(track: &mut Track, global_scale: i64) -> Result<(), Unsure> {
             if track.stsz_sample_size > 0 && track.stsz_sample_size < track.sample_size {
                 return Err("an stsz size FFmpeg ignores".into());
             }
-            if id != 1 {
-                return Err("samples of another description".into());
-            }
+            edit_formats::reject_if(id != 1, "samples of another description")?;
             for _ in 0..per_chunk {
                 if current_sample >= sample_count {
                     return Err("more samples in chunks than in stsz".into());
@@ -1513,9 +1457,7 @@ fn build_index(track: &mut Track, global_scale: i64) -> Result<(), Unsure> {
                         .get(current_sample)
                         .ok_or("a sample with no size")?
                 };
-                if size > 0x3FFF_FFFF {
-                    return Err("a sample past 1 GB".into());
-                }
+                edit_formats::reject_if(size > 0x3FFF_FFFF, "a sample past 1 GB")?;
                 entries.push(Entry {
                     pos: offset,
                     timestamp: current_dts,
@@ -1541,9 +1483,7 @@ fn build_index(track: &mut Track, global_scale: i64) -> Result<(), Unsure> {
         track.entries = entries;
     } else {
         // Uncompressed sound in runs of up to 1024 samples a packet.
-        if track.chunks.is_empty() {
-            return Err("no chunks".into());
-        }
+        edit_formats::reject_if(track.chunks.is_empty(), "no chunks")?;
         let samples_per_frame = track.samples_per_frame;
         if samples_per_frame > 1 || track.sample_size == 0 {
             return Err("packed sound frames".into());
@@ -2012,9 +1952,7 @@ fn read_codec(file: &mut File, track: &mut Track) -> Result<(), Unsure> {
         }
         Codec::Hevc => {
             let data = &track.extradata;
-            if data.len() < 23 {
-                return Err("short hvcC".into());
-            }
+            edit_formats::reject_if(data.len() < 23, "short hvcC")?;
             track.nal_length = usize::from(data.get(21).ok_or("short hvcC")? & 3) + 1;
             let arrays = *data.get(22).ok_or("short hvcC")?;
             let mut at = 23usize;
@@ -2027,9 +1965,7 @@ fn read_codec(file: &mut File, track: &mut Track) -> Result<(), Unsure> {
                     let length = be16(data, at).ok_or("short hvcC")? as usize;
                     let nal = data.get(at + 2..at + 2 + length).ok_or("short hvcC")?;
                     if kind == 33 {
-                        if found.is_some() {
-                            return Err("two SPS in its hvcC".into());
-                        }
+                        edit_formats::reject_if(found.is_some(), "two SPS in its hvcC")?;
                         found = Some(nal);
                     }
                     at += 2 + length;

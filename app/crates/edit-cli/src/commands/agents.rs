@@ -275,9 +275,7 @@ async fn steer(client: &Client, given: &Flags) -> Res<()> {
     check_flags!(given, STEER_USAGE, &[]);
     let (query, words) = given.rest.split_first().ok_or(STEER_USAGE)?;
     let text = words.join(" ").trim().to_owned();
-    if text.is_empty() {
-        return Err(Fail::new(STEER_USAGE));
-    }
+    edit_formats::reject_if(text.is_empty(), STEER_USAGE)?;
     let found = client.resolve_project(query).await?;
     let at = format!("/api/projects/{}/agent", encode(&found.id));
     let sent = client

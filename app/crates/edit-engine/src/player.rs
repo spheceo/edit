@@ -1446,9 +1446,7 @@ impl Player {
         };
         let fps = project.fps();
         let until = Self::until(project, frame);
-        if frame >= until {
-            return Err("at the end".to_owned());
-        }
+        edit_formats::reject_if(frame >= until, "at the end")?;
         let from = frame as f64 / fps;
         self.stop();
         let started = Instant::now();

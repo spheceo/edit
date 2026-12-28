@@ -3,6 +3,16 @@ pub mod dates;
 pub mod time;
 pub mod uri;
 
+/// A validation failure carries the same words to the server, the tools
+/// and the caller. Allocate the error only when the input was refused.
+pub fn reject_if(invalid: bool, message: &'static str) -> Result<(), String> {
+    if invalid {
+        Err(message.into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Thousands separators for a non-negative integer or the CLI's number text.
 pub fn grouped(number: impl ToString) -> String {
     let digits = number.to_string();

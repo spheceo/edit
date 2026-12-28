@@ -284,15 +284,7 @@ fn list_merges_preserve_order_and_existing_repeats() {
     );
 }
 
-/// A validation failure carries the same words to the server, the tools
-/// and the caller. Allocate the error only when the input was refused.
-pub(crate) fn reject_if(invalid: bool, message: &'static str) -> Result<(), String> {
-    if invalid {
-        Err(message.into())
-    } else {
-        Ok(())
-    }
-}
+pub(crate) use edit_formats::reject_if;
 
 /// Hundreds of request and tool handlers pass different closures to the same blocking pool.
 /// Give Tokio one task type per result type so changing one handler recompiles less code.

@@ -3,7 +3,7 @@
 //! a frame per clip. The derived project is local and never enters project sync.
 use super::{file, App};
 use crate::fields::Fields as _;
-use crate::http::error::{bad, failed, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, failed, not_found, ApiError, ApiResult};
 use crate::script::{self, store};
 use crate::store::Live;
 use axum::http::StatusCode;
@@ -129,9 +129,7 @@ fn build(id: &str, script: &Value, path: &Path, mut probe: Probe) -> ApiResult<(
             }
         }
     }
-    if !footage {
-        return Err(bad("This script has no cut yet."));
-    }
+    bad_if(!footage, "This script has no cut yet.")?;
     let cut = json!({"rev":rev,"fps":30,"frames":frame,"clips":clips});
     Ok((
         Live {

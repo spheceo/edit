@@ -154,9 +154,7 @@ pub fn track_anchors_with_options(
         return Err("no box to track".into());
     };
     let to = to.min(from + MAX_SPAN);
-    if to <= from {
-        return Err("nothing to track".into());
-    }
+    edit_formats::reject_if(to <= from, "nothing to track")?;
     let rate = sample_rate(fps, to - from);
     // Look at the footage so the box is about BOX_WIDTH pixels wide, within
     // what's worth decoding and holding.
@@ -167,9 +165,7 @@ pub fn track_anchors_with_options(
     let scale = (BOX_WIDTH / box_w).min(cap).max((96.0 / source_w).min(1.0));
     let (width, height) = (even(source_w * scale), even(source_h * scale));
     let frames = frames(path, from, to, width, height, rate)?;
-    if frames.count == 0 {
-        return Err("couldn't decode the footage to track".into());
-    }
+    edit_formats::reject_if(frames.count == 0, "couldn't decode the footage to track")?;
     let (sx, sy) = (
         f64::from(width as u32) / source_w,
         f64::from(height as u32) / source_h,

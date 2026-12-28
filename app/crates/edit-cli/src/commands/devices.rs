@@ -174,9 +174,7 @@ pub fn choose(directory: &J, name: &str) -> Res<Chosen> {
         found
     };
     let id = row.text_at("machine");
-    if !valid_id(id) {
-        return Err(Fail::new("Edit returned an invalid computer id."));
-    }
+    edit_formats::reject_if(!valid_id(id), "Edit returned an invalid computer id.")?;
     let local = directory.string("local") == Some(id);
     if !local && row.get("online").bool() == Some(false) {
         return Err(Fail::new(format!(

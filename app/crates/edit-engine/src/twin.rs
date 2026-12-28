@@ -237,9 +237,7 @@ pub fn copy(
     let mut block = vec![0; 4 << 20];
     let mut done = 0_u64;
     loop {
-        if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".to_owned());
-        }
+        edit_formats::reject_if(cancel.load(Ordering::Acquire), "cancelled")?;
         let read = source.read(&mut block).map_err(|error| error.to_string())?;
         let Some(bytes) = block.get(..read).filter(|bytes| !bytes.is_empty()) else {
             break;

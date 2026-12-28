@@ -381,9 +381,7 @@ pub fn plan(options: &ExportOptions, project: &Project, heard: bool) -> Result<P
     } else {
         end.clamp(start, total)
     };
-    if end <= start {
-        return Err("there's nothing to export in that span".to_owned());
-    }
+    edit_formats::reject_if(end <= start, "there's nothing to export in that span")?;
     let audio = options.audio && options.format.has_audio() && heard;
     if !options.format.has_video() && !audio {
         return Err("there's no sound to export in that span".to_owned());

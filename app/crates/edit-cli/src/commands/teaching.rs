@@ -1433,9 +1433,7 @@ async fn channel(client: &Client, given: &Flags) -> Res<()> {
 /// `--opacity`, `--size`, `--speed`, `--still`, `--moving`: the look's overrides, checked.
 pub fn look_flags(given: &Flags) -> Res<Vec<(&'static str, J)>> {
     let (still, moving) = (given.has("still"), given.has("moving"));
-    if still && moving {
-        return Err(Fail::new("--still and --moving can't both be set"));
-    }
+    edit_formats::reject_if(still && moving, "--still and --moving can't both be set")?;
     let mut looks = Vec::new();
     for (name, low, high) in LOOK_RANGE {
         let Some(raw) = given.get(name) else { continue };

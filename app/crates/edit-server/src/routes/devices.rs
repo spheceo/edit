@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message as Remote;
 
 use crate::accounts::SessionChange;
 use crate::effects::{self, serve};
-use crate::http::error::{bad, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::App;
 
 pub(crate) fn routes() -> Router<Arc<App>> {
@@ -325,9 +325,7 @@ async fn list(State(app): State<Arc<App>>) -> Reply {
 /// Takes a computer off this person's list. The relay deletes its tunnel and nothing on the computer itself; Edit
 /// opened there while signed in asks for a new one, so it comes back by being used.
 async fn forget(Target(app, machine): Target) -> ApiResult<Json<serde_json::Value>> {
-    if !valid_id(&machine) {
-        return Err(bad("Invalid computer id."));
-    }
+    bad_if(!valid_id(&machine), "Invalid computer id.")?;
     let person = app.accounts.person().ok_or_else(sign_in)?;
     let devices = app.devices.devices(&app, &person.sub).await?;
     if !devices.iter().any(|device| device.machine == machine) {
@@ -352,9 +350,7 @@ async fn forget(Target(app, machine): Target) -> ApiResult<Json<serde_json::Valu
 }
 
 async fn destination(app: &App, machine: &str) -> ApiResult<(String, String, String)> {
-    if !valid_id(machine) {
-        return Err(bad("Invalid computer id."));
-    }
+    bad_if(!valid_id(machine), "Invalid computer id.")?;
     if app.accounts.person().is_none() && app.accounts.has_session() {
         app.accounts.token_when_ready().await.ok_or_else(sign_in)?;
     }

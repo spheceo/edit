@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::accounts::who::Who;
 use crate::chat_queue::{Action, Message, Queue};
-use crate::http::error::{bad, failed, ApiResult};
+use crate::http::error::{bad, bad_if, failed, ApiResult};
 use crate::{diag, files, script, App};
 
 #[derive(Default)]
@@ -129,9 +129,7 @@ pub(super) fn pictures(given: Option<&Value>) -> ApiResult<&[Value]> {
         Some(Value::Array(list)) => list,
         Some(_) => return Err(bad("images must be the attached pictures.")),
     };
-    if list.len() > 8 {
-        return Err(bad("Eight pictures at most with one message."));
-    }
+    bad_if(list.len() > 8, "Eight pictures at most with one message.")?;
     Ok(list)
 }
 
@@ -162,9 +160,7 @@ impl Chat {
             Lane::Thumbnail => super::thumbnails::guard_id(app, &self.id).await?,
             Lane::Script => app.script.check_for(app, &script::data_of(app), &self.id)?,
         }
-        if !self.here(app) {
-            return Err(bad("Reopen the chat to continue."));
-        }
+        bad_if(!self.here(app), "Reopen the chat to continue.")?;
         Ok(())
     }
 

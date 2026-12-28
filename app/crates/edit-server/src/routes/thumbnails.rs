@@ -39,7 +39,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::http::body::{bounded, read_json};
-use crate::http::error::{bad, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::ideas::types::short_id;
 use crate::ideas::{by, may_ideas, workspaces_of};
@@ -285,9 +285,7 @@ async fn add_asset(
     guard(&app)?;
     let query = query.unwrap_or_default();
     let name = clean_name(&query_param(&query, "name").unwrap_or_default(), "");
-    if name.is_empty() {
-        return Err(bad("Name the overlay."));
-    }
+    bad_if(name.is_empty(), "Name the overlay.")?;
     let id = query_param(&query, "id").unwrap_or_else(|| {
         crate::patterns::replaced(crate::re!(r"[^a-z0-9]+"), &name.to_lowercase(), "-")
             .trim_matches('-')
@@ -432,9 +430,7 @@ pub(super) async fn send_chat(
         }
         review::sync(app, &thumb, false, REVIEW_WAIT).await;
     }
-    if owner != app.accounts.who() {
-        return Err(bad("Reopen the chat to continue."));
-    }
+    bad_if(owner != app.accounts.who(), "Reopen the chat to continue.")?;
     super::chat_queue::answer(run::chat(app, id, text, images, version).await, failed)
 }
 

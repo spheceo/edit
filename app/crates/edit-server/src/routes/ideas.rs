@@ -35,7 +35,7 @@ use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
 use crate::http::body::{bounded, read_json};
-use crate::http::error::{bad, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::ideas::policy::{
     clean_guide, clean_title, guide_problem, js_len, length_style, title_problem,
@@ -344,9 +344,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     if links.is_empty() {
         return Err(bad("Paste a YouTube video or an article's link."));
     }
-    if links.len() > 20 {
-        return Err(bad("Twenty links at most at once."));
-    }
+    bad_if(links.len() > 20, "Twenty links at most at once.")?;
     let steer: String = body
         .string("steer")
         .unwrap_or("")

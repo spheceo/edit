@@ -7,7 +7,7 @@ use crate::commands::new::{default_channel, read_trello_card};
 use crate::flags::Flags;
 use crate::json::J;
 use crate::words::ago_of;
-use crate::{obj, out, Fail, Res};
+use crate::{obj, out, Res};
 
 pub const CARD_USAGE: &str =
     "usage: edit card <trello or kanban card url> [--move <list name>] [--json]";
@@ -141,9 +141,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     check_flags!(given, CARD_USAGE, &["move"]);
     let [link] = given.positionals(CARD_USAGE)?;
     let to = given.get("move");
-    if given.has("move") && to.is_none() {
-        return Err(Fail::new(CARD_USAGE));
-    }
+    edit_formats::reject_if(given.has("move") && to.is_none(), CARD_USAGE)?;
     if let Some(list) = to {
         let moved = client
             .post(
@@ -207,6 +205,25 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_move_without_a_list_reports_usage_before_contacting_the_server() {
+        let client = Client::new(0, "", Some(false));
+        let error = run(
+            &client,
+            &["https://trello.com/c/AbC123".into(), "--move".into()],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            crate::Fail {
+                message: CARD_USAGE.into(),
+                code: 2,
+                status: None
+            }
+        );
+    }
 
     #[test]
     fn knows_a_card_link() {

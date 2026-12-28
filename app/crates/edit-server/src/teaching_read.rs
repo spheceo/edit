@@ -35,7 +35,7 @@ use serde_json::{json, Map, Value};
 
 use crate::agent_library::{self as library, Item};
 use crate::files::now_ms;
-use crate::http::error::{bad, failed, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, failed, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::routes::short_id;
 use crate::teaching::{read_draft, Draft, TEACHING_TOOLS};
@@ -1772,9 +1772,7 @@ async fn channel_check_route(Target(app, channel): Target) -> Reply {
 async fn add_lesson_route(Target(app, channel): Target, request: Request) -> Reply {
     let given = loose(request).await;
     let lesson = given.string("text").unwrap_or("").trim().to_owned();
-    if lesson.is_empty() {
-        return Err(bad("text is required: the lesson"));
-    }
+    bad_if(lesson.is_empty(), "text is required: the lesson")?;
     let explicit = given.trimmed("name");
     let name = match explicit {
         Some(name) => name.to_owned(),

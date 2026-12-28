@@ -370,9 +370,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         }
         return Ok(());
     };
-    if what != "clean" || given.rest.len() > 1 {
-        return Err(Fail::new(USAGE));
-    }
+    edit_formats::reject_if(what != "clean" || given.rest.len() > 1, USAGE)?;
     given.check(&["project", "script", "older-than", "need"], USAGE)?;
     let older = given.get("older-than");
     let older_ms = match &older {
@@ -392,9 +390,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             ))
         })?),
     };
-    if given.has("script") && given.has("project") {
-        return Err(Fail::new(USAGE));
-    }
+    edit_formats::reject_if(given.has("script") && given.has("project"), USAGE)?;
     // A script's id given as the project is the script when no video was made from it.
     let mut script = match given.get("script") {
         None => None,

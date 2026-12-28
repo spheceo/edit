@@ -42,7 +42,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::agent_library as library;
 use crate::asked_before::{self, Asked};
 use crate::config::current_build;
-use crate::http::error::{bad, failed, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, failed, ApiError, ApiResult};
 use crate::routes::blocking;
 use crate::script::styles;
 use crate::teaching_read::{self, day};
@@ -565,9 +565,7 @@ async fn export(app: &Arc<App>, keys: Option<Vec<String>>) -> ApiResult<Value> {
             asked: Vec::new(),
         });
     }
-    if channels.is_empty() {
-        return Err(bad("there are no channels to export"));
-    }
+    bad_if(channels.is_empty(), "there are no channels to export")?;
     let wanted = channels
         .iter()
         .map(|one| one.page.text("key").to_owned())

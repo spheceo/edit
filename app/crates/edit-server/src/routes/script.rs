@@ -39,7 +39,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::http::error::{bad, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::script::{self, archive, can, chat, cloud, docs, edits, locks, store, trello, versions};
 use crate::App;
 
@@ -488,9 +488,7 @@ async fn note(Target(app, id): Target, Given(body): Given) -> Reply {
 }
 
 fn idle(app: &App, id: &str) -> ApiResult<()> {
-    if app.script.importing(id) {
-        return Err(bad("This import is still running."));
-    }
+    bad_if(app.script.importing(id), "This import is still running.")?;
     Ok(())
 }
 

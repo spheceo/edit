@@ -186,9 +186,7 @@ pub async fn start_script(
             lines.push(input.clone());
             continue;
         }
-        if card.is_some() {
-            return Err(Fail::new("One Trello card at a time."));
-        }
+        edit_formats::reject_if(card.is_some(), "One Trello card at a time.")?;
         let read = match &options.card {
             Some(given) => given.clone(),
             None => read_trello_card(client, input).await?,
@@ -201,9 +199,7 @@ pub async fn start_script(
         .map(|line| line.trim().to_owned())
         .filter(|line| !line.is_empty())
         .collect();
-    if usable.is_empty() {
-        return Err(Fail::new("No YouTube or Drive links found."));
-    }
+    edit_formats::reject_if(usable.is_empty(), "No YouTube or Drive links found.")?;
     let mut title = options
         .title
         .map(str::trim)

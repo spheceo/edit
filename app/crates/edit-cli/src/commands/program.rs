@@ -44,9 +44,7 @@ pub async fn cloud(client: &Client, args: &[String]) -> Res<()> {
     let looks_like_path = asked.starts_with('.')
         || asked.chars().any(char::is_whitespace)
         || (asked.contains('/') && !asked.starts_with("http://") && !asked.starts_with("https://"));
-    if looks_like_path {
-        return Err(Fail::new(BACKFILL_USAGE));
-    }
+    edit_formats::reject_if(looks_like_path, BACKFILL_USAGE)?;
     let id = match client.resolve_project(asked).await {
         Ok(found) => found.id,
         Err(_) => asked.clone(),

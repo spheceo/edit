@@ -69,9 +69,7 @@ pub async fn answer(client: &Client, args: &[String]) -> Res<()> {
     let [project, question, value @ ..] = given.rest.as_slice() else {
         return Err(Fail::new(ANSWER_USAGE));
     };
-    if value.is_empty() {
-        return Err(Fail::new(ANSWER_USAGE));
-    }
+    edit_formats::reject_if(value.is_empty(), ANSWER_USAGE)?;
     let found = client.resolve_project(project).await?;
     let done = client
         .post(
@@ -112,9 +110,7 @@ async fn import_given(client: &Client, args: &[String]) -> Res<()> {
     let [query, things @ ..] = given.rest.as_slice() else {
         return Err(Fail::new(IMPORT_USAGE));
     };
-    if things.is_empty() {
-        return Err(Fail::new(IMPORT_USAGE));
-    }
+    edit_formats::reject_if(things.is_empty(), IMPORT_USAGE)?;
     let is_link = |one: &str| {
         let lower = one.to_lowercase();
         lower.starts_with("http://") || lower.starts_with("https://")

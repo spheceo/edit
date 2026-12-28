@@ -26,7 +26,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::http::body::{bad_shape, Body};
-use crate::http::error::{bad, bad_query, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, bad_query, not_found, ApiError, ApiResult};
 use crate::routes::live_or_404;
 use crate::script::preview;
 use crate::{project_script, research, App};
@@ -314,9 +314,7 @@ async fn research_collect(Target(app, id): Target, request: Request) -> Reply {
         .into_iter()
         .filter(|query| !query.is_empty())
         .collect();
-    if queries.is_empty() {
-        return Err(bad("say what to search for"));
-    }
+    bad_if(queries.is_empty(), "say what to search for")?;
     if app.research.collecting(&id) {
         return Err(bad("already collecting images for this project"));
     }

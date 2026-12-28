@@ -79,6 +79,11 @@ pub fn bad(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message)
 }
 
+/// Forward a rejected argument to HTTP with the same reason as the tools.
+pub(crate) fn bad_if(invalid: bool, message: &'static str) -> ApiResult<()> {
+    crate::reject_if(invalid, message).map_err(bad)
+}
+
 /// 404 with the reason.
 pub fn not_found(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, message)
@@ -118,3 +123,16 @@ pub fn text(status: StatusCode, body: impl Into<String>) -> Response {
 
 /// A route's answer or its failure.
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejected_arguments_keep_the_json_bad_request_response() {
+        bad_if(false, "missing value").unwrap();
+        let error = bad_if(true, "missing value").unwrap_err();
+        assert_eq!(error.message, "missing value");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(!error.plain);
+    }
+}

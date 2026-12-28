@@ -41,7 +41,7 @@ use crate::export_capacity::THIS_MACHINE;
 use crate::exports::{self, Extra};
 use crate::files::{expand_home, is_file, now_ms, write_atomic};
 use crate::http::body::{bad_shape, kind_of, Body};
-use crate::http::error::{bad, bad_query, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, bad_query, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::ranges::{self, Mode};
 use crate::routes::{blocking, live_or_404};
@@ -208,9 +208,7 @@ async fn retry_export(Target(app, id): Target) -> Reply {
     }) else {
         return Err(bad("nothing to retry"));
     };
-    if extra.share {
-        return Err(bad("retry this export from Share"));
-    }
+    bad_if(extra.share, "retry this export from Share")?;
     let (watermark, mark) = mark_of(&app, &live.project, extra.watermark.as_deref()).await?;
     let extra = Extra { watermark, ..extra };
     start_now(app, id, options, output, extra, mark).await
@@ -271,9 +269,7 @@ async fn file_response(
                     .into_response());
             }
         }
-        if !available {
-            return Err(bad("the export drive is unavailable"));
-        }
+        bad_if(!available, "the export drive is unavailable")?;
         return Err(not_found(
             "its file isn't on this computer, and it has no cloud copy",
         ));

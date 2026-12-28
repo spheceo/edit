@@ -21,7 +21,7 @@ use edit_core::Project;
 use serde_json::{json, Value};
 
 use crate::http::body::Body;
-use crate::http::error::{bad, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::routes::blocking;
 use crate::App;
 
@@ -170,9 +170,7 @@ async fn first_prompt(Target(app, id): Target, request: Request) -> Reply {
     let text = field(&body, "text")
         .and_then(|text| text.as_str().map(|text| text.trim().to_owned()))
         .unwrap_or_default();
-    if text.is_empty() {
-        return Err(bad("say something"));
-    }
+    bad_if(text.is_empty(), "say something")?;
     blocking(move || crate::local::give_first_prompt(app.store.home(), &id, &text))
         .await?
         .map_err(|error| crate::http::error::failed(error.to_string()))?;

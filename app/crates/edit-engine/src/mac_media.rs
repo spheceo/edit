@@ -303,9 +303,7 @@ pub fn encode_image(
             quality.unwrap_or(1.0),
         )
     };
-    if data.is_null() {
-        return Err("ImageIO couldn't encode the image".to_owned());
-    }
+    edit_formats::reject_if(data.is_null(), "ImageIO couldn't encode the image")?;
     let bytes = unsafe {
         let (pointer, length) = (edit_data_bytes(data), edit_data_length(data));
         let copy = if pointer.is_null() {
@@ -508,9 +506,7 @@ pub fn faces(bgra: &[u8], width: u32, height: u32) -> Result<Vec<[f32; 5]>, Stri
             &mut count,
         )
     };
-    if ok != 1 {
-        return Err("Vision couldn't look for faces".to_owned());
-    }
+    edit_formats::reject_if(ok != 1, "Vision couldn't look for faces")?;
     Ok(out
         .as_chunks::<5>()
         .0

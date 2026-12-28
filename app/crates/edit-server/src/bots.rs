@@ -65,7 +65,7 @@ use crate::events::{EditEvent, Severity};
 use crate::files::now_ms;
 use crate::headroom::{Headroom, Power};
 use crate::http::body::Body;
-use crate::http::error::{bad, failed, ApiResult};
+use crate::http::error::{bad, bad_if, failed, ApiResult};
 use crate::routes::{blocking, live_or_404};
 use crate::window::Notice;
 use crate::{diag, App, ResultMessage};
@@ -762,9 +762,7 @@ async fn clip(Target(app, id): Target, request: axum::extract::Request) -> Reply
         Some(_) => return Err(bad("kind is video or audio")),
     };
     let most = if sound { AUDIO_SECONDS } else { VIDEO_SECONDS };
-    if end <= start {
-        return Err(bad("end comes after start"));
-    }
+    bad_if(end <= start, "end comes after start")?;
     if end - start > most {
         return Err(bad(format!(
             "that's {:.0} seconds: {} clips go up to {most:.0}",
@@ -883,9 +881,7 @@ async fn report(State(app): State<Arc<App>>, request: axum::extract::Request) ->
     let title = body.required_string("title")?;
     let what = body.string("what")?.unwrap_or_default();
     let work = body.string("work")?;
-    if title.trim().is_empty() {
-        return Err(bad("say what's wrong in a few words"));
-    }
+    bad_if(title.trim().is_empty(), "say what's wrong in a few words")?;
     // Names the public issue mustn't have; the relay takes them out.
     let mut hide = vec![app.machine.clone()];
     if let Some(id) = work.as_deref().and_then(|work| work.strip_prefix("edit:")) {

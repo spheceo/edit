@@ -71,9 +71,7 @@ pub fn range_of(given: &Flags) -> Res<Option<(f64, f64)>> {
         .filter(|(start, end)| decimal(start) && decimal(end))
         .ok_or("--range is start-end in seconds, like --range 82.5-91")?;
     let (start, end) = (js_number(start), js_number(end));
-    if end <= start {
-        return Err(Fail::new("--range's end must be after its start"));
-    }
+    edit_formats::reject_if(end <= start, "--range's end must be after its start")?;
     Ok(Some((start, end)))
 }
 

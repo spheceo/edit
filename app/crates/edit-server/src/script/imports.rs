@@ -55,7 +55,7 @@ use serde_json::{json, Map, Value};
 use super::{can, media, speech, store, streamed, style_learn};
 use crate::failure::{Failure, Kind};
 use crate::files::{now_ms, write_atomic};
-use crate::http::error::{bad, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, ApiError, ApiResult};
 use crate::jobs::{Resume, Resumers, State};
 use crate::{diag, App, ResultMessage};
 
@@ -411,9 +411,7 @@ async fn made_of(app: &App, body: &Value) -> ApiResult<Made> {
         Some(_) => return Err(bad("channel is a channel's key")),
     };
     let Some(found) = channel else {
-        if !test {
-            return Err(bad("Choose a channel for this script."));
-        }
+        bad_if(!test, "Choose a channel for this script.")?;
         return Ok(Made {
             test,
             channel: None,

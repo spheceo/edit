@@ -30,7 +30,7 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::{self, chat, models::ModelChoice, pictures, slots};
 use crate::http::body::Body;
-use crate::http::error::{bad, failed, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, failed, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::App;
 
@@ -168,9 +168,7 @@ async fn send(Target(app, id): Target, request: Request) -> ApiResult<Json<Value
     let playhead = body.string("playhead")?;
     let send_id = body.string("send_id")?;
     let said = text.trim().to_owned();
-    if said.is_empty() {
-        return Err(bad("say something"));
-    }
+    bad_if(said.is_empty(), "say something")?;
     // A model or effort named (`edit do --model --effort`) is one Claude Code takes here: refused now, never once the
     // turn starts.
     if let Some(refused) = agent::check_turn(&app, model.as_deref(), effort.as_deref(), &id).await {

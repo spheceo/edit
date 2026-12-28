@@ -630,9 +630,7 @@ fn old_picture(packets: impl IntoIterator<Item = crate::probe::Packet>) -> Resul
         }
     }
     crate::util::check_cancel()?;
-    if old.keyframes.is_empty() {
-        return Err("the last export has no picture".to_owned());
-    }
+    edit_formats::reject_if(old.keyframes.is_empty(), "the last export has no picture")?;
     Ok(old)
 }
 
@@ -1275,8 +1273,8 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "c4752b41c860c529";
-    const SOUND_SOURCE_SEEN: &str = "290b6bc352516430";
+    const RENDER_SOURCE_SEEN: &str = "4b0a8fbbc7f1f15a";
+    const SOUND_SOURCE_SEEN: &str = "b97d475b91c043ab";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {

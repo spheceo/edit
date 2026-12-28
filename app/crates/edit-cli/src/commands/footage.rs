@@ -172,9 +172,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let (Some(what), Some(query)) = (what, given.rest.get(1)) else {
         return Err(Fail::new(USAGE));
     };
-    if !["where", "pull", "evict"].contains(&what) {
-        return Err(Fail::new(USAGE));
-    }
+    edit_formats::reject_if(!["where", "pull", "evict"].contains(&what), USAGE)?;
     given.check(
         if what == "pull" {
             &["wait", "force"]

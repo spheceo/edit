@@ -26,7 +26,7 @@ use serde_json::{json, Map, Value};
 
 use crate::cloud::ConvexFailure;
 use crate::http::body::Body;
-use crate::http::error::{bad, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::routes::blocking;
 use crate::App;
 
@@ -204,9 +204,7 @@ pub async fn add(app: &Arc<App>, project: &str, given: Given) -> ApiResult<Value
         .await?
         .ok_or_else(|| bad("no such project"))?;
     let text = given.text.trim();
-    if text.is_empty() {
-        return Err(bad("a note needs words"));
-    }
+    bad_if(text.is_empty(), "a note needs words")?;
     let frame = given.frame.round().max(0.0) as i64;
     let mut args = Map::new();
     args.insert("projectId".to_owned(), json!(project));

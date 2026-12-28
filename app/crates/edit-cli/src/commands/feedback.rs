@@ -285,9 +285,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         ],
         USAGE,
     )?;
-    if !rest.is_empty() {
-        return Err(Fail::new(USAGE));
-    }
+    edit_formats::reject_if(!rest.is_empty(), USAGE)?;
     // Shorthand for `edit wait feedback <id|link> [--idle 30m] …`: waits until feedback arrives and settles quiet.
     if given.has("wait") {
         let forward: Vec<String> = std::iter::once("feedback".to_owned())

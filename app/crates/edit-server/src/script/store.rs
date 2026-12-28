@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::files::{now_ms, write_atomic};
-use crate::http::error::{bad, ApiResult};
+use crate::http::error::{bad, bad_if, ApiResult};
 
 /// Script mode's data folder in Edit's home.
 pub fn data_dir(home: &Path) -> PathBuf {
@@ -87,9 +87,7 @@ pub fn id_ok(id: &str) -> bool {
 }
 
 pub fn script_dir(data: &Path, id: &str) -> ApiResult<PathBuf> {
-    if !id_ok(id) {
-        return Err(bad("Unknown script."));
-    }
+    bad_if(!id_ok(id), "Unknown script.")?;
     Ok(scripts_root(data).join(id))
 }
 

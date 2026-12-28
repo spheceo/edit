@@ -648,16 +648,12 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
         return watches(client, given).await;
     }
     let mut rest = given.rest.clone();
-    if rest.is_empty() {
-        return Err(Fail::new(USAGE));
-    }
+    edit_formats::reject_if(rest.is_empty(), USAGE)?;
     let mut what = rest.remove(0);
     let mut refs = rest;
     // `edit wait <key|task id>`: a row edit jobs lists, else a task.
     if !WHATS.contains(&what.as_str()) {
-        if !refs.is_empty() {
-            return Err(Fail::new(USAGE));
-        }
+        edit_formats::reject_if(!refs.is_empty(), USAGE)?;
         let jobs = client.get("/api/host/jobs").await?;
         let keys: Vec<String> = jobs
             .items("jobs")
@@ -837,9 +833,7 @@ async fn watches(client: &Client, given: &Flags) -> Res<()> {
         });
         return Ok(());
     }
-    if what.is_some() {
-        return Err(Fail::new(WATCHES_USAGE));
-    }
+    edit_formats::reject_if(what.is_some(), WATCHES_USAGE)?;
     let answer = client.get("/api/watches").await?;
     let watches = answer.get("watches");
     if given.json {

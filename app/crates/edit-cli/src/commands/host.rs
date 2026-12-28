@@ -1365,9 +1365,7 @@ async fn jobs(client: &Client, given: &Flags, what: Option<&str>, key: Option<&s
         say(given.json, &done, &words);
         return Ok(());
     }
-    if what.is_some() {
-        return Err(Fail::new("usage: edit jobs [--all] [cancel <key>]"));
-    }
+    edit_formats::reject_if(what.is_some(), "usage: edit jobs [--all] [cancel <key>]")?;
     let (shown, hidden) = shown_jobs(jobs, given.has("all"), now_ms());
     say(
         given.json,

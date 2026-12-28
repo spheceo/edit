@@ -793,9 +793,7 @@ pub fn make_proxy(
             ])
             .arg(&audio_tmp);
     }
-    if !video && !probe.has_audio {
-        return Err("proxy: nothing to encode".to_owned());
-    }
+    edit_formats::reject_if(!video && !probe.has_audio, "proxy: nothing to encode")?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -28,7 +28,7 @@ use crate::export_capacity::THIS_MACHINE;
 use crate::files::user_home;
 use crate::http::body::bounded;
 use crate::http::body::Body;
-use crate::http::error::{bad, not_found};
+use crate::http::error::{bad, bad_if, not_found};
 use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::App;
@@ -171,9 +171,7 @@ pub async fn reveal(path: &FilePath) -> Result<(), String> {
 
 async fn save(RawQuery(query): RawQuery, request: Request) -> Reply {
     let name = query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_default();
-    if name.trim().is_empty() {
-        return Err(bad("name is required"));
-    }
+    bad_if(name.trim().is_empty(), "name is required")?;
     let bytes = bounded(request, SAVE_LIMIT).await?;
     let path = blocking(move || save_to_downloads(&name, &bytes))
         .await?
@@ -195,9 +193,7 @@ async fn reveal_route(State(app): State<Arc<App>>, request: Request) -> Reply {
     let Some(serde_json::Value::String(path)) = body.value("path")? else {
         return Err(bad("path is required"));
     };
-    if path.is_empty() {
-        return Err(bad("path is required"));
-    }
+    bad_if(path.is_empty(), "path is required")?;
     let checked = path.clone();
     let found = blocking(move || known(&app, &checked) && FilePath::new(&checked).exists()).await?;
     if !found {

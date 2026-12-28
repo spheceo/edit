@@ -37,7 +37,7 @@ use serde_json::{json, Map, Value};
 
 use crate::cloud_projects::{self, Refused};
 use crate::http::body::Body;
-use crate::http::error::{bad, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::{archive, cloud_media, footage_map, App};
@@ -174,9 +174,7 @@ async fn preview(
         .as_deref()
         .and_then(|query| query_param(query, "key"))
         .unwrap_or_default();
-    if !crate::cloud::valid_key(&key) {
-        return Err(bad("invalid cloud preview key"));
-    }
+    bad_if(!crate::cloud::valid_key(&key), "invalid cloud preview key")?;
     if !cloud_media::previewable(&key) {
         if key.starts_with("edit/exports/") || key.starts_with("edit/reviews/") {
             return Err(bad("export and review files aren't served through /api/cloud/preview: use /api/projects/{id}/exports/file or edit review pull [--full]"));
@@ -392,9 +390,7 @@ async fn footage_back(Target(app, id): Target, request: Request) -> Reply {
 async fn restore(Target(app, id): Target) -> Reply {
     let home = app.store.home().to_path_buf();
     let archived = blocking(move || archive::archived(&home)).await?;
-    if !archived.contains_key(&id) {
-        return Err(bad("this project isn't archived"));
-    }
+    bad_if(!archived.contains_key(&id), "this project isn't archived")?;
     tokio::spawn(async move { archive::restore(&app, &id).await });
     Ok(json_of(json!({ "started": true })))
 }

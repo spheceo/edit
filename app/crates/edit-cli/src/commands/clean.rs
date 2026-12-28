@@ -127,9 +127,7 @@ fn region_of(item: &J) -> Res<J> {
     } else {
         item.get("box")
     };
-    if !matches!(box_, J::Arr(_)) {
-        return Err(Fail::new("needs box: [x0, y0, x1, y1]"));
-    }
+    edit_formats::reject_if(!matches!(box_, J::Arr(_)), "needs box: [x0, y0, x1, y1]")?;
     let time = |value: &J, name: &str| -> Res<Option<String>> {
         match value {
             J::Null => Ok(None),

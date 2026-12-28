@@ -2055,9 +2055,7 @@ impl FrameRenderer {
             } else {
                 (&mut queues.ui, 8)
             };
-            if queue.len() >= limit {
-                return Err("renderer busy; try again shortly".to_owned());
-            }
+            edit_formats::reject_if(queue.len() >= limit, "renderer busy; try again shortly")?;
             queue.push_back(FrameJob {
                 project,
                 frames,
@@ -2992,9 +2990,7 @@ pub fn beside(output: &Path, suffix: &str) -> ExportFile {
 /// too small for the span) fail here, not mid-render. A span with no sound
 /// exports picture only.
 pub fn export_plan(project: &Project, options: &ExportOptions) -> Result<Plan, String> {
-    if project.duration() <= 0 {
-        return Err("the timeline is empty".to_owned());
-    }
+    edit_formats::reject_if(project.duration() <= 0, "the timeline is empty")?;
     project.validate()?;
     let mut plan = crate::export::plan(options, project, true)?;
     if heard_segments(project, plan.start, plan.end).is_empty() {

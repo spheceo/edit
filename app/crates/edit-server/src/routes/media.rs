@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 
 use crate::files::is_file;
 use crate::http::body::{bad_shape, json_bytes, kind_of, Body};
-use crate::http::error::{bad, bad_query, failed, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, bad_query, failed, not_found, ApiError, ApiResult};
 use crate::http::files::serve_file;
 use crate::http::host::query_param;
 use crate::media::{file_stamp, statuses_of, stream_key};
@@ -72,9 +72,7 @@ async fn import_media(Target(app, id): Target, request: Request) -> Reply {
     };
     let place = body.boolean("place")?.unwrap_or(false);
     let origin = body.string("origin")?.unwrap_or_default();
-    if paths.is_empty() {
-        return Err(bad("no paths"));
-    }
+    bad_if(paths.is_empty(), "no paths")?;
     let answer = blocking(move || {
         let imported = import::import_paths(&app, &id, &paths, place, &origin).map_err(bad)?;
         let live = app.store.get(&id);

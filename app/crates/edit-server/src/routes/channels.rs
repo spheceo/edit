@@ -45,7 +45,7 @@ use crate::channels::{
     self, archived_of, key_of, mutation, need_cloud, need_teacher, query, title_of,
 };
 use crate::http::body::{bounded, Body};
-use crate::http::error::{bad, failed, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, failed, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::{diag, App, ResultMessage};
@@ -147,9 +147,7 @@ async fn board(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Reply {
         .unwrap_or_default()
         .trim()
         .to_owned();
-    if link.is_empty() {
-        return Err(bad("url: a link to the Trello board."));
-    }
+    bad_if(link.is_empty(), "url: a link to the Trello board.")?;
     let mut route = reqwest::Url::parse("http://relay/v1/ideas/trello/board")
         .map_err(|error| bad(error.to_string()))?;
     route.query_pairs_mut().append_pair("url", &link);
@@ -185,9 +183,7 @@ async fn add(State(app): State<Arc<App>>, request: Request) -> Reply {
     let title = body.value("title")?;
     let url = body.value("url")?;
     if let (Some(Value::String(title)), None) = (&title, &url) {
-        if title.trim().is_empty() {
-            return Err(bad("title: the placeholder's name."));
-        }
+        bad_if(title.trim().is_empty(), "title: the placeholder's name.")?;
         let channel = mutation(&app, "channels:addPlaceholder", json!({ "title": title })).await?;
         diag::info!(
             "channels",
@@ -406,9 +402,7 @@ async fn change(Target(app, key): Target, request: Request) -> Reply {
         args.insert("style".to_owned(), style);
     }
     if let Some(compilation) = body.value("compilation")? {
-        if !compilation.is_boolean() {
-            return Err(bad("compilation is true or false"));
-        }
+        bad_if(!compilation.is_boolean(), "compilation is true or false")?;
         args.insert("compilation".to_owned(), compilation);
     }
     if let Some(lanes) = body.value("lanes")? {
@@ -575,9 +569,7 @@ async fn change_group(Target(app, key): Target, request: Request) -> Reply {
         let fine = lanes
             .as_object()
             .is_some_and(|lanes| lanes.values().all(Value::is_string));
-        if !fine {
-            return Err(bad("lanes is {ideas?, thumbnails?, script?, edit?}"));
-        }
+        bad_if(!fine, "lanes is {ideas?, thumbnails?, script?, edit?}")?;
         args.insert("lanes".to_owned(), lanes);
     }
     let group = mutation(&app, "groups:setGroup", Value::Object(args)).await?;
@@ -1010,9 +1002,7 @@ async fn mark_later(State(app): State<Arc<App>>, request: Request) -> Reply {
     };
     let back = body.value("back")? == Some(Value::Bool(true));
     let done = body.value("done")? == Some(Value::Bool(true));
-    if !back && !done {
-        return Err(bad("say done: true, or back: true."));
-    }
+    bad_if(!back && !done, "say done: true, or back: true.")?;
     let asked = if back {
         app.cloud
             .mutation("edit:clearLater", &json!({ "key": key }))

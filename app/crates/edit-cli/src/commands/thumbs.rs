@@ -339,9 +339,7 @@ async fn thumb(client: &Client, given: &Flags) -> Res<()> {
 async fn make_thumb(client: &Client, given: &Flags, words: &[String]) -> Res<()> {
     given.check(&["project", "channel", "out", "o"], THUMB_USAGE)?;
     let (idea, pictures) = message_of(words);
-    if idea.is_empty() && pictures.is_empty() {
-        return Err(Fail::new(THUMB_USAGE));
-    }
+    edit_formats::reject_if(idea.is_empty() && pictures.is_empty(), THUMB_USAGE)?;
     if given.has("project") && given.has("channel") {
         return Err(Fail::new("--project gives its channel: one or the other"));
     }
@@ -800,9 +798,7 @@ async fn make_ideas(client: &Client, given: &Flags, words: &[String]) -> Res<()>
         .join_text(" ")
         .trim()
         .to_owned();
-    if links.is_empty() {
-        return Err(Fail::new(IDEA_USAGE));
-    }
+    edit_formats::reject_if(links.is_empty(), IDEA_USAGE)?;
     let mut body =
         obj! { "links" => links.iter().map(|one| one.as_str()).join_text("\n"), "steer" => steer };
     if let Some(named) = given.get("channel") {

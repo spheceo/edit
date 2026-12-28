@@ -82,9 +82,7 @@ async fn read_trace(client: &Client, route: &str, pairs: &[(&str, Option<String>
         .iter()
         .filter_map(|(name, value)| Some((*name, value.as_deref()?)))
         .collect();
-    if options.contains_key("mac") {
-        return Err(Fail::new(NOT_SIGNED_IN));
-    }
+    edit_formats::reject_if(options.contains_key("mac"), NOT_SIGNED_IN)?;
     let program =
         crate::host::server_binary().ok_or_else(|| Fail::new(crate::host::no_server()))?;
     let ran = std::process::Command::new(&program)

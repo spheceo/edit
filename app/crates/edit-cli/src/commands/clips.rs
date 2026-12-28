@@ -272,9 +272,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         };
         let from = js_round(time_of(range.get(..dash).unwrap_or(""), fps)? * fps);
         let to = js_round(time_of(range.get(dash + 1..).unwrap_or(""), fps)? * fps);
-        if to <= from {
-            return Err(Fail::new("--range's end must be after its start"));
-        }
+        edit_formats::reject_if(to <= from, "--range's end must be after its start")?;
         rows.retain(|row| {
             let (start, end) = frames(row);
             start < to && from < end
@@ -636,9 +634,7 @@ pub async fn effect(client: &Client, args: &[String]) -> Res<()> {
             change(client, &id, name, &dir, Some(code), Vec::new(), given.json).await
         }
         "set" => {
-            if rest.is_empty() {
-                return Err(Fail::new("set takes key=value pairs"));
-            }
+            edit_formats::reject_if(rest.is_empty(), "set takes key=value pairs")?;
             let mut sets = Vec::new();
             for one in rest {
                 match one.find('=') {

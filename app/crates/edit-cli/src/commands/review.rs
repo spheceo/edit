@@ -18,9 +18,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         return Ok(());
     }
     let [what, query] = given.positionals(USAGE)?;
-    if what != "upload" && what != "pull" {
-        return Err(Fail::new(USAGE));
-    }
+    edit_formats::reject_if(what != "upload" && what != "pull", USAGE)?;
     given.check(&["full"], USAGE)?;
     let project = client.resolve_project(query).await?;
     let id = encode(&project.id);

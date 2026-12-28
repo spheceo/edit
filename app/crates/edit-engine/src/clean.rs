@@ -344,9 +344,7 @@ fn expand_track_seed_regions(
         }
         samples.sort_by(|a, b| a.time.total_cmp(&b.time));
         samples.dedup_by(|a, b| (a.time - b.time).abs() < 0.001);
-        if samples.is_empty() {
-            return Err("track seed matched no frames".into());
-        }
+        edit_formats::reject_if(samples.is_empty(), "track seed matched no frames")?;
 
         // Timed boxes twice a second are close enough for a drifting logo without making
         // thousands of chunks' worth of tiny spans on long videos.
@@ -1983,9 +1981,7 @@ fn stream_samples(
     }
     crate::util::check_cancel_flag(cancel)?;
     let status = child.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("Unable to decode overlay samples".into());
-    }
+    edit_formats::reject_if(!status.success(), "Unable to decode overlay samples")?;
     Ok(())
 }
 /// Decode `count` evenly spaced full-res NV12 frames via fast keyframe seeks (`-ss` before `-i`)

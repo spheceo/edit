@@ -910,9 +910,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         }
         _ => {
             given.check(&["outline"], SCRIPT_USAGE)?;
-            if !more.is_empty() {
-                return Err(Fail::new(SCRIPT_USAGE));
-            }
+            edit_formats::reject_if(!more.is_empty(), SCRIPT_USAGE)?;
             let found = client.resolve_script(first).await?;
             let id = found.text_at("id");
             if given.has("outline") {

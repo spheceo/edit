@@ -13,7 +13,7 @@ use super::store::{self, is_cut_in};
 use super::versions::{self, Author};
 use super::{chat, ScriptMode};
 use crate::files::now_ms;
-use crate::http::error::{bad, ApiResult};
+use crate::http::error::{bad, bad_if, ApiResult};
 
 const CHANGED: &str = "This script changed. Reload it.";
 
@@ -23,9 +23,7 @@ fn has_control(text: &str) -> bool {
 
 /// Timeline items stay in the order given (a hook plays footage from anywhere); refused when one is malformed.
 pub fn check_clips(clips: Vec<Value>, duration_ms: f64) -> ApiResult<Vec<Value>> {
-    if clips.len() > 500 {
-        return Err(bad("Too many clips."));
-    }
+    bad_if(clips.len() > 500, "Too many clips.")?;
     let mut seen = HashSet::new();
     for clip in &clips {
         let id = clip.string("id");
@@ -47,9 +45,7 @@ pub fn check_clips(clips: Vec<Value>, duration_ms: f64) -> ApiResult<Vec<Value>>
             }
             _ => true,
         };
-        if bad_id || bad_range {
-            return Err(bad("A clip has invalid boundaries."));
-        }
+        bad_if(bad_id || bad_range, "A clip has invalid boundaries.")?;
         let notes = clip.items("notes");
         let bad_note = |note: &Value| {
             let text = note.string("text");

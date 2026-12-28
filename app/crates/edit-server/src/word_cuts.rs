@@ -188,11 +188,7 @@ pub fn cut_mid_word(project: &Project, transcripts: &HashMap<String, Transcript>
             if word.end - word.start > LONGEST_WORD {
                 continue;
             }
-            let mut ends = word.end;
-            if word.end - word.start < 0.15 {
-                let letters = word.text.chars().filter(|c| c.is_alphanumeric()).count() as f64;
-                ends = word.start + (0.06 * letters).max(0.2);
-            }
+            let ends = word.spoken_end();
             let said = word.text.trim();
             if word.start < to - out_margin && ends > to + margin && !carried(to, clip.end()) {
                 issues.push(WordCut {

@@ -25,6 +25,7 @@ use crate::fields::{Fields as _, OptionalFields as _};
 mod reuse_cases;
 mod streamed;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1205,20 +1206,15 @@ fn spoken(word: &str) -> Option<String> {
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
+    let mut row: Vec<usize> = (0..=b.chars().count()).collect();
     for (i, ca) in a.chars().enumerate() {
         let mut previous = i;
         let mut left = i + 1;
-        for j in 1..row.len() {
-            let here = row.get(j).copied().unwrap_or(0);
-            let value = (previous + usize::from(b.get(j - 1) != Some(&ca)))
+        for (here, cb) in row.iter_mut().skip(1).zip(b.chars()) {
+            let value = (previous + usize::from(cb != ca))
                 .min(left + 1)
-                .min(here + 1);
-            if let Some(slot) = row.get_mut(j) {
-                *slot = value;
-            }
-            previous = here;
+                .min(*here + 1);
+            previous = std::mem::replace(here, value);
             left = value;
         }
         if let Some(first) = row.first_mut() {
@@ -1238,19 +1234,18 @@ pub fn likeness(given: &str, cue: &str) -> Option<u8> {
     if shortest < 4 {
         return None;
     }
-    let stem = |text: &str| -> String {
-        let mut out = text.to_owned();
-        if out.ends_with("es") && out.len() >= 5 {
-            out.truncate(out.len() - 2);
-        }
-        if out.ends_with('s') && out.len() > 3 {
-            out.truncate(out.len() - 1);
-        }
-        out
-    };
+    fn stem(text: &str) -> &str {
+        let text = text
+            .strip_suffix("es")
+            .filter(|s| s.len() >= 3)
+            .unwrap_or(text);
+        text.strip_suffix('s')
+            .filter(|s| s.len() >= 3)
+            .unwrap_or(text)
+    }
     let (a, b) = (stem(&word), stem(cue));
     let allowed = if shortest >= 8 { 2 } else { 1 };
-    (a == b || a == cue || b == word || edit_distance(&a, &b) <= allowed).then_some(1)
+    (a == b || a == cue || b == word || edit_distance(a, b) <= allowed).then_some(1)
 }
 
 /// The room a footage block gets before its first word and after its last: more beside a cut-in.
@@ -1274,91 +1269,142 @@ pub fn align(
     end: f64,
     pads: (f64, f64),
 ) -> (Option<f64>, Option<f64>) {
-    align_waveform(words, &[], cue, start, end, pads)
+    CutAudio::new(words, Vec::new()).align(cue, start, end, pads)
 }
 
-fn align_waveform(
-    words: &[Word],
-    peaks: &[u8],
-    cue: &[String; 2],
-    start: f64,
-    end: f64,
-    pads: (f64, f64),
-) -> (Option<f64>, Option<f64>) {
-    const SETTLE: f64 = 0.06;
-    let nearest = |wanted: Option<String>, time: f64, at: &dyn Fn(&Word) -> f64| -> Option<usize> {
-        let wanted = wanted?;
-        let mut best: Option<(u8, f64, usize)> = None;
-        for (index, word) in words.iter().enumerate() {
-            let distance = (at(word) - time).abs();
-            if distance > CUE_SEARCH {
-                continue;
-            }
-            let Some(score) = likeness(&word.text, &wanted) else {
-                continue;
-            };
-            if best.is_none_or(|(kept, kept_distance, _)| {
-                score < kept || (score == kept && distance < kept_distance)
-            }) {
-                best = Some((score, distance, index));
-            }
+/// One recording per source, shared by initial layout and later Doc edits.
+pub(crate) type Heard = HashMap<String, CutAudio<'static>>;
+
+pub(crate) struct CutAudio<'a> {
+    words: Cow<'a, [Word]>,
+    peaks: Vec<u8>,
+    ordered: bool,
+}
+
+impl<'a> CutAudio<'a> {
+    async fn load(app: &App, path: &str, words: Vec<Word>) -> Self {
+        let peaks = tokio::fs::read(app.media.paths(path).peaks)
+            .await
+            .unwrap_or_default();
+        Self::new(words, peaks)
+    }
+
+    pub(crate) fn new(words: impl Into<Cow<'a, [Word]>>, peaks: Vec<u8>) -> Self {
+        let words = words.into();
+        let ordered = words.is_sorted_by(|a, b| a.start <= b.start && a.end <= b.end);
+        Self {
+            words,
+            peaks,
+            ordered,
         }
-        best.map(|(_, _, index)| index)
-    };
-    let [first_cue, last_cue] = cue;
-    let first = nearest(spoken(first_cue), start, &|word: &Word| word.start);
-    let last = nearest(spoken(last_cue), end + 0.5, &|word: &Word| word.end);
-    let cut_in = first.and_then(|first| {
-        let word = words.get(first)?;
-        let before = first
-            .checked_sub(1)
-            .and_then(|at| words.get(at))
-            .filter(|previous| previous.end <= word.start)
-            .map(|previous| previous.end);
-        let cut = match before {
-            Some(before) if word.start - before < RUN_ON => reuse_cases::quiet(
-                peaks,
-                (word.start - SETTLE).max(before),
-                word.start + SETTLE.min((word.end - word.start).max(0.0)) / 2.,
-                word.start,
-            ),
-            Some(before) => (word.start - pads.0).max((before + NEIGHBOUR_GAP).min(word.start)),
-            None => word.start - pads.0,
-        };
-        Some(cut.min(word.start + EDGE_SLACK).max(0.0))
-    });
-    let cut_out = last.and_then(|last| {
-        let word = words.get(last)?;
-        let after = words
-            .get(last + 1)
-            .filter(|next| next.start >= word.end)
-            .map(|next| next.start);
-        let cut = match after {
-            Some(after) if after - word.end < RUN_ON => reuse_cases::quiet(
-                peaks,
-                word.end - SETTLE.min((word.end - word.start).max(0.0)) / 2.,
-                (word.end + SETTLE).min(after),
-                word.end,
-            ),
-            Some(after) => (word.end + pads.1).min((after - NEIGHBOUR_GAP).max(word.end)),
-            None => word.end + pads.1,
-        };
-        #[allow(clippy::cast_precision_loss)]
-        let letters = word
-            .text
-            .chars()
-            .filter(|char| char.is_alphanumeric())
-            .count() as f64;
-        let heard = if word.end - word.start < 0.15 {
-            word.start + (0.06 * letters).max(0.2)
+    }
+
+    pub(crate) fn align(
+        &self,
+        cue: &[String; 2],
+        start: f64,
+        end: f64,
+        pads: (f64, f64),
+    ) -> (Option<f64>, Option<f64>) {
+        let words = &self.words;
+        let peaks = &self.peaks;
+        let ordered = self.ordered;
+        const SETTLE: f64 = 0.06;
+        let nearest =
+            |wanted: Option<String>, time: f64, at: &dyn Fn(&Word) -> f64| -> Option<usize> {
+                let wanted = wanted?;
+                let mut best: Option<(u8, f64, usize)> = None;
+                // Keep the original distance calculation at the inclusive three-second
+                // boundary. Unordered transcripts still compare every candidate.
+                let skip = if ordered {
+                    words.partition_point(|w| time - at(w) > CUE_SEARCH)
+                } else {
+                    0
+                };
+                for (index, word) in words.iter().enumerate().skip(skip) {
+                    let distance = (at(word) - time).abs();
+                    if distance > CUE_SEARCH {
+                        if ordered {
+                            break;
+                        }
+                        continue;
+                    }
+                    let Some(score) = likeness(&word.text, &wanted) else {
+                        continue;
+                    };
+                    if best.is_none_or(|(kept, kept_distance, _)| {
+                        score < kept || (score == kept && distance < kept_distance)
+                    }) {
+                        best = Some((score, distance, index));
+                    }
+                }
+                best.map(|(_, _, index)| index)
+            };
+        let [first_cue, last_cue] = cue;
+        let first = nearest(spoken(first_cue), start, &|word: &Word| word.start);
+        let last = nearest(spoken(last_cue), end + 0.5, &|word: &Word| word.end);
+        let cut_in = first.and_then(|first| {
+            let word = words.get(first)?;
+            let before = first
+                .checked_sub(1)
+                .and_then(|at| words.get(at))
+                .filter(|previous| previous.end <= word.start)
+                .map(|previous| previous.end);
+            let cut = match before {
+                Some(before) if word.start - before < RUN_ON => reuse_cases::quiet(
+                    peaks,
+                    (word.start - SETTLE).max(before),
+                    word.start + SETTLE.min((word.end - word.start).max(0.0)) / 2.,
+                    word.start,
+                ),
+                Some(before) => (word.start - pads.0).max((before + NEIGHBOUR_GAP).min(word.start)),
+                None => word.start - pads.0,
+            };
+            Some(cut.min(word.start + EDGE_SLACK).max(0.0))
+        });
+        let cut_out = last.and_then(|last| {
+            let word = words.get(last)?;
+            let after = words
+                .get(last + 1)
+                .filter(|next| next.start >= word.end)
+                .map(|next| next.start);
+            let cut = match after {
+                Some(after) if after - word.end < RUN_ON => reuse_cases::quiet(
+                    peaks,
+                    word.end - SETTLE.min((word.end - word.start).max(0.0)) / 2.,
+                    (word.end + SETTLE).min(after),
+                    word.end,
+                ),
+                Some(after) => (word.end + pads.1).min((after - NEIGHBOUR_GAP).max(word.end)),
+                None => word.end + pads.1,
+            };
+            let heard = word.spoken_end();
+            Some(cut.max((heard - EDGE_SLACK).min(after.unwrap_or(f64::MAX))))
+        });
+        match (cut_in, cut_out) {
+            (Some(cut_in), Some(cut_out)) if cut_in >= cut_out => (None, None),
+            found => found,
+        }
+    }
+
+    pub(crate) fn between(&self, from: f64, to: f64) -> impl DoubleEndedIterator<Item = &Word> {
+        let words = if self.ordered {
+            let start = self.words.partition_point(|w| w.end <= from);
+            let stop = self.words.partition_point(|w| w.start < to);
+            self.words.get(start..stop).unwrap_or_default()
         } else {
-            word.end
+            &self.words
         };
-        Some(cut.max((heard - EDGE_SLACK).min(after.unwrap_or(f64::MAX))))
-    });
-    match (cut_in, cut_out) {
-        (Some(cut_in), Some(cut_out)) if cut_in >= cut_out => (None, None),
-        found => found,
+        words
+            .iter()
+            .filter(move |word| word.start < to && word.end > from)
+    }
+
+    fn spoken_cue(&self, from: f64, to: f64) -> Option<[String; 2]> {
+        let mut inside = self.between(from, to);
+        let first = inside.next()?;
+        let last = inside.next_back().unwrap_or(first);
+        Some([first.text.clone(), last.text.clone()])
     }
 }
 
@@ -1532,8 +1578,8 @@ async fn place(
     // The words that time each cut.
     set_state(app, id, "transcribing");
     app.jobs.step(key, "transcribing", Map::new());
-    let mut heard: HashMap<String, Vec<Word>> = HashMap::new();
-    let mut waveforms = HashMap::new();
+    let mut heard = Heard::default();
+    let files = media_by_id(&live.project.media);
     let inserting = pending_case(&live.project);
     let wanted: HashSet<String> = live
         .project
@@ -1555,13 +1601,13 @@ async fn place(
     // half hour of waiting to each remaining file.
     let began = Instant::now();
     // All of them heard side by side, not each once the one before it is.
-    for media in wanted.iter().filter_map(|id| live.project.media(id)) {
+    for media in wanted.iter().filter_map(|id| files.get(id.as_str())) {
         if media.has_audio {
             crate::hearing::transcribe(app, &media.path, true, &[], false, true);
         }
     }
     for media_id in &wanted {
-        let Some(media) = live.project.media(media_id) else {
+        let Some(media) = files.get(media_id.as_str()) else {
             continue;
         };
         match words_for(app, &media.path, media.has_audio, began).await {
@@ -1571,10 +1617,10 @@ async fn place(
                 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                if let Ok(peaks) = tokio::fs::read(app.media.paths(&media.path).peaks).await {
-                    waveforms.insert(media_id.clone(), peaks);
-                }
-                heard.insert(media_id.clone(), words);
+                heard.insert(
+                    media_id.clone(),
+                    CutAudio::load(app, &media.path, words).await,
+                );
             }
             None => {
                 if let Some(error) = app
@@ -1612,7 +1658,7 @@ async fn place(
         if !needs_footage(block, inserting) {
             continue;
         }
-        let Some(media) = live.project.media(media_id) else {
+        let Some(media) = files.get(media_id.as_str()) else {
             continue;
         };
         let key = (media_id.clone(), number);
@@ -1622,7 +1668,9 @@ async fn place(
         let result = if media_start.unwrap_or_default() != 0.0 {
             Err("only part of the video was downloaded".to_owned())
         } else {
-            let words = heard.get(media_id).map_or(&[][..], Vec::as_slice);
+            let words = heard
+                .get(media_id)
+                .map_or(&[][..], |audio| audio.words.as_ref());
             reuse_cases::find(app, file, number, media, words).await
         };
         let span = result.unwrap_or_else(|why| {
@@ -1651,27 +1699,17 @@ async fn place(
             if !needs_footage(block, inserting) {
                 continue;
             }
-            if let ScriptBlock::Footage { start, end, label, media: Some(media), cut, .. } = block {
-                if let Some(span) = preview::reuse_case_of(label).and_then(|number| cases.get(&(media.clone(),number))) {
-                    [*start, *end] = *span;
-                    *cut = None;
-                    continue;
-                }
-            }
-            let ScriptBlock::Footage { start, end, label, media: Some(media), media_start, words: Some(cue), cut, .. } = block else {
-                continue;
-            };
-            if preview::reused_label(label) {
+            let ScriptBlock::Footage {start,end,label,media:Some(media),media_start,words,cut,..}=block else{continue};
+            if let Some(span) = preview::reuse_case_of(label).and_then(|number| cases.get(&(media.clone(),number))) {
+                [*start, *end] = *span;
+                *cut = None;
                 continue;
             }
-            let Some(words) = heard.get(media.as_str()) else { continue };
-            let offset = media_start.unwrap_or(0.0);
-            let (cut_in, cut_out) = align_waveform(words,waveforms.get(media.as_str()).map_or(&[][..],Vec::as_slice), cue, *start - offset, *end - offset, pads);
-            *cut = if cut_in.is_some() || cut_out.is_some() {
-                Some([cut_in.map_or(*start, |at| at + offset), cut_out.map_or(*end, |at| at + offset)])
-            } else {
-                None
-            };
+            if preview::reused_label(label) {continue;}
+            let (Some(cue),Some(audio))=(words,heard.get(media.as_str())) else{continue};
+            let offset=media_start.unwrap_or(0.);
+            let (cut_in,cut_out)=audio.align(cue,*start-offset,*end-offset,pads);
+            *cut = (cut_in.is_some() || cut_out.is_some()).then(||[cut_in.map_or(*start,|at|at+offset),cut_out.map_or(*end,|at|at+offset)]);
         }
         if recut {
             crate::script_layout::clear_layout(project);
@@ -1689,11 +1727,16 @@ async fn place(
 
 /// A retimed range shifts the following cut, including marks drawn
 /// across it. Overlays on the shortened shot must not run into the next.
-fn ripple_range(project: &mut Project, clip: &edit_core::Clip, frames: i64, source_in: f64) {
+fn ripple_range(
+    clips: &mut [edit_core::Clip],
+    clip: &edit_core::Clip,
+    frames: i64,
+    source_in: f64,
+) {
     let delta = frames - clip.duration;
     let old_end = clip.end();
     let new_end = clip.start.saturating_add(frames);
-    for other in &mut project.clips {
+    for other in clips {
         let partner = other.id == clip.id || (clip.link.is_some() && other.link == clip.link);
         if partner {
             other.duration = frames;
@@ -1725,11 +1768,13 @@ pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
     Ok(changed)
 }
 
-/// What `recut` lines ranges up with, by media id: its words, and their waveform.
-#[derive(Default)]
-pub(crate) struct Heard {
-    words: HashMap<String, Vec<Word>>,
-    waveforms: HashMap<String, Vec<u8>>,
+fn media_by_id(items: &[edit_core::Media]) -> HashMap<&str, &edit_core::Media> {
+    // Project::media returns the first match, even before validation.
+    items
+        .iter()
+        .rev()
+        .map(|item| (item.id.as_str(), item))
+        .collect()
 }
 
 /// The words under the project's placed ranges, or under `only` these clips' (transcribed now if they weren't).
@@ -1739,6 +1784,7 @@ pub(crate) async fn hear(
     only: Option<&HashSet<String>>,
 ) -> Heard {
     let mut heard = Heard::default();
+    let files = media_by_id(&project.media);
     let began = Instant::now();
     let mut checked = HashSet::new();
     for block in project.script_blocks() {
@@ -1756,17 +1802,14 @@ pub(crate) async fn hear(
         {
             continue;
         }
-        if let Some(item) = project.media(media) {
+        if let Some(item) = files.get(media.as_str()) {
             let words = if only.is_some() {
                 words_for(app, &item.path, item.has_audio, began).await
             } else {
                 crate::hearing::transcript_of(app, &item.path).map(|found| found.words)
             };
             if let Some(words) = words {
-                if let Ok(peaks) = tokio::fs::read(app.media.paths(&item.path).peaks).await {
-                    heard.waveforms.insert(media.clone(), peaks);
-                }
-                heard.words.insert(media.clone(), words);
+                heard.insert(media.clone(), CutAudio::load(app, &item.path, words).await);
             }
         }
     }
@@ -1780,56 +1823,56 @@ pub(crate) fn recut(
     only: Option<&HashSet<String>>,
 ) -> Vec<Value> {
     let fps = project.fps();
-    let blocks = project
-        .script
-        .as_ref()
-        .map(|script| script.blocks.clone())
-        .unwrap_or_default();
+    let Some(script) = project.script.as_mut() else {
+        return Vec::new();
+    };
+    let files = media_by_id(&project.media);
+    // Rippling changes times and durations but keeps clip ids and positions.
+    let positions: HashMap<_, _> = project
+        .clips
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, c)| (c.id.clone(), i))
+        .collect();
     let mut changed = Vec::new();
-    for (index, block) in blocks.iter().enumerate() {
-        let ScriptBlock::Footage {
+    for index in 0..script.blocks.len() {
+        let pads = pads_of(&script.blocks, index);
+        let Some(ScriptBlock::Footage {
             start,
             end,
             media: Some(media),
             media_start,
             words: cue,
             clip: Some(clip_id),
-            cut: was,
+            cut,
             label,
             ..
-        } = block
+        }) = script.blocks.get_mut(index)
         else {
             continue;
         };
+        let audio = heard.get(media.as_str());
         if !only.map_or_else(
-            || cue.is_some() && heard.words.contains_key(media),
-            |clips| clips.contains(clip_id),
-        ) || (only.is_some() && preview::reused_label(label))
-        {
+            || cue.is_some() && audio.is_some(),
+            |clips| clips.contains(clip_id.as_str()) && !preview::reused_label(label),
+        ) {
             continue;
         }
-        let offset = media_start.unwrap_or(0.0);
-        let words = heard.words.get(media).map_or(&[][..], Vec::as_slice);
-        let spoken = if cue.is_none() && only.is_some() {
-            spoken_cue(words, start - offset, end - offset)
-        } else {
-            None
-        };
-        let (cut_in, cut_out) = cue
-            .as_ref()
-            .or(spoken.as_ref())
-            .map_or((None, None), |cue| {
-                align_waveform(
-                    words,
-                    heard.waveforms.get(media).map_or(&[][..], Vec::as_slice),
-                    cue,
-                    start - offset,
-                    end - offset,
-                    pads_of(&blocks, index),
-                )
-            });
-        let limit = project
-            .media(media)
+        let offset = media_start.unwrap_or(0.);
+        let (from, to) = (*start - offset, *end - offset);
+        let (cut_in, cut_out) = audio.map_or((None, None), |audio| {
+            let spoken = if cue.is_none() {
+                audio.spoken_cue(from, to)
+            } else {
+                None
+            };
+            cue.as_ref()
+                .or(spoken.as_ref())
+                .map_or((None, None), |cue| audio.align(cue, from, to, pads))
+        });
+        let limit = files
+            .get(media.as_str())
             .map_or(f64::INFINITY, |item| item.duration + offset);
         let now = [
             cut_in.map_or(*start, |at| at + offset).max(offset),
@@ -1838,14 +1881,12 @@ pub(crate) fn recut(
         if now[1] <= now[0] {
             continue;
         }
-        if let Some(ScriptBlock::Footage { cut, .. }) = project
-            .script
-            .as_mut()
-            .and_then(|script| script.blocks.get_mut(index))
-        {
-            *cut = (cut_in.is_some() || cut_out.is_some()).then_some(now);
-        }
-        let Some(clip) = project.clip(clip_id).cloned() else {
+        let was = *cut;
+        *cut = (cut_in.is_some() || cut_out.is_some()).then_some(now);
+        let Some(clip) = positions
+            .get(clip_id.as_str())
+            .and_then(|&i| project.clips.get(i))
+        else {
             continue;
         };
         let edit_core::ClipContent::Video {
@@ -1867,21 +1908,14 @@ pub(crate) fn recut(
         #[allow(clippy::cast_possible_truncation)]
         let frames = (((new_out - new_in) / speed * fps).round() as i64).max(1);
         let delta = frames - clip.duration;
-        ripple_range(project, &clip, frames, new_in);
+        let source_in = *source_in;
+        let clip = clip.clone();
+        ripple_range(&mut project.clips, &clip, frames, new_in);
         changed.push(json!({"clip": clip_id, "from": was, "to": now, "frames": delta,
                 "first_word_found":cut_in.is_some(), "last_word_found":cut_out.is_some(),
                 "frames_longer":delta, "now":[new_in,new_out], "range":label, "seconds":[source_in,old_out]}));
     }
     changed
-}
-
-fn spoken_cue(words: &[Word], from: f64, to: f64) -> Option<[String; 2]> {
-    let mut inside = words
-        .iter()
-        .filter(|word| word.start < to && word.end > from);
-    let first = inside.next()?;
-    let last = inside.next_back().unwrap_or(first);
-    Some([first.text.clone(), last.text.clone()])
 }
 
 pub(crate) async fn widen_range(
@@ -2308,7 +2342,7 @@ mod tests {
             json!({"type":"solid","id":"after","track":"v1","start":70,"duration":50})
         ].into_iter().map(|v| crate::script_layout::clip(v).unwrap()).collect();
         let picture = project.clips[0].clone();
-        ripple_range(&mut project, &picture, 40, 3.0);
+        ripple_range(&mut project.clips, &picture, 40, 3.0);
         assert_eq!(project.clips[1].duration, 40);
         assert_eq!(project.clips[2].start, 47);
         assert_eq!(project.clips[3].end(), 50);
@@ -2370,6 +2404,35 @@ mod tests {
     }
 
     #[test]
+    fn cue_search_includes_the_boundary_and_handles_overlapping_and_unordered_words() {
+        let mut words = [
+            word("old", 0., 1.),
+            word("join", 4., 4.5),
+            word("last", 4.3, 5.),
+            word("later", 9., 10.),
+        ];
+        let cue = ["join".to_owned(), "last".to_owned()];
+        for pass in 0..3 {
+            if pass == 1 {
+                words.swap(0, 3);
+            }
+            if pass == 2 {
+                words.swap(0, 3);
+                words[0].end = 6.;
+            }
+            let audio = CutAudio::new(&words[..], Vec::new());
+            assert_eq!(audio.ordered, pass == 0);
+            let (first, last) = audio.align(&cue, 1., 4.5, (0., 0.));
+            assert_eq!((first, last), (Some(4.), Some(5.)));
+            for (a, b) in [(0., 1.), (1., 4.), (4.4, 4.6), (5., 9.), (6., 6.)] {
+                assert!(audio
+                    .between(a, b)
+                    .eq(words.iter().filter(|w| w.start < b && w.end > a)));
+            }
+        }
+    }
+
+    #[test]
     fn a_range_is_cut_at_its_words() {
         let words = vec![
             word("so", 9.0, 9.2),
@@ -2405,7 +2468,7 @@ mod tests {
         let cue = ["next".to_owned(), "now".to_owned()];
         let pads = (WORD_PAD, WORD_PAD);
         assert_eq!(
-            align_waveform(&words, &peaks, &cue, 1., 2., pads),
+            CutAudio::new(&words[..], peaks).align(&cue, 1., 2., pads),
             (Some(0.97), Some(2.05))
         );
         assert_eq!(align(&words, &cue, 1., 2., pads), (Some(1.), Some(2.)));

@@ -148,6 +148,18 @@ fn string_map(value: Option<&Value>) -> BTreeMap<String, String> {
 }
 
 impl Word {
+    /// For a word squeezed to a few hundredths by the transcriber, estimate
+    /// its spoken end consistently when placing, extending and checking a cut.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn spoken_end(&self) -> f64 {
+        if self.end - self.start < 0.15 {
+            let letters = self.text.chars().filter(|c| c.is_alphanumeric()).count() as f64;
+            self.start + (0.06 * letters).max(0.2)
+        } else {
+            self.end
+        }
+    }
+
     pub fn new(text: impl Into<String>, start: f64, end: f64) -> Self {
         Self {
             text: text.into(),

@@ -16,6 +16,7 @@ use super::view::{
     float, head, is_narration, is_subtitle, joined, name, one, pattern, shared, text_of, two,
     whole, View,
 };
+use crate::script_import::{pads_of, CutAudio};
 use crate::subtitles::{role_of, tokens};
 use crate::transcribe::{Transcript, Word};
 
@@ -187,17 +188,6 @@ fn span(view: &View, clip: &Clip) -> (f64, f64, f64) {
 fn frame_at(view: &View, clip: &Clip, at: f64) -> i64 {
     let (from, _, speed) = span(view, clip);
     clip.start + whole((at - from) / speed * view.fps)
-}
-
-/// When a word is really over: one squeezed to a few hundredths is heard for ~0.2 s, longer by its letters.
-fn ends(word: &Word) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let letters = word.text.chars().filter(|c| c.is_alphanumeric()).count() as f64;
-    if word.end - word.start < 0.15 {
-        word.start + (0.06 * letters).max(0.2)
-    } else {
-        word.end
-    }
 }
 
 /// Every word heard on the timeline, by frame: its stem. `footage`: the footage's own only; `begun`: by when each
@@ -780,7 +770,7 @@ fn cut_mid_word(view: &View, heard: &Heard) -> Vec<Value> {
             if word.end <= from || word.start >= to || word.end - word.start > LONGEST_WORD {
                 continue;
             }
-            let over = ends(word);
+            let over = word.spoken_end();
             let text = word.text.trim();
             if word.start < to - out_margin
                 && over > to + MARGIN
@@ -967,20 +957,39 @@ fn ranges<'a>(view: &View<'a>) -> Vec<Range<'a>> {
 /// Footage that doesn't play its script range whole: more than 0.4 s of its words played by no clip carrying it on.
 fn off_script(view: &View, heard: &Heard) -> Vec<Value> {
     let mut issues = Vec::new();
+    let mut sources = HashMap::new();
     for range in ranges(view) {
-        let empty = Vec::new();
-        let transcript = heard.get(range.media).map_or(&empty, |one| &one.words);
-        // Found again by its first and last words when the Doc names them, else its own times.
-        let found = match range.words {
-            Some(cue) if !transcript.is_empty() => crate::script_import::align(
-                transcript,
-                cue,
-                range.written.0,
-                range.written.1,
-                crate::script_import::pads_of(&[], 0),
-            ),
-            _ => (None, None),
-        };
+        let (audio, footage) = sources.entry(range.media).or_insert_with(|| {
+            let transcript = heard
+                .get(range.media)
+                .map_or(&[][..], |one| one.words.as_slice());
+            // A recording without picture (a 911 call) plays as sound on any track.
+            let call = view
+                .project
+                .media(range.media)
+                .is_some_and(|media| media.kind == MediaKind::Audio);
+            let own = view.footage_id(range.media);
+            let footage: Vec<&Clip> = view
+                .clips()
+                .filter(|clip| {
+                    if call {
+                        clip.is_audio()
+                            && view
+                                .source(clip)
+                                .is_some_and(|media| media.id == range.media)
+                    } else {
+                        clip.is_video()
+                            && view.on_base(clip)
+                            && clip.media_id().is_some_and(|id| view.footage_id(id) == own)
+                    }
+                })
+                .collect();
+            (CutAudio::new(transcript, Vec::new()), footage)
+        });
+        // Use the same word search as the layout, falling back to the written times.
+        let found = range.words.map_or((None, None), |cue| {
+            audio.align(cue, range.written.0, range.written.1, pads_of(&[], 0))
+        });
         let (from, to) = match found {
             (Some(from), Some(to)) => (from, to),
             _ => (range.from, range.to),
@@ -988,33 +997,10 @@ fn off_script(view: &View, heard: &Heard) -> Vec<Value> {
         if to <= from {
             continue;
         }
-        // A recording without picture (a 911 call) plays as sound on any track.
-        let call = view
-            .project
-            .media(range.media)
-            .is_some_and(|media| media.kind == MediaKind::Audio);
-        let own = view.footage_id(range.media);
-        let footage: Vec<&Clip> = view
-            .clips()
-            .filter(|clip| {
-                if call {
-                    clip.is_audio()
-                        && view
-                            .source(clip)
-                            .is_some_and(|media| media.id == range.media)
-                } else {
-                    clip.is_video()
-                        && view.on_base(clip)
-                        && clip.media_id().is_some_and(|id| view.footage_id(id) == own)
-                }
-            })
-            .collect();
         // A pause cut out of the range skips only silence.
-        let words: Vec<&Word> = transcript
-            .iter()
-            .filter(|word| {
-                word.end > from + 0.02 && word.start < to - 0.02 && !word.text.trim().is_empty()
-            })
+        let words: Vec<_> = audio
+            .between(from + 0.02, to - 0.02)
+            .filter(|word| !word.text.trim().is_empty())
             .collect();
         let silent = |a: f64, b: f64| {
             !words

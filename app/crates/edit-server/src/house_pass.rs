@@ -14,8 +14,7 @@ use edit_core::{Clip, ClipContent, Media, MediaKind, Mute, Project};
 use serde_json::{json, Value};
 
 use crate::subtitles::{
-    footage_sound, mute_of, muted_words, star_on_screen, starred_words, suggestions, timed_words,
-    voiceover_sound, Kept, NOT_MUTED,
+    footage_sound, muted_words, star_on_screen, starred_words, suggestions, voiceover_sound, Kept,
 };
 use crate::transcribe::Transcript;
 use crate::App;
@@ -114,64 +113,27 @@ pub(crate) fn heard_sound(project: &Project, end: i64) -> Vec<(&Clip, bool)> {
 
 /// The mutes for the house words in the transcripts already made, and the words kept unmuted. `words_of`: a media's
 /// transcript, None when it hasn't been heard.
-#[allow(clippy::cast_precision_loss)]
 fn found(
     project: &Project,
     end: i64,
     words_of: impl Fn(&Media) -> Option<Arc<Transcript>>,
 ) -> (Adds, Vec<Kept>) {
-    let (fps, extra) = (project.fps(), muted_words(project));
+    let extra = muted_words(project);
     let (mut adds, mut kept) = (Adds::new(), Vec::new());
     for (clip, narration) in heard_sound(project, end) {
-        let ClipContent::Audio {
-            media: id,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
+        let Some(audio) =
+            crate::captions_core::AudioSpan::of(project, clip, (clip.start, clip.end()))
         else {
             continue;
         };
-        let Some(played) = project.media(id) else {
-            continue;
-        };
-        // Cleaned sound is its footage's: the words, and the ones kept unmuted, are the source's.
-        let media = crate::captions_core::sound_source(project, played);
-        let (from, to) = (*source_in, source_in + clip.duration as f64 / fps * speed);
-        let on_timeline =
-            |ms: f64| (clip.start as f64 / fps + (ms / 1000.0 - source_in) / speed) * 1000.0;
-        let mut keep = |term: &str, at: f64, (start, end): (f64, f64)| {
-            kept.push(Kept {
-                term: term.to_owned(),
-                at_ms: on_timeline(at),
-                timeline_ms: (on_timeline(start), on_timeline(end)),
-            });
-        };
-        let marked = media
-            .markers
-            .iter()
-            .filter(|marker| marker.name == NOT_MUTED);
-        let Some(transcript) = words_of(media) else {
-            // Not heard yet: a word kept unmuted there is still known by its marker.
-            for marker in marked.filter(|marker| (from..=to).contains(&marker.time)) {
-                let at = marker.time * 1000.0;
-                keep(&marker.note, at, (at - 250.0, at + 250.0));
-            }
-            continue;
-        };
-        let unmuted: Vec<f64> = marked.map(|marker| marker.time * 1000.0).collect();
-        let words = timed_words(&transcript.words, from, to);
-        let mut fresh = Vec::new();
-        for said in suggestions(&words, false, from * 1000.0, to * 1000.0, &extra) {
-            let near = (said.start_ms - 250.0)..=(said.end_ms + 250.0);
-            if unmuted.iter().any(|at| near.contains(at)) {
-                keep(&said.term, said.at_ms, (said.start_ms, said.end_ms));
-            } else {
-                fresh.push(mute_of(&said, &words, narration));
-            }
-        }
+        let transcript = words_of(audio.media);
+        let fresh: Vec<_> = audio
+            .house_mutes(transcript.as_deref(), &extra, false, narration, &mut kept)
+            .into_iter()
+            .map(|(_, mute)| mute)
+            .collect();
         if !fresh.is_empty() {
-            adds.insert(clip.id.clone(), (id.clone(), fresh));
+            adds.insert(clip.id.clone(), (audio.played.to_owned(), fresh));
         }
     }
     (adds, kept)
@@ -331,6 +293,36 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn a_cut_uses_source_time_and_places_words_at_the_speed_of_the_clip() {
+        let mut project = edit();
+        let a = project
+            .clips
+            .iter_mut()
+            .find(|clip| clip.id == "a")
+            .unwrap();
+        a.start = 90;
+        if let ClipContent::Audio {
+            source_in, speed, ..
+        } = &mut a.content
+        {
+            *source_in = 4.0;
+            *speed = 2.0;
+        }
+        let clip = project.clip("a").unwrap();
+        let cut = crate::captions_core::AudioSpan::of(&project, clip, (120, 180)).unwrap();
+        assert_eq!((cut.from, cut.to), (6.0, 10.0));
+        assert_eq!(cut.timeline_ms(7000.0), 4500.0);
+        let all = crate::captions_core::AudioSpan::of(&project, clip, (0, 500)).unwrap();
+        assert_eq!((all.from, all.to), (4.0, 24.0));
+        assert!(crate::captions_core::AudioSpan::of(
+            &project,
+            project.clip("c").unwrap(),
+            (0, 500)
+        )
+        .is_none());
+    }
+
     fn words(media: &Media) -> Option<Arc<Transcript>> {
         let said = match media.id.as_str() {
             "m" => vec![
@@ -386,7 +378,7 @@ mod tests {
     fn a_word_kept_unmuted_stays_and_so_does_the_agents_own_mute() {
         let mut value = serde_json::to_value(edit()).unwrap();
         value["media"][0]["markers"] =
-            json!([{ "time": 1.35, "name": NOT_MUTED, "note": "fucking" }]);
+            json!([{ "time": 1.35, "name": crate::subtitles::NOT_MUTED, "note": "fucking" }]);
         value["clips"][0]["mutes"] = json!([{ "from": 1.75, "to": 2.0 }]);
         let mut project: Project = serde_json::from_value(value).unwrap();
         assert_eq!(run(&mut project, words).sound, 0);

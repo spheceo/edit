@@ -66,6 +66,7 @@ impl Stretch {
 impl Calls {
     pub fn of(transcript: &Transcript) -> Self {
         let mut calls = Vec::new();
+        let mut roles = std::collections::HashMap::new();
         let mut now = Stretch::default();
         let mut end = |stretch: Stretch| {
             if stretch.is_call() {
@@ -73,13 +74,14 @@ impl Calls {
             }
         };
         for word in &transcript.words {
-            let bare = tokens(&word.text);
-            if bare.is_empty() {
+            if !word.text.chars().any(char::is_alphanumeric) {
                 continue;
             }
             let voice = word.speaker.as_deref().unwrap_or_default();
-            let name = transcript.speakers.get(voice).map_or(voice, String::as_str);
-            let role = role_of(transcript.roles.get(voice), name);
+            let role = roles.entry(voice).or_insert_with(|| {
+                let name = transcript.speakers.get(voice).map_or(voice, String::as_str);
+                role_of(transcript.roles.get(voice), name)
+            });
             if role == "narrator" || role == crate::speakers::BACKGROUND {
                 continue;
             }
@@ -99,6 +101,7 @@ impl Calls {
             now.last = Some(dispatcher);
             now.to = word.end.max(now.to);
             if dispatcher {
+                let bare = tokens(&word.text);
                 now.words += 1;
                 let code = word.text.contains(|c: char| c.is_ascii_digit())
                     || bare.iter().any(|one| RADIO.contains(&one.as_str()));

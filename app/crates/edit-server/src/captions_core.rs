@@ -11,10 +11,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use edit_core::{Media, Project, Rgba, TextStyle};
+use edit_core::{Clip, Media, Project, Rgba, TextStyle};
 
+use crate::calls::Calls;
 use crate::media::Stage;
-use crate::transcribe::Transcript;
+use crate::subtitles::TimedWord;
+use crate::transcribe::{Transcript, Word};
 use crate::{diag, hearing, App};
 
 /// How long `transcript_of` waits for a transcription before giving up.
@@ -28,6 +30,118 @@ pub fn sound_source_id(project: &Project, id: &str) -> String {
         || id.to_owned(),
         |media| sound_source(project, media).id.clone(),
     )
+}
+
+/// A cut in the time of its original recording. A clean audio copy has
+/// its own clip id but keeps the footage's words, faces and speaker markers.
+pub(crate) struct AudioSpan<'a> {
+    pub clip: &'a Clip,
+    pub media: &'a Media,
+    pub played: &'a str,
+    pub from: f64,
+    pub to: f64,
+    start: f64,
+    source_in: f64,
+    speed: f64,
+}
+
+impl<'a> AudioSpan<'a> {
+    pub fn of(project: &'a Project, clip: &'a Clip, (from, to): (i64, i64)) -> Option<Self> {
+        let played = clip.audio_id()?;
+        let media = sound_source(project, project.media(played)?);
+        let (source_in, speed) = clip.source_timing()?;
+        let fps = project.fps();
+        let at = |frame: i64| source_in + ((frame - clip.start) as f64 / fps) * speed;
+        Some(Self {
+            clip,
+            media,
+            played,
+            from: at(from.max(clip.start)),
+            to: at(to.min(clip.end())),
+            start: clip.start as f64 / fps,
+            source_in,
+            speed,
+        })
+    }
+
+    pub fn timeline_ms(&self, ms: f64) -> f64 {
+        (self.start + (ms / 1000.0 - self.source_in) / self.speed) * 1000.0
+    }
+}
+
+pub(crate) struct Recording {
+    pub transcript: Transcript,
+    pub calls: Calls,
+    pub spans: Vec<(f64, f64)>,
+}
+
+pub(crate) type Recordings = std::collections::BTreeMap<String, Recording>;
+
+pub(crate) struct Speech<'a, T> {
+    pub audio: AudioSpan<'a>,
+    pub recording: &'a Recording,
+    pub words: Vec<TimedWord>,
+    pub original: T,
+}
+
+/// Transcribe and identify calls once per recording. Captions and subtitles
+/// choose which edge words to keep, then correct the speakers on each cut.
+pub(crate) async fn speech<'a, T>(
+    app: &Arc<App>,
+    project: &'a Project,
+    clips: &[&'a Clip],
+    frames: (i64, i64),
+    recordings: &'a mut Recordings,
+    select: impl Fn(&'a [Word], f64, f64) -> (Vec<TimedWord>, T),
+) -> Result<Vec<Speech<'a, T>>, String> {
+    let cuts: Vec<_> = clips
+        .iter()
+        .filter_map(|clip| AudioSpan::of(project, clip, frames))
+        .collect();
+    for cut in &cuts {
+        let entry = recordings.entry(cut.media.id.clone());
+        let recording = match entry {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let transcript = transcript_of(app, cut.media, Some(project)).await?;
+                entry.insert(
+                    crate::blocking(move || Recording {
+                        calls: Calls::of(&transcript),
+                        transcript,
+                        spans: Vec::new(),
+                    })
+                    .await?,
+                )
+            }
+        };
+        recording.spans.push((cut.from, cut.to));
+    }
+    let all: &Recordings = recordings;
+    let mut spoken: Vec<_> = cuts
+        .into_iter()
+        .filter_map(|audio| {
+            let recording = all.get(&audio.media.id)?;
+            let (words, original) = select(&recording.transcript.words, audio.from, audio.to);
+            Some(Speech {
+                audio,
+                recording,
+                words,
+                original,
+            })
+        })
+        .collect();
+    let kept = app.store.cache_dir().join("turns");
+    let work = spoken.iter_mut().map(|line| {
+        crate::turns::fix(
+            app,
+            &mut line.words,
+            &line.recording.transcript.speakers,
+            &project.name,
+            &kept,
+        )
+    });
+    futures_util::future::join_all(work).await;
+    Ok(spoken)
 }
 
 /// A media's transcript, transcribing it first if needed; given the project, Scribe listens for the case's names.

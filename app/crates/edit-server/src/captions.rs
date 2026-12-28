@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use edit_core::{
-    Clip, ClipColor, ClipContent, Glow, Keyframe, Project, Rgba, TextAlign, TextAnimation, TextBox,
-    TextLabel, TextShadow, TextStyle, Transform,
+    Clip, ClipColor, ClipContent, Glow, Keyframe, Project, Rgba, TextAnimation, TextLabel,
+    TextShadow, TextStyle, Transform,
 };
 use serde_json::{json, Value};
 
@@ -204,13 +204,9 @@ fn named(
 }
 
 /// A word ending when it could have been said (`subtitles::longest_ms`), not over the silence after it.
-fn cap(word: &Word) -> Word {
-    Word {
-        end: word
-            .end
-            .min(word.start + crate::subtitles::longest_ms(&word.text) / 1000.0),
-        ..word.clone()
-    }
+fn capped_end(word: &Word) -> f64 {
+    word.end
+        .min(word.start + crate::subtitles::longest_ms(&word.text) / 1000.0)
 }
 
 /// A voice that flips for a line or two inside one person's speech, with no pause either side, held to the speaker
@@ -288,79 +284,44 @@ pub(crate) async fn spoken_lines(
     from: i64,
     to: i64,
 ) -> Result<Vec<Line>, String> {
-    let fps = project.fps();
-    let mut spoken = Vec::new();
-    let mut transcripts: HashMap<String, crate::transcribe::Transcript> = HashMap::new();
-    for clip in clips {
-        let ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
-        else {
-            continue;
-        };
-        let Some(played) = project.media(media) else {
-            continue;
-        };
-        let media = crate::captions_core::sound_source(project, played);
-        if !transcripts.contains_key(&media.id) {
-            let transcript = crate::captions_core::transcript_of(app, media, Some(project)).await?;
-            transcripts.insert(media.id.clone(), transcript);
-        }
-        let Some(transcript) = transcripts.get(&media.id) else {
-            continue;
-        };
-        let visible_from = source_in + ((from.max(clip.start) - clip.start) as f64 / fps) * speed;
-        let visible_to = source_in + ((to.min(clip.end()) - clip.start) as f64 / fps) * speed;
-        let heard: Vec<Word> = transcript
-            .words
-            .iter()
-            .filter(|word| word.start >= visible_from && word.end <= visible_to + 0.05)
-            .cloned()
-            .collect();
-        let turns: Vec<crate::subtitles::TimedWord> = heard
-            .iter()
-            .map(|word| crate::subtitles::TimedWord {
-                text: word.text.clone(),
-                start_ms: word.start * 1000.0,
-                end_ms: cap(word).end * 1000.0,
-                speaker: word.speaker.clone(),
-            })
-            .collect();
-        spoken.push((*clip, media.id.clone(), heard, turns));
-    }
-    // Words that spilled across a change of speaker go back to who said them, every clip's at once.
-    let kept = app.store.cache_dir().join("turns");
-    let mut work = Vec::new();
-    for (_, media, _, turns) in &mut spoken {
-        if let Some(transcript) = transcripts.get(media) {
-            work.push(crate::turns::fix(
-                app,
-                turns,
-                &transcript.speakers,
-                &project.name,
-                &kept,
-            ));
-        }
-    }
-    futures_util::future::join_all(work).await;
-    let calls: HashMap<&String, crate::calls::Calls> = transcripts
-        .iter()
-        .map(|(media, transcript)| (media, crate::calls::Calls::of(transcript)))
-        .collect();
-    let mut lines: Vec<Line> = Vec::new();
-    for (clip, media, heard, turns) in spoken {
-        let (Some(transcript), Some(calls)) = (transcripts.get(&media), calls.get(&media)) else {
-            continue;
-        };
+    let mut recordings = crate::captions_core::Recordings::new();
+    let spoken = crate::captions_core::speech(
+        app,
+        project,
+        clips,
+        (from, to),
+        &mut recordings,
+        |source, visible_from, visible_to| {
+            let heard: Vec<&Word> = source
+                .iter()
+                .filter(|word| word.start >= visible_from && word.end <= visible_to + 0.05)
+                .collect();
+            let turns: Vec<crate::subtitles::TimedWord> = heard
+                .iter()
+                .map(|word| crate::subtitles::TimedWord {
+                    text: word.text.clone(),
+                    start_ms: word.start * 1000.0,
+                    end_ms: capped_end(word) * 1000.0,
+                    speaker: word.speaker.clone(),
+                })
+                .collect();
+            (turns, heard)
+        },
+    )
+    .await?;
+    let mut lines = Vec::new();
+    for speech in spoken {
+        let clip = speech.audio.clip;
+        let heard = speech.original;
         let words: Vec<Word> = heard
             .iter()
-            .zip(turns)
+            .zip(speech.words)
             .map(|(word, turn)| Word {
                 speaker: turn.speaker,
-                ..cap(word)
+                text: turn.text,
+                start: word.start,
+                end: capped_end(word),
+                confidence: word.confidence,
             })
             .collect();
         let mut at = 0;
@@ -372,7 +333,7 @@ pub(crate) async fn spoken_lines(
             at += line.words.len();
             lines.push(Line {
                 doubtful,
-                ..named(line, transcript, calls)
+                ..named(line, &speech.recording.transcript, &speech.recording.calls)
             });
         }
     }
@@ -424,11 +385,7 @@ fn in_video_style(width: u32, height: u32) -> TextStyle {
     let k = height as f32 / 1080.0;
     TextStyle {
         font: "Gabarito".into(),
-        weight: 700,
         size: (56.0 * k).round(),
-        color: Rgba::WHITE,
-        tracking: 0.0,
-        line_height: 1.15,
         glow: Glow {
             enabled: false,
             color: None,
@@ -436,7 +393,6 @@ fn in_video_style(width: u32, height: u32) -> TextStyle {
             strength: 0.0,
         },
         max_width: Some((width as f32 * 0.8).round()),
-        background: None,
         shadow: Some(TextShadow {
             color: Rgba::BLACK,
             opacity: 0.85,
@@ -445,10 +401,7 @@ fn in_video_style(width: u32, height: u32) -> TextStyle {
             size: 2.0 * k,
             blur: 9.0 * k,
         }),
-        label: None,
-        leader: None,
-        align: TextAlign::Center,
-        uppercase: false,
+        ..TextStyle::default()
     }
 }
 
@@ -480,70 +433,32 @@ pub fn caption_style(width: u32, height: u32, look: Option<&str>) -> TextStyle {
         return in_video_style(width, height);
     }
     let k = height as f32 / 1080.0;
-    TextStyle {
-        font: "Montserrat".into(),
-        weight: 600,
-        size: (44.0 * k).round(),
-        color: Rgba::WHITE,
-        tracking: 0.0,
-        line_height: 1.15,
-        glow: Glow {
-            enabled: true,
-            color: None,
-            radius: 46.0 * k,
-            strength: 0.5,
-        },
-        max_width: Some((width as f32 * 0.42).round()),
-        // See-through, so the footage shows behind the words (subtitles are opaque).
-        background: Some(TextBox {
-            color: Rgba::BLACK,
-            opacity: CAPTION_BOX_OPACITY,
-            pad_x: 12.0 * k,
-            pad_y: 8.0 * k,
-            border: 0.0,
-            border_color: Rgba::WHITE,
-        }),
-        // A wide, soft shadow that spreads well past the box.
-        shadow: Some(TextShadow {
-            color: Rgba::BLACK,
-            opacity: 0.65,
-            distance: 3.0 * k,
-            angle: 112.0,
-            size: 9.0 * k,
-            blur: 14.0 * k,
-        }),
-        label: None,
-        leader: None,
-        align: TextAlign::Center,
-        uppercase: false,
+    let mut style = crate::subtitles::house_style(width, height, Rgba::WHITE);
+    style.size = (44.0 * k).round();
+    style.max_width = Some((width as f32 * 0.42).round());
+    if let Some(background) = &mut style.background {
+        background.opacity = CAPTION_BOX_OPACITY;
     }
+    if let Some(shadow) = &mut style.shadow {
+        shadow.size = 9.0 * k;
+        shadow.blur = 14.0 * k;
+    }
+    style
 }
 
 /// The subtitle look after the intro at this project's size: white words in a pure black box, no glow, as wide as
 /// 80% of the frame; the speaker's name rides above in their colour (set per line).
 pub fn subtitle_style(width: u32, height: u32, look: Option<&str>) -> TextStyle {
-    let style = caption_style(width, height, look);
     if look == Some(IN_VIDEO) {
-        return style;
+        return in_video_style(width, height);
     }
-    let k = height as f32 / 1080.0;
-    let pad = style.background.map_or(0.0, |background| background.pad_x);
-    TextStyle {
-        size: (48.0 * k).round(),
-        color: Rgba::WHITE,
-        max_width: Some((width as f32 * 0.8 - pad * 2.0).round()),
-        glow: Glow {
-            enabled: false,
-            ..style.glow
-        },
-        background: style.background.map(|background| TextBox {
-            color: Rgba::BLACK,
-            opacity: 1.0,
-            ..background
-        }),
-        shadow: None,
-        ..style
+    let mut style = crate::subtitles::house_style(width, height, Rgba::WHITE);
+    style.glow.enabled = false;
+    if let Some(background) = &mut style.background {
+        background.opacity = 1.0;
     }
+    style.shadow = None;
+    style
 }
 
 /// A subtitle moved, resized, restyled or keyframed by hand: what a re-run keeps for the new subtitles over the same

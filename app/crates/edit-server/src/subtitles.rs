@@ -25,8 +25,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use edit_core::{
-    Clip, ClipColor, ClipContent, Glow, MediaKind, Mute, Project, Rgba, TextAlign, TextAnimation,
-    TextBox, TextShadow, TextStyle, TrackKind, Transform,
+    Clip, ClipColor, ClipContent, Glow, MediaKind, Mute, Project, Rgba, TextAnimation, TextBox,
+    TextShadow, TextStyle, TrackKind, Transform,
 };
 use serde_json::{json, Value};
 
@@ -1039,8 +1039,6 @@ pub fn house_style(width: u32, height: u32, color: Rgba) -> TextStyle {
         weight: 600,
         size: (48.0 * k).round(),
         color,
-        tracking: 0.0,
-        line_height: 1.15,
         glow: Glow {
             enabled: true,
             color: None,
@@ -1063,10 +1061,7 @@ pub fn house_style(width: u32, height: u32, color: Rgba) -> TextStyle {
             size: 6.0 * k,
             blur: 8.0 * k,
         }),
-        label: None,
-        leader: None,
-        align: TextAlign::Center,
-        uppercase: false,
+        ..TextStyle::default()
     }
 }
 
@@ -1336,17 +1331,18 @@ async fn seated_in(
     app: &Arc<App>,
     project: &Project,
     faces: UnderFaces,
-    spans: &BTreeMap<String, Vec<(f64, f64)>>,
-    transcripts: &HashMap<String, crate::transcribe::Transcript>,
+    recordings: &crate::captions_core::Recordings,
 ) -> HashMap<String, Seated> {
     if faces == UnderFaces::No {
         return HashMap::new();
     }
     let mut work = Vec::new();
-    for (id, spans) in spans {
-        let (Some(media), Some(transcript)) = (project.media(id), transcripts.get(id)) else {
+    for (id, recording) in recordings {
+        let Some(media) = project.media(id) else {
             continue;
         };
+        let transcript = &recording.transcript;
+        let spans = &recording.spans;
         work.push(async move {
             // Lines go by faces only where two or more speakers are on camera: with one (the person questioned facing
             // it, the detectives behind it) their lines jumped up beside the face while everyone else's sat at the
@@ -1668,78 +1664,30 @@ pub async fn repack_subtitles(
     crate::reject_if(to <= from, "the span is empty")?;
     let mut sound: Vec<&Clip> = footage_sound(&project, from, to);
     sound.sort_by_key(|clip| clip.start);
-    let mut transcripts: HashMap<String, crate::transcribe::Transcript> = HashMap::new();
+    let mut recordings = crate::captions_core::Recordings::new();
     let mut voices: BTreeMap<String, Voice> = BTreeMap::new();
     let mut lines: Vec<Line> = Vec::new();
     let mut mutes: HashMap<String, (f64, f64, Vec<Mute>)> = HashMap::new();
     let mut muted: Vec<Value> = Vec::new();
     // Words kept unmuted (mute_house_words' keep): left heard, and left readable on screen.
     let mut spared: Vec<Kept> = Vec::new();
-    // The stretches of each file heard (source seconds).
-    let mut spans: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
-    let mut heard = Vec::new();
-    for clip in sound {
-        let ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
-        else {
-            continue;
-        };
-        let Some(played) = project.media(media) else {
-            continue;
-        };
-        // Cleaned sound is its footage's: its words, faces and speakers are the video's.
-        let media = crate::captions_core::sound_source(project_ref, played);
-        if !transcripts.contains_key(&media.id) {
-            let transcript =
-                crate::captions_core::transcript_of(app, media, Some(project_ref)).await?;
-            transcripts.insert(media.id.clone(), transcript);
-        }
-        let Some(transcript) = transcripts.get(&media.id) else {
-            continue;
-        };
-        let visible_from = source_in + ((from.max(clip.start) - clip.start) as f64 / fps) * speed;
-        let visible_to = source_in + ((to.min(clip.end()) - clip.start) as f64 / fps) * speed;
-        spans
-            .entry(media.id.clone())
-            .or_default()
-            .push((visible_from, visible_to));
-        let words = timed_words(&transcript.words, visible_from, visible_to);
-        heard.push((clip, media, words, (visible_from, visible_to)));
-    }
-    // Words that spilled across a change of speaker go back to who said them, every clip's at once.
-    let kept_turns = app.store.cache_dir().join("turns");
-    let mut work = Vec::new();
-    for (_, media, words, _) in &mut heard {
-        let Some(transcript) = transcripts.get(&media.id) else {
-            continue;
-        };
-        work.push(crate::turns::fix(
-            app,
-            words,
-            &transcript.speakers,
-            &project.name,
-            &kept_turns,
-        ));
-    }
-    futures_util::future::join_all(work).await;
-    for (clip, media, words, (visible_from, visible_to)) in heard {
-        let ClipContent::Audio {
-            source_in, speed, ..
-        } = &clip.content
-        else {
-            continue;
-        };
-        let Some(transcript) = transcripts.get(&media.id) else {
-            continue;
-        };
-        let calls = crate::calls::Calls::of(transcript);
-        let on_timeline = |source_ms: f64| {
-            (clip.start as f64 / fps + (source_ms / 1000.0 - source_in) / speed) * 1000.0
-        };
+    let heard = crate::captions_core::speech(
+        app,
+        project_ref,
+        &sound,
+        (from, to),
+        &mut recordings,
+        |words, from, to| (timed_words(words, from, to), ()),
+    )
+    .await?;
+    for speech in heard {
+        let audio = &speech.audio;
+        let (clip, media) = (audio.clip, audio.media);
+        let (visible_from, visible_to) = (audio.from, audio.to);
+        let words = speech.words;
+        let transcript = &speech.recording.transcript;
+        let calls = &speech.recording.calls;
+        let on_timeline = |ms| audio.timeline_ms(ms);
         let every = suggestions(
             &words,
             neglect,
@@ -1751,14 +1699,10 @@ pub async fn repack_subtitles(
         let (kept, found): (Vec<&Suggestion>, Vec<&Suggestion>) = every
             .iter()
             .partition(|suggestion| kept_unmuted(&not_muted, suggestion));
-        spared.extend(kept.iter().map(|suggestion| Kept {
-            term: suggestion.term.clone(),
-            at_ms: on_timeline(suggestion.at_ms),
-            timeline_ms: (
-                on_timeline(suggestion.start_ms),
-                on_timeline(suggestion.end_ms),
-            ),
-        }));
+        spared.extend(
+            kept.iter()
+                .map(|said| audio.kept(&said.term, said.at_ms, said.start_ms, said.end_ms)),
+        );
         for cue in segment(&words) {
             let in_cue = |suggestion: &&&Suggestion| cue.words.contains(&suggestion.word);
             let mine: Vec<&Suggestion> = found.iter().filter(in_cue).copied().collect();
@@ -1853,7 +1797,7 @@ pub async fn repack_subtitles(
     );
     let (width, height) = (project.settings.width, project.settings.height);
     let frame = |ms: f64| (ms / 1000.0 * fps).round() as i64;
-    let seated = seated_in(app, project_ref, faces, &spans, &transcripts).await;
+    let seated = seated_in(app, project_ref, faces, &recordings).await;
     // Footage with its own subtitles burned in is read first (a minute at most): ours stay off theirs.
     let unread =
         burned_subtitles::prepare(app, project_ref, from, to, burned_subtitles::WAIT).await;
@@ -2265,6 +2209,49 @@ pub(crate) struct Found {
     pub timeline_ms: (f64, f64),
 }
 
+impl crate::captions_core::AudioSpan<'_> {
+    fn kept(&self, term: &str, at: f64, start: f64, end: f64) -> Kept {
+        Kept {
+            term: term.to_owned(),
+            at_ms: self.timeline_ms(at),
+            timeline_ms: (self.timeline_ms(start), self.timeline_ms(end)),
+        }
+    }
+
+    /// Manual and background passes honor the same unmute markers. A marker
+    /// remains effective before the transcript has reached this computer.
+    pub(crate) fn house_mutes(
+        &self,
+        transcript: Option<&crate::transcribe::Transcript>,
+        extra: &[String],
+        neglect: bool,
+        narration: bool,
+        kept: &mut Vec<Kept>,
+    ) -> Vec<(Suggestion, Mute)> {
+        let Some(transcript) = transcript else {
+            for marker in &self.media.markers {
+                if marker.name == NOT_MUTED && (self.from..=self.to).contains(&marker.time) {
+                    let at = marker.time * 1000.0;
+                    kept.push(self.kept(&marker.note, at, at - 250.0, at + 250.0));
+                }
+            }
+            return Vec::new();
+        };
+        let words = timed_words(&transcript.words, self.from, self.to);
+        let unmuted = not_muted_at(self.media);
+        let mut mutes = Vec::new();
+        for said in suggestions(&words, neglect, self.from * 1000.0, self.to * 1000.0, extra) {
+            if kept_unmuted(&unmuted, &said) {
+                kept.push(self.kept(&said.term, said.at_ms, said.start_ms, said.end_ms));
+            } else {
+                let mute = mute_of(&said, &words, narration);
+                mutes.push((said, mute));
+            }
+        }
+        mutes
+    }
+}
+
 /// The house words said in the footage's sound between `from` and `to`
 /// (timeline frames), as repack_subtitles finds them.
 pub(crate) struct HouseWords {
@@ -2355,7 +2342,6 @@ async fn listen(
     extra: &[String],
     cached_only: bool,
 ) -> Result<HouseWords, String> {
-    let fps = project.fps();
     let mut extra_words = muted_words(project);
     extra_words.extend(extra.iter().cloned());
     let mut sound: Vec<(&Clip, bool)> = footage_sound(project, from, to)
@@ -2376,20 +2362,12 @@ async fn listen(
         kept: Vec::new(),
     };
     for (clip, voice_over) in sound {
-        let ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
-        else {
+        let Some(audio) = crate::captions_core::AudioSpan::of(project, clip, (from, to)) else {
             continue;
         };
-        let Some(played) = project.media(media) else {
-            continue;
-        };
-        // Cleaned sound is its footage's: the words, and the ones kept unmuted, are the source's.
-        let media = crate::captions_core::sound_source(project, played);
+        let media = audio.media;
+        let (visible_from, visible_to) = (audio.from, audio.to);
+        let on_timeline = |ms| audio.timeline_ms(ms);
         if !transcripts.contains_key(&media.id) {
             let transcript = if cached_only {
                 crate::captions_core::cached_transcript(app, media)
@@ -2400,49 +2378,17 @@ async fn listen(
                 transcripts.insert(media.id.clone(), transcript);
             }
         }
-        let visible_from = source_in + ((from.max(clip.start) - clip.start) as f64 / fps) * speed;
-        let visible_to = source_in + ((to.min(clip.end()) - clip.start) as f64 / fps) * speed;
-        let on_timeline = |source_ms: f64| {
-            (clip.start as f64 / fps + (source_ms / 1000.0 - source_in) / speed) * 1000.0
-        };
-        let Some(transcript) = transcripts.get(&media.id) else {
-            for marker in &media.markers {
-                let at = marker.time * 1000.0;
-                if marker.name == NOT_MUTED && (visible_from..=visible_to).contains(&marker.time) {
-                    out.kept.push(Kept {
-                        term: marker.note.clone(),
-                        at_ms: on_timeline(at),
-                        timeline_ms: (on_timeline(at - 250.0), on_timeline(at + 250.0)),
-                    });
-                }
-            }
+        let transcript = transcripts.get(&media.id);
+        let mutes = audio.house_mutes(transcript, &extra_words, neglect, voice_over, &mut out.kept);
+        if transcript.is_none() {
             continue;
-        };
-        let words = timed_words(&transcript.words, visible_from, visible_to);
-        let not_muted = not_muted_at(media);
+        }
         let entry =
             out.mutes
                 .entry(clip.id.clone())
                 .or_insert((visible_from, visible_to, Vec::new()));
-        for suggestion in suggestions(
-            &words,
-            neglect,
-            visible_from * 1000.0,
-            visible_to * 1000.0,
-            &extra_words,
-        ) {
-            if kept_unmuted(&not_muted, &suggestion) {
-                out.kept.push(Kept {
-                    term: suggestion.term.clone(),
-                    at_ms: on_timeline(suggestion.at_ms),
-                    timeline_ms: (
-                        on_timeline(suggestion.start_ms),
-                        on_timeline(suggestion.end_ms),
-                    ),
-                });
-                continue;
-            }
-            entry.2.push(mute_of(&suggestion, &words, voice_over));
+        for (suggestion, mute) in mutes {
+            entry.2.push(mute);
             let mut listed = json!({
                 "term": suggestion.term,
                 "time": (on_timeline(suggestion.at_ms) / 10.0).round() / 100.0,

@@ -6,7 +6,7 @@
 //! Sound with its music taken out is its source's: the words are the source's. Heard before pyannote's voices were on,
 //! a transcript is given them now, once (voices.rs), and its voices named again (speakers.rs).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -400,9 +400,96 @@ pub fn caption_size(text: &str, style: &TextStyle) -> (f32, f32) {
     )
 }
 
+/// Face detection runs outside the project lock. Apply a batch only to
+/// text clips still identical to the ones analysed, even after reordering.
+pub(crate) fn apply_layout<T>(
+    project: &mut Project,
+    plans: Vec<(&Clip, T)>,
+    mut apply: impl FnMut(&mut Clip, T),
+) -> usize {
+    let mut pending: HashMap<_, _> = plans
+        .into_iter()
+        .map(|(clip, plan)| (clip.id.as_str(), (clip, plan)))
+        .collect();
+    let mut moved = 0;
+    for clip in &mut project.clips {
+        let Some((was, plan)) = pending.remove(clip.id.as_str()) else {
+            continue;
+        };
+        if clip.is_text() && clip == was {
+            apply(clip, plan);
+            moved += 1;
+        }
+    }
+    moved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_skips_replaced_deleted_or_edited_lines_and_keeps_their_keyframes() {
+        use serde_json::json;
+        let mut project = Project::new("p".into(), "test".into(), Default::default());
+        let lines: Vec<Clip> = [
+            "unchanged",
+            "moved",
+            "animated",
+            "trimmed",
+            "replaced",
+            "deleted",
+        ]
+        .into_iter()
+        .map(|id| {
+            serde_json::from_value(
+                json!({"type":"text","text":"hello","track":"v1","id":id,"start":10,"duration":20}),
+            )
+            .expect("text")
+        })
+        .collect();
+        project.clips = lines
+            .iter()
+            .rev()
+            .filter(|c| c.id != "deleted")
+            .cloned()
+            .collect();
+        for clip in &mut project.clips {
+            if let edit_core::ClipContent::Text { transform, .. } = &mut clip.content {
+                match clip.id.as_str() {
+                    "moved" => transform.x = 40.,
+                    "animated" => {
+                        clip.keyframes.insert("x".into(), vec![]);
+                    }
+                    "trimmed" => clip.duration = 19,
+                    "replaced" => {
+                        clip.content = serde_json::from_value(json!({"type":"video","media":"m"}))
+                            .expect("video")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let before = project.clips.clone();
+        let n = apply_layout(
+            &mut project,
+            lines.iter().map(|clip| (clip, 12.)).collect(),
+            |clip, x| {
+                clip.keyframes.remove("x");
+                if let edit_core::ClipContent::Text { transform, .. } = &mut clip.content {
+                    transform.x = x
+                }
+            },
+        );
+        assert_eq!(n, 1);
+        for (clip, was) in project.clips.iter().zip(before) {
+            if clip.id == "unchanged" {
+                assert_eq!(clip.transform().map(|t| t.x), Some(12.));
+            } else {
+                assert_eq!(clip, &was);
+            }
+        }
+    }
 
     #[test]
     fn new_names_and_new_cuts_get_one_hearing() {

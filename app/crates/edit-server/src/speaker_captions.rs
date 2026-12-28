@@ -1155,14 +1155,12 @@ pub async fn place_captions(
         f64::from(project.settings.width),
         f64::from(project.settings.height),
     );
-    struct Job {
-        id: String,
-        text: String,
-        style: TextStyle,
-        start: i64,
-        end: i64,
+    struct Job<'a> {
+        clip: &'a Clip,
+        text: &'a str,
+        style: &'a TextStyle,
         now: (f32, f32),
-        footage: Option<(Clip, Media)>,
+        footage: Option<(&'a Clip, &'a Media)>,
         indexes: Vec<i64>,
         under: Under,
     }
@@ -1190,19 +1188,17 @@ pub async fn place_captions(
         let local = (middle - clip.start) as f32;
         let at = |param: &str, base: f32| edit_core::animated(clip, param, local, base);
         let footage = picture_at(&project, middle).and_then(|picture| {
-            let media = project.media(picture.video_id()?)?.clone();
-            Some((picture.clone(), media))
+            let media = project.media(picture.video_id()?)?;
+            Some((picture, media))
         });
-        let indexes = footage.as_ref().map_or_else(Vec::new, |(picture, _)| {
+        let indexes = footage.map_or_else(Vec::new, |(picture, _)| {
             let source = |at| source_seconds(picture, at, fps);
             indexes_between(source(clip.start), source(clip.end()))
         });
         jobs.push(Job {
-            id: clip.id.clone(),
-            text: said.clone(),
-            style: style.clone(),
-            start: clip.start,
-            end: clip.end(),
+            clip,
+            text: said,
+            style,
             now: (at("x", transform.x), at("y", transform.y)),
             footage,
             indexes,
@@ -1211,7 +1207,7 @@ pub async fn place_captions(
     }
     let mut wanted: BTreeMap<String, ((u32, u32), BTreeSet<i64>)> = BTreeMap::new();
     for job in &jobs {
-        if let Some((_, media)) = &job.footage {
+        if let Some((_, media)) = job.footage {
             wanted
                 .entry(media.path.clone())
                 .or_insert_with(|| ((media.width, media.height), BTreeSet::new()))
@@ -1229,14 +1225,11 @@ pub async fn place_captions(
             y as f32 + half,
         ]
     };
-    let mut laid_out: Vec<(String, Laid)> = Vec::new();
+    let mut laid_out = Vec::new();
     let mut report: Vec<Value> = Vec::new();
     for job in &jobs {
-        let found = job
-            .footage
-            .as_ref()
-            .and_then(|(_, media)| seen.get(&media.path));
-        let named = under.contains_key(&job.id);
+        let found = job.footage.and_then(|(_, media)| seen.get(&media.path));
+        let named = under.contains_key(&job.clip.id);
         let mut track: Vec<(i64, Face)> = Vec::new();
         let mut pointed: Option<Face> = match job.under {
             Under::At(x, y) => Some(head(x - frame.0 / 2.0, y - frame.1 / 2.0)),
@@ -1245,18 +1238,18 @@ pub async fn place_captions(
         let mut on_face = false;
         let side_word = |left: bool| if left { "left" } else { "right" };
         let mut why: String;
-        match (&job.footage, found) {
+        match (job.footage, found) {
             (Some((shot, media)), Some(found)) => {
                 let size = (media.width, media.height);
                 let base = shot.transform().copied().unwrap_or_default();
                 let to_index = |at: i64| (source_seconds(shot, at, fps) * RATE).round() as i64;
                 let framing = |at: i64| footage_framing(shot, &base, at);
-                let middle_frame = job.start + (job.end - job.start) / 2;
+                let middle_frame = job.clip.start + job.clip.duration / 2;
                 let middle = to_index(middle_frame);
                 match job.under {
                     Under::Bottom => why = "asked: bottom middle".to_owned(),
                     Under::At(x, y) => {
-                        let fit = framing(job.start);
+                        let fit = framing(job.clip.start);
                         let fit_k = (frame.0 / f64::from(size.0.max(1)))
                             .min(frame.1 / f64::from(size.1.max(1)))
                             * f64::from(fit.scale);
@@ -1272,7 +1265,7 @@ pub async fn place_captions(
                         track = speaker_track(
                             found,
                             &job.indexes,
-                            to_index(job.start),
+                            to_index(job.clip.start),
                             &[sx - d, sy - d, sx + d, sy + d],
                         );
                         why = if track.is_empty() {
@@ -1313,7 +1306,7 @@ pub async fn place_captions(
                         };
                     }
                     Under::Auto => {
-                        let (w, h) = caption_size(&job.text, &job.style);
+                        let (w, h) = caption_size(job.text, job.style);
                         let (nx, ny) = job.now;
                         let area: Face = [nx - w / 2.0, ny - h / 2.0, nx + w / 2.0, ny + h / 2.0];
                         let transform = framing(middle_frame);
@@ -1368,16 +1361,16 @@ pub async fn place_captions(
         let placed = !nobody && asked_place;
         let mut clear = clearly_visible(&track, job.indexes.len());
         let mut glimpsed: Vec<Glimpse> = Vec::new();
-        if let Some((shot, media)) = &job.footage {
+        if let Some((shot, media)) = job.footage {
             let size = (media.width, media.height);
             let base = shot.transform().copied().unwrap_or_default();
             let timeline_at = |seconds: f64| timeline_frame(shot, seconds, fps);
-            let local = |seconds: f64| timeline_at(seconds) - job.start as f64;
+            let local = |seconds: f64| timeline_at(seconds) - job.clip.start as f64;
             let framing =
                 |seconds: f64| footage_framing(shot, &base, timeline_at(seconds).round() as i64);
             let span = (
-                source_seconds(shot, job.start, fps),
-                source_seconds(shot, job.end, fps),
+                source_seconds(shot, job.clip.start, fps),
+                source_seconds(shot, job.clip.end(), fps),
             );
             let followed = if track.is_empty() {
                 Vec::new()
@@ -1399,7 +1392,7 @@ pub async fn place_captions(
                     &framing,
                     frame,
                     &local,
-                    (job.end - job.start) as f64,
+                    job.clip.duration as f64,
                     media.fps,
                 );
             }
@@ -1420,7 +1413,7 @@ pub async fn place_captions(
         }
         let laid = match job.under {
             Under::Side(left) if track.is_empty() && !nobody => {
-                let (w, _) = caption_size(&job.text, &job.style);
+                let (w, _) = caption_size(job.text, job.style);
                 let margin = frame.1 * 0.04;
                 let x = if left { -1.0 } else { 1.0 } * frame.0 * SIDE;
                 Laid {
@@ -1440,8 +1433,8 @@ pub async fn place_captions(
             }
             _ => {
                 let laid = lay_out(
-                    &job.text,
-                    &job.style,
+                    job.text,
+                    job.style,
                     frame,
                     &glimpsed,
                     clear || placed,
@@ -1456,45 +1449,56 @@ pub async fn place_captions(
             }
         };
         if !named && track.is_empty() && !on_face && !laid.under_face && found.is_none() {
-            report.push(json!({ "clip": job.id, "text": job.text, "kept": true, "why": format!("kept where it was ({why})") }));
+            report.push(json!({ "clip": job.clip.id, "text": job.text, "kept": true, "why": format!("kept where it was ({why})") }));
             continue;
         }
-        report.push(
-            json!({ "clip": job.id, "text": job.text, "under_face": laid.under_face, "why": why }),
-        );
-        laid_out.push((job.id.clone(), laid));
+        laid_out.push((job.clip, (report.len(), laid, why)));
+        report.push(Value::Null);
     }
+    let mut under_faces = 0;
     let (saved, moved) = app.store.update(id, crate::mcp::ORIGIN, |project| {
-        let mut moved = 0;
-        for (clip_id, laid) in &laid_out {
-            let Some(clip) = project.clip_mut(clip_id) else {
-                continue;
-            };
-            clip.keyframes.remove("x");
-            clip.keyframes.remove("y");
-            if let Some((xs, ys)) = &laid.keys {
-                clip.keyframes.insert("x".to_owned(), xs.clone());
-                clip.keyframes.insert("y".to_owned(), ys.clone());
-            }
-            if let ClipContent::Text {
-                transform, style, ..
-            } = &mut clip.content
-            {
+        let moved =
+            crate::captions_core::apply_layout(project, laid_out, |clip, (index, laid, why)| {
+                let ClipContent::Text {
+                    transform,
+                    style,
+                    text,
+                    ..
+                } = &mut clip.content
+                else {
+                    return;
+                };
                 transform.x = laid.x;
                 transform.y = laid.y;
                 style.max_width = Some(laid.max_width);
-                moved += 1;
-            }
-        }
+                clip.keyframes.remove("x");
+                clip.keyframes.remove("y");
+                if let Some((xs, ys)) = laid.keys {
+                    clip.keyframes.insert("x".to_owned(), xs);
+                    clip.keyframes.insert("y".to_owned(), ys);
+                }
+                under_faces += usize::from(laid.under_face);
+                if let Some(entry) = report.get_mut(index) {
+                    *entry = json!({
+                        "clip": clip.id, "text": text, "under_face": laid.under_face, "why": why
+                    });
+                }
+            });
         Ok(moved)
     })?;
-    let under_faces = laid_out.iter().filter(|(_, laid)| laid.under_face).count();
+    for (entry, job) in report.iter_mut().zip(&jobs) {
+        if entry.is_null() {
+            *entry = json!({
+                "clip": job.clip.id, "text": job.text, "kept": true, "why": "clip changed while placing captions"
+            });
+        }
+    }
     Ok(json!({
         "rev": saved.rev,
         "captions": moved,
         "under_the_speakers_face": under_faces,
-        "bottom_middle": laid_out.len() - under_faces,
-        "kept_in_place": jobs.len() - laid_out.len(),
+        "bottom_middle": moved - under_faces,
+        "kept_in_place": jobs.len() - moved,
         "each": report,
     }))
 }

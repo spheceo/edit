@@ -484,10 +484,8 @@ impl Under {
 }
 
 /// One subtitle to place.
-struct Line {
-    id: String,
-    start: i64,
-    end: i64,
+struct Line<'a> {
+    clip: &'a Clip,
     size: (f32, f32),
     label: f32,
     at: Transform,
@@ -531,9 +529,7 @@ pub async fn place_subtitles(app: &App, id: &str, from: i64, to: i64) -> Result<
             continue;
         }
         lines.push(Line {
-            id: clip.id.clone(),
-            start: clip.start,
-            end: clip.end(),
+            clip,
             size: subtitle_size(text, style, height),
             label: label_room(style, height),
             at: *transform,
@@ -541,7 +537,7 @@ pub async fn place_subtitles(app: &App, id: &str, from: i64, to: i64) -> Result<
                 .and_then(|picture| Under::of(&project, picture, clip.start, clip.end())),
         });
     }
-    lines.sort_by_key(|line| line.start);
+    lines.sort_by_key(|line| line.clip.start);
     let mut wanted: BTreeMap<String, ((u32, u32), BTreeSet<i64>)> = BTreeMap::new();
     for under in lines.iter().filter_map(|line| line.under.as_ref()) {
         wanted
@@ -557,7 +553,7 @@ pub async fn place_subtitles(app: &App, id: &str, from: i64, to: i64) -> Result<
         .filter(|path| !seen.contains_key(path))
         .collect();
     // Where each goes, in order, each after the one before (when that ended within a second of it).
-    let mut moves: Vec<(String, Transform, Spot)> = Vec::new();
+    let mut moves: Vec<(&Clip, Spot)> = Vec::new();
     let mut previous: Option<(i64, Spot)> = None;
     let mut with_faces = 0;
     for line in &lines {
@@ -576,27 +572,24 @@ pub async fn place_subtitles(app: &App, id: &str, from: i64, to: i64) -> Result<
             .collect();
         with_faces += usize::from(!faces.is_empty());
         let before = previous
-            .filter(|(ended, _)| line.start - ended <= project.fps().round() as i64)
+            .filter(|(ended, _)| line.clip.start - ended <= project.fps().round() as i64)
             .map(|(_, spot)| spot);
         let spot = place(line.size, frame, line.label, &faces, before, house);
-        previous = Some((line.end, spot));
+        previous = Some((line.clip.end(), spot));
         if (spot.0 - line.at.x).abs() >= 1.0 || (spot.1 - line.at.y).abs() >= 1.0 {
-            moves.push((line.id.clone(), line.at, spot));
+            moves.push((line.clip, spot));
         }
     }
     let (live, moved) = app.store.update(id, "agent", |project| {
-        let mut moved = 0;
-        for (id, was, spot) in &moves {
-            let clip = project.clip_mut(id);
-            if let Some(ClipContent::Text { transform, .. }) = clip.map(|clip| &mut clip.content) {
-                // Moved meanwhile (by hand): theirs stands.
-                if transform == was {
-                    (transform.x, transform.y) = *spot;
-                    moved += 1;
+        Ok(crate::captions_core::apply_layout(
+            project,
+            moves,
+            |clip, spot| {
+                if let ClipContent::Text { transform, .. } = &mut clip.content {
+                    (transform.x, transform.y) = spot;
                 }
-            }
-        }
-        Ok(moved)
+            },
+        ))
     })?;
     let off = live
         .project

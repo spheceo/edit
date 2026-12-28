@@ -561,9 +561,8 @@ async fn picture_body(request: Request) -> ApiResult<(Vec<u8>, String, &'static 
 async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let (bytes, kind, extension) = picture_body(request).await?;
-    let Some((width, height)) = size::size_of(&bytes) else {
-        return Err(bad("That picture can't be read."));
-    };
+    let (width, height) =
+        size::size_of(&bytes).ok_or_else(|| bad("That picture can't be read."))?;
     let who = by(&app);
     let key = assets::upload(&app, &id, bytes, &kind, extension)
         .await

@@ -150,9 +150,7 @@ fn texts(content: &[Content]) -> Vec<String> {
 }
 
 pub async fn batch(call: ToolCall) -> Answer {
-    let Some(calls) = call.args.array("calls") else {
-        return Err("calls must be a list".into());
-    };
+    let calls = call.args.array("calls").ok_or("calls must be a list")?;
     let keep_going = call.flag("keep_going").unwrap_or(false);
     let mut added: Vec<Option<String>> = Vec::new();
     let mut content: Vec<Content> = Vec::new();

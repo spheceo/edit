@@ -3629,9 +3629,7 @@ pub async fn full_behind(
                 available?;
                 return Err("nowhere".to_owned());
             }
-            if total == 0 {
-                return Err("the full-quality file is empty".to_owned());
-            }
+            crate::reject_if(total == 0, "the full-quality file is empty")?;
             if stamp.is_some_and(|ns| full_identity(&file) != Some((total, ns))) {
                 return Err("nowhere".to_owned());
             }

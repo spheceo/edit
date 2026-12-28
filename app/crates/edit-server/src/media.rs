@@ -861,9 +861,7 @@ pub fn make_thumbs(
                 });
             }
         });
-        if stopped() {
-            return Err("aborted".to_owned());
-        }
+        crate::reject_if(stopped(), "aborted")?;
         // One that couldn't be read (past a file's real end) is its neighbour's, so each stays at its time.
         let made: Vec<bool> = (0..wanted).map(|n| is_file(&frame(n))).collect();
         if let Some(first) = made.iter().position(|made| *made) {
@@ -887,9 +885,7 @@ pub fn make_thumbs(
     let count = std::fs::read_dir(frames_dir)
         .map(|entries| entries.flatten().count())
         .unwrap_or(0);
-    if count == 0 {
-        return Err("no thumbnails could be decoded".to_owned());
-    }
+    crate::reject_if(count == 0, "no thumbnails could be decoded")?;
     let tmp = frames_dir.join("strip.jpg");
     let mut command = edit_engine::util::quiet_ffmpeg();
     command

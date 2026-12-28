@@ -875,9 +875,7 @@ async fn note_project_route(State(app): State<Arc<App>>, RawQuery(query): RawQue
 /// The project a review link is: one shared from here, else the team's open reviews, else a script's.
 pub async fn review_project(app: &Arc<App>, link: &str) -> ApiResult<Value> {
     let link = link.trim();
-    let Some(code) = review_code(link) else {
-        return Err(bad("That isn't a review link (feedback…/r/…)."));
-    };
+    let code = review_code(link).ok_or_else(|| bad("That isn't a review link (feedback…/r/…)."))?;
     let name_of = |id: &str, otherwise: &str| {
         app.store
             .get(id)

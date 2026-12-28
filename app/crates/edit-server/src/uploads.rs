@@ -552,9 +552,7 @@ where
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
             };
-            if !queued {
-                return Err("the file stopped being written".to_owned());
-            }
+            crate::reject_if(!queued, "the file stopped being written")?;
         }
         Ok(())
     }

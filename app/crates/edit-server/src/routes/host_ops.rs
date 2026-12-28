@@ -150,12 +150,10 @@ async fn open(State(app): State<Arc<App>>, request: Request) -> Reply {
     if field(&body, "focus") == Some(Value::Bool(true)) {
         return Ok(Json(json!({ "shown": app.platform.window.show_desktop("") })).into_response());
     }
-    let Some(path) = field(&body, "path")
+    let path = field(&body, "path")
         .and_then(|path| path.as_str().map(str::to_owned))
         .filter(|path| path.starts_with('/'))
-    else {
-        return Err(bad("path is a page of Edit's, starting with /"));
-    };
+        .ok_or_else(|| bad("path is a page of Edit's, starting with /"))?;
     Ok(Json(json!({ "shown": app.platform.window.open(&path) })).into_response())
 }
 

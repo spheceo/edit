@@ -1082,11 +1082,9 @@ async fn repackage(Target(app, id): Target, request: Request) -> Reply {
     if changes {
         // The reviewers' comments, read fresh from the card: they're the brief.
         let found = app.ideas.docs.get(&id).await.map_err(failed)?;
-        let Some((idea, card)) =
-            found.and_then(|(idea, _)| idea.card.clone().map(|card| (idea, card)))
-        else {
-            return Err(bad("This idea isn't on the board."));
-        };
+        let (idea, card) = found
+            .and_then(|(idea, _)| idea.card.clone().map(|card| (idea, card)))
+            .ok_or_else(|| bad("This idea isn't on the board."))?;
         let read = board::card(&app, &card.card_id, &board::where_of(&app, &idea))
             .await
             .map_err(failed)?;
@@ -1285,9 +1283,8 @@ async fn upload(
         .unwrap_or("")
         .trim()
         .to_owned();
-    let Some(extension) = extension_of(&kind) else {
-        return Err(bad("Add a JPEG, PNG, WebP or GIF picture."));
-    };
+    let extension =
+        extension_of(&kind).ok_or_else(|| bad("Add a JPEG, PNG, WebP or GIF picture."))?;
     if bytes.is_empty() || bytes.len() > 15 * 1024 * 1024 {
         return Err(bad("A picture is at most 15 MB."));
     }
@@ -1323,9 +1320,7 @@ async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: 
         query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_else(|| "picture".to_owned());
     let image = upload(&app, &id, &headers, bytes, &name).await?;
     let (idea, _) = change_checked(&app, &id, &by(&app), move |idea| {
-        if idea.images.len() >= 8 {
-            return Err("Eight pictures at most.".to_owned());
-        }
+        crate::reject_if(idea.images.len() >= 8, "Eight pictures at most.")?;
         idea.images.push(image.clone());
         Ok(true)
     })

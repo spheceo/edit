@@ -582,9 +582,7 @@ async fn copy_export(State(app): State<Arc<App>>, request: Request) -> Reply {
             return Err(bad("not one of Edit's exports"));
         }
         let folder = PathBuf::from(&folder);
-        if !folder.is_dir() {
-            return Err(bad("pick a folder"));
-        }
+        bad_if(!folder.is_dir(), "pick a folder")?;
         crate::drives::require_blocking(FilePath::new(&path)).map_err(bad)?;
         if !is_file(FilePath::new(&path)) {
             return Err(bad(format!("that export isn't on {THIS_MACHINE} any more")));

@@ -335,12 +335,10 @@ pub async fn search_broll(call: ToolCall) -> Answer {
 }
 
 pub async fn read_broll_source(call: ToolCall) -> Answer {
-    let Some(id) = call
+    let id = call
         .string("url")
         .and_then(crate::script::sources::video_id)
-    else {
-        return Err("url must be a YouTube video".into());
-    };
+        .ok_or("url must be a YouTube video")?;
     let (app, project) = (&call.app, call.project.as_str());
     let dir = research_dir(app, project).join("youtube").join(&id);
     let (mut read, fresh) = source(app, &id, &dir).await?;
@@ -657,9 +655,7 @@ pub async fn record_broll_observations(call: ToolCall) -> Answer {
 }
 
 pub async fn capture_evidence(call: ToolCall) -> Answer {
-    let Some(url) = call.owned_string("url") else {
-        return Err("url is required".into());
-    };
+    let url = call.owned_string("url").ok_or("url is required")?;
     let (app, project) = (&call.app, call.project.as_str());
     // Edit's maps are edit-map's 3D city, not a map site's picture.
     crate::links::map_allowed(app, project, &url, call.arg("asked"))?;

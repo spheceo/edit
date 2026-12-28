@@ -196,9 +196,7 @@ async fn add(State(app): State<Arc<App>>, request: Request) -> Reply {
         channels::token_carries(&app, &[key_of(&channel).to_owned()]).await;
         return Ok(ok(json!({ "channel": channel })));
     }
-    let Some(url) = nonempty(url.as_ref()) else {
-        return Err(bad("url: a link to the channel."));
-    };
+    let url = nonempty(url.as_ref()).ok_or_else(|| bad("url: a link to the channel."))?;
     let youtube = channels::resolve(&app, url).await?;
     let channel = mutation(&app, "channels:saveChannel", json!({ "youtube": youtube })).await?;
     diag::info!(
@@ -216,9 +214,7 @@ async fn link(Target(app, key): Target, request: Request) -> Reply {
     need_teacher(&app)?;
     let body = Body::read(request).await?;
     let url = body.value("url")?;
-    let Some(url) = nonempty(url.as_ref()) else {
-        return Err(bad("url: a link to the YouTube channel."));
-    };
+    let url = nonempty(url.as_ref()).ok_or_else(|| bad("url: a link to the YouTube channel."))?;
     let youtube = channels::resolve(&app, url).await?;
     let channel = mutation(
         &app,
@@ -897,13 +893,11 @@ async fn mark_activity(State(app): State<Arc<App>>, request: Request) -> Reply {
 async fn mark_seen(State(app): State<Arc<App>>, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let key = body.value("key")?;
-    let Some(key) = key
+    let key = key
         .as_ref()
         .and_then(Value::as_str)
         .filter(|key| seen_key(key))
-    else {
-        return Err(bad("key is edit:, script: or idea: and an id."));
-    };
+        .ok_or_else(|| bad("key is edit:, script: or idea: and an id."))?;
     let at = body
         .value("at")?
         .filter(|at| at.as_f64().is_some_and(f64::is_finite));
@@ -978,13 +972,11 @@ async fn mark_later(State(app): State<Arc<App>>, request: Request) -> Reply {
     }
     let body = Body::read(request).await?;
     let key = body.value("key")?;
-    let Some(key) = key
+    let key = key
         .as_ref()
         .and_then(Value::as_str)
         .filter(|key| later_key(key))
-    else {
-        return Err(bad("key is edit:, script:, idea: or card: and an id."));
-    };
+        .ok_or_else(|| bad("key is edit:, script:, idea: or card: and an id."))?;
     let back = body.value("back")? == Some(Value::Bool(true));
     let done = body.value("done")? == Some(Value::Bool(true));
     bad_if(!back && !done, "say done: true, or back: true.")?;

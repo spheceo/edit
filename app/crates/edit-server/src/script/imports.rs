@@ -802,9 +802,7 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
     let work = {
         let (app, id, stop) = (Arc::clone(app), id.to_owned(), Arc::clone(&stop));
         tokio::spawn(async move {
-            let Some(dir) = dir else {
-                return Err(Failure::of(Kind::Person, "Unknown script."));
-            };
+            let dir = dir.ok_or_else(|| Failure::of(Kind::Person, "Unknown script."))?;
             pipeline(&app, &dir, &id, &stop).await
         })
     };

@@ -380,9 +380,7 @@ pub async fn file(
                 .handed
                 .lock()
                 .remove(&format!("{project}/{name}/{handle}"));
-            let Some(bytes) = bytes else {
-                return Err(not_found("no such file"));
-            };
+            let bytes = bytes.ok_or_else(|| not_found("no such file"))?;
             let response = ([(header::CONTENT_TYPE, "image/png")], bytes).into_response();
             return Ok(with_headers(response, &csp, false));
         }

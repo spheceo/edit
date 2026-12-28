@@ -186,9 +186,7 @@ pub(super) fn piece(
         });
         let mut draw = || -> Result<Option<String>, String> {
             for (at, &index) in indexes.iter().enumerate() {
-                if hand.stopped() {
-                    return Err("cancelled".to_owned());
-                }
+                crate::reject_if(hand.stopped(), "cancelled")?;
                 let last = at + 1 == indexes.len();
                 let said = ask(hand, mail, index, at == 0 || last)?;
                 let frame = if said.same {

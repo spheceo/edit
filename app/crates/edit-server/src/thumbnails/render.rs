@@ -297,9 +297,7 @@ async fn on_page<T: Send + 'static>(
         let app = weak.upgrade().ok_or("Edit is stopping.")?;
         let renderer = &app.thumbnails.renderer;
         let mut page = renderer.page.lock();
-        if renderer.idle.stopped() {
-            return Err("Edit is stopping.".to_owned());
-        }
+        crate::reject_if(renderer.idle.stopped(), "Edit is stopping.")?;
         renderer.idle.cancel("close");
         let answer = draw_on(&app, &mut page, work);
         if page.is_some() {

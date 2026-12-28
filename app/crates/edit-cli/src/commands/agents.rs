@@ -248,9 +248,7 @@ async fn pause_or_resume(client: &Client, command: &str, given: &Flags) -> Res<(
         out(&usage);
         return Ok(());
     }
-    let Some(query) = given.rest.first() else {
-        return Err(Fail::new(usage));
-    };
+    let query = given.rest.first().ok_or(usage)?;
     let found = client.resolve_project(query).await?;
     let done = client
         .post(

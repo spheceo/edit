@@ -613,11 +613,9 @@ pub async fn effect(client: &Client, args: &[String]) -> Res<()> {
     match action {
         "show" if rest.is_empty() => show(&id, name, &dir, given.json),
         "edit" if rest.is_empty() => {
-            let Some(file) = given.get("file") else {
-                return Err(Fail::new(
-                    "edit --file <path> names the new scene.html (`-` reads stdin)",
-                ));
-            };
+            let file = given
+                .get("file")
+                .ok_or("edit --file <path> names the new scene.html (`-` reads stdin)")?;
             let code = if file == "-" {
                 let mut text = String::new();
                 std::io::stdin()

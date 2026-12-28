@@ -270,9 +270,7 @@ impl media::Tools for Trial {
 
     fn call<'a>(&'a self, name: &'a str, args: Value) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err("Trial ended".into());
-            }
+            crate::reject_if(self.cancel.load(Ordering::Acquire), "Trial ended")?;
             if !self.audit.lock().viewed {
                 return Err("Native video is required for this trial. If it failed to open, report the video connector error now.".into());
             }

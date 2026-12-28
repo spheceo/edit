@@ -1426,9 +1426,7 @@ pub async fn find_camera_time_tool(call: ToolCall) -> ToolAnswer {
         .map(|live| live.project)
         .ok_or("project vanished")?;
     let times = strings("times", call.args.get("times"))?;
-    if times.is_empty() || times.len() > 12 {
-        return Err("give 1 to 12 times".into());
-    }
+    crate::reject_if(times.is_empty() || times.len() > 12, "give 1 to 12 times")?;
     let ids = match call.args.get("media_ids") {
         None | Some(Value::Null) => None,
         given => Some(strings("media_ids", given)?),

@@ -3324,9 +3324,7 @@ pub fn clean_project_media(
             })?;
         *app.cleans.turn.lock() = Some(live.project.name.clone());
         let turn = Turn(&app.cleans, lease);
-        if aborted() {
-            return Err("cancelled".into());
-        }
+        crate::reject_if(aborted(), "cancelled")?;
         run.step(
             &format!("cleaning {count} file{}", plural(count)),
             Map::new(),
@@ -3366,9 +3364,7 @@ pub fn clean_project_media(
         };
         let mut i = 0;
         while i < queue.len() {
-            if aborted() {
-                return Err("cancelled".into());
-            }
+            crate::reject_if(aborted(), "cancelled")?;
             let Some((original, given)) = queue.get(i).cloned() else {
                 break;
             };

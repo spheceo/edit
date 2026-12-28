@@ -459,12 +459,10 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
             given.iter().map(|time| floor(time * fps)).collect()
         }
         _ => {
-            let Some(start) = call.number("start") else {
-                return Err("start is required (or times, the moments to compare)".into());
-            };
-            let Some(end) = call.number("end") else {
-                return Err("end is required".into());
-            };
+            let start = call
+                .number("start")
+                .ok_or("start is required (or times, the moments to compare)")?;
+            let end = call.number("end").ok_or("end is required")?;
             let end = end.max(start);
             let count = call
                 .int("count")

@@ -152,10 +152,9 @@ async fn reset_pending(Target(app, id): Target) -> Response {
 
 async fn reset_answer(Target(app, id): Target, request: Request) -> Reply {
     let body = lenient(request).await;
-    let Some(accept) = lenient_field(body.as_ref(), "accept").and_then(|accept| accept.as_bool())
-    else {
-        return Err(bad("accept: true or false"));
-    };
+    let accept = lenient_field(body.as_ref(), "accept")
+        .and_then(|accept| accept.as_bool())
+        .ok_or_else(|| bad("accept: true or false"))?;
     if !app.platform.resets.answer(&id, accept) {
         return Err(ApiError::conflict(
             "nothing is asking to reset this project",

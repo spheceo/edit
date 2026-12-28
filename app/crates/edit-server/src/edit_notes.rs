@@ -285,9 +285,8 @@ async fn added(Target(app, id): Target, request: Request) -> Reply {
     let live = project_of(&app, &id)
         .await?
         .ok_or_else(|| not_found("no such project"))?;
-    let Some(frame) = number(field(body.as_ref(), "frame").as_ref()) else {
-        return Err(bad("frame (a number) is required"));
-    };
+    let frame = number(field(body.as_ref(), "frame").as_ref())
+        .ok_or_else(|| bad("frame (a number) is required"))?;
     let given_end = field(body.as_ref(), "end_frame");
     let mut end_frame = number(given_end.as_ref());
     let span = live.in_out();

@@ -1001,9 +1001,7 @@ async fn call(
                     .find(|one| Some(&one.id) == comment.version.as_ref())
                     .map(|one| one.design.clone())
             };
-            let Some(design) = design else {
-                return Err(format!("#{}'s version was removed.", comment.n));
-            };
+            let design = design.ok_or_else(|| format!("#{}'s version was removed.", comment.n))?;
             let area = around(comment.x, comment.y);
             let options = DrawOptions {
                 marks: vec![(comment.x, comment.y, comment.n)],

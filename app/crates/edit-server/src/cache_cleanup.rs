@@ -167,9 +167,7 @@ pub(crate) fn disk_space(dir: &Path) -> Option<(u64, u64)> {
         let mut at = Some(dir);
         while let Some(path) = at {
             if path.exists() {
-                let Ok(text) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-                    return None;
-                };
+                let text = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
                 // SAFETY: statvfs fills the struct we own from a NUL-terminated path; zeroed is a valid statvfs.
                 let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
                 if unsafe { libc::statvfs(text.as_ptr(), &mut stat) } == 0 {

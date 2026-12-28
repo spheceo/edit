@@ -227,9 +227,7 @@ impl Chat {
         let script =
             matches!(self.lane, Lane::Script).then(|| app.script.jobs.stop_current(&self.id));
         move || {
-            if !chat.here(&app) {
-                return Err(bad("Reopen the chat to continue."));
-            }
+            bad_if(!chat.here(&app), "Reopen the chat to continue.")?;
             if let Some(run) = team {
                 run.cancel();
             }

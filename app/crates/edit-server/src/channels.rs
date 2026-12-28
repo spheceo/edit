@@ -598,9 +598,7 @@ pub async fn create_channel_project(
     } else {
         Some(active_channel(app, key).await?)
     };
-    let Some(channel) = channel else {
-        return Err(bad("channel is a channel's key"));
-    };
+    let channel = channel.ok_or_else(|| bad("channel is a channel's key"))?;
     let style = style_of(&channel);
     let channel_key = key_of(&channel).to_owned();
     if !token_carries(app, std::slice::from_ref(&channel_key)).await {

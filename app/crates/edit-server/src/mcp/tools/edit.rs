@@ -293,9 +293,7 @@ fn capped_note(capped: Option<&crate::sharpness::ZoomCap>) -> String {
 
 /// One clip patched (a JSON merge patch; `{"track": "new"}` gives it a track of its own).
 pub async fn update_clip(call: ToolCall) -> Answer {
-    let Some(clip_id) = call.owned_string("clip_id") else {
-        return Err("clip_id is required".into());
-    };
+    let clip_id = call.owned_string("clip_id").ok_or("clip_id is required")?;
     let patch = call.args.value_or_null("patch");
     let id = clip_id.clone();
     let (after, capped) = save(&call, |project| {
@@ -765,12 +763,8 @@ pub async fn close_gaps_tool(call: ToolCall) -> Answer {
 
 /// A clip's keyframes for one parameter (none: its keyframes for it cleared).
 pub async fn set_keyframes(call: ToolCall) -> Answer {
-    let Some(clip_id) = call.owned_string("clip_id") else {
-        return Err("clip_id is required".into());
-    };
-    let Some(param) = call.owned_string("param") else {
-        return Err("param is required".into());
-    };
+    let clip_id = call.owned_string("clip_id").ok_or("clip_id is required")?;
+    let param = call.owned_string("param").ok_or("param is required")?;
     let mut keys: Vec<Keyframe> = common::keyframes_from(call.args.get("keyframes"))?;
     keys.sort_by(|a, b| {
         a.frame
@@ -947,12 +941,10 @@ pub async fn remove_media(call: ToolCall) -> Answer {
 
 /// A frame of footage (or a region of it) saved as image media.
 pub async fn still_frame(call: ToolCall) -> Answer {
-    let Some(media_id) = call.owned_string("media_id") else {
-        return Err("media_id is required".into());
-    };
-    let Some(time) = call.number("time") else {
-        return Err("time is required".into());
-    };
+    let media_id = call
+        .owned_string("media_id")
+        .ok_or("media_id is required")?;
+    let time = call.number("time").ok_or("time is required")?;
     let found = call.app.store.require(&call.project).await?;
     let Some(media) = found.project.media(&media_id).cloned() else {
         return Err(format!("no media {media_id}").into());

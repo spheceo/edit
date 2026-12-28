@@ -297,9 +297,7 @@ async fn look_at_effect(call: Call) -> Answer {
             if times.len() != given.len() {
                 return Err("times is a list of seconds into the effect, each 0 or more".to_owned());
             }
-            if times.len() > 8 {
-                return Err("times: at most 8 moments a look".to_owned());
-            }
+            crate::reject_if(times.len() > 8, "times: at most 8 moments a look")?;
             Some(times)
         }
         Some(_) => {

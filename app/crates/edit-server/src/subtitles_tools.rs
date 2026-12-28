@@ -67,10 +67,9 @@ pub fn questioning(
             Some([start, end]) => start.as_f64().zip(end.as_f64()),
             _ => None,
         };
-        let Some((start, end)) = pair.filter(|(start, end)| start.is_finite() && end.is_finite())
-        else {
-            return Err("interrogation: each stretch is [start, end] in seconds".into());
-        };
+        let (start, end) = pair
+            .filter(|(start, end)| start.is_finite() && end.is_finite())
+            .ok_or("interrogation: each stretch is [start, end] in seconds")?;
         let (start, end) = (frame_of(start, fps).max(from), frame_of(end, fps).min(to));
         if end > start {
             out.push((start, end));

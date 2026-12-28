@@ -105,9 +105,7 @@ pub(crate) fn catch_up_comments(app: &App, project: &str) {
         return;
     }
     if let Err(e) = app.store.update(project, "script", |p| {
-        if script_id(p) != Some(id) {
-            return Err("The project changed scripts.".to_owned());
-        }
+        crate::reject_if(script_id(p) != Some(id), "The project changed scripts.")?;
         comments(p, &script);
         Ok(())
     }) {
@@ -425,9 +423,7 @@ fn trim(p: &mut Project, id: &str, head: bool, seconds: f64) -> Result<(), Strin
     let pieces = run(p, b);
     let edge = (if head { pieces.first() } else { pieces.last() })
         .ok_or("The edit no longer has that footage edge.")?;
-    let Some((at, speed)) = timing(edge) else {
-        return Err("The edit no longer has that footage edge.".into());
-    };
+    let (at, speed) = timing(edge).ok_or("The edit no longer has that footage edge.")?;
     let fps = p.fps();
     let out = at + edge.duration as f64 * speed / fps;
     let frame = if head { edge.start } else { edge.end() };

@@ -1351,9 +1351,8 @@ pub async fn watermark_for(app: &App, project: &Project, picked: Option<&str>) -
 
 /// A mark's picture on this computer, probed, with its look (channel_marks.ts `addWatermark`'s first half).
 pub async fn resolve_mark(app: &App, mark: &str) -> Result<Mark, String> {
-    let Some((picture, look)) = crate::channel_marks::read_mark(mark) else {
-        return Err("that watermark isn't one Edit knows: pick it again".to_owned());
-    };
+    let (picture, look) = crate::channel_marks::read_mark(mark)
+        .ok_or("that watermark isn't one Edit knows: pick it again")?;
     let (path, code, name) = crate::channel_marks::picture_file(app, &picture).await?;
     let probing = path.clone();
     let (probe, sha256) = crate::blocking(move || {

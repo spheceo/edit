@@ -405,9 +405,7 @@ pub(super) async fn leak_sounds(
 }
 
 pub async fn add_from_library(call: ToolCall) -> Answer {
-    let Some(sound_id) = call.owned_string("id") else {
-        return Err("id is required".into());
-    };
+    let sound_id = call.owned_string("id").ok_or("id is required")?;
     let project = call.live().await?.project;
     let times = sound_times(&project, &call.args)?;
     let sound = crate::library::find(&call.app, &sound_id).await?;
@@ -506,9 +504,7 @@ pub(super) fn sound_path(app: &App, file: &str) -> Result<PathBuf, String> {
 }
 
 pub async fn add_sound_effect(call: ToolCall) -> Answer {
-    let Some(name) = call.owned_string("sound") else {
-        return Err("sound is required".into());
-    };
+    let name = call.owned_string("sound").ok_or("sound is required")?;
     let Some((_, file, hit)) = SOUNDS.iter().find(|(own, _, _)| *own == name).copied() else {
         return Err(format!(
             "no sound {name}; use one of {}",

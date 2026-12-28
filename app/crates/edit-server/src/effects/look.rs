@@ -732,9 +732,7 @@ pub fn draw_frames(
                         {
                             return Err(format!("its {rejected}"));
                         }
-                        if !warm.seek {
-                            return Err("its page has no window.seek(t)".to_owned());
-                        }
+                        crate::reject_if(!warm.seek, "its page has no window.seek(t)")?;
                         warm
                     }
                 };

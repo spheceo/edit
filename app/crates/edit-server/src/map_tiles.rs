@@ -245,9 +245,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
         use std::os::unix::ffi::OsStrExt;
         let mut at = Some(dir);
         while let Some(here) = at {
-            let Ok(path) = std::ffi::CString::new(here.as_os_str().as_bytes()) else {
-                return None;
-            };
+            let path = std::ffi::CString::new(here.as_os_str().as_bytes()).ok()?;
             let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
             // SAFETY: `path` is a valid C string and `stats` is written by statvfs before it's read.
             if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } == 0 {

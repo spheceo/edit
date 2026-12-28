@@ -568,11 +568,9 @@ pub fn stretch_of(text: &str, fps: f64, length: f64) -> Res<Stretch> {
 async fn frames(client: &Client, given: &Flags) -> Res<()> {
     given.check(&["every", "all", "out", "o"], FRAMES_USAGE)?;
     let (query, stretch) = (given.rest.first(), given.rest.get(1));
-    let Some(query) =
-        query.filter(|_| stretch.is_some() != given.has("all") && given.rest.len() <= 2)
-    else {
-        return Err(Fail::new(FRAMES_USAGE));
-    };
+    let query = query
+        .filter(|_| stretch.is_some() != given.has("all") && given.rest.len() <= 2)
+        .ok_or(FRAMES_USAGE)?;
     let every_text = given.get("every").unwrap_or_else(|| "1".to_owned());
     if !digits(&every_text) || every_text.starts_with('0') {
         return Err(Fail::new("--every is how many frames apart: 1, 2, 30…"));

@@ -71,6 +71,7 @@ struct World {
     versions: HashMap<String, i64>,
     metadata: HashMap<String, Value>,
     reject_transcript: bool,
+    hold_poster: Option<Arc<tokio::sync::Notify>>,
     open: HashMap<String, Value>,
     incomplete: bool,
     review_notes: Vec<Value>,
@@ -252,6 +253,14 @@ async fn r2(
 
 async fn object_put(State(mock): State<Mock>, Path(key): Path<String>, bytes: Bytes) -> Response {
     slowly(&mock, bytes.len()).await;
+    if key.ends_with("/poster.jpg") {
+        let hold = mock.world.lock().unwrap().hold_poster.take();
+        if let Some(hold) = hold {
+            tokio::time::timeout(PATIENCE, hold.notified())
+                .await
+                .expect("the test released the poster");
+        }
+    }
     if key.ends_with("/transcript.json") && mock.world.lock().unwrap().reject_transcript {
         return refused(StatusCode::FORBIDDEN, "transcript refused");
     }
@@ -1652,6 +1661,94 @@ async fn what_the_cloud_has_of_a_file_isnt_sent_again() {
     let world = mock.world.lock().unwrap();
     assert!(world.objects[key] == second);
     assert_eq!((world.parts_copied, world.part_bytes), (20, end));
+}
+
+/// A second share after an edit cannot join the older cut still uploading, or collect its finished result (#296).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_share_after_a_revision_never_publishes_the_cut_still_uploading() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let Some(shared) = share_an_edit(&home, &base, &mock, 2, (640, 360)).await else {
+        return;
+    };
+    let (client, id) = (&shared.client, &shared.id);
+    let app = &client.app;
+    until("the first share ends", || !app.reviews.sharing_now(id)).await;
+    let original = &called(&mock, "reviews:publish")[0];
+    let first_key = original["key"].as_str().unwrap();
+    let share = || async {
+        client
+            .post(
+                &format!("/mcp?project={id}&by=edit"),
+                json!({
+                   "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                   "params":{"name":"share_for_review","arguments":{"project_id":id}}
+                }),
+            )
+            .await
+            .text()
+    };
+    let hold = Arc::new(tokio::sync::Notify::new());
+    mock.world.lock().unwrap().hold_poster = Some(hold.clone());
+    let normal = *app.mcp.timing.lock();
+    app.mcp.timing.lock().answer_after = Duration::from_millis(10);
+    let first = share().await;
+    *app.mcp.timing.lock() = normal;
+    assert!(first.contains("still working"), "{first}");
+    until("the poster is uploading", || {
+        mock.world.lock().unwrap().hold_poster.is_none()
+    })
+    .await;
+    app.store
+        .update(id, "revision", |edit| {
+            edit.clips.retain(|clip| clip.start < 150);
+            Ok(())
+        })
+        .unwrap();
+    let current = app.store.get(id).unwrap();
+    let fingerprint = exports::timeline_hash(&current.project);
+    let retry = share();
+    tokio::pin!(retry);
+    tokio::select! {
+       result = &mut retry => panic!("the revised share should wait for the first to stop: {result}"),
+       () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    hold.notify_one();
+    let result = retry.await;
+    let made = app.exports.list(home.path(), id);
+    assert_eq!(made[0].0.frames, 150, "{result}");
+    assert_eq!(made[0].0.timeline.as_deref(), Some(fingerprint.as_str()));
+    let switches = called(&mock, "reviews:setMeta")
+        .into_iter()
+        .filter(|args| !args["meta"]["share"].is_null())
+        .collect::<Vec<_>>();
+    assert_eq!(switches.len(), 1, "only the revised video was published");
+    let switch = &switches[0];
+    let now = &switch["meta"];
+    assert_eq!(now["made"], fingerprint);
+    assert_eq!(now["exportRev"], current.rev);
+    assert!(
+        result.contains(&fingerprint) && result.contains(&format!("revision {}", current.rev)),
+        "{result}"
+    );
+    let folder = format!("edit/reviews/{id}/{}", now["timeline"].as_str().unwrap());
+    assert_eq!(switch["replacement"]["key"], format!("{folder}/video.mp4"));
+    assert_eq!(
+        switch["replacement"]["posterKey"],
+        format!("{folder}/poster.jpg")
+    );
+    let local = &reviews_json(&home)["shared"][id]["versions"][0];
+    assert_eq!(local["timeline"], now["timeline"]);
+    assert_eq!(local["made"], fingerprint);
+    assert_eq!(local["exportRev"], current.rev);
+    let world = mock.world.lock().unwrap();
+    assert_eq!(
+        world.sent.iter().filter(|key| *key == first_key).count(),
+        1,
+        "the active video never gets overwritten"
+    );
+    assert_eq!(world.versions[id], 1);
 }
 
 /// Sharing an edit that was just exported shares that file: nothing renders again (#231), until the edit changes.

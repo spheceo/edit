@@ -106,6 +106,9 @@ struct Kept {
 pub struct Sent {
     /// The review copy plays as the export does.
     pub checked: bool,
+    /// An upload made before Share gets its own unpublished folder.
+    #[serde(default)]
+    pub folder: Option<String>,
     /// Where uploads of these very files were begun, and where they're whole.
     pub begun: Vec<String>,
     pub up: Vec<String>,
@@ -542,6 +545,16 @@ fn of(app: &App, project: &str, exported: &Path) -> Option<Kept> {
             && edit_engine::chunks::whole_of(&chunk_dir).as_deref() == Some(kept.whole.as_str())
             && edit_engine::chunks::output_of(&chunk_dir).as_deref() == Some(exported)
     })
+}
+
+/// Claim an upload only for its matching export. A second share must not
+/// overwrite the files of the first, even when both use the same export.
+pub fn claim_folder(app: &App, project: &str, exported: &Path) -> Option<String> {
+    let mut ready = of(app, project, exported)?;
+    let folder = ready.sent.folder.take()?;
+    uuid::Uuid::parse_str(&folder).ok()?;
+    keep(app, project, &ready).ok()?;
+    Some(folder)
 }
 
 /// The review copy made ahead of what `exported` turned out to be, put at `copy`: whether it was checked too, or `None`

@@ -363,8 +363,8 @@ describe("its tools", () => {
       expect(await quality()).toMatchObject({ ready: true, state: "ready", version: 1 });
       expect(await quality()).not.toHaveProperty("replaced_the_one_before");
       const replacedAt = Date.now() + 5_000;
-      await set({ replacedAt });
-      expect(await quality()).toMatchObject({ version: 1, shared_at: new Date(replacedAt).toISOString(), replaced_the_one_before: true });
+      await set({ replacedAt, exportRev: 884, made: "a1b2c3" });
+      expect(await quality()).toMatchObject({ version: 1, export_revision: 884, timeline: "a1b2c3", shared_at: new Date(replacedAt).toISOString(), replaced_the_one_before: true });
       expect(await quality("get_feedback")).toMatchObject({ ready: true });
       const job = { project: PROJECT, kind: "clean", state: "failed", error: "out of space", updated_ms: replacedAt - 1 };
       answers["GET /api/host/jobs"] = () => ({ jobs: [job] });

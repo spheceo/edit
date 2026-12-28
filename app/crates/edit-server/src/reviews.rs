@@ -6,7 +6,8 @@
 //! each shared project's review and versions (with the clips each export had where, so a note's moment on an old
 //! export still finds its clip after later edits), every note heard, each project's last Share settings and
 //! watermark. The review copy (720p, ~3 Mbit/s), its poster and its waveform go to R2 under
-//! `edit/reviews/<project>/<export>/`, and the export itself after the version is up (`full`, its own job).
+//! `edit/reviews/<project>/<upload>/`. Only a complete, current upload can replace the live files.
+//! The export then follows in its own `full` job. The upload folder is distinct from the edit fingerprint.
 //!
 //! A share is one job (`share`, one per project): the export (when asked for), the review copy and its check, the
 //! copy and poster up on R2, the version published; then its full-quality file goes up behind as a job of its own,
@@ -19,7 +20,7 @@
 //!
 //! In several languages: a share names its languages, the version's own first (`Asked::languages`). Each is brought up
 //! to date first (languages.rs `translate`), the edit taken, and exported once per language; the first is the
-//! version's video as any share's, each other one's review copy, poster and waveform go up under `<export>/<code>/`
+//! version's video as any share's, each other one's review copy, poster and waveform go up under `<upload>/<code>/`
 //! and are listed in the version's meta as `languages: [{code, original: true}, {code, key, posterKey, waveformKey,
 //! …}]` (no clip map: one timeline, the version's own holds), its full-quality file named there once it's up
 //! (`language_full`). `Asked::into`: the version goes up on another project's review instead, as its next.
@@ -80,6 +81,8 @@ const TOOL_MOST: Duration = Duration::from_secs(4 * 60 * 60);
 const SPAN: f64 = 2.0;
 const WHOLE: f64 = 12.0;
 const DECODE_MOST: Duration = Duration::from_secs(60);
+const STALE: &str =
+    "The edit changed during sharing. The old cut was not published. Share the updated edit again.";
 pub const CANCELLED: &str = "the share was cancelled";
 pub const EXPORT_CANCELLED: &str = "the export was cancelled";
 /// Before an export's own words, when a share's fails.
@@ -212,7 +215,8 @@ impl Reviews {
     }
 
     fn halted(&self, id: &str) -> Result<(), String> {
-        if self.dropped.lock().contains(id) {
+        if self.dropped.lock().contains(id) || self.stops.lock().get(id).is_some_and(Stop::stopped)
+        {
             Err(CANCELLED.to_owned())
         } else {
             Ok(())
@@ -329,6 +333,7 @@ pub(crate) fn newest_version<'a>(state: &'a Value, project: &str) -> Option<&'a 
 fn edit_of(version: &Value) -> &str {
     version
         .string("made")
+        .or_else(|| version.string("whenShared"))
         .or_else(|| version.string("timeline"))
         .unwrap_or_default()
 }
@@ -659,8 +664,48 @@ pub fn shareable(
         .cloned()
 }
 
-/// Reserve the transition to a live share. On return its job and progress take over
-/// exclusion. Checking first and then starting outside the lock could race a delete.
+/// Only a new request for a newer cut may take over. A disconnect alone must leave
+/// the share running. A named export never follows later edits.
+async fn supersede_stale(app: &App, project: &str, live: &Live) -> Result<(), String> {
+    let Some(job) =
+        share_job(app, project).filter(|job| job.live() && !job.args.contains_key("published"))
+    else {
+        return Ok(());
+    };
+    let Some(previous) = job.args.string("sourceTimeline") else {
+        return Ok(());
+    };
+    if previous == app.exports.timeline_now(project, &live.project) {
+        return Ok(());
+    }
+    let same = || {
+        share_job(app, project)
+            .is_some_and(|now| now.live() && now.args.get("id") == job.args.get("id"))
+    };
+    let worker = app.reviews.stops.lock().get(project).cloned();
+    if let Some(stop) = worker.filter(|_| same()) {
+        stop.stop();
+        app.exports.cancel_share_export(project);
+    }
+    // The old worker owns this lock until its upload and cancellation cleanup finish.
+    let _finished =
+        tokio::time::timeout(Duration::from_secs(60), app.reviews.changing.lock(project))
+            .await
+            .map_err(|_| {
+                "The older share is still stopping. Share the updated edit again once it stops."
+            })?;
+    if same() {
+        // Interrupted, waiting for space or a network retry. No worker remains.
+        app.jobs.end(&job.key);
+    }
+    crate::reject_if(app.jobs.person_cancelled(&job.key), CANCELLED)?;
+    crate::reject_if(
+        app.store.get(project).is_none_or(|v| v.rev != live.rev),
+        STALE,
+    )
+}
+
+/// Reserve the transition to a live share. A delete cannot slip between checking and starting.
 fn reserve_share(app: &App, project: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
     crate::reject_if(!app.cloud.enabled(), "sharing needs Edit's cloud (sign in)")?;
     let changing =
@@ -850,8 +895,11 @@ pub async fn share(
     if matches!(source, Share::Existing(_)) && !app.cloud.enabled() {
         return Err("sharing needs Edit's cloud (the relay token)".into());
     }
-    drop(reserve_share(app, project)?);
     let live = app.store.require(project).await?;
+    if matches!(source, Share::Fresh(_)) {
+        supersede_stale(app, project, &live).await?;
+    }
+    drop(reserve_share(app, project)?);
     let chosen = if let Share::Existing(path) = &source {
         let listed = app.exports.list(app.store.home(), project);
         Some(
@@ -875,6 +923,7 @@ pub async fn share(
             let chosen = chosen.ok_or("export is gone")?;
             let mut args = Map::new();
             args.put("path", json!(chosen.path));
+            args.put("exportedAt", chosen.finished_ms);
             if chosen.timeline.as_deref() == Some(exports::timeline_hash(&live.project).as_str()) {
                 args.put("takenAt", json!(now_ms()));
             }
@@ -1112,6 +1161,7 @@ fn wake_when_drawn(app: &Arc<App>, project: &str) {
 /// Runs a listed share from its last finished step to its end: published (done), failed (kept, said), waiting
 /// (trouble that passes: it goes on by itself) or cancelled (crossed off).
 async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
+    let _changing = app.reviews.changing.lock(project).await;
     let key = share_key(project);
     let span = crate::trace::job(
         "share",
@@ -1169,6 +1219,9 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                     || message.starts_with("the edit this share took is gone")
                     || message.starts_with(NO_SHARE_LANGUAGES)
                     || message.starts_with("no such project")
+                    || message == STALE
+                    || message.starts_with("The edit changed before export")
+                    || message.starts_with("The review file is missing typing audio")
                     || message.starts_with("the review copy came out wrong");
                 if !person && kind.is_none_or(crate::failure::waits_by_itself) {
                     let drawing = ready::still_rendering(message);
@@ -1223,7 +1276,29 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
 }
 
 async fn run_share_steps(app: &Arc<App>, project: &str) -> Result<Published, String> {
-    let first = args_of(app, project)?;
+    let mut first = args_of(app, project)?;
+    if first.contains_key("published") {
+        return publish_steps(app, project).await;
+    }
+    // Resume an older job with the same protection. An intentional transfer of
+    // a saved cut to another project can retain its original frozen snapshot.
+    let mut recovered = Map::new();
+    if first.contains_key("export")
+        && !first.contains_key("sourceTimeline")
+        && !first.contains_key("into")
+    {
+        if let Some(saved) = kept_edit(app, project, &first) {
+            recovered.put("sourceTimeline", exports::timeline_hash(&saved));
+        }
+    }
+    if !crate::store::valid_id(first.text("id")) {
+        recovered.put("id", crate::ids::uuid());
+    }
+    if !recovered.is_empty() {
+        app.jobs.patch(&share_key(project), recovered);
+        first = args_of(app, project)?;
+    }
+    still_current(app, project, &first)?;
     let at = share_job(app, project)
         .and_then(|job| job.step)
         .unwrap_or_else(|| "sharing".to_owned());
@@ -1279,6 +1354,7 @@ async fn run_share_steps(app: &Arc<App>, project: &str) -> Result<Published, Str
     }
     // Each other language exported from the same edit.
     let asked = args_of(app, project)?;
+    still_current(app, project, &asked)?;
     for code in languages_in(&asked).into_iter().skip(1) {
         let args = args_of(app, project)?;
         let done = |name: &str| args.get(name).is_some_and(|kept| kept.get(&code).is_some());
@@ -1408,10 +1484,9 @@ pub(crate) async fn send_ahead(
     if !app.cloud.enabled() {
         return Ok(());
     }
-    let primary = in_language(edit, ORIGINAL);
-    let made = made_of(&exports::timeline_hash(&primary), true, primary.duration());
-    let (_, prefix, assets) = folders_of(&edit.id, &made, None, false, "");
-    let full = full_key_of(&assets, &exported.to_string_lossy());
+    let folder = sent.folder.get_or_insert_with(crate::ids::uuid);
+    let prefix = format!("edit/reviews/{}/{folder}", edit.id);
+    let full = full_key_of(&prefix, &exported.to_string_lossy());
     for (file, key) in [(copy, format!("{prefix}/video.mp4")), (exported, full)] {
         if sent.up.contains(&key) {
             continue;
@@ -1517,6 +1592,11 @@ async fn export_step(
             let mut taken = Map::new();
             taken.put("snapshot", json!(snapshot_path.to_string_lossy()));
             taken.put("takenAt", json!(now_ms()));
+            taken.put(
+                "sourceTimeline",
+                app.exports.timeline_now(project, &live.project),
+            );
+            taken.put("sourceRev", live.rev);
             step(app, project, "exporting", taken);
             edit
         }
@@ -1626,7 +1706,7 @@ async fn export_once(
             .language
             .clone()
             .unwrap_or_else(|| ORIGINAL.to_owned());
-        let ahead = begin_ahead(app, project, &edit, &code, &options, &output).ok();
+        let ahead = begin_ahead(app, project, &code, &output).ok();
         let ended = |file: Option<&Path>| match ahead {
             None => {}
             Some(ahead) if file.is_none() => ahead.drop_it(app),
@@ -1765,28 +1845,21 @@ fn replacing(app: &App, project: &str, replace: bool) -> Option<(i64, Option<Str
     Some((n_of(latest), latest.owned_string("timeline")))
 }
 
-/// Replacement assets get their own subfolder so the video and poster can change together.
-fn folders_of(
-    project: &str,
-    made_of: &str,
-    latest: Option<&(i64, Option<String>)>,
-    replace: bool,
-    share: &str,
-) -> (String, String, String) {
-    let timeline = latest
-        .and_then(|(_, name)| name.as_deref())
-        .unwrap_or(made_of)
-        .to_owned();
-    let prefix = format!("edit/reviews/{project}/{timeline}");
-    let assets = if replace && !share.is_empty() {
-        format!("{prefix}/{share}")
-    } else {
-        prefix.clone()
-    };
-    (timeline, prefix, assets)
+// Fresh shares belong to the edit we took after translation, graphics and smoothing.
+// A deliberate share of a named file and older jobs with no inspection keep their snapshot.
+fn still_current(app: &App, project: &str, args: &Map<String, Value>) -> Result<(), String> {
+    app.reviews.halted(project)?;
+    if let Some(expected) = args.string("sourceTimeline") {
+        let live = app.store.get(project).ok_or("no such project")?;
+        crate::reject_if(
+            app.exports.timeline_now(project, &live.project) != expected,
+            STALE,
+        )?;
+    }
+    Ok(())
 }
 
-/// The edit an export is of, as its review's files are named.
+/// An opening has its own length as well as the edit fingerprint.
 fn made_of(timeline: &str, whole: bool, frames: i64) -> String {
     if whole {
         timeline.to_owned()
@@ -1795,19 +1868,11 @@ fn made_of(timeline: &str, whole: bool, frames: i64) -> String {
     }
 }
 
-/// The review copy of `edit` in another language, by the edit in the language: one made again under an unchanged edit
-/// never goes up as its old copy.
-fn language_base(edit: &Project, code: &str) -> String {
-    format!("{}-{code}", exports::timeline_hash(edit))
-}
-
 /// Starts what a share makes and sends while its export of `edit` in `code` renders.
 fn begin_ahead(
     app: &Arc<App>,
     project: &str,
-    edit: &Project,
     code: &str,
-    options: &edit_engine::export::ExportOptions,
     output: &str,
 ) -> Result<ahead::Ahead, String> {
     let args = args_of(app, project)?;
@@ -1815,31 +1880,17 @@ fn begin_ahead(
         .into_iter()
         .next()
         .unwrap_or_else(|| ORIGINAL.to_owned());
-    let primary = in_language(edit, &own);
-    let plan = edit_engine::export::plan(options, &primary, true)?;
-    let whole = plan.start == 0 && plan.end == primary.duration();
-    let made = made_of(
-        &exports::timeline_hash(&primary),
-        whole,
-        plan.end - plan.start,
-    );
-    let replace = args.get("replace") == Some(&Value::Bool(true));
-    let latest = replacing(app, project, replace);
     let share = args.text("id");
-    let (_, prefix, assets) = folders_of(project, &made, latest.as_ref(), replace, share);
+    let prefix = format!("edit/reviews/{project}/{share}");
     let work = app.store.home().join("cache").join("reviews").join(project);
     std::fs::create_dir_all(&work).or_message()?;
-    let (copy, video, beside) = if code == own {
-        (made, format!("{prefix}/video.mp4"), assets)
+    let (name, beside) = if code == own {
+        (share.to_owned(), prefix)
     } else {
-        let beside = format!("{assets}/{code}");
-        (
-            language_base(&in_language(edit, code), code),
-            format!("{beside}/video.mp4"),
-            beside,
-        )
+        (format!("{share}-{code}"), format!("{prefix}/{code}"))
     };
-    let copy = work.join(format!("{copy}.mp4"));
+    let video = format!("{beside}/video.mp4");
+    let copy = work.join(format!("{name}.mp4"));
     // One made for an earlier try of this share is checked and sent as it is.
     crate::reject_if(copy.exists(), "the review copy is there already")?;
     Ok(ahead::Ahead::begin(
@@ -1970,6 +2021,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     }
     let resumed = share_job(app, project).is_some_and(|job| job.attempts > 0);
     let live = app.store.require(project).await?;
+    still_current(app, project, &args)?;
     let path = args.owned_string("path");
     let listed = app.exports.list(&home, project);
     let languages = languages_in(&args);
@@ -1996,8 +2048,13 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             "that isn't one of this project's whole exports or an export of its opening".to_owned()
         });
     };
+    crate::reject_if(
+        args.unsigned("exportedAt")
+            .is_some_and(|at| at != chosen.finished_ms),
+        STALE,
+    )?;
     let mut replace = args.get("replace") == Some(&Value::Bool(true));
-    let uploaded = args.get("uploaded") == Some(&Value::Bool(true));
+    let uploaded = args.contains_key("folder") && args.get("uploaded") == Some(&Value::Bool(true));
     // A version is gone over only while no one has a note on it: asked again with the notes heard now.
     if replace && !uploaded {
         let unheard = poll(app).await.err();
@@ -2038,15 +2095,13 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         None => (*live.project).clone(),
     };
     let mut primary = in_language(&edit, &own);
-    let exported_timeline = chosen
-        .timeline
-        .clone()
-        .unwrap_or_else(|| exports::timeline_hash(&primary));
+    let current = exports::timeline_hash(&primary);
+    let matches = chosen.timeline.as_deref() == Some(current.as_str());
+    crate::reject_if(args.contains_key("sourceTimeline") && !matches, STALE)?;
+    let exported_timeline = chosen.timeline.clone().unwrap_or(current);
     // A pre-rendered file can predate the live project. Never describe an
     // old export with today's dialogue, blur names or newly added scenes.
-    if !args.contains_key("snapshot")
-        && chosen.timeline.as_deref() != Some(exports::timeline_hash(&primary).as_str())
-    {
+    if !args.contains_key("snapshot") && !matches {
         primary.clips.clear();
         primary.script = None;
     }
@@ -2064,14 +2119,28 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let fps = primary.fps();
     let work = home.join("cache").join("reviews").join(project);
     std::fs::create_dir_all(&work).or_message()?;
-    let copy = work.join(format!("{made_of}.mp4"));
-    let poster = work.join(format!("{made_of}.jpg"));
-    let stop = app.reviews.stop_of(project).flag();
-    // The review link keeps its video and poster keys. Everything referenced
-    // through metadata can change atomically, including same-size downloads.
+    // Nothing in the live review changes until the relay swaps its video, poster and metadata.
+    // A prebuilt upload has a private folder too. Keep that choice through restarts.
     let share_id = args.text("id");
-    let (timeline, prefix, assets) =
-        folders_of(project, &made_of, latest.as_ref(), replace, share_id);
+    let copy = work.join(format!("{share_id}.mp4"));
+    let poster = work.join(format!("{share_id}.jpg"));
+    let stop = app.reviews.stop_of(project).flag();
+    let mut timeline = match args
+        .owned_string("folder")
+        .filter(|f| crate::store::valid_id(f))
+    {
+        Some(folder) => folder,
+        None => {
+            let folder = exports::ahead::claim_folder(app, project, Path::new(&chosen.path))
+                .unwrap_or_else(|| share_id.to_owned());
+            app.jobs
+                .patch(&share_key(project), one("folder", json!(folder)));
+            folder
+        }
+    };
+    let assets = format!("edit/reviews/{project}/{timeline}");
+    let video_key = format!("{assets}/video.mp4");
+    let poster_key = format!("{assets}/poster.jpg");
     let full_key = full_key_of(&assets, &chosen.path);
     let seconds = chosen.frames as f64 / fps;
     let exported = PathBuf::from(&chosen.path);
@@ -2131,16 +2200,17 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     if others.is_empty() && !args.contains_key("languageFailures") {
         entries.clear();
     }
-    if args_of(app, project)?.get("uploaded") != Some(&Value::Bool(true)) {
+    let uploaded = uploaded && made && args.get("checked") == Some(&Value::Bool(true));
+    still_current(app, project, &args)?;
+    if !uploaded {
         app.reviews.say(project, "uploading");
         step(app, project, "uploading", Map::new());
         app.reviews.halted(project)?;
-        let video_key = format!("{prefix}/video.mp4");
         settle_copy(app, sent, &copy, &video_key).await;
         let ahead = exports::ahead::is_up(app, project, &exported, &copy, &video_key).await;
         // Its full quality too, part sent when Share was pressed, goes on from there once the version is up.
         exports::ahead::is_up(app, project, &exported, &exported, &full_key).await;
-        if !((ahead || resumed && !replace) && already_up(app, &video_key, &copy).await) {
+        if !((ahead || resumed) && already_up(app, &video_key, &copy).await) {
             let sample = Arc::new(parking_lot::Mutex::new(
                 crate::export_speeds::Upload::default(),
             ));
@@ -2172,8 +2242,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             sample.lock().finished(&home);
         }
         app.reviews.halted(project)?;
-        let poster_key = format!("{prefix}/poster.jpg");
-        if !(resumed && !replace && already_up(app, &poster_key, &poster).await) {
+        if !(resumed && already_up(app, &poster_key, &poster).await) {
             app.cloud
                 .upload_file(&poster, &poster_key, None, Some(stop.as_ref()))
                 .await
@@ -2193,7 +2262,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             0
         }
     });
-    let hand = Hand {
+    let mut hand = Hand {
         project: project.to_owned(),
         source: source.clone(),
         full: Full {
@@ -2206,7 +2275,25 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         copy: copy.clone(),
         carries,
     };
-    if let Some((n, _)) = latest {
+    let mut export_rev = chosen.rev.or_else(|| args.unsigned("sourceRev"));
+    let made = chosen.timeline.as_ref().map(|_| made_of.as_str());
+    // A pre-fingerprint file can be shared deliberately. The local UI can tell
+    // whether the edit changed since, without claiming the file came from it.
+    let when_shared = made.is_none().then_some(made_of.as_str());
+    extra.put("downloadFolder", json!(assets));
+    extra.put("fps", json!(fps));
+    extra.put("durationMs", json!(duration_ms));
+    extra.put("timeline", json!(timeline));
+    extra.put("share", json!(share_id));
+    extra.put("exportRev", json!(export_rev));
+    extra.put("made", json!(made));
+    // A repeat after feedback can retain the version only for exactly the same render.
+    let render = chosen
+        .rest
+        .string(exports::MADE_OF)
+        .filter(|_| entries.is_empty());
+    extra.put("render", json!(render));
+    if let Some((n, previous)) = latest {
         let replaced_at = now_ms();
         app.reviews.say(project, "publishing");
         let mut meta = extra.clone();
@@ -2220,58 +2307,64 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         ] {
             meta.entry(field).or_insert(Value::Null);
         }
-        meta.put("downloadFolder", json!(assets));
-        meta.put("fps", json!(fps));
-        meta.put("durationMs", json!(duration_ms));
-        meta.put("timeline", json!(timeline));
-        meta.put("share", json!(share_id));
         meta.put("replacedAt", json!(replaced_at));
         meta.put("languages", json!(entries));
-        app.cloud
+        still_current(app, project, &args)?;
+        let switched = app
+            .cloud
             .mutation(
                 "reviews:setMeta",
-                &json!({ "sourceId": project, "version": n, "meta": meta }),
+                &json!({ "sourceId": project, "version": n, "meta": meta,
+                  "replacement":{"key":video_key,"posterKey":poster_key,"previous":previous}
+                }),
             )
             .await?;
-        crate::export_speeds::note_publish(
-            &home,
-            seconds,
-            (described + publishing.elapsed()).as_secs_f64(),
-        );
-        let url = try_update(app, |state| {
-            let shared = state
-                .get_mut("shared")
-                .and_then(|shared| shared.get_mut(project));
-            let url = shared
-                .as_ref()
-                .and_then(|shared| shared.string("url"))
-                .unwrap_or_default()
-                .to_owned();
-            if let Some(version) = shared
-                .and_then(|shared| shared.get_mut("versions"))
-                .and_then(Value::as_array_mut)
-                .and_then(|versions| versions.iter_mut().find(|one| n_of(one) == n))
-                .and_then(Value::as_object_mut)
-            {
-                version.put("path", json!(chosen.path));
-                version.put("clips", clips);
-                version.put("fps", json!(fps));
-                version.put("durationMs", json!(duration_ms));
-                version.put("made", json!(made_of));
-                version.put("replacedAt", json!(replaced_at));
-            }
-            url
-        })
-        .map_err(|error| {
-            format!("The review was updated, but Edit couldn't save its link here. {error}")
-        })?;
-        app.reviews.halted(project)?;
-        crate::diag::info!(
-            "review",
-            "{}: v{n} replaced in place with {} at {url} (no notes on it: same number, a new video)",
-            live.project.name, chosen.name
-        );
-        return Ok(published(app, &hand, n, &url, false, true));
+        if switched.get("needsVersion") != Some(&Value::Bool(true)) {
+            crate::export_speeds::note_publish(
+                &home,
+                seconds,
+                (described + publishing.elapsed()).as_secs_f64(),
+            );
+            let url = try_update(app, |state| {
+                let shared = state
+                    .get_mut("shared")
+                    .and_then(|shared| shared.get_mut(project));
+                let url = shared
+                    .as_ref()
+                    .and_then(|shared| shared.string("url"))
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Some(version) = shared
+                    .and_then(|shared| shared.get_mut("versions"))
+                    .and_then(Value::as_array_mut)
+                    .and_then(|versions| versions.iter_mut().find(|one| n_of(one) == n))
+                    .and_then(Value::as_object_mut)
+                {
+                    version.put("path", json!(chosen.path));
+                    version.put("clips", clips);
+                    version.put("fps", json!(fps));
+                    version.put("durationMs", json!(duration_ms));
+                    version.put("timeline", json!(timeline));
+                    version.put("made", json!(made));
+                    version.put("whenShared", json!(when_shared));
+                    version.put("exportRev", json!(export_rev));
+                    version.put("replacedAt", json!(replaced_at));
+                }
+                url
+            })
+            .map_err(|error| {
+                format!("The review was updated, but Edit couldn't save its link here. {error}")
+            })?;
+            app.reviews.halted(project)?;
+            crate::diag::info!(
+                "review",
+                "{}: v{n} replaced in place with {} at {url} (no notes on it: same number, a new video)",
+                live.project.name, chosen.name
+            );
+            return Ok(published(app, &hand, n, &url, false, true));
+        }
+        // A new note or approval arrived during upload. Keep it on the cut the person watched.
+        step(app, project, "publishing", one("replace", json!(false)));
     }
     let before = if resumed {
         published_before(app, &source, share_id).await
@@ -2291,14 +2384,10 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         }
         None => {
             let mut meta = extra;
-            meta.put("downloadFolder", json!(assets));
-            meta.put("fps", json!(fps));
-            meta.put("durationMs", json!(duration_ms));
-            meta.put("timeline", json!(timeline));
-            meta.put("share", json!(share_id));
             if !entries.is_empty() {
                 meta.put("languages", json!(entries));
             }
+            still_current(app, project, &args)?;
             let answer = app
                 .cloud
                 .mutation(
@@ -2307,9 +2396,9 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                         "sourceId": source,
                         "title": live.project.name,
                         "kind": "video",
-                        "key": format!("{prefix}/video.mp4"),
+                        "key": video_key,
                         "meta": meta,
-                        "posterKey": format!("{prefix}/poster.jpg"),
+                        "posterKey": poster_key,
                         "by": app.machine,
                     }),
                 )
@@ -2326,11 +2415,25 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             ) else {
                 return Err("the cloud didn't say which review it published to".to_owned());
             };
+            if let Some(kept) = answer.string("unchangedFolder") {
+                crate::reject_if(
+                    render.is_none() || uuid::Uuid::parse_str(kept).is_err(),
+                    "the cloud returned an invalid folder for an unchanged review",
+                )?;
+                // Keep feedback and any completed download attached to the copy viewers saw.
+                if kept != timeline {
+                    app.reviews.let_go(app, project, false);
+                    timeline = kept.to_owned();
+                    hand.full.key =
+                        full_key_of(&format!("edit/reviews/{project}/{kept}"), &chosen.path);
+                    export_rev = answer.unsigned("exportRev");
+                }
+            }
             (review_id.to_owned(), url.to_owned(), version)
         }
     };
     let mut added = json!({
-        "n":version, "exportProject":project, "timeline":timeline, "made":made_of,
+        "n":version, "exportProject":project, "timeline":timeline, "made":made, "exportRev":export_rev, "whenShared":when_shared,
         "path":chosen.path, "fps":fps, "durationMs":duration_ms,
     });
     added.put_if_object("clips", clips);
@@ -2794,7 +2897,7 @@ async fn language_up(
     }
     let mut edit = in_language(edit, code);
     let fps = edit.fps();
-    let base = language_base(&edit, code);
+    let base = format!("{}-{code}", args.text("id"));
     let copy = work.join(format!("{base}.mp4"));
     let poster = work.join(format!("{base}.jpg"));
     app.reviews

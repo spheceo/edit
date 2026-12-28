@@ -547,11 +547,23 @@ impl Exports {
             return true;
         }
         drop(preparing);
+        self.cancel_running(id, false)
+    }
+
+    /// A share of a newer cut must never cancel a separate export it was waiting for.
+    pub(crate) fn cancel_share_export(&self, id: &str) {
+        self.cancel_running(id, true);
+    }
+
+    fn cancel_running(&self, id: &str, share_only: bool) -> bool {
         let queued = {
             let mut reg = self.reg.lock();
             let Some(running) = reg.jobs.get_mut(id) else {
                 return false;
             };
+            if share_only && !running.share {
+                return false;
+            }
             running.cancelled = true;
             running.stop.store(true, Ordering::Release);
             running.queued
@@ -895,7 +907,7 @@ fn made_of(app: &App, marked: &Project, options: &ExportOptions) -> String {
 }
 
 /// What an export was made of ([`made_of`]), kept in its record.
-const MADE_OF: &str = "madeOf";
+pub(crate) const MADE_OF: &str = "madeOf";
 
 /// A whole export already here that exporting `project` again as asked would only make over, byte for byte: a review
 /// link asked for right after one took its 5–18 minutes twice (#231). Reads files: off the async workers.

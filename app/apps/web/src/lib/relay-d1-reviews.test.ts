@@ -215,6 +215,52 @@ describe("reviews on D1, through the relay", () => {
     await expect(answerOf("reviewPage:note", "mutation", { ...livePortCtx(d1.db, "", elsewhere, REHEARSAL) }, { link: shared.token, text: "No", general: true })).resolves.toMatchObject({ status: "error", errorData: { code: "signin" } });
   });
 
+  it("switches the picture, poster and export details together and protects newer feedback", async () => {
+    const sourceId = "p-replace";
+    const folder = "edit/reviews/" + sourceId + "/";
+    const write = (name: string, args: Record<string, unknown>) =>
+      answerOf("reviews:" + name, "mutation", livePortCtx(d1.db, ""), { app: "edit", sourceId, ...args });
+    const files = (id: string) => ({ key: folder + id + "/video.mp4", posterKey: folder + id + "/poster.jpg" });
+    const read = () => d1.db.prepare('SELECT "key", "posterKey" FROM "reviewVersions" WHERE "key" LIKE ?').bind(folder + "%").all();
+    const old = files("v1"), next = files("v2");
+    const first = await write("publish", { title: "Cut", kind: "video", ...old, meta: { timeline: "v1" } });
+    const replace = (id: string, previous: string, targets = files(id)) => write("setMeta", {
+      version: 1, replacement: { ...targets, previous },
+      meta: { share: id, timeline: id, downloadFolder: folder + id, made: "a1b2c3", exportRev: 884, fullKey: null },
+    });
+    expect((await replace("v2", "v1", { ...next, posterKey: "edit/reviews/elsewhere/poster.jpg" })).status).toBe("error");
+    expect((await read()).results).toEqual([old]);
+    const switched = await replace("v2", "v1");
+    expect(switched.value).toMatchObject({ reviewId: (first.value as { reviewId: string }).reviewId, version: 1 });
+    expect((await read()).results).toEqual([next]);
+    const dropped = await d1.db.prepare('SELECT target FROM cleanup WHERE target LIKE ?').bind(folder + "%").all<{ target: string }>();
+    expect(dropped.results.map(x => x.target).sort()).toEqual([old.posterKey, old.key]);
+    const fullKey = folder + "v2/full.mp4";
+    await write("setMeta", { version: 1, meta: { fullKey } });
+    expect((await replace("v2", "v1")).status).toBe("success");
+    const review = await answerOf("reviews:get", "query", livePortCtx(d1.db, ""), { app: "edit", sourceId });
+    expect(review.value).toMatchObject({ versions: [{ meta: { fullKey, made: "a1b2c3", exportRev: 884 } }] });
+    expect((await replace("v3", "v1")).status).toBe("error");
+    const link = (first.value as { token: string }).token;
+    const { env } = await withState("d1");
+    const note = await siteCall(env, "note", { link, text: "At the cut", anchor: {kind:"time",ms:1} }, RIA);
+    expect(await note.json()).toMatchObject({ status: "success" });
+    expect((await replace("v3", "v2")).value).toEqual({ needsVersion: true });
+    expect((await read()).results).toEqual([next]);
+  });
+
+  it("retains the reviewed cut on a repeat export and adds a version after the render changes", async () => {
+    const sourceId = "p-same-render";
+    const root = "edit/reviews/" + sourceId + "/";
+    const share = (timeline: string, render: string) => answerOf("reviews:publish", "mutation", livePortCtx(d1.db, ""), {
+      app: "edit", sourceId, title: "Cut", kind: "video", key: root + timeline + "/video.mp4",
+      meta: { timeline, render, made: "same-edit", downloadFolder: root + timeline, exportRev: 7 },
+    });
+    expect((await share("one", "same")).value).toMatchObject({ version: 1 });
+    expect((await share("two", "same")).value).toMatchObject({ version: 1, unchangedFolder: "one", exportRev: 7 });
+    expect((await share("three", "different watermark")).value).toMatchObject({ version: 2 });
+  });
+
   it("keeps concurrent language downloads and ignores old uploads after replacement", async () => {
     const sourceId = "p-downloads";
     const ctx = livePortCtx(d1.db, "");

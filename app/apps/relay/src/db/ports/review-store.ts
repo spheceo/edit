@@ -267,14 +267,20 @@ export async function approveVersion(docs: Docs, review: Doc, n: number, by: str
   return { approved, deletedVersions, cleanup };
 }
 
+/** Count primary files and downloads together when deciding what the cleanup queue may delete. */
+export function versionFiles(app: ReviewApp, row: Record<string, unknown>): string[] {
+  return [row.key, row.posterKey, ...Object.values(metaKeys(row.meta))]
+    .filter((key): key is string => typeof key === "string" && reviewKeyAllowed(app, key));
+}
+
 /**
  * Every version but `n` retired: its files (its video or script, poster, and the files its meta names) to the
  * cleanup queue, unless version `n` names them too; its row kept, marked deleted, its meta gone; every note stays.
  */
 export async function retireOthers(docs: Docs, review: Doc, versions: Doc[], n: number, now: number) {
-  const filesOf = (row: Doc) => [row.key as string, row.posterKey as string | undefined, ...Object.values(metaKeys(row.meta)).filter((key) => reviewKeyAllowed(review.app as ReviewApp, key))];
+  const filesOf = (row: Doc) => versionFiles(review.app as ReviewApp, row);
   const chosen = versions.find((row) => row.n === n);
-  const kept = new Set(chosen ? filesOf(chosen).filter(Boolean) : []);
+  const kept = new Set(chosen ? filesOf(chosen) : []);
   const deletedVersions: number[] = [];
   const cleanup: { id: string; target: string }[] = [];
   for (const row of versions) {

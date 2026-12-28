@@ -698,7 +698,13 @@ pub async fn call(
         .worked_on(&project, crate::files::now_ms());
     let key = LONG.contains(&name).then(|| {
         let mut keyed = given.clone();
-        keyed.put_if_object("project_id", Value::Null);
+        // An undo or a sound fix makes this a new share, even if the
+        // previous caller disconnected before collecting its answer.
+        let revision = live
+            .as_ref()
+            .filter(|_| name == "share_for_review")
+            .map(|live| live.rev);
+        keyed.put_if_object("project_id", json!(revision));
         format!("{project}|{name}|{}", stable_stringify(&keyed))
     });
     let call = ToolCall {

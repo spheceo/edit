@@ -277,6 +277,8 @@ function qualityOf(ctx: Ctx, review: Row): Row | null {
     ready: state === "ready",
     state,
     version: newest.n,
+    ...(typeof meta.exportRev === "number" ? { export_revision: meta.exportRev } : {}),
+    ...(typeof meta.made === "string" ? { timeline: meta.made } : {}),
     // A share over a version nobody had a note on keeps its number: when tells the new video from the one before.
     shared_at: when(put),
     ...(Number(meta.replacedAt) > 0 ? { replaced_the_one_before: true } : {}),

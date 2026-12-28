@@ -24,6 +24,7 @@ import {
   reviewUrl,
   reviewWhole,
   rootOf,
+  versionFiles,
   versionOf,
   versionsOf,
 } from "./review-store";
@@ -107,6 +108,14 @@ const reviewView = (row: Doc) => ({
 
 type Args = Record<string, unknown>;
 
+function sameRender(current: Doc, meta: unknown) {
+  const before = current.meta as Args | null, after = meta as Args | null;
+  if (!before?.render || before.render !== after?.render || before.made !== after.made ||
+      typeof before.timeline !== "string" || typeof current.key !== "string" ||
+      folderOf(current.key) !== before.downloadFolder) return null;
+  return { unchangedFolder: before.timeline, exportRev: before.exportRev ?? null };
+}
+
 const publish = reviewPort("mutation", {
   app: v.string(), sourceId: v.string(), title: v.string(), kind: v.string(), key: v.string(), meta: v.any(), posterKey: v.optional(v.string()), sourceRev: v.optional(v.number()), by: v.optional(v.string()), ...CALLER,
 }, async (docs, args) => {
@@ -123,9 +132,12 @@ const publish = reviewPort("mutation", {
   let review = await reviewBySource(docs, app, sourceId);
   if (review) {
     const latest = (await versionsOf(docs, review._id)).at(-1);
-    if (latest && latest.key === args.key) {
+    // Private upload folders are unique. Repeating an identical export after
+    // feedback keeps the original version and its approval, without overwriting it.
+    const same = app === "edit" && latest && !latest.deletedAt ? sameRender(latest, args.meta) : null;
+    if (latest && (latest.key === args.key || same !== null)) {
       await docs.patch("reviews", review._id, { title, access: "open", updatedAt: now });
-      return { reviewId: review._id, token: review.token, url: reviewUrl(review.token as string), version: latest.n };
+      return { reviewId: review._id, token: review.token, url: reviewUrl(review.token as string), version: latest.n, ...same };
     }
   }
   if (!review) {
@@ -484,6 +496,7 @@ function editDownloadPatch(before: Args, patch: Args): Args {
 }
 
 const setMeta = reviewPort("mutation", {
+  replacement: v.optional(v.object({ key: v.string(), posterKey: v.string(), previous: v.union(v.string(), v.null()) })),
   app: v.string(), sourceId: v.optional(v.string()), reviewId: v.optional(v.string()), version: v.number(), meta: v.any(), ...CALLER,
 }, async (docs, args) => {
   const app = appOf(args.app);
@@ -496,17 +509,34 @@ const setMeta = reviewPort("mutation", {
   if (keyValues(args.meta).some((key) => !reviewKeyAllowed(app, key))) throw fail("invalid", `Every key must sit under ${reviewKeys(app)}.`);
   const before = row.meta && typeof row.meta === "object" && !Array.isArray(row.meta) ? (row.meta as Record<string, unknown>) : {};
   const patch = args.meta as Args;
+  const change = args.replacement;
+  if (change) {
+    // The live URL keeps its number. Only switch to a complete private upload for this source.
+    const folder = "edit/reviews/" + review.sourceId + "/" + patch.timeline;
+    if (app !== "edit" || row.kind !== "video" || review.currentVersion !== row.n ||
+        typeof patch.share !== "string" || !patch.share || typeof patch.timeline !== "string" ||
+        !/^[a-zA-Z0-9_-]+$/.test(patch.timeline) || patch.downloadFolder !== folder ||
+        change.key !== folder + "/video.mp4" || change.posterKey !== folder + "/poster.jpg" ||
+        !reviewKeyAllowed(app, change.key) || !reviewKeyAllowed(app, change.posterKey))
+      throw fail("invalid", "A replacement needs both files in this edit's review folder.");
+    // A lost response can be retried after the full download finished. Never clear its progress.
+    if (row.key === change.key && before.share === patch.share) return { reviewId: review._id, version: row.n };
+    if (row.key === change.key || (before.timeline ?? null) !== change.previous)
+      throw fail("invalid", "This review changed on another computer. Refresh it before sharing again.");
+    if (review.approved || (await notesOf(docs, review._id)).some(note =>
+      note.version === row.n && !note.deletedAt && !note.parentId && !note.fromApp))
+      return { needsVersion: true };
+  }
   const meta = { ...before, ...(app === "edit" ? editDownloadPatch(before, patch) : patch) };
   if (jsonBytes(meta) > REVIEW_LIMITS.metaBytes) throw fail("invalid", "meta would be larger than 512 KB.");
-  await docs.patch("reviewVersions", row._id, { meta });
-  // A key the merge replaced names a file nothing else may need.
-  const kept = new Set(Object.values(metaKeys(meta)));
-  const dropped = Object.values(metaKeys(before)).filter((key) => !kept.has(key) && reviewKeyAllowed(app, key));
-  if (dropped.length) {
-    const named = new Set<string>();
+  const fields = change ? { key: change.key, posterKey: change.posterKey, meta } : { meta };
+  await docs.patch("reviewVersions", row._id, fields);
+  const kept = new Set(versionFiles(app, { ...row, ...fields }));
+  const dropped = new Set(versionFiles(app, row).filter(key => !kept.has(key)));
+  if (dropped.size) {
     for (const other of await versionsOf(docs, review._id))
-      if (other._id !== row._id && !other.deletedAt) for (const key of [other.key as string, other.posterKey as string | undefined, ...Object.values(metaKeys(other.meta))]) if (key) named.add(key);
-    for (const key of dropped) if (!named.has(key) && key !== row.key && key !== row.posterKey) await queueCleanup(docs, REVIEW_FILE_CLEANUP, key);
+      if (other._id !== row._id && !other.deletedAt) for (const key of versionFiles(app, other)) dropped.delete(key);
+    for (const key of dropped) await queueCleanup(docs, REVIEW_FILE_CLEANUP, key);
   }
   await docs.patch("reviews", review._id, { updatedAt: docs.ctx.now() });
   return { reviewId: review._id, version: row.n, files: Object.keys(metaKeys(meta)) };
@@ -529,8 +559,8 @@ const compress = reviewPort("mutation", {
   const kept = new Set<string>([args.key, ...Object.values(metaKeys(args.meta))]);
   const removed: number[] = [];
   for (const row of versions) {
-    for (const key of [row.key as string, row.posterKey as string | undefined, ...Object.values(metaKeys(row.meta))])
-      if (key && !kept.has(key) && reviewKeyAllowed(app, key)) {
+    for (const key of versionFiles(app, row))
+      if (!kept.has(key)) {
         kept.add(key);
         await queueCleanup(docs, REVIEW_FILE_CLEANUP, key);
       }
@@ -563,7 +593,7 @@ const remove = reviewPort("mutation", { app: v.string(), sourceId: v.string(), .
   const keys = new Set<string>();
   const versions = await versionsOf(docs, review._id);
   for (const row of versions) {
-    for (const key of [row.key as string, row.posterKey as string | undefined, ...Object.values(metaKeys(row.meta))]) if (key && reviewKeyAllowed(app, key)) keys.add(key);
+    for (const key of versionFiles(app, row)) keys.add(key);
     await docs.delete("reviewVersions", row._id);
   }
   const notes = await notesOf(docs, review._id);

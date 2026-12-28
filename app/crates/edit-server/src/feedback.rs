@@ -1234,6 +1234,8 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
             json!({
                 "n": one["n"],
                 "timeline": meta.string("timeline").unwrap_or_default(),
+                "made":meta.value_or_null("made"),
+                "exportRev":meta.value_or_null("exportRev"),
                 "path": "",
                 "fps": meta.number("fps").unwrap_or(fallback),
                 "durationMs": meta.number_or_zero("durationMs"),
@@ -2463,11 +2465,17 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
         .await
         .map_err(|error| format!("the share crashed ({error}); this is a bug in Edit"))??;
     // The file it was made from, to check moments of: another export of the whole edit was made for that (#230).
-    let file = reviews::newest_version(&reviews::read(app), &project)
-        .and_then(|one| one.owned_string("path"))
-        .map_or_else(String::new, |path| {
-            format!("\nThe file it was made from: {path} (check_sound with of \"review\" hears it, look_at_media with this path shows it).")
-        });
+    let file = reviews::newest_version(&reviews::read(app), &project).map_or_else(String::new, |one| {
+        let mut detail=String::new();
+        if let Some(hash)=one.string("made") {
+            let revision=one.unsigned("exportRev").map_or_else(String::new,|rev|format!("revision {rev}, "));
+            detail.push_str(&format!("\nExported from {revision}timeline {hash}."));
+        }
+        if let Some(path)=one.string("path").filter(|path|!path.is_empty()){
+            detail.push_str(&format!("\nThe file it was made from: {path} (check_sound with of \"review\" hears it, look_at_media with this path shows it)."));
+        }
+        detail
+    });
     Ok(text(format!(
         "{} on the review link: {}{}{file}",
         if shared.replaced {

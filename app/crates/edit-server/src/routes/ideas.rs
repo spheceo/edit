@@ -42,8 +42,8 @@ use crate::ideas::policy::{
 };
 use crate::ideas::run::{self, Options};
 use crate::ideas::types::{
-    footage_in, footage_kind, fresh, short_id, Card, Changes, Duplicate, Footage, Fresh, Idea,
-    Image, Source, Title, WORKSPACES,
+    footage_in, footage_kind, fresh, short_id, Card, Changes, Footage, Fresh, Idea, Image, Source,
+    Title, WORKSPACES,
 };
 use crate::ideas::{
     board, by, cloud, frames, may_ideas, may_workspace, sources, workspaces_of, youtube,
@@ -734,31 +734,26 @@ fn name_footage(
             let done = app
                 .ideas
                 .docs
-                .change(
-                    &id,
-                    &who,
-                    Arc::new(move |fresh: &mut Idea| {
-                        let mut changed = false;
-                        for one in &mut fresh.footage {
-                            let Some((title, problem)) = checked.get(&one.url) else {
-                                continue;
-                            };
-                            if !unchecked(one) {
-                                continue;
-                            }
-                            if !title.is_empty() {
-                                one.title = Some(title.chars().take(300).collect());
-                            } else if let Some(problem) = problem {
-                                one.problem = Some(problem.chars().take(300).collect());
-                            } else {
-                                continue;
-                            }
-                            changed = true;
+                .edit(&id, &who, move |fresh| {
+                    let mut changed = false;
+                    for one in &mut fresh.footage {
+                        let Some((title, problem)) = checked.get(&one.url) else {
+                            continue;
+                        };
+                        if !unchecked(one) {
+                            continue;
                         }
-                        Ok(changed)
-                    }),
-                    None,
-                )
+                        if !title.is_empty() {
+                            one.title = Some(title.chars().take(300).collect());
+                        } else if let Some(problem) = problem {
+                            one.problem = Some(problem.chars().take(300).collect());
+                        } else {
+                            continue;
+                        }
+                        changed = true;
+                    }
+                    Ok(changed)
+                })
                 .await;
             if let Err(error) = done {
                 diag::warn!("ideas", "{id}: naming its footage: {}", error.message());
@@ -1035,12 +1030,12 @@ async fn change_checked(
 async fn patch(Target(app, id): Target, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let body = read_json(request).await?;
-    let patch = Arc::new(read_patch(&body)?);
+    let patch = read_patch(&body)?;
     let who = by(&app);
     let footage = patch.footage.is_some();
-    let (given, name) = (Arc::clone(&patch), who.clone());
+    let name = who.clone();
     let (idea, rev) = change_checked(&app, &id, &who, move |idea| {
-        apply_patch(idea, &given, &name)?;
+        apply_patch(idea, &patch, &name)?;
         Ok(true)
     })
     .await?;
@@ -1077,19 +1072,11 @@ async fn repackage(Target(app, id): Target, request: Request) -> Reply {
     let who = by(&app);
     if let Some(steer) = body.string("steer") {
         let steer: String = steer.trim().chars().take(600).collect();
-        app.ideas
-            .docs
-            .change(
-                &id,
-                &who,
-                Arc::new(move |idea: &mut Idea| {
-                    idea.steer = steer.clone();
-                    Ok(true)
-                }),
-                None,
-            )
-            .await
-            .map_err(failed)?;
+        change_checked(&app, &id, &who, move |idea| {
+            idea.steer = steer.clone();
+            Ok(true)
+        })
+        .await?;
     }
     let changes = body.is_true("changes");
     if changes {
@@ -1104,22 +1091,14 @@ async fn repackage(Target(app, id): Target, request: Request) -> Reply {
             .await
             .map_err(failed)?;
         let comments = board::comments_of(&read);
-        app.ideas
-            .docs
-            .change(
-                &id,
-                &who,
-                Arc::new(move |idea: &mut Idea| {
-                    idea.changes = Some(Changes {
-                        comments: comments.clone(),
-                        at: now(),
-                    });
-                    Ok(true)
-                }),
-                None,
-            )
-            .await
-            .map_err(failed)?;
+        change_checked(&app, &id, &who, move |idea| {
+            idea.changes = Some(Changes {
+                comments: comments.clone(),
+                at: now(),
+            });
+            Ok(true)
+        })
+        .await?;
     }
     if let Ok(Some((idea, _))) = app.ideas.docs.get(&id).await {
         if let Some(waits) = run::needs_teaching(&app, idea.channel.as_deref(), &idea.steer).await {
@@ -1184,9 +1163,7 @@ async fn stop(Target(app, id): Target) -> Reply {
 
 async fn comments(Target(app, id): Target) -> Reply {
     guard_id(&app, &id).await?;
-    let Some((idea, _)) = app.ideas.docs.get(&id).await.map_err(failed)? else {
-        return Err(not_found("This idea was deleted."));
-    };
+    let idea = current(&app, &id).await?;
     let Some(card) = &idea.card else {
         return Ok(Json(json!({ "changes": null })).into_response());
     };
@@ -1196,27 +1173,38 @@ async fn comments(Target(app, id): Target) -> Reply {
     let waiting = read.is_true("changes");
     let comments = board::comments_of(&read);
     let list = read.text("list").to_owned();
-    let (idea, _) = app
-        .ideas
-        .docs
-        .change(
-            &id,
-            &by(&app),
-            Arc::new(move |idea: &mut Idea| {
-                idea.changes = waiting.then(|| Changes {
-                    comments: comments.clone(),
-                    at: now(),
-                });
-                if let Some(card) = &mut idea.card {
-                    card.list = list.clone();
-                }
-                Ok(true)
-            }),
-            None,
-        )
-        .await
-        .map_err(failed)?;
+    let (idea, _) = change_checked(&app, &id, &by(&app), move |idea| {
+        idea.changes = waiting.then(|| Changes {
+            comments: comments.clone(),
+            at: now(),
+        });
+        if let Some(card) = &mut idea.card {
+            card.list = list.clone();
+        }
+        Ok(true)
+    })
+    .await?;
     Ok(Json(json!({ "changes": idea.changes })).into_response())
+}
+
+async fn ready_for_board(app: &Arc<App>, id: &str, updating: bool) -> ApiResult<Idea> {
+    let idea = current(app, id).await?;
+    if updating && idea.card.is_none() {
+        return Err(bad("This idea isn't on the board yet: send it first."));
+    }
+    let missing = readiness(&idea);
+    if !missing.is_empty() {
+        return Err(bad(format!("Not ready: {}.", missing.join(", "))));
+    }
+    if !updating && idea.card.is_some() && idea.status == "sent" {
+        return Err(bad(
+            "This idea is already on the board: update its card instead.",
+        ));
+    }
+    if app.ideas.runs.is_running(&idea.id) {
+        return Err(bad("Claude is still working on this idea."));
+    }
+    Ok(idea)
 }
 
 async fn send(Target(app, id): Target, request: Request) -> Reply {
@@ -1226,84 +1214,27 @@ async fn send(Target(app, id): Target, request: Request) -> Reply {
         return Err(bad("Choose the lane it goes to."));
     };
     let who = by(&app);
-    let Some((found, _)) = app.ideas.docs.get(&id).await.map_err(failed)? else {
-        return Err(not_found("This idea was deleted."));
-    };
-    let missing = readiness(&found);
-    if !missing.is_empty() {
-        return Err(bad(format!("Not ready: {}.", missing.join(", "))));
-    }
-    if found.card.is_some() && found.status == "sent" {
-        return Err(bad(
-            "This idea is already on the board: update its card instead.",
-        ));
-    }
-    if app.ideas.runs.is_running(&found.id) {
-        return Err(bad("Claude is still working on this idea."));
-    }
+    let found = ready_for_board(&app, &id, false).await?;
     // The board checked again first: someone may have put the video there since (it fails closed). A second card
     // for a video already there only when the person says so.
     if found.card.is_none() && body.boolean("anyway") != Some(true) {
-        let ids: Vec<String> = found
-            .sources
-            .iter()
-            .filter_map(|one| one.video_id().map(str::to_owned))
-            .collect();
-        let hits = board::duplicates(&app, &ids, &board::where_of(&app, &found))
+        if let Some(said) = board::check_duplicate(&app, &found, &who)
             .await
-            .map_err(failed)?;
-        if let Some(hit) = hits.values().next() {
-            let text = |field: &str| hit.text(field).to_owned();
-            let duplicate = Duplicate {
-                card_id: text("cardId"),
-                name: text("name"),
-                url: text("url"),
-                list: text("list"),
-            };
-            let said = format!(
-                "It's already on the board as “{}” ({}). Nothing was sent.",
-                duplicate.name,
-                if duplicate.list.is_empty() {
-                    "archived"
-                } else {
-                    &duplicate.list
-                }
-            );
-            app.ideas
-                .docs
-                .change(
-                    &found.id,
-                    &who,
-                    Arc::new(move |idea: &mut Idea| {
-                        idea.duplicate = Some(duplicate.clone());
-                        Ok(true)
-                    }),
-                    None,
-                )
-                .await
-                .map_err(failed)?;
-            return Err(ApiError::conflict(said));
+            .map_err(failed)?
+        {
+            return Err(ApiError::conflict(format!("{said} Nothing was sent.")));
         }
     }
     let card = board::send(&app, &found, &lane, &who)
         .await
         .map_err(failed)?;
     let (list, url) = (card.list.clone(), card.url.clone());
-    let (idea, _) = app
-        .ideas
-        .docs
-        .change(
-            &found.id,
-            &who,
-            Arc::new(move |idea: &mut Idea| {
-                idea.card = Some(card.clone());
-                idea.status = "sent".to_owned();
-                Ok(true)
-            }),
-            None,
-        )
-        .await
-        .map_err(failed)?;
+    let (idea, _) = change_checked(&app, &found.id, &who, move |idea| {
+        idea.card = Some(card.clone());
+        idea.status = "sent".to_owned();
+        Ok(true)
+    })
+    .await?;
     diag::info!("ideas", "{}: sent to {list} ({url})", idea.id);
     Ok(Json(json!({ "idea": idea })).into_response())
 }
@@ -1311,39 +1242,18 @@ async fn send(Target(app, id): Target, request: Request) -> Reply {
 async fn update_card(Target(app, id): Target) -> Reply {
     guard_id(&app, &id).await?;
     let who = by(&app);
-    let Some((found, _)) = app.ideas.docs.get(&id).await.map_err(failed)? else {
-        return Err(not_found("This idea was deleted."));
-    };
-    if found.card.is_none() {
-        return Err(bad("This idea isn't on the board yet: send it first."));
-    }
-    let missing = readiness(&found);
-    if !missing.is_empty() {
-        return Err(bad(format!("Not ready: {}.", missing.join(", "))));
-    }
-    if app.ideas.runs.is_running(&found.id) {
-        return Err(bad("Claude is still working on this idea."));
-    }
+    let found = ready_for_board(&app, &id, true).await?;
     let done = board::update(&app, &found).await.map_err(failed)?;
     let url = done.text("url").to_owned();
-    let (idea, _) = app
-        .ideas
-        .docs
-        .change(
-            &found.id,
-            &who,
-            Arc::new(move |idea: &mut Idea| {
-                if let Some(card) = &mut idea.card {
-                    card.url = url.clone();
-                    card.updated_at = Some(now());
-                }
-                idea.changes = None;
-                Ok(true)
-            }),
-            None,
-        )
-        .await
-        .map_err(failed)?;
+    let (idea, _) = change_checked(&app, &found.id, &who, move |idea| {
+        if let Some(card) = &mut idea.card {
+            card.url = url.clone();
+            card.updated_at = Some(now());
+        }
+        idea.changes = None;
+        Ok(true)
+    })
+    .await?;
     Ok(Json(json!({ "idea": idea, "labelled": done.value_or_null("labelled") })).into_response())
 }
 
@@ -1492,8 +1402,7 @@ async fn picture(app: &App, key: Option<&str>, url: Option<&str>) -> Reply {
         .into_response())
 }
 
-async fn image_of(app: &Arc<App>, id: &str) -> ApiResult<Idea> {
-    guard(app)?;
+async fn current(app: &Arc<App>, id: &str) -> ApiResult<Idea> {
     match app.ideas.docs.get(id).await.map_err(failed)? {
         Some((idea, _)) => Ok(idea),
         None => Err(not_found("This idea was deleted.")),
@@ -1501,7 +1410,8 @@ async fn image_of(app: &Arc<App>, id: &str) -> ApiResult<Idea> {
 }
 
 async fn chat_image(Target(app, (id, image)): Target<(String, String)>) -> Reply {
-    let idea = image_of(&app, &id).await?;
+    guard(&app)?;
+    let idea = current(&app, &id).await?;
     let Some(found) = idea
         .chat
         .iter()
@@ -1523,7 +1433,8 @@ async fn file(Target(app, (id, file)): Target<(String, String)>) -> Reply {
 }
 
 async fn image(Target(app, (id, image)): Target<(String, String)>) -> Reply {
-    let idea = image_of(&app, &id).await?;
+    guard(&app)?;
+    let idea = current(&app, &id).await?;
     let Some(found) = idea.images.iter().find(|one| one.id == image) else {
         return Err(not_found("That picture isn't with this idea."));
     };

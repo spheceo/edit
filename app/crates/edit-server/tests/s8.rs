@@ -56,6 +56,8 @@ struct World {
     complete: Option<bool>,
     /// Simulate a teammate removing the first title just ahead of a tool's removal.
     race_removal: Option<String>,
+    board_matches: Value,
+    board_writes: Vec<(String, Value)>,
     /// The team's documents, by (table, id).
     docs: BTreeMap<(String, String), Row>,
     /// The team's overlays and pictures (`thumbnails:listAssets`), by id: their bodies.
@@ -287,6 +289,22 @@ async fn youtube(State(world): State<Shared>, RawQuery(query): RawQuery) -> Resp
     .into_response()
 }
 
+async fn board(
+    State(world): State<Shared>,
+    Path(action): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    if action == "duplicates" {
+        return Json(json!({"found":world.board_matches})).into_response();
+    }
+    if !matches!(action.as_str(), "send" | "update") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    world.board_writes.push((action, body));
+    Json(json!({"cardId":"kept","url":"https://trello.com/c/kept","lane":"make","list":"Make","labelled":true})).into_response()
+}
+
 async fn approved(State(world): State<Shared>) -> Response {
     world.lock().unwrap().asked.push("approved".to_owned());
     Json(json!({ "titles": [
@@ -411,6 +429,7 @@ async fn mock() -> (String, Shared) {
         .route("/v1/ideas/youtube", get(youtube))
         .route("/v1/channels/videos", get(channel_videos))
         .route("/v1/ideas/trello/approved", get(approved))
+        .route("/v1/ideas/trello/{action}", post(board))
         .route("/v1/cloud/r2/{*route}", post(r2))
         .route("/r2/{*key}", put(object_put).get(object_get))
         .route("/v1/openart/mcp", post(openart_first))
@@ -1018,6 +1037,102 @@ async fn an_idea_is_made_from_a_link_titled_by_claude_through_its_tools_changed_
             .any(|one| one.starts_with("youtube id=abcdefghijk")),
         "{asked:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repackaging_and_sending_name_the_same_duplicate_before_an_explicit_override() {
+    use edit_server::ideas::types::{fresh, Fresh};
+    let home = Home::new();
+    let (relay, world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let ids = ["zyxwvutsrqp", "abcdefghijk"];
+    let sources = ids
+        .iter()
+        .map(|id| {
+            serde_json::from_value(json!({
+                "kind":"youtube","url":format!("https://youtu.be/{id}"),"videoId":id
+            }))
+            .unwrap()
+        })
+        .collect();
+    let idea = fresh(
+        "pair".into(),
+        "Edit",
+        Fresh {
+            workspace: "interrogation".into(),
+            channel: None,
+            sources,
+            steer: String::new(),
+            wants_summary: false,
+            images: vec![],
+            footage: vec![],
+        },
+    );
+    edit.app
+        .ideas
+        .docs
+        .create(idea, "Edit", Some(5000))
+        .await
+        .unwrap();
+    world.lock().unwrap().board_matches = json!({
+        "abcdefghijk":{"cardId":"other","name":"Second link","list":"Other"},
+        "zyxwvutsrqp":{"cardId":"first","name":"First link","list":""}
+    });
+    let path = "/api/ideas/pair";
+    edit.post(&format!("{path}/repackage"), json!({})).await;
+    let found = edit.until(path, |p| ended(&p["idea"]["run"])).await;
+    assert_eq!(found["idea"]["duplicate"]["cardId"], "first", "{found}");
+    assert!(
+        found["idea"]["chat"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("First link") && s.contains("archived"))),
+        "{found}"
+    );
+    edit.put(path,json!({"titles":[{"text":"Second Choice"},{"text":"First Choice"}],"main":"First Choice","thumbnailGuide":"Show the open door."})).await;
+    let send = format!("{path}/send");
+    let (status, refused) = edit
+        .send(reqwest::Method::POST, &send, Some(json!({"lane":"make"})))
+        .await;
+    assert_eq!(status, 409, "{refused}");
+    assert!(
+        refused.to_string().contains("First link") && refused.to_string().contains("archived"),
+        "{refused}"
+    );
+    assert!(world.lock().unwrap().board_writes.is_empty());
+    let sent = edit.post(&send, json!({"lane":"make","anyway":true})).await;
+    assert_eq!(sent["idea"]["card"]["cardId"], "kept", "{sent}");
+    let (status, again) = edit
+        .send(
+            reqwest::Method::POST,
+            &send,
+            Some(json!({"lane":"make","anyway":true})),
+        )
+        .await;
+    assert_eq!(status, 400, "{again}");
+    let updated = edit.post(&format!("{path}/update-card"), json!({})).await;
+    assert_eq!(updated["labelled"], true, "{updated}");
+    let world = world.lock().unwrap();
+    let writes = &world.board_writes;
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    let ((first, send), (second, update)) = (&writes[0], &writes[1]);
+    assert_eq!(first, "send");
+    assert_eq!(second, "update");
+    assert_eq!(send["lane"], "make");
+    assert!(send.get("cardId").is_none());
+    assert_eq!(update["cardId"], "kept");
+    assert!(update.get("lane").is_none());
+    assert_eq!(send["name"], "First Choice");
+    assert!(send["desc"]
+        .as_str()
+        .unwrap()
+        .starts_with("Titles:\n- First Choice\n- Second Choice\n"));
+    for field in ["name", "desc", "images", "workspace"] {
+        assert_eq!(send[field], update[field]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

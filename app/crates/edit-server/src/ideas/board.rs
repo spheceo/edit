@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use super::policy::clean_title;
-use super::types::{footage_line, Card, Comment, Idea};
+use super::types::{footage_line, Card, Comment, Duplicate, Idea};
 use crate::patterns::replaced;
 use crate::re;
 use crate::team_docs::{now, Failure};
@@ -165,6 +165,51 @@ pub async fn duplicates(
     Ok(found.object("found").cloned().unwrap_or_default())
 }
 
+/// Check again at each decision: the board may have changed since we made
+/// the idea. When several links match, show the first source in the idea.
+pub(crate) async fn check_duplicate(
+    app: &App,
+    idea: &Idea,
+    by: &str,
+) -> Result<Option<String>, Failure> {
+    let ids: Vec<_> = idea
+        .sources
+        .iter()
+        .filter_map(|s| s.video_id().map(str::to_owned))
+        .collect();
+    let hits = duplicates(app, &ids, &where_of(app, idea)).await?;
+    let Some(hit) = ids
+        .iter()
+        .find_map(|id| hits.get(id))
+        .or_else(|| hits.values().next())
+    else {
+        return Ok(None);
+    };
+    let duplicate = Duplicate {
+        card_id: hit.text("cardId").to_owned(),
+        name: hit.text("name").to_owned(),
+        url: hit.text("url").to_owned(),
+        list: hit.text("list").to_owned(),
+    };
+    let list = if duplicate.list.is_empty() {
+        "archived"
+    } else {
+        &duplicate.list
+    };
+    let said = format!(
+        "It's already on the board as “{}” ({list}).",
+        duplicate.name
+    );
+    app.ideas
+        .docs
+        .edit(&idea.id, by, move |fresh| {
+            fresh.duplicate = Some(duplicate.clone());
+            Ok(true)
+        })
+        .await?;
+    Ok(Some(said))
+}
+
 /// An approved title: `{id, title, list, url, cover}`.
 pub struct Approved {
     pub title: String,
@@ -278,23 +323,24 @@ pub fn comments_of(card: &Value) -> Vec<Comment> {
         .collect()
 }
 
+fn main_title(idea: &Idea) -> Option<&str> {
+    idea.main
+        .as_deref()
+        .filter(|name| idea.titles.iter().any(|t| t.text == *name))
+        .or_else(|| idea.titles.first().map(|t| t.text.as_str()))
+}
+
 /// The titles in the order the card lists them: the main one (its name) first.
 pub fn ordered_titles(idea: &Idea) -> Vec<String> {
-    let texts: Vec<&String> = idea.titles.iter().map(|one| &one.text).collect();
-    let main = idea
-        .main
-        .as_ref()
-        .filter(|main| texts.contains(main))
-        .or_else(|| texts.first().copied());
-    let Some(main) = main else {
+    let Some(main) = main_title(idea) else {
         return Vec::new();
     };
-    std::iter::once(main.clone())
+    std::iter::once(main.to_owned())
         .chain(
-            texts
+            idea.titles
                 .iter()
-                .filter(|one| **one != main)
-                .map(|one| (*one).clone()),
+                .filter(|t| t.text != main)
+                .map(|t| t.text.clone()),
         )
         .collect()
 }
@@ -335,16 +381,27 @@ pub fn card_images(idea: &Idea) -> Vec<Value> {
         .collect()
 }
 
-/// Sends an idea to a lane: the card made (or the one a send began, finished).
-pub async fn send(app: &App, idea: &Idea, lane: &str, by: &str) -> Result<Card, Failure> {
-    let Some(name) = ordered_titles(idea).into_iter().next() else {
+/// Both writes send the same name, description and pictures. Only sending
+/// chooses a lane. Retrying an interrupted send can carry an existing card id.
+async fn write_card(app: &App, idea: &Idea, lane: Option<&str>) -> Result<(Value, Where), Failure> {
+    if lane.is_none() && idea.card.is_none() {
+        return Err(Failure::Said(
+            "This idea isn't on the board yet.".to_owned(),
+        ));
+    }
+    let Some(name) = main_title(idea) else {
         return Err(Failure::Said(
             "Write a title first: the main one names the card.".to_owned(),
         ));
     };
     let at = where_of(app, idea);
     let mut body = named(&at);
-    body.insert("lane".to_owned(), json!(lane));
+    let route = if let Some(lane) = lane {
+        body.insert("lane".to_owned(), json!(lane));
+        "/v1/ideas/trello/send"
+    } else {
+        "/v1/ideas/trello/update"
+    };
     if let Some(card) = &idea.card {
         body.insert("cardId".to_owned(), json!(card.card_id));
     }
@@ -355,13 +412,19 @@ pub async fn send(app: &App, idea: &Idea, lane: &str, by: &str) -> Result<Card, 
         .relay
         .json(
             Method::POST,
-            "/v1/ideas/trello/send",
+            route,
             Some(&Value::Object(body)),
             "the board",
             Duration::from_secs(180),
         )
         .await?;
     app.ideas.board.forget();
+    Ok((sent, at))
+}
+
+/// Sends an idea to a lane: the card made (or the one a send began, finished).
+pub async fn send(app: &App, idea: &Idea, lane: &str, by: &str) -> Result<Card, Failure> {
+    let (sent, at) = write_card(app, idea, Some(lane)).await?;
     // The board it went to stays the card's, whatever the channel's is later.
     Ok(Card {
         card_id: sent.text("cardId").to_owned(),
@@ -380,33 +443,7 @@ pub async fn send(app: &App, idea: &Idea, lane: &str, by: &str) -> Result<Card, 
 
 /// Writes an idea back onto its card (its changes made: the card gets Changes Made): `{url, labelled}`.
 pub async fn update(app: &App, idea: &Idea) -> Result<Value, Failure> {
-    let Some(card) = &idea.card else {
-        return Err(Failure::Said(
-            "This idea isn't on the board yet.".to_owned(),
-        ));
-    };
-    let Some(name) = ordered_titles(idea).into_iter().next() else {
-        return Err(Failure::Said(
-            "Write a title first: the main one names the card.".to_owned(),
-        ));
-    };
-    let mut body = named(&where_of(app, idea));
-    body.insert("cardId".to_owned(), json!(card.card_id));
-    body.insert("name".to_owned(), json!(name));
-    body.insert("desc".to_owned(), json!(card_text(idea)));
-    body.insert("images".to_owned(), json!(card_images(idea)));
-    let done = app
-        .relay
-        .json(
-            Method::POST,
-            "/v1/ideas/trello/update",
-            Some(&Value::Object(body)),
-            "the board",
-            Duration::from_secs(180),
-        )
-        .await?;
-    app.ideas.board.forget();
-    Ok(done)
+    write_card(app, idea, None).await.map(|(done, _)| done)
 }
 
 /// What a card's description says, read as the board writes it (and as people write it by hand).

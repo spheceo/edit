@@ -24,8 +24,7 @@ use super::policy::{
 };
 use super::sources::clock;
 use super::types::{
-    hex_token, short_id, summarize, Base, Duplicate, Frame, Idea, Image, Run, Source, Title, Turn,
-    NICHES,
+    hex_token, short_id, summarize, Base, Frame, Idea, Image, Run, Source, Title, Turn, NICHES,
 };
 use super::{board, cloud, frames, sources};
 use crate::lanes::{self, Teaching};
@@ -1480,36 +1479,8 @@ impl crate::team_chat::Workspace for Idea {
         // The board first: a video already there is a decision for the person, not a run.
         if what == "repackage" && !options.improve && !options.changes && idea.card.is_none() {
             cx.step("Checking the board").await?;
-            let ids: Vec<String> = idea
-                .sources
-                .iter()
-                .filter_map(|one| one.video_id().map(str::to_owned))
-                .collect();
-            let found = board::duplicates(app, &ids, &board::where_of(app, &idea)).await?;
-            if let Some(hit) = ids.iter().find_map(|one| found.get(one)) {
-                let duplicate = Duplicate {
-                    card_id: hit.text("cardId").to_owned(),
-                    name: hit.text("name").to_owned(),
-                    url: hit.text("url").to_owned(),
-                    list: hit.text("list").to_owned(),
-                };
-                let said = format!(
-                    "It's already on the board as “{}” ({}). Improve it, or leave it.",
-                    duplicate.name,
-                    if duplicate.list.is_empty() {
-                        "archived"
-                    } else {
-                        &duplicate.list
-                    }
-                );
-                app.ideas
-                    .docs
-                    .edit(id, cx.by, move |fresh| {
-                        fresh.duplicate = Some(duplicate.clone());
-                        Ok(true)
-                    })
-                    .await?;
-                return Ok(Ending::done(said));
+            if let Some(said) = board::check_duplicate(app, &idea, cx.by).await? {
+                return Ok(Ending::done(format!("{said} Improve it, or leave it.")));
             }
         }
         let prepared = match prepare(cx, &idea).await? {

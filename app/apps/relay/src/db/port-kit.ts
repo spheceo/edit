@@ -1,7 +1,7 @@
 import type { D1 } from "./d1";
 import { decode, encode } from "./ids";
 import { docOf } from "./rows";
-import { ArgsError, type Caller } from "./validate";
+import { ArgsError, checkArgs, type Caller, type Parsed, type Shape } from "./validate";
 
 export { ArgsError };
 
@@ -95,6 +95,18 @@ export type Effect = { name: string; args: Record<string, unknown> };
  * API never runs (`answerOf` refuses it as Convex does); the relay's own jobs and the scenarios call it.
  */
 export type Port = { kind: "query" | "mutation" | "action"; internal?: boolean; run(ctx: PortCtx, args: Record<string, unknown>): Promise<unknown> };
+
+export type Handler<S extends Shape> = (ctx: PortCtx, args: Parsed<S>) => Promise<unknown>;
+
+/** Check the whole request before any handler can read, write or check permissions. */
+export function checkedPort<S extends Shape>(kind: Port["kind"], shape: S, run: Handler<S>, message?: (args: Record<string, unknown>) => string): Port {
+  return {
+    kind,
+    async run(ctx, args) {
+      return run(ctx, checkArgs(args, shape, message));
+    },
+  };
+}
 
 /** The person the relay verified, as Convex's `callerArg` (access.ts). */
 export type PortCaller = NonNullable<Caller>;

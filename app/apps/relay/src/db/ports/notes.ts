@@ -1,9 +1,9 @@
 import { needProject } from "../access";
 import { decode } from "../ids";
-import { callerOf, fail, newRowId, type Port, type PortCtx } from "../port-kit";
+import { fail, newRowId, type Port, type PortCtx } from "../port-kit";
 import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
 import { callerArg, v } from "../validate";
-import { docOf, docsOf, guard, insertDoc, retried, setOf, validate, type Doc } from "./rows";
+import { docOf, docsOf, guard, insertDoc, retried, setOf, rowPort, type Doc } from "./rows";
 
 /**
  * An edit's notes on D1 (convex/edit.ts, "Notes"): `edit:listNotes`,
@@ -109,69 +109,60 @@ const ROW_VERSION = `(SELECT max("seq") FROM "_changes" WHERE "tbl" = 'editNotes
 /** The note still there and as read: the guard of a change to it. */
 const unchanged = (ctx: PortCtx, note: Read) => guard(ctx.db, `EXISTS (SELECT 1 FROM "editNotes" WHERE "_id" = ? AND ${ROW_VERSION} IS ?)`, note._id, note.version);
 
-const listNotes: Port = {
-  kind: "query",
-  async run(ctx, args) {
-    validate(args, { projectId: v.string(), caller: callerArg });
-    const projectId = projectIdOf(args.projectId as string);
-    await needProject(ctx.db, callerOf(args), projectId);
-    const rows = await ctx.db.prepare('SELECT * FROM "editNotes" WHERE "projectId" = ? ORDER BY "at" DESC, "_creationTime" DESC, rowid DESC LIMIT ?').bind(projectId, NOTE_LIMIT).all();
-    return docsOf<NoteDoc>("editNotes", rows.results).reverse().map(shownNote);
-  },
-};
+const listNotes = rowPort("query", { projectId: v.string(), caller: callerArg }, async (ctx, args) => {
+  const projectId = projectIdOf(args.projectId);
+  await needProject(ctx.db, args.caller, projectId);
+  const rows = await ctx.db.prepare('SELECT * FROM "editNotes" WHERE "projectId" = ? ORDER BY "at" DESC, "_creationTime" DESC, rowid DESC LIMIT ?').bind(projectId, NOTE_LIMIT).all();
+  return docsOf<NoteDoc>("editNotes", rows.results).reverse().map(shownNote);
+});
 
 const boxArg = v.object({ x: v.number(), y: v.number(), w: v.number(), h: v.number() });
 
-const addNote: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    validate(args, {
-      projectId: v.string(),
-      text: v.string(),
-      frame: v.number(),
-      endFrame: v.optional(v.number()),
-      fps: v.number(),
-      clipId: v.optional(v.string()),
-      source: v.optional(v.string()),
-      sourceMs: v.optional(v.number()),
-      box: v.optional(boxArg),
-      actor: v.optional(creatorFields),
-      caller: callerArg,
-    });
-    const a = args as { projectId: string; text: string; frame: number; endFrame?: number; fps: number; clipId?: string; source?: string; sourceMs?: number; box?: Box; actor?: Creator };
-    const projectId = projectIdOf(a.projectId);
-    await needProject(ctx.db, callerOf(args), projectId);
-    const frame = frameOf(a.frame, "frame");
-    const endFrame = a.endFrame === undefined ? undefined : frameOf(a.endFrame, "endFrame");
-    if (endFrame !== undefined && endFrame <= frame) throw fail("invalid", "endFrame must be after frame.");
-    if (!Number.isFinite(a.fps) || a.fps <= 0 || a.fps > 1000) throw fail("invalid", "fps must be a frame rate.");
-    const box = a.box;
-    if (box && !(fraction(box.x) && fraction(box.y) && fraction(box.w) && fraction(box.h) && box.w > 0 && box.h > 0 && box.x + box.w <= 1.0001 && box.y + box.h <= 1.0001)) throw fail("invalid", "box must be fractions of the frame.");
-    const now = ctx.now();
-    // In Convex's order: the text is checked before the clip.
-    const text = bounded(a.text, "text", 4000);
-    const clipId = a.clipId?.trim() ? bounded(a.clipId, "clipId", 200) : undefined;
-    const note: NoteDoc = {
-      _id: await newRowId(ctx, "editNotes"),
-      _creationTime: now,
-      projectId,
-      text,
-      frame,
-      ...(endFrame !== undefined ? { endFrame } : {}),
-      fps: a.fps,
-      ...(clipId !== undefined ? { clipId } : {}),
-      ...(a.source?.trim() ? { source: a.source.trim().slice(0, 300) } : {}),
-      ...(a.sourceMs !== undefined && Number.isFinite(a.sourceMs) && a.sourceMs >= 0 ? { sourceMs: Math.round(a.sourceMs) } : {}),
-      ...(box ? { box } : {}),
-      status: "queued",
-      at: now,
-      updatedAt: now,
-      by: keptCreator(a.actor ?? { sub: "", name: "Edit" }),
-    };
-    await insertDoc(ctx.db, "editNotes", note).run();
-    return shownNote(note);
-  },
-};
+const addNote = rowPort("mutation", {
+  projectId: v.string(),
+  text: v.string(),
+  frame: v.number(),
+  endFrame: v.optional(v.number()),
+  fps: v.number(),
+  clipId: v.optional(v.string()),
+  source: v.optional(v.string()),
+  sourceMs: v.optional(v.number()),
+  box: v.optional(boxArg),
+  actor: v.optional(creatorFields),
+  caller: callerArg,
+}, async (ctx, args) => {
+  const projectId = projectIdOf(args.projectId);
+  await needProject(ctx.db, args.caller, projectId);
+  const frame = frameOf(args.frame, "frame");
+  const endFrame = args.endFrame === undefined ? undefined : frameOf(args.endFrame, "endFrame");
+  if (endFrame !== undefined && endFrame <= frame) throw fail("invalid", "endFrame must be after frame.");
+  if (!Number.isFinite(args.fps) || args.fps <= 0 || args.fps > 1000) throw fail("invalid", "fps must be a frame rate.");
+  const { box } = args;
+  if (box && !(fraction(box.x) && fraction(box.y) && fraction(box.w) && fraction(box.h) && box.w > 0 && box.h > 0 && box.x + box.w <= 1.0001 && box.y + box.h <= 1.0001)) throw fail("invalid", "box must be fractions of the frame.");
+  const now = ctx.now();
+  // In Convex's order: the text is checked before the clip.
+  const text = bounded(args.text, "text", 4000);
+  const clipId = args.clipId?.trim() ? bounded(args.clipId, "clipId", 200) : undefined;
+  const note: NoteDoc = {
+    _id: await newRowId(ctx, "editNotes"),
+    _creationTime: now,
+    projectId,
+    text,
+    frame,
+    ...(endFrame !== undefined ? { endFrame } : {}),
+    fps: args.fps,
+    ...(clipId !== undefined ? { clipId } : {}),
+    ...(args.source?.trim() ? { source: args.source.trim().slice(0, 300) } : {}),
+    ...(args.sourceMs !== undefined && Number.isFinite(args.sourceMs) && args.sourceMs >= 0 ? { sourceMs: Math.round(args.sourceMs) } : {}),
+    ...(box ? { box } : {}),
+    status: "queued",
+    at: now,
+    updatedAt: now,
+    by: keptCreator(args.actor ?? { sub: "", name: "Edit" }),
+  };
+  await insertDoc(ctx.db, "editNotes", note).run();
+  return shownNote(note);
+});
 
 /** A change to one note, planned on it as read: written with `fields` only while it's still as read, then read back. */
 async function changeNote(ctx: PortCtx, note: Read, fields: Record<string, unknown>) {
@@ -180,88 +171,71 @@ async function changeNote(ctx: PortCtx, note: Read, fields: Record<string, unkno
   return shownNote(docOf<NoteDoc>("editNotes", read!.results[0] as Record<string, unknown>));
 }
 
-const editNote: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    validate(args, { projectId: v.string(), id: v.string(), text: v.string(), caller: callerArg });
-    const projectId = projectIdOf(args.projectId as string);
-    await needProject(ctx.db, callerOf(args), projectId);
-    return retried(async () => {
-      const note = await noteOn(ctx, projectId, args.id as string);
-      if (note.status !== "queued") throw fail("invalid", "Only a queued note can be changed: the agent has it.");
-      return changeNote(ctx, note, { text: bounded(args.text as string, "text", 4000), updatedAt: ctx.now() });
-    });
-  },
-};
+const editNote = rowPort("mutation", { projectId: v.string(), id: v.string(), text: v.string(), caller: callerArg }, async (ctx, args) => {
+  const projectId = projectIdOf(args.projectId);
+  await needProject(ctx.db, args.caller, projectId);
+  return retried(async () => {
+    const note = await noteOn(ctx, projectId, args.id);
+    if (note.status !== "queued") throw fail("invalid", "Only a queued note can be changed: the agent has it.");
+    return changeNote(ctx, note, { text: bounded(args.text, "text", 4000), updatedAt: ctx.now() });
+  });
+});
 
-const removeNote: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    validate(args, { projectId: v.string(), id: v.string(), caller: callerArg });
-    const projectId = projectIdOf(args.projectId as string);
-    await needProject(ctx.db, callerOf(args), projectId);
-    return retried(async () => {
-      const note = await noteOn(ctx, projectId, args.id as string);
-      await ctx.db.batch([unchanged(ctx, note), ctx.db.prepare('DELETE FROM "editNotes" WHERE "_id" = ?').bind(note._id)]);
-      return { removed: true };
-    });
-  },
-};
+const removeNote = rowPort("mutation", { projectId: v.string(), id: v.string(), caller: callerArg }, async (ctx, args) => {
+  const projectId = projectIdOf(args.projectId);
+  await needProject(ctx.db, args.caller, projectId);
+  return retried(async () => {
+    const note = await noteOn(ctx, projectId, args.id);
+    await ctx.db.batch([unchanged(ctx, note), ctx.db.prepare('DELETE FROM "editNotes" WHERE "_id" = ?').bind(note._id)]);
+    return { removed: true };
+  });
+});
 
-const sendNotes: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    validate(args, { projectId: v.string(), caller: callerArg });
-    const projectId = projectIdOf(args.projectId as string);
-    await needProject(ctx.db, callerOf(args), projectId);
+const sendNotes = rowPort("mutation", { projectId: v.string(), caller: callerArg }, async (ctx, args) => {
+  const projectId = projectIdOf(args.projectId);
+  await needProject(ctx.db, args.caller, projectId);
+  const now = ctx.now();
+  const sent = await ctx.db
+    .prepare('UPDATE "editNotes" SET "status" = \'sent\', "updatedAt" = ? WHERE "_id" IN (SELECT "_id" FROM "editNotes" WHERE "projectId" = ? ORDER BY "at", "_creationTime", rowid LIMIT ?) AND "status" = \'queued\' RETURNING *')
+    .bind(now, projectId, NOTE_LIMIT * 4)
+    .all();
+  // RETURNING's order isn't the index's: oldest first, as Convex walked them.
+  return docsOf<NoteDoc>("editNotes", sent.results)
+    .sort((a, b) => a.at - b.at || a._creationTime - b._creationTime)
+    .map(shownNote);
+});
+
+const resolveNote = rowPort("mutation", {
+  projectId: v.string(),
+  id: v.string(),
+  status: v.literal("done", "left", "queued"),
+  summary: v.optional(v.string()),
+  clips: v.optional(v.array(v.string())),
+  ranges: v.optional(v.array(v.array(v.number()))),
+  reason: v.optional(v.string()),
+  caller: callerArg,
+}, async (ctx, args) => {
+  const projectId = projectIdOf(args.projectId);
+  await needProject(ctx.db, args.caller, projectId);
+  return retried(async () => {
+    const note = await noteOn(ctx, projectId, args.id);
     const now = ctx.now();
-    const sent = await ctx.db
-      .prepare('UPDATE "editNotes" SET "status" = \'sent\', "updatedAt" = ? WHERE "_id" IN (SELECT "_id" FROM "editNotes" WHERE "projectId" = ? ORDER BY "at", "_creationTime", rowid LIMIT ?) AND "status" = \'queued\' RETURNING *')
-      .bind(now, projectId, NOTE_LIMIT * 4)
-      .all();
-    // RETURNING's order isn't the index's: oldest first, as Convex walked them.
-    return docsOf<NoteDoc>("editNotes", sent.results)
-      .sort((a, b) => a.at - b.at || a._creationTime - b._creationTime)
-      .map(shownNote);
-  },
-};
-
-const resolveNote: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    validate(args, {
-      projectId: v.string(),
-      id: v.string(),
-      status: v.literal("done", "left", "queued"),
-      summary: v.optional(v.string()),
-      clips: v.optional(v.array(v.string())),
-      ranges: v.optional(v.array(v.array(v.number()))),
-      reason: v.optional(v.string()),
-      caller: callerArg,
-    });
-    const a = args as { projectId: string; id: string; status: "done" | "left" | "queued"; summary?: string; clips?: string[]; ranges?: number[][]; reason?: string };
-    const projectId = projectIdOf(a.projectId);
-    await needProject(ctx.db, callerOf(args), projectId);
-    return retried(async () => {
-      const note = await noteOn(ctx, projectId, a.id);
-      const now = ctx.now();
-      if (a.status === "queued") return changeNote(ctx, note, { status: "queued", fix: undefined, reason: undefined, updatedAt: now });
-      if (a.status === "done") {
-        const ranges = (a.ranges ?? []).slice(0, 200).map((range) => {
-          if (range.length !== 2) throw fail("invalid", "each range is [start, end] frames.");
-          return [frameOf(range[0]!, "a range's start"), frameOf(range[1]!, "a range's end")];
-        });
-        return changeNote(ctx, note, {
-          status: "done",
-          fix: { summary: bounded(a.summary ?? "", "summary", 2000), clips: (a.clips ?? []).slice(0, 500).map((clip) => clip.slice(0, 200)), ranges },
-          reason: undefined,
-          updatedAt: now,
-        });
-      }
-      return changeNote(ctx, note, { status: "left", reason: bounded(a.reason ?? "", "reason", 2000), fix: undefined, updatedAt: now });
-    });
-  },
-};
+    if (args.status === "queued") return changeNote(ctx, note, { status: "queued", fix: undefined, reason: undefined, updatedAt: now });
+    if (args.status === "done") {
+      const ranges = (args.ranges ?? []).slice(0, 200).map((range) => {
+        if (range.length !== 2) throw fail("invalid", "each range is [start, end] frames.");
+        return [frameOf(range[0]!, "a range's start"), frameOf(range[1]!, "a range's end")];
+      });
+      return changeNote(ctx, note, {
+        status: "done",
+        fix: { summary: bounded(args.summary ?? "", "summary", 2000), clips: (args.clips ?? []).slice(0, 500).map((clip) => clip.slice(0, 200)), ranges },
+        reason: undefined,
+        updatedAt: now,
+      });
+    }
+    return changeNote(ctx, note, { status: "left", reason: bounded(args.reason ?? "", "reason", 2000), fix: undefined, updatedAt: now });
+  });
+});
 
 export const notePorts: [string, Port][] = [
   ["edit:listNotes", listNotes],

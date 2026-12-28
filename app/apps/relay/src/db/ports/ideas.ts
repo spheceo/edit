@@ -1,7 +1,7 @@
 import { forbidden, mayIdeaOf, needIdeas, NOT_THIS_WORKSPACE, THUMBNAIL_UNAVAILABLE, WORKSPACES } from "../access";
 import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
-import { AGAIN, callerOf, changed, docsOf, fail, newRowId, retried, uniqueBy, type Doc, type Port } from "../port-kit";
-import { callerArg, checkArgs, v } from "../validate";
+import { AGAIN, checkedPort, changed, docsOf, fail, newRowId, retried, uniqueBy, type Doc, type Port } from "../port-kit";
+import { callerArg, v } from "../validate";
 import { insertUnlessOf, patchOf } from "../rows";
 
 /**
@@ -11,7 +11,7 @@ import { insertUnlessOf, patchOf } from "../rows";
  * (`thumbnails:listAssets|putAsset|removeAsset`), each with Convex's
  * arguments, answers and refusals, in Convex's order:
  *
- * - the arguments as Convex's validators check them (validate.ts `checkArgs`),
+ * - the arguments as Convex's validators check them (port-kit.ts `checkedPort`),
  *   then who's asking (`needIdeas`), then the ids, `by`, the workspace and the
  *   sizes, then the row, whose workspace or channel the caller must hold
  *   (access.ts `mayIdeaOf`), then deleted (`missing`), then the rev
@@ -53,6 +53,8 @@ function idOf(value: string, what: string): string {
 
 /** What tells an idea from a thumbnail: its table, its public id, its words, and whether its workspace is its own or defaults. */
 type Kind = { table: "ideas" | "thumbnails"; id: "ideaId" | "thumbId"; noun: "idea" | "thumbnail"; unavailable: string; ownWorkspace: boolean };
+const idFields = { ideaId: { ideaId: v.string() }, thumbId: { thumbId: v.string() } };
+const documentId = (args: { ideaId: string } | { thumbId: string }) => "ideaId" in args ? args.ideaId : args.thumbId;
 const IDEA: Kind = { table: "ideas", id: "ideaId", noun: "idea", unavailable: NOT_THIS_WORKSPACE, ownWorkspace: true };
 const THUMB: Kind = { table: "thumbnails", id: "thumbId", noun: "thumbnail", unavailable: THUMBNAIL_UNAVAILABLE, ownWorkspace: false };
 
@@ -70,153 +72,125 @@ const rowOf = (kind: Kind, doc: Doc) => ({
   createdBy: shownCreator(doc.createdBy as Creator | undefined),
 });
 
-const list = (kind: Kind): Port => ({
-  kind: "query",
-  async run(ctx, args) {
-    checkArgs(args, { caller: callerArg, withCoverage: v.optional(v.boolean()) });
-    const caller = callerOf(args);
-    needIdeas(caller);
-    const docs = await docsOf(ctx, kind.table, `SELECT "_id", "_creationTime", "${kind.id}", "workspace", "rev", "summary", "updatedAt", "updatedBy", "deletedAt", "createdBy" FROM "${kind.table}" ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT ?`, LIST_LIMIT);
-    // A channel's for who's been given that channel, whatever workspaces they hold; the rest by workspace.
-    const rows = docs.filter((doc) => !doc.deletedAt && (!caller || mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy))).map((doc) => rowOf(kind, doc));
-    // A partial listing cannot prove that a cached document was deleted.
-    return args.withCoverage ? { rows, complete: docs.length < LIST_LIMIT } : rows;
-  },
+const list = (kind: Kind) => checkedPort("query", { caller: callerArg, withCoverage: v.optional(v.boolean()) }, async (ctx, args) => {
+  const { caller } = args;
+  needIdeas(caller);
+  const docs = await docsOf(ctx, kind.table, `SELECT "_id", "_creationTime", "${kind.id}", "workspace", "rev", "summary", "updatedAt", "updatedBy", "deletedAt", "createdBy" FROM "${kind.table}" ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT ?`, LIST_LIMIT);
+  // A channel's for who's been given that channel, whatever workspaces they hold; the rest by workspace.
+  const rows = docs.filter((doc) => !doc.deletedAt && (!caller || mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy))).map((doc) => rowOf(kind, doc));
+  // A partial listing cannot prove that a cached document was deleted.
+  return args.withCoverage ? { rows, complete: docs.length < LIST_LIMIT } : rows;
 });
 
-const get = (kind: Kind): Port => ({
-  kind: "query",
-  async run(ctx, args) {
-    checkArgs(args, { [kind.id]: v.string(), caller: callerArg });
-    const caller = callerOf(args);
-    needIdeas(caller);
-    const doc = await uniqueBy(ctx, kind.table, kind.id, args[kind.id]);
-    if (!doc || doc.deletedAt) return null;
-    if (caller && !mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy)) throw forbidden(kind.unavailable);
-    return { ...rowOf(kind, doc), body: doc.body };
-  },
+const get = (kind: Kind) => checkedPort("query", { ...idFields[kind.id], caller: callerArg }, async (ctx, args) => {
+  const { caller } = args;
+  needIdeas(caller);
+  const doc = await uniqueBy(ctx, kind.table, kind.id, documentId(args));
+  if (!doc || doc.deletedAt) return null;
+  if (caller && !mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy)) throw forbidden(kind.unavailable);
+  return { ...rowOf(kind, doc), body: doc.body };
 });
 
 /** `baseRev` is the rev the change began from (0 for a new one): the next rev, or `conflict` with the rev it's at. */
-const commit = (kind: Kind): Port => ({
-  kind: "mutation",
-  async run(ctx, args) {
-    checkArgs(args, {
-      [kind.id]: v.string(),
-      workspace: kind.ownWorkspace ? v.string() : v.optional(v.string()),
-      baseRev: v.number(),
-      body: v.any(),
-      summary: v.any(),
-      by: v.string(),
-      actor: v.optional(creatorFields),
-      caller: callerArg,
-    });
-    const caller = callerOf(args);
-    needIdeas(caller);
-    const id = idOf(args[kind.id] as string, kind.id);
-    const by = label(args.by as string, "by");
-    const given = args.workspace as string | undefined;
-    if (kind.ownWorkspace ? !WORKSPACES.has(given as string) : given !== undefined && !WORKSPACES.has(given)) throw fail("invalid", `There are no ideas for the ${given} workspace.`);
-    if (JSON.stringify(args.body ?? null).length > BODY_LIMIT) throw fail("invalid", `The ${kind.noun} is too large.`);
-    if (JSON.stringify(args.summary ?? null).length > SUMMARY_LIMIT) throw fail("invalid", `The ${kind.noun}'s summary is too large.`);
-    const baseRev = args.baseRev as number;
-    return retried(async () => {
-      const doc = await uniqueBy(ctx, kind.table, kind.id, id);
-      // A thumbnail without one stays where it is (a new one: Interrogation).
-      const workspace = kind.ownWorkspace ? given : (given ?? (doc?.workspace as string | undefined));
-      // As what it says it is, and never over one that isn't the caller's.
-      if (caller && !(mayIdeaOf(caller, workspace, args.summary, kind.noun, doc ? doc.createdBy : args.actor) && (!doc || mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy)))) throw forbidden(kind.unavailable);
-      if (doc?.deletedAt) throw fail("missing", `This ${kind.noun} was deleted.`);
-      const rev = (doc?.rev as number | undefined) ?? 0;
-      if (baseRev !== rev) throw fail("conflict", `This ${kind.noun} was changed elsewhere since rev ${baseRev}; it is now at rev ${rev}.`, { rev });
-      const now = ctx.now();
-      const fields = { ...(workspace !== undefined ? { workspace } : {}), rev: rev + 1, body: args.body ?? null, summary: args.summary ?? null, updatedAt: now, updatedBy: by };
-      if (doc) {
-        const { set, values } = patchOf(kind.table, fields);
-        if (!changed(await ctx.db.prepare(`UPDATE "${kind.table}" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, doc._id, rev).run())) return AGAIN;
-      } else {
-        const actor = args.actor as Creator | undefined;
-        const { sql, values } = insertUnlessOf(kind.table, { _id: await newRowId(ctx, kind.table), _creationTime: now, [kind.id]: id, ...fields, ...(actor ? { createdBy: keptCreator(actor) } : {}) }, kind.id);
-        if (!changed(await ctx.db.prepare(sql).bind(...values).run())) return AGAIN;
-      }
-      return { rev: fields.rev };
-    });
-  },
+const commit = (kind: Kind) => checkedPort("mutation", {
+  ...idFields[kind.id],
+  workspace: kind.ownWorkspace ? v.string() : v.optional(v.string()),
+  baseRev: v.number(),
+  body: v.any(),
+  summary: v.any(),
+  by: v.string(),
+  actor: v.optional(creatorFields),
+  caller: callerArg,
+}, async (ctx, args) => {
+  const { caller } = args;
+  needIdeas(caller);
+  const id = idOf(documentId(args), kind.id);
+  const by = label(args.by, "by");
+  const given = args.workspace;
+  if (given !== undefined && !WORKSPACES.has(given)) throw fail("invalid", `There are no ideas for the ${given} workspace.`);
+  if (JSON.stringify(args.body ?? null).length > BODY_LIMIT) throw fail("invalid", `The ${kind.noun} is too large.`);
+  if (JSON.stringify(args.summary ?? null).length > SUMMARY_LIMIT) throw fail("invalid", `The ${kind.noun}'s summary is too large.`);
+  const { baseRev } = args;
+  return retried(async () => {
+    const doc = await uniqueBy(ctx, kind.table, kind.id, id);
+    // A thumbnail without one stays where it is (a new one: Interrogation).
+    const workspace = kind.ownWorkspace ? given : (given ?? (doc?.workspace as string | undefined));
+    // As what it says it is, and never over one that isn't the caller's.
+    if (caller && !(mayIdeaOf(caller, workspace, args.summary, kind.noun, doc ? doc.createdBy : args.actor) && (!doc || mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy)))) throw forbidden(kind.unavailable);
+    if (doc?.deletedAt) throw fail("missing", `This ${kind.noun} was deleted.`);
+    const rev = (doc?.rev as number | undefined) ?? 0;
+    if (baseRev !== rev) throw fail("conflict", `This ${kind.noun} was changed elsewhere since rev ${baseRev}; it is now at rev ${rev}.`, { rev });
+    const now = ctx.now();
+    const fields = { ...(workspace !== undefined ? { workspace } : {}), rev: rev + 1, body: args.body ?? null, summary: args.summary ?? null, updatedAt: now, updatedBy: by };
+    if (doc) {
+      const { set, values } = patchOf(kind.table, fields);
+      if (!changed(await ctx.db.prepare(`UPDATE "${kind.table}" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, doc._id, rev).run())) return AGAIN;
+    } else {
+      const { actor } = args;
+      const { sql, values } = insertUnlessOf(kind.table, { _id: await newRowId(ctx, kind.table), _creationTime: now, [kind.id]: id, ...fields, ...(actor ? { createdBy: keptCreator(actor) } : {}) }, kind.id);
+      if (!changed(await ctx.db.prepare(sql).bind(...values).run())) return AGAIN;
+    }
+    return { rev: fields.rev };
+  });
 });
 
 /** Marks one deleted, so no list shows it. Deleting again is harmless. */
-const remove = (kind: Kind): Port => ({
-  kind: "mutation",
-  async run(ctx, args) {
-    checkArgs(args, { [kind.id]: v.string(), by: v.string(), caller: callerArg });
-    const caller = callerOf(args);
-    needIdeas(caller);
-    const by = label(args.by as string, "by");
-    return retried(async () => {
-      const doc = await uniqueBy(ctx, kind.table, kind.id, args[kind.id]);
-      if (!doc || doc.deletedAt) return { deleted: false };
-      if (caller && !mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy)) throw forbidden(kind.unavailable);
-      const now = ctx.now();
-      const { set, values } = patchOf(kind.table, { deletedAt: now, updatedAt: now, updatedBy: by, rev: (doc.rev as number) + 1 });
-      if (!changed(await ctx.db.prepare(`UPDATE "${kind.table}" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, doc._id, doc.rev).run())) return AGAIN;
-      return { deleted: true };
-    });
-  },
+const remove = (kind: Kind) => checkedPort("mutation", { ...idFields[kind.id], by: v.string(), caller: callerArg }, async (ctx, args) => {
+  const { caller } = args;
+  needIdeas(caller);
+  const by = label(args.by, "by");
+  return retried(async () => {
+    const doc = await uniqueBy(ctx, kind.table, kind.id, documentId(args));
+    if (!doc || doc.deletedAt) return { deleted: false };
+    if (caller && !mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy)) throw forbidden(kind.unavailable);
+    const now = ctx.now();
+    const { set, values } = patchOf(kind.table, { deletedAt: now, updatedAt: now, updatedBy: by, rev: (doc.rev as number) + 1 });
+    if (!changed(await ctx.db.prepare(`UPDATE "${kind.table}" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, doc._id, doc.rev).run())) return AGAIN;
+    return { deleted: true };
+  });
 });
 
 // ---------------------------------------------------------------- the team's overlays and pictures
 
-const listAssets: Port = {
-  kind: "query",
-  async run(ctx, args) {
-    checkArgs(args, { caller: callerArg });
-    needIdeas(callerOf(args));
-    const docs = await docsOf(ctx, "thumbnailAssets", 'SELECT * FROM "thumbnailAssets" ORDER BY "_creationTime", "_id" LIMIT ?', LIST_LIMIT);
-    return docs.filter((doc) => !doc.deletedAt).map((doc) => ({ assetId: doc.assetId, body: doc.body, updatedAt: doc.updatedAt }));
-  },
-};
+const listAssets = checkedPort("query", { caller: callerArg }, async (ctx, args) => {
+  needIdeas(args.caller);
+  const docs = await docsOf(ctx, "thumbnailAssets", 'SELECT * FROM "thumbnailAssets" ORDER BY "_creationTime", "_id" LIMIT ?', LIST_LIMIT);
+  return docs.filter((doc) => !doc.deletedAt).map((doc) => ({ assetId: doc.assetId, body: doc.body, updatedAt: doc.updatedAt }));
+});
 
 /** Adds or changes one of the team's assets (its name, its note); a removed one comes back. */
-const putAsset: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    checkArgs(args, { assetId: v.string(), body: v.any(), by: v.string(), caller: callerArg });
-    needIdeas(callerOf(args));
-    const assetId = idOf(args.assetId as string, "assetId");
-    const by = label(args.by as string, "by");
-    if (JSON.stringify(args.body ?? null).length > ASSET_LIMIT) throw fail("invalid", "The asset is too large.");
-    return retried(async () => {
-      const found = await uniqueBy(ctx, "thumbnailAssets", "assetId", assetId);
-      const now = ctx.now();
-      const fields = { body: args.body ?? null, updatedAt: now, updatedBy: by, deletedAt: undefined };
-      if (found) {
-        const { set, values } = patchOf("thumbnailAssets", fields);
-        await ctx.db.prepare(`UPDATE "thumbnailAssets" SET ${set} WHERE "_id" = ?`).bind(...values, found._id).run();
-      } else {
-        const { sql, values } = insertUnlessOf("thumbnailAssets", { _id: await newRowId(ctx, "thumbnailAssets"), _creationTime: now, assetId, ...fields }, "assetId");
-        if (!changed(await ctx.db.prepare(sql).bind(...values).run())) return AGAIN;
-      }
-      return { ok: true };
-    });
-  },
-};
+const putAsset = checkedPort("mutation", { assetId: v.string(), body: v.any(), by: v.string(), caller: callerArg }, async (ctx, args) => {
+  needIdeas(args.caller);
+  const assetId = idOf(args.assetId, "assetId");
+  const by = label(args.by, "by");
+  if (JSON.stringify(args.body ?? null).length > ASSET_LIMIT) throw fail("invalid", "The asset is too large.");
+  return retried(async () => {
+    const found = await uniqueBy(ctx, "thumbnailAssets", "assetId", assetId);
+    const now = ctx.now();
+    const fields = { body: args.body ?? null, updatedAt: now, updatedBy: by, deletedAt: undefined };
+    if (found) {
+      const { set, values } = patchOf("thumbnailAssets", fields);
+      await ctx.db.prepare(`UPDATE "thumbnailAssets" SET ${set} WHERE "_id" = ?`).bind(...values, found._id).run();
+    } else {
+      const { sql, values } = insertUnlessOf("thumbnailAssets", { _id: await newRowId(ctx, "thumbnailAssets"), _creationTime: now, assetId, ...fields }, "assetId");
+      if (!changed(await ctx.db.prepare(sql).bind(...values).run())) return AGAIN;
+    }
+    return { ok: true };
+  });
+});
 
-const removeAsset: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    checkArgs(args, { assetId: v.string(), by: v.string(), caller: callerArg });
-    needIdeas(callerOf(args));
-    const by = label(args.by as string, "by");
-    return retried(async () => {
-      const found = await uniqueBy(ctx, "thumbnailAssets", "assetId", args.assetId);
-      if (!found || found.deletedAt) return { deleted: false };
-      const now = ctx.now();
-      const { set, values } = patchOf("thumbnailAssets", { deletedAt: now, updatedAt: now, updatedBy: by });
-      if (!changed(await ctx.db.prepare(`UPDATE "thumbnailAssets" SET ${set} WHERE "_id" = ? AND "deletedAt" IS NULL`).bind(...values, found._id).run())) return AGAIN;
-      return { deleted: true };
-    });
-  },
-};
+const removeAsset = checkedPort("mutation", { assetId: v.string(), by: v.string(), caller: callerArg }, async (ctx, args) => {
+  needIdeas(args.caller);
+  const by = label(args.by, "by");
+  return retried(async () => {
+    const found = await uniqueBy(ctx, "thumbnailAssets", "assetId", args.assetId);
+    if (!found || found.deletedAt) return { deleted: false };
+    const now = ctx.now();
+    const { set, values } = patchOf("thumbnailAssets", { deletedAt: now, updatedAt: now, updatedBy: by });
+    if (!changed(await ctx.db.prepare(`UPDATE "thumbnailAssets" SET ${set} WHERE "_id" = ? AND "deletedAt" IS NULL`).bind(...values, found._id).run())) return AGAIN;
+    return { deleted: true };
+  });
+});
 
 export const ideaPorts: [string, Port][] = [
   ["ideas:list", list(IDEA)],

@@ -1,6 +1,7 @@
 import { stringify } from "../cjson";
 import type { D1, D1Statement } from "../d1";
 import { checkArgs, type Shape } from "../validate";
+import { checkedPort, type Handler, type Port } from "../port-kit";
 import { columnsOf, insertOf, lineOf, rowOf, tableOf } from "../rows";
 
 /**
@@ -24,8 +25,14 @@ import { columnsOf, insertOf, lineOf, rowOf, tableOf } from "../rows";
  */
 
 /** These ports include the submitted field names in their validation errors. */
-export function validate<S extends Shape>(args: Record<string, unknown>, fields: S) {
-  return checkArgs(args, fields, () => `Value does not match validator: ${JSON.stringify(Object.keys(args))}`);
+const fieldError = (args: Record<string, unknown>) => `Value does not match validator: ${JSON.stringify(Object.keys(args))}`;
+
+export function rowPort<S extends Shape>(kind: Port["kind"], shape: S, run: Handler<S>): Port {
+  return checkedPort(kind, shape, run, fieldError);
+}
+
+export function validate<S extends Shape>(args: Record<string, unknown>, shape: S) {
+  return checkArgs(args, shape, fieldError);
 }
 
 // ---------------------------------------------------------------- rows as documents

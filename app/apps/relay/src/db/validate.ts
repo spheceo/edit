@@ -17,9 +17,10 @@ export type Validator<T = unknown> = { check(value: unknown, path: string): asse
 export type Shape = Record<string, Validator>;
 export type Decoded<V> = V extends Validator<infer T> ? T : never;
 type OptionalKeys<S extends Shape> = { [K in keyof S]: S[K] extends { optional: true } ? K : never }[keyof S];
-export type Parsed<S extends Shape> =
+// Distribute across variants so a port with alternative ID fields keeps its exact keys.
+export type Parsed<S extends Shape> = S extends Shape ?
   { [K in Exclude<keyof S, OptionalKeys<S>>]: Decoded<S[K]> } &
-  { [K in OptionalKeys<S>]?: Decoded<S[K]> };
+  { [K in OptionalKeys<S>]?: Decoded<S[K]> } : never;
 
 const refuse = (path: string, wanted: string): never => {
   throw new ArgsError(`Value does not match validator. Path: ${path || "."} Validator: ${wanted}`);
@@ -74,12 +75,12 @@ function checkObject(shape: Record<string, Validator>, value: unknown, path: str
 }
 
 /** Strict ports get no service token. Keep their public errors independent of the failing field. */
-export function checkArgs<S extends Shape>(args: Record<string, unknown>, shape: S, errorMessage?: () => string): Parsed<S> {
+export function checkArgs<S extends Shape>(args: Record<string, unknown>, shape: S, errorMessage?: (args: Record<string, unknown>) => string): Parsed<S> {
   try {
     checkObject(shape, args, "");
   } catch (error) {
     if (!(error instanceof ArgsError)) throw error;
-    throw new ArgsError(errorMessage?.() ?? "Value does not match validator.");
+    throw new ArgsError(errorMessage?.(args) ?? "Value does not match validator.");
   }
   return args as Parsed<S>;
 }

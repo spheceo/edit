@@ -84,6 +84,13 @@ describe("the relay's ideas and Script mode routes on D1", () => {
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
     const env = await withState("d1");
+    for (const [path, args] of [
+      ["ideas:get", { thumbId: "t1-d1" }],
+      ["thumbnails:get", { ideaId: "i1-d1" }],
+      ["ideas:get", { ideaId: "i1-d1", thumbId: "t1-d1" }],
+    ] as const) {
+      expect(await (await idea(env, IVY, "query", path, args)).json()).toMatchObject({ status: "error", errorMessage: expect.stringMatching(/^ArgumentValidationError/) });
+    }
     const made = await (await idea(env, IVY, "mutation", "ideas:commit", { ideaId: "i1-d1", workspace: "interrogation", baseRev: 0, body: { titles: ["One"] }, summary: { title: "One" }, by: "sent by the Mac", actor: { sub: "someone-else", name: "Forged" } })).json();
     expect(made).toEqual({ status: "success", value: { rev: 1 } });
     // Who changed it and who started it come from the token, never the caller.

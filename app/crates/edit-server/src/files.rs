@@ -240,6 +240,22 @@ pub(crate) fn write_compact_json(
 }
 
 #[test]
+fn a_newer_record_does_not_hide_the_readable_rows_before_and_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.json");
+    for (text, expected) in [
+        (r#"[1,{"new":true},3,null,1]"#, vec![1, 3, 1]),
+        (r#"{"rows":[2]}"#, vec![]),
+        ("[1,2", vec![]),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let rows = read_rows::<u32>(&path);
+        assert_eq!(rows, expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+#[test]
 fn compact_json_recovers_from_a_failed_save_without_replacing_the_last_copy() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kept/state.json");
@@ -263,6 +279,11 @@ pub(crate) fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io:
     let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
     ensure_parent(path)?;
     write_atomic(path, &bytes)
+}
+
+pub(crate) fn read_rows<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Vec<T> {
+    let rows = optional_json::<Vec<Value>>(path).unwrap_or_default();
+    crate::fields::readable_rows(rows)
 }
 
 /// Read an optional JSON cache where an invalid file is a miss. Use

@@ -780,11 +780,7 @@ fn note_in_project(app: &App, project: &str, media: &str, meta: &AudioMeta) {
     } else {
         LibraryKind::Sfx
     };
-    let markers: Vec<edit_core::Marker> = meta
-        .markers
-        .iter()
-        .filter_map(|marker| serde_json::from_value(marker.clone()).ok())
-        .collect();
+    let markers: Vec<edit_core::Marker> = crate::fields::readable_rows(&meta.markers);
     let Some(live) = app.store.get(project) else {
         return;
     };

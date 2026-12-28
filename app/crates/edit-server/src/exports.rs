@@ -827,22 +827,16 @@ fn missing(record: &ExportRecord) -> bool {
 /// `<home>/exports.json`: each project's exports, oldest first.
 pub(crate) fn read_records(home: &Path) -> std::collections::BTreeMap<String, Vec<ExportRecord>> {
     crate::files::optional_json::<Map<String, Value>>(home.join("exports.json"))
-        .map(|records| {
-            records
-                .into_iter()
-                .map(|(id, list)| {
-                    let list = match list {
-                        Value::Array(rows) => rows
-                            .into_iter()
-                            .filter_map(|row| serde_json::from_value(row).ok())
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    (id, list)
-                })
-                .collect()
-        })
         .unwrap_or_default()
+        .into_iter()
+        .map(|(id, rows)| {
+            let records = rows
+                .as_array()
+                .map(crate::fields::readable_rows)
+                .unwrap_or_default();
+            (id, records)
+        })
+        .collect()
 }
 
 fn write_records(

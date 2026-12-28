@@ -176,6 +176,16 @@ impl Fields for Map<String, Value> {
     }
 }
 
+/// Read independent records. A row from a newer build must not hide the
+/// rows we can use. Positional lists and validated inputs must stay strict.
+pub(crate) fn readable_rows<'de, T: serde::Deserialize<'de>>(
+    rows: impl IntoIterator<Item = impl serde::Deserializer<'de>>,
+) -> Vec<T> {
+    rows.into_iter()
+        .filter_map(|value| T::deserialize(value).ok())
+        .collect()
+}
+
 /// Insert JSON fields by name. Optional writes keep an existing value when
 /// omitted. An explicit null, false or zero always replaces it.
 pub(crate) trait WriteFields {

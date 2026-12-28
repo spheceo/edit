@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::files::write_history;
 use crate::media::{extension, is_image_path, is_media_path};
@@ -84,13 +83,7 @@ impl Uploaded {
 
 /// What was uploaded to the project whose media folder is `dir`, oldest first.
 pub fn list(dir: &Path) -> Vec<Uploaded> {
-    crate::files::optional_json::<Vec<Value>>(list_of(dir))
-        .map(|rows| {
-            rows.into_iter()
-                .filter_map(|row| serde_json::from_value(row).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    crate::files::read_rows(list_of(dir))
 }
 
 /// Remembers an upload (`JSON.stringify(…, null, 1)`, its last 500).

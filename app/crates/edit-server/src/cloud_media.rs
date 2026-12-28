@@ -490,11 +490,8 @@ pub async fn list_records(app: &App, sources: &[String]) -> Result<Vec<Record>, 
         .await?;
     Ok(value
         .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|one| !one.is_null())
-        .filter_map(|one| serde_json::from_value(one.clone()).ok())
-        .collect())
+        .map(crate::fields::readable_rows)
+        .unwrap_or_default())
 }
 
 /// Upserts a record by `fields.source` (a new one needs name, originalKey, size).
@@ -526,15 +523,7 @@ fn local_originals_file(cache: &Path) -> PathBuf {
 }
 
 pub fn read_local_originals(cache: &Path) -> BTreeMap<String, LocalOriginal> {
-    let Ok(text) = std::fs::read_to_string(local_originals_file(cache)) else {
-        return BTreeMap::new();
-    };
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
-        return BTreeMap::new();
-    };
-    map.into_iter()
-        .filter_map(|(key, value)| Some((key, serde_json::from_value(value).ok()?)))
-        .collect()
+    read_index(&local_originals_file(cache))
 }
 
 /// Written as JSON.stringify(known, null, 1) wrote it.
@@ -670,6 +659,10 @@ struct Hashed {
 }
 
 fn read_hashes(file: &Path) -> BTreeMap<String, Hashed> {
+    read_index(file)
+}
+
+fn read_index<T: serde::de::DeserializeOwned>(file: &Path) -> BTreeMap<String, T> {
     crate::files::optional_json::<Map<String, Value>>(file)
         .map(|map| {
             map.into_iter()

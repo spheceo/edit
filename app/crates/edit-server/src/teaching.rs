@@ -791,16 +791,8 @@ pub fn read_draft(home: &Path, project: &str) -> Draft {
     crate::files::optional_json::<Value>(draft_path(home, project))
         .map(|value| Draft {
             saved_at: value.unsigned("savedAt").unwrap_or(0),
-            lessons: value
-                .items("lessons")
-                .iter()
-                .filter_map(|one| serde_json::from_value(one.clone()).ok())
-                .collect(),
-            effects: value
-                .items("effects")
-                .iter()
-                .filter_map(|one| serde_json::from_value(one.clone()).ok())
-                .collect(),
+            lessons: crate::fields::readable_rows(value.items("lessons")),
+            effects: crate::fields::readable_rows(value.items("effects")),
         })
         .unwrap_or_default()
 }
@@ -974,13 +966,7 @@ struct Queued {
 }
 
 fn read_queue(home: &Path) -> Vec<Queued> {
-    crate::files::optional_json::<Vec<Value>>(home.join(QUEUE))
-        .map(|all| {
-            all.into_iter()
-                .filter_map(|one| serde_json::from_value(one).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    crate::files::read_rows(home.join(QUEUE))
 }
 
 fn write_queue(home: &Path, entries: &[Queued]) {

@@ -42,6 +42,8 @@ pub use crate::faces::{
 use crate::http::body::{bad_shape, kind_of, Body};
 use crate::http::error::{bad, ApiResult};
 use crate::mcp::registry::{text, Answer, ToolCall};
+use crate::tracking::{self, source_seconds, timeline_frame, Shot};
+pub use crate::tracking::{footage_framing, to_project, to_source};
 use crate::{diag, App};
 
 /// Captions are named "Caption · <who>".
@@ -308,41 +310,6 @@ pub fn speaker_track(found: &Found, indexes: &[i64], at: i64, target: &Face) -> 
     Vec::new()
 }
 
-/// A footage clip's framing at timeline `frame`: its transform with its x, y and scale keyframes applied.
-pub fn footage_framing(footage: &Clip, transform: &Transform, frame: i64) -> Transform {
-    edit_core::keyed_framing(footage, transform, (frame - footage.start) as f32)
-}
-
-/// Source pixels → project pixels from the frame's centre, through the clip's fit and transform.
-pub fn to_project(
-    media: (u32, u32),
-    transform: &Transform,
-    project: (f64, f64),
-    point: (f64, f64),
-) -> (f64, f64) {
-    let (mw, mh) = (f64::from(media.0.max(1)), f64::from(media.1.max(1)));
-    let fit = (project.0 / mw).min(project.1 / mh) * f64::from(transform.scale);
-    (
-        (point.0 - mw / 2.0) * fit + f64::from(transform.x),
-        (point.1 - mh / 2.0) * fit + f64::from(transform.y),
-    )
-}
-
-/// Project pixels from the frame's centre → source pixels.
-pub fn to_source(
-    media: (u32, u32),
-    transform: &Transform,
-    project: (f64, f64),
-    point: (f64, f64),
-) -> (f64, f64) {
-    let (mw, mh) = (f64::from(media.0.max(1)), f64::from(media.1.max(1)));
-    let fit = (project.0 / mw).min(project.1 / mh) * f64::from(transform.scale);
-    (
-        (point.0 - f64::from(transform.x)) / fit + mw / 2.0,
-        (point.1 - f64::from(transform.y)) / fit + mh / 2.0,
-    )
-}
-
 /// The speaker followed frame by frame through `from`–`to` (source seconds) by the tracker, told where they are at
 /// `anchors` (shares of the picture): their face's box at every frame it's sure of. Empty when it can't be followed.
 pub async fn follow_speaker(
@@ -377,33 +344,8 @@ pub async fn follow_speaker(
             ],
         })
         .collect();
-    let (path, size, fps) = (
-        PathBuf::from(&media.path),
-        (media.width, media.height),
-        media.fps,
-    );
-    let tracked = crate::spawn_blocking(move || {
-        edit_engine::track::track_anchors_with_options(
-            &path,
-            size,
-            fps,
-            span.0,
-            span.1,
-            &given,
-            edit_engine::track::TrackOptions { face_guided: true },
-        )
-    })
-    .await;
-    let tracked = match tracked {
-        Ok(Ok(tracked)) => tracked,
-        Ok(Err(error)) => {
-            diag::warn!(
-                "captions",
-                "couldn't follow a speaker in {}: {error}",
-                media.name
-            );
-            return Vec::new();
-        }
+    let tracked = match tracking::follow(media, span, given, true).await {
+        Ok(tracked) => tracked,
         Err(error) => {
             diag::warn!(
                 "captions",
@@ -681,35 +623,13 @@ struct Spoken {
 impl Spoken {
     /// Seconds of the line's sound → frames on the timeline.
     fn on_timeline(&self, seconds: f64, fps: f64) -> f64 {
-        let (source_in, speed) = match &self.sound.content {
-            ClipContent::Audio {
-                source_in, speed, ..
-            } => (*source_in, *speed),
-            _ => (0.0, 1.0),
-        };
-        self.sound.start as f64 + ((seconds - source_in) / speed) * fps
+        timeline_frame(&self.sound, seconds, fps)
     }
 
     /// Seconds of the line's sound → seconds of the footage's picture.
     fn in_picture(&self, seconds: f64, fps: f64) -> f64 {
-        let (source_in, speed) = video_timing(&self.video);
+        let (source_in, speed) = self.video.source_timing().unwrap_or((0., 1.));
         source_in + ((self.on_timeline(seconds, fps) - self.video.start as f64) / fps) * speed
-    }
-}
-
-fn video_timing(clip: &Clip) -> (f64, f64) {
-    match &clip.content {
-        ClipContent::Video {
-            source_in, speed, ..
-        } => (*source_in, *speed),
-        _ => (0.0, 1.0),
-    }
-}
-
-fn video_transform(clip: &Clip) -> Transform {
-    match &clip.content {
-        ClipContent::Video { transform, .. } => *transform,
-        _ => Transform::default(),
     }
 }
 
@@ -746,24 +666,11 @@ pub async fn caption_speakers(
         let Some(heard) = sound.iter().find(|clip| clip.id == line.clip) else {
             continue;
         };
-        let ClipContent::Audio {
-            media: heard_media,
-            source_in,
-            speed,
-            ..
-        } = &heard.content
-        else {
+        let Some(heard_media) = heard.audio_id() else {
             continue;
         };
-        let at = heard.start as f64 + ((line.start() - source_in) / speed) * fps;
-        let source = project
-            .media(heard_media)
-            .map(|played| {
-                crate::captions_core::sound_source(&project, played)
-                    .id
-                    .clone()
-            })
-            .unwrap_or_else(|| heard_media.clone());
+        let at = timeline_frame(heard, line.start(), fps);
+        let source = crate::captions_core::sound_source_id(&project, heard_media);
         let covering = |clip: &&Clip| {
             shown.contains(&clip.track.as_str())
                 && (clip.start as f64) <= at + 1.0
@@ -1049,10 +956,8 @@ pub async fn caption_speakers(
         }
         let end = end.max(start + 1);
         let shown_text = captions::starred_text(&one.line, &house.found);
-        let (source_in, speed) = video_timing(footage);
-        let base = video_transform(footage);
-        let timeline_at =
-            |seconds: f64| footage.start as f64 + ((seconds - source_in) / speed) * fps;
+        let base = footage.transform().copied().unwrap_or_default();
+        let timeline_at = |seconds: f64| timeline_frame(footage, seconds, fps);
         let local = |seconds: f64| timeline_at(seconds) - start as f64;
         let framing =
             |seconds: f64| footage_framing(footage, &base, timeline_at(seconds).round() as i64);
@@ -1289,8 +1194,7 @@ pub async fn place_captions(
             Some((picture.clone(), media))
         });
         let indexes = footage.as_ref().map_or_else(Vec::new, |(picture, _)| {
-            let (source_in, speed) = video_timing(picture);
-            let source = |at: i64| source_in + ((at - picture.start) as f64 / fps) * speed;
+            let source = |at| source_seconds(picture, at, fps);
             indexes_between(source(clip.start), source(clip.end()))
         });
         jobs.push(Job {
@@ -1344,11 +1248,8 @@ pub async fn place_captions(
         match (&job.footage, found) {
             (Some((shot, media)), Some(found)) => {
                 let size = (media.width, media.height);
-                let (source_in, speed) = video_timing(shot);
-                let base = video_transform(shot);
-                let to_index = |at: i64| {
-                    ((source_in + ((at - shot.start) as f64 / fps) * speed) * RATE).round() as i64
-                };
+                let base = shot.transform().copied().unwrap_or_default();
+                let to_index = |at: i64| (source_seconds(shot, at, fps) * RATE).round() as i64;
                 let framing = |at: i64| footage_framing(shot, &base, at);
                 let middle_frame = job.start + (job.end - job.start) / 2;
                 let middle = to_index(middle_frame);
@@ -1469,16 +1370,14 @@ pub async fn place_captions(
         let mut glimpsed: Vec<Glimpse> = Vec::new();
         if let Some((shot, media)) = &job.footage {
             let size = (media.width, media.height);
-            let (source_in, speed) = video_timing(shot);
-            let base = video_transform(shot);
-            let timeline_at =
-                |seconds: f64| shot.start as f64 + ((seconds - source_in) / speed) * fps;
+            let base = shot.transform().copied().unwrap_or_default();
+            let timeline_at = |seconds: f64| timeline_frame(shot, seconds, fps);
             let local = |seconds: f64| timeline_at(seconds) - job.start as f64;
             let framing =
                 |seconds: f64| footage_framing(shot, &base, timeline_at(seconds).round() as i64);
             let span = (
-                source_in + ((job.start - shot.start) as f64 / fps) * speed,
-                source_in + ((job.end - shot.start) as f64 / fps) * speed,
+                source_seconds(shot, job.start, fps),
+                source_seconds(shot, job.end, fps),
             );
             let followed = if track.is_empty() {
                 Vec::new()
@@ -1636,57 +1535,27 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
         .and_then(|id| project.media(id))
         .ok_or("missing media")?;
     let size = (media.width, media.height);
-    let base = video_transform(shot);
-    let (source_in, speed) = video_timing(shot);
-    let framing = |at: i64| footage_framing(shot, &base, at);
-    let to_source_box = |at: i64, b: [f64; 4]| -> [f64; 4] {
-        let fit = framing(at);
-        let a = to_source(
-            size,
-            &fit,
-            frame_px,
-            (b[0] - width / 2.0, b[1] - height / 2.0),
-        );
-        let c = to_source(
-            size,
-            &fit,
-            frame_px,
-            (b[2] - width / 2.0, b[3] - height / 2.0),
-        );
-        [a.0.min(c.0), a.1.min(c.1), a.0.max(c.0), a.1.max(c.1)]
+    let mapping = Shot {
+        clip: shot,
+        size,
+        frame: frame_px,
+        fps,
     };
-    let source_region = to_source_box(at_frame, asked.region);
-    let to_source_time = |at: i64| source_in + ((at - shot.start) as f64 / fps) * speed;
-    let to_timeline =
-        |seconds: f64| (shot.start as f64 + ((seconds - source_in) / speed) * fps) / fps;
+    let first = mapping.anchor(at_frame, asked.region);
+    let source_region = first.region;
+    let anchors=mapping.anchors(first,&asked.more,|seconds|format!(
+        "the box at {seconds:.2}s isn't on the footage tracked ({} plays {:.2}–{:.2}s); give boxes on that clip",
+        shot.id, shot.start as f64/fps, shot.end() as f64/fps
+    ))?;
     let (from, to) = (
-        to_source_time(target.start.max(shot.start)),
-        to_source_time(target.end().min(shot.end())),
+        source_seconds(shot, target.start.max(shot.start), fps),
+        source_seconds(shot, target.end().min(shot.end()), fps),
     );
-    let mut anchors = vec![edit_engine::track::Anchor {
-        at: to_source_time(at_frame),
-        region: source_region,
-    }];
-    for (seconds, b) in &asked.more {
-        let at = (seconds * fps).floor() as i64;
-        if !shot.contains(at) {
-            return Err(format!(
-                "the box at {seconds:.2}s isn't on the footage tracked ({} plays {:.2}–{:.2}s); give boxes on that clip",
-                shot.id,
-                shot.start as f64 / fps,
-                shot.end() as f64 / fps
-            ));
-        }
-        anchors.push(edit_engine::track::Anchor {
-            at: to_source_time(at),
-            region: to_source_box(at, *b),
-        });
-    }
-    let local_of = |seconds: f64| {
-        shot.start as f64 + ((seconds - source_in) / speed) * fps - target.start as f64
-    };
+    let to_timeline = |seconds| timeline_frame(shot, seconds, fps) / fps;
+    let local_of = |seconds| timeline_frame(shot, seconds, fps) - target.start as f64;
     if asked.target == "leader" {
-        let at = to_source_time(at_frame);
+        let base = shot.transform().copied().unwrap_or_default();
+        let at = first.at;
         let indexes = indexes_between(from, to);
         let mut wanted = BTreeMap::new();
         wanted.insert(
@@ -1791,20 +1660,7 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
     }
     let rect_blur = matches!(&target.content, ClipContent::Adjustment { blur, .. } if blur.shape == edit_core::BlurShape::Rect);
     let face_guided = asked.target == "blur" && !rect_blur;
-    let (path, track_fps) = (PathBuf::from(&media.path), media.fps);
-    let tracked = crate::spawn_blocking(move || {
-        edit_engine::track::track_anchors_with_options(
-            &path,
-            size,
-            track_fps,
-            from,
-            to,
-            &anchors,
-            edit_engine::track::TrackOptions { face_guided },
-        )
-    })
-    .await
-    .map_err(|error| format!("the tracker crashed ({error}); this is a bug in Edit"))??;
+    let tracked = tracking::follow(media, (from, to), anchors, face_guided).await?;
     let (init_w, init_h) = (
         source_region[2] - source_region[0],
         source_region[3] - source_region[1],
@@ -1825,7 +1681,6 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
         if local < 0.0 || local > target.duration as f64 {
             continue;
         }
-        let fit = framing(target.start + local.round() as i64);
         let sw = if point.width > 0.0 {
             point.width
         } else {
@@ -1836,18 +1691,8 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
         } else {
             init_h
         };
-        let (x0, y0) = to_project(
-            size,
-            &fit,
-            frame_px,
-            (point.x - sw / 2.0, point.y - sh / 2.0),
-        );
-        let (x1, y1) = to_project(
-            size,
-            &fit,
-            frame_px,
-            (point.x + sw / 2.0, point.y + sh / 2.0),
-        );
+        let ((x0, y0), (x1, y1)) =
+            mapping.corners(target.start + local.round() as i64, point, (sw, sh));
         let edge = asked.place == "above" || asked.place == "below";
         let at = if edge && asked.target != "position" {
             (

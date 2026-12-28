@@ -17,11 +17,11 @@ use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use edit_core::{Clip, ClipContent, Media, MediaKind, Project};
+use edit_core::{Clip, Media, MediaKind, Project};
 use serde_json::{json, Value};
 
 use crate::effect_tools::{text, Answer, Call};
-use crate::speaker_captions::{footage_framing, to_project, to_source};
+use crate::tracking::{self, source_seconds, timeline_frame, Shot};
 use crate::{App, ResultMessage};
 
 /// Footage longer than this is given only as a stretch the agent names.
@@ -529,15 +529,6 @@ async fn track(
             fixed(time, 2)
         )
     })?;
-    let (source_in, speed, transform) = match &shot.content {
-        ClipContent::Video {
-            source_in,
-            speed,
-            transform,
-            ..
-        } => (*source_in, *speed, *transform),
-        _ => (0.0, 1.0, edit_core::Transform::default()),
-    };
     let first = shot
         .start
         .max(span.0.map_or(i64::MIN, |from| (from * fps).round() as i64));
@@ -555,27 +546,17 @@ async fn track(
     if (last - first) as f64 / fps > MOST_TRACKED_S {
         return Err(format!("at most {MOST_TRACKED_S} s tracked in one call (the tracker holds that much footage at once; this is {} s): track it in stretches, each with its own from, to and as, and in the page use each stretch's track over its own seconds", fixed((last - first) as f64 / fps, 0)));
     }
-    let to_source_time = |at: i64| source_in + ((at - shot.start) as f64 / fps) * speed;
-    let to_timeline_frame =
-        |seconds: f64| shot.start as f64 + ((seconds - source_in) / speed) * fps;
-    let size = (media.width, media.height);
-    let frame_px = (width, height);
-    let to_source_box = |at: i64, b: [f64; 4]| -> [f64; 4] {
-        let fit = footage_framing(shot, &transform, at);
-        let a = to_source(
-            size,
-            &fit,
-            frame_px,
-            (b[0] - width / 2.0, b[1] - height / 2.0),
-        );
-        let c = to_source(
-            size,
-            &fit,
-            frame_px,
-            (b[2] - width / 2.0, b[3] - height / 2.0),
-        );
-        [a.0.min(c.0), a.1.min(c.1), a.0.max(c.0), a.1.max(c.1)]
+    let mapping = Shot {
+        clip: shot,
+        size: (media.width, media.height),
+        frame: (width, height),
+        fps,
     };
+    let to_timeline_frame = |seconds| timeline_frame(shot, seconds, fps);
+    let span = (
+        source_seconds(shot, first, fps),
+        source_seconds(shot, last, fps),
+    );
     let frames = last - first;
     let mut paths = serde_json::Map::new();
     let mut lost = serde_json::Map::new();
@@ -583,45 +564,17 @@ async fn track(
     let mut cuts: Vec<f64> = Vec::new();
     let round2 = |value: f64| (value * 100.0).round() / 100.0;
     for point in points {
-        let mut anchors = vec![edit_engine::track::Anchor {
-            at: to_source_time(frame),
-            region: to_source_box(frame, point.region),
-        }];
-        for (when, region) in &point.boxes {
-            let at = (when * fps).floor() as i64;
-            if !shot.contains(at) {
-                return Err(format!(
-                    "{}'s box at {} s isn't on the footage tracked ({})",
-                    point.name,
-                    fixed(*when, 2),
-                    shot.id
-                ));
-            }
-            anchors.push(edit_engine::track::Anchor {
-                at: to_source_time(at),
-                region: to_source_box(at, *region),
-            });
-        }
-        let source = anchors.first().map_or([0.0; 4], |anchor| anchor.region);
-        let (path, media_fps, from, to) = (
-            PathBuf::from(&media.path),
-            media.fps,
-            to_source_time(first),
-            to_source_time(last),
-        );
-        let tracked = crate::spawn_blocking(move || {
-            edit_engine::track::track_anchors_with_options(
-                &path,
-                size,
-                media_fps,
-                from,
-                to,
-                &anchors,
-                edit_engine::track::TrackOptions { face_guided: false },
+        let start = mapping.anchor(frame, point.region);
+        let anchors = mapping.anchors(start, &point.boxes, |when| {
+            format!(
+                "{}'s box at {} s isn't on the footage tracked ({})",
+                point.name,
+                fixed(when, 2),
+                shot.id
             )
-        })
-        .await
-        .map_err(|error| format!("the tracker crashed ({error}); this is a bug in Edit"))??;
+        })?;
+        let source = start.region;
+        let tracked = tracking::follow(media, span, anchors, false).await?;
         if tracked.samples.len() < 2 {
             return Err(format!(
                 "lost {} straight away: give a tighter box around something distinct",
@@ -641,19 +594,7 @@ async fn track(
             .iter()
             .map(|sample| {
                 let at = to_timeline_frame(sample.time);
-                let fit = footage_framing(shot, &transform, at.round() as i64);
-                let a = to_project(
-                    size,
-                    &fit,
-                    frame_px,
-                    (sample.x - sw / 2.0, sample.y - sh / 2.0),
-                );
-                let b = to_project(
-                    size,
-                    &fit,
-                    frame_px,
-                    (sample.x + sw / 2.0, sample.y + sh / 2.0),
-                );
+                let (a, b) = mapping.corners(at.round() as i64, sample, (sw, sh));
                 Seen {
                     at,
                     x: (a.0 + b.0) / 2.0 + width / 2.0,

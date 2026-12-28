@@ -11,7 +11,7 @@
 // the project goes to it.
 
 import { ArrowUpRight, ChevronDown, ChevronRight, CircleArrowUp, Laptop, Monitor, RotateCw, Server, Settings2, X } from "lucide-react";
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 
 import { loadAccount, signOut, useAccount } from "../lib/account";
 import { behind, buildOn, chooseChannel, updateAll, updateOn, updating, useBuilds, useWatchBuilds } from "../lib/builds";
@@ -259,8 +259,9 @@ function UpdateOne({ device, onDone }: { device: Device; onDone: () => void }) {
   const build = useBuilds((all) => buildOn(device.machine, all, { status: null, from: null }));
   const doing = updating(build);
   const current = build.status?.current ?? null;
+  const changed = useEffectEvent(onDone);
   useEffect(() => {
-    if (current !== null && current !== device.build) onDone();
+    if (current !== null && current !== device.build) changed();
   }, [current, device.build]);
   if (doing === null && !behind(build)) return build.problem ? <p role="alert" className="mt-3 text-[13px] text-warning">{build.problem}</p> : null;
   return (

@@ -7,11 +7,11 @@
 // An update that's in waits for that computer's agent turns before it starts again. It then answers nothing for a few
 // seconds, and is done when it answers as another build.
 
-import { useEffect } from "react";
+import { useEffect, useEffectEvent } from "react";
 import { create } from "zustand";
 
-import { machineFetch, type Machine } from "./devices";
-import { installUpdate, useUpdate, watchUpdates, type UpdateChannel, type UpdateStatus } from "./update";
+import type { Machine } from "./devices";
+import { IDLE_POLL_MS, RESTART_PATIENCE_MS, installUpdate, updateRequest, useUpdate, watchUpdates, type UpdateChannel, type UpdateStatus } from "./update";
 
 export interface Build {
   status: UpdateStatus | null;
@@ -29,25 +29,12 @@ interface Asked extends Build {
 
 const NONE: Asked = { status: null, from: null, problem: null, at: 0, answeredAt: 0, inAt: 0 };
 const TICK_MS = 1_500;
-const IDLE_MS = 60_000;
-/** How long to wait for the new version before giving up on it. */
-const PATIENCE_MS = 120_000;
 /** Answering for this long after its update went in: held by its agent, not starting again. */
 const HELD_MS = 5_000;
 
 export const useBuilds = create<Record<string, Asked>>(() => ({}));
 const kept = (machine: string) => useBuilds.getState()[machine] ?? NONE;
 const keep = (machine: string, next: Partial<Asked>) => useBuilds.setState({ [machine]: { ...kept(machine), ...next } });
-
-async function said(machine: string, method: "GET" | "POST" | "PUT", path = "/api/update", body?: unknown): Promise<UpdateStatus> {
-  const answer = await machineFetch(path, {
-    method, cache: "no-store", signal: AbortSignal.timeout(20_000),
-    ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
-  }, machine);
-  const read = await answer.json().catch(() => null) as (UpdateStatus & { error?: string }) | null;
-  if (!answer.ok || typeof read?.current !== "string") throw new Error(read?.error ?? "That computer didn’t answer.");
-  return read;
-}
 
 function heard(machine: string, status: UpdateStatus) {
   const { from, inAt, problem } = kept(machine);
@@ -66,13 +53,16 @@ async function ask(machine: string) {
   if (asking.has(machine)) return;
   asking.add(machine);
   keep(machine, { at: Date.now() });
+  const before = kept(machine);
   try {
-    heard(machine, await said(machine, "GET"));
+    const status = await updateRequest(machine, "GET");
+    if (kept(machine) === before) heard(machine, status);
   } catch {
-    // Starting again, or out of reach.
-    const { from, answeredAt, status } = kept(machine);
+    // Ignore a late failure after a new install just as we ignore a late status.
+    if (kept(machine) !== before) return;
+    const { from, answeredAt, status } = before;
     keep(machine, { inAt: 0 });
-    if (from !== null && Date.now() - answeredAt > PATIENCE_MS) {
+    if (from !== null && Date.now() - answeredAt > RESTART_PATIENCE_MS) {
       keep(machine, { from: null, status: status && { ...status, phase: "idle", latest: null }, problem: "Didn’t come back after updating. Open Edit there again." });
     }
   } finally {
@@ -82,19 +72,21 @@ async function ask(machine: string) {
 
 /** Keeps the builds of `machines` (null: this computer) fresh while mounted. */
 export function useWatchBuilds(machines: Machine[]) {
-  const all = machines.join(" ");
+  const local = machines.includes(null);
+  const ids = machines.join(" ");
+  const look = useEffectEvent(() => {
+    if (document.hidden) return;
+    for (const machine of machines) {
+      if (machine !== null && (kept(machine).from !== null || Date.now() - kept(machine).at >= IDLE_POLL_MS)) void ask(machine);
+    }
+  });
   useEffect(() => {
-    if (machines.includes(null)) watchUpdates();
-    const others = machines.filter((machine) => machine !== null);
-    const look = () => {
-      if (document.visibilityState === "hidden") return;
-      for (const machine of others) if (kept(machine).from !== null || Date.now() - kept(machine).at >= IDLE_MS) void ask(machine);
-    };
+    if (local) watchUpdates();
+    if (!ids) return;
     look();
     const timer = window.setInterval(look, TICK_MS);
     return () => window.clearInterval(timer);
-    // By their ids: the list is a new one at every look.
-  }, [all]);
+  }, [local, ids]);
 }
 
 export function buildOn(machine: Machine, builds: Record<string, Build>, own: { status: UpdateStatus | null; from: string | null }): Build {
@@ -119,7 +111,7 @@ export async function updateOn(machine: Machine): Promise<void> {
   if (!status || !behind(kept(machine))) return;
   keep(machine, { from: status.current, problem: null, answeredAt: Date.now(), status: { ...status, phase: "downloading", progress: 0, error: null } });
   try {
-    heard(machine, await said(machine, "POST"));
+    heard(machine, await updateRequest(machine, "POST"));
   } catch (error) {
     keep(machine, { from: null, status, problem: error instanceof Error ? error.message : String(error) });
     // Updated meanwhile, from elsewhere: how it stands now says so.
@@ -133,14 +125,9 @@ export async function updateOn(machine: Machine): Promise<void> {
 /** Puts `machines` on a channel. One that has a build waiting there takes it at once: picking Stable installs it. */
 export async function chooseChannel(machines: Machine[], channel: UpdateChannel): Promise<void> {
   const all = await Promise.allSettled(machines.map(async (machine) => {
-    if (machine !== null) {
-      heard(machine, await said(machine, "PUT", "/api/update/channel", { channel }));
-      return;
-    }
-    const answer = await fetch("/api/update/channel", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ channel }) });
-    const status = await answer.json() as UpdateStatus & { error?: string };
-    if (!answer.ok) throw new Error(status.error ?? "Couldn’t change that.");
-    useUpdate.setState({ status });
+    const status = await updateRequest(machine, "PUT", channel);
+    if (machine === null) useUpdate.setState({ status });
+    else heard(machine, status);
   }));
   // This computer last: its page reloads.
   await updateAll(machines.filter((_, at) => all[at]!.status === "fulfilled"));

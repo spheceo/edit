@@ -11,7 +11,7 @@
 //! channel whose Trello board it's on, or else the one channel a label of the card names.
 
 use crate::fields::{Fields as _, WriteFields as _};
-use edit_formats::JoinText as _;
+use edit_formats::{take_chars as clip, JoinText as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,10 +31,6 @@ fn or_null(value: String) -> Value {
     } else {
         json!(value)
     }
-}
-
-fn clip(given: &str, count: usize) -> String {
-    given.chars().take(count).collect()
 }
 
 /// One of Edit's relay's Trello routes, as the signed-in person.

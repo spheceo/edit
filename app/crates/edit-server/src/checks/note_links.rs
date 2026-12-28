@@ -137,11 +137,7 @@ fn found_sources(project: &Project, saved: &Value) -> Vec<Found> {
 }
 
 fn short(value: &str, max: usize) -> String {
-    if value.chars().count() > max {
-        format!("{}…", value.chars().take(max - 3).collect::<String>())
-    } else {
-        value.to_owned()
-    }
+    edit_formats::ellipsize(value, max, max.saturating_sub(3))
 }
 
 pub(super) fn issues(project: &Project, research: impl FnOnce() -> Value) -> Vec<Value> {

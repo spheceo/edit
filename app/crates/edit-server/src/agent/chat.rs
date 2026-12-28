@@ -10,7 +10,7 @@
 use crate::fields::js_number_opt as number_or_null;
 pub use crate::fields::json_number as js_number;
 use crate::fields::Fields as _;
-use edit_formats::one_line;
+use edit_formats::{ellipsize, one_line};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -567,9 +567,7 @@ const RECAP_CHARS: usize = 6000;
 const RECAP_MESSAGE_CHARS: usize = 600;
 
 /// The first `count` characters of `text`.
-pub fn take_chars(text: &str, count: usize) -> String {
-    text.chars().take(count).collect()
-}
+pub use edit_formats::take_chars;
 
 /// What was said before the turn now starting: the person's messages and the agent's answers, the tools it ran
 /// between them, newest kept first up to RECAP_CHARS. Empty when there was nothing before.
@@ -615,11 +613,7 @@ pub fn recap_of(entries: &[Entry]) -> String {
         }
         ran(&mut tools, &mut lines);
         let text = one_line(&one.text);
-        let said = if text.chars().count() > RECAP_MESSAGE_CHARS {
-            format!("{}…", take_chars(&text, RECAP_MESSAGE_CHARS))
-        } else {
-            text
-        };
+        let said = ellipsize(text, RECAP_MESSAGE_CHARS, RECAP_MESSAGE_CHARS);
         let who = if one.kind == "assistant" {
             "You"
         } else if one.by.as_deref() == Some("edit") {
@@ -768,15 +762,11 @@ pub fn summarize_args(args: &Value) -> String {
                 Some(other) => stable(other, false),
                 None => "null".to_owned(),
             };
-            format!("{key}: {}", take_chars(&shown, 60))
+            format!("{key}: {}", edit_formats::prefix(&shown, 60))
         })
         .collect();
     let joined = text.join(" · ");
-    if joined.chars().count() > 140 {
-        format!("{}…", take_chars(&joined, 140))
-    } else {
-        joined
-    }
+    ellipsize(joined, 140, 140)
 }
 
 /// What a failed call's line says: its error, or a batch's summary (its last line).

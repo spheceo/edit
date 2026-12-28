@@ -17,7 +17,7 @@
 //! speaker checks reads them again.
 
 use crate::fields::{Fields as _, WriteFields as _};
-use edit_formats::JoinText as _;
+use edit_formats::{prefix, JoinText as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -450,10 +450,6 @@ fn windows(lines: &[Line]) -> Vec<(usize, usize)> {
     out
 }
 
-fn cut(text: &str, most: usize) -> String {
-    text.chars().take(most).collect()
-}
-
 fn shown(words: &[Word], line: &Line, n: usize) -> String {
     let said: Vec<&str> = words
         .get(line.first..=line.last)
@@ -466,7 +462,7 @@ fn shown(words: &[Word], line: &Line, n: usize) -> String {
         "n{n} [{}]{} {}",
         clock(at),
         if line.mark { " >>" } else { "" },
-        cut(&said.join(" "), 600)
+        prefix(&said.join(" "), 600)
     )
 }
 
@@ -495,7 +491,7 @@ fn sample(words: &[Word], lines: &[Line]) -> Vec<String> {
             Some(format!(
                 "rec {} {}",
                 line.group + 1,
-                cut(&shown(words, line, n), 300)
+                prefix(&shown(words, line, n), 300)
             ))
         })
         .collect()
@@ -584,7 +580,7 @@ async fn read(
     // 1. The cast.
     let mut prompt = json!({
         "title": title,
-        "notes": cut(notes, 4_000),
+        "notes": prefix(notes, 4_000),
         "caseNames": names,
         "recordings": recordings,
         "task": CAST_TASK,
@@ -800,7 +796,13 @@ fn notes_of(dir: &Path) -> String {
     let all: Vec<String> = found
         .items("articles")
         .iter()
-        .map(|one| format!("{}: {}", one.text("title"), cut(one.text("summary"), 1_500)))
+        .map(|one| {
+            format!(
+                "{}: {}",
+                one.text("title"),
+                prefix(one.text("summary"), 1_500)
+            )
+        })
         .collect();
     all.join("\n\n")
 }

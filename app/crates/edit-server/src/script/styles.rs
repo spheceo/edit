@@ -88,10 +88,10 @@ pub fn parse(skill: &Skill) -> Style {
 
 /// `text` cut to its first `most` characters at a word's end.
 fn cut_at_word(text: &str, most: usize) -> String {
-    let cut: String = text.chars().take(most).collect();
+    let cut = edit_formats::prefix(text, most);
     match cut.rfind(char::is_whitespace) {
-        Some(at) => cut.get(..at).unwrap_or(&cut).trim_end().to_owned(),
-        None => cut,
+        Some(at) => cut.get(..at).unwrap_or(cut).trim_end().to_owned(),
+        None => cut.to_owned(),
     }
 }
 

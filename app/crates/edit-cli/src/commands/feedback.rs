@@ -17,21 +17,14 @@ use crate::commands::tool::{answer_text, call_tool};
 use crate::flags::Flags;
 use crate::json::J;
 use crate::short_id::encode;
-use crate::table::terminal_columns;
+use crate::table::{chars, clip, terminal_columns};
 use crate::words::spaced;
 use crate::{obj, out, Fail, Res};
+use edit_formats::take_chars as take;
 
 const USAGE: &str = "usage:
   edit feedback <project|script|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach]] [--json]
   edit feedback done|unfixed|answer <note> \"<words>\" [--project <p> | --script <s>] [--replace] [--json]";
-
-fn chars(text: &str) -> usize {
-    text.chars().count()
-}
-
-fn take(text: &str, most: usize) -> String {
-    text.chars().take(most).collect()
-}
 
 fn replies(note: &J) -> String {
     let count = note.items("replies").len();
@@ -81,14 +74,7 @@ pub fn script_note_line(note: &J, width: usize) -> String {
     );
     let tail = format!("  [{}]", note.text_at("status"));
     let room = width.saturating_sub(chars(&head) + chars(&tail)).max(16);
-    format!(
-        "{head}{}{tail}",
-        if chars(&said) > room {
-            format!("{}…", take(&said, room - 1))
-        } else {
-            said
-        }
-    )
+    format!("{head}{}{tail}", clip(&said, room))
 }
 
 /// 74 → "1:14".
@@ -112,11 +98,11 @@ pub fn note_line(note: &J, width: usize) -> String {
     let at = note
         .number("at")
         .map_or_else(|| "    ".to_owned(), |at| format!("{:>5}", clock(at)));
-    let clip = note
+    let clip_label = note
         .string("clip")
         .map(|clip| format!("{}  ", take(clip, 28)))
         .unwrap_or_default();
-    let head = format!("{at}  {id}  {clip}");
+    let head = format!("{at}  {id}  {clip_label}");
     let author = note.text_at("author");
     let said = format!(
         "{}{}{}",
@@ -139,18 +125,11 @@ pub fn note_line(note: &J, width: usize) -> String {
     } else {
         format!(
             "  [{}…]",
-            take(&status, status_room.saturating_sub(5)).trim_end()
+            edit_formats::prefix(&status, status_room.saturating_sub(5)).trim_end()
         )
     };
     let left = room.saturating_sub(chars(&tail)).max(10);
-    format!(
-        "{head}{}{tail}",
-        if chars(&said) > left {
-            format!("{}…", take(&said, left - 1))
-        } else {
-            said
-        }
-    )
+    format!("{head}{}{tail}", clip(&said, left))
 }
 
 /// What marking a note said, in words: feedback_done answers JSON (how it stands, what changed, a warning).

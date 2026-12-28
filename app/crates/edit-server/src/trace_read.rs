@@ -5,7 +5,7 @@
 //! 96 MB of timings is read and walked in one go there.
 
 pub use crate::fields::json_number as js_value;
-use edit_formats::JoinText as _;
+use edit_formats::{clip, JoinText as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -684,17 +684,6 @@ fn offset(ms: f64) -> String {
         (seconds % 3600) / 60,
         seconds % 60
     )
-}
-
-fn clip(text: &str, most: usize) -> String {
-    let count = text.chars().count();
-    if count <= most {
-        text.to_owned()
-    } else if most <= 1 {
-        text.chars().take(most).collect()
-    } else {
-        format!("{}…", text.chars().take(most - 1).collect::<String>())
-    }
 }
 
 /// `head` then `items`, comma-separated, over as many lines as `width` needs (later lines indented).

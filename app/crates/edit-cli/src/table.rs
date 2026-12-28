@@ -37,18 +37,7 @@ pub fn chars(text: &str) -> usize {
 }
 
 /// `text` in at most `most` characters, cut with "…".
-pub fn clip(text: &str, most: usize) -> String {
-    let count = chars(text);
-    if count <= most {
-        text.to_owned()
-    } else if most <= 1 {
-        text.chars().take(most).collect()
-    } else {
-        let mut out: String = text.chars().take(most - 1).collect();
-        out.push('…');
-        out
-    }
-}
+pub use edit_formats::clip;
 
 /// `text` in at most `most` characters, cut in the middle with "…" (its start and end kept).
 pub fn clip_middle(text: &str, most: usize) -> String {
@@ -58,7 +47,7 @@ pub fn clip_middle(text: &str, most: usize) -> String {
     }
     let end = (most - 1) / 2;
     let start = most - 1 - end;
-    let head: String = text.chars().take(start).collect();
+    let head = edit_formats::prefix(text, start);
     let tail: String = text.chars().skip(count - end).collect();
     format!("{head}…{tail}")
 }

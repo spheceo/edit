@@ -20,7 +20,7 @@
 //! Translated shares start with a fresh export in each requested language.
 
 use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
-use edit_formats::{one_line, JoinText as _};
+use edit_formats::{ellipsize, one_line, prefix, JoinText as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,10 +77,6 @@ fn fixed(value: f64, places: usize) -> String {
 }
 
 /// The first `most` characters of `text`.
-fn first_chars(text: &str, most: usize) -> String {
-    text.chars().take(most).collect()
-}
-
 // ── Each home's fixes under way (changes.ts `taken`, `credited`) ──
 
 #[derive(Clone)]
@@ -353,7 +349,7 @@ pub fn for_reviewer(given: &str) -> String {
     let out = ADDRESSES.replace_all(&out, "[address removed]");
     let out = one_line(&out);
     if out.chars().count() > REVIEW_TEXT_MAX {
-        format!("{}…", first_chars(&out, REVIEW_TEXT_MAX - 1).trim_end())
+        format!("{}…", prefix(&out, REVIEW_TEXT_MAX - 1).trim_end())
     } else {
         out
     }
@@ -389,11 +385,7 @@ pub fn reads_as_rule(text: &str) -> Option<String> {
         .min()
         .map_or(text.len(), |offset| at + offset + 1);
     let sentence = one_line(text.get(from..end).unwrap_or(""));
-    Some(if sentence.chars().count() > 160 {
-        format!("{}…", first_chars(&sentence, 159))
-    } else {
-        sentence
-    })
+    Some(ellipsize(sentence, 160, 159))
 }
 
 /// A reviewer's words as data: one line, quoted, the notes' own markers taken out, at most `most` characters.
@@ -403,11 +395,7 @@ fn quoted(given: &str, most: usize) -> String {
             .replace(UNTRUSTED_OPEN, "")
             .replace(UNTRUSTED_CLOSE, ""),
     );
-    let flat = if flat.chars().count() > most {
-        format!("{}…", first_chars(&flat, most))
-    } else {
-        flat
-    };
+    let flat = ellipsize(flat, most, most);
     Value::String(flat).to_string()
 }
 
@@ -593,11 +581,7 @@ pub async fn done_review(
         .ok_or_else(|| format!("no note {id} on this project's review"))?;
     let claimed = note.unsigned("claimed");
     let changed = fix_for(app, project, &id, by, which, claimed)?;
-    let said = if summary.chars().count() > 1900 {
-        format!("{}…", first_chars(summary, 1899))
-    } else {
-        summary.to_owned()
-    };
+    let said = ellipsize(summary, 1900, 1899);
     let fix = json!({
         "clips": changed.clips,
         "ranges": changed.ranges.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
@@ -732,7 +716,7 @@ fn reviewer_reason(details: &str) -> String {
         })
         .trim();
     if sentence.chars().count() > 180 {
-        first_chars(sentence, 180).trim_end().to_owned()
+        prefix(sentence, 180).trim_end().to_owned()
     } else {
         sentence.to_owned()
     }
@@ -1757,7 +1741,7 @@ pub async fn feedback_done(call: ToolCall) -> Answer {
     let summary = if own.is_none() {
         for_reviewer(&given)
     } else {
-        first_chars(&given, 1900)
+        edit_formats::take_chars(&given, 1900)
     };
     let now = note_now(app, &call.project, &note).await?;
     keeps_summary(&note, now.as_ref(), &summary, &call.args, &call.caller)?;
@@ -1849,7 +1833,7 @@ pub async fn feedback_unfixed(call: ToolCall) -> Answer {
         resolve_app(
             app,
             &call.project,
-            json!({ "projectId": call.project, "id": own, "status": "left", "reason": first_chars(given, 1900) }),
+            json!({ "projectId": call.project, "id": own, "status": "left", "reason": prefix(given, 1900) }),
         )
         .await?;
         note_settled(app, &format!("{PREFIX}{own}"));
@@ -1867,7 +1851,7 @@ pub async fn feedback_reopen(call: ToolCall) -> Answer {
     let note = app_reopen(&call.app, &call.project, asked).await?;
     Ok(text(format!(
         "{asked} is open again (\"{}\"): its pin is back on the picture; do it as any open comment",
-        first_chars(&one_line(note.string("text").unwrap_or_default()), 120)
+        prefix(&one_line(note.string("text").unwrap_or_default()), 120)
     )))
 }
 
@@ -1879,7 +1863,7 @@ pub async fn feedback_answer(call: ToolCall) -> Answer {
     let app = &call.app;
     let now = note_now(app, &call.project, &asked).await?;
     if let Some(own) = app_id_of(&asked) {
-        let summary = format!("Answer: {}", first_chars(&given, 1890));
+        let summary = format!("Answer: {}", prefix(&given, 1890));
         keeps_summary(&asked, now.as_ref(), &summary, &call.args, &call.caller)?;
         need_cloud(app)?;
         resolve_app(

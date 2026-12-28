@@ -16,7 +16,7 @@
 //! Waits read the same live state as the project, script and review routes from the moment the app opens.
 
 use crate::fields::{Fields as _, WriteFields as _};
-use edit_formats::{one_line, JoinText as _};
+use edit_formats::{one_line, take_chars, JoinText as _};
 mod live;
 
 use std::collections::{HashMap, HashSet};
@@ -280,10 +280,6 @@ fn get(value: &AtomicU64) -> u64 {
     value.load(Ordering::Relaxed)
 }
 
-fn chars(text: &str, most: usize) -> String {
-    text.chars().take(most).collect()
-}
-
 /// "about 20 s", "about 4 min" (progress.ts `about`).
 pub fn about(ms: u64) -> String {
     if ms < 60_000 {
@@ -414,7 +410,7 @@ pub fn turn_now(app: &App, project: &str, since: Option<u64>, send: Option<&str>
             let text = after.get(error).map_or("", |entry| entry.text.as_str());
             return Outcome::failed(format!(
                 "the agent's turn ended with an error: {}",
-                chars(text, 300)
+                take_chars(text, 300)
             ));
         }
     }
@@ -423,7 +419,10 @@ pub fn turn_now(app: &App, project: &str, since: Option<u64>, send: Option<&str>
         .map(|entry| entry.text.clone())
         .filter(|text| !text.is_empty());
     let line = match text.as_deref() {
-        Some(text) => format!("the agent's turn ended: {}", chars(&one_line(text), 400)),
+        Some(text) => format!(
+            "the agent's turn ended: {}",
+            take_chars(&one_line(text), 400)
+        ),
         None => "the agent isn't working on it".to_owned(),
     };
     Outcome::done(line).with(json!({ "said": text }))
@@ -637,7 +636,7 @@ pub fn check_feedback(app: &App, spec: &Spec, now: u64) -> Outcome {
     }
     let first = roots
         .first()
-        .map_or_else(String::new, |note| chars(&one_line(&note.text), 200));
+        .map_or_else(String::new, |note| take_chars(&one_line(&note.text), 200));
     Outcome::done(format!(
         "{count} {} note{plural} from {who}{}: “{first}”{}",
         if spec.open { "open" } else { "new" },

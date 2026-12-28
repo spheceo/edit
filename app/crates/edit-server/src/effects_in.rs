@@ -232,7 +232,7 @@ fn copied(dir: &Path, into: &Path, edits: &BTreeMap<String, String>) -> Result<(
 
 /// The folder an effect's copy in `code` goes by: names are at most 40 characters.
 fn copy_name(name: &str, code: &str) -> String {
-    let own: String = name.chars().take(39 - code.len()).collect();
+    let own = edit_formats::prefix(name, 39 - code.len());
     format!("{own}-{code}")
 }
 

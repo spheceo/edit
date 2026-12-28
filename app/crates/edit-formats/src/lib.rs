@@ -65,6 +65,75 @@ pub trait JoinText: Iterator + Sized {
 
 impl<I: Iterator> JoinText for I {}
 
+/// The first Unicode scalar values, borrowed. A short preview should
+/// never require a copy or scan of the rest of a large tool result.
+pub fn prefix(text: &str, count: usize) -> &str {
+    if text.len() <= count {
+        return text;
+    }
+    text.char_indices()
+        .nth(count)
+        .and_then(|(at, _)| text.get(..at))
+        .unwrap_or(text)
+}
+
+pub fn take_chars(text: &str, count: usize) -> String {
+    prefix(text, count).to_owned()
+}
+
+/// Append an ellipsis only if the text exceeds the limit. Callers choose
+/// how many characters to keep, since some displays reserve room for it.
+pub fn ellipsize<'a>(
+    text: impl Into<std::borrow::Cow<'a, str>>,
+    limit: usize,
+    keep: usize,
+) -> String {
+    let text = text.into();
+    let keep = keep.min(limit);
+    let head = prefix(&text, keep);
+    let rest = text.get(head.len()..).unwrap_or_default();
+    if rest.chars().nth(limit - keep).is_some() {
+        format!("{head}…")
+    } else {
+        text.into_owned()
+    }
+}
+
+/// Fit a column. A single available character shows the first letter.
+pub fn clip(text: &str, width: usize) -> String {
+    if width <= 1 {
+        take_chars(text, width)
+    } else {
+        ellipsize(text, width, width - 1)
+    }
+}
+
+#[test]
+fn previews_respect_unicode_and_the_space_each_caller_reserves() {
+    for text in ["", "a", "雪𐐀🎈", "İe\u{301}字 and words\n🦀"] {
+        for limit in 0..=text.len() + 1 {
+            let old = |n| text.chars().take(n).collect::<String>();
+            assert_eq!(prefix(text, limit), old(limit));
+            for kept in [limit, limit.saturating_sub(1), limit.saturating_sub(3)] {
+                let expected = if text.chars().count() > limit {
+                    old(kept) + "…"
+                } else {
+                    text.to_owned()
+                };
+                assert_eq!(ellipsize(text, limit, kept), expected);
+                assert_eq!(ellipsize(text.to_owned(), limit, kept), expected);
+            }
+            let column = if text.chars().count() > limit && limit > 1 {
+                old(limit - 1) + "…"
+            } else {
+                old(limit)
+            };
+            assert_eq!(clip(text, limit), column);
+        }
+    }
+    assert_eq!(ellipsize("ok", usize::MAX, 0), "ok");
+}
+
 /// Trim both ends and collapse runs of Unicode whitespace to a single space.
 pub fn one_line(text: &str) -> String {
     text.split_whitespace().join_text(" ")

@@ -164,12 +164,7 @@ fn round(ms: f64) -> f64 {
 }
 
 fn clip(text: &str) -> String {
-    let scrubbed = diag::scrub(text);
-    if scrubbed.chars().count() <= 300 {
-        scrubbed
-    } else {
-        format!("{}…", scrubbed.chars().take(299).collect::<String>())
-    }
+    edit_formats::ellipsize(diag::scrub(text), 300, 299)
 }
 
 fn random_letters(count: usize) -> String {

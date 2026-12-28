@@ -19,7 +19,7 @@
 //! most `WAIT` for that read (1.5 s for 153 asks) and is saved either way, the read going on behind it for the next.
 
 use crate::fields::Fields as _;
-use edit_formats::JoinText as _;
+use edit_formats::{ellipsize, one_line};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -215,11 +215,7 @@ fn alike<'a>(lesson: &DraftLesson, others: &[&'a Asked]) -> Vec<&'a Asked> {
 }
 
 fn short(text: &str, most: usize) -> String {
-    let line = text.split_whitespace().join_text(" ");
-    if line.chars().count() <= most {
-        return line;
-    }
-    format!("{}…", line.chars().take(most).collect::<String>())
+    ellipsize(one_line(text), most, most)
 }
 
 /// What `draft_teaching` adds to its answer; "" when nothing like it was asked for before.

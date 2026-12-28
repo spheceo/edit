@@ -71,9 +71,7 @@ pub fn float(value: i64) -> f64 {
 }
 
 /// A text's first `count` characters.
-pub fn head(text: &str, count: usize) -> String {
-    text.chars().take(count).collect()
-}
+pub use edit_formats::take_chars as head;
 
 impl<'a> View<'a> {
     pub fn new(project: &'a Project) -> Self {

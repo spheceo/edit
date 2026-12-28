@@ -225,11 +225,7 @@ fn day(ms: u64) -> String {
 }
 
 fn cut(text: &str, most: usize) -> String {
-    let text = text.trim();
-    if text.chars().count() <= most {
-        return text.to_owned();
-    }
-    format!("{}…", text.chars().take(most).collect::<String>())
+    edit_formats::ellipsize(text.trim(), most, most)
 }
 
 fn channel_text(app: &App, key: Option<&str>) -> String {

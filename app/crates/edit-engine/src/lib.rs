@@ -41,6 +41,7 @@ pub mod player;
 mod preroll;
 pub mod probe;
 pub mod render;
+mod samples;
 pub mod screen_text;
 pub mod seats;
 pub mod sheet;

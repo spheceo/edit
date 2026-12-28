@@ -574,12 +574,7 @@ impl VideoReader {
     /// Small frames for face and text finders (Vision on a Mac, YuNet
     /// elsewhere), using FFmpeg's ranged input for cloud media and
     /// AVFoundation for local files on a Mac, just as timeline rendering does.
-    pub(crate) fn analysis(path: &Path, width: u32, height: u32) -> Self {
-        Self::analysis_at(path, width, height, 30.0)
-    }
-
-    /// As `analysis`, each frame asked for the file's own frame at `fps` (its
-    /// rate): a read that must land on the frame where something changes.
+    /// Each frame is requested at the source's time in units of `fps`.
     pub(crate) fn analysis_at(path: &Path, width: u32, height: u32, fps: f64) -> Self {
         Self::open(Source {
             key: DecodeKey {

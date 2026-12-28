@@ -5,11 +5,8 @@
 //! ends (its id, outcome, time, what it waited on, where the time went), and a line for a stage that failed or took
 //! 2 s or more.
 //!
-//! - `step(name, work)` / `wait(what, work)` time `work` under the CURRENT span (a task-local, or the thread's for
-//!   sync code: `within`, `within_sync`); with no current span they just run it.
 //! - A span marked waiting for part of its life: `span.waiting("the encoder")` … `span.working()`. Waiting rolls
 //!   up: a job's wait is all its stages' waits (by what), and work is its time less that.
-//! - A hot loop is never a span each: `span.tally("decode").add(ms, wait_ms)`, written as one span when its parent ends.
 //! - Work timed somewhere else (the engine) is told after it ends: `span.record(name, ms, …)`. The engine's own
 //!   timings of a project land under the span that claims that project now (`engine_into`).
 //! - `quiet`: a job said in the log only when it fails or is slow; `silent`: never.
@@ -19,7 +16,6 @@
 
 use crate::fields::{js_number, js_number_opt, json_number, Fields as _};
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, LazyLock};
@@ -145,7 +141,7 @@ pub struct Options {
     pub silent: bool,
     /// A job's start (ms since the epoch) when it was known to be one only after it began; never later than now.
     pub started_at: Option<u64>,
-    /// A job's parent span (the current span when none).
+    /// A job's parent span.
     pub parent: Option<Span>,
 }
 
@@ -212,15 +208,6 @@ fn base36(value: u64) -> String {
 
 // ---------------------------------------------------------------- spans
 
-#[derive(Default)]
-struct TallyNow {
-    n: u64,
-    ms: f64,
-    max: f64,
-    wait: f64,
-    start: f64,
-}
-
 /// The engine reports completed stages, usually many chunks and then the
 /// stage wrapping them. Count repeat names over the same bounded history.
 #[derive(Default)]
@@ -269,7 +256,6 @@ struct NodeState {
     /// Waits rolled up from what's under it, and its own marked ones, by what (in the order first seen).
     waits_by: Vec<(String, f64)>,
     waiting_for: Option<(String, Instant)>,
-    tallies: Vec<(String, TallyNow)>,
     /// A job's: time by stage name, for its line.
     stages: Vec<(String, f64)>,
     child_ms: f64,
@@ -321,51 +307,12 @@ struct Node {
 #[derive(Clone)]
 pub struct Span(Arc<Node>);
 
-/// One tally of a hot loop's steps (`Span::tally`).
-pub struct Tally {
-    span: Span,
-    name: String,
-}
-
-impl Tally {
-    pub fn add(&self, ms: f64, wait_ms: f64) {
-        let mut state = self.span.0.state.lock();
-        let at = match state.tallies.iter().position(|(one, _)| *one == self.name) {
-            Some(at) => at,
-            None => {
-                state.tallies.push((
-                    self.name.clone(),
-                    TallyNow {
-                        start: crate::files::now_ms() as f64 - ms,
-                        ..TallyNow::default()
-                    },
-                ));
-                state.tallies.len() - 1
-            }
-        };
-        if let Some((_, one)) = state.tallies.get_mut(at) {
-            one.n += 1;
-            one.ms += ms;
-            one.wait += wait_ms;
-            one.max = one.max.max(ms);
-        }
-    }
-}
-
 impl Span {
-    fn new(
-        kind: &str,
-        name: &str,
-        up: Option<&Span>,
-        options: Options,
-        is_wait: bool,
-        started_by: Option<&Span>,
-    ) -> Self {
+    fn new(kind: &str, name: &str, up: Option<&Span>, options: Options, is_wait: bool) -> Self {
         let own_job = up.is_none();
         let id = if own_job {
             options
                 .id
-                .clone()
                 .unwrap_or_else(|| format!("{kind}-{}", random_letters(6)))
         } else {
             span_id()
@@ -385,20 +332,19 @@ impl Span {
             .unwrap_or_else(Instant::now);
         let area = options
             .area
-            .clone()
             .or_else(|| up.map(|up| up.0.area.clone()))
             .unwrap_or_else(|| kind.to_owned());
         let span = Self(Arc::new(Node {
             id: id.clone(),
             job,
             parent: up
-                .map(|up| up.0.id.clone())
-                .or_else(|| started_by.map(|by| by.0.id.clone())),
+                .or(options.parent.as_ref())
+                .map(|parent| parent.0.id.clone()),
             kind: kind.to_owned(),
             name: name.to_owned(),
-            subject: options.subject.clone(),
-            key: if own_job { options.key.clone() } else { None },
-            title: if own_job { options.title.clone() } else { None },
+            subject: options.subject,
+            key: if own_job { options.key } else { None },
+            title: if own_job { options.title } else { None },
             start,
             began,
             is_wait,
@@ -408,13 +354,12 @@ impl Span {
             root,
             up: up.cloned(),
             state: Mutex::new(NodeState {
-                attrs: options.attrs.clone(),
+                attrs: options.attrs,
                 ..NodeState::default()
             }),
         }));
         let mut registry = REGISTRY.lock();
         if own_job {
-            registry.open.insert(id.clone(), span.clone());
             if let Some(subject) = &span.0.subject {
                 let key = format!("{kind}\u{0}{subject}");
                 registry.recent.retain(|(one, _)| *one != key);
@@ -437,22 +382,6 @@ impl Span {
         &self.0.id
     }
 
-    pub fn job_id(&self) -> &str {
-        &self.0.job
-    }
-
-    pub fn kind(&self) -> &str {
-        &self.0.kind
-    }
-
-    pub fn subject(&self) -> Option<&str> {
-        self.0.subject.as_deref()
-    }
-
-    pub fn start(&self) -> u64 {
-        self.0.start
-    }
-
     pub fn ended(&self) -> bool {
         self.0.state.lock().done
     }
@@ -465,31 +394,13 @@ impl Span {
     /// A stage under it, open until its `end`.
     pub fn child(&self, name: &str, mut options: Options) -> Span {
         options.subject = options.subject.or_else(|| self.0.subject.clone());
-        Span::new(&self.0.kind, name, Some(self), options, false, None)
+        Span::new(&self.0.kind, name, Some(self), options, false)
     }
 
     /// A wait under it for `what`, open until its `end`.
     pub fn wait_span(&self, what: &str, mut options: Options) -> Span {
         options.subject = options.subject.or_else(|| self.0.subject.clone());
-        Span::new(&self.0.kind, what, Some(self), options, true, None)
-    }
-
-    /// Runs `work` as a stage under it; ends as `work` does.
-    pub async fn step<T, E: std::fmt::Display>(
-        &self,
-        name: &str,
-        work: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, E> {
-        run(self.child(name, Options::default()), work).await
-    }
-
-    /// Runs `work` as a wait under it for `what`; ends as `work` does.
-    pub async fn wait<T, E: std::fmt::Display>(
-        &self,
-        what: &str,
-        work: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, E> {
-        run(self.wait_span(what, Options::default()), work).await
+        Span::new(&self.0.kind, what, Some(self), options, true)
     }
 
     /// From now it waits for `what` (until `working`, another `waiting`, or its end).
@@ -535,14 +446,6 @@ impl Span {
         self
     }
 
-    /// A hot loop's steps, counted under it and written as one span when it ends.
-    pub fn tally(&self, name: &str) -> Tally {
-        Tally {
-            span: self.clone(),
-            name: name.to_owned(),
-        }
-    }
-
     fn note_stage(&self, name: &str, ms: f64) {
         let mut state = self.0.state.lock();
         add_to(&mut state.stages, name, ms);
@@ -553,47 +456,6 @@ impl Span {
             return;
         }
         add_to(&mut self.0.state.lock().waits_by, what, ms);
-    }
-
-    fn reported_stage(
-        &self,
-        name: &str,
-        start: f64,
-        ms: f64,
-        wait_ms: f64,
-        outcome: &str,
-    ) -> SpanRecord {
-        SpanRecord {
-            id: span_id(),
-            job: self.0.job.clone(),
-            parent: Some(self.0.id.clone()),
-            kind: self.0.kind.clone(),
-            name: name.to_owned(),
-            subject: self.0.subject.clone(),
-            key: None,
-            title: None,
-            start: start.round(),
-            ms: round(ms),
-            wait_ms: round(wait_ms),
-            waits: None,
-            wait: None,
-            outcome: outcome.to_owned(),
-            reason: None,
-            attrs: None,
-            n: None,
-            max_ms: None,
-            after: None,
-        }
-    }
-
-    fn write_stage(&self, stage: &SpanRecord, own: f64, wait_ms: f64) {
-        write(stage);
-        self.root().note_stage(&stage.name, own);
-        let mut state = self.0.state.lock();
-        state.child_ms += own;
-        if wait_ms > 0.0 {
-            add_to(&mut state.waits_by, &stage.name, wait_ms);
-        }
     }
 
     /// A stage that ran elsewhere and has ended (the engine's): `ms` long, ending now.
@@ -610,12 +472,36 @@ impl Span {
         let start = end - ms;
         let held = self.0.state.lock().told.record(name, start, end);
         let record = SpanRecord {
+            id: span_id(),
+            job: self.0.job.clone(),
+            parent: Some(self.0.id.clone()),
+            kind: self.0.kind.clone(),
+            name: name.to_owned(),
+            subject: self.0.subject.clone(),
+            key: None,
+            title: None,
+            start: start.round(),
+            ms: round(ms),
+            wait_ms: round(wait_ms.min(ms)),
+            waits: None,
+            wait: None,
+            outcome: outcome.to_owned(),
             reason: reason.map(clip),
             attrs: attrs.filter(|attrs| !attrs.is_empty()),
+            n: None,
+            max_ms: None,
             after: Some(true),
-            ..self.reported_stage(name, start, ms, wait_ms.min(ms), outcome)
         };
-        self.write_stage(&record, (ms - held).max(0.0), wait_ms);
+        write(&record);
+        let own = (ms - held).max(0.0);
+        self.root().note_stage(name, own);
+        {
+            let mut state = self.0.state.lock();
+            state.child_ms += own;
+            if wait_ms > 0.0 {
+                add_to(&mut state.waits_by, name, wait_ms);
+            }
+        }
         self.said(&record);
     }
 
@@ -631,15 +517,6 @@ impl Span {
         self.working();
         REGISTRY.lock().live.remove(&self.0.id);
         let ms = self.elapsed();
-        let tallies = std::mem::take(&mut self.0.state.lock().tallies);
-        for (name, one) in tallies {
-            let record = SpanRecord {
-                n: Some(one.n),
-                max_ms: Some(round(one.max)),
-                ..self.reported_stage(&name, one.start, one.ms, one.wait, "ok")
-            };
-            self.write_stage(&record, one.ms, one.wait);
-        }
         let (waits_by, attrs, child_ms) = {
             let mut state = self.0.state.lock();
             self.count_own_wait(ms, &mut state.waits_by);
@@ -648,10 +525,7 @@ impl Span {
         let record = self.as_record(ms, &waits_by, attrs, Some((outcome, reason)));
         write(&record);
         match &self.0.root {
-            None => {
-                REGISTRY.lock().open.remove(&self.0.id);
-                self.summary(&record);
-            }
+            None => self.summary(&record),
             Some(root) => {
                 let (stage, own) = if self.0.is_wait {
                     (format!("waiting for {}", self.0.name), ms)
@@ -836,75 +710,15 @@ impl Span {
     }
 }
 
-async fn run<T, E: std::fmt::Display>(
-    span: Span,
-    work: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    let result = within(Some(span.clone()), work).await;
-    match &result {
-        Ok(_) => span.end("ok", None),
-        Err(error) => span.fail(&error.to_string()),
-    }
-    result
-}
-
-// ---------------------------------------------------------------- the current span
-
-tokio::task_local! {
-    static CURRENT: Option<Span>;
-}
-
-/// The current task’s span.
-pub fn current() -> Option<Span> {
-    CURRENT.try_with(Clone::clone).ok().flatten()
-}
-
-/// Runs `work` with `span` as the current span (`None`: none).
-pub async fn within<F: Future>(span: Option<Span>, work: F) -> F::Output {
-    CURRENT.scope(span, work).await
-}
-
-/// Starts a job: work with an id of its own. Under the current span (or `options.parent`), that span is its parent.
+/// Start a job with its own id and an optional parent span.
 pub fn job(kind: &str, name: &str, options: Options) -> Span {
-    let parent = options.parent.clone().or_else(current);
-    Span::new(kind, name, None, options, false, parent.as_ref())
-}
-
-/// Runs `work` as a stage of the current span; with none, just runs it.
-pub async fn step<T, E: std::fmt::Display>(
-    name: &str,
-    work: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    match current() {
-        Some(under) => under.step(name, work).await,
-        None => work.await,
-    }
-}
-
-/// Runs `work` as a wait of the current span for `what`; with none, just runs it.
-pub async fn wait<T, E: std::fmt::Display>(
-    what: &str,
-    work: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    match current() {
-        Some(under) => under.wait(what, work).await,
-        None => work.await,
-    }
-}
-
-/// Facts onto the current span, if any.
-pub fn attrs(given: Attrs) {
-    if let Some(span) = current() {
-        span.set(given);
-    }
+    Span::new(kind, name, None, options, false)
 }
 
 // ---------------------------------------------------------------- open spans
 
 #[derive(Default)]
 struct Registry {
-    /// Jobs open now, by id.
-    open: HashMap<String, Span>,
     /// Every span open now, by id.
     live: HashMap<String, Span>,
     /// The latest job of each kind on each subject, open or ended.
@@ -919,9 +733,13 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registr
 pub fn find(kind: &str, subject: &str) -> Option<Span> {
     REGISTRY
         .lock()
-        .open
+        .live
         .values()
-        .filter(|span| span.0.kind == kind && span.0.subject.as_deref() == Some(subject))
+        .filter(|span| {
+            span.0.root.is_none()
+                && span.0.kind == kind
+                && span.0.subject.as_deref() == Some(subject)
+        })
         .max_by_key(|span| span.0.start)
         .cloned()
 }
@@ -1238,16 +1056,13 @@ mod tests {
 
     #[test]
     fn active_and_completed_records_agree_on_waits_and_attributes() {
-        let job = Span::new(
+        let job = job(
             "capture",
             "job",
-            None,
             Options {
                 quiet: true,
                 ..Options::default()
             },
-            false,
-            None,
         );
         let span = job.wait_span("codec", Options::default());
         span.set(Map::from_iter([("size".to_owned(), Value::from(3))]));
@@ -1277,21 +1092,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
         let writer = Writer::start(&path, ROTATE_BYTES, ROTATE_KEPT).unwrap();
-        let job = Span::new(
+        let job = job(
             "export",
             "export",
-            None,
             Options {
                 id: Some("export-abc123".to_owned()),
                 subject: Some("p1".to_owned()),
                 quiet: true,
                 ..Options::default()
             },
-            false,
-            None,
         );
         let stage = job.child("render", Options::default());
         let wait = stage.wait_span("the encoder", Options::default());
+        assert_eq!(find("export", "p1").unwrap().id(), job.id());
+        let nested = super::job(
+            "cache",
+            "fetch",
+            Options {
+                parent: Some(stage.clone()),
+                silent: true,
+                ..Options::default()
+            },
+        );
+        assert_eq!(nested.snapshot().parent.as_deref(), Some(stage.id()));
+        nested.end("ok", None);
         std::thread::sleep(Duration::from_millis(5));
         wait.end("ok", None);
         stage.end("ok", None);

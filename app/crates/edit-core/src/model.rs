@@ -989,13 +989,13 @@ impl Clip {
 /// A printed photo's border and drop shadow (project pixels).
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+// Keep default on fields that skip serialization as well. The web type
+// generator uses both attributes to recognize optional properties.
+#[serde(default)]
 pub struct PhotoFrame {
-    #[serde(default = "frame_width")]
     pub width: f32,
-    #[serde(default = "frame_color")]
     pub color: Rgba,
     /// How dark the shadow is under the photo (0 none, 1 black).
-    #[serde(default = "frame_shadow")]
     pub shadow: f32,
     /// Rounded image corners, project pixels (zero keeps square corners).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1003,6 +1003,18 @@ pub struct PhotoFrame {
     /// Soft light around the white frame (zero is off).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub glow: f32,
+}
+
+impl Default for PhotoFrame {
+    fn default() -> Self {
+        Self {
+            width: 12.0,
+            color: Rgba([0.08, 0.08, 0.08, 1.0]),
+            shadow: 0.55,
+            radius: 0.0,
+            glow: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1019,18 +1031,6 @@ impl BlendMode {
     pub fn is_normal(&self) -> bool {
         *self == Self::Normal
     }
-}
-
-fn frame_width() -> f32 {
-    12.0
-}
-
-fn frame_color() -> Rgba {
-    Rgba([0.08, 0.08, 0.08, 1.0])
-}
-
-fn frame_shadow() -> f32 {
-    0.55
 }
 
 /// A muted stretch of an audio clip's source, in seconds of the media.
@@ -1129,14 +1129,11 @@ pub fn held_gain(mutes: &[Mute], lowered: &[Lowered], time: f64) -> f64 {
 /// How much of a picture is cut off each side, as shares of its width and height.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct Crop {
-    #[serde(default)]
     pub left: f32,
-    #[serde(default)]
     pub right: f32,
-    #[serde(default)]
     pub top: f32,
-    #[serde(default)]
     pub bottom: f32,
 }
 
@@ -1286,34 +1283,25 @@ pub enum ClipContent {
 /// How a waveform looks. Sizes are project pixels.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct WaveformStyle {
-    #[serde(default)]
     pub kind: WaveformKind,
-    #[serde(default = "default_wave_color")]
     pub color: Rgba,
     /// Bars across the width (bars).
-    #[serde(default = "default_wave_bars")]
     pub bars: u32,
     /// Tangled strands (line).
-    #[serde(default = "default_wave_strands")]
     pub strands: u32,
     /// Across all the bars.
-    #[serde(default = "default_wave_width")]
     pub width: f32,
     /// The tallest bar, top to bottom.
-    #[serde(default = "default_wave_height")]
     pub height: f32,
     /// Each bar's share of its slot (the rest is the gap), 0..1.
-    #[serde(default = "default_wave_fill")]
     pub fill: f32,
     /// Seconds of sound across the width, centred on now.
-    #[serde(default = "default_wave_window")]
     pub window: f32,
     /// Multiplies the sound's level before drawing.
-    #[serde(default = "one_f32")]
     pub gain: f32,
     /// The house glow, in the waveform's colour unless set.
-    #[serde(default)]
     pub glow: Glow,
 }
 
@@ -1328,45 +1316,17 @@ pub enum WaveformKind {
     Bars,
 }
 
-fn default_wave_color() -> Rgba {
-    Rgba([1.0, 0.03, 0.03, 1.0])
-}
-
-fn default_wave_bars() -> u32 {
-    48
-}
-
-fn default_wave_strands() -> u32 {
-    2
-}
-
-fn default_wave_width() -> f32 {
-    1400.0
-}
-
-fn default_wave_height() -> f32 {
-    360.0
-}
-
-fn default_wave_fill() -> f32 {
-    0.5
-}
-
-fn default_wave_window() -> f32 {
-    1.6
-}
-
 impl Default for WaveformStyle {
     fn default() -> Self {
         Self {
             kind: WaveformKind::default(),
-            color: default_wave_color(),
-            bars: default_wave_bars(),
-            strands: default_wave_strands(),
-            width: default_wave_width(),
-            height: default_wave_height(),
-            fill: default_wave_fill(),
-            window: default_wave_window(),
+            color: Rgba([1.0, 0.03, 0.03, 1.0]),
+            bars: 48,
+            strands: 2,
+            width: 1400.0,
+            height: 360.0,
+            fill: 0.5,
+            window: 1.6,
             gain: 1.0,
             glow: Glow::default(),
         }
@@ -1398,15 +1358,12 @@ impl Rgba {
 /// Offsets are project pixels from the frame centre; scale is a multiplier.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct Transform {
-    #[serde(default)]
     pub x: f32,
-    #[serde(default)]
     pub y: f32,
-    #[serde(default = "one_f32")]
     pub scale: f32,
     /// Degrees, clockwise.
-    #[serde(default)]
     pub rotation: f32,
     /// A little handheld camera shake: how far it wanders, in project pixels (0 = still).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1439,22 +1396,16 @@ impl Default for Transform {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct TextStyle {
-    #[serde(default = "default_font")]
     pub font: String,
-    #[serde(default = "default_weight")]
     pub weight: u16,
     /// Project pixels.
-    #[serde(default = "default_size")]
     pub size: f32,
-    #[serde(default = "white")]
     pub color: Rgba,
     /// Extra pixels between glyphs.
-    #[serde(default)]
     pub tracking: f32,
-    #[serde(default = "default_line_height")]
     pub line_height: f32,
-    #[serde(default)]
     pub glow: Glow,
     /// Wrap lines wider than this many project pixels (subtitles). `None` = only at newlines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1506,27 +1457,35 @@ impl TextAlign {
 /// A callout's line: from (x, y) to the nearest edge of the text's box.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct Leader {
     /// The point it starts from: project pixels from the frame centre (y down).
-    #[serde(default)]
     pub x: f32,
-    #[serde(default)]
     pub y: f32,
     /// Project pixels.
-    #[serde(default = "default_leader_width")]
     pub width: f32,
-    #[serde(default = "default_leader_color")]
     pub color: Rgba,
     /// Frames from the clip's start it takes to draw from the point to the box.
-    #[serde(default = "default_leader_draw")]
     pub draw: f32,
     /// Where it meets the box.
-    #[serde(default)]
     pub attach: LeaderAttach,
     /// Frames the box (and its words, which start their animation then)
     /// takes to fade in once the line reaches it.
-    #[serde(default = "default_leader_fade")]
     pub fade: f32,
+}
+
+impl Default for Leader {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 3.0,
+            color: Rgba([1.0, 0.1, 0.1, 1.0]),
+            draw: 10.0,
+            attach: LeaderAttach::Nearest,
+            fade: 8.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1538,22 +1497,6 @@ pub enum LeaderAttach {
     Nearest,
     /// The middle of the box's side facing the point (a box off to the side).
     Side,
-}
-
-fn default_leader_fade() -> f32 {
-    8.0
-}
-
-fn default_leader_width() -> f32 {
-    3.0
-}
-
-fn default_leader_color() -> Rgba {
-    Rgba([1.0, 0.1, 0.1, 1.0])
-}
-
-fn default_leader_draw() -> f32 {
-    10.0
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -1574,45 +1517,25 @@ fn default_label_size() -> f32 {
 /// Behind-the-text box, sized to the lines plus padding (project pixels).
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct TextBox {
-    #[serde(default = "black")]
     pub color: Rgba,
-    #[serde(default = "default_box_opacity")]
     pub opacity: f32,
-    #[serde(default = "default_pad_x")]
     pub pad_x: f32,
-    #[serde(default = "default_pad_y")]
     pub pad_y: f32,
     /// A line around the box, outside it (project pixels; 0 = none).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub border: f32,
-    #[serde(default = "white")]
     pub border_color: Rgba,
-}
-
-fn black() -> Rgba {
-    Rgba::BLACK
-}
-
-fn default_box_opacity() -> f32 {
-    0.75
-}
-
-fn default_pad_x() -> f32 {
-    12.0
-}
-
-fn default_pad_y() -> f32 {
-    8.0
 }
 
 impl Default for TextBox {
     fn default() -> Self {
         Self {
             color: Rgba::BLACK,
-            opacity: default_box_opacity(),
-            pad_x: default_pad_x(),
-            pad_y: default_pad_y(),
+            opacity: 0.75,
+            pad_x: 12.0,
+            pad_y: 8.0,
             border: 0.0,
             border_color: Rgba::WHITE,
         }
@@ -1623,81 +1546,40 @@ impl Default for TextBox {
 /// Text in a box: the box casts it.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct TextShadow {
-    #[serde(default = "black")]
     pub color: Rgba,
-    #[serde(default = "default_shadow_opacity")]
     pub opacity: f32,
-    #[serde(default = "default_shadow_distance")]
     pub distance: f32,
-    #[serde(default = "default_shadow_angle")]
     pub angle: f32,
     /// How far the text is grown before blurring.
-    #[serde(default = "default_shadow_size")]
     pub size: f32,
     /// Blur radius.
-    #[serde(default = "default_shadow_blur")]
     pub blur: f32,
-}
-
-fn default_shadow_opacity() -> f32 {
-    0.65
-}
-
-fn default_shadow_distance() -> f32 {
-    3.0
-}
-
-fn default_shadow_angle() -> f32 {
-    112.0
-}
-
-fn default_shadow_size() -> f32 {
-    6.0
-}
-
-fn default_shadow_blur() -> f32 {
-    8.0
 }
 
 impl Default for TextShadow {
     fn default() -> Self {
         Self {
             color: Rgba::BLACK,
-            opacity: default_shadow_opacity(),
-            distance: default_shadow_distance(),
-            angle: default_shadow_angle(),
-            size: default_shadow_size(),
-            blur: default_shadow_blur(),
+            opacity: 0.65,
+            distance: 3.0,
+            angle: 112.0,
+            size: 6.0,
+            blur: 8.0,
         }
     }
-}
-
-fn default_font() -> String {
-    "Geist".to_owned()
-}
-
-fn default_weight() -> u16 {
-    700
-}
-
-fn default_size() -> f32 {
-    96.0
-}
-
-fn default_line_height() -> f32 {
-    1.15
 }
 
 impl Default for TextStyle {
     fn default() -> Self {
         Self {
-            font: default_font(),
-            weight: default_weight(),
-            size: default_size(),
+            font: "Geist".to_owned(),
+            weight: 700,
+            size: 96.0,
             color: Rgba::WHITE,
             tracking: 0.0,
-            line_height: default_line_height(),
+            line_height: 1.15,
             glow: Glow::default(),
             max_width: None,
             background: None,
@@ -1714,30 +1596,15 @@ impl Default for TextStyle {
 /// (the house style carried over from Repack's subtitles).
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct Glow {
-    #[serde(default = "yes")]
     pub enabled: bool,
     /// `None` follows the text colour.
-    #[serde(default)]
     pub color: Option<Rgba>,
     /// Blur in project pixels at 1080p scale (CSS text-shadow radius of the wide layer).
-    #[serde(default = "default_glow_radius")]
     pub radius: f32,
     /// Opacity of each layer: 0 = invisible, 1 = solid.
-    #[serde(default = "default_glow_strength")]
     pub strength: f32,
-}
-
-fn yes() -> bool {
-    true
-}
-
-fn default_glow_radius() -> f32 {
-    46.0
-}
-
-fn default_glow_strength() -> f32 {
-    0.5
 }
 
 impl Default for Glow {
@@ -1745,8 +1612,8 @@ impl Default for Glow {
         Self {
             enabled: true,
             color: None,
-            radius: default_glow_radius(),
-            strength: default_glow_strength(),
+            radius: 46.0,
+            strength: 0.5,
         }
     }
 }
@@ -1777,31 +1644,21 @@ pub enum TextPreset {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct TextAnimation {
-    #[serde(default)]
     pub preset: TextPreset,
     /// Frames for one glyph (or the whole block for `fade`) to finish.
-    #[serde(default = "default_anim_duration")]
     pub duration: f32,
     /// Frames between consecutive glyph starts.
-    #[serde(default = "default_stagger")]
     pub stagger: f32,
-}
-
-fn default_anim_duration() -> f32 {
-    12.0
-}
-
-fn default_stagger() -> f32 {
-    1.5
 }
 
 impl Default for TextAnimation {
     fn default() -> Self {
         Self {
             preset: TextPreset::None,
-            duration: default_anim_duration(),
-            stagger: default_stagger(),
+            duration: 12.0,
+            stagger: 1.5,
         }
     }
 }
@@ -2006,21 +1863,17 @@ impl Shake {
 /// A basic grade. All zeros (and a vignette of size 1, round, centred) is identity.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct Grade {
     /// Stops.
-    #[serde(default)]
     pub exposure: f32,
     /// -1..1.
-    #[serde(default)]
     pub contrast: f32,
     /// -1..1 (-1 = greyscale).
-    #[serde(default)]
     pub saturation: f32,
     /// -1 (cool) .. 1 (warm).
-    #[serde(default)]
     pub temperature: f32,
     /// 0..1.
-    #[serde(default)]
     pub vignette: f32,
     /// Where the vignette's light falls: project pixels from the frame centre
     /// (y down), so it can sit on a person and follow them.
@@ -2106,32 +1959,22 @@ impl Default for Grade {
 /// a new pattern every frame, with only a touch of colour split.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct Glitch {
     /// How far the bands slide at most, in pixels at 1080p (0 = off).
-    #[serde(default)]
     pub amount: f32,
     /// How many bands the frame is cut into.
-    #[serde(default = "default_glitch_slices")]
     pub slices: f32,
     /// Colour split as a share of each band's slide (0 = none).
-    #[serde(default = "default_glitch_rgb")]
     pub rgb: f32,
-}
-
-fn default_glitch_slices() -> f32 {
-    6.0
-}
-
-fn default_glitch_rgb() -> f32 {
-    0.08
 }
 
 impl Default for Glitch {
     fn default() -> Self {
         Self {
             amount: 0.0,
-            slices: default_glitch_slices(),
-            rgb: default_glitch_rgb(),
+            slices: 6.0,
+            rgb: 0.08,
         }
     }
 }
@@ -3077,6 +2920,49 @@ fn content_finite(content: &ClipContent) -> bool {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+
+    #[test]
+    fn older_partial_styles_keep_the_same_appearance() {
+        let text: TextStyle = serde_json::from_str(
+            r#"{"font":"Custom","shadow":{},"glow":{"enabled":false},"background":{},"leader":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (text.font.as_str(), text.weight, text.size),
+            ("Custom", 700, 96.0)
+        );
+        assert_eq!(
+            (text.glow.enabled, text.glow.radius, text.glow.strength),
+            (false, 46.0, 0.5)
+        );
+        let shadow = text.shadow.unwrap();
+        assert_eq!(
+            (shadow.angle, shadow.opacity, shadow.distance),
+            (112.0, 0.65, 3.0)
+        );
+        let background = text.background.unwrap();
+        assert_eq!(
+            (background.pad_x, background.pad_y, background.opacity),
+            (12.0, 8.0, 0.75)
+        );
+        let leader = text.leader.unwrap();
+        assert_eq!(
+            (leader.attach, leader.fade, leader.width),
+            (LeaderAttach::Nearest, 8.0, 3.0)
+        );
+        let wave: WaveformStyle = serde_json::from_str(r#"{"bars":12}"#).unwrap();
+        assert_eq!(
+            (wave.bars, wave.gain, wave.window, wave.width),
+            (12, 1.0, 1.6, 1400.0)
+        );
+        let grade: Grade = serde_json::from_str(r#"{"exposure":1}"#).unwrap();
+        assert_eq!(
+            (grade.exposure, grade.vignette_size, grade.vignette_aspect),
+            (1.0, 1.0, 1.0)
+        );
+        assert!(serde_json::from_str::<TextStyle>(r#"{"font":null}"#).is_err());
+    }
+
     fn project() -> Project {
         let mut project = Project::new("p".into(), "test".into(), Settings::default());
         project.clips.push(Clip {

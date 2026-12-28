@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 pub const CHECK: Duration = Duration::from_secs(20);
@@ -290,8 +290,57 @@ impl Totals {
     }
 }
 
+pub(crate) struct Input {
+    pipe: tokio::sync::Mutex<Option<ChildStdin>>,
+    provider: &'static str,
+}
+
+impl Input {
+    pub async fn json(&self, message: &Value) -> Result<(), String> {
+        self.line(message.to_string(), false).await
+    }
+
+    pub async fn line(&self, mut line: String, last: bool) -> Result<(), String> {
+        line.push('\n');
+        let mut held = self.pipe.lock().await;
+        // A cancelled write can leave a partial line. Return the pipe only
+        // after the entire message is flushed, never on error or cancellation.
+        let mut pipe = held
+            .take()
+            .ok_or_else(|| format!("{}'s input is closed", self.provider))?;
+        let failed = |error| format!("writing to {}: {error}", self.provider);
+        pipe.write_all(line.as_bytes()).await.map_err(failed)?;
+        pipe.flush().await.map_err(failed)?;
+        if !last {
+            *held = Some(pipe);
+        }
+        Ok(())
+    }
+}
+
+/// Read complete JSON events, ignoring warnings without losing the next
+/// message. Leave protocol dispatch and permission checks to each provider.
+pub(crate) struct Messages {
+    reader: BufReader<ChildStdout>,
+    line: Vec<u8>,
+}
+
+impl Messages {
+    pub async fn next(&mut self) -> Option<Value> {
+        loop {
+            self.line.clear();
+            if self.reader.read_until(b'\n', &mut self.line).await.ok()? == 0 {
+                return None;
+            }
+            if let Ok(message) = serde_json::from_slice(&self.line) {
+                return Some(message);
+            }
+        }
+    }
+}
+
 pub(crate) struct Process {
-    pub stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    pub stdin: Arc<Input>,
     child: Mutex<Option<Child>>,
     pub pid: Option<u32>,
     stderr: Arc<Mutex<String>>,
@@ -299,7 +348,10 @@ pub(crate) struct Process {
 }
 
 impl Process {
-    pub fn spawn(mut command: Command) -> std::io::Result<(Self, Option<ChildStdout>)> {
+    pub fn spawn(
+        mut command: Command,
+        provider: &'static str,
+    ) -> std::io::Result<(Self, Messages)> {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -308,8 +360,14 @@ impl Process {
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command.spawn()?;
-        let stdout = child.stdout.take();
-        let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take()));
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("Missing provider output pipe"))?;
+        let stdin = Arc::new(Input {
+            pipe: tokio::sync::Mutex::new(child.stdin.take()),
+            provider,
+        });
         let stderr = Arc::new(Mutex::new(String::new()));
         if let Some(mut pipe) = child.stderr.take() {
             let kept = Arc::clone(&stderr);
@@ -323,9 +381,7 @@ impl Process {
                     text.push_str(&String::from_utf8_lossy(buffer.get(..read).unwrap_or(&[])));
                     if text.len() > STDERR_KEPT {
                         let cut = text.len() - STDERR_KEPT;
-                        let at = (cut..text.len())
-                            .find(|at| text.is_char_boundary(*at))
-                            .unwrap_or(text.len());
+                        let at = text.ceil_char_boundary(cut);
                         text.drain(..at);
                     }
                 }
@@ -339,7 +395,10 @@ impl Process {
                 child: Mutex::new(Some(child)),
                 closed: AtomicBool::new(false),
             },
-            stdout,
+            Messages {
+                reader: BufReader::new(stdout),
+                line: Vec::new(),
+            },
         ))
     }
 
@@ -379,7 +438,7 @@ impl Process {
 
     /// No more input: its stdin closed, so it ends once it's done.
     pub async fn end_input(&self) {
-        self.stdin.lock().await.take();
+        self.stdin.pipe.lock().await.take();
     }
 
     /// Ends it now, and everything it started (its process group).
@@ -398,8 +457,15 @@ impl Process {
 
     /// Waits for its exit (a few seconds), then makes sure nothing it started stays behind.
     pub async fn finish(&self) {
-        self.end_input().await;
-        self.wait(EXIT_GRACE).await;
+        self.finish_within(EXIT_GRACE).await;
+    }
+
+    async fn finish_within(&self, time: Duration) {
+        // A provider that no longer reads stdin can block the writer and the
+        // close behind it. Share one deadline with process exit.
+        let start = Instant::now();
+        let _ = tokio::time::timeout(time, self.end_input()).await;
+        self.wait(time.saturating_sub(start.elapsed())).await;
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.kill_group();
         }
@@ -475,9 +541,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn protocol_lines_skip_warnings_keep_long_unicode_and_deliver_a_final_line() {
+        let script = r#"printf 'warning\n\377\n'; cat; printf '{"last":true}'"#;
+        let (process, mut events) = Process::spawn(shell(script), "Test").unwrap();
+        let value = json!({"text":"🎬\n".repeat(40_000)});
+        tokio::time::timeout(EXIT_GRACE, async {
+            let send = async {
+                process.stdin.json(&value).await.unwrap();
+                process.stdin.line("123".to_owned(), true).await.unwrap();
+                assert_eq!(
+                    process.stdin.json(&value).await.unwrap_err(),
+                    "Test's input is closed"
+                );
+            };
+            let read = async {
+                assert_eq!(events.next().await, Some(value.clone()));
+                assert_eq!(events.next().await, Some(json!(123)));
+                assert_eq!(events.next().await, Some(json!({"last":true})));
+                assert_eq!(events.next().await, None);
+            };
+            tokio::join!(send, read);
+        })
+        .await
+        .unwrap();
+        process.finish().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_includes_time_waiting_for_a_blocked_writer() {
+        let (process, _out) = Process::spawn(shell("sleep 30"), "Test").unwrap();
+        let input = Arc::clone(&process.stdin);
+        let writing = tokio::spawn(async move { input.json(&json!("X".repeat(4_000_000))).await });
+        tokio::time::timeout(EXIT_GRACE, async {
+            while process.stdin.pipe.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+            process.finish_within(Duration::from_millis(30)).await;
+            assert!(process.child.lock().is_none());
+            assert!(writing.await.unwrap().is_err());
+            assert!(process.stdin.pipe.lock().await.is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn closing_input_delivers_eof_and_keeps_the_tail_of_errors() {
         let (process, _) =
-            Process::spawn(shell("read line || printf '%09000d-done' 0 >&2")).unwrap();
+            Process::spawn(shell("read line || printf '%09000d-done' 0 >&2"), "Test").unwrap();
         process.end_input().await;
         tokio::time::timeout(EXIT_GRACE, async {
             while !process.stderr().ends_with("-done") {
@@ -493,7 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn interruption_reaps_the_process_and_can_be_repeated() {
-        let (process, _) = Process::spawn(shell("read line")).unwrap();
+        let (process, _) = Process::spawn(shell("read line"), "Test").unwrap();
         tokio::time::timeout(EXIT_GRACE, process.interrupt(Duration::from_secs(1)))
             .await
             .unwrap();

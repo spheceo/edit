@@ -22,10 +22,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::provider_process::Process;
+use crate::provider_process::{Input, Messages};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::diag;
@@ -532,17 +531,15 @@ impl Session {
         for (key, value) in &options.env {
             command.env(key, value);
         }
-        let (process, stdout) = Process::spawn(command)?;
+        let (process, stdout) = Process::spawn(command, "Claude Code")?;
         let (sender, receiver) = mpsc::unbounded_channel();
         let waiting: Waiting = Arc::default();
-        if let Some(stdout) = stdout {
-            tokio::spawn(read_messages(
-                stdout,
-                sender,
-                Arc::clone(&waiting),
-                Arc::clone(&process.stdin),
-            ));
-        }
+        tokio::spawn(read_messages(
+            stdout,
+            sender,
+            Arc::clone(&waiting),
+            Arc::clone(&process.stdin),
+        ));
         Ok(Arc::new(Self {
             _files: files,
             process,
@@ -552,23 +549,9 @@ impl Session {
         }))
     }
 
-    /// Writes one JSON line to its stdin.
-    pub async fn write(&self, message: &Value) -> Result<(), String> {
-        let mut line = message.to_string();
-        line.push('\n');
-        let mut stdin = self.process.stdin.lock().await;
-        let pipe = stdin.as_mut().ok_or("Claude Code's input is closed")?;
-        pipe.write_all(line.as_bytes())
-            .await
-            .map_err(|error| format!("writing to Claude Code: {error}"))?;
-        pipe.flush()
-            .await
-            .map_err(|error| format!("writing to Claude Code: {error}"))
-    }
-
-    /// Sends a user message.
+    /// Sends a user message or control request.
     pub async fn send(&self, message: &Value) -> Result<(), String> {
-        self.write(message).await
+        self.process.stdin.json(message).await
     }
 
     /// A control request (`initialize`, `interrupt`): its response, or why there's none within `time`.
@@ -583,7 +566,7 @@ impl Session {
         let deadline = tokio::time::Instant::now() + time;
         let sent = tokio::time::timeout_at(
             deadline,
-            self.write(&json!({ "type": "control_request", "request_id": id, "request": request })),
+            self.send(&json!({ "type": "control_request", "request_id": id, "request": request })),
         )
         .await
         .unwrap_or_else(|_| {
@@ -648,23 +631,12 @@ impl Session {
 /// Reads its stdout: control responses to their waiters, its own control requests refused (Edit grants nothing on
 /// the fly: every permission is in the flags), everything else to `sender`.
 async fn read_messages(
-    stdout: tokio::process::ChildStdout,
+    mut stdout: Messages,
     sender: mpsc::UnboundedSender<Value>,
     waiting: Waiting,
-    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    stdin: Arc<Input>,
 ) {
-    let mut reader = BufReader::new(stdout);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
-            // Not a message (a warning printed to stdout).
-            continue;
-        };
+    while let Some(message) = stdout.next().await {
         match message.string("type") {
             Some("control_response") => {
                 let response = message.value_or_null("response");
@@ -679,12 +651,7 @@ async fn read_messages(
                     "type": "control_response",
                     "response": { "subtype": "error", "request_id": id, "error": "Edit grants nothing during a turn" },
                 });
-                let mut text = refusal.to_string();
-                text.push('\n');
-                if let Some(pipe) = stdin.lock().await.as_mut() {
-                    let _ = pipe.write_all(text.as_bytes()).await;
-                    let _ = pipe.flush().await;
-                }
+                let _ = stdin.json(&refusal).await;
             }
             Some("keep_alive") => {}
             _ => {

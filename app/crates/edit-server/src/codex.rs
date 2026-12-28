@@ -21,11 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::provider_process::{Input, Messages};
 use crate::provider_process::{Process, Totals};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::claude;
@@ -192,24 +191,20 @@ impl Session {
         } else {
             command.env_remove("EDIT_CODEX_TOKEN");
         }
-        let (process, stdout) = Process::spawn(command)?;
+        let (process, stdout) = Process::spawn(command, "Codex")?;
         let (sender, receiver) = mpsc::unbounded_channel();
         let waiting = PendingRequests::default();
         let thread_id = Arc::new(Mutex::new(None));
         let turn_id = Arc::new(Mutex::new(None));
-        if let Some(stdout) = stdout {
-            tokio::spawn(read_events(
-                stdout,
-                sender.clone(),
-                Arc::clone(&process.stdin),
-                Arc::clone(&waiting),
-                Arc::clone(&thread_id),
-                Arc::clone(&turn_id),
-                media.clone(),
-            ));
-        } else {
-            let _ = sender.send(json!({ "method": "edit/eof" }));
-        }
+        tokio::spawn(read_events(
+            stdout,
+            sender.clone(),
+            Arc::clone(&process.stdin),
+            Arc::clone(&waiting),
+            Arc::clone(&thread_id),
+            Arc::clone(&turn_id),
+            media.clone(),
+        ));
         let translator = Translator::new(options.model.clone(), Arc::clone(&thread_id));
         Ok(Arc::new(Self {
             options: options.clone(),
@@ -235,7 +230,7 @@ impl Session {
         let (sender, receiver) = oneshot::channel();
         self.waiting.lock().insert(id, sender);
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(error) = write_json_line(&self.process.stdin, &message).await {
+        if let Err(error) = self.process.stdin.json(&message).await {
             self.waiting.lock().remove(&id);
             return Err(error);
         }
@@ -247,11 +242,10 @@ impl Session {
 
     /// Sends one JSON-RPC notification (no response expected).
     async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
-        write_json_line(
-            &self.process.stdin,
-            &json!({ "jsonrpc": "2.0", "method": method, "params": params }),
-        )
-        .await
+        self.process
+            .stdin
+            .json(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+            .await
     }
 
     /// Initializes the app server, starts or resumes the thread, and starts the turn with `text`.
@@ -476,47 +470,18 @@ impl Session {
     }
 }
 
-/// Writes one JSON-RPC line to the app server's stdin.
-async fn write_json_line(
-    stdin: &Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
-    value: &Value,
-) -> Result<(), String> {
-    let mut guard = stdin.lock().await;
-    let pipe = guard.as_mut().ok_or("Codex's input is closed")?;
-    let mut line =
-        serde_json::to_string(value).map_err(|error| format!("writing to Codex: {error}"))?;
-    line.push('\n');
-    pipe.write_all(line.as_bytes())
-        .await
-        .map_err(|error| format!("writing to Codex: {error}"))?;
-    pipe.flush()
-        .await
-        .map_err(|error| format!("writing to Codex: {error}"))?;
-    Ok(())
-}
-
 /// Reads the app server's JSON-RPC lines: responses go to their waiters, server requests are answered, and
 /// notifications go to the turn's translator.
 async fn read_events(
-    stdout: tokio::process::ChildStdout,
+    mut stdout: Messages,
     sender: mpsc::UnboundedSender<Value>,
-    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    stdin: Arc<Input>,
     waiting: PendingRequests,
     thread_id: Arc<Mutex<Option<String>>>,
     turn_id: Arc<Mutex<Option<String>>>,
     media: Option<Arc<dyn media::Tools>>,
 ) {
-    let mut reader = BufReader::new(stdout);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
+    while let Some(value) = stdout.next().await {
         if let Some(method) = value.string("method") {
             if let Some(id) = value.get("id").cloned() {
                 let params = value.child("params");
@@ -532,43 +497,25 @@ async fn read_events(
                         "error": { "code": -32000, "message": message },
                     }),
                 };
-                if write_json_line(&stdin, &answer).await.is_err() {
+                if stdin.json(&answer).await.is_err() {
                     break;
                 }
             } else {
+                let params = value.child("params");
                 if let Some(tools) = &media {
-                    tools.observe(method, value.child("params"));
+                    tools.observe(method, params);
                 }
-                if method == "thread/started" {
-                    if let Some(id) = value
-                        .child("params")
-                        .get("thread")
-                        .and_then(|thread| thread.string("id"))
-                    {
-                        let mut slot = thread_id.lock();
-                        if slot.is_none() {
-                            *slot = Some(id.to_owned());
-                        }
+                let remember = |slot: &Mutex<Option<String>>, id: Option<&str>| {
+                    if let Some(id) = id {
+                        slot.lock().get_or_insert_with(|| id.to_owned());
                     }
+                };
+                match method {
+                    "thread/started" => remember(&thread_id, params.child("thread").string("id")),
+                    "turn/started" => remember(&turn_id, params.child("turn").string("id")),
+                    _ => {}
                 }
-                if method == "turn/started" {
-                    if let Some(id) = value
-                        .child("params")
-                        .get("turn")
-                        .and_then(|turn| turn.string("id"))
-                    {
-                        let mut slot = turn_id.lock();
-                        if slot.is_none() {
-                            *slot = Some(id.to_owned());
-                        }
-                    }
-                }
-                if let Some(id) = value.child("params").string("turnId") {
-                    let mut slot = turn_id.lock();
-                    if slot.is_none() {
-                        *slot = Some(id.to_owned());
-                    }
-                }
+                remember(&turn_id, params.string("turnId"));
                 if sender.send(value).is_err() {
                     break;
                 }

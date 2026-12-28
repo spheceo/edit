@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 use crate::provider_process::{Process, Totals};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use tokio::sync::mpsc;
 
@@ -253,11 +252,15 @@ impl Session {
         }
         command.env("OPENCODE_CONFIG_DIR", &options.config_dir);
         command.env("OPENCODE_CONFIG", &options.config);
-        let (process, stdout) = Process::spawn(command)?;
+        let (process, mut stdout) = Process::spawn(command, "OpenCode")?;
         let (sender, receiver) = mpsc::unbounded_channel();
-        if let Some(stdout) = stdout {
-            tokio::spawn(read_events(stdout, sender));
-        }
+        tokio::spawn(async move {
+            while let Some(event) = stdout.next().await {
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        });
         Ok(Arc::new(Self {
             process,
             lines: tokio::sync::Mutex::new(receiver),
@@ -271,17 +274,7 @@ impl Session {
 
     /// Sends the prompt and closes stdin, which is how `opencode run` starts reading it.
     pub async fn send(&self, text: &str) -> Result<(), String> {
-        let mut stdin = self.process.stdin.lock().await;
-        let mut pipe = stdin.take().ok_or("OpenCode's input is closed")?;
-        let mut owned = text.to_owned();
-        owned.push('\n');
-        pipe.write_all(owned.as_bytes())
-            .await
-            .map_err(|error| format!("writing to OpenCode: {error}"))?;
-        pipe.flush()
-            .await
-            .map_err(|error| format!("writing to OpenCode: {error}"))?;
-        Ok(())
+        self.process.stdin.line(text.to_owned(), true).await
     }
 
     /// The next Claude-like stream message, or `None` once the run ended and its result was delivered.
@@ -335,25 +328,6 @@ impl Session {
 
     pub fn close(&self) {
         self.process.close();
-    }
-}
-
-/// Reads `opencode run --format json`'s lines; non-JSON lines (warnings) are left out.
-async fn read_events(stdout: tokio::process::ChildStdout, sender: mpsc::UnboundedSender<Value>) {
-    let mut reader = BufReader::new(stdout);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let Ok(event) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
-        if sender.send(event).is_err() {
-            break;
-        }
     }
 }
 
@@ -778,7 +752,7 @@ mod tests {
             }
             let mut command = tokio::process::Command::new("sh");
             command.args(["-c", &format!("exit {code}")]);
-            let (process, _) = Process::spawn(command).unwrap();
+            let (process, _) = Process::spawn(command, "OpenCode").unwrap();
             let (sender, receiver) = mpsc::unbounded_channel();
             drop(sender);
             let session = Session {

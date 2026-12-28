@@ -126,23 +126,20 @@ pub use crate::script_layout::pending_case;
 
 /// Footage files the script needs that aren't media in the project yet, in script order.
 pub fn missing_files(project: &Project) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for block in project.script_blocks() {
-        let ScriptBlock::Footage { file, media, .. } = block else {
-            continue;
-        };
-        if media
-            .as_ref()
-            .is_some_and(|media| project.media(media).is_some())
-            || gone_without(block)
-        {
-            continue;
-        }
-        if !out.contains(file) {
-            out.push(file.clone());
-        }
-    }
-    out
+    let present: HashSet<_> = project.media.iter().map(|item| item.id.as_str()).collect();
+    let missing = project
+        .script_blocks()
+        .iter()
+        .filter_map(|block| match block {
+            ScriptBlock::Footage { file, media, .. }
+                if !media.as_deref().is_some_and(|id| present.contains(id))
+                    && !gone_without(block) =>
+            {
+                Some(file)
+            }
+            _ => None,
+        });
+    crate::distinct(missing).cloned().collect()
 }
 
 /// A pending insertion still needs work even if the rest was laid out.

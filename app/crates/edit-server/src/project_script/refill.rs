@@ -340,7 +340,7 @@ fn fill_cards(
         let (excerpt, id) = cut
             .iter()
             .zip(added)
-            .find(|(e, _)| e.from <= *start + 1e-6 && *end <= e.to + 1e-6)
+            .find(|(e, _)| e.covers(*start, *end))
             .ok_or("The new recording doesn't cover the requested range.")?;
         let found = p
             .media(id)

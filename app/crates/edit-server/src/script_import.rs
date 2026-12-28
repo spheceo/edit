@@ -39,8 +39,9 @@ use crate::failure::Failure;
 use crate::files::now_ms;
 use crate::import::Preparation;
 use crate::jobs::{Resume, Resumers, Settled, State, Until};
-use crate::project_script::{laid_out, missing_files, pending_case, placed};
+use crate::project_script::{laid_out, missing_files};
 use crate::script::preview;
+use crate::script_layout::{needs_footage, pending_case, source_ranges};
 use crate::transcribe::Word;
 use crate::{diag, App, ResultMessage};
 
@@ -67,6 +68,12 @@ pub struct Excerpt {
     pub path: PathBuf,
     pub from: f64,
     pub to: f64,
+}
+
+impl Excerpt {
+    pub(super) fn covers(&self, start: f64, end: f64) -> bool {
+        self.from <= start + 1e-6 && end <= self.to + 1e-6
+    }
 }
 
 /// Puts the pipeline in place as the project scripts' runner.
@@ -388,13 +395,18 @@ async fn import(
     // Poll at most three downloads at a time. Collect errors and successful excerpts in script order. Each file is got
     // ready as it lands, while the rest still come.
     let arrived = Arc::new(crate::import::Arrived::default());
+    let mut sources = source_ranges(&project, files.iter().map(String::as_str));
     let downloads = stream::iter(pending).map(|(index, file, tries)| {
+        let ranges = sources.remove(file.as_str()).unwrap_or_default();
         let (project, arrived) = (Arc::clone(&project), Arc::clone(&arrived));
         async move {
-            let outcome = download_file(app, key, id, &project, &file).await;
+            let outcome = download_file(app, key, id, &project, &file, &ranges.download).await;
             if let Ok((_, cut)) = &outcome {
                 for excerpt in cut {
-                    let hear = timed_by_words(&project, &file, excerpt);
+                    let hear = ranges
+                        .timed
+                        .iter()
+                        .any(|&(start, end)| excerpt.covers(start, end));
                     arrived.get_ready(app, id, &excerpt.path, hear);
                 }
             }
@@ -622,6 +634,7 @@ async fn download_file(
     id: &str,
     project: &Project,
     file: &str,
+    ranges: &[(f64, f64)],
 ) -> Result<(PathBuf, Vec<Excerpt>), String> {
     file_row(app, id, file, |row| {
         row.insert("state".to_owned(), json!("downloading"));
@@ -629,8 +642,7 @@ async fn download_file(
         row.remove("why");
         row.remove("retry_at");
     });
-    let ranges = crate::script_layout::file_ranges(project, file);
-    if let Some((source, cut)) = streamed::ready(app, project, file, &ranges).await {
+    if let Some((source, cut)) = streamed::ready(app, project, file, ranges).await {
         let bytes: u64 = cut
             .iter()
             .filter_map(|c| std::fs::metadata(&c.path).ok())
@@ -659,7 +671,7 @@ async fn download_file(
         row.insert("bytes".to_owned(), json!(bytes));
         row.insert("total".to_owned(), json!(bytes));
     });
-    let cut = excerpts(&path, &ranges).await?;
+    let cut = excerpts(&path, ranges).await?;
     share_for_excerpts(app, file, &path, drive_name.as_deref(), &cut);
     file_row(app, id, file, |row| {
         row.insert("state".into(), json!("done"));
@@ -1243,18 +1255,13 @@ pub fn likeness(given: &str, cue: &str) -> Option<u8> {
 
 /// The room a footage block gets before its first word and after its last: more beside a cut-in.
 pub fn pads_of(blocks: &[ScriptBlock], index: usize) -> (f64, f64) {
-    let beside = |other: Option<&ScriptBlock>| matches!(other, Some(ScriptBlock::Narration { .. }));
+    let pad = |block: Option<&ScriptBlock>| match block {
+        Some(ScriptBlock::Narration { .. }) => CUT_IN_PAD,
+        _ => WORD_PAD,
+    };
     (
-        if beside(index.checked_sub(1).and_then(|at| blocks.get(at))) {
-            CUT_IN_PAD
-        } else {
-            WORD_PAD
-        },
-        if beside(blocks.get(index + 1)) {
-            CUT_IN_PAD
-        } else {
-            WORD_PAD
-        },
+        pad(index.checked_sub(1).and_then(|at| blocks.get(at))),
+        pad(blocks.get(index + 1)),
     )
 }
 
@@ -1395,31 +1402,6 @@ async fn words_for(
 
 // ------------------------------------------------------------------------------------------------- the layout
 
-/// Whether one of the script's ranges in `excerpt` is cut by the words said in it.
-fn timed_by_words(project: &Project, file: &str, excerpt: &Excerpt) -> bool {
-    project.script_blocks().iter().any(|block| {
-        let ScriptBlock::Footage {
-            file: from,
-            start,
-            end,
-            label,
-            notes,
-            words,
-            ..
-        } = block
-        else {
-            return false;
-        };
-        from == file
-            && excerpt.from <= *start + 1e-6
-            && *end <= excerpt.to + 1e-6
-            && (words.is_some()
-                || preview::reuse_case_of(label).is_some()
-                || preview::cue_words(notes).is_some())
-            && !(pending_case(project) && placed(project, block))
-    })
-}
-
 /// Imports the excerpts, finds each range's media and exact cut, and lays out every block it can.
 async fn place(
     app: &Arc<App>,
@@ -1476,26 +1458,25 @@ async fn place(
     } else {
         HashMap::new()
     };
-    let files: HashMap<String, Vec<Excerpt>> = done.iter().cloned().collect();
+    let files: HashMap<_, _> = done
+        .iter()
+        .map(|(name, parts)| (name.as_str(), parts))
+        .collect();
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (live, ()) = app.store.update(id, "script", |project| {
+        let available: HashSet<_> = project.media.iter().map(|item| item.id.as_str()).collect();
         let by_path: HashMap<PathBuf, String> = project
             .media
             .iter()
             .map(|media| (canonical(Path::new(&media.path)), media.id.clone()))
             .collect();
         let inserting = pending_case(project);
-        let placed_before: Vec<bool> = project
-            .script_blocks()
-            .iter()
-            .map(|block| placed(project, block))
-            .collect();
         let Some(script) = project.script.as_mut() else {
             return Ok(());
         };
-        for (index, block) in script.blocks.iter_mut().enumerate() {
-            if inserting && placed_before.get(index).copied().unwrap_or(false) {
+        for block in &mut script.blocks {
+            if !needs_footage(block, inserting) {
                 continue;
             }
             let ScriptBlock::Footage {
@@ -1515,10 +1496,10 @@ async fn place(
             if words.is_none() {
                 *words = preview::cue_words(notes);
             }
-            let Some(found) = files.get(file.as_str()).and_then(|cut| {
-                cut.iter()
-                    .find(|excerpt| excerpt.from <= *start + 1e-6 && *end <= excerpt.to + 1e-6)
-            }) else {
+            let Some(found) = files
+                .get(file.as_str())
+                .and_then(|cut| cut.iter().find(|excerpt| excerpt.covers(*start, *end)))
+            else {
                 continue;
             };
             if (preview::reused_label(label) || label == preview::WHOLE_SOURCE) && found.from == 0.0
@@ -1527,7 +1508,7 @@ async fn place(
             }
             let Some(media_id) = by_input
                 .get(&found.path)
-                .filter(|id| project.media.iter().any(|item| &item.id == *id))
+                .filter(|id| available.contains(id.as_str()))
                 .or_else(|| by_path.get(&canonical(&found.path)))
             else {
                 // Only completed excerpts get a binding. The next run's missing_files will pick up
@@ -1553,11 +1534,12 @@ async fn place(
     app.jobs.step(key, "transcribing", Map::new());
     let mut heard: HashMap<String, Vec<Word>> = HashMap::new();
     let mut waveforms = HashMap::new();
+    let inserting = pending_case(&live.project);
     let wanted: HashSet<String> = live
         .project
         .script_blocks()
         .iter()
-        .filter(|block| !pending_case(&live.project) || !placed(&live.project, block))
+        .filter(|block| needs_footage(block, inserting))
         .filter_map(|block| match block {
             ScriptBlock::Footage {
                 media: Some(media),
@@ -1589,7 +1571,7 @@ async fn place(
                 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                if let Ok(peaks) = std::fs::read(app.media.paths(&media.path).peaks) {
+                if let Ok(peaks) = tokio::fs::read(app.media.paths(&media.path).peaks).await {
                     waveforms.insert(media_id.clone(), peaks);
                 }
                 heard.insert(media_id.clone(), words);
@@ -1627,7 +1609,7 @@ async fn place(
         let Some(number) = preview::reuse_case_of(label) else {
             continue;
         };
-        if pending_case(&live.project) && placed(&live.project, block) {
+        if !needs_footage(block, inserting) {
             continue;
         }
         let Some(media) = live.project.media(media_id) else {
@@ -1661,15 +1643,12 @@ async fn place(
     app.jobs.step(key, "placing", Map::new());
     app.store.update(id, "script", |project| {
         let inserting = pending_case(project);
-        let previous: HashSet<String> = project.clips.iter().map(|clip| clip.id.clone()).collect();
-        let placed_before: Vec<bool> = project
-            .script_blocks().iter()
-            .map(|block| placed(project, block))
-            .collect();
+        let previous = inserting.then(|| project.clips.iter().map(|clip| clip.id.clone()).collect());
         let Some(script) = project.script.as_mut() else { return Ok(()) };
-        let shapes = script.blocks.clone();
-        for (index, block) in script.blocks.iter_mut().enumerate() {
-            if inserting && placed_before.get(index).copied().unwrap_or(false) {
+        for index in 0..script.blocks.len() {
+            let pads = pads_of(&script.blocks, index);
+            let Some(block) = script.blocks.get_mut(index) else { continue };
+            if !needs_footage(block, inserting) {
                 continue;
             }
             if let ScriptBlock::Footage { start, end, label, media: Some(media), cut, .. } = block {
@@ -1687,7 +1666,7 @@ async fn place(
             }
             let Some(words) = heard.get(media.as_str()) else { continue };
             let offset = media_start.unwrap_or(0.0);
-            let (cut_in, cut_out) = align_waveform(words,waveforms.get(media.as_str()).map_or(&[][..],Vec::as_slice), cue, *start - offset, *end - offset, pads_of(&shapes, index));
+            let (cut_in, cut_out) = align_waveform(words,waveforms.get(media.as_str()).map_or(&[][..],Vec::as_slice), cue, *start - offset, *end - offset, pads);
             *cut = if cut_in.is_some() || cut_out.is_some() {
                 Some([cut_in.map_or(*start, |at| at + offset), cut_out.map_or(*end, |at| at + offset)])
             } else {
@@ -1700,7 +1679,7 @@ async fn place(
             return Err("some ranges came in after the rest was laid out: Re-cut to lay the script out again (it starts the layout over)".to_owned());
         }
         crate::script_layout::lay_out(project);
-        if inserting {
+        if let Some(previous) = previous {
             crate::script_layout::finish_case(project, &previous)?;
         }
         Ok(())
@@ -1784,7 +1763,7 @@ pub(crate) async fn hear(
                 crate::hearing::transcript_of(app, &item.path).map(|found| found.words)
             };
             if let Some(words) = words {
-                if let Ok(peaks) = std::fs::read(app.media.paths(&item.path).peaks) {
+                if let Ok(peaks) = tokio::fs::read(app.media.paths(&item.path).peaks).await {
                     heard.waveforms.insert(media.clone(), peaks);
                 }
                 heard.words.insert(media.clone(), words);

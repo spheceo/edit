@@ -127,30 +127,68 @@ pub fn fill(project: &Project, media: &edit_core::Media) -> Value {
     json!({"x": 0, "y": js_round(y * 10.0) / 10.0, "scale": js_round(scale * 10000.0) / 10000.0, "rotation": 0})
 }
 
-/// The ranges (seconds) a project's script plays from one file: a reused video's whole length.
+/// Collect the download spans and word-timed cuts in a single pass. An inserted
+/// case shares its sources with the original edit, but only its new cuts need timing.
+#[derive(Default)]
+pub(crate) struct SourceRanges {
+    pub download: Vec<(f64, f64)>,
+    pub timed: Vec<(f64, f64)>,
+}
+
+pub(crate) fn source_ranges<'a>(
+    project: &Project,
+    files: impl IntoIterator<Item = &'a str>,
+) -> HashMap<&'a str, SourceRanges> {
+    let mut sources: HashMap<_, _> = files
+        .into_iter()
+        .map(|file| (file, SourceRanges::default()))
+        .collect();
+    if sources.is_empty() {
+        return sources;
+    }
+    let inserting = pending_case(project);
+    for block in project.script_blocks() {
+        let ScriptBlock::Footage {
+            file,
+            start,
+            end,
+            label,
+            words,
+            notes,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        let Some(source) = sources.get_mut(file.as_str()) else {
+            continue;
+        };
+        let case = preview::reuse_case_of(label).is_some();
+        let whole = preview::reused_label(label) || label == preview::WHOLE_SOURCE;
+        source.download.push((
+            if case { 0.0 } else { *start },
+            if whole { f64::from(u32::MAX) } else { *end },
+        ));
+        if needs_footage(block, inserting)
+            && (words.is_some() || case || preview::cue_words(notes).is_some())
+        {
+            source.timed.push((*start, *end));
+        }
+    }
+    sources
+}
+
+/// Ranges to cut from a replacement recording.
 pub fn file_ranges(project: &Project, file: &str) -> Vec<(f64, f64)> {
-    project
-        .script_blocks()
-        .iter()
-        .filter_map(|block| match block {
-            ScriptBlock::Footage {
-                file: own,
-                start,
-                end,
-                label,
-                ..
-            } if own == file => {
-                let whole = preview::reused_label(label) || label == preview::WHOLE_SOURCE;
-                let from = if preview::reuse_case_of(label).is_some() {
-                    0.0
-                } else {
-                    *start
-                };
-                Some((from, if whole { f64::from(u32::MAX) } else { *end }))
-            }
-            _ => None,
-        })
-        .collect()
+    source_ranges(project, [file])
+        .remove(file)
+        .unwrap_or_default()
+        .download
+}
+
+/// An existing footage clip stays in place during an insertion, even if it was later removed.
+pub(crate) fn needs_footage(block: &ScriptBlock, inserting: bool) -> bool {
+    matches!(block, ScriptBlock::Footage{clip,..} if !inserting || clip.is_none())
 }
 
 /// The script's narration as a voice-over's lines: its words and `Cut-in N`.
@@ -992,6 +1030,36 @@ mod tests {
             .unwrap(),
         });
         project
+    }
+
+    #[test]
+    fn an_insertion_only_times_new_ranges_and_keeps_missing_files_in_script_order() {
+        let mut project = project();
+        let script = project.script.as_mut().unwrap();
+        script.blocks = serde_json::from_value(json!([
+            {"kind":"footage", "url":"", "file":"b", "start":0, "end":9, "label":"", "clip":"removed", "words":["an","end"]},
+            {"kind":"narration", "text":"New case", "notes":[format!("{PENDING}broken")]},
+            {"kind":"footage", "url":"", "file":"a", "start":4, "end":7, "label":"Reuse (case 3)", "media":"lost"},
+            {"kind":"footage", "url":"", "file":"b", "start":12, "end":16, "label":"", "words":["a","cut"]},
+            {"kind":"footage", "url":"", "file":"c", "start":1, "end":3, "label":"", "media":"m1"},
+            {"kind":"footage", "url":"", "file":"d", "start":0, "end":5, "label":"", "notes":["Gone without (it couldn't be downloaded): D"]}
+        ])).unwrap();
+        assert!(pending_case_id(&project).is_err());
+        assert!(crate::project_script::unfinished(&project));
+        let files = crate::project_script::missing_files(&project);
+        assert_eq!(files, ["b", "a"]);
+        let ranges = source_ranges(&project, files.iter().map(String::as_str));
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges["b"].download, [(0., 9.), (12., 16.)]);
+        assert_eq!(ranges["b"].timed, [(12., 16.)]);
+        assert_eq!(ranges["a"].download, [(0., f64::from(u32::MAX))]);
+        assert_eq!(ranges["a"].timed, [(4., 7.)]);
+        project.script_blocks_mut()[1].notes_mut().clear();
+        assert!(!crate::project_script::unfinished(&project));
+        assert_eq!(
+            source_ranges(&project, ["b"])["b"].timed,
+            [(0., 9.), (12., 16.)]
+        );
     }
 
     #[test]

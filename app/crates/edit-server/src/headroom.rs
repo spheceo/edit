@@ -335,7 +335,7 @@ pub fn load_now() -> f64 {
     0.0
 }
 
-fn cores() -> usize {
+pub(crate) fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 

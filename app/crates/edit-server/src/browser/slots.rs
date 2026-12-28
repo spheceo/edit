@@ -36,12 +36,7 @@ pub fn total_memory() -> u64 {
     #[cfg(target_os = "linux")]
     {
         let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        meminfo
-            .lines()
-            .find_map(|line| line.strip_prefix("MemTotal:"))
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|kb| kb.parse::<u64>().ok())
-            .map_or(0, |kb| kb * 1024)
+        crate::memory::meminfo_kb(&meminfo, "MemTotal").unwrap_or_default() * 1024
     }
     #[cfg(target_os = "macos")]
     {

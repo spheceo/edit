@@ -227,22 +227,7 @@ pub struct Record {
 
 /// This process's resident memory now, in bytes.
 pub fn server_rss() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        let pages = std::fs::read_to_string("/proc/self/statm")
-            .ok()
-            .and_then(|text| {
-                text.split_whitespace()
-                    .nth(1)
-                    .and_then(|pages| pages.parse::<u64>().ok())
-            });
-        // SAFETY: sysconf only reads a constant of the system.
-        let size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
-        if let Some(pages) = pages {
-            return pages * size;
-        }
-    }
-    0
+    memory::resident_bytes().unwrap_or_default()
 }
 
 /// Snapshots from before Dec 23 named the machine's biggest programs, with their command lines: gone, not kept.

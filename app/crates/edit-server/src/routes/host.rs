@@ -132,36 +132,10 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         .into_response()
 }
 
-/// The system's one-minute load.
-fn load() -> f64 {
-    #[cfg(unix)]
-    {
-        let mut loads = [0.0_f64; 3];
-        // SAFETY: getloadavg writes at most `nelem` doubles into the array we own.
-        let got = unsafe { libc::getloadavg(loads.as_mut_ptr(), 1) };
-        if got >= 1 {
-            return loads.first().copied().unwrap_or(0.0);
-        }
-    }
-    0.0
-}
-
-/// This process's resident memory, in bytes.
+/// Report the resident size where available, otherwise the platform's peak.
 fn rss() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        let pages = std::fs::read_to_string("/proc/self/statm")
-            .ok()
-            .and_then(|text| {
-                text.split_whitespace()
-                    .nth(1)
-                    .and_then(|pages| pages.parse::<u64>().ok())
-            });
-        // SAFETY: sysconf only reads a constant of the system.
-        let size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
-        if let Some(pages) = pages {
-            return pages * size;
-        }
+    if let Some(now) = crate::memory::resident_bytes() {
+        return now;
     }
     #[cfg(unix)]
     {
@@ -181,61 +155,62 @@ fn rss() -> u64 {
 }
 
 async fn status(State(app): State<Arc<App>>) -> Reply {
-    let account = app.accounts.status_json();
-    let service = std::env::args_os().any(|arg| arg == "--service");
-    let (jobs, host, stale, heavy, gpu) = {
-        let app = Arc::clone(&app);
-        blocking(move || {
-            let jobs = app.jobs.list().iter().filter(|job| job.live()).count();
-            let home = app.store.home();
-            let host = crate::platform::host_on(home);
-            let stale = crate::platform::service(home)
-                .filter(|one| !host && one.file.exists())
-                .map(|one| one.file);
-            let cores = std::thread::available_parallelism().map_or(1, usize::from);
-            let heavy = app.scheduler.snapshot(&app).for_status(&app, load(), cores);
-            let gpu = edit_engine::gpu::down().map(|since| {
-                format!(
-                    "GPU not responding since {}. Restart this computer.",
-                    crate::events::clock(since)
-                )
-            });
-            (jobs, host, stale, heavy, gpu)
-        })
-        .await?
-    };
-    Ok(Json(json!({
-        "pid": std::process::id(),
-        "build": current_build(),
-        "port": app.port(),
-        "home": app.store.home(),
-        "machine": app.machine,
-        "up_ms": u64::try_from(app.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "host": host,
-        "show_in": crate::show_in::read(app.store.home()),
-        "os": std::env::consts::OS,
-        "tunnel": app.tunnel.reported(),
-        "service": service,
-        "started": started_by(app.store.home()),
-        "stale_unit": stale,
-        "window": app.platform.window.attached(),
-        "bundle": crate::update::running_bundle(),
-        "signed_in": account.get("signed_in"),
-        "sign_in_restoring": account.get("restoring"),
-        "person": account.get("person").and_then(|v| v.get("email")),
-        "admin": account.get("admin"),
-        "sign_in_problem": account.get("problem"),
-        "sign_in_renewal": account.get("renewal").and_then(|v| v.get("words")),
-        "running": busy(&app),
-        "jobs": jobs,
-        "heavy": heavy,
-        "memory": app.platform.record.view(),
-        "rss": rss(),
-        "gpu": gpu,
-        "cache": null,
-        "replaced": [],
-    }))
-    .into_response())
+    // Include the remaining disk reads (launch unit, Show In and bundle)
+    // in the same blocking task as the scheduler and host checks.
+    blocking(move || {
+        let account = app.accounts.status_json();
+        let service = std::env::args_os().any(|arg| arg == "--service");
+        let jobs = app.jobs.list().iter().filter(|job| job.live()).count();
+        let home = app.store.home();
+        let host = crate::platform::host_on(home);
+        let stale = crate::platform::service(home)
+            .filter(|one| !host && one.file.exists())
+            .map(|one| one.file);
+        let heavy = app.scheduler.snapshot(&app).for_status(
+            &app,
+            crate::headroom::load_now(),
+            crate::headroom::cores(),
+        );
+        let gpu = edit_engine::gpu::down().map(|since| {
+            format!(
+                "GPU not responding since {}. Restart this computer.",
+                crate::events::clock(since)
+            )
+        });
+        Json(json!({
+            "pid": std::process::id(),
+            "build": current_build(),
+            "port": app.port(),
+            "home": app.store.home(),
+            "machine": app.machine,
+            "up_ms": u64::try_from(app.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "host": host,
+            "show_in": crate::show_in::read(app.store.home()),
+            "os": std::env::consts::OS,
+            "tunnel": app.tunnel.reported(),
+            "service": service,
+            "started": started_by(app.store.home()),
+            "stale_unit": stale,
+            "window": app.platform.window.attached(),
+            "bundle": crate::update::running_bundle(),
+            "signed_in": account.get("signed_in"),
+            "sign_in_restoring": account.get("restoring"),
+            "person": account.get("person").and_then(|v| v.get("email")),
+            "admin": account.get("admin"),
+            "sign_in_problem": account.get("problem"),
+            "sign_in_renewal": account.get("renewal").and_then(|v| v.get("words")),
+            "running": busy(&app),
+            "jobs": jobs,
+            "heavy": heavy,
+            "memory": app.platform.record.view(),
+            "rss": rss(),
+            "gpu": gpu,
+            "cache": null,
+            "replaced": [],
+        }))
+        .into_response()
+    })
+    .await
 }
 
 async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {

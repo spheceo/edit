@@ -103,7 +103,7 @@ pub fn mac_reading(text: &str, total_bytes: u64) -> Option<Reading> {
 }
 
 /// A `/proc/meminfo` field in kB.
-fn meminfo_kb(meminfo: &str, name: &str) -> Option<u64> {
+pub(crate) fn meminfo_kb(meminfo: &str, name: &str) -> Option<u64> {
     meminfo.lines().find_map(|line| {
         let rest = line.strip_prefix(name)?.strip_prefix(':')?;
         rest.split_whitespace().next()?.parse().ok()
@@ -124,11 +124,14 @@ fn stalled(psi: &str, kind: &str) -> f64 {
 /// macOS's three levels from Linux's measures: red under 5% available or a
 /// tenth of the time fully stalled; yellow under 12% or a fifth partly stalled.
 pub fn linux_pressure(meminfo: &str, psi: &str) -> Pressure {
-    let share = match (
-        meminfo_kb(meminfo, "MemAvailable"),
-        meminfo_kb(meminfo, "MemTotal"),
-    ) {
-        (Some(available), Some(total)) if total > 0 => available as f64 / total as f64 * 100.0,
+    let available = meminfo_kb(meminfo, "MemAvailable");
+    let total = meminfo_kb(meminfo, "MemTotal");
+    pressure(available.zip(total), psi)
+}
+
+fn pressure(reading: Option<(u64, u64)>, psi: &str) -> Pressure {
+    let share = match reading {
+        Some((available, total)) if total > 0 => available as f64 / total as f64 * 100.0,
         _ => f64::NAN,
     };
     if share < 5.0 || stalled(psi, "full") >= 10.0 {
@@ -148,10 +151,25 @@ pub fn linux_reading(meminfo: &str, psi: &str) -> Option<Reading> {
         return None;
     }
     Some(Reading {
-        pressure: linux_pressure(meminfo, psi),
+        pressure: pressure(Some((available, total)), psi),
         available_bytes: available,
         total_bytes: total,
     })
+}
+
+/// Linux reports resident pages and may include more fields after that.
+/// A missing reading is distinct from zero for the host's peak fallback.
+pub(crate) fn resident_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+        // SAFETY: sysconf reads a constant of this system.
+        let size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+        pages.checked_mul(size)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// All of this machine's memory.

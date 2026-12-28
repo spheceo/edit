@@ -17,6 +17,7 @@ import { stringify } from "../../../relay/src/db/cjson";
 import { encode } from "../../../relay/src/db/ids";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
 import relay, { type Env } from "../../../relay/src/index";
+import { mutation } from "../../../relay/src/db/tx";
 import { followOf } from "../../../relay/src/live_channels";
 
 let TEACHER = "";
@@ -117,6 +118,51 @@ describe("the library, channels and groups on D1", () => {
       const retired = await answerOf("channels:setChannel", "mutation", ctxOf(d1.db), { key: answer.value.key, style: "shorts", caller: { ...TEACH, sub: id } });
       expect(retired).toMatchObject({ status: "error", errorMessage: expect.stringMatching(/^ArgumentValidationError:.*\.style/u) });
       expect(await count(d1.db, 'SELECT max("seq") AS n FROM "_changes"')).toBe(before + 3);
+    });
+
+    it("replaces a document without keeping old fields or references to caller data", async () => {
+      const table = "editLibraryVersions";
+      const key = "skill:saved";
+      const by = { sub: "t", name: "Taylor" };
+      const version = { key, n: 1, text: "Hello", at: 1, by };
+      const saved = await mutation(ctxOf(d1.db), async (tx) => {
+        const id = await tx.insert(table, { ...version, reason: "draft" });
+        const start = await tx.get(table, id);
+        await tx.replace(table, id, version);
+        by.name = "Changed later";
+        const current = await tx.unique(table, { index: "by_key_n", eq: { key, n: 1 } });
+        expect(current?._creationTime).toBe(start?._creationTime);
+        expect(current).not.toHaveProperty("reason");
+        expect(current?.by).toEqual({ sub: "t", name: "Taylor" });
+        expect(await tx.get("editLibrary", id)).toBeNull();
+        return current;
+      });
+      expect(await mutation(ctxOf(d1.db), (tx) => tx.get(table, saved!._id))).toEqual(saved);
+    });
+
+    it("rechecks a missing library version before refusing to use one that just arrived", async () => {
+      const key = "skill:just-arrived";
+      const db = d1.db;
+      let delivered = false;
+      const racing: D1 = {
+        prepare: (sql) => db.prepare(sql),
+        exec: (sql) => db.exec(sql),
+        batch: (async (statements: D1Statement[]) => {
+          const rows = await db.batch(statements);
+          if (!delivered) {
+            delivered = true;
+            const other = await answerOf("edit:saveLibraryVersion", "mutation", ctxOf(db), {
+              key, name: "just-arrived", text: "Keep the best take.", caller: TEACH,
+            });
+            expect(other.status).toBe("success");
+          }
+          return rows;
+        }) as D1["batch"],
+      };
+      const answer = await answerOf("edit:setLibraryCurrent", "mutation", ctxOf(racing), { key, n: 1, caller: TEACH });
+      expect(delivered).toBe(true);
+      expect(answer).toEqual({ status: "success", value: { key, current: 1 } });
+      expect(await count(db, 'SELECT count(*) AS n FROM "editLibraryVersions" WHERE "key" = ?', key)).toBe(1);
     });
 
     /** Whether a batch is a transaction's commit (its reads are SELECT batches of their own now). */

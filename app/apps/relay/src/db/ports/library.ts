@@ -102,11 +102,11 @@ const ownedKey = (key: string) => /^[a-z]+:@/.test(key);
 const listLibrary = queryPort({ kind: v.optional(libraryKind), projectId: v.optional(v.string()), archived: v.optional(v.boolean()), owned: v.optional(v.boolean()), caller: callerArg }, async (tx, args) => {
   if (args.projectId !== undefined) {
     if (args.caller) await needProject(tx, args.caller, args.projectId);
-    const rows = await tx.query("editLibrary", { index: "by_project", eq: { projectId: args.projectId }, take: LIBRARY_LIMIT });
+    const rows = await tx.read("editLibrary", { index: "by_project", eq: { projectId: args.projectId }, limit: LIBRARY_LIMIT });
     return rows.filter((row) => args.archived === true || row.archived !== true).map(shownItem);
   }
   if (args.kind === undefined || args.kind === "effect") throw fail("invalid", "list a kind (template, sound, skill, font or niche), or a project's effects.");
-  const rows = await tx.query("editLibrary", { index: "by_kind", eq: { kind: args.kind }, take: LIBRARY_LIMIT });
+  const rows = await tx.read("editLibrary", { index: "by_kind", eq: { kind: args.kind }, limit: LIBRARY_LIMIT });
   const may = args.owned === true ? await placeAccess(tx, args.caller) : null;
   return rows
     .filter((row) => args.archived === true || row.archived !== true)
@@ -117,14 +117,14 @@ const listLibrary = queryPort({ kind: v.optional(libraryKind), projectId: v.opti
 const libraryVersions = queryPort({ key: v.string(), text: v.optional(v.boolean()), caller: callerArg }, async (tx, args) => {
   const key = libraryKey(args.key);
   await needLibraryRead(tx, args.caller, key);
-  const rows = await tx.query("editLibraryVersions", { index: "by_key_n", eq: { key }, desc: true, take: LIBRARY_LIMIT });
+  const rows = await tx.read("editLibraryVersions", { index: "by_key_n", eq: { key }, order: "desc", limit: LIBRARY_LIMIT });
   return rows.map((row) => shownVersion(row, args.text === true));
 });
 
 const libraryVersionsSince = queryPort({ key: v.string(), after: v.number(), text: v.optional(v.boolean()), caller: callerArg }, async (tx, args) => {
   const key = libraryKey(args.key);
   await needLibraryRead(tx, args.caller, key);
-  const rows = await tx.query("editLibraryVersions", { index: "by_key_n", eq: { key }, gt: ["n", args.after], desc: true, take: LIBRARY_LIMIT });
+  const rows = await tx.read("editLibraryVersions", { index: "by_key_n", eq: { key }, range: { field: "n", op: ">", value: args.after }, order: "desc", limit: LIBRARY_LIMIT });
   return rows.map((row) => shownVersion(row, args.text === true));
 });
 
@@ -167,7 +167,7 @@ const saveLibraryVersion = mutationPort({
   if (args.niches !== undefined && (args.niches.length > 40 || args.niches.some((niche) => !NICHE.test(niche)))) throw fail("invalid", "niches are niche keys (lower-case letters, digits and hyphens), at most 40.");
   if (args.niches !== undefined && (kind === "effect" || kind === "niche") && args.niches.length > 0) throw fail("invalid", "a project's effect and a niche aren't kept by niche.");
   const by = byOf(args.actor);
-  const at = tx.ctx.now();
+  const at = tx.now;
   const item = await libraryRow(tx, key);
   if (item !== null && args.latest !== undefined && args.latest !== item.latest) throw fail("conflict", `${key} has a newer version (${item.latest as number}) than ${args.latest}.`);
   if (item !== null && args.source !== undefined) {
@@ -211,7 +211,7 @@ const setLibraryCurrent = mutationPort({ key: v.string(), n: v.number(), actor: 
   const item = await libraryRow(tx, key);
   if (item === null) throw fail("invalid", `no ${key}.`);
   if ((await libraryVersionRow(tx, key, args.n)) === null) throw fail("invalid", `${key} has no version ${args.n}.`);
-  await tx.patch("editLibrary", item._id, { current: args.n, at: tx.ctx.now(), by: byOf(args.actor) });
+  await tx.patch("editLibrary", item._id, { current: args.n, at: tx.now, by: byOf(args.actor) });
   return { key, current: args.n };
 });
 
@@ -221,7 +221,7 @@ const archiveLibrary = mutationPort({ key: v.string(), archived: v.boolean(), ac
   await needLibraryWrite(tx, args.caller, key);
   const item = await libraryRow(tx, key);
   if (item === null) throw fail("invalid", `no ${key}.`);
-  await tx.patch("editLibrary", item._id, { archived: args.archived ? true : undefined, at: tx.ctx.now(), by: byOf(args.actor) });
+  await tx.patch("editLibrary", item._id, { archived: args.archived ? true : undefined, at: tx.now, by: byOf(args.actor) });
   return { key, archived: args.archived };
 });
 
@@ -231,7 +231,7 @@ const setGlobalSkill = mutationPort({ text: v.string() }, async (tx, args) => {
   const item = await libraryRow(tx, GLOBAL_SKILL);
   const n = ((item?.latest as number | undefined) ?? 0) + 1;
   const by = byOf();
-  const at = tx.ctx.now();
+  const at = tx.now;
   await tx.insert("editLibraryVersions", { key: GLOBAL_SKILL, n, text: args.text, reason: "Edit's global skill", at, by });
   const fields = { key: GLOBAL_SKILL, kind: "skill", name: "global", current: n, latest: n, at, by };
   if (item === null) await tx.insert("editLibrary", fields);
@@ -245,7 +245,7 @@ const setSkill = mutationPort({ name: v.string(), text: v.string(), note: v.opti
   const item = await libraryRow(tx, key);
   const n = ((item?.latest as number | undefined) ?? 0) + 1;
   const by = byOf();
-  const at = tx.ctx.now();
+  const at = tx.now;
   await tx.insert("editLibraryVersions", { key, n, text: args.text, reason: args.reason, at, by });
   const fields = { key, kind: "skill", name: args.name, current: n, latest: n, ...(args.note !== undefined ? { note: args.note } : {}), at, by };
   if (item === null) await tx.insert("editLibrary", fields);
@@ -269,9 +269,9 @@ const setLibraryNiches = mutationPort({ keys: v.array(v.string()), niches: v.arr
 const clearLibrary = mutationPort({ kind: v.optional(libraryKind), keep: v.optional(v.array(v.string())) }, async (tx, args) => {
   const keep = new Set(args.keep ?? []);
   let removed = 0;
-  for (const item of await tx.query("editLibrary", { take: LIBRARY_LIMIT })) {
+  for (const item of await tx.read("editLibrary", { limit: LIBRARY_LIMIT })) {
     if ((args.kind !== undefined && item.kind !== args.kind) || keep.has(item.key as string)) continue;
-    for (const version of await tx.query("editLibraryVersions", { index: "by_key_n", eq: { key: item.key }, take: LIBRARY_LIMIT })) await tx.delete("editLibraryVersions", version._id);
+    for (const version of await tx.read("editLibraryVersions", { index: "by_key_n", eq: { key: item.key as string }, limit: LIBRARY_LIMIT })) await tx.delete("editLibraryVersions", version._id);
     await tx.delete("editLibrary", item._id);
     removed += 1;
   }

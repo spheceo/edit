@@ -1,7 +1,7 @@
 import { channelChoices, channelGrant, oneGrantPerChannel } from "../channel-grants";
 import { ArgsError, fail as failWith, normalizeId, type Port, type PortCtx } from "../port-kit";
 import { lineOf } from "../rows";
-import { mutation, query, type Doc, type Reader, type Tx } from "../guarded";
+import { mutation, query, type Doc, type Reader, type Tx } from "../tx";
 import { SCRIPT_APP } from "../../script_names";
 
 /**

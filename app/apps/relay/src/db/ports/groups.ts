@@ -45,7 +45,7 @@ async function channelOf(tx: Tx, key: string): Promise<Doc> {
 }
 
 async function membersOf(tx: Tx, group: string): Promise<Doc[]> {
-  return (await tx.query("channels", { take: LIMIT })).filter((row) => row.group === group).sort((a, b) => a._creationTime - b._creationTime);
+  return (await tx.read("channels", { limit: LIMIT })).filter((row) => row.group === group).sort((a, b) => a._creationTime - b._creationTime);
 }
 
 const shown = (row: Doc, channels: string[]) => ({
@@ -69,14 +69,14 @@ async function freshKey(tx: Tx): Promise<string> {
 async function itemsOf(tx: Tx, place: string): Promise<Doc[]> {
   const found: Doc[] = [];
   for (const kind of PLACE_KINDS) {
-    const rows = await tx.query("editLibrary", { index: "by_kind", eq: { kind }, take: LIBRARY_LIMIT });
+    const rows = await tx.read("editLibrary", { index: "by_kind", eq: { kind }, limit: LIBRARY_LIMIT });
     found.push(...rows.filter((row) => (row.key as string).startsWith(`${kind}:@${place}/`)));
   }
   return found;
 }
 
 const keyAt = (item: Doc, place: string) => `${item.kind as string}:@${place}/${item.name as string}`;
-const versionsOf = (tx: Tx, key: string) => tx.query("editLibraryVersions", { index: "by_key_n", eq: { key }, take: LIBRARY_LIMIT });
+const versionsOf = (tx: Tx, key: string) => tx.read("editLibraryVersions", { index: "by_key_n", eq: { key }, limit: LIBRARY_LIMIT });
 
 async function moveItem(tx: Tx, item: Doc, place: string) {
   const to = keyAt(item, place);
@@ -92,7 +92,7 @@ async function copyItem(tx: Tx, item: Doc, place: string, reason: string, by: Cr
   const there = await libraryRow(tx, to);
   if (there !== null && there.archived !== true && !over) return false;
   const n = ((there?.latest as number | undefined) ?? 0) + 1;
-  const at = tx.ctx.now();
+  const at = tx.now;
   await tx.insert("editLibraryVersions", {
     key: to,
     n,
@@ -132,15 +132,15 @@ async function takeOut(tx: Tx, group: Doc, channel: Doc, by: Creator) {
     const own = lanes[lane]?.trim() ?? "";
     if (shared !== "") lanes[lane] = (own === "" ? shared : `${shared}\n\n${own}`).slice(0, 4000);
   }
-  await tx.patch("channels", channel._id, { group: undefined, lanes, at: tx.ctx.now(), by });
+  await tx.patch("channels", channel._id, { group: undefined, lanes, at: tx.now, by });
 }
 
 // ---------------------------------------------------------------- the functions
 
 const listGroups = queryPort({ archived: v.optional(v.boolean()), caller: callerArg }, async (tx, args) => {
   const caller = await withHeldGrants(tx, args.caller);
-  const channels = (await tx.query("channels", { take: LIMIT })).filter((row) => row.group !== undefined && (args.archived === true || row.archived !== true) && accessOf(caller, row.key as string) !== null).sort((a, b) => a._creationTime - b._creationTime);
-  const groups = (await tx.query("channelGroups", { take: LIMIT })).filter((row) => row.archived !== true);
+  const channels = (await tx.read("channels", { limit: LIMIT })).filter((row) => row.group !== undefined && (args.archived === true || row.archived !== true) && accessOf(caller, row.key as string) !== null).sort((a, b) => a._creationTime - b._creationTime);
+  const groups = (await tx.read("channelGroups", { limit: LIMIT })).filter((row) => row.archived !== true);
   return groups.map((row) => shown(row, channels.filter((one) => one.group === row.key).map((one) => one.key as string))).filter((group) => group.channels.length > 0);
 });
 
@@ -156,7 +156,7 @@ const makeGroup = mutationPort({ channels: v.array(v.string()), from: v.string()
   const grouped = rows.find((row) => row.group !== undefined);
   if (grouped !== undefined) throw fail(`${grouped.title as string} is in a group already: take it out of that one first.`);
   const by = byOf(args.actor);
-  const at = tx.ctx.now();
+  const at = tx.now;
   const from = rows.find((row) => row.key === args.from)!;
   const key = await freshKey(tx);
   const id = await tx.insert("channelGroups", { key, lanes: { ...lanesOf(from) }, at, by });
@@ -174,7 +174,7 @@ const setGroup = mutationPort({ key: v.string(), lanes: v.optional(lanesArg), ac
   for (const lane of LANES) if ((given[lane] ?? "").length > 4000) throw fail(`keep the ${lane} lane's description to 4,000 characters.`);
   const lanes: Lanes = { ...lanesOf(group) };
   for (const lane of LANES) if (given[lane] !== undefined) lanes[lane] = given[lane]!.trim();
-  await tx.patch("channelGroups", group._id, { lanes, at: tx.ctx.now(), by: byOf(args.actor) });
+  await tx.patch("channelGroups", group._id, { lanes, at: tx.now, by: byOf(args.actor) });
   return shown((await tx.get("channelGroups", group._id))!, members.map((row) => row.key as string));
 });
 
@@ -186,7 +186,7 @@ const addChannel = mutationPort({ key: v.string(), channel: v.string(), actor: v
   needFull(await withHeldGrants(tx, args.caller), [...members, channel]);
   if (channel.group === group.key) return shown(group, members.map((row) => row.key as string));
   if (channel.group !== undefined) throw fail(`${channel.title as string} is in another group: take it out of that one first.`);
-  await tx.patch("channels", channel._id, { group: group.key, at: tx.ctx.now(), by: byOf(args.actor) });
+  await tx.patch("channels", channel._id, { group: group.key, at: tx.now, by: byOf(args.actor) });
   return shown(group, [...members, channel].map((row) => row.key as string));
 });
 
@@ -202,7 +202,7 @@ const removeChannel = mutationPort({ key: v.string(), channel: v.string(), actor
   const left = members.filter((row) => row._id !== channel._id);
   if (left.length >= 2) return { key: group.key, channels: left.map((row) => row.key), archived: false };
   for (const row of left) await takeOut(tx, group, row, by);
-  await tx.patch("channelGroups", group._id, { archived: true, at: tx.ctx.now(), by });
+  await tx.patch("channelGroups", group._id, { archived: true, at: tx.now, by });
   return { key: group.key, channels: [], archived: true };
 });
 
@@ -213,7 +213,7 @@ const archiveGroup = mutationPort({ key: v.string(), actor: v.optional(creatorFi
   needFull(await withHeldGrants(tx, args.caller), members);
   const by = byOf(args.actor);
   for (const channel of members) await takeOut(tx, group, channel, by);
-  await tx.patch("channelGroups", group._id, { archived: true, at: tx.ctx.now(), by });
+  await tx.patch("channelGroups", group._id, { archived: true, at: tx.now, by });
   return { key: group.key, archived: true };
 });
 
@@ -233,7 +233,7 @@ const moveIntoGroup = mutationPort({ item: v.string(), actor: v.optional(creator
   if ((await libraryRow(tx, keyAt(item, to))) === null) await moveItem(tx, item, to);
   else {
     await copyItem(tx, item, to, `moved in from ${channel.title as string}`, by, true);
-    await tx.patch("editLibrary", item._id, { archived: true, at: tx.ctx.now(), by });
+    await tx.patch("editLibrary", item._id, { archived: true, at: tx.now, by });
   }
   return { key: keyAt(item, to) };
 });
@@ -248,7 +248,7 @@ const followLibrary = mutationPort({ moves: pairs, copies: pairs, fold: v.option
     if ((await libraryRow(tx, keyAt(item, place))) === null) await moveItem(tx, item, place);
     else {
       await copyItem(tx, item, place, "moved in on the channel list's deployment", by, true);
-      await tx.patch("editLibrary", item._id, { archived: true, at: tx.ctx.now(), by });
+      await tx.patch("editLibrary", item._id, { archived: true, at: tx.now, by });
     }
   };
   for (const { from, to } of [...(args.moves ?? []), ...(args.copies ?? [])]) if (!owner.test(from) || !owner.test(to)) throw fail(`${from} → ${to} isn't a pair of channel or group keys.`);

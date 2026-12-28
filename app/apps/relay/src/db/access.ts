@@ -13,9 +13,8 @@
  * - an admin: everything.
  *
  * What only the store knows (a project's, script's or idea's row) is read from
- * a `Source`: a port's transaction (tx.ts and guarded.ts both read
- * `unique(table, {index: [field], eq})`), so a mutation's check is guarded like
- * its other reads, or D1 itself for a port that reads with plain statements.
+ * a `Source`. A transaction guards the check alongside its other reads.
+ * Ports using plain statements read directly from D1.
  * Proved against Convex's own by the `accounts-access` scenario
  * (scripts/d1/scenarios/).
  */

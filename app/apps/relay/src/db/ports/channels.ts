@@ -115,7 +115,7 @@ async function grantAdder(tx: Tx, sub: string, key: string, title: string) {
   if (perms.includes(grant) || perms.includes(`${grant}.label`)) return;
   await tx.patch("accountPeople", person._id, { perms: [...perms, grant].sort() });
   await tx.insert("accountAudit", {
-    at: tx.ctx.now(),
+    at: tx.now,
     by: person._id,
     byEmail: person.email,
     action: "perms.set",
@@ -142,7 +142,7 @@ const LANE_PLACE = /^([a-z0-9][a-z0-9-]*)--(ideas|thumbnails|script|edit)$/;
 export async function placeAccess(tx: Tx, given: Caller): Promise<(place: string) => boolean> {
   if (given === undefined || given.admin) return () => true;
   const caller = await withHeldGrants(tx, given);
-  const rows = await tx.query("channels", { take: LIMIT });
+  const rows = await tx.read("channels", { limit: LIMIT });
   const known = new Map<string, boolean>();
   return (place) => {
     const owner = LANE_PLACE.exec(place)?.[1];
@@ -229,7 +229,7 @@ function masked(row: Doc, label: string) {
 }
 
 async function visible(tx: Tx, rows: Doc[], caller: Caller) {
-  const order = (await tx.query("channels", { take: LIMIT })).sort((a, b) => a._creationTime - b._creationTime);
+  const order = (await tx.read("channels", { limit: LIMIT })).sort((a, b) => a._creationTime - b._creationTime);
   return rows.flatMap((row) => {
     const access = accessOf(caller, row.key as string);
     if (access === null) return [];
@@ -270,7 +270,7 @@ const youtubeRow = (given: YouTube, at: number) => ({
 // ---------------------------------------------------------------- the functions
 
 const listChannels = queryPort({ archived: v.optional(v.boolean()), caller: callerArg }, async (tx, args) => {
-  const rows = await tx.query("channels", { take: LIMIT });
+  const rows = await tx.read("channels", { limit: LIMIT });
   return visible(tx, rows.filter((row) => args.archived === true || row.archived !== true).sort((a, b) => (b.at as number) - (a.at as number)), await withHeldGrants(tx, args.caller));
 });
 
@@ -285,7 +285,7 @@ const saveChannel = mutationPort({ youtube, actor: v.optional(creatorFields), ca
   if (!YOUTUBE_ID.test(given.youtubeId)) throw fail("youtubeId is a channel's id (UC and 22 more).");
   if (given.title.trim() === "") throw fail("a channel has a title.");
   const by = byOf(args.actor);
-  const at = tx.ctx.now();
+  const at = tx.now;
   const fields = youtubeRow(given, at);
   const had = await tx.unique("channels", { index: "by_youtube", eq: { youtubeId: given.youtubeId } });
   if (had !== null) {
@@ -302,7 +302,7 @@ const addPlaceholder = mutationPort({ title: v.string(), actor: v.optional(creat
   const title = args.title.trim().slice(0, 200);
   if (title === "") throw fail("a placeholder has a name.");
   const by = byOf(args.actor);
-  const at = tx.ctx.now();
+  const at = tx.now;
   return added(tx, { key: await freshKey(tx), title, description: "", fetchedAt: 0, addedBy: by, at, by }, args.caller);
 });
 
@@ -318,7 +318,7 @@ const linkChannel = mutationPort({ key: v.string(), youtube, actor: v.optional(c
   if (row.youtubeId !== undefined) throw fail(`${row.title as string} is linked to its YouTube channel already.`);
   const had = await tx.first("channels", { index: "by_youtube", eq: { youtubeId: given.youtubeId } });
   if (had !== null) throw already(had, caller);
-  const at = tx.ctx.now();
+  const at = tx.now;
   await tx.patch("channels", row._id, { ...youtubeRow(given, at), at, by: byOf(args.actor) });
   return (await visible(tx, [(await tx.get("channels", row._id))!], caller))[0] ?? null;
 });
@@ -374,7 +374,7 @@ const setChannel = mutationPort({
     ...(args.trello !== undefined ? { trello: args.trello ?? undefined } : {}),
     ...(args.competitors !== undefined ? { competitors: args.competitors.trim() === "" ? undefined : args.competitors.trim() } : {}),
     lanes: nextLanes,
-    at: tx.ctx.now(),
+    at: tx.now,
     by: byOf(args.actor),
   });
   return (await visible(tx, [(await tx.get("channels", row._id))!], caller))[0] ?? null;
@@ -387,14 +387,14 @@ const archiveChannel = mutationPort({ key: v.string(), archived: v.boolean(), ac
   const access = accessOf(await withHeldGrants(tx, args.caller), row.key as string);
   if (access === null) throw fail(`no channel ${args.key}.`);
   if (!args.archived && access !== "full") throw forbidden("Only someone who sees this channel in full brings it back: an admin can give it to you at accounts.spheceo.com.");
-  await tx.patch("channels", row._id, { archived: args.archived ? true : undefined, at: tx.ctx.now(), by: byOf(args.actor) });
+  await tx.patch("channels", row._id, { archived: args.archived ? true : undefined, at: tx.now, by: byOf(args.actor) });
   return { key: args.key, archived: args.archived };
 });
 
 // ---------------------------------------------------------------- internal: an admin's, never Edit's
 
 /** `scriptChanged` (ports/scripts.ts): what every write to a script's row adds. */
-const scriptChanged = (tx: Tx) => ({ changedAt: tx.ctx.now() });
+const scriptChanged = (tx: Tx) => ({ changedAt: tx.now });
 
 const rekey = mutationPort({ from: v.string() }, async (tx, args) => {
   const row = await channelByKey(tx, args.from);
@@ -405,39 +405,39 @@ const rekey = mutationPort({ from: v.string() }, async (tx, args) => {
   await tx.patch("channels", row._id, { key: to });
   const place = `:@${args.from}--`;
   const moved = (key: string) => key.replace(place, `:@${to}--`);
-  for (const item of await tx.query("editLibrary", { take: 10_000 }))
+  for (const item of await tx.read("editLibrary", { limit: 10_000 }))
     if ((item.key as string).includes(place)) {
       await tx.patch("editLibrary", item._id, { key: moved(item.key as string) });
       counts.library++;
     }
-  for (const version of await tx.query("editLibraryVersions", { take: 50_000 }))
+  for (const version of await tx.read("editLibraryVersions", { limit: 50_000 }))
     if ((version.key as string).includes(place)) {
       await tx.patch("editLibraryVersions", version._id, { key: moved(version.key as string) });
       counts.versions++;
     }
   const names = (value: unknown) => typeof value === "object" && value !== null && (value as { channel?: unknown }).channel === args.from;
   const renamed = <T>(value: T): T => ({ ...(value as object), channel: to }) as T;
-  for (const project of await tx.query("editProjects", { take: 10_000 }))
+  for (const project of await tx.read("editProjects", { limit: 10_000 }))
     if (names(project.summary)) {
       await tx.patch("editProjects", project._id, { summary: renamed(project.summary) });
       counts.projects++;
     }
-  for (const idea of await tx.query("ideas", { take: 10_000 }))
+  for (const idea of await tx.read("ideas", { limit: 10_000 }))
     if (names(idea.summary) || names(idea.body)) {
       await tx.patch("ideas", idea._id, { summary: names(idea.summary) ? renamed(idea.summary) : idea.summary, body: names(idea.body) ? renamed(idea.body) : idea.body });
       counts.ideas++;
     }
-  for (const thumb of await tx.query("thumbnails", { take: 10_000 }))
+  for (const thumb of await tx.read("thumbnails", { limit: 10_000 }))
     if (names(thumb.summary) || names(thumb.body)) {
       await tx.patch("thumbnails", thumb._id, { summary: names(thumb.summary) ? renamed(thumb.summary) : thumb.summary, body: names(thumb.body) ? renamed(thumb.body) : thumb.body });
       counts.thumbnails++;
     }
-  for (const script of await tx.query(SCRIPTS_TABLE, { take: 10_000 }))
+  for (const script of await tx.read(SCRIPTS_TABLE, { limit: 10_000 }))
     if (names(script.summary)) {
       await tx.patch(SCRIPTS_TABLE, script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
       counts.scripts++;
     }
-  for (const person of await tx.query("accountPeople", { take: 10_000 })) {
+  for (const person of await tx.read("accountPeople", { limit: 10_000 })) {
     const had = person.perms as string[];
     const perms = had.map((perm) => remapGrant(perm, (key) => key === args.from ? to : undefined));
     if (perms.some((perm, at) => perm !== had[at])) {
@@ -458,7 +458,7 @@ const remapKeys = mutationPort({ pairs: v.array(v.object({ from: v.string(), to:
     const to = found === null ? undefined : map.get(found[2]!);
     return found === null || to === undefined ? text : `${found[1]}${to}${found[3]}`;
   };
-  const items = await tx.query("editLibrary", { take: 10_000 });
+  const items = await tx.read("editLibrary", { limit: 10_000 });
   const taken = new Set(items.map((item) => item.key as string));
   for (const item of items) {
     const key = placed(item.key as string);
@@ -469,7 +469,7 @@ const remapKeys = mutationPort({ pairs: v.array(v.object({ from: v.string(), to:
     if (write) await tx.patch("editLibrary", item._id, { key, ...(niches !== undefined ? { niches } : {}) });
     counts.library++;
   }
-  for (const version of await tx.query("editLibraryVersions", { take: 50_000 })) {
+  for (const version of await tx.read("editLibraryVersions", { limit: 50_000 })) {
     const key = placed(version.key as string);
     const had = version.from as { key: string; n: number } | undefined;
     const from = had === undefined ? undefined : { ...had, key: placed(had.key) };
@@ -485,27 +485,27 @@ const remapKeys = mutationPort({ pairs: v.array(v.object({ from: v.string(), to:
     const to = moved(value);
     return to === undefined ? value : ({ ...(value as object), channel: to } as T);
   };
-  for (const project of await tx.query("editProjects", { take: 10_000 }))
+  for (const project of await tx.read("editProjects", { limit: 10_000 }))
     if (moved(project.summary) !== undefined) {
       if (write) await tx.patch("editProjects", project._id, { summary: renamed(project.summary) });
       counts.projects++;
     }
-  for (const idea of await tx.query("ideas", { take: 10_000 }))
+  for (const idea of await tx.read("ideas", { limit: 10_000 }))
     if (moved(idea.summary) !== undefined || moved(idea.body) !== undefined) {
       if (write) await tx.patch("ideas", idea._id, { summary: renamed(idea.summary), body: renamed(idea.body) });
       counts.ideas++;
     }
-  for (const thumb of await tx.query("thumbnails", { take: 10_000 }))
+  for (const thumb of await tx.read("thumbnails", { limit: 10_000 }))
     if (moved(thumb.summary) !== undefined || moved(thumb.body) !== undefined) {
       if (write) await tx.patch("thumbnails", thumb._id, { summary: renamed(thumb.summary), body: renamed(thumb.body) });
       counts.thumbnails++;
     }
-  for (const script of await tx.query(SCRIPTS_TABLE, { take: 10_000 }))
+  for (const script of await tx.read(SCRIPTS_TABLE, { limit: 10_000 }))
     if (moved(script.summary) !== undefined) {
       if (write) await tx.patch(SCRIPTS_TABLE, script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
       counts.scripts++;
     }
-  for (const person of await tx.query("accountPeople", { take: 10_000 })) {
+  for (const person of await tx.read("accountPeople", { limit: 10_000 })) {
     const had = person.perms as string[];
     const perms = had.map((perm) => remapGrant(perm, (key) => map.get(key)));
     if (perms.some((perm, at) => perm !== had[at])) {
@@ -514,11 +514,11 @@ const remapKeys = mutationPort({ pairs: v.array(v.object({ from: v.string(), to:
     }
   }
   if (args.drop === true) {
-    for (const row of await tx.query("channels", { take: LIMIT })) {
+    for (const row of await tx.read("channels", { limit: LIMIT })) {
       if (write) await tx.delete("channels", row._id);
       counts.channels++;
     }
-    for (const row of await tx.query("channelGroups", { take: LIMIT })) {
+    for (const row of await tx.read("channelGroups", { limit: LIMIT })) {
       if (write) await tx.delete("channelGroups", row._id);
       counts.groups++;
     }

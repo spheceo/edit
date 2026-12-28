@@ -11,12 +11,13 @@ import { callable } from "../../../relay/src/cloud";
 import { ACCOUNTS_FUNCTIONS } from "../../../relay/src/db/accounts-functions";
 import { stringify } from "../../../relay/src/db/cjson";
 import { encode } from "../../../relay/src/db/ids";
+import type { D1, D1Statement } from "../../../relay/src/db/d1";
 import { local, type Local } from "../../../relay/src/db/local";
 import { PortError, type PortCtx } from "../../../relay/src/db/port-kit";
 import { PORTS } from "../../../relay/src/db/ports";
 import { GRACE_MS } from "../../../relay/src/db/ports/accounts";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
-import { mutation, Tx } from "../../../relay/src/db/guarded";
+import { mutation, Tx } from "../../../relay/src/db/tx";
 
 const T0 = 1_800_000_000_000;
 const DAY = 86_400_000;
@@ -100,6 +101,35 @@ describe("bots connected to Edit", () => {
 });
 
 describe("accounts on D1 when calls race", () => {
+  it("uses the rows it already read for a bulk change and discards a failed attempt's effects", async () => {
+    const ids = await Promise.all(Array.from({ length: 12 }, (_, i) => insert("accountSessions", session("bulk-" + i, "a"))));
+    let roundTrips = 0;
+    const db: D1 = {
+      prepare: (sql) => d1.db.prepare(sql),
+      exec: (sql) => d1.db.exec(sql),
+      batch: (async (statements: D1Statement[]) => {
+        roundTrips++;
+        return d1.db.batch(statements);
+      }) as D1["batch"],
+    };
+    const run = { ...ctx, db, effects: [] as NonNullable<PortCtx["effects"]> };
+    let attempt = 0;
+    await mutation(run, async (tx) => {
+      attempt++;
+      const rows = await tx.read("accountSessions", { index: ["personId"], eq: { personId: PERSON } });
+      expect(rows).toHaveLength(ids.length);
+      for (const { _id } of rows) await tx.patch("accountSessions", _id, { label: "new" });
+      expect(await tx.get("accountPeople", ids[0]!)).toBeNull();
+      expect((await tx.get("accountSessions", ids[0]!))?.label).toBe("new");
+      tx.effect("done", { attempt });
+      if (attempt === 1) await d1.db.prepare('UPDATE "accountSessions" SET "refreshes" = 2 WHERE "_id" = ?').bind(ids[0]).run();
+    });
+    expect(attempt).toBe(2);
+    expect(roundTrips).toBe(4); // One range read and one commit per attempt.
+    expect(run.effects).toEqual([{ name: "done", args: { attempt: 2 } }]);
+    expect(await sessionRow("bulk-0")).toMatchObject({ refreshes: 2 });
+  });
+
   it("turns a sign-in once for two refreshes at once, the other answered as the replay of the first", async () => {
     const id = await insert("accountSessions", session("k0", "a"));
     const [first, second] = await Promise.all([refresh("k0", "a", "b"), refresh("k0", "a", "b")]);

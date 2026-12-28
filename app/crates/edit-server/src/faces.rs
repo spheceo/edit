@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use edit_core::{Clip, ClipContent, MediaKind, Project, TextStyle, TrackKind, Transform};
+use edit_core::{Clip, ClipContent, Media, MediaKind, Project, TextStyle, TrackKind, Transform};
 use serde_json::{json, Value};
 
 use crate::{diag, App};
@@ -195,11 +195,25 @@ pub fn smooth(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
     out
 }
 
+type Requests = BTreeMap<String, ((u32, u32), BTreeSet<i64>)>;
+
+/// Captions and subtitles often sample the same frames. Read each frame once
+/// per source and preserve the first size seen for a shared file.
+pub(crate) fn requested<'a>(samples: impl IntoIterator<Item = (&'a Media, &'a [i64])>) -> Requests {
+    let mut wanted = Requests::new();
+    for (media, indexes) in samples {
+        wanted
+            .entry(media.path.clone())
+            .or_insert_with(|| ((media.width, media.height), BTreeSet::new()))
+            .1
+            .extend(indexes);
+    }
+    wanted
+}
+
 /// The faces at `wanted` (per file: its picture size and sample indexes), one file at a time; a file that can't be
 /// read is logged and left out (its captions go bottom middle).
-pub async fn faces_in(
-    wanted: BTreeMap<String, ((u32, u32), BTreeSet<i64>)>,
-) -> HashMap<String, Found> {
+pub async fn faces_in(wanted: Requests) -> HashMap<String, Found> {
     let mut seen = HashMap::new();
     for (path, (size, indexes)) in wanted {
         let source = PathBuf::from(&path);
@@ -428,58 +442,26 @@ pub fn placed_by_edit(
             .any(|(x, y)| (x - transform.x).abs() < 1.0 && (y - transform.y).abs() < 1.0)
 }
 
-/// The footage under a line: its file, picture size, framing, and how its frames map to the source.
-struct Under {
-    path: String,
-    size: (u32, u32),
+/// The framing and face samples for the footage behind one subtitle.
+struct Under<'a> {
+    media: &'a Media,
     transform: Transform,
-    /// The timeline frame it starts on, its source second there, and source seconds a frame.
-    start: i64,
-    source_in: f64,
-    a_frame: f64,
-    /// The sample indexes seen while the line is up.
     indexes: Vec<i64>,
 }
 
-impl Under {
-    fn of(project: &Project, clip: &Clip, from: i64, to: i64) -> Option<Self> {
-        let ClipContent::Video {
-            media,
-            source_in,
-            speed,
-            transform,
-            ..
-        } = &clip.content
-        else {
-            return None;
-        };
-        let media = project.media(media)?;
-        let mut under = Self {
-            path: media.path.clone(),
-            size: (media.width, media.height),
-            transform: crate::speaker_captions::footage_framing(clip, transform, (from + to) / 2),
-            start: clip.start,
-            source_in: *source_in,
-            a_frame: speed / project.fps(),
-            indexes: Vec::new(),
-        };
+impl<'a> Under<'a> {
+    fn of(project: &'a Project, clip: &Clip, from: i64, to: i64) -> Option<Self> {
+        let media = project.media(clip.video_id()?)?;
+        let (source_in, speed) = clip.source_timing()?;
+        let a_frame = speed / project.fps();
+        let source = |frame: i64| source_in + (frame - clip.start) as f64 * a_frame;
         let first = from.max(clip.start);
         let last = to.min(clip.end()).max(first + 1);
-        under.indexes = indexes_between(under.source(first), under.source(last));
-        Some(under)
-    }
-
-    /// The source second shown at timeline `frame`.
-    fn source(&self, frame: i64) -> f64 {
-        self.source_in + (frame - self.start) as f64 * self.a_frame
-    }
-
-    fn on_frame(&self, project: &Project, face: &Face) -> Face {
-        let frame = (
-            f64::from(project.settings.width),
-            f64::from(project.settings.height),
-        );
-        in_frame(self.size, &self.transform, frame, face)
+        Some(Self {
+            media,
+            transform: crate::tracking::footage_framing(clip, clip.transform()?, (from + to) / 2),
+            indexes: indexes_between(source(first), source(last)),
+        })
     }
 }
 
@@ -489,7 +471,7 @@ struct Line<'a> {
     size: (f32, f32),
     label: f32,
     at: Transform,
-    under: Option<Under>,
+    under: Option<Under<'a>>,
 }
 
 fn is_subtitle(clip: &Clip, from: i64, to: i64) -> bool {
@@ -538,14 +520,10 @@ pub async fn place_subtitles(app: &App, id: &str, from: i64, to: i64) -> Result<
         });
     }
     lines.sort_by_key(|line| line.clip.start);
-    let mut wanted: BTreeMap<String, ((u32, u32), BTreeSet<i64>)> = BTreeMap::new();
-    for under in lines.iter().filter_map(|line| line.under.as_ref()) {
-        wanted
-            .entry(under.path.clone())
-            .or_insert((under.size, BTreeSet::new()))
-            .1
-            .extend(&under.indexes);
-    }
+    let wanted = requested(lines.iter().filter_map(|line| {
+        let under = line.under.as_ref()?;
+        Some((under.media, under.indexes.as_slice()))
+    }));
     let files: Vec<String> = wanted.keys().cloned().collect();
     let seen = faces_in(wanted).await;
     let unread: Vec<String> = files
@@ -560,14 +538,21 @@ pub async fn place_subtitles(app: &App, id: &str, from: i64, to: i64) -> Result<
         let faces: Vec<Face> = line
             .under
             .iter()
-            .filter_map(|under| Some((under, seen.get(&under.path)?)))
+            .filter_map(|under| Some((under, seen.get(&under.media.path)?)))
             .flat_map(|(under, found)| {
                 under
                     .indexes
                     .iter()
                     .filter_map(|index| found.get(index))
                     .flatten()
-                    .map(|face| under.on_frame(&project, face))
+                    .map(|face| {
+                        in_frame(
+                            (under.media.width, under.media.height),
+                            &under.transform,
+                            frame,
+                            face,
+                        )
+                    })
             })
             .collect();
         with_faces += usize::from(!faces.is_empty());
@@ -654,6 +639,25 @@ mod tests {
         ];
         let spot = put(&row, None);
         assert!(spot.1 < 0.0 && rect(spot, size, LABEL)[1] >= -540.0 + 0.11 * 1080.0);
+    }
+
+    #[test]
+    fn repeated_sources_use_one_sorted_set_of_samples_and_the_first_dimensions() {
+        let movie = |path: &str, width: u32| -> Media {
+            serde_json::from_value(json!({
+            "id":path,"kind":"video","name":"shot","path":path,"duration":60,"width":width,"height":720
+        })).expect("footage")
+        };
+        let a = movie("a", 1280);
+        let other = movie("a", 1920);
+        let b = movie("b", 640);
+        let wanted = requested([(&a, &[3, 1, 3][..]), (&b, &[1, 0]), (&other, &[2, 1])]);
+        assert_eq!(wanted.len(), 2);
+        assert_eq!(
+            wanted.get("a"),
+            Some(&((1280, 720), BTreeSet::from([1, 2, 3])))
+        );
+        assert_eq!(wanted.get("b"), Some(&((640, 720), BTreeSet::from([0, 1]))));
     }
 
     #[test]

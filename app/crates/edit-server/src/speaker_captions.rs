@@ -18,7 +18,7 @@
 
 use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::Reply;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use crate::captions::{self, Line};
 use crate::captions_core::{caption_size, hex};
-use crate::faces::{box_shares, picture_at, still};
+use crate::faces::{box_shares, picture_at, requested, still};
 pub use crate::faces::{
     clearly_visible, faces_in, follow, grown, in_frame, indexes_between, overlap, pick, place_from,
     smooth, Face, Found, RATE,
@@ -867,16 +867,11 @@ pub async fn caption_speakers(
             clear: false,
         });
     }
-    let mut wanted: BTreeMap<String, ((u32, u32), BTreeSet<i64>)> = BTreeMap::new();
-    for plan in &plans {
-        let Some(one) = lines.get(plan.line) else {
-            continue;
-        };
-        let entry = wanted
-            .entry(one.media.path.clone())
-            .or_insert_with(|| ((one.media.width, one.media.height), BTreeSet::new()));
-        entry.1.extend(plan.indexes.iter().copied());
-    }
+    let wanted = requested(
+        plans
+            .iter()
+            .filter_map(|plan| Some((lines.get(plan.line)?.media, plan.indexes.as_slice()))),
+    );
     let seen = faces_in(wanted).await;
     let mut following = Vec::new();
     for plan in &mut plans {
@@ -1205,16 +1200,10 @@ pub async fn place_captions(
             under: under.get(&clip.id).cloned().unwrap_or(Under::Auto),
         });
     }
-    let mut wanted: BTreeMap<String, ((u32, u32), BTreeSet<i64>)> = BTreeMap::new();
-    for job in &jobs {
-        if let Some((_, media)) = job.footage {
-            wanted
-                .entry(media.path.clone())
-                .or_insert_with(|| ((media.width, media.height), BTreeSet::new()))
-                .1
-                .extend(job.indexes.iter().copied());
-        }
-    }
+    let wanted = requested(
+        jobs.iter()
+            .filter_map(|job| Some((job.footage?.1, job.indexes.as_slice()))),
+    );
     let seen = faces_in(wanted).await;
     let head = |x: f64, y: f64| -> Face {
         let half = HEAD * frame.1 as f32;
@@ -1561,11 +1550,7 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
         let base = shot.transform().copied().unwrap_or_default();
         let at = first.at;
         let indexes = indexes_between(from, to);
-        let mut wanted = BTreeMap::new();
-        wanted.insert(
-            media.path.clone(),
-            (size, indexes.iter().copied().collect::<BTreeSet<i64>>()),
-        );
+        let wanted = requested([(media, indexes.as_slice())]);
         let found = faces_in(wanted)
             .await
             .remove(&media.path)

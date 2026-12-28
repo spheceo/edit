@@ -911,7 +911,7 @@ mod tests {
 
     #[test]
     fn a_text_left_over_is_one_showing_with_when_and_where() {
-        let reads = vec![
+        let reads = [
             (1.0, vec![line("SUBSCRIBE NOW", POPUP)]),
             (1.5, vec![line("SUBSCRIBE NOW", POPUP), line("ok", POPUP)]),
             // The camera's own clock, and a word the clip crops away.

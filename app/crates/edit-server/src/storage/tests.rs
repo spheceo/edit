@@ -14,52 +14,49 @@ struct MoveCase {
 }
 
 impl MoveCase {
-    fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+    fn new() -> io::Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
         let home = root.join("Edit home");
         let disk = root.join("Film disk");
-        fs::create_dir_all(home.join("projects")).unwrap();
-        fs::create_dir_all(home.join("media/p1")).unwrap();
-        fs::create_dir_all(home.join("cache/cloud/originals")).unwrap();
-        fs::create_dir_all(home.join("exports")).unwrap();
-        fs::create_dir(&disk).unwrap();
-        fs::write(home.join("projects/p1.json"), "important").unwrap();
-        fs::write(home.join("media/p1/file.mov"), vec![2; 700_000]).unwrap();
-        fs::write(home.join("cache/cloud/originals/master.mp4"), "recording").unwrap();
-        fs::write(home.join("exports/one.mp4"), "export").unwrap();
-        fs::write(home.join("api-token"), "local").unwrap();
-        fs::write(root.join("unrelated"), "leave me").unwrap();
-        symlink(root.join("unrelated"), home.join("media/linked")).unwrap();
-        let target = Location::reserve(&disk).unwrap();
-        Self {
+        for folder in ["projects", "media/p1", "cache/cloud/originals", "exports"] {
+            fs::create_dir_all(home.join(folder))?;
+        }
+        fs::create_dir(&disk)?;
+        fs::write(home.join("projects/p1.json"), "important")?;
+        fs::write(home.join("media/p1/file.mov"), vec![2; 700_000])?;
+        fs::write(home.join("cache/cloud/originals/master.mp4"), "recording")?;
+        fs::write(home.join("exports/one.mp4"), "export")?;
+        fs::write(home.join("api-token"), "local")?;
+        fs::write(root.join("unrelated"), "leave me")?;
+        symlink(root.join("unrelated"), home.join("media/linked"))?;
+        let target = Location::reserve(&disk)?;
+        Ok(Self {
             _temp: temp,
             home,
             disk,
             target,
-        }
+        })
     }
-    fn begin(&self) {
-        Journal::load(&self.home)
-            .unwrap()
-            .begin(&self.home, self.target.clone(), u64::MAX)
-            .unwrap();
+    fn begin(&self) -> io::Result<()> {
+        Journal::load(&self.home)?.begin(&self.home, self.target.clone(), u64::MAX)
     }
     fn next(&self) -> io::Result<()> {
         Journal::load(&self.home)?.advance(&self.home, &AtomicU64::new(0))
     }
-    fn finish(&self) {
+    fn finish(&self) -> io::Result<()> {
         for _ in 0..3 {
-            self.next().unwrap();
+            self.next()?;
         }
-        assert!(Journal::load(&self.home).unwrap().moving.is_none());
+        assert!(Journal::load(&self.home)?.moving.is_none());
+        Ok(())
     }
 }
 
 #[test]
 fn restarts_during_each_phase_keep_old_paths_and_new_writes_on_the_selected_drive() {
-    let case = MoveCase::new();
-    case.begin();
+    let case = MoveCase::new().unwrap();
+    case.begin().unwrap();
     let dest = case.target.folder();
     let home = &case.home;
     fs::write(dest.join(".partial"), "interrupted").unwrap();
@@ -98,7 +95,7 @@ fn restarts_during_each_phase_keep_old_paths_and_new_writes_on_the_selected_driv
     journal
         .begin(home, Location::reserve(home).unwrap(), u64::MAX)
         .unwrap();
-    case.finish();
+    case.finish().unwrap();
     assert!(home
         .join("media/p1/file.mov")
         .canonicalize()
@@ -113,9 +110,9 @@ fn restarts_during_each_phase_keep_old_paths_and_new_writes_on_the_selected_driv
 
 #[test]
 fn a_disconnected_disk_or_a_different_disk_with_the_same_name_pauses_without_fallback() {
-    let case = MoveCase::new();
-    case.begin();
-    case.finish();
+    let case = MoveCase::new().unwrap();
+    case.begin().unwrap();
+    case.finish().unwrap();
     let spare = case.disk.with_file_name("unplugged");
     fs::rename(&case.disk, &spare).unwrap();
     let assert_paused = || {
@@ -142,11 +139,11 @@ fn a_disconnected_disk_or_a_different_disk_with_the_same_name_pauses_without_fal
 
 #[test]
 fn copied_corruption_and_new_files_never_cost_an_original() {
-    let case = MoveCase::new();
+    let case = MoveCase::new().unwrap();
     let outside = case.home.join("secret");
     fs::write(&outside, "safe").unwrap();
     let dest = case.target.folder();
-    case.begin();
+    case.begin().unwrap();
     symlink(&case.home, dest.join("projects")).unwrap();
     assert!(case.next().is_err());
     fs::remove_file(dest.join("projects")).unwrap();
@@ -163,7 +160,7 @@ fn copied_corruption_and_new_files_never_cost_an_original() {
         .unwrap();
     assert!(Storage::open(&case.home).unwrap().pause().is_none());
     fs::remove_file(dest.join("projects/p1.json")).unwrap();
-    case.begin();
+    case.begin().unwrap();
     case.next().unwrap();
     assert!(Journal::load(&case.home)
         .unwrap()
@@ -182,7 +179,7 @@ fn copied_corruption_and_new_files_never_cost_an_original() {
 
 #[test]
 fn a_user_saved_export_stays_put_only_an_unchanged_managed_export_moves() {
-    let case = MoveCase::new();
+    let case = MoveCase::new().unwrap();
     let home = &case.home;
     let folder = home.with_file_name("Movies");
     fs::create_dir(&folder).unwrap();
@@ -200,8 +197,8 @@ fn a_user_saved_export_stays_put_only_an_unchanged_managed_export_moves() {
         exports.remember(home, "p", record);
     }
     fs::write(folder.join("changed.mp4"), "replaced by someone").unwrap();
-    case.begin();
-    case.finish();
+    case.begin().unwrap();
+    case.finish().unwrap();
     assert!(folder
         .join("ours.mp4")
         .canonicalize()
@@ -215,7 +212,7 @@ fn a_user_saved_export_stays_put_only_an_unchanged_managed_export_moves() {
     let current = records["p"].iter().find(|r| r.name == "ours.mp4").unwrap();
     assert!(Path::new(&current.path).starts_with(home.join("exports")));
     // A trial server in the same process must not change the first server's file identity.
-    let other = MoveCase::new();
+    let other = MoveCase::new().unwrap();
     drives::register(&other.home, &other.disk, FOLDERS);
     assert_eq!(drives::drive_of(&current.path), Some(case.disk.clone()));
     assert!(exports::managed::edits_own(home, current));
@@ -226,7 +223,7 @@ fn a_user_saved_export_stays_put_only_an_unchanged_managed_export_moves() {
 #[test]
 fn a_directory_and_a_link_under_a_mount_holder_are_not_drives() {
     use std::os::unix::fs::MetadataExt;
-    let case = MoveCase::new();
+    let case = MoveCase::new().unwrap();
     let dev = case.home.metadata().unwrap().dev();
     assert_eq!(volume(&case.disk, dev), None);
     assert_eq!(volume(&case.disk, 0), None);
@@ -237,7 +234,7 @@ fn a_directory_and_a_link_under_a_mount_holder_are_not_drives() {
 
 #[test]
 fn no_room_leaves_the_original_unmodified_and_the_workers_running() {
-    let case = MoveCase::new();
+    let case = MoveCase::new().unwrap();
     let mut j = Journal::default();
     let error = j
         .begin(
@@ -255,7 +252,7 @@ fn no_room_leaves_the_original_unmodified_and_the_workers_running() {
 #[test]
 fn a_real_cross_filesystem_copy_keeps_the_media_and_cache_on_the_other_device() {
     use std::os::unix::fs::MetadataExt;
-    let case = MoveCase::new();
+    let case = MoveCase::new().unwrap();
     let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
         return;
     };
@@ -266,7 +263,7 @@ fn a_real_cross_filesystem_copy_keeps_the_media_and_cache_on_the_other_device() 
     let mut journal = Journal::load(&case.home).unwrap();
     let to = Location::reserve(other.path()).unwrap();
     journal.begin(&case.home, to, u64::MAX).unwrap();
-    case.finish();
+    case.finish().unwrap();
     let store = crate::store::Store::open(&case.home).unwrap();
     assert_eq!(store.cache_dir().metadata().unwrap().dev(), dev);
     let media = case.home.join("media/p1/file.mov");

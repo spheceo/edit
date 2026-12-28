@@ -301,7 +301,7 @@ mod tests {
         failed(jobs, "clean", "manual", json!({}));
         failed(jobs, "clean", "other", ticket);
         let room = "not enough disk space to keep the source and its working copy (at least 207 MB more needed for this file)";
-        for key in [&key[..], "clean:manual"] {
+        for key in [key.as_str(), "clean:manual"] {
             jobs.settle(key, State::Failed, Some(room), Some("old"));
         }
         note(jobs, "new", now_ms()).unwrap();

@@ -813,11 +813,7 @@ pub async fn import_media(call: ToolCall) -> Answer {
     }
     let tool = call.clone();
     let mut imported = blocking(move || {
-        let paths = if tool.caller.in_app {
-            keep_generated(&tool, paths)?
-        } else {
-            paths
-        };
+        let paths = keep_generated(&tool, paths)?;
         crate::changes::as_call(&tool.tool, &tool.caller.key, || {
             crate::import::import_paths(&tool.app, &tool.project, &paths, place, crate::mcp::ORIGIN)
         })
@@ -835,7 +831,7 @@ pub async fn import_media(call: ToolCall) -> Answer {
     )))
 }
 
-/// Effects can be edited and previews cleared. Import a stable project copy.
+/// Effects can be edited and previews cleared, whoever imports them. Import a stable project copy.
 /// A portion folder names only after.mp4. Never expand an arbitrary directory.
 fn keep_generated(call: &ToolCall, paths: Vec<String>) -> Result<Vec<String>, String> {
     let store = &call.app.store;
@@ -844,7 +840,9 @@ fn keep_generated(call: &ToolCall, paths: Vec<String>) -> Result<Vec<String>, St
     paths
         .into_iter()
         .map(|given| {
-            let mut path = Path::new(&given).to_path_buf();
+            let Ok(mut path) = path_guard::real(Path::new(&given)) else {
+                return Ok(given);
+            };
             let folder = if previews.as_ref().is_some_and(|root| path.starts_with(root)) {
                 if path.is_dir() {
                     path.push("after.mp4");

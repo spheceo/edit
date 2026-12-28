@@ -380,9 +380,13 @@ async fn a_project_can_import_its_clean_range_without_borrowing_access_from_chat
     let (failed, said) = tool(&client, &id, "import_media", json!({"paths":[dir]})).await;
     assert!(!failed && !said.contains("errors:"), "{said}");
     assert!(opens(&client, &id, path).await);
+    // A person's own assistant gets the same copy: a preview is cleared as the cache is.
+    let outside = format!("/mcp?project={id}");
+    let (failed, said) = called(&client, &outside, "import_media", json!({"paths":[path]})).await;
+    assert!(!failed && !said.contains("errors:"), "{said}");
     std::fs::remove_dir_all(&dir).unwrap();
     let live = client.app.store.get(&id).unwrap();
-    assert!(!live.project.media.is_empty());
+    assert_eq!(live.project.media.len(), 3);
     for item in &live.project.media {
         assert!(
             item.name.starts_with("after") && Path::new(&item.path).is_file(),

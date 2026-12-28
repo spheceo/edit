@@ -9,7 +9,8 @@ import { early } from "./early";
 import type { ExportOptions } from "./exporting";
 import type { Patch } from "@edit/types/patch";
 import type { PlaybackStatus } from "./store";
-import type { Creator, DriveFile, MediaStatus, Project, ProjectSummary, ScriptJob, Style } from "./types";
+import type { Summary } from "../script/types";
+import type { DriveFile, MediaStatus, Project, ProjectSummary, ScriptJob, Style } from "./types";
 
 export class ApiError extends Error {
   constructor(
@@ -469,43 +470,23 @@ export const api = {
 export const START_EDITING = "Start the editing workflow.";
 
 /** Whether a written script is ready to edit (script/ready.rs): its check still running, or what's left and why. */
-export interface Readiness {
-  state: "writing" | "attention" | "ready";
-  reasons: string[];
-}
+export type Readiness = NonNullable<Summary["readiness"]>;
 
-export interface ScriptRow {
-  id: string;
-  title: string;
+export interface ScriptRow extends Pick<Summary, "id" | "title" | "updatedAt" | "durationMs" | "builtAt" | "channel" | "runFailed" | "readiness" | "note" | "test" | "shown"> {
   rev: number;
-  updatedAt: number;
   updatedBy: string | null;
   /** Who started it. */
-  createdBy?: Creator | null;
+  createdBy?: Summary["createdBy"] | null;
   project: string | null;
   /** Sent to Edit from script mode ("Send to Edit"): when, by whom, and whether the script changed since. */
   handoff: { at: number; by: string | null; changed: boolean } | null;
   /** Its footage clips and running time; `built` when it has clips to edit (not a source still being researched). */
   clips: number;
-  durationMs: number;
   built: boolean;
-  /** When its first build was saved (Home's New; absent on scripts built before Nov 18). */
-  builtAt?: number;
   /** Its kind of video, once it has one. */
   style: Style | null;
-  /** The channel it's for. */
-  channel?: string;
-  /** Written over several videos (from this Mac's copy until the server's list says). */
+  /** Absent from older cloud rows until the local copy supplies it. */
   compilation?: boolean;
-  /** Its last Claude run ended without finishing (an API error, Edit closing, stopped): when, and what it said. */
-  runFailed?: { at: number; error: string } | null;
-  /** Absent on a script not written yet, or written before there were checks. */
-  readiness?: Readiness | null;
-  /** Its note, left from Home's ⋯. */
-  note?: string;
-  /** A test script (script/store.ts TEST_FILE): hidden on Home unless `shown`. */
-  test?: boolean;
-  shown?: boolean;
 }
 
 export interface ProjectStatus {

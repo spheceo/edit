@@ -1,11 +1,12 @@
 import { ComputerPicker, useWhere, type Where as Computer } from "./Devices";
-import { machineFetch } from "../lib/devices";
+import { poll } from "../lib/poll";
+import { getProgress, listScripts } from "../script/api";
 import { Archive, Check, ChevronRight, CloudOff, Copy, ExternalLink, FileText, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Share2, Square, Trash2, TriangleAlert, X } from "lucide-react";
 import { motion } from "motion/react";
 import { Fragment, startTransition, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { makesVideos, useAccount, workKey, writesScripts } from "../lib/account";
-import { api, START_EDITING, type ProjectStatus, type Readiness, type ScriptRow } from "../lib/api";
+import { api, START_EDITING, type ProjectStatus, type ScriptRow } from "../lib/api";
 import { shareChip } from "../lib/export-face";
 import { importBadge } from "../lib/import_progress";
 import { cloudApi, type CloudList, type CloudProject, type CloudStatus } from "../lib/cloud";
@@ -17,13 +18,13 @@ import { navigate, usePath } from "../lib/route";
 import { clientId, connectEvents, useEditor } from "../lib/store";
 import { onTeam, teamDue } from "../lib/team";
 import { shortDuration } from "../lib/time";
-import { STYLES, type Creator, type ProjectSummary, type Style } from "../lib/types";
+import { STYLES, type ProjectSummary, type Style } from "../lib/types";
 import { CardTableRow, IdeaTableRow, ideaStage, NewIdea, NoIdeas, useIdeasHome } from "../ideas/home";
 import { makesIdeas } from "../lib/ideas";
 import { creeping, elapsed, STEPS, stepOf, stillLine } from "../script/import-steps";
 import { prefetchScript } from "../script/opened";
 import { useGrants } from "../script/can";
-import type { Choice, Decision, ShareFailed, Sharing } from "../script/types";
+import type { Choice, ImportProgress, ShareFailed, Sharing, Summary } from "../script/types";
 import { nowWords, stoppedWords } from "../script/share-steps";
 import { useKept } from "../lib/kept";
 import { warmPlayer } from "../lib/playback";
@@ -114,39 +115,11 @@ export function Home() {
   // Script mode's scripts: one list with the edits (the user, Oct 30: "merge the two applications as much as possible").
   const [scripts, setScripts] = useKept<ScriptRow[]>("home.scripts", []);
   // Scripts being written from videos, as Script mode's imports say.
-  const [writing, setWriting] = useKept<Writing[]>("home.writing", []);
-  useEffect(() => {
-    // One ask of each at a time: on a busy Mac an answer can take longer than the 4 s between looks.
-    const out = { progress: false, scripts: false };
-    const look = () => {
-      if (out.progress) return;
-      out.progress = true;
-      void machineFetch("/api/script/progress")
-        .then((answer) => (answer.ok ? answer.json() : []))
-        .then((rows: unknown) => setWriting(Array.isArray(rows) ? (rows as Writing[]) : []), () => {})
-        .finally(() => (out.progress = false));
-    };
-    // Script imports stopped on any Mac (a failed video, a cut connection): open issues, answered here.
-    const stopped = () => {
-      if (out.scripts) return;
-      out.scripts = true;
-      void machineFetch("/api/script/scripts")
-        .then((answer) => (answer.ok ? answer.json() : []))
-        // Test scripts aren't listed unless brought forth (TestProjects.tsx).
-        .then((rows: unknown) => setLocalScripts(Array.isArray(rows) ? (rows as ScriptIssueRow[]).filter(isListed) : []), () => {})
-        .finally(() => (out.scripts = false));
-    };
-    look();
-    stopped();
-    const timer = setInterval(() => {
-      if (document.hidden) return;
-      look();
-      stopped();
-    }, 4_000);
-    return () => clearInterval(timer);
-  }, []);
-  // Script mode's scripts as this Mac has them: what stopped (any Mac's), and who started each.
-  const [localScripts, setLocalScripts] = useKept<ScriptIssueRow[]>("home.localScripts", []);
+  const [writing, setWriting] = useKept<ImportProgress[]>("home.writing", []);
+  const [localScripts, setLocalScripts] = useKept<Summary[]>("home.localScripts", []);
+  useEffect(() => poll(4_000, getProgress, (rows) => setWriting(Array.isArray(rows) ? rows : [])), [setWriting]);
+  // Stopped imports are answered on Home. Hidden tests stay off the list.
+  useEffect(() => poll(4_000, listScripts, (rows) => setLocalScripts(Array.isArray(rows) ? rows.filter(isListed) : [])), [setLocalScripts]);
   // A script import opened over Home (from its row).
   const [watching, setWatching] = useState<string | null>(null);
   const issues = localScripts.filter((row) => (row.status === "needs_choice" || row.status === "error") && !row.dismissedAt);
@@ -212,10 +185,8 @@ export function Home() {
   const busy = Object.values(statuses).some((one) => one.importing !== null || one.working || one.sharing !== null || Boolean(one.footage));
   useEffect(() => {
     if (!busy) return;
-    // A poll that fails is noted by api.ts (in the log) and the next one asks again.
-    const timer = setInterval(() => void api.projectStatus().then(setStatuses).catch(() => {}), 3_000);
-    return () => clearInterval(timer);
-  }, [busy]);
+    return poll(3_000, api.projectStatus, setStatuses, { immediate: false });
+  }, [busy, setStatuses]);
 
   // The team's lists, each read on its own when a teammate changes it (lib/team.ts), and all on Home's poll.
   const readCloud = () =>
@@ -298,31 +269,32 @@ export function Home() {
   // written) isn't sent up until it's done, and was listed nowhere for its last two hours (JJ, Nov 16: "I can't seem
   // to find them anywhere").
   const cloudIds = new Set(scripts.map((one) => one.id));
-  const pending: ScriptRow[] = [
+  const pending: (Pick<Summary, "id" | "title"> & Partial<Summary>)[] = [
     ...localScripts.filter((one) => !cloudIds.has(one.id)),
     ...writing.filter((one) => !cloudIds.has(one.id) && !localScripts.some((local) => local.id === one.id)).map((one) => ({ id: one.id, title: one.title, createdAt: one.startedAt })),
-  ].map((one): ScriptRow => ({
+  ];
+  const localRows = pending.map((one): ScriptRow => ({
     id: one.id,
     title: one.title,
     rev: 0,
-    updatedAt: ("updatedAt" in one ? one.updatedAt : undefined) ?? ("createdAt" in one ? one.createdAt : undefined) ?? Date.now(),
+    updatedAt: one.updatedAt ?? one.createdAt ?? Date.now(),
     updatedBy: null,
-    createdBy: "createdBy" in one ? (one.createdBy ?? null) : null,
+    createdBy: one.createdBy ?? null,
     project: null,
     handoff: null,
-    clips: "clipCount" in one ? (one.clipCount ?? 0) : 0,
-    durationMs: "durationMs" in one ? (one.durationMs ?? 0) : 0,
-    // As the cloud's list says it (script_handoff.rs): written once the writing exists, never for a source-range clip.
-    built: ("cutInCount" in one && typeof one.cutInCount === "number" && one.cutInCount > 0) || ("builtAt" in one && typeof one.builtAt === "number"),
-    ...("builtAt" in one && typeof one.builtAt === "number" ? { builtAt: one.builtAt } : {}),
+    clips: one.clipCount ?? 0,
+    durationMs: one.durationMs ?? 0,
+    // As the cloud's list says it (script_handoff.rs): a cut-in, never a source-range clip alone.
+    built: (one.cutInCount ?? 0) > 0 || typeof one.builtAt === "number",
+    builtAt: one.builtAt,
     style: null,
-    ...("channel" in one && one.channel ? { channel: one.channel } : {}),
-    ...("runFailed" in one && one.runFailed ? { runFailed: one.runFailed } : {}),
-    ...("readiness" in one && one.readiness ? { readiness: one.readiness } : {}),
-    ...("compilation" in one && one.compilation !== undefined ? { compilation: one.compilation } : {}),
-    ...("note" in one && one.note ? { note: one.note } : {}),
+    channel: one.channel || undefined,
+    runFailed: one.runFailed ?? undefined,
+    readiness: one.readiness ?? undefined,
+    compilation: one.compilation,
+    note: one.note || undefined,
   }));
-  const listedScripts = [...scripts, ...pending];
+  const listedScripts = [...scripts, ...localRows];
   const scriptOf = new Map(listedScripts.flatMap((one) => {
     const edit = editOf(one);
     return edit !== null ? [[edit, withKind(one)] as const] : [];
@@ -1137,63 +1109,14 @@ function footageTitle(footage: NonNullable<ProjectStatus["footage"]>): string {
   return [sizeWords(footage.bytes_done, footage.bytes_total), `${footage.files_done} of ${footage.files_total} files here`, aboutWords(footage.left_s)].filter((one) => one !== null).join(" · ");
 }
 
-/** A script being written from its videos (Script mode's import): what it's on and how far. */
-/** `startedAt`: when the import began, as the server says. */
-/** A Script import as the server follows it (script/imports.ts `progress`): `movedAt`, when it last moved; `retryAt`, when one waiting by itself goes again. */
-export type Writing = { id: string; title: string; stage: string; percent: number; detail: string; startedAt?: number; movedAt?: number; retryAt?: number; queued?: boolean };
-
 /** When each import and each of its steps was first seen here, by script: kept while Home is open, so reopening its dialog doesn't start the clock again. */
 const SEEN = new Map<string, Record<string, number>>();
-
-/** A script import that stopped: what it asks (a decision) or why it failed. */
-export type ScriptIssueRow = {
-  id: string;
-  title: string;
-  status: string;
-  /** Where it got to: downloading, transcribing, … */
-  stage: string;
-  /** How far it got (0–100). */
-  progress?: number;
-  error: string | null;
-  createdBy?: Creator;
-  decision?: Decision;
-  /** Dismissed from "need you" (still stopped). */
-  dismissedAt?: number;
-  /** Its first prompt still to start. */
-  firstBuild?: boolean;
-  /** When its first build was saved (Home's New). */
-  builtAt?: number;
-  /** A test script (TestProjects.tsx): not listed unless `shown`. */
-  test?: boolean;
-  shown?: boolean;
-  /** Written over several videos. */
-  compilation?: boolean;
-  /** Its last Claude run ended without finishing: when, and what it said. */
-  runFailed?: { at: number; error: string } | null;
-  readiness?: Readiness | null;
-  /** When it was started. */
-  createdAt?: number;
-  /** Being shared for review on this Mac (it runs on its own), with its steps; and the last share that stopped, why. */
-  sharing?: Sharing;
-  shareFailed?: ShareFailed;
-  /** Its script being written (a build running on this Mac). */
-  building?: boolean;
-  /** Its footage clips (more than one: written), its length, when it last changed and its channel, as this Mac has them. */
-  clipCount?: number;
-  durationMs?: number;
-  updatedAt?: number;
-  channel?: string;
-  /** Its note, left from Home's ⋯. */
-  note?: string;
-  /** Stopped on a failure this build meets again however often it's retried (a 413): Retry isn't offered until an update. */
-  retryHelps?: false;
-};
 
 /** What a stopped import that Retry can't help says instead of offering it. */
 export const NEEDS_A_FIX = "Retrying stops here again: this needs a fix in Edit. Once Edit is updated, Retry carries on from what it kept.";
 
 /** Answers a stopped import; it carries on in the background and Home follows it. Whether the server took the answer. */
-async function answerIssue(issue: ScriptIssueRow, choice: Choice): Promise<boolean> {
+async function answerIssue(issue: Summary, choice: Choice): Promise<boolean> {
   const scriptApi = await import("../script/api");
   return scriptApi.resumeImport(issue.id, choice).then(
     () => true,
@@ -1210,7 +1133,7 @@ async function answerIssue(issue: ScriptIssueRow, choice: Choice): Promise<boole
  * which would also be paid for again). A folder an older Edit stopped as over
  * a case's limits is retried whole: a case takes all its footage now.
  */
-const retries = (issue: ScriptIssueRow) => issue.retryHelps !== false && issue.decision?.kind !== "no_speech";
+const retries = (issue: Summary) => issue.retryHelps !== false && issue.decision?.kind !== "no_speech";
 
 /**
  * What can be done about a stopped import, each in a dialog of its own: see
@@ -1220,7 +1143,7 @@ const retries = (issue: ScriptIssueRow) => issue.retryHelps !== false && issue.d
  * fix it, and unblock it"; and the answers in a ⋯ menu, "the exact error ...
  * in a dialog box", Replace a dialog, and Dismiss confirmed.
  */
-export function useIssueDialogs(issue: ScriptIssueRow) {
+export function useIssueDialogs(issue: Summary) {
   const [open, setOpen] = useState<"error" | "replace" | "dismiss" | null>(null);
   const [url, setUrl] = useState("");
   const close = () => setOpen(null);
@@ -1308,7 +1231,7 @@ export function useIssueDialogs(issue: ScriptIssueRow) {
  * is on Home's list. The user, Oct 30: "too many options ... minimizing the
  * number of options and the amount of thinking that someone has to do".
  */
-function IssueActions({ issue }: { issue: ScriptIssueRow }) {
+function IssueActions({ issue }: { issue: Summary }) {
   const { dialogs, retry, replace } = useIssueDialogs(issue);
   const kind = issue.decision?.kind;
   return (
@@ -1342,7 +1265,7 @@ const NO_TRANSCRIPT = "Open without a transcript";
  * of it a click away), and the answers in the ⋯ menu at the far right. Its
  * title opens it over Home.
  */
-function ScriptIssue({ issue, onOpen }: { issue: ScriptIssueRow; onOpen: (id: string) => void }) {
+function ScriptIssue({ issue, onOpen }: { issue: Summary; onOpen: (id: string) => void }) {
   const { items: own, dialogs } = useIssueDialogs(issue);
   const marked = useDoneRow(doneKey("script", issue.id), issue.title);
   const items = withDone(own, marked.items);
@@ -1419,13 +1342,13 @@ export function stageWords(stage: string): string {
  * "should pop up on the home page and shouldn't redirect you to the script
  * page"). Once it's in, it says so and opens the script.
  */
-export function ImportDialog({ id, writing, issues, onClose }: { id: string | null; writing: Writing[]; issues: ScriptIssueRow[]; onClose: () => void }) {
+export function ImportDialog({ id, writing, issues, onClose }: { id: string | null; writing: ImportProgress[]; issues: Summary[]; onClose: () => void }) {
   const live = writing.find((one) => one.id === id) ?? null;
   // Stopped (and not running again): where it got to, why, and what can be done, here on Home.
   const stopped = live === null ? (issues.find((one) => one.id === id) ?? null) : null;
-  const last = useRef<Writing | null>(null);
+  const last = useRef<ImportProgress | null>(null);
   if (live) last.current = live;
-  const shown: Writing | null = live ?? (stopped ? { id: stopped.id, title: stopped.title, stage: stopped.stage, percent: stopped.progress ?? 0, detail: "" } : last.current);
+  const shown: ImportProgress | null = live ?? (stopped ? { id: stopped.id, title: stopped.title, stage: stopped.stage, percent: stopped.progress ?? 0, detail: "" } : last.current);
   const [now, setNow] = useState(() => Date.now());
   const step = shown ? stepOf(shown) : "download";
   useEffect(() => {

@@ -6,7 +6,7 @@
 import { machinePath } from "../lib/devices";
 import { useState } from "react";
 
-import type { Creator } from "../lib/types";
+import type { Creator } from "../script/types";
 import { cx } from "./ui";
 
 /** The kit’s eight initials hues (`--avatar-1…8`). */

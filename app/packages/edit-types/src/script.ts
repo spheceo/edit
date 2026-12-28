@@ -3,7 +3,7 @@
 // `<home>/script/scripts/<id>/script.json`, the same body the cloud keeps.
 
 import type { ChatPart } from "./chat";
-import type { SpokenBy } from "./generated";
+import type { Creator as ProjectCreator, SpokenBy } from "./generated";
 
 export type Word = {
   id: string;
@@ -87,7 +87,7 @@ export type Choice =
 export type Check = { name: string; ok: boolean; detail: string };
 
 /** Who started a script (none on scripts from before sign-in). */
-export type Creator = { sub: string; name: string; email?: string; picture?: string | null };
+export type Creator = Omit<ProjectCreator, "picture"> & { email?: string; picture?: string | null };
 
 /** A script clip as a script and its edit last agreed on: its range (script ms) or words, and the edit's ends of it then (seconds of the recordings) or its words. */
 export type SyncedClip = { id: string; cutIn: boolean; startMs: number; endMs: number; narration: string | null; edit?: { head: number; tail: number; text: string | null } };
@@ -254,6 +254,7 @@ export type MissingStretch = {
 };
 
 export type Summary = {
+  readiness?: { state: "writing" | "attention" | "ready"; reasons: string[] } | null;
   /** Its import stopped on a failure Retry can't get past on this build (`Script.stuckOn`): Retry isn't offered until Edit is updated. */
   retryHelps?: false;
   /** Its first prompt (New project's first message) still to start: it's still importing. */
@@ -306,6 +307,8 @@ export type Summary = {
 };
 
 export type ImportProgress = {
+  /** Waiting for an import slot, with no running progress clock yet. */
+  queued?: boolean;
   id: string;
   title: string;
   stage: string;

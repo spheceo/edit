@@ -15,11 +15,11 @@ export const openScriptLock = (id: string, client: string) => http<{ holder: str
 export const closeScriptLock = (id: string, client: string) => http<{ ok: boolean }>(`/api/script/scripts/${id}/close`, json({ client }));
 export const takeOverScript = (id: string) => http<{ holder: string | null; writable: boolean; message?: string; unrenewed_s?: number }>(`/api/script/scripts/${id}/takeover`, { method: "POST" });
 
-export const listScripts = () =>
-  http<Summary[]>("/api/script/scripts");
+export const listScripts = (signal?: AbortSignal) =>
+  http<Summary[]>("/api/script/scripts", { signal });
 
-export const getScript = (id: string) =>
-  http<Script>(`/api/script/scripts/${id}`);
+export const getScript = (id: string, signal?: AbortSignal) =>
+  http<Script>(`/api/script/scripts/${id}`, { signal });
 
 /** A title given is kept in place of the video's own. */
 /** `build`: built as soon as the import is ready, with that note ("" for none). */
@@ -169,8 +169,8 @@ export const docComments = (id: string, doc?: string) =>
   http<{ doc: string; comments: DocComment[] }>(doc ? `/api/script/scripts/${id}/docs/${doc}/comments` : `/api/script/scripts/${id}/docs/comments`);
 
 /** Every import running now. */
-export const getProgress = () =>
-  http<ImportProgress[]>("/api/script/progress");
+export const getProgress = (signal?: AbortSignal) =>
+  http<ImportProgress[]>("/api/script/progress", { signal });
 
 export function message(error: unknown) {
   if (typeof error === "string") return error;

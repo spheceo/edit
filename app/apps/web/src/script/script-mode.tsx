@@ -10,6 +10,7 @@ import { Icon, startToastTimer } from "./ui";
 import { LitStyle } from "./comments";
 import { ImportScreen } from "./import-screen";
 import { lastOpened } from "./opened";
+import { poll } from "../lib/poll";
 import { useProjectActivity } from "../lib/activity";
 import { navigate, usePath } from "../lib/route";
 import "./script.css";
@@ -88,37 +89,16 @@ export function ScriptMode() {
   useEffect(() => () => { fetched.current = null; }, [route]);
 
   useEffect(() => {
-    // `just dev` serves the page before the server is listening. Keep
-    // asking until it answers rather than showing the refused request.
-    let waiting: number | undefined;
-    const connect = () => {
-      void getProgress()
-        .then((list) => {
-          setProgress(Array.isArray(list) ? list : []);
-          setError(null);
-          setReady(true);
-        })
-        .catch(() => {
-          setError("Starting Script mode…");
-          waiting = window.setTimeout(connect, 1500);
-        });
-    };
-    connect();
-    // Hidden windows stop asking; the next look catches up.
-    // One ask at a time: on a busy Mac an answer can take seconds, and asks every 0.8 s piled up behind each other.
-    let asking = false;
-    const timer = window.setInterval(() => {
-      if (document.hidden || asking) return;
-      asking = true;
-      void getProgress()
-        .then((list) => setProgress(Array.isArray(list) ? list : []))
-        .catch(() => {})
-        .finally(() => { asking = false; });
-    }, 800);
-    return () => {
-      window.clearTimeout(waiting);
-      window.clearInterval(timer);
-    };
+    // The page can open before the server. The first successful poll also
+    // completes startup, so a retry can never race the normal progress read.
+    let connected = false;
+    return poll(800, getProgress, (list) => {
+      setProgress(Array.isArray(list) ? list : []);
+      if (connected) return;
+      connected = true;
+      setError(null);
+      setReady(true);
+    }, { failed: () => { if (!connected) setError("Starting Script mode…"); } });
   }, []);
 
   useEffect(() => {
@@ -176,37 +156,20 @@ export function ScriptMode() {
   useProjectActivity(opened && !needsPreparation ? `script:${opened.id}` : null);
   const shown = useRef(opened);
   shown.current = opened;
+  const openedId = opened?.id;
   useEffect(() => {
-    if (!ready) return;
-    let gone = false;
-    const ask = () => {
-      const now = shown.current;
-      if (!now || document.hidden) return;
-      void getScript(now.id)
-        .then((fresh) => {
-          const current = shown.current;
-          // Imports save words, speakers and status without making an edit revision.
-          // A share ending (it runs on its own) saves no revision either: its link and state follow.
-          // Nor does its footage arriving after its words (`footageComing`), or coming back from an archive.
-          const shareMoved = Boolean(fresh.sharing) !== Boolean(current?.sharing) || fresh.review?.version !== current?.review?.version || fresh.shareFailed?.at !== current?.shareFailed?.at || Boolean(fresh.footageComing) !== Boolean(current?.footageComing) || JSON.stringify(fresh.archive) !== JSON.stringify(current?.archive);
-          if (!gone && current && fresh.id === current.id && (fresh.updatedAt > current.updatedAt || shareMoved) && fresh.revision >= current.revision) {
-            acceptScript(fresh);
-            if ((current.importStatus ?? current.status) === "processing" && (fresh.importStatus ?? fresh.status) === "ready") setImportNotice({ id: fresh.id, title: fresh.title });
-          }
-        })
-        .catch(() => {});
-    };
-    const timer = window.setInterval(ask, 4000);
-    const back = () => { if (!document.hidden) ask(); };
-    document.addEventListener("visibilitychange", back);
-    window.addEventListener("focus", back);
-    return () => {
-      gone = true;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", back);
-      window.removeEventListener("focus", back);
-    };
-  }, [route, ready]);
+    if (!ready || !openedId) return;
+    return poll(4000, (signal) => getScript(openedId, signal), (fresh) => {
+      const current = shown.current;
+      if (!current || fresh.id !== current.id || fresh.revision < current.revision) return;
+      // Imports, share completion and footage can change without an edit revision.
+      const shareMoved = fresh.sharing?.startedAt !== current.sharing?.startedAt || fresh.review?.version !== current.review?.version || fresh.shareFailed?.at !== current.shareFailed?.at;
+      const footageMoved = Boolean(fresh.footageComing) !== Boolean(current.footageComing) || JSON.stringify(fresh.archive) !== JSON.stringify(current.archive);
+      if (fresh.updatedAt <= current.updatedAt && !shareMoved && !footageMoved) return;
+      acceptScript(fresh);
+      if ((current.importStatus ?? current.status) === "processing" && (fresh.importStatus ?? fresh.status) === "ready") setImportNotice({ id: fresh.id, title: fresh.title });
+    }, { immediate: false, onReturn: true });
+  }, [openedId, ready]);
 
   const previousImports = useRef<ImportProgress[]>([]);
   useEffect(() => {

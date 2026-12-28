@@ -18,7 +18,7 @@ import { preview } from "../lib/playback";
 import { readSetting, writeSetting } from "../lib/storage";
 import { flushSave, useEditor } from "../lib/store";
 import { clock } from "../lib/time";
-import { rate } from "../lib/types";
+import { type Project, rate } from "../lib/types";
 import { useGrants } from "../script/can";
 import { askExportFolder } from "./ExportFolder";
 import { ExportSteps } from "./ExportSteps";
@@ -82,8 +82,15 @@ const HOUSE: Omit<ExportOptions, "range" | "chapters"> = { ...DEFAULTS, size: nu
 /** "Sam's Interrogations’ logo", "Inspector Ted’s logo". */
 const possessive = (name: string) => (/s$/iu.test(name) ? `${name}’` : `${name}’s`);
 
-export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+type ShareProps = { open: boolean; onClose: () => void };
+
+export function ShareDialog(props: ShareProps) {
   const project = useEditor((state) => state.project);
+  // A pending confirmation and the share in progress belong to this open project.
+  return project && <ProjectShare key={project.id} project={project} {...props} />;
+}
+
+function ProjectShare({ project, open, onClose }: ShareProps & { project: Project }) {
   const exportState = useEditor((state) => state.exportState);
   const toast = useEditor((state) => state.toast);
   const copyLink = (url: string) => void copyText(url).then((copied) =>
@@ -104,7 +111,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
   const [channels, setChannels] = useState<{ id: string; code: string; name: string }[] | null>(null);
   const [usual, setUsual] = useState<string | null>(null);
   const [channelsFailed, setChannelsFailed] = useState<string | null>(null);
-  const own = Boolean(project?.channel);
+  const own = Boolean(project.channel);
   const [marked, setMarked] = useState(false);
   const [channel, setChannel] = useState<string | null>(null);
   const [markTouched, setMarkTouched] = useState(false);
@@ -134,7 +141,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
       // Shown whole, then.
       () => {},
     );
-    if (!project?.id) return;
+    if (!project.id) return;
     void api.watermarks(project.id).then(
       (given) => {
         setChannels(given.channels);
@@ -143,7 +150,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
       },
       (error: Error) => setChannelsFailed(error.message),
     );
-  }, [open, project?.id]);
+  }, [open, project.id]);
   const batchRunning = batch !== null && !batch.finished;
   // The dialog opened (after a reload too): the last stretches' export shows, finished or not, with its Download (Sphe, Nov 12: "I refreshed ... it was just gone").
   const openedRef = useRef(false);
@@ -151,7 +158,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
     if (!open) openedRef.current = false;
   }, [open]);
   useEffect(() => {
-    if (!open || !project?.id) return;
+    if (!open || !project.id) return;
     let live = true;
     const look = () =>
       void api.rangesExport(project.id).then(
@@ -171,10 +178,10 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
       live = false;
       clearInterval(timer);
     };
-  }, [open, project?.id, batchRunning]);
+  }, [open, project.id, batchRunning]);
   const sections = preview.sections;
-  const chapters = useMemo(() => (project ? scriptChapters(project, sections) : []), [project, sections]);
-  const id = project?.id ?? "";
+  const chapters = useMemo(() => scriptChapters(project, sections), [project, sections]);
+  const id = project.id;
 
   // The review as it stands, and while a share runs, how it's going (the server's share job, the one answer Home and the Exports panel read too).
   const sharing = review?.sharing ?? null;
@@ -308,7 +315,6 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
     seenBatch.current = null;
     setBatchShown(false);
   }, [open]);
-  if (!project) return null;
   const busy = starting || sharing !== null;
   const exporting = exportState?.state === "queued" || exportState?.state === "running";
   const link = review?.review ?? null;

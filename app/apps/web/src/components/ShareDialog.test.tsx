@@ -310,6 +310,22 @@ describe("ShareDialog's Send for feedback says what it will do, as the server an
     expect(shared).toHaveBeenCalledWith("p1", { options: expect.anything(), watermark: null, languages: undefined });
   });
 
+  it("clears an unconfirmed share when the project closes and reopens", async () => {
+    await linked({ version: 2, replace: true });
+    const saved = useEditor.getState().project;
+    const shared = vi.spyOn(api, "shareProject").mockRejectedValue(new ApiError("Check this cut", 409, { review_check: "v2-a" }));
+    act(() => [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === "Replace v2")!.click());
+    await settle();
+    expect(document.body.textContent).toContain("Share anyway");
+    act(() => useEditor.setState({ project: null }));
+    await settle();
+    act(() => useEditor.setState({ project: saved }));
+    await settle();
+    expect(document.body.textContent).not.toContain("Share anyway");
+    expect(primary()).toEqual(["Replace v2"]);
+    expect(shared).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps a flagged edit private until the team has checked this version", async () => {
     await linked({ version: 2, replace: true });
     const problem = new ApiError("0:18 · Transition without a cut", 409, { review_check: "v2-a" });

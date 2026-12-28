@@ -254,8 +254,7 @@ pub fn said(ms: f64) -> String {
     format!("{} h {:02} min", whole / 3600, (whole % 3600) / 60)
 }
 
-/// `edit timings`: each kind of job in a line, then the stages as a table, in `width` columns (trace_read's
-/// `stats_text`, over the server's answer).
+/// `edit timings`: each kind of job in a line, then the stages as a table, in `width` columns.
 pub fn stats_text(found: &J, width: usize, limit: usize) -> String {
     let jobs = found.items("jobs");
     let stages = found.items("stages");
@@ -799,6 +798,10 @@ mod tests {
         assert_eq!(short(850.0), "850ms");
         assert_eq!(said(185_000.0), "3 min 05 s");
         let found = obj! { "jobs" => J::Arr(vec![obj! { "kind" => "export", "name" => "export", "count" => 3, "failed" => 1, "cancelled" => 0, "median_ms" => 12_400, "max_ms" => 60_000, "wait_share" => 0.6, "waits_on" => "ffmpeg" }]), "stages" => J::Arr(Vec::new()) };
+        let stage = obj! {"name"=>"render","kind"=>"export","count"=>1,"median_ms"=>12400};
+        let report = stats_text(&obj! {"stages"=>J::Arr(vec![stage])}, 100, 40);
+        assert!(report.contains("Stages, the most time first:"));
+        assert!(report.contains("export: render"));
         assert_eq!(stats_text(&found, 100, 40), "Jobs:\n  export: 3 · typical 12.4 s · worst 1 min 00 s · mostly waiting (on ffmpeg) · 1 failed");
     }
 }

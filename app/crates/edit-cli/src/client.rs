@@ -755,7 +755,41 @@ impl Client {
         self.api_wait(method, path, body, CALL).await
     }
 
-    /// `api`, waiting up to `wait` for the answer.
+    /// A failed JSON request, download or upload has one wire format. The
+    /// success case stays streamed until the caller chooses bytes or text.
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, reqwest::Body)>,
+        wait: Duration,
+    ) -> Res<reqwest::Response> {
+        let start = self.start.unwrap_or(method != "GET");
+        let (base, _) = self.server(start, false).await?;
+        let verb = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| Fail::new(format!("no such method {method}")))?;
+        let mut request = self.request(verb, &format!("{base}{path}")).timeout(wait);
+        if let Some((kind, data)) = body {
+            request = request.header("content-type", kind).body(data);
+        }
+        let fail = |error| http_error(method, path, &error);
+        let response = request.send().await.map_err(fail)?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let text = response.text().await.map_err(fail)?;
+        let value = J::parse(&text).unwrap_or(J::Str(text));
+        Err(Fail::answered(
+            said(&value, &format!("{method} {path}: {}", status.as_u16())),
+            status.as_u16(),
+        ))
+    }
+
+    fn json_body(body: &J) -> (&'static str, reqwest::Body) {
+        ("application/json", body.compact().into())
+    }
+
     pub async fn api_wait(
         &self,
         method: &str,
@@ -763,36 +797,17 @@ impl Client {
         body: Option<&J>,
         wait: Duration,
     ) -> Res<J> {
-        let start = self.start.unwrap_or(method != "GET");
-        let (base, _) = self.server(start, false).await?;
-        let verb = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|_| Fail::new(format!("no such method {method}")))?;
-        let mut request = self.request(verb, &format!("{base}{path}")).timeout(wait);
-        if let Some(body) = body {
-            request = request
-                .header("content-type", "application/json")
-                .body(body.compact());
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| http_error(method, path, &error))?;
-        let status = response.status();
+        let response = self
+            .send(method, path, body.map(Self::json_body), wait)
+            .await?;
         let text = response
             .text()
             .await
-            .map_err(|error| http_error(method, path, &error))?;
-        let value = J::parse(&text).unwrap_or(J::Str(text));
-        if !status.is_success() {
-            return Err(Fail::answered(
-                said(&value, &format!("{method} {path}: {}", status.as_u16())),
-                status.as_u16(),
-            ));
-        }
-        Ok(value)
+            .map_err(|e| http_error(method, path, &e))?;
+        Ok(J::parse(&text).unwrap_or(J::Str(text)))
     }
 
-    /// A call whose answer is a file's bytes: its bytes and type.
+    /// A call whose answer is a file's bytes and media type.
     pub async fn api_bytes(
         &self,
         method: &str,
@@ -800,83 +815,39 @@ impl Client {
         body: Option<&J>,
         wait: Duration,
     ) -> Res<(Vec<u8>, String)> {
-        let start = self.start.unwrap_or(method != "GET");
-        let (base, _) = self.server(start, false).await?;
-        let verb = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|_| Fail::new(format!("no such method {method}")))?;
-        let mut request = self.request(verb, &format!("{base}{path}")).timeout(wait);
-        if let Some(body) = body {
-            request = request
-                .header("content-type", "application/json")
-                .body(body.compact());
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| http_error(method, path, &error))?;
-        let status = response.status();
+        let response = self
+            .send(method, path, body.map(Self::json_body), wait)
+            .await?;
         let kind = response
             .headers()
             .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .split(';')
-            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
             .unwrap_or("")
             .trim()
             .to_owned();
         let bytes = response
             .bytes()
             .await
-            .map_err(|error| http_error(method, path, &error))?
-            .to_vec();
-        if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let value = J::parse(&text).unwrap_or(J::Str(text));
-            return Err(Fail::answered(
-                said(&value, &format!("{method} {path}: {}", status.as_u16())),
-                status.as_u16(),
-            ));
-        }
-        Ok((bytes, kind))
+            .map_err(|e| http_error(method, path, &e))?;
+        Ok((bytes.to_vec(), kind))
     }
 
-    /// A call that sends a file's bytes (of `kind`), or nothing, and answers bytes: those and the answer's headers
-    /// (cli_client.ts `apiBytes` with a body).
+    /// An optional file upload, returning the full response headers.
     pub async fn api_upload(
         &self,
         method: &str,
         path: &str,
         upload: Option<(&[u8], &str)>,
     ) -> Res<(Vec<u8>, reqwest::header::HeaderMap)> {
-        let start = self.start.unwrap_or(method != "GET");
-        let (base, _) = self.server(start, false).await?;
-        let verb = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|_| Fail::new(format!("no such method {method}")))?;
-        let mut request = self.request(verb, &format!("{base}{path}")).timeout(CALL);
-        if let Some((bytes, kind)) = upload {
-            request = request.header("content-type", kind).body(bytes.to_vec());
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| http_error(method, path, &error))?;
-        let status = response.status();
+        let body = upload.map(|(bytes, kind)| (kind, bytes.to_vec().into()));
+        let response = self.send(method, path, body, CALL).await?;
         let headers = response.headers().clone();
         let bytes = response
             .bytes()
             .await
-            .map_err(|error| http_error(method, path, &error))?
-            .to_vec();
-        if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let value = J::parse(&text).unwrap_or(J::Str(text));
-            return Err(Fail::answered(
-                said(&value, &format!("{method} {path}: {}", status.as_u16())),
-                status.as_u16(),
-            ));
-        }
-        Ok((bytes, headers))
+            .map_err(|e| http_error(method, path, &e))?;
+        Ok((bytes.to_vec(), headers))
     }
 
     /// A streamed GET (NDJSON): the response, once the server answered its head.

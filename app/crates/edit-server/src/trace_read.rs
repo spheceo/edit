@@ -1080,136 +1080,6 @@ pub fn timeline_text(line: &Timeline, width: usize) -> String {
         .to_owned()
 }
 
-/// `edit timings`: each kind of job in a line, then the stages as a table, in `width` columns.
-pub fn stats_text(found: &Stats, width: usize, limit: usize) -> String {
-    if found.jobs.is_empty() && found.stages.is_empty() {
-        return "No timings in that range".to_owned();
-    }
-    let job_lines: Vec<String> = found
-        .jobs
-        .iter()
-        .map(|one| {
-            let on = |lead: &str| {
-                one.waits_on
-                    .as_ref()
-                    .map_or(String::new(), |what| format!(" ({lead}{what})"))
-            };
-            let mostly = if one.wait_share >= 0.5 {
-                format!("mostly waiting{}", on("on "))
-            } else if one.wait_share >= 0.05 {
-                format!(
-                    "{}% waiting{}",
-                    (one.wait_share * 100.0).round(),
-                    on("mostly on ")
-                )
-            } else {
-                "working, hardly waiting".to_owned()
-            };
-            let bad: Vec<String> = [
-                (one.failed > 0).then(|| format!("{} failed", one.failed)),
-                (one.cancelled > 0).then(|| format!("{} cancelled", one.cancelled)),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            let what = if one.kind == one.name {
-                one.kind.clone()
-            } else {
-                format!("{} · {}", one.kind, one.name)
-            };
-            clip(
-                &format!(
-                    "{what}: {} · typical {} · worst {} · {mostly}{}",
-                    one.count,
-                    said(one.median_ms),
-                    said(one.max_ms),
-                    if bad.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {}", bad.join(", "))
-                    }
-                ),
-                width.saturating_sub(2),
-            )
-        })
-        .collect();
-    let columns = ["count", "failed", "median", "p90", "worst", "total", "wait"];
-    let cells: Vec<([String; 7], String)> = found
-        .stages
-        .iter()
-        .take(limit)
-        .map(|one| {
-            (
-                [
-                    one.count.to_string(),
-                    if one.failed > 0 {
-                        one.failed.to_string()
-                    } else {
-                        String::new()
-                    },
-                    short(one.median_ms),
-                    short(one.p90_ms),
-                    short(one.max_ms),
-                    short(one.total_ms),
-                    if one.wait_ms >= 1.0 {
-                        format!("{}%", (one.wait_share * 100.0).round())
-                    } else {
-                        String::new()
-                    },
-                ],
-                format!("{}: {}", one.kind, one.name),
-            )
-        })
-        .collect();
-    let widths: Vec<usize> = columns
-        .iter()
-        .enumerate()
-        .map(|(at, column)| {
-            cells
-                .iter()
-                .filter_map(|(cell, _)| cell.get(at).map(|text| text.chars().count()))
-                .chain([column.len()])
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let room = width
-        .saturating_sub(widths.iter().map(|one| one + 2).sum())
-        .max(20);
-    let join = |values: Vec<&str>| -> String {
-        values
-            .iter()
-            .zip(&widths)
-            .map(|(value, width)| pad(value, *width))
-            .collect::<Vec<_>>()
-            .join("  ")
-    };
-    let mut out: Vec<String> = Vec::new();
-    if !job_lines.is_empty() {
-        out.push("Jobs:".to_owned());
-        out.extend(job_lines.iter().map(|line| format!("  {line}")));
-        out.push(String::new());
-    }
-    if !cells.is_empty() {
-        out.push("Stages, the most time first:".to_owned());
-        out.push(format!("{}  stage", join(columns.to_vec())));
-        for (cell, stage) in &cells {
-            out.push(format!(
-                "{}  {}",
-                join(cell.iter().map(String::as_str).collect()),
-                clip(stage, room)
-            ));
-        }
-        if found.stages.len() > limit {
-            out.push(format!(
-                "({} more stages: --name or --category narrows it, --json has them all)",
-                found.stages.len() - limit
-            ));
-        }
-    }
-    out.join("\n").trim_end().to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1292,7 +1162,9 @@ mod tests {
         let found = stats(&spans, &Filter::default());
         assert_eq!(found.jobs.len(), 1);
         assert_eq!(found.stages.first().unwrap().name, "render");
-        assert!(stats_text(&found, 100, 40).contains("Stages, the most time first:"));
+        let wire = serde_json::json!(&found);
+        assert_eq!(wire["stages"][0]["name"], "render");
+        assert!(wire["stages"][0]["median_ms"].is_number());
         assert_eq!(short(65_000.0), "1m05s");
         assert_eq!(said(7_380_000.0), "2 h 03 min");
         assert_eq!(parse("{\"id\":1}\n#note\n{torn").len(), 0);

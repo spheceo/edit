@@ -185,29 +185,6 @@ fn schema(checks: bool) -> Value {
     })
 }
 
-/// Whether the script opens two-split, read from its layout: the second block's clips all play again later.
-pub fn opens_split(clips: &[Value], format: &Format) -> bool {
-    if !format.foia() && !format.taught {
-        return false;
-    }
-    let mut runs: Vec<Vec<&Value>> = vec![Vec::new()];
-    for clip in clips {
-        if store::is_cut_in(clip) {
-            runs.push(Vec::new());
-        } else if let Some(last) = runs.last_mut() {
-            last.push(clip);
-        }
-    }
-    let Some(second) = runs.get(1).filter(|run| runs.len() >= 3 && !run.is_empty()) else {
-        return false;
-    };
-    let later: Vec<&Value> = runs.iter().skip(2).flatten().copied().collect();
-    second.iter().all(|clip| {
-        audit::replayed_ms(clip, &later) * 2.0
-            >= clip.number_or_zero("endMs") - clip.number_or_zero("startMs")
-    })
-}
-
 fn purpose_label(role: Option<&&str>) -> &'static str {
     match role.copied().unwrap_or_default() {
         "intro" => "Intro",
@@ -266,7 +243,7 @@ pub fn current(script: &Value, format: &Format, shown: Words) -> String {
     let clips = store::clips(script);
     let words = tidy::words_of(script);
     let parts = store::parts(script);
-    let roles = audit::purposes(clips, format, opens_split(clips, format));
+    let roles = audit::layout_roles(clips, format);
     let issues = if shown == Words::Ends {
         tidy::boundary_issues(&tidy::clips_of(clips), &words)
     } else {
@@ -802,7 +779,11 @@ impl<'a> Work<'a> {
     fn tighten(&mut self) {
         let values = tidy::values_of(&self.clips);
         let cut_ins = self.clips.iter().filter(|clip| clip.cut_in).count();
-        let intro = intro_range(&self.format, opens_split(&values, &self.format), cut_ins);
+        let intro = intro_range(
+            &self.format,
+            audit::opens_split(&values, &self.format),
+            cut_ins,
+        );
         let footage = tidy::Footage {
             words: &self.words,
             peaks: self.peaks,

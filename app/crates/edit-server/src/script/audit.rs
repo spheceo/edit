@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use super::blocks::stamp as clock;
 use super::store;
+use super::tidy::part_at;
 
 const OUTRO_WORDS: usize = 45;
 const CUT_IN_WORDS: usize = 65;
@@ -445,11 +446,28 @@ pub(crate) fn purposes(clips: &[Value], format: &Format, two_split: bool) -> Vec
         .collect()
 }
 
-pub(crate) fn part_at(parts: &[Value], ms: f64) -> usize {
-    parts
-        .iter()
-        .position(|part| ms < part.number_or_zero("startMs") + part.number_or_zero("durationMs"))
-        .unwrap_or(parts.len().saturating_sub(1))
+/// A saved layout has no plan flag. The second block is a separate opening
+/// only if it ends in a cut-in and every clip plays again later.
+pub(super) fn opens_split(clips: &[Value], format: &Format) -> bool {
+    if !format.foia() && !format.taught {
+        return false;
+    }
+    let mut blocks = clips.splitn(3, store::is_cut_in);
+    let Some(second) = blocks.nth(1).filter(|block| !block.is_empty()) else {
+        return false;
+    };
+    let Some(rest) = blocks.next() else {
+        return false;
+    };
+    let later: Vec<_> = rest.iter().filter(|clip| !store::is_cut_in(clip)).collect();
+    second.iter().all(|clip| {
+        replayed_ms(clip, &later) * 2.0
+            >= clip.number_or_zero("endMs") - clip.number_or_zero("startMs")
+    })
+}
+
+pub(crate) fn layout_roles(clips: &[Value], format: &Format) -> Vec<&'static str> {
+    purposes(clips, format, opens_split(clips, format))
 }
 
 pub(crate) fn replayed_ms(clip: &Value, later: &[&Value]) -> f64 {

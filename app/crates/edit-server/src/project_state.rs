@@ -1380,117 +1380,10 @@ async fn script_resolve_route(State(app): State<Arc<App>>, RawQuery(query): RawQ
     Ok(Json(found).into_response())
 }
 
-/// The roles a script's cut-ins play, in order (script/plan.ts `purposes`, its format read from the script).
-pub fn purposes(script: &Value) -> Vec<String> {
-    let clips = script_store::clips(script);
-    let mut bare: Vec<bool> = Vec::new();
-    let mut footage = false;
-    for clip in clips {
-        if script_store::is_cut_in(clip) {
-            bare.push(!footage);
-            footage = false;
-        } else {
-            footage = true;
-        }
-    }
-    let taught = script
-        .string("channel")
-        .is_some_and(|channel| !channel.is_empty());
-    let kind = script.string("kind").unwrap_or("interrogation");
-    let kind = if taught { "interrogation" } else { kind };
-    let compilation = script.get("compilation") == Some(&Value::Bool(true));
-    let when = script
-        .string("title")
-        .is_some_and(|title| title.trim().to_lowercase().starts_with("when "));
-    let foia = kind == "foia" && !compilation;
-    let courtroom = kind == "courtroom" && !compilation;
-    let opening = opening_of(clips, foia || taught);
-    let count = bare.len();
-    let at = |index: usize| bare.get(index).copied().unwrap_or(false);
-    (0..count)
-        .map(|index| {
-            let role = if compilation {
-                if at(index) {
-                    "transition"
-                } else if index == 0 {
-                    if when {
-                        "hook"
-                    } else {
-                        "intro"
-                    }
-                } else if index == 1 && !at(0) {
-                    if when {
-                        "title-line"
-                    } else {
-                        "case-opening"
-                    }
-                } else if at(index - 1) {
-                    "case-opening"
-                } else if index == count - 1 || at(index + 1) {
-                    "outro"
-                } else {
-                    "story-development"
-                }
-            } else if index == count - 1 && index > 0 {
-                "conclusion"
-            } else if foia || taught {
-                match (index, opening) {
-                    (0, true) => "intro",
-                    (0, false) | (1, true) => "case-opening",
-                    _ => "story-development",
-                }
-            } else if courtroom {
-                if index == 0 {
-                    "intro-and-case-opening"
-                } else {
-                    "story-development"
-                }
-            } else {
-                match index {
-                    0 => "intro",
-                    1 => "case-opening",
-                    _ => "story-development",
-                }
-            };
-            role.to_owned()
-        })
-        .collect()
-}
-
-/// Whether a channel's (or FOIA) script opens split in two (an intro, then the case opening replayed later: script/
-/// revise.ts `openingOf`'s "two-split").
-fn opening_of(clips: &[Value], applies: bool) -> bool {
-    if !applies {
-        return false;
-    }
-    let mut runs: Vec<Vec<&Value>> = vec![Vec::new()];
-    for clip in clips {
-        if script_store::is_cut_in(clip) {
-            runs.push(Vec::new());
-        } else if let Some(run) = runs.last_mut() {
-            run.push(clip);
-        }
-    }
-    if runs.len() < 3 || runs.get(1).is_none_or(Vec::is_empty) {
-        return false;
-    }
-    let ms = |clip: &Value, key: &str| clip.number_or_zero(key);
-    let later: Vec<&Value> = runs.iter().skip(2).flatten().copied().collect();
-    runs.get(1).into_iter().flatten().all(|clip| {
-        let (start, end) = (ms(clip, "startMs"), ms(clip, "endMs"));
-        let mut spans: Vec<(f64, f64)> = later
-            .iter()
-            .map(|other| (ms(other, "startMs").max(start), ms(other, "endMs").min(end)))
-            .filter(|(a, b)| b > a)
-            .collect();
-        spans.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.total_cmp(&y.1)));
-        let (mut total, mut reached) = (0.0, start);
-        for (a, b) in spans {
-            total += (b - a.max(reached)).max(0.0);
-            reached = reached.max(b);
-        }
-        total * 2.0 >= end - start
-    })
+/// The same roles the editor shows when revising this timeline.
+pub fn purposes(script: &Value) -> Vec<&'static str> {
+    let format = crate::script::audit::format_of(script);
+    crate::script::audit::layout_roles(script_store::clips(script), &format)
 }
 
 /// A script's outline: cut-ins with role and narration, and clips with length and words (#54).
@@ -1527,10 +1420,7 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
         .map(|(index, clip)| {
             let id = clip.value_or_null("id");
             if script_store::is_cut_in(clip) {
-                let role = roles
-                    .get(cue)
-                    .cloned()
-                    .unwrap_or_else(|| "story-development".to_owned());
+                let role = roles.get(cue).copied().unwrap_or("story-development");
                 cue += 1;
                 let mut item = json!({
                     "index": index + 1,
@@ -1846,6 +1736,22 @@ mod tests {
         );
         assert!(pick_script(&rows, "cases").is_err());
         assert_eq!(id("zz"), None);
+    }
+
+    #[test]
+    fn a_quoted_when_compilation_opens_with_a_hook_in_the_outline_too() {
+        for (title, roles) in [
+            ("“When a suspect confesses”", ["hook", "title-line"]),
+            ("WHEN…", ["hook", "title-line"]),
+            ("Whenever the phone rings", ["intro", "case-opening"]),
+        ] {
+            let script = json!({
+                "title": title,
+                "compilation": true,
+                "clips": [{"kind":"clip"}, {"kind":"cut-in"}, {"kind":"clip"}, {"kind":"cut-in"}],
+            });
+            assert_eq!(purposes(&script), roles, "{title}");
+        }
     }
 
     #[test]

@@ -1,5 +1,7 @@
-//! A storage move runs with the project workers stopped. First copy, flush and compare every
-//! file. Then install stable links at the old names so saved timelines, pins and jobs still
+//! A storage move runs with the project workers stopped. First copy and compare every file, and
+//! flush the drive once: flushing each file took a hard disk up to 1.8 s, hours for a full data
+//! folder with Edit paused. Until that flush a power cut can leave a copy short, so a copy that
+//! doesn't match is made again. Then install stable links at the old names so saved timelines, pins and jobs still
 //! work. Only remove the previous copy after all the links and the journal are durable.
 //! Repeating any step after a crash must be safe. The journal and credentials stay local.
 
@@ -45,6 +47,58 @@ fn sync(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     Ok(())
+}
+
+/// Puts everything written under `root` on its drive.
+fn flush(root: &Path) -> io::Result<()> {
+    if flush_drive(root) {
+        return Ok(());
+    }
+    // A filesystem that can't be flushed whole: each file on its own.
+    if root.symlink_metadata()?.is_dir() {
+        for entry in fs::read_dir(root)? {
+            flush(&entry?.path())?;
+        }
+    } else if root.is_symlink() {
+        return Ok(());
+    }
+    sync(root)
+}
+
+#[cfg(target_os = "linux")]
+fn flush_drive(root: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: syncfs only reads the descriptor, open until it returns.
+    File::open(root).is_ok_and(|at| unsafe { libc::syncfs(at.as_raw_fd()) } == 0)
+}
+
+#[cfg(target_os = "macos")]
+fn flush_drive(root: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        /// <unistd.h>: 0, or what went wrong.
+        fn sync_volume_np(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
+    }
+    /// SYNC_VOLUME_FULLSYNC (past the drive's own cache) and SYNC_VOLUME_WAIT.
+    const FULL_AND_WAIT: libc::c_int = 0x01 | 0x02;
+    std::ffi::CString::new(root.as_os_str().as_bytes())
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        .is_ok_and(|path| unsafe { sync_volume_np(path.as_ptr(), FULL_AND_WAIT) } == 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn flush_drive(_: &Path) -> bool {
+    false
+}
+
+/// A `._name` file: what macOS keeps beside a file on a drive that can't hold its attributes (exFAT). It comes and
+/// goes with that file, so it's never carried to the next drive.
+fn sidecar(path: &Path) -> bool {
+    let mut magic = [0; 4];
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("._"))
+        && input(path).is_ok_and(|mut file| file.read_exact(&mut magic).is_ok())
+        && magic == [0, 5, 0x16, 7]
 }
 
 fn bytes(path: &Path) -> io::Result<u64> {
@@ -131,6 +185,11 @@ fn reclaim(old: &Path, new: &Path) -> io::Result<()> {
         }
         return fs::remove_dir(old);
     }
+    if sidecar(old) {
+        // It may go by itself, as the file it belongs to does.
+        let _ = fs::remove_file(old);
+        return Ok(());
+    }
     if meta.is_file() && new.symlink_metadata()?.is_file() {
         verified(old, new)?;
     } else if !meta.is_symlink() || fs::read_link(old)? != fs::read_link(new)? {
@@ -153,9 +212,11 @@ impl Copier<'_> {
             directory(to)?;
             for entry in fs::read_dir(from)? {
                 let entry = entry?;
-                self.copy(&entry.path(), &to.join(entry.file_name()))?;
+                if !sidecar(&entry.path()) {
+                    self.copy(&entry.path(), &to.join(entry.file_name()))?;
+                }
             }
-            return sync(to);
+            return Ok(());
         }
         // Preserve references to external originals without ever following them.
         if meta.is_symlink() {
@@ -169,20 +230,29 @@ impl Copier<'_> {
         if !meta.is_file() {
             return Err(Error::other("a special file cannot be safely moved"));
         }
-        if !to.try_exists()? {
-            if to.symlink_metadata().is_ok() {
-                return Err(Error::other("a storage destination is a broken link"));
+        let copied = match to.symlink_metadata() {
+            Ok(there) if !there.is_file() => {
+                return Err(Error::other("a storage destination is no longer a file"));
             }
+            // Cut short by a power cut before the flush. The original is untouched, so make it again.
+            Ok(_) if verified(from, to).is_err() => {
+                fs::remove_file(to)?;
+                false
+            }
+            Ok(_) => true,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if !copied {
             let mut source = input(from)?;
             let mut output = File::create_new(&self.partial)?;
             io::copy(&mut source, &mut output)?;
             output.set_permissions(meta.permissions())?;
             output.set_times(FileTimes::new().set_modified(meta.modified()?))?;
-            output.sync_all()?;
             drop(output);
             fs::rename(&self.partial, to)?;
+            verified(from, to)?;
         }
-        verified(from, to)?;
         self.done.fetch_add(meta.len(), Ordering::Relaxed);
         Ok(())
     }
@@ -341,10 +411,8 @@ impl Journal {
                     for one in moving.exports.iter().filter(|one| !one.name.is_empty()) {
                         copy.copy(Path::new(&one.record.path), &brought.join(&one.name))?;
                     }
-                    sync(&brought)?;
-                    sync(&target.join("exports"))?;
                 }
-                sync(&target)?;
+                flush(&target)?;
                 moving.phase = Phase::Install;
             }
             Phase::Install => {

@@ -133,7 +133,7 @@ impl Arrived {
                     crate::hearing::transcribe(&app, &item.path, true, &[], false, true);
                 }
             };
-            let Some(item) = arrived_video(&file) else {
+            let Some(item) = arrived_video(app.store.home(), &file) else {
                 return;
             };
             // A project only this computer has plays the file where it is.
@@ -175,8 +175,9 @@ impl Arrived {
 }
 
 /// The video at `file`, as an import finds it.
-fn arrived_video(file: &Path) -> Option<Made> {
+fn arrived_video(home: &Path, file: &Path) -> Option<Made> {
     let path = crate::drives::file_blocking(file, |path| path.canonicalize()).ok()?;
+    let path = crate::storage::stable(home, path);
     let probe = is_media_path(&path)
         .then(|| edit_engine::media::probe(&path).ok())
         .flatten()
@@ -301,7 +302,7 @@ fn import_files(
             }
         };
         let mut path = match crate::drives::file_blocking(source, |path| path.canonicalize()) {
-            Ok(path) => path,
+            Ok(path) => crate::storage::stable(app.store.home(), path),
             Err(why) if why.kind() == std::io::ErrorKind::TimedOut => {
                 errors.push(why.to_string());
                 continue;

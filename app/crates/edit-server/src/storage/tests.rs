@@ -148,7 +148,7 @@ fn copied_corruption_and_new_files_never_cost_an_original() {
     assert!(case.next().is_err());
     fs::remove_file(dest.join("projects")).unwrap();
     fs::create_dir(dest.join("projects")).unwrap();
-    fs::write(dest.join("projects/p1.json"), "important-but-wrong").unwrap();
+    fs::create_dir(dest.join("projects/p1.json")).unwrap();
     assert!(case.next().is_err());
     assert_eq!(
         fs::read_to_string(case.home.join("projects/p1.json")).unwrap(),
@@ -159,9 +159,17 @@ fn copied_corruption_and_new_files_never_cost_an_original() {
         .cancel(&case.home)
         .unwrap();
     assert!(Storage::open(&case.home).unwrap().pause().is_none());
-    fs::remove_file(dest.join("projects/p1.json")).unwrap();
+    fs::remove_dir(dest.join("projects/p1.json")).unwrap();
+    // Cut short before the drive was flushed: made again from the original, never the other way.
+    fs::write(dest.join("projects/p1.json"), "impo\0\0\0\0\0").unwrap();
     case.begin().unwrap();
     case.next().unwrap();
+    for folder in [&dest, &case.home] {
+        assert_eq!(
+            fs::read_to_string(folder.join("projects/p1.json")).unwrap(),
+            "important"
+        );
+    }
     assert!(Journal::load(&case.home)
         .unwrap()
         .cancel(&case.home)
@@ -218,6 +226,111 @@ fn a_user_saved_export_stays_put_only_an_unchanged_managed_export_moves() {
     assert!(exports::managed::edits_own(home, current));
     drives::register(&other.home, &other.home, FOLDERS);
     assert!(exports::managed::edits_own(home, current));
+}
+
+#[test]
+fn what_is_made_on_a_drive_is_still_found_after_the_next_move() {
+    let case = MoveCase::new().unwrap();
+    let home = &case.home;
+    let exports = Exports::default();
+    let there = home.join("exports");
+    assert_eq!(stable(home, there.clone()), there);
+    let mut to = vec![Location::reserve(home).unwrap(), case.target.clone()];
+    let mut made = Vec::new();
+    // Onto the drive, back to this computer, and out again.
+    for (n, next) in [
+        to.remove(1),
+        to.remove(0),
+        Location::reserve(&case.disk).unwrap(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        Journal::load(home)
+            .unwrap()
+            .begin(home, next, u64::MAX)
+            .unwrap();
+        case.finish().unwrap();
+        // As an export or an import finds its folder: by its real place.
+        let real = there.canonicalize().unwrap();
+        assert_ne!(real, there);
+        crate::export_folder::save_export_folder(home, real.to_str().unwrap()).unwrap();
+        assert_eq!(crate::export_folder::exports_dir(home), there);
+        let name = format!("made-{n}.mp4");
+        let path = stable(home, real.join(&name));
+        assert_eq!(path, there.join(&name));
+        fs::write(&path, &name).unwrap();
+        let mut record: ExportRecord = serde_json::from_value(json!({
+            "path":path, "name":name, "finished_ms":n + 1, "seconds":1,
+            "bytes":name.len(), "frames":30, "whole":true, "format":"mp4",
+        }))
+        .unwrap();
+        record.rest = exports::managed::marks(&path, false, false);
+        exports.remember(home, "p", record);
+        made.push(name);
+        let listed = exports.list(home, "p");
+        assert_eq!(listed.len(), made.len());
+        for (record, missing) in listed {
+            assert!(
+                !missing && exports::managed::edits_own(home, &record),
+                "{record:?}"
+            );
+        }
+    }
+    // A folder someone linked themselves keeps the name they know it by.
+    let own = home.with_file_name("Own");
+    fs::create_dir(&own).unwrap();
+    let other = MoveCase::new().unwrap();
+    fs::remove_dir_all(other.home.join("exports")).unwrap();
+    symlink(&own, other.home.join("exports")).unwrap();
+    assert_eq!(stable(&other.home, own.join("a.mp4")), own.join("a.mp4"));
+}
+
+#[test]
+fn a_move_cut_off_by_its_drive_goes_on_by_itself_once_it_is_back() {
+    let case = MoveCase::new().unwrap();
+    case.begin().unwrap();
+    let storage = Storage::open(&case.home).unwrap();
+    let mut journal = Journal::load(&case.home).unwrap();
+    let spare = case.disk.with_file_name("unplugged");
+    let mut tries = 0;
+    fs::rename(&case.disk, &spare).unwrap();
+    for _ in 0..=TRIES {
+        assert_eq!(storage.carry_on(&mut journal, &mut tries), Went::Waiting);
+        assert_eq!(storage.pause().as_deref(), Some(AWAY));
+        assert!(case.home.join("projects/p1.json").is_file());
+    }
+    fs::rename(&spare, &case.disk).unwrap();
+    // A fault with the drive there is tried a few times, said, then left to the person.
+    let blocked = case.target.folder().join("projects");
+    symlink(&case.home, &blocked).unwrap();
+    for _ in 1..TRIES {
+        assert_eq!(storage.carry_on(&mut journal, &mut tries), Went::Waiting);
+    }
+    assert_eq!(storage.carry_on(&mut journal, &mut tries), Went::Stopped);
+    assert!(storage.pause().unwrap().contains("Storage move paused"));
+    fs::remove_file(blocked).unwrap();
+    assert_eq!(storage.carry_on(&mut journal, &mut tries), Went::Moved);
+    assert!(Storage::open(&case.home).unwrap().pause().is_none());
+    assert!(case.target.folder().join("projects/p1.json").is_file());
+}
+
+#[test]
+fn what_a_mac_keeps_beside_files_on_an_exfat_drive_stays_behind() {
+    let case = MoveCase::new().unwrap();
+    let home = &case.home;
+    let double = [0u8, 5, 0x16, 7, 0, 2, 0, 0];
+    fs::write(home.join("media/p1/._file.mov"), double).unwrap();
+    // Someone's own file that only starts the same way is theirs.
+    fs::write(home.join("media/p1/._notes.txt"), "mine").unwrap();
+    case.begin().unwrap();
+    case.finish().unwrap();
+    assert!(!home.join("media/p1/._file.mov").exists());
+    assert_eq!(
+        fs::read_to_string(home.join("media/p1/._notes.txt")).unwrap(),
+        "mine"
+    );
+    assert!(home.join("media/p1/file.mov").is_file());
 }
 
 #[test]

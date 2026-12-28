@@ -2463,7 +2463,7 @@ fn begin(
         .map(std::ffi::OsStr::to_os_string)
         .ok_or("export needs a file name")?;
     let real = std::fs::canonicalize(&folder).or_message()?;
-    path = real.join(name);
+    path = crate::storage::stable(&home, real.clone()).join(name);
     if path.exists() {
         let existing = std::fs::canonicalize(&path).ok();
         let overwrites = project

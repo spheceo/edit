@@ -41,6 +41,24 @@ const INTERNAL: &str = "internal";
 const AWAY: &str =
     "Storage paused. Reconnect the selected Edit drive. No work will be saved to another disk.";
 
+/// The name to save for `real`: a file in a folder Edit moved goes by its place in the data folder, which outlasts
+/// the next move. Its place on the drive doesn't. A link someone made themselves is left as they made it.
+pub(crate) fn stable(home: &Path, real: PathBuf) -> PathBuf {
+    let named = FOLDERS.iter().find_map(|area| {
+        let name = home.join(area);
+        let at = fs::read_link(&name).ok()?;
+        let folder = at.parent()?.file_name()?.to_str()?;
+        folder.strip_prefix("Edit-").filter(|id| id.len() == 32)?;
+        let rest = real.strip_prefix(&at).ok()?;
+        Some(if rest.as_os_str().is_empty() {
+            name
+        } else {
+            name.join(rest)
+        })
+    });
+    named.unwrap_or(real)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Location {
     root: PathBuf,
@@ -228,7 +246,65 @@ pub(crate) struct Storage {
     copied: AtomicU64,
     changing: tokio::sync::Mutex<()>,
 }
+/// What a try at a pending move came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Went {
+    Moved,
+    /// Its drive went, or a step failed for the first times: look again in a moment.
+    Waiting,
+    Stopped,
+}
+/// Tries of one step with both drives there, before it waits for the person.
+const TRIES: u8 = 3;
+
 impl Storage {
+    /// Carries the move in `journal` on, from the step on the disk. A drive unplugged on the way isn't a failure: the
+    /// move goes on by itself once it's back.
+    fn carry_on(&self, journal: &mut Journal, tries: &mut u8) -> Went {
+        self.moving.store(true, Ordering::Release);
+        self.copied.store(0, Ordering::Relaxed);
+        *self.message.lock() =
+            Some("Moving and verifying Edit's files. Keep both drives connected.".into());
+        let mut failed = None;
+        while failed.is_none() && journal.moving.is_some() {
+            failed = journal.advance(&self.home, &self.copied).err();
+            if failed.is_none() {
+                *self.journal.lock() = journal.clone();
+            }
+        }
+        self.moving.store(false, Ordering::Release);
+        let Some(error) = failed else {
+            return Went::Moved;
+        };
+        if let Ok(saved) = Journal::load(&self.home) {
+            *journal = saved;
+        }
+        if !self.drives_there(journal) {
+            *tries = 0;
+            *self.message.lock() = Some(AWAY.into());
+            return Went::Waiting;
+        }
+        *tries += 1;
+        *self.message.lock() = Some(format!(
+            "Storage move paused: {error}. Check the drives and retry."
+        ));
+        if *tries < TRIES {
+            Went::Waiting
+        } else {
+            Went::Stopped
+        }
+    }
+
+    /// Whether the drive in use and the one being moved to both answer as themselves.
+    fn drives_there(&self, journal: &Journal) -> bool {
+        let moving = journal.moving.as_ref();
+        journal
+            .active
+            .as_ref()
+            .is_none_or(|disk| disk.online(&self.home, moving.is_none()))
+            && moving.is_none_or(|one| one.to.online(&self.home, false))
+    }
+
     pub fn open(home: &Path) -> io::Result<Self> {
         let home = home.canonicalize()?;
         let journal = Journal::load(&home)?;
@@ -371,48 +447,34 @@ pub(crate) fn start(app: &Arc<App>) {
     }
     let weak = Arc::downgrade(app);
     let waiting = app.storage.pause().is_some();
+    let mut tries = 0;
     crate::spawn_blocking(move || loop {
         let Some(app) = weak.upgrade() else { return };
         if update::restarting() {
             return;
         }
         let s = &app.storage;
-        let online = || {
-            j.active
-                .as_ref()
-                .is_none_or(|disk| disk.online(&s.home, !moving))
-                && j.moving
-                    .as_ref()
-                    .is_none_or(|m| m.to.online(&s.home, false))
-        };
-        if !online() {
+        if !s.drives_there(&j) {
             *s.message.lock() = Some(AWAY.into());
             if !waiting {
                 update::restart_soon(&app, Duration::ZERO, "storage drive disconnected");
                 return;
             }
         } else if moving {
-            let Ok(_held) = s.changing.try_lock() else {
-                return;
-            };
-            if s.journal.lock().moving.is_none() {
-                return;
-            }
-            s.moving.store(true, Ordering::Release);
-            *s.message.lock() =
-                Some("Moving and verifying Edit's files. Keep both drives connected.".into());
-            while j.moving.is_some() {
-                if let Err(e) = j.advance(&s.home, &s.copied) {
-                    *s.message.lock() = Some(format!(
-                        "Storage move paused: {e}. Check the drives and retry."
-                    ));
-                    s.moving.store(false, Ordering::Release);
+            // Held while someone retries or cancels: look again once they have.
+            if let Ok(_held) = s.changing.try_lock() {
+                if s.journal.lock().moving.is_none() {
                     return;
                 }
-                *s.journal.lock() = j.clone();
+                match s.carry_on(&mut j, &mut tries) {
+                    Went::Moved => {
+                        update::restart_soon(&app, Duration::ZERO, "storage move complete");
+                        return;
+                    }
+                    Went::Waiting => {}
+                    Went::Stopped => return,
+                }
             }
-            update::restart_soon(&app, Duration::ZERO, "storage move complete");
-            return;
         } else if waiting {
             update::restart_soon(&app, Duration::ZERO, "storage drive reconnected");
             return;

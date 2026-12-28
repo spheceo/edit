@@ -942,6 +942,8 @@ async fn clean_source(
         )
         .await?;
         let real = std::fs::canonicalize(&out).unwrap_or_else(|_| out.clone());
+        // As the import below names it.
+        let real = crate::storage::stable(app.store.home(), real);
         let words = app.media.paths(&real.to_string_lossy()).transcript;
         let _ = crate::files::ensure_parent(&words);
         std::fs::copy(app.media.paths(&original.path).transcript, &words)

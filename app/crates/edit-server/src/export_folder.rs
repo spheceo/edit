@@ -159,7 +159,7 @@ pub fn save_export_folder(home: &Path, given: &str) -> Result<ExportFolder, Stri
     crate::reject_if(!path.is_dir(), "that isn't a folder")?;
     let real = std::fs::canonicalize(&path).or_message()?;
     std::fs::create_dir_all(home).or_message()?;
-    remember(home, &real).or_message()?;
+    remember(home, &crate::storage::stable(home, real)).or_message()?;
     Ok(read_export_folder(home))
 }
 

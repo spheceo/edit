@@ -2261,24 +2261,54 @@ impl Project {
     }
 
     pub fn add_track(&mut self, kind: TrackKind) -> String {
-        let id = self.fresh_id(match kind {
-            TrackKind::Video => "v",
-            TrackKind::Audio => "a",
-        });
-        let track = Track {
-            id: id.clone(),
+        // Video goes on top of the rest, but under the subtitles.
+        let at = self
+            .tracks
+            .iter()
+            .position(|track| kind == TrackKind::Video && track.subtitles);
+        self.insert_track(at.unwrap_or(self.tracks.len()), kind, |_| {})
+    }
+
+    /// Set the new track's flags before inserting it. All placements share id
+    /// allocation, including a plan that splits clips onto a neighboring track.
+    pub fn insert_track(
+        &mut self,
+        at: usize,
+        kind: TrackKind,
+        configure: impl FnOnce(&mut Track),
+    ) -> String {
+        let mut track = Track {
+            id: self.fresh_id(match kind {
+                TrackKind::Video => "v",
+                TrackKind::Audio => "a",
+            }),
             kind,
             hidden: false,
             muted: false,
             locked: false,
             subtitles: false,
         };
-        // Video goes on top of the rest, but under the subtitles.
-        match self.tracks.iter().position(|track| track.subtitles) {
-            Some(at) if kind == TrackKind::Video => self.tracks.insert(at, track),
-            _ => self.tracks.push(track),
-        }
+        configure(&mut track);
+        let id = track.id.clone();
+        self.tracks.insert(at.min(self.tracks.len()), track);
         id
+    }
+
+    pub fn track_free(&self, track: &str, start: i64, end: i64) -> bool {
+        !self
+            .clips
+            .iter()
+            .any(|clip| clip.track == track && clip.overlaps(start, end))
+    }
+
+    /// Empty tracks are available for general use, not dedicated to a particular kind of clip.
+    pub fn holds_only(&self, track: &str, matches: impl Fn(&Clip) -> bool) -> bool {
+        let mut on = self
+            .clips
+            .iter()
+            .filter(|clip| clip.track == track)
+            .peekable();
+        on.peek().is_some() && on.all(matches)
     }
 
     pub fn script_blocks(&self) -> &[ScriptBlock] {

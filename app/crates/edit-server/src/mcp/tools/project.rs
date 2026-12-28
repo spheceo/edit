@@ -3,7 +3,7 @@
 //! clips, gaps and closing them, and what a clip plays.
 
 use crate::fields::Fields as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use edit_core::{Clip, MediaKind, Project, Track, TrackKind};
 use serde_json::{Map, Value};
@@ -27,26 +27,21 @@ pub fn free_track_from(
     start: i64,
     end: i64,
 ) -> String {
-    let busy = |project: &Project, track: &str| {
-        project
-            .clips
-            .iter()
-            .any(|clip| clip.track == track && clip.start < end && start < clip.end())
-    };
-    let candidates: Vec<String> = project
+    let busy: HashSet<_> = project
+        .clips
+        .iter()
+        .filter(|c| c.overlaps(start, end))
+        .map(|c| c.track.as_str())
+        .collect();
+    let available = project
         .tracks
         .iter()
-        .filter(|track| track.kind == kind && !track.subtitles)
+        .filter(|t| t.kind == kind && !t.subtitles)
         .skip(skip)
-        .filter(|track| kind != TrackKind::Audio || (!track.locked && !track.muted))
-        .map(|track| track.id.clone())
-        .collect();
-    for track in candidates {
-        if !busy(project, &track) {
-            return track;
-        }
-    }
-    project.add_track(kind)
+        .filter(|t| kind != TrackKind::Audio || (!t.locked && !t.muted))
+        .find(|t| !busy.contains(t.id.as_str()))
+        .map(|t| t.id.clone());
+    available.unwrap_or_else(|| project.add_track(kind))
 }
 
 /// Lowest track of `kind` free over [start, end); text and graphics prefer tracks above the main footage.
@@ -71,39 +66,26 @@ pub fn track_above(project: &mut Project, parent_track: &str, start: i64, end: i
         project
             .tracks
             .iter()
-            .enumerate()
             .skip(at + 1)
-            .find(|(_, track)| track.kind == TrackKind::Video)
-            .map(|(index, _)| index)
+            .find(|t| t.kind == TrackKind::Video)
     });
-    if let Some(above) = next.and_then(|next| project.tracks.get(next)) {
-        if !above.subtitles
-            && !above.locked
-            && !project
-                .clips
-                .iter()
-                .any(|clip| clip.track == above.id && clip.start < end && start < clip.end())
-        {
-            return above.id.clone();
-        }
+    if let Some(above) =
+        next.filter(|t| !t.subtitles && !t.locked && project.track_free(&t.id, start, end))
+    {
+        return above.id.clone();
     }
-    let id = project.fresh_id("v");
+    insert_above(project, at, TrackKind::Video)
+}
+
+fn insert_above(project: &mut Project, at: Option<usize>, kind: TrackKind) -> String {
     let (hidden, muted) = at
         .and_then(|at| project.tracks.get(at))
         .map_or((false, false), |own| (own.hidden, own.muted));
-    let track = Track {
-        id: id.clone(),
-        kind: TrackKind::Video,
-        hidden,
-        muted,
-        locked: false,
-        subtitles: false,
-    };
-    match at {
-        Some(at) => project.tracks.insert(at + 1, track),
-        None => project.tracks.push(track),
-    }
-    id
+    let pos = at.map_or(project.tracks.len(), |i| i + 1);
+    project.insert_track(pos, kind, |track| {
+        track.hidden = hidden;
+        track.muted = muted;
+    })
 }
 
 /// Packs clips down onto lower tracks where they fit and drops the empty tracks (project.ts `tidyTracks`): `only`
@@ -121,20 +103,21 @@ pub fn tidy_tracks(
     loop {
         let mut changed = false;
         for kind in [TrackKind::Video, TrackKind::Audio] {
-            let tracks: Vec<(String, bool, (bool, bool))> = project
+            let tracks: Vec<_> = project
                 .tracks
                 .iter()
-                .filter(|track| track.kind == kind && !track.subtitles)
-                .map(|track| (track.id.clone(), track.locked, (track.hidden, track.muted)))
+                .filter(|t| t.kind == kind && !t.subtitles)
                 .collect();
             for pair in tracks.windows(2).skip(1) {
-                let [(below, below_locked, below_state), (here, here_locked, here_state)] = pair
-                else {
-                    continue;
-                };
-                if *below_locked || *here_locked || below_state != here_state {
+                let [below, here] = pair else { continue };
+                if below.locked
+                    || here.locked
+                    || below.hidden != here.hidden
+                    || below.muted != here.muted
+                {
                     continue;
                 }
+                let (below, here) = (&below.id, &here.id);
                 let mut from = on_track.remove(here).unwrap_or_default();
                 if from.is_empty() {
                     continue;
@@ -152,7 +135,7 @@ pub fn tidy_tracks(
                             project
                                 .clips
                                 .get(*other)
-                                .is_some_and(|other| other.start < end && start < other.end())
+                                .is_some_and(|other| other.overlaps(start, end))
                         });
                     if blocked {
                         stayed.push(clip_index);
@@ -184,14 +167,14 @@ pub fn tidy_tracks(
                 .map(|track| track.id.clone())
         })
         .collect();
-    let used: std::collections::HashSet<String> = project
+    let used: HashSet<_> = project
         .clips
         .iter()
-        .map(|clip| clip.track.clone())
+        .map(|clip| clip.track.as_str())
         .collect();
     project.tracks.retain(|track| {
         firsts.contains(&track.id)
-            || used.contains(&track.id)
+            || used.contains(track.id.as_str())
             || track.subtitles
             || remove.is_some_and(|remove| !remove(track))
     });
@@ -203,76 +186,54 @@ pub fn placed_key(clip: &Clip) -> String {
     format!("{}/{}/{}", clip.track, clip.start, clip.duration)
 }
 
+type Indexed<'a> = (usize, &'a Clip);
+
+/// An overlap first appears between neighbors. If an earlier clip still
+/// covers this start, it already covered the intervening clip's start.
+/// A stable sort preserves project order when two clips start together.
+fn overlaps<'a>(
+    project: &'a Project,
+    track: &Track,
+) -> impl Iterator<Item = (Indexed<'a>, Indexed<'a>)> {
+    let mut clips: Vec<_> = project
+        .clips
+        .iter()
+        .enumerate()
+        .filter(|(_, clip)| clip.track == track.id)
+        .collect();
+    clips.sort_by_key(|(_, clip)| clip.start);
+    let mut last = None;
+    clips.into_iter().filter_map(move |next| {
+        let previous = last.replace(next)?;
+        (next.1.start < previous.1.end()).then_some((previous, next))
+    })
+}
+
 /// Two clips a plan left overlapping on one track: the one the plan placed goes onto a new track just above its own.
 pub fn separate_overlaps(project: &mut Project, placed: &HashMap<String, String>) -> Vec<String> {
     let mut moved = Vec::new();
     let touched =
         |clip: &Clip| placed.get(&clip.id).map(String::as_str) != Some(placed_key(clip).as_str());
     for _ in 0..200 {
-        let mut found: Option<usize> = None;
-        for track in &project.tracks {
-            if track.subtitles {
-                continue;
-            }
-            let mut here: Vec<usize> = project
-                .clips
-                .iter()
-                .enumerate()
-                .filter(|(_, clip)| clip.track == track.id)
-                .map(|(index, _)| index)
-                .collect();
-            here.sort_by_key(|index| project.clips.get(*index).map_or(0, |clip| clip.start));
-            'pairs: for (at, &b_index) in here.iter().enumerate().skip(1) {
-                for &a_index in here.iter().take(at).rev() {
-                    let (Some(a), Some(b)) =
-                        (project.clips.get(a_index), project.clips.get(b_index))
-                    else {
-                        continue;
-                    };
-                    if a.end() <= b.start {
-                        continue;
-                    }
-                    found = Some(if touched(b) {
-                        b_index
-                    } else if touched(a) {
-                        a_index
-                    } else {
-                        b_index
-                    });
-                    break 'pairs;
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
-        let Some(found) = found else {
+        let conflict = project
+            .tracks
+            .iter()
+            .filter(|t| !t.subtitles)
+            .find_map(|track| overlaps(project, track).next());
+        let Some(((i, a), (j, b))) = conflict else {
             break;
         };
-        let Some(own_track) = project.clips.get(found).map(|clip| clip.track.clone()) else {
-            break;
-        };
+        let found = if touched(b) || !touched(a) { j } else { i };
         let Some((own, track)) = project
             .tracks
             .iter()
             .enumerate()
-            .find(|(_, track)| track.id == own_track)
+            .find(|(_, track)| track.id == a.track)
         else {
             break;
         };
-        let (kind, hidden, muted) = (track.kind, track.hidden, track.muted);
-        let id = project.fresh_id(if kind == TrackKind::Video { "v" } else { "a" });
-        project.tracks.insert(
-            own + 1,
-            Track {
-                id: id.clone(),
-                kind,
-                hidden,
-                muted,
-                locked: false,
-                subtitles: false,
-            },
-        );
+        let kind = track.kind;
+        let id = insert_above(project, Some(own), kind);
         if let Some(clip) = project.clips.get_mut(found) {
             clip.track = id;
             moved.push(clip.id.clone());
@@ -389,45 +350,29 @@ pub fn runs_out(project: &Project, before: &HashMap<String, Option<String>>) -> 
 
 /// Every pair of clips overlapping on a track, to go with the first one the check names (edit_plan.ts `everyOverlap`).
 pub fn every_overlap(project: &Project) -> String {
-    let mut pairs = Vec::new();
+    let mut shown = Vec::new();
+    let mut count = 0;
     let span = |clip: &Clip| format!("{} [{},{})", clip.id, clip.start, clip.end());
     for track in &project.tracks {
-        let mut on: Vec<&Clip> = project
-            .clips
-            .iter()
-            .filter(|clip| clip.track == track.id)
-            .collect();
-        on.sort_by_key(|clip| clip.start);
-        for pair in on.windows(2) {
-            let [a, b] = pair else {
-                continue;
-            };
-            if b.start < a.end() {
-                pairs.push(format!(
-                    "{} and {} on {}",
-                    span(a),
-                    span(b),
-                    project
-                        .track_label(&track.id)
-                        .unwrap_or_else(|| track.id.clone())
-                ));
+        for ((_, a), (_, b)) in overlaps(project, track) {
+            count += 1;
+            if shown.len() < 24 {
+                let label = project
+                    .track_label(&track.id)
+                    .unwrap_or_else(|| track.id.clone());
+                shown.push(format!("{} and {} on {label}", span(a), span(b)));
             }
         }
     }
-    if pairs.len() < 2 {
+    if count < 2 {
         return String::new();
     }
-    let shown: Vec<String> = pairs.iter().take(24).cloned().collect();
-    format!(
-        " ({} overlaps in all, as [start,end) frames: {}{}. Fix every one in the next plan)",
-        pairs.len(),
-        shown.join("; "),
-        if pairs.len() > shown.len() {
-            format!("; and {} more", pairs.len() - shown.len())
-        } else {
-            String::new()
-        }
-    )
+    let more = if count > shown.len() {
+        format!("; and {} more", count - shown.len())
+    } else {
+        String::new()
+    };
+    format!(" ({count} overlaps in all, as [start,end) frames: {}{more}. Fix every one in the next plan)",shown.join("; "))
 }
 
 /// The empty stretches of the timeline, between its first frame and its last clip's end (frames, in order).
@@ -516,4 +461,56 @@ pub fn linked_with(project: &Project, id: &str) -> Vec<String> {
         .filter(|clip| clip.id != id && clip.link.as_deref() == Some(link.as_str()))
         .map(|clip| clip.id.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn clip(id: &str, start: i64, duration: i64) -> Clip {
+        serde_json::from_value(
+            json!({"type":"solid","id":id,"track":"v1","start":start,"duration":duration}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn separation_keeps_untouched_neighbors_including_equal_starts() {
+        let mut project = Project::new("p".into(), "test".into(), Default::default());
+        project.tracks[0].hidden = true;
+        project.clips = vec![clip("a", 0, 10), clip("b", 10, 10), clip("c", 20, 5)];
+        let before = project
+            .clips
+            .iter()
+            .map(|c| (c.id.clone(), placed_key(c)))
+            .collect();
+        project.clips.insert(1, clip("new", 10, 80));
+        project.clips.push(clip("other", 22, 1));
+        assert!(every_overlap(&project).contains("2 overlaps in all"));
+        assert_eq!(separate_overlaps(&mut project, &before), ["new", "other"]);
+        assert_eq!(project.clips.iter().filter(|c| c.track == "v1").count(), 3);
+        assert!(project.tracks.iter().take(3).all(|t| t.hidden));
+        assert!(separate_overlaps(&mut project, &before).is_empty());
+    }
+
+    #[test]
+    fn track_choice_skips_muted_audio_and_respects_touching_cuts() {
+        let mut project = Project::new("p".into(), "test".into(), Default::default());
+        project.tracks[3].muted = true;
+        project.clips.push(clip("one", 0, 10));
+        assert_eq!(
+            free_track_from(&mut project, TrackKind::Audio, 0, 1, 2),
+            "a5"
+        );
+        assert_eq!(
+            free_track_from(&mut project, TrackKind::Video, 0, 10, 12),
+            "v1"
+        );
+        assert_eq!(
+            free_track_from(&mut project, TrackKind::Video, 0, 9, 12),
+            "v2"
+        );
+        assert!(!project.holds_only("v2", |_| true));
+    }
 }

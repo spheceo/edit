@@ -990,25 +990,13 @@ fn blur_for(project: &Project, one: &Shown) -> Option<Clip> {
 
 /// A lane of covers free over [start, end), else a new one above every picture track and under every text.
 fn lane(project: &mut Project, start: i64, end: i64) -> String {
-    let free = project.tracks.iter().find(|track| {
-        let mut mine = project
-            .clips
-            .iter()
-            .filter(|clip| clip.track == track.id)
-            .peekable();
+    if let Some(track) = project.tracks.iter().find(|track| {
         track.kind == TrackKind::Video
             && !track.subtitles
-            && mine.peek().is_some()
-            && mine.all(|clip| is_cover(clip) && !(clip.start < end && start < clip.end()))
-    });
-    if let Some(track) = free {
+            && project.holds_only(&track.id, |c| is_cover(c) && !c.overlaps(start, end))
+    }) {
         return track.id.clone();
     }
-    let id = project.add_track(TrackKind::Video);
-    let Some(at) = project.tracks.iter().position(|track| track.id == id) else {
-        return id;
-    };
-    let track = project.tracks.remove(at);
     let top = project
         .tracks
         .iter()
@@ -1022,8 +1010,7 @@ fn lane(project: &mut Project, start: i64, end: i64) -> String {
             })
         })
         .map_or(0, |at| at + 1);
-    project.tracks.insert(top, track);
-    id
+    project.insert_track(top, TrackKind::Video, |_| {})
 }
 
 fn is_cover(clip: &Clip) -> bool {

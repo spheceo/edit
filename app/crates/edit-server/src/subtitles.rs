@@ -42,24 +42,12 @@ pub fn subtitles_track(project: &mut Project) -> String {
     if let Some(existing) = project.tracks.iter().find(|track| track.subtitles) {
         return existing.id.clone();
     }
-    let id = project.fresh_id("v");
     let after = project
         .tracks
         .iter()
         .rposition(|track| track.kind == TrackKind::Video)
         .map_or(0, |at| at + 1);
-    project.tracks.insert(
-        after,
-        edit_core::Track {
-            id: id.clone(),
-            kind: TrackKind::Video,
-            hidden: false,
-            muted: false,
-            locked: false,
-            subtitles: true,
-        },
-    );
-    id
+    project.insert_track(after, TrackKind::Video, |t| t.subtitles = true)
 }
 
 /// The frames of [start, end) that hold anything to subtitle: all of it without segments, else those inside footage
@@ -1818,14 +1806,11 @@ pub async fn repack_subtitles(
             .iter()
             .filter(|track| track.kind == TrackKind::Video && !track.subtitles)
             .filter(|track| {
-                let mine = project.clips.iter().filter(|clip| clip.track == track.id);
-                let mut mine = mine.peekable();
-                mine.peek().is_some()
-                    && mine.all(|clip| {
-                        clip.name
-                            .as_deref()
-                            .is_some_and(|name| name.starts_with(NAME))
-                    })
+                project.holds_only(&track.id, |clip| {
+                    clip.name
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with(NAME))
+                })
             })
             .map(|track| track.id.clone())
             .rev()

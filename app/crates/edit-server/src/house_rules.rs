@@ -84,17 +84,6 @@ fn js_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-fn new_track(id: String) -> Track {
-    Track {
-        id,
-        kind: TrackKind::Video,
-        hidden: false,
-        muted: false,
-        locked: false,
-        subtitles: false,
-    }
-}
-
 pub(crate) fn hidden(project: &Project, track: &str) -> bool {
     project.track(track).is_some_and(|track| track.hidden)
 }
@@ -735,11 +724,7 @@ pub fn lift_text_over_blurs(project: &mut Project) -> usize {
                 && !track.subtitles
                 && project.clips.iter().all(|other| {
                     other.track != track.id
-                        || if is_text {
-                            other.is_text() && !(other.start < end && start < other.end())
-                        } else {
-                            !(other.start < end && start < other.end())
-                        }
+                        || ((!is_text || other.is_text()) && !other.overlaps(start, end))
                 })
         };
         // Words take the first track of words free above it; a graphic only the one right above.
@@ -756,15 +741,8 @@ pub fn lift_text_over_blurs(project: &mut Project) -> usize {
                 .filter(|track| fits(project, track))
         }
         .map(|track| track.id.clone());
-        let target = match free {
-            Some(target) => target,
-            None => {
-                let id = project.fresh_id("v");
-                let at = (top + 1).min(project.tracks.len());
-                project.tracks.insert(at, new_track(id.clone()));
-                id
-            }
-        };
+        let target =
+            free.unwrap_or_else(|| project.insert_track(top + 1, TrackKind::Video, |_| {}));
         if let Some(clip) = project.clips.get_mut(index) {
             clip.track = target;
         }
@@ -838,12 +816,10 @@ pub(crate) const COVER: &str = "Burned-in cover";
 /// A still blur over their band that stood in while removal ran.
 const STAND_IN: &str = "Burned-in cover · until removed";
 
-fn text_prefix() -> String {
-    format!("{NAME} · ")
-}
-
-fn watermark_prefix() -> String {
-    format!("{WATERMARK_NAME} · ")
+fn named_overlay(clip: &Clip, kind: &str) -> bool {
+    name_of(clip)
+        .strip_prefix(kind)
+        .is_some_and(|rest| rest.starts_with(" · "))
 }
 
 fn is_stand_in(clip: &Clip) -> bool {
@@ -851,13 +827,11 @@ fn is_stand_in(clip: &Clip) -> bool {
 }
 
 pub fn is_overlay(clip: &Clip) -> bool {
-    clip.is_video()
-        && (name_of(clip).starts_with(&text_prefix())
-            || name_of(clip).starts_with(&watermark_prefix()))
+    clip.is_video() && (named_overlay(clip, NAME) || is_watermark_overlay(clip))
 }
 
 fn is_watermark_overlay(clip: &Clip) -> bool {
-    name_of(clip).starts_with(&watermark_prefix())
+    named_overlay(clip, WATERMARK_NAME)
 }
 
 fn owner_of(name: &str) -> Option<&str> {
@@ -1171,12 +1145,7 @@ fn is_overlay_lane(project: &Project, track: &Track) -> bool {
     if track.kind != TrackKind::Video || track.subtitles || track.hidden {
         return false;
     }
-    let mut on = project
-        .clips
-        .iter()
-        .filter(|clip| clip.track == track.id)
-        .peekable();
-    on.peek().is_some() && on.all(is_overlay)
+    project.holds_only(&track.id, is_overlay)
 }
 
 /// Whether `lane` sits in the stack of overlay lanes directly above `owner`'s track.
@@ -1198,87 +1167,48 @@ fn lane_above(project: &Project, owner: &str, lane: &str) -> bool {
 /// A lane for an overlay of `track`'s footage over [start, end): a free one
 /// of the overlay lanes just above it, else a new one there.
 fn lane_for(project: &mut Project, track: &str, watermark: bool, start: i64, end: i64) -> String {
-    let at = track_level(project, track);
-    let above = usize::try_from(at + 1).unwrap_or(0);
-    let stack: Vec<&Track> = project
+    let above = usize::try_from(track_level(project, track) + 1).unwrap_or(0);
+    let stack = project
         .tracks
         .iter()
         .skip(above)
-        .take_while(|lane| is_overlay_lane(project, lane))
-        .collect();
-    let on_lane = |lane: &Track| -> Vec<&Clip> {
-        project
-            .clips
-            .iter()
-            .filter(|clip| clip.track == lane.id)
-            .collect()
-    };
-    let meets = |lane: &Track| -> bool {
-        on_lane(lane)
-            .iter()
-            .any(|clip| clip.start < end && start < clip.end())
-    };
-    let size = i64::try_from(stack.len()).unwrap_or(0);
-    let mut lo: i64 = 0;
-    let mut hi: i64 = size - 1;
-    let mut last_watermark: i64 = -1;
-    let mut first_text: i64 = size;
-    for (index, lane) in stack.iter().enumerate() {
-        let index = i64::try_from(index).unwrap_or(0);
-        let clips = on_lane(lane);
-        if clips.iter().any(|clip| is_watermark_overlay(clip)) {
-            last_watermark = last_watermark.max(index);
-        }
-        if clips.iter().any(|clip| !is_watermark_overlay(clip)) {
-            first_text = first_text.min(index);
-        }
-        for clip in clips
-            .iter()
-            .filter(|clip| clip.start < end && start < clip.end())
-        {
-            if watermark && !is_watermark_overlay(clip) {
-                hi = hi.min(index - 1);
+        .take_while(|t| is_overlay_lane(project, t));
+    // Watermark strips go below text strips. Prefer that order even when
+    // idle, and require it wherever the two actually play together.
+    let mut preferred = if watermark { usize::MAX } else { 0 };
+    let mut required = preferred;
+    let mut available = Vec::new();
+    for (i, lane) in stack.enumerate() {
+        let mut free = true;
+        for c in project.clips.iter().filter(|clip| clip.track == lane.id) {
+            let overlaps = c.overlaps(start, end);
+            if is_watermark_overlay(c) != watermark {
+                let boundary = |limit: usize| if watermark { limit.min(i) } else { i + 1 };
+                preferred = boundary(preferred);
+                if overlaps {
+                    required = boundary(required);
+                }
+                free = false;
             }
-            if !watermark && is_watermark_overlay(clip) {
-                lo = lo.max(index + 1);
-            }
+            free &= !overlaps;
+        }
+        if free {
+            available.push((i, &lane.id));
         }
     }
-    let same_kind = |lane: &Track| {
-        on_lane(lane)
-            .iter()
-            .all(|clip| is_watermark_overlay(clip) == watermark)
-    };
-    let free = |from: i64, to: i64| -> Option<String> {
-        (from..=to).find_map(|index| {
-            let lane = stack.get(usize::try_from(index).ok()?)?;
-            (same_kind(lane) && !meets(lane)).then(|| lane.id.clone())
-        })
-    };
-    let pref_lo = if watermark {
-        lo
-    } else {
-        lo.max(last_watermark + 1)
-    };
-    let pref_hi = if watermark {
-        hi.min(first_text - 1)
-    } else {
-        hi
-    };
-    if let Some(id) = free(pref_lo, pref_hi).or_else(|| free(lo, hi)) {
-        return id;
+    for boundary in [preferred, required] {
+        if let Some((_, id)) = available.iter().find(|(i, _)| {
+            if watermark {
+                *i < boundary
+            } else {
+                *i >= boundary
+            }
+        }) {
+            return (*id).clone();
+        }
     }
-    let offset = if watermark {
-        0
-    } else {
-        lo.max(last_watermark + 1)
-    };
-    let id = project.fresh_id("v");
-    let place = usize::try_from(at + 1 + offset)
-        .unwrap_or(0)
-        .min(project.tracks.len());
-    project.tracks.insert(place, new_track(id.clone()));
-    id
+    let offset = if watermark { 0 } else { preferred };
+    project.insert_track(above + offset, TrackKind::Video, |_| {})
 }
 
 /// The frames each footage clip's tracked blurs (`TRACKED`) cover, by clip id.
@@ -1302,13 +1232,8 @@ fn tracked_frames(project: &Project) -> HashMap<String, Vec<(i64, i64)>> {
 
 /// Adds the frames `strips` take their text out of, by the clip they cover.
 fn add_stripped(frames: &mut HashMap<String, Vec<(i64, i64)>>, strips: &[Clip]) {
-    let prefix = text_prefix();
     for one in strips {
-        if let Some(parent) = one
-            .parent
-            .as_ref()
-            .filter(|_| name_of(one).starts_with(&prefix))
-        {
+        if let Some(parent) = one.parent.as_ref().filter(|_| named_overlay(one, NAME)) {
             frames
                 .entry(parent.clone())
                 .or_default()

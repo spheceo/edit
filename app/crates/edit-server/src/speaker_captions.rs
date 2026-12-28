@@ -573,20 +573,14 @@ fn voice_label(line: &Line) -> String {
 
 /// The lowest video track above the footage that's free for the span, adding one if needed.
 fn free_track(project: &mut Project, start: i64, end: i64) -> String {
-    let video: Vec<String> = project
+    let free = project
         .tracks
         .iter()
         .filter(|track| track.kind == TrackKind::Video && !track.locked && !track.subtitles)
-        .map(|track| track.id.clone())
-        .collect();
-    for track in video.iter().skip(1) {
-        if !project
-            .clips
-            .iter()
-            .any(|clip| clip.track == *track && clip.overlaps(start, end))
-        {
-            return track.clone();
-        }
+        .skip(1)
+        .find(|track| project.track_free(&track.id, start, end));
+    if let Some(track) = free {
+        return track.id.clone();
     }
     crate::mcp::tools::project::free_track(project, TrackKind::Video, start, end)
 }

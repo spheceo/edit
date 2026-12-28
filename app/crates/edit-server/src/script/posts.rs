@@ -1,10 +1,10 @@
 //! Short videos from the post sites accepted by the script importer (posts.ts).
 //! Never borrow a personal login. Keep only a complete, successful download.
+use crate::keyed_locks::KeyedLocks;
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, LazyLock, Weak},
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -141,17 +141,7 @@ async fn finished(dir: &Path, key: &str) -> Option<PathBuf> {
     None
 }
 
-type Gate = tokio::sync::Mutex<()>;
-
-fn gate(path: PathBuf) -> Arc<Gate> {
-    static LOCKS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Weak<Gate>>>> =
-        LazyLock::new(Default::default);
-    let mut locks = LOCKS.lock();
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    let gate = locks.get(&path).and_then(Weak::upgrade).unwrap_or_default();
-    locks.insert(path, Arc::downgrade(&gate));
-    gate
-}
+static LOCKS: LazyLock<KeyedLocks<PathBuf>> = LazyLock::new(Default::default);
 
 /// A second request for the same canonical post reuses the completed file.
 pub async fn download(app: &Arc<App>, url: &str, dir: &Path) -> Result<PathBuf, String> {
@@ -169,8 +159,7 @@ async fn download_using(
 ) -> Result<PathBuf, String> {
     let url = canonical(url).ok_or("That link isn't a supported HTTPS video post.")?;
     let key = format!("{:x}", crate::wyhash::hash(url.as_bytes()));
-    let gate = gate(dir.join(&key));
-    let _held = gate.lock().await;
+    let _held = LOCKS.lock(dir.join(&key)).await;
     tokio::fs::create_dir_all(dir)
         .await
         .map_err(|e| e.to_string())?;

@@ -14,6 +14,7 @@
 //! stand in for the engine's reads (`stand_in`).
 
 use crate::fields::OptionalFields as _;
+use crate::keyed_locks::KeyedLocks;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -677,8 +678,7 @@ struct State {
 /// What's kept in memory, by file.
 static KNOWN: LazyLock<Mutex<HashMap<String, State>>> = LazyLock::new(Mutex::default);
 /// One ask of a file at a time.
-static BUSY: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Mutex::default);
+static BUSY: LazyLock<KeyedLocks<String>> = LazyLock::new(Default::default);
 
 fn state_file(path: &str) -> Option<PathBuf> {
     edit_engine::util::media_cache(Path::new(path)).map(|dir| dir.join(FILE))
@@ -1319,7 +1319,7 @@ async fn search(file: &mut File, asked: &Clock) -> Result<(Vec<Hit>, Vec<Span>),
 }
 
 fn file_lock(path: &str) -> Arc<tokio::sync::Mutex<()>> {
-    Arc::clone(BUSY.lock().entry(path.to_owned()).or_default())
+    BUSY.get(path)
 }
 
 /// The file's state, its clock found and its coarse pass read.

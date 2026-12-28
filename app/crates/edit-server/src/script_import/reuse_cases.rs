@@ -1,6 +1,7 @@
 //! Locate a numbered case in a finished video. Keep the old version 2 answers
 //! so importing a project again does not incur another model call.
 
+use crate::keyed_locks::KeyedLocks;
 use crate::{
     ask_claude::{self, Question, OPUS},
     transcribe::Word,
@@ -8,11 +9,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::LazyLock;
 use std::time::Duration;
-use tokio::sync::Mutex;
 
 const SYSTEM: &str = r#"You find where each case starts and ends in a finished true-crime compilation video of ours, from its transcript.
 
@@ -110,8 +109,7 @@ fn read_answer(answer: &Value, lines: &[&[Word]]) -> Result<Vec<Case>, String> {
     Ok(cases)
 }
 
-type Lanes = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
-static ASKING: LazyLock<Lanes> = LazyLock::new(Lanes::default);
+static ASKING: LazyLock<KeyedLocks<PathBuf>> = LazyLock::new(Default::default);
 
 async fn cases_of(app: &App, file: &str, words: &[Word], length: f64) -> Result<Vec<Case>, String> {
     let name: String = file
@@ -126,14 +124,7 @@ async fn cases_of(app: &App, file: &str, words: &[Word], length: f64) -> Result<
         .collect();
     let dir = app.store.home().join("reuse-cases");
     let path = dir.join(format!("{name}.json"));
-    let lane = {
-        let mut lanes = ASKING.lock().await;
-        lanes.retain(|_, lane| lane.strong_count() > 0);
-        let lane = lanes.get(&path).and_then(Weak::upgrade).unwrap_or_default();
-        lanes.insert(path.clone(), Arc::downgrade(&lane));
-        lane
-    };
-    let _hold = lane.lock().await;
+    let _hold = ASKING.lock(&path).await;
     if let Some(answer) = crate::files::optional_json::<Answer>(&path).filter(|a| {
         a.version == 2
             && a.cases.iter().enumerate().all(|(index, case)| {
@@ -307,6 +298,7 @@ pub(super) async fn find(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn sentences_pauses_speakers_and_case_order() {

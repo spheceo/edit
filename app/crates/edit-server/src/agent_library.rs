@@ -18,6 +18,7 @@
 //! lessons and add-ons read for a turn are held in skills.rs.
 
 use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use crate::keyed_locks::KeyedLocks;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -348,18 +349,9 @@ pub async fn put_files(
 
 type SaveGate = tokio::sync::Mutex<()>;
 pub(crate) fn save_gate(home: &Path, key: &str) -> Arc<SaveGate> {
-    use std::{
-        collections::HashMap,
-        sync::{LazyLock, Weak},
-    };
-    type Locks = HashMap<(std::path::PathBuf, String), Weak<SaveGate>>;
-    static SAVES: LazyLock<parking_lot::Mutex<Locks>> = LazyLock::new(Default::default);
-    let mut saves = SAVES.lock();
-    saves.retain(|_, lock| lock.strong_count() > 0);
-    let item = (home.to_owned(), key.to_owned());
-    let gate = saves.get(&item).and_then(Weak::upgrade).unwrap_or_default();
-    saves.insert(item, Arc::downgrade(&gate));
-    gate
+    static SAVES: std::sync::LazyLock<KeyedLocks<(std::path::PathBuf, String)>> =
+        std::sync::LazyLock::new(Default::default);
+    SAVES.get((home.to_owned(), key.to_owned()))
 }
 
 /// Saving a version: why, where from, and what it's of.

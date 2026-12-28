@@ -12,6 +12,7 @@
 //! The bodycams are split again after new voices (cameras.rs).
 
 use crate::fields::Fields as _;
+use crate::keyed_locks::KeyedLocks;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,7 +62,7 @@ impl Default for Timing {
 pub struct Voicing {
     health: Mutex<HashMap<String, (u64, bool)>>,
     timing: Mutex<Option<Timing>>,
-    flights: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    flights: KeyedLocks<String>,
     forced: Mutex<Option<bool>>,
 }
 
@@ -80,7 +81,7 @@ impl Voicing {
     }
 
     fn flight(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        Arc::clone(self.flights.lock().entry(key.to_owned()).or_default())
+        self.flights.get(key)
     }
 }
 

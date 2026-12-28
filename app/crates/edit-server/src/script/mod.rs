@@ -14,6 +14,7 @@
 //! - `write`, `update` and `assign_channel` save a body as the routes do (the lock checked, listeners told).
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use crate::keyed_locks::KeyedLocks;
 pub mod archive;
 pub mod asking;
 pub mod audit;
@@ -99,8 +100,8 @@ pub struct ScriptMode {
     pub footage: jobs::Jobs,
     /// How many jobs need a script's preview now (archive.rs `wait_back`).
     pub(crate) footage_wanted: Mutex<HashMap<String, usize>>,
-    saves: Mutex<HashMap<PathBuf, std::sync::Weak<SaveLock>>>,
-    exact: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    saves: KeyedLocks<PathBuf, SaveLock>,
+    exact: KeyedLocks<String>,
     pub imports: imports::Imports,
     pub reviews: reviews::Reviews,
     pub trello: trello::Trello,
@@ -123,8 +124,8 @@ impl ScriptMode {
             jobs: jobs::Jobs::default(),
             footage: jobs::Jobs::behind(),
             footage_wanted: Mutex::default(),
-            saves: Mutex::default(),
-            exact: Mutex::default(),
+            saves: Default::default(),
+            exact: Default::default(),
             imports: imports::Imports::default(),
             reviews: reviews::Reviews::default(),
             trello: trello::Trello::default(),
@@ -154,14 +155,7 @@ impl ScriptMode {
     // Serialize the revision check, read and write on this machine. The cloud
     // lock protects against other computers. An update calls write on this thread.
     pub(crate) fn save_lock(&self, dir: &Path) -> Arc<SaveLock> {
-        let mut locks = self.saves.lock();
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        let gate = locks
-            .get(dir)
-            .and_then(std::sync::Weak::upgrade)
-            .unwrap_or_default();
-        locks.insert(dir.to_owned(), Arc::downgrade(&gate));
-        gate
+        self.saves.get(dir)
     }
 
     /// Saves a script's body: refused while another computer holds its lock; every listener told.

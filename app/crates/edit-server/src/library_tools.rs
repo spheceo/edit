@@ -18,6 +18,7 @@
 //! keeps one, another lane's (script, ideas, thumbnails) as that lane's own agent does (lanes.rs).
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use crate::keyed_locks::KeyedLocks;
 use crate::tool_work as blocking;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -849,12 +850,7 @@ pub async fn ensure_in_project(
             already: true,
         });
     }
-    let held = {
-        let key = format!("{project}:{}", meta.sha256);
-        let mut bringing = BRINGING.lock();
-        Arc::clone(bringing.entry(key).or_default())
-    };
-    let _one_at_a_time = held.lock().await;
+    let _one_at_a_time = BRINGING.lock(format!("{project}:{}", meta.sha256)).await;
     let again = project_of(app, project)?;
     if let Some(media) = media_with(app, &again, &meta.sha256).await {
         note_in_project(app, project, &media, &meta);
@@ -909,9 +905,8 @@ pub async fn ensure_in_project(
 }
 
 /// Imports under way, by project and content hash: two agents asking together add the sound once.
-static BRINGING: std::sync::LazyLock<
-    parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-> = std::sync::LazyLock::new(Default::default);
+static BRINGING: std::sync::LazyLock<KeyedLocks<String>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Brings every intro sound required by `text` into the project; the lines read_skill adds.
 pub async fn ensure_required(

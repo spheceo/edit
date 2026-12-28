@@ -11,9 +11,10 @@
 //! Subtitles spell a name that was heard one letter off as the case does (`spelled_as_the_case`).
 
 use crate::fields::Fields as _;
+use crate::keyed_locks::KeyedLocks;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use edit_core::{Project, ScriptBlock};
@@ -144,10 +145,8 @@ pub async fn case_names(app: &App, project: &Project) -> Vec<String> {
     .await
 }
 
-type Listing = Arc<tokio::sync::Mutex<()>>;
 /// Lists being asked for now, by their file: a second asker waits for the first's answer.
-static ASKING: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Listing>>> =
-    LazyLock::new(Default::default);
+static ASKING: LazyLock<KeyedLocks<PathBuf>> = LazyLock::new(Default::default);
 /// Questions that failed, by hash, and when: not asked again for `AGAIN_AFTER`, so each file heard never waits on one.
 static FAILED: LazyLock<parking_lot::Mutex<HashMap<String, Instant>>> =
     LazyLock::new(Default::default);
@@ -177,8 +176,7 @@ pub async fn names_for(
     if let Some(names) = listed() {
         return names;
     }
-    let lock = Arc::clone(ASKING.lock().entry(path.to_owned()).or_default());
-    let _held = lock.lock().await;
+    let _held = ASKING.lock(path).await;
     if let Some(names) = listed() {
         return names;
     }

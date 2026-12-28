@@ -158,21 +158,9 @@ async fn chat_route(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply
     Ok(Json(agent::chat_json(&app, &key).await).into_response())
 }
 
-/// A send already being taken with this id lets go of it when done, whatever happened.
-struct Sending<'a> {
-    app: &'a App,
-    key: String,
-}
-
-impl Drop for Sending<'_> {
-    fn drop(&mut self) {
-        self.app.agent.drop_send_id(&self.key);
-    }
-}
-
 crate::re!(SEND_ID, r"^[\w-]{1,100}$");
 
-async fn send(Target(app, id): Target, request: Request) -> Reply {
+async fn send(Target(app, id): Target, request: Request) -> ApiResult<Json<Value>> {
     let here = sent_here(&request);
     let body = Body::read(request).await?;
     let text = body.required_string("text")?;
@@ -190,50 +178,49 @@ async fn send(Target(app, id): Target, request: Request) -> Reply {
     if let Some(refused) = agent::check_turn(&app, model.as_deref(), effort.as_deref(), &id).await {
         return Err(bad(refused));
     }
-    let given = Given {
-        said,
-        attachments,
-        effort,
-        model,
-        playhead,
-        here,
-    };
-    let Some(send_id) = send_id else {
-        return take_message(&app, &id, given, None)
-            .await
-            .map(|taken| Json(taken).into_response());
-    };
-    if !SEND_ID
-        .as_ref()
-        .is_some_and(|pattern| pattern.is_match(&send_id))
-    {
-        return Err(bad(
-            "send_id is up to 100 letters, digits, dashes and underscores",
-        ));
-    }
-    let key = format!("{id}\n{send_id}");
-    // The same message already on its way (its first answer lost): wait for it to be in the chat, then answer as it.
-    let mut waited = 0;
-    while !app.agent.take_send_id(&key) {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        waited += 1;
-        if waited > 1200 {
-            return Err(failed("that message is still being taken; try again"));
+    let _sending = if let Some(token) = send_id.as_deref() {
+        if !SEND_ID
+            .as_ref()
+            .is_some_and(|pattern| pattern.is_match(token))
+        {
+            return Err(bad(
+                "send_id is up to 100 letters, digits, dashes and underscores",
+            ));
         }
-    }
-    let _sending = Sending {
-        app: &app,
-        key: key.clone(),
-    };
-    if app.store.get(&id).is_some() {
-        agent::ensure_loaded(&app, &id).await;
-        if let Some(before) = app.agent.sent_before(&id, &send_id) {
-            return Ok(Json(taken_json(before)).into_response());
-        }
-    }
-    take_message(&app, &id, given, Some(send_id))
+        // Concurrent retries wait for the first answer or the one-minute deadline.
+        // Cancellation of either future drops its place in line.
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            app.agent.sending_ids.lock((id.clone(), token.to_owned())),
+        )
         .await
-        .map(|taken| Json(taken).into_response())
+        .map_err(|_| failed("that message is still being taken; try again"))?;
+        if app.store.get(&id).is_some() {
+            agent::ensure_loaded(&app, &id).await;
+            if let Some(before) = app.agent.sent_before(&id, token) {
+                return Ok(Json(taken_json(before)));
+            }
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    let attached = chat::read_attached(attachments.as_deref()).map_err(bad)?;
+    may_write(&app, &id).await?;
+    let item = chat::Queued {
+        model,
+        effort,
+        send_id,
+        playhead: playhead
+            .and_then(|frame| frame.trim().parse::<f64>().ok())
+            .filter(|frame| frame.is_finite()),
+        attachments: (!attached.is_empty()).then_some(attached),
+        ..chat::Queued::new(said)
+    };
+    let queued = agent::message(&app, &id, item, here)
+        .await
+        .map_err(failed)?;
+    Ok(Json(taken_json(queued.map(|item| json!(item)))))
 }
 
 /// Whether a request was made on this computer, by Edit's own page or command: not one the tunnel let in (a person
@@ -262,51 +249,11 @@ fn sent_here(request: &Request) -> bool {
             })
 }
 
-struct Given {
-    said: String,
-    attachments: Option<String>,
-    effort: Option<String>,
-    model: Option<String>,
-    playhead: Option<String>,
-    here: bool,
-}
-
 fn taken_json(queued: Option<Value>) -> Value {
     match queued {
         Some(queued) => json!({ "ok": true, "queued": queued }),
         None => json!({ "ok": true }),
     }
-}
-
-/// The person's message taken into the chat: sent now, or (a turn running) queued.
-async fn take_message(
-    app: &Arc<App>,
-    id: &str,
-    given: Given,
-    send_id: Option<String>,
-) -> ApiResult<Value> {
-    // Files attached to it, already in the project: a JSON list, as the fields here are strings.
-    let attached = chat::read_attached(given.attachments.as_deref()).map_err(bad)?;
-    may_write(app, id).await?;
-    // Sent from the editor: where its playhead is, read to the agent with the message.
-    let playhead = given
-        .playhead
-        .and_then(|frame| frame.trim().parse::<f64>().ok())
-        .filter(|frame| frame.is_finite());
-    let item = chat::Queued {
-        model: given.model,
-        effort: given.effort,
-        playhead,
-        send_id,
-        attachments: (!attached.is_empty()).then_some(attached),
-        ..chat::Queued::new(given.said)
-    };
-    let queued = agent::message(app, id, item, given.here)
-        .await
-        .map_err(failed)?;
-    Ok(taken_json(queued.map(|queued| {
-        serde_json::to_value(queued).unwrap_or(Value::Null)
-    })))
 }
 
 /// A picture in Edit's chat: kept by content, so it never changes; one shown on another computer comes from the

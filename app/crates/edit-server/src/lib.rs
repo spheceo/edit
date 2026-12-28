@@ -97,6 +97,7 @@ pub mod in_language;
 pub mod jobs;
 pub mod kanban;
 pub mod keychain;
+mod keyed_locks;
 pub mod kinds;
 pub mod lanes;
 pub mod languages;

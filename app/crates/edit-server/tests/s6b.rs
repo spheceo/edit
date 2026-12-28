@@ -653,9 +653,15 @@ async fn a_message_sent_while_a_turn_runs_is_queued_once_then_sent() {
     live.until_chat(&id, "the turn to run", running).await;
 
     let body = json!({ "text": "second", "send_id": "page-1", "playhead": "42.5" });
-    let queued = live
-        .post(&format!("/api/projects/{id}/agent"), body.clone())
-        .await;
+    let route = format!("/api/projects/{id}/agent");
+    let (queued, concurrent) = tokio::join!(
+        live.post(&route, body.clone()),
+        live.post(&route, body.clone())
+    );
+    assert_eq!(
+        queued, concurrent,
+        "overlapping retries must name the same queue item"
+    );
     assert_eq!(queued["ok"], true);
     assert_eq!(queued["queued"]["text"], "second");
     assert_eq!(queued["queued"]["playhead"], 42.5);

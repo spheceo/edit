@@ -7,6 +7,7 @@
 //! Managed yt-dlp updates verify the release checksum (youtube_auth.rs).
 
 use crate::fields::Fields as _;
+use crate::keyed_locks::KeyedLocks;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -71,7 +72,7 @@ pub const PROXY_TRIES: usize = 3;
 /// One writer per destination, even when two imports ask for the same file.
 #[derive(Default)]
 pub(crate) struct Downloads {
-    writing: Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    writing: KeyedLocks<PathBuf>,
     waiting: Mutex<std::collections::HashMap<u64, u64>>,
     next: std::sync::atomic::AtomicU64,
 }
@@ -86,14 +87,7 @@ impl Drop for Waiting<'_> {
 
 impl Downloads {
     pub(crate) fn gate(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let mut writing = self.writing.lock();
-        writing.retain(|_, gate| gate.strong_count() > 0);
-        if let Some(gate) = writing.get(path).and_then(std::sync::Weak::upgrade) {
-            return gate;
-        }
-        let gate = Arc::new(tokio::sync::Mutex::new(()));
-        writing.insert(path.to_owned(), Arc::downgrade(&gate));
-        gate
+        self.writing.get(path)
     }
 
     pub(crate) fn park(&self, until: u64) -> Waiting<'_> {

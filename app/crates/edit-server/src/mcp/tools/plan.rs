@@ -23,10 +23,11 @@
 //! fading in and out, typing sounds exactly as long as their lines type.
 
 use crate::fields::{Fields as _, ObjectField as _};
+use crate::keyed_locks::KeyedLocks;
 #[path = "looks.rs"]
 mod looks;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use edit_core::{Clip, ClipContent, Keyframe, Project, SoundChannel, TrackKind};
 use parking_lot::Mutex;
@@ -76,8 +77,7 @@ const SAID: usize = 12;
 static REFUSED: LazyLock<Mutex<HashMap<String, Vec<Value>>>> = LazyLock::new(Mutex::default);
 
 /// One plan of an edit at a time: the next waits until it's saved or refused.
-static PLANNING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Mutex::default);
+static PLANNING: LazyLock<KeyedLocks<String>> = LazyLock::new(Default::default);
 
 /// Keeps `operations` as the refused plan of `key`.
 pub fn keep(key: &str, operations: Vec<Value>) {
@@ -1034,8 +1034,7 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
     let key = Section::key(&call.project, section);
     let mut landed = false;
     let answer = {
-        let turn = Arc::clone(PLANNING.lock().entry(call.project.clone()).or_default());
-        let _turn = turn.lock().await;
+        let _turn = PLANNING.lock(&call.project).await;
         apply(&call, operations.clone(), section, &mut landed).await
     };
     let mut kept = REFUSED.lock();

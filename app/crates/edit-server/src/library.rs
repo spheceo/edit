@@ -12,6 +12,7 @@
 
 use crate::fields::Fields as _;
 pub use crate::http::uri::query_value as encode;
+use crate::keyed_locks::KeyedLocks;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,7 +91,7 @@ pub struct Library {
     listing: Mutex<Option<(Instant, Arc<Listing>)>>,
     refreshing: AtomicBool,
     /// One download per file at a time.
-    downloads: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    downloads: KeyedLocks<PathBuf>,
     /// Each downloaded sound's folder → its category, from the last listing read.
     folders: Mutex<HashMap<String, String>>,
 }
@@ -350,14 +351,7 @@ pub async fn file(app: &App, sound: &Sound) -> Result<PathBuf, String> {
         return Ok(path);
     }
     // One download per file at a time (two sounds in Drive can be the same file): a second ask waits, then finds it.
-    let lock = Arc::clone(
-        app.library
-            .downloads
-            .lock()
-            .entry(path.clone())
-            .or_default(),
-    );
-    let _held = lock.lock().await;
+    let _held = app.library.downloads.lock(&path).await;
     if crate::drives::present(&path)
         .await
         .map_err(|why| why.to_string())?

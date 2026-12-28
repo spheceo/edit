@@ -41,6 +41,7 @@
 //! partial caption outlines while inheriting the user's cleanup settings.
 
 use crate::fields::Fields as _;
+use crate::keyed_locks::KeyedLocks;
 pub(crate) mod prepare;
 mod reuse;
 mod room;
@@ -2891,7 +2892,7 @@ type Held = Vec<(String, Arc<AtomicBool>)>;
 #[derive(Default)]
 pub struct Cleans {
     // Foreground detection shares an in-flight scan of a queued edit.
-    scans: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
+    scans: KeyedLocks<PathBuf, Mutex<()>>,
     preparing: Mutex<HashSet<String>>,
     runs: Mutex<HashMap<String, Held>>,
     causes: Mutex<HashMap<String, String>>,
@@ -2909,15 +2910,7 @@ impl Drop for Turn<'_> {
 
 impl Cleans {
     fn scan(&self, key: PathBuf) -> Arc<Mutex<()>> {
-        let mut scans = self.scans.lock();
-        scans.retain(|_, scan| scan.strong_count() != 0);
-        let gate = scans.entry(key).or_default();
-        if let Some(pending) = gate.upgrade() {
-            return pending;
-        }
-        let pending = Arc::new(Mutex::new(()));
-        *gate = Arc::downgrade(&pending);
-        pending
+        self.scans.get(key)
     }
 
     fn register(&self, key: &str, run: &str, flag: &Arc<AtomicBool>) {

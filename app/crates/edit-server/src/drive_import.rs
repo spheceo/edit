@@ -12,13 +12,12 @@
 //! Dec 18. The port lost public Drive downloads when the signed-in API could not see a shared file.
 
 use crate::fields::Fields as _;
-use std::collections::HashMap;
+use crate::keyed_locks::KeyedLocks;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) mod ranged;
-use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -31,8 +30,7 @@ const API: &str = "https://www.googleapis.com/drive/v3";
 const DOWNLOAD_MOST: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Imports going now, by job key: the same link pasted again waits for the one going.
-static GOING: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    std::sync::LazyLock::new(Mutex::default);
+static GOING: std::sync::LazyLock<KeyedLocks<String>> = std::sync::LazyLock::new(Default::default);
 
 /// The folder id in a Drive folder link (`/drive/folders/ID`, `/drive/u/0/folders/ID`).
 pub fn folder_id(url: &str) -> Option<String> {
@@ -354,7 +352,7 @@ async fn case_folders_follow_shortcuts_without_listing_copies_or_cycles() {
     app.accounts.hold_token_for_tests("test-access");
     let route = Router::new().route(
         "/v1/google/www.googleapis.com/drive/v3/files",
-        get(|Query(params): Query<HashMap<String, String>>| async move {
+        get(|Query(params): Query<std::collections::HashMap<String, String>>| async move {
             let query = &params["q"];
             let page = if query.starts_with("'root'") {
                 json!({"files": [
@@ -400,7 +398,7 @@ async fn a_cases_photos_never_make_it_too_big() {
     app.accounts.hold_token_for_tests("test-access");
     let route = Router::new().route(
         "/v1/google/www.googleapis.com/drive/v3/files",
-        get(|Query(params): Query<HashMap<String, String>>| async move {
+        get(|Query(params): Query<std::collections::HashMap<String, String>>| async move {
             let query = &params["q"];
             let mut files = Vec::new();
             if query.starts_with("'case'") {
@@ -574,7 +572,7 @@ async fn public_drive_uses_confirmation_for_name_and_download() {
     let route = Router::new()
         .route("/v1/google/www.googleapis.com/drive/v3/files/shared", get(|| async { StatusCode::NOT_FOUND }))
         .route("/drive.usercontent.google.com/download", get(
-            |Query(query): Query<HashMap<String, String>>, headers: HeaderMap| async move {
+            |Query(query): Query<std::collections::HashMap<String, String>>, headers: HeaderMap| async move {
                 assert!(!headers.contains_key(header::AUTHORIZATION));
                 if !query.contains_key("uuid") {
                     return ([(header::CONTENT_TYPE, "text/html")], r#"<form id="download-form" action="https://drive.usercontent.google.com/download"><input type="hidden" name="uuid" value="a&amp;b"></form>"#).into_response();
@@ -682,20 +680,9 @@ pub(crate) async fn download(
     let dest = dir.join(safe(name));
     // A script and a cloud refetch can need the very same recording. Don't
     // open competing writers, including when the first caller is cancelled.
-    static WRITERS: std::sync::LazyLock<
-        Mutex<HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>>,
-    > = std::sync::LazyLock::new(Mutex::default);
-    let lock = {
-        let mut writers = WRITERS.lock();
-        writers.retain(|_, w| w.strong_count() != 0);
-        let lock = writers
-            .get(&dest)
-            .and_then(std::sync::Weak::upgrade)
-            .unwrap_or_default();
-        writers.insert(dest.clone(), Arc::downgrade(&lock));
-        lock
-    };
-    let _writer = lock.lock().await;
+    static WRITERS: std::sync::LazyLock<KeyedLocks<PathBuf>> =
+        std::sync::LazyLock::new(Default::default);
+    let _writer = WRITERS.lock(&dest).await;
     if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
         return Err("stopped".into());
     }
@@ -740,17 +727,14 @@ pub async fn import(
     origin: &str,
 ) -> Result<Imported, String> {
     let key = import_key(id, url);
-    let lock = Arc::clone(GOING.lock().entry(key.clone()).or_default());
-    let _held = lock.lock().await;
+    let _held = GOING.lock(&key).await;
     let mut args = Map::new();
     args.insert("url".to_owned(), json!(url));
     args.insert("place".to_owned(), json!(place));
     args.insert("origin".to_owned(), json!(origin));
     app.jobs
         .begin("footage", id, args, &part(url), Some("downloading"));
-    let done = run(app, &key, id, url, place, origin, false).await;
-    GOING.lock().remove(&key);
-    done
+    run(app, &key, id, url, place, origin, false).await
 }
 
 async fn run(

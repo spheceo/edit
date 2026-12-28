@@ -2,6 +2,7 @@
 //! whole source frames. Audio can outlast the picture in the last cell.
 //! Keep a video-only copy that covers every requested frame and advertise
 //! only the time it covers. Never run a project-supplied URL as an input.
+use crate::keyed_locks::KeyedLocks;
 use crate::{cloud_media, file_pins, process::Group, App};
 use edit_core::{ClipContent, MediaKind, Project};
 use edit_engine::{
@@ -15,7 +16,7 @@ use std::{
     process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, LazyLock, Weak,
+        Arc, LazyLock,
     },
     time::{Duration, Instant},
 };
@@ -288,12 +289,8 @@ pub(super) fn run(
 }
 
 pub(super) fn gate(path: &Path) -> Arc<Mutex<()>> {
-    static CUTS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = LazyLock::new(Mutex::default);
-    let mut cuts = CUTS.lock();
-    cuts.retain(|_, gate| gate.strong_count() > 0);
-    let gate = cuts.get(path).and_then(Weak::upgrade).unwrap_or_default();
-    cuts.insert(path.to_owned(), Arc::downgrade(&gate));
-    gate
+    static CUTS: LazyLock<KeyedLocks<PathBuf, Mutex<()>>> = LazyLock::new(Default::default);
+    CUTS.get(path)
 }
 fn ensure(cell: &Cell, stop: &AtomicBool) -> Option<()> {
     let object = excerpts::object_of(Path::new(&cell.url))?;

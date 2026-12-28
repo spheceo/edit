@@ -3,6 +3,7 @@
 //! wins, including changes made while a version was being downloaded.
 
 use super::{Code, Frame};
+use crate::keyed_locks::KeyedLocks;
 use crate::{
     agent_library::{self as library, Version},
     App,
@@ -12,7 +13,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, SemaphorePermit};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// The fonts an edit held here had when they were last synchronized, and which handoff that was in: nobody else adds
 /// one until the next.
@@ -20,8 +21,8 @@ type Fonts = (u64, Vec<String>);
 
 #[derive(Default)]
 pub(super) struct Versions {
-    projects: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    publishing: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    projects: KeyedLocks<String>,
+    publishing: KeyedLocks<String>,
     checked: Mutex<HashMap<String, Instant>>,
     fonts: Mutex<HashMap<String, (Instant, Option<Fonts>)>>,
     alike: Mutex<HashMap<String, String>>,
@@ -307,13 +308,7 @@ pub(crate) async fn bring(app: &Arc<App>, project: &str) {
         return;
     }
     let state = &app.effects.versions;
-    let gate = state
-        .projects
-        .lock()
-        .entry(project.to_owned())
-        .or_default()
-        .clone();
-    let _guard = gate.lock().await;
+    let _guard = state.projects.lock(project).await;
     let _turn = state
         .slots
         .take(|| {
@@ -371,14 +366,7 @@ pub(super) fn keep(app: &Arc<App>, project: &str, name: &str, key: &str, reason:
         return;
     };
     let item = library::effect_key(project, name);
-    let gate = app
-        .effects
-        .versions
-        .publishing
-        .lock()
-        .entry(item.clone())
-        .or_default()
-        .clone();
+    let gate = app.effects.versions.publishing.get(&item);
     let (app, project, name, key) = (
         app.clone(),
         project.to_owned(),

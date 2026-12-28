@@ -13,6 +13,7 @@
 mod first;
 mod kept;
 
+use crate::keyed_locks::KeyedLocks;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -39,7 +40,7 @@ pub struct Hearing {
     /// How often a tool waiting for a file's words looks again (tests make it short).
     poll: Mutex<Option<Duration>>,
     waits: Mutex<HashMap<String, tokio::task::AbortHandle>>,
-    refining: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    refining: KeyedLocks<String>,
 }
 
 impl Hearing {
@@ -473,14 +474,7 @@ pub async fn refine(
     keyterms: &[String],
     again: bool,
 ) -> Result<bool, String> {
-    let lock = Arc::clone(
-        app.hearing
-            .refining
-            .lock()
-            .entry(source.to_owned())
-            .or_default(),
-    );
-    let _held = lock.lock().await;
+    let _held = app.hearing.refining.lock(source).await;
     let target = app.media.paths(source).transcript;
     let Some(transcript) = Transcript::read(&target) else {
         return Ok(false);

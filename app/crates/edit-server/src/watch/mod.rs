@@ -18,6 +18,7 @@
 
 use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::Reply;
+use crate::keyed_locks::KeyedLocks;
 pub mod bridges;
 pub mod cast;
 
@@ -32,7 +33,6 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::Router;
 use edit_core::{Clip, ClipContent, Project, Segment, SegmentKind};
-use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -1384,16 +1384,14 @@ fn footage_of(project: &Project, clip: &Clip) -> Option<String> {
 }
 
 /// One watch of a project at a time.
-static WATCHING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Mutex::default);
+static WATCHING: LazyLock<KeyedLocks<String>> = LazyLock::new(Default::default);
 
 /// A dropped watch future releases the lock, even if its map entry
 /// remains. Check the lock itself before asking a caller to wait.
 pub(crate) fn watching(app: &App, project: &str) -> bool {
     let key = format!("{}\u{0}{project}", app.store.home().display());
     WATCHING
-        .lock()
-        .get(&key)
+        .current(&key)
         .is_some_and(|lock| lock.try_lock().is_err())
 }
 
@@ -1425,8 +1423,7 @@ pub async fn watch_footage(
     options: Options,
 ) -> Result<Value, String> {
     let key = format!("{}\u{0}{project}", app.store.home().display());
-    let lock = Arc::clone(WATCHING.lock().entry(key.clone()).or_default());
-    let held = lock.lock().await;
+    let _held = WATCHING.lock(key).await;
     // The job belongs to the active watcher, never to a queued request.
     // Cancellation drops the guard and removes the persisted row too.
     struct Background<'a>(&'a App, String);
@@ -1435,20 +1432,10 @@ pub async fn watch_footage(
             self.0.jobs.end(&self.1);
         }
     }
-    let job = options
+    let _job = options
         .background
         .then(|| Background(app, app.jobs.begin("watch", project, Map::new(), "", None)));
-    let out = diag_timed(watch_now(app, project, options)).await;
-    drop(job);
-    drop(held);
-    let mut watching = WATCHING.lock();
-    if watching
-        .get(&key)
-        .is_some_and(|kept| Arc::strong_count(kept) <= 2)
-    {
-        watching.remove(&key);
-    }
-    out
+    diag_timed(watch_now(app, project, options)).await
 }
 
 async fn diag_timed<T>(work: impl std::future::Future<Output = T>) -> T {

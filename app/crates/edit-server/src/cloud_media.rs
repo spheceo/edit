@@ -34,6 +34,7 @@
 //! the project has accepted its new footage.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use crate::keyed_locks::KeyedLocks;
 pub(crate) mod drive_copy;
 pub(crate) mod local_first;
 mod masters;
@@ -143,8 +144,8 @@ pub struct CloudMedia {
     backfill_slot: tokio::sync::Mutex<()>,
     recover: recover::Recovery,
     analysis_checked: Mutex<HashMap<String, u64>>,
-    fetching: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
-    ensuring: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    fetching: KeyedLocks<PathBuf>,
+    ensuring: KeyedLocks<String>,
     signed: Mutex<HashMap<String, (String, u64)>>,
     readers: Mutex<HashMap<String, Reader>>,
     read_indexes: Mutex<VecDeque<(String, u64, Arc<crate::mp4_index::Mp4Index>)>>,
@@ -198,8 +199,8 @@ impl CloudMedia {
             backfill_slot: tokio::sync::Mutex::new(()),
             recover: recover::Recovery::default(),
             analysis_checked: Mutex::default(),
-            fetching: Mutex::default(),
-            ensuring: Mutex::default(),
+            fetching: Default::default(),
+            ensuring: Default::default(),
             signed: Mutex::default(),
             readers: Mutex::default(),
             read_indexes: Default::default(),
@@ -792,30 +793,7 @@ pub(crate) async fn fetch_once<T>(
     local: &Path,
     fetch: impl std::future::Future<Output = T>,
 ) -> T {
-    // Stop can drop either the waiter or the writer at an await point.
-    struct Fetch<'a> {
-        cloud: &'a CloudMedia,
-        local: &'a Path,
-        gate: Arc<tokio::sync::Mutex<()>>,
-    }
-    impl Drop for Fetch<'_> {
-        fn drop(&mut self) {
-            let mut fetching = self.cloud.fetching.lock();
-            if Arc::strong_count(&self.gate) == 2 {
-                fetching.remove(self.local);
-            }
-        }
-    }
-    let cloud = state(app);
-    let gate = Arc::clone(
-        cloud
-            .fetching
-            .lock()
-            .entry(local.to_path_buf())
-            .or_default(),
-    );
-    let pending = Fetch { cloud, local, gate };
-    let _held = pending.gate.lock().await;
+    let _held = state(app).fetching.lock(local).await;
     fetch.await
 }
 
@@ -2963,7 +2941,7 @@ fn stranded_line(names: &[&str]) -> Option<String> {
 /// Makes cloud project `id` playable here (one at a time a project): each medium pointed at its proxy's stream,
 /// pictures fetched, the shared analysis fetched, and what only another machine has said on the project's status.
 pub async fn ensure_local(app: &Arc<App>, id: &str) -> Result<(), String> {
-    let gate = Arc::clone(state(app).ensuring.lock().entry(id.to_owned()).or_default());
+    let gate = state(app).ensuring.get(id);
     let _held = gate.lock().await;
     let fetched = prepare_playback(app, id).await.err();
     fetch_analysis(app, id).await;

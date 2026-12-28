@@ -48,6 +48,7 @@
 //! `posts/<hash>/`), so a file already here is used as it is and a Drive download carries on from what it kept.
 
 use crate::fields::Fields as _;
+use crate::keyed_locks::KeyedLocks;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,8 +87,7 @@ pub(crate) const LENGTH_SHARE: f64 = 0.005;
 const SHAPE_SHARE: f64 = 0.02;
 
 /// Fetches under way, by cloud source: one at a time a source.
-static GOING: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    std::sync::LazyLock::new(Mutex::default);
+static GOING: std::sync::LazyLock<KeyedLocks<String>> = std::sync::LazyLock::new(Default::default);
 
 /// Fetches back people cancelled, by Edit's home: each job's key and when.
 static STOPPED: std::sync::LazyLock<Mutex<HashMap<PathBuf, HashMap<String, u64>>>> =
@@ -434,17 +434,8 @@ pub async fn bring(
 
 /// `work` for `source`, once every other for it here has ended.
 async fn one_at_a_time<T>(source: &str, work: impl std::future::Future<Output = T>) -> T {
-    let gate = Arc::clone(GOING.lock().entry(source.to_owned()).or_default());
-    let result = {
-        let _held = gate.lock().await;
-        work.await
-    };
-    let mut going = GOING.lock();
-    // Held only by the table and this one: nobody else waits on it (each takes its clone under the table's lock).
-    if Arc::strong_count(&gate) == 2 {
-        going.remove(source);
-    }
-    result
+    let _held = GOING.lock(source).await;
+    work.await
 }
 
 async fn bring_now(
@@ -1336,7 +1327,7 @@ mod tests {
             task.await.unwrap();
         }
         assert_eq!(most.load(Ordering::SeqCst), 1);
-        assert!(!GOING.lock().contains_key("sha256:once"));
+        assert!(GOING.current(&"sha256:once".to_owned()).is_none());
     }
 
     fn media(value: serde_json::Value) -> Media {

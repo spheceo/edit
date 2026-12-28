@@ -15,8 +15,8 @@
 //! The exact drawing block is recognized so other Canvas2D shadows keep their old rendering path.
 
 use crate::fields::Fields as _;
+use crate::keyed_locks::KeyedLocks;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -118,8 +118,7 @@ fn answer(status: StatusCode, body: Value) -> Response {
 }
 
 /// Cesium's files being fetched now, so two pages asking at once fetch each once.
-static FETCHING: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Default::default);
+static FETCHING: LazyLock<KeyedLocks<PathBuf>> = LazyLock::new(Default::default);
 
 /// One of Cesium's build files on disk, fetched from jsDelivr the first time.
 async fn cesium_file(cache: &Path, path: &str) -> Result<Option<PathBuf>, String> {
@@ -134,8 +133,7 @@ async fn cesium_file(cache: &Path, path: &str) -> Result<Option<PathBuf>, String
     if local.exists() {
         return Ok(Some(local));
     }
-    let gate = Arc::clone(FETCHING.lock().entry(local.clone()).or_default());
-    let _held = gate.lock().await;
+    let _held = FETCHING.lock(&local).await;
     if !local.exists() {
         let fetched = async {
             let got = reqwest::Client::new()
@@ -165,7 +163,6 @@ async fn cesium_file(cache: &Path, path: &str) -> Result<Option<PathBuf>, String
             .map_err(|error| error.to_string())
         }
         .await;
-        FETCHING.lock().remove(&local);
         fetched?;
     }
     Ok(local.exists().then_some(local))

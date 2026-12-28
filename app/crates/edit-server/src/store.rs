@@ -24,6 +24,7 @@
 //! write files.
 
 use crate::fields::Fields as _;
+use crate::keyed_locks::KeyedLocks;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -168,7 +169,7 @@ pub struct Store {
     home: PathBuf,
     projects: Mutex<HashMap<String, Live>>,
     /// Each project's write lock (held from the revision read to the swap).
-    writing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    writing: KeyedLocks<String, Mutex<()>>,
     summaries: Mutex<HashMap<String, Cached>>,
     /// Held while files are read for their summaries, so whoever asks meanwhile gets the same reading; whether the
     /// last run's were looked at.
@@ -211,7 +212,7 @@ impl Store {
             changes: Changes::new(&home),
             home,
             projects: Mutex::new(HashMap::new()),
-            writing: Mutex::new(HashMap::new()),
+            writing: Default::default(),
             summaries: Mutex::new(HashMap::new()),
             reading: Mutex::new(false),
             active: Mutex::new(None),
@@ -283,12 +284,7 @@ impl Store {
     }
 
     fn lock_for(&self, id: &str) -> Arc<Mutex<()>> {
-        Arc::clone(
-            self.writing
-                .lock()
-                .entry(id.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        self.writing.get(id)
     }
 
     /// The project if it's loaded already (never reads a file).

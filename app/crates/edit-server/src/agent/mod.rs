@@ -23,6 +23,7 @@
 //! Review fixes and their automatic follow-ups use tighter tool, call and spending limits (review_guard).
 
 use crate::fields::Fields as _;
+use crate::keyed_locks::KeyedLocks;
 pub mod chat;
 pub mod context;
 pub mod disk;
@@ -320,8 +321,6 @@ struct State {
     /// Why each waiting first message was last held ("" when it wasn't).
     first_held: HashMap<String, String>,
     first_sending: bool,
-    /// The send ids being taken now, by chat (media_tools.ts `sending`).
-    sending_ids: HashSet<String>,
 }
 
 /// The agents of a home (App's `agent`).
@@ -330,7 +329,8 @@ pub struct Agents {
     home: PathBuf,
     dir: PathBuf,
     state: Mutex<State>,
-    sending: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    sending: KeyedLocks<String>,
+    pub(crate) sending_ids: KeyedLocks<(String, String)>,
     timing: RwLock<Timing>,
     claude: crate::provider_process::Binary,
     opencode: crate::provider_process::Binary,
@@ -412,7 +412,8 @@ impl Agents {
             dir,
             state: Mutex::new(state),
             checks: Default::default(),
-            sending: Mutex::default(),
+            sending: Default::default(),
+            sending_ids: Default::default(),
             timing: RwLock::new(Timing::default()),
             claude: Default::default(),
             opencode: Default::default(),
@@ -1604,16 +1605,6 @@ fn emit_queue(app: &App, key: &str) {
     );
 }
 
-fn chat_lock(app: &App, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    Arc::clone(
-        app.agent
-            .sending
-            .lock()
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-    )
-}
-
 /// Sends a turn (agent.ts `sendTurn`): queued while one runs, else started and followed in the background.
 pub(crate) async fn send_turn(
     app: &Arc<App>,
@@ -1628,7 +1619,7 @@ pub(crate) async fn send_turn(
         return Ok(queued);
     }
     // A very short turn can end before its start is handled: one start of a chat at a time.
-    let guard = chat_lock(app, key).lock_owned().await;
+    let guard = app.agent.sending.lock(key).await;
     let current = {
         let mut state = app.agent.state.lock();
         let next = state.next_generation;
@@ -3692,15 +3683,6 @@ impl Agents {
 
     fn slots_taken(&self) -> Vec<String> {
         self.state.lock().slots.values().cloned().collect()
-    }
-
-    /// Notes a send id as being taken now; false when one is already.
-    pub fn take_send_id(&self, key: &str) -> bool {
-        self.state.lock().sending_ids.insert(key.to_owned())
-    }
-
-    pub fn drop_send_id(&self, key: &str) {
-        self.state.lock().sending_ids.remove(key);
     }
 
     /// The answer for a message already in chat `key` by its send id: `Some(queued or null)`, `None` when not there.

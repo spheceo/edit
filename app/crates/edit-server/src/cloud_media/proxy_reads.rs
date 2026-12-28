@@ -2,6 +2,7 @@
 //! A repaired proxy can have different bytes. Its R2 ETag selects the block cache generation.
 
 use super::*;
+use crate::keyed_locks::KeyedLocks;
 
 const PROXY_CHECK_AGAIN: Duration = Duration::from_secs(10 * 60);
 const REPAIR_AGAIN: Duration = Duration::from_secs(60 * 60);
@@ -11,7 +12,7 @@ type Checked = (std::time::Instant, Option<String>);
 #[derive(Default)]
 pub(super) struct Proxies {
     checked: Mutex<HashMap<String, Checked>>,
-    checking: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    checking: KeyedLocks<String>,
     repairs: Mutex<HashMap<String, (std::time::Instant, bool)>>,
     slot: tokio::sync::Mutex<()>,
 }
@@ -67,19 +68,7 @@ pub(super) async fn generation(app: &Arc<App>, key: &str) -> Result<Option<Strin
     if let Some(checked) = kept(app, key) {
         return Ok(checked);
     }
-    let gate = {
-        let mut checking = state(app).proxies.checking.lock();
-        checking.retain(|_, gate| gate.strong_count() > 0);
-        checking
-            .get(key)
-            .and_then(std::sync::Weak::upgrade)
-            .unwrap_or_else(|| {
-                let gate = Arc::new(tokio::sync::Mutex::new(()));
-                checking.insert(key.to_owned(), Arc::downgrade(&gate));
-                gate
-            })
-    };
-    let _held = gate.lock().await;
+    let _held = state(app).proxies.checking.lock(key).await;
     if let Some(checked) = kept(app, key) {
         return Ok(checked);
     }

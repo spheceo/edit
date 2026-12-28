@@ -10,6 +10,7 @@
 //! crossfade each seam had before a brought-back piece set its own.
 
 use crate::fields::Fields as _;
+use crate::keyed_locks::KeyedLocks;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -617,8 +618,7 @@ async fn send_piece(
 }
 
 /// One removal per source at a time, whoever asks: they share its pieces and its folder.
-static CLEANING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Mutex::default);
+static CLEANING: LazyLock<KeyedLocks<String>> = LazyLock::new(Default::default);
 
 /// A stretch of a cleaned piece to lay in: `from`–`to` of the source, read from `at` seconds into the piece's file.
 #[derive(Clone, Debug, PartialEq)]
@@ -852,8 +852,7 @@ pub async fn remove_music(
                 .as_bytes(),
         ));
         let key = hashed.get(..24).unwrap_or(&hashed).to_owned();
-        let lock = Arc::clone(CLEANING.lock().entry(key.clone()).or_default());
-        let _held = lock.lock().await;
+        let _held = CLEANING.lock(&key).await;
         let (sent, changed) = clean_source(app, id, original_id, &key, first, last).await?;
         paid_seconds += sent;
         moved += changed;

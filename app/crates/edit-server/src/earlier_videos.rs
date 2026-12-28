@@ -12,6 +12,7 @@
 //! the language so an export or a share can't present the English fallback as a finished translation.
 
 use crate::fields::Fields as _;
+use crate::keyed_locks::KeyedLocks;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -522,9 +523,8 @@ async fn export(
 
 /// An earlier video's cleared footage brought back once, however many languages ask: a second waits for the first's.
 async fn brought_back(app: &Arc<App>, id: &str) -> Result<(), String> {
-    static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-        LazyLock::new(Mutex::default);
-    let turn = Arc::clone(TURNS.lock().entry(id.to_owned()).or_default());
+    static TURNS: LazyLock<KeyedLocks<String>> = LazyLock::new(Default::default);
+    let turn = TURNS.get(id);
     if let Ok(_mine) = turn.try_lock() {
         return crate::archive::bring_back(app, id, &Default::default()).await;
     }

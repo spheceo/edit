@@ -23,6 +23,7 @@
 
 use crate::fields::Fields as _;
 use crate::http::{Reply, Target};
+use crate::keyed_locks::KeyedLocks;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -173,8 +174,7 @@ fn narration(project: &Project) -> Vec<Line> {
 
 /// Translations under way (how many asked, by `<project> <language>`), one at a time each.
 static GOING: LazyLock<Mutex<BTreeMap<String, usize>>> = LazyLock::new(Mutex::default);
-static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Mutex::default);
+static TURNS: LazyLock<KeyedLocks<String>> = LazyLock::new(Default::default);
 /// Why a language last failed here, by `<project> <language>`; cleared when it's made again.
 static FAILURES: LazyLock<Mutex<BTreeMap<String, String>>> = LazyLock::new(Mutex::default);
 
@@ -246,7 +246,7 @@ pub(crate) async fn translate_until(
     cards: &mut CardTranslations,
 ) -> Result<Translated, String> {
     let key = format!("{id} {code}");
-    let turn = Arc::clone(TURNS.lock().entry(key.clone()).or_default());
+    let turn = TURNS.get(&key);
     *GOING.lock().entry(key.clone()).or_default() += 1;
     let going = Going(key.clone());
     FAILURES.lock().remove(&key);

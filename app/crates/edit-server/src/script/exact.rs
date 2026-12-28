@@ -647,16 +647,7 @@ pub(super) async fn refine_with(
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("Unknown script.")?;
-    let gate = {
-        let mut gates = app.script.exact.lock();
-        gates.retain(|_, gate| gate.strong_count() > 0);
-        let gate = gates
-            .get(id)
-            .and_then(std::sync::Weak::upgrade)
-            .unwrap_or_default();
-        gates.insert(id.to_owned(), std::sync::Arc::downgrade(&gate));
-        gate
-    };
+    let gate = app.script.exact.get(id);
     let _turn = match job {
         Some(job) => scripting::or_stopped(job, gate.lock()).await?,
         None => gate.lock().await,

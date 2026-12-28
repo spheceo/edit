@@ -826,6 +826,10 @@ fn start_work(app: Arc<App>, config: &Config) {
     clean::follow(&app);
     cloud_projects::start(&app);
     research_cloud::start(&app);
+    // Subscribe before a resumed script can finish.
+    if follows_real_work(std::env::var("EDIT_TRIALS").ok().as_deref()) {
+        bots::attach(&app);
+    }
     script::start(&app);
     script_auto_edit::start(&app);
     effect_cloud::start(&app);
@@ -842,9 +846,6 @@ fn start_work(app: Arc<App>, config: &Config) {
     // Slice 5b: the team's live feed, this computer's tunnel, the log and report kept in the cloud, and the
     // update-when-idle watch (each skips what a trial server or a test's home shouldn't do).
     team_feed::start(&app);
-    if follows_real_work(std::env::var("EDIT_TRIALS").ok().as_deref()) {
-        bots::attach(&app);
-    }
     // Lessons a restart left waiting in the teaching queue (teaching_queue.ts `start`).
     teaching::start_queue(&app);
     agent::attach(&app);

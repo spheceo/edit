@@ -571,6 +571,9 @@ fn completion(
         "build" => "First draft is ready",
         "revise" => "Revision is done",
         "link" => "The footage is in",
+        // A footage search or style reference can carry on into a full
+        // draft or revision without starting another job.
+        "hunt" | "style" => "Script work is done",
         "review" => "Review notes are fixed",
         "reuse" => "Reused cases are in",
         "find" => "Clips are found",
@@ -580,12 +583,17 @@ fn completion(
     let (heading, detail) = match outcome {
         Err(error) if error == STOPPED => return None,
         Err(error) => ("Claude stopped on the script", error.as_str()),
-        Ok((report, _)) if matches!(kind, "revise" | "link" | "review") => (done, report.as_str()),
+        Ok((report, _)) if matches!(kind, "revise" | "link" | "review" | "hunt" | "style") => {
+            (done, report.as_str())
+        }
         Ok(_) => (done, ""),
     };
-    let asks = matches!((outcome, kind), (Ok(_), "revise" | "link" | "review"))
-        .then(|| crate::window::notices::question(detail))
-        .flatten();
+    let asks = matches!(
+        (outcome, kind),
+        (Ok(_), "revise" | "link" | "review" | "hunt" | "style")
+    )
+    .then(|| crate::window::notices::question(detail))
+    .flatten();
     let heading = if asks.is_some() {
         "Claude has a question"
     } else {
@@ -624,6 +632,67 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_script_turn_reaches_the_bot_feed_without_a_window() {
+        use axum::{routing::post, Json, Router};
+        let home = tempfile::tempdir().unwrap();
+        let app = crate::App::open(&crate::Config::new(home.path())).unwrap();
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/v1/bots/events",
+            post(move |Json(event): Json<Value>| async move {
+                send.send(event).unwrap();
+                Json(json!({}))
+            }),
+        );
+        app.relay
+            .set_url(&format!("http://{}", socket.local_addr().unwrap()));
+        app.accounts.hold_token_for_tests("local");
+        app.relay.set_unchecked_wait(Duration::ZERO);
+        let relay = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        crate::bots::attach(&app);
+        let jobs = &app.script.jobs;
+        let _ = jobs.owner.set(Arc::downgrade(&app));
+        for (id, kind, result, what) in [
+            ("first-draft", "build", Ok("Done."), "finished"),
+            ("after-style", "style", Ok("Done."), "finished"),
+            ("after-search", "hunt", Ok("Done."), "finished"),
+            (
+                "question",
+                "hunt",
+                Ok("Which scene should I keep?"),
+                "needs_answer",
+            ),
+            ("failed", "style", Err("No recording."), "failed"),
+            ("revision", "revise", Ok("Done."), "finished"),
+        ] {
+            jobs.start(
+                home.path(),
+                id,
+                "Story",
+                Work {
+                    kind,
+                    what: kind.into(),
+                },
+                move |_| async move {
+                    result
+                        .map(|text| (text.to_owned(), 0.0))
+                        .map_err(str::to_owned)
+                },
+            )
+            .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(5), receive.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event["work"], format!("script:{id}"));
+            assert_eq!(event["what"], what);
+            assert!(event.text("id").starts_with(&format!("script:{id}:")));
+        }
+        relay.abort();
+    }
 
     #[tokio::test]
     async fn late_steer_only_stops_the_script_job_it_saw() {

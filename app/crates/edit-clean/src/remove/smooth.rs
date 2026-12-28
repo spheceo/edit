@@ -453,175 +453,111 @@ fn compute_crop_fill_temporal(
     let px1 = ((rx1 + pad_x + 1) & !1).min(fw & !1);
     let py1 = ((ry1 + pad_y + 1) & !1).min(fh & !1);
     let (pw, ph) = (px1 - px0, py1 - py0);
-    let plane = pw * ph;
+    // Expansion and feathering only need low frequencies. For large crops, work at
+    // half size until texture transfer. Even NV12 bounds align every 2×2 mask cell.
+    let half = pw >= 32 && ph >= 32;
+    let scale = if half { 2 } else { 1 };
+    let (w, h) = (pw / scale, ph / scale);
+    let expand = expand.div_ceil(scale);
+    let feather = feather.div_ceil(scale);
+    let border_blur = border_blur.div_ceil(scale);
 
-    // Place core_mask inside the padded crop.
-    let mut core = vec![false; plane];
-    let ox = rx0 - px0;
-    let oy = ry0 - py0;
-    for y in 0..rh {
-        let src = &core_mask[y * rw..(y + 1) * rw];
-        let dst = &mut core[(oy + y) * pw + ox..(oy + y) * pw + ox + rw];
-        dst.copy_from_slice(src);
+    let mut core = vec![false; w * h];
+    let ox = (rx0 - px0) / scale;
+    let oy = (ry0 - py0) / scale;
+    for (y, rows) in core_mask.chunks_exact(rw * scale).enumerate() {
+        let start = (oy + y) * w + ox;
+        let dst = &mut core[start..start + rw / scale];
+        if half {
+            for (x, cell) in dst.iter_mut().enumerate() {
+                let i = x * 2;
+                *cell = rows[i] || rows[i + 1] || rows[rw + i] || rows[rw + i + 1];
+            }
+        } else {
+            dst.copy_from_slice(rows);
+        }
     }
 
-    // The distance transform and low-frequency pull-push base fill carry zero high-frequency
-    // detail: running them at half resolution is 3–4× faster and visually identical (at 480p
-    // too: 6.3 → 2.2 ms for a subtitle band, Dec 3), while full-resolution vertical texture
-    // transfer (if enabled) still runs natively.
-    let half_res = pw >= 32 && ph >= 32;
-    let (inner, alpha, mut fill) = if half_res {
-        let (sw, sh) = (pw / 2, ph / 2);
-        let s_plane = sw * sh;
-        let mut s_core = vec![false; s_plane];
-        for sy in 0..sh {
-            let y0 = sy * 2;
-            let y1 = (y0 + 1).min(ph - 1);
-            for sx in 0..sw {
-                let x0 = sx * 2;
-                let x1 = (x0 + 1).min(pw - 1);
-                s_core[sy * sw + sx] = core[y0 * pw + x0]
-                    || core[y0 * pw + x1]
-                    || core[y1 * pw + x0]
-                    || core[y1 * pw + x1];
-            }
-        }
-        let s_expand = expand.div_ceil(2);
-        let s_feather = feather.div_ceil(2);
-        let s_border = border_blur.div_ceil(2);
+    // Rounded elliptical expansion via exact squared Euclidean distance from `core`.
+    let mut inner: Vec<bool> = if expand > 0 {
+        let d2 = edt_sq(&core, w, h);
+        let r2 = (expand as f32) * (expand as f32);
+        d2.into_iter().map(|v| v <= r2).collect()
+    } else {
+        core
+    };
 
-        let s_inner: Vec<bool> = if s_expand > 0 {
-            let d2 = edt_sq(&s_core, sw, sh);
-            let r2 = (s_expand as f32) * (s_expand as f32);
-            d2.into_iter().map(|v| v <= r2).collect()
-        } else {
-            s_core
-        };
-        let s_alpha: Vec<f32> = if s_feather > 0 {
-            let d2 = edt_sq(&s_inner, sw, sh);
-            let f_inv = 1.0 / (s_feather as f32);
-            d2.into_iter()
-                .zip(s_inner.iter())
-                .map(|(sq, &inside)| {
-                    if inside {
-                        1.0
-                    } else {
-                        let t = (sq.sqrt() * f_inv).min(1.0);
-                        let c = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
-                        c * c.sqrt()
-                    }
-                })
-                .collect()
-        } else {
-            s_inner.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()
-        };
+    // Smooth feathered falloff outside `inner` (gentle ease-out curve melts the box border).
+    let mut alpha: Vec<f32> = if feather > 0 {
+        let d2 = edt_sq(&inner, w, h);
+        let f_inv = 1.0 / (feather as f32);
+        d2.into_iter()
+            .zip(inner.iter())
+            .map(|(sq, &inside)| {
+                if inside {
+                    1.0
+                } else {
+                    let t = (sq.sqrt() * f_inv).min(1.0);
+                    let c = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                    c * c.sqrt() // c^1.5: softer tail into the real background
+                }
+            })
+            .collect()
+    } else {
+        inner.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()
+    };
 
-        // Extract temporally weighted crop directly at half resolution (2×2 box average).
-        let mut s_fill = vec![0.0f32; 3 * s_plane];
+    // Accumulate from NV12 in the same order at either resolution. The full-size
+    // single-frame path uses the frame directly, independent of temporal weights.
+    let padded = (px0, py0, px1, py1);
+    let mut fill = vec![0.0f32; 3 * w * h];
+    if !half && neighbors.len() == 1 {
+        accumulate_nv12_crop(neighbors[0], padded, 1.0, &mut fill);
+    } else {
         let mut wsum = 0.0f32;
-        for (&f, &w) in neighbors.iter().zip(weights.iter()) {
-            if f.w == fw && f.h == fh && w > 0.0 {
-                accumulate_nv12_crop_half(f, (px0, py0, px1, py1), sw, sh, w, &mut s_fill);
-                wsum += w;
+        for (&frame, &weight) in neighbors.iter().zip(weights) {
+            if frame.w == fw && frame.h == fh && weight > 0.0 {
+                if half {
+                    accumulate_nv12_crop_half(frame, padded, weight, &mut fill);
+                } else {
+                    accumulate_nv12_crop(frame, padded, weight, &mut fill);
+                }
+                wsum += weight;
             }
         }
         if wsum > 0.0 && (wsum - 1.0).abs() > 1e-5 {
             let inv = 1.0 / wsum;
-            for v in &mut s_fill {
+            for v in &mut fill {
                 *v *= inv;
             }
         }
+    }
 
-        pushpull_fill_3ch(&mut s_fill, &s_inner, sh, sw);
-        let s_pre_blur = if with_texture {
-            (s_border / 2).max(1)
-        } else {
-            s_border
-        };
-        if s_pre_blur > 0 {
-            s_fill = box_blur_3ch(&s_fill, sw, sh, s_pre_blur);
-            pushpull_fill_3ch(&mut s_fill, &s_inner, sh, sw);
-        }
-        if !with_texture && s_feather >= 4 {
-            s_fill = box_blur_3ch(&s_fill, sw, sh, (s_feather / 4).max(1));
-        }
-
-        let alpha = upsample_1ch_bilinear(&s_alpha, sw, sh, pw, ph);
-        let fill = upsample_3ch_bilinear(&s_fill, sw, sh, pw, ph);
-        let inner: Vec<bool> = alpha.iter().map(|&a| a >= 0.999).collect();
-        (inner, alpha, fill)
+    // Erase before blurring so bright text cannot bleed into the clean border.
+    pushpull_fill_3ch(&mut fill, &inner, h, w);
+    let pre_blur = if with_texture {
+        (border_blur / 2).max(1)
     } else {
-        // 1. Rounded elliptical expansion via exact squared Euclidean distance from `core`.
-        let inner: Vec<bool> = if expand > 0 {
-            let d2 = edt_sq(&core, pw, ph);
-            let r2 = (expand as f32) * (expand as f32);
-            d2.into_iter().map(|v| v <= r2).collect()
-        } else {
-            core
-        };
-
-        // 2. Smooth feathered falloff outside `inner` (gentle ease-out curve melts the box border).
-        let alpha: Vec<f32> = if feather > 0 {
-            let d2 = edt_sq(&inner, pw, ph);
-            let f_inv = 1.0 / (feather as f32);
-            d2.into_iter()
-                .zip(inner.iter())
-                .map(|(sq, &inside)| {
-                    if inside {
-                        1.0
-                    } else {
-                        let t = (sq.sqrt() * f_inv).min(1.0);
-                        let c = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
-                        c * c.sqrt() // c^1.5: softer tail into the real background
-                    }
-                })
-                .collect()
-        } else {
-            inner.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()
-        };
-
-        // 3. Extract weighted temporal blend of planar YUV (0..1) directly from NV12 crops.
-        let yuv = if neighbors.len() == 1 {
-            extract_nv12_crop(neighbors[0], (px0, py0, px1, py1))
-        } else {
-            let mut acc = vec![0.0f32; 3 * plane];
-            let mut wsum = 0.0f32;
-            for (&f, &w) in neighbors.iter().zip(weights.iter()) {
-                if f.w == fw && f.h == fh && w > 0.0 {
-                    accumulate_nv12_crop(f, (px0, py0, px1, py1), w, &mut acc);
-                    wsum += w;
-                }
-            }
-            if wsum > 0.0 && (wsum - 1.0).abs() > 1e-5 {
-                let inv = 1.0 / wsum;
-                for v in &mut acc {
-                    *v *= inv;
-                }
-            }
-            acc
-        };
-
-        // 4. First erase masked pixels cleanly via pull-push (so bright text can NEVER bleed into
-        //    the clean border during pre-blurring!), then smooth the border and re-fill cleanly.
-        let mut fill = yuv;
-        pushpull_fill_3ch(&mut fill, &inner, ph, pw);
-        let pre_blur = if with_texture {
-            (border_blur / 2).max(1)
-        } else {
-            border_blur
-        };
-        if pre_blur > 0 {
-            fill = box_blur_3ch(&fill, pw, ph, pre_blur);
-            pushpull_fill_3ch(&mut fill, &inner, ph, pw);
-        }
-        if !with_texture && feather >= 4 {
-            fill = box_blur_3ch(&fill, pw, ph, (feather / 4).max(1));
-        }
-        (inner, alpha, fill)
+        border_blur
     };
+    if pre_blur > 0 {
+        fill = box_blur_3ch(&fill, w, h, pre_blur);
+        pushpull_fill_3ch(&mut fill, &inner, h, w);
+    }
+    if !with_texture && feather >= 4 {
+        fill = box_blur_3ch(&fill, w, h, (feather / 4).max(1));
+    }
 
-    // 6. Transfer real high-frequency surface texture (Option 5) at native resolution when enabled.
-    if with_texture && opts.texture_strength > 0 && hf_radius > 0 {
+    let texture = with_texture && opts.texture_strength > 0 && hf_radius > 0;
+    if half {
+        alpha = bilinear_resize(&alpha, 1, h, w, ph, pw, Edge::Clamp);
+        fill = bilinear_resize(&fill, 3, h, w, ph, pw, Edge::Clamp);
+        if texture {
+            inner = alpha.iter().map(|&a| a >= 0.999).collect();
+        }
+    }
+
+    if texture {
         let cur_y: Vec<f32> = (py0..py1)
             .flat_map(|y| current.y[y * current.w + px0..y * current.w + px1].iter())
             .map(|&v| v as f32 / 255.0)
@@ -639,7 +575,7 @@ fn compute_crop_fill_temporal(
     }
 
     CropFill {
-        padded: (px0, py0, px1, py1),
+        padded,
         fill,
         alpha,
     }
@@ -789,14 +725,6 @@ pub(crate) fn write_crop_fill(frame: &mut Frame, crop: &CropFill) {
     }
 }
 
-/// Extract planar `(3, ph, pw)` `[Y, Cb, Cr]` in `0.0..=1.0` from NV12 `frame`.
-fn extract_nv12_crop(frame: &Frame, rect: Rect) -> Vec<f32> {
-    let (pw, ph) = (rect.2 - rect.0, rect.3 - rect.1);
-    let mut out = vec![0.0f32; 3 * pw * ph];
-    accumulate_nv12_crop(frame, rect, 1.0, &mut out);
-    out
-}
-
 fn accumulate_nv12_crop(frame: &Frame, (px0, py0, px1, py1): Rect, weight: f32, out: &mut [f32]) {
     let (pw, ph) = (px1 - px0, py1 - py0);
     let plane = pw * ph;
@@ -820,12 +748,10 @@ fn accumulate_nv12_crop(frame: &Frame, (px0, py0, px1, py1): Rect, weight: f32, 
 fn accumulate_nv12_crop_half(
     frame: &Frame,
     (px0, py0, px1, py1): Rect,
-    sw: usize,
-    sh: usize,
     weight: f32,
     out: &mut [f32],
 ) {
-    let _ = (px1, py1);
+    let (sw, sh) = ((px1 - px0) / 2, (py1 - py0) / 2);
     let s_plane = sw * sh;
     let fw = frame.w;
     let y_scale = weight / (4.0 * 255.0);
@@ -851,62 +777,6 @@ fn accumulate_nv12_crop_half(
             out[2 * s_plane + pi] += frame.uv[ci + 1] as f32 * uv_scale;
         }
     }
-}
-
-fn upsample_1ch_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; dw * dh];
-    let sx_scale = sw as f32 / dw as f32;
-    let sy_scale = sh as f32 / dh as f32;
-    for dy in 0..dh {
-        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let ty = fy - y0 as f32;
-        let drow = dy * dw;
-        let r0 = y0 * sw;
-        let r1 = y1 * sw;
-        for dx in 0..dw {
-            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let tx = fx - x0 as f32;
-            let v0 = src[r0 + x0] * (1.0 - tx) + src[r0 + x1] * tx;
-            let v1 = src[r1 + x0] * (1.0 - tx) + src[r1 + x1] * tx;
-            out[drow + dx] = v0 * (1.0 - ty) + v1 * ty;
-        }
-    }
-    out
-}
-
-fn upsample_3ch_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
-    let s_plane = sw * sh;
-    let d_plane = dw * dh;
-    let mut out = vec![0.0f32; 3 * d_plane];
-    let sx_scale = sw as f32 / dw as f32;
-    let sy_scale = sh as f32 / dh as f32;
-    for dy in 0..dh {
-        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let ty = fy - y0 as f32;
-        let drow = dy * dw;
-        let r0 = y0 * sw;
-        let r1 = y1 * sw;
-        for dx in 0..dw {
-            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let tx = fx - x0 as f32;
-            let di = drow + dx;
-            for c in 0..3 {
-                let base = c * s_plane;
-                let v0 = src[base + r0 + x0] * (1.0 - tx) + src[base + r0 + x1] * tx;
-                let v1 = src[base + r1 + x0] * (1.0 - tx) + src[base + r1 + x1] * tx;
-                out[c * d_plane + di] = v0 * (1.0 - ty) + v1 * ty;
-            }
-        }
-    }
-    out
 }
 
 /// Exact 2D squared Euclidean distance transform (Felzenszwalb & Huttenlocher, O(W·H)).
@@ -1114,7 +984,7 @@ fn pushpull_fill_3ch(img: &mut [f32], hole: &[bool], h: usize, w: usize) {
         }
     }
     for (iv, vv, lh, lw) in levels[..levels.len() - 1].iter().rev() {
-        let up = bilinear_resize(&cur, 3, ch_h, ch_w, *lh, *lw);
+        let up = bilinear_resize(&cur, 3, ch_h, ch_w, *lh, *lw, Edge::Repeat);
         let lp = lh * lw;
         cur = vec![0.0f32; 3 * lp];
         for c in 0..3 {
@@ -1158,12 +1028,32 @@ fn downsample_2x(x: &[f32], c: usize, h: usize, w: usize, nh: usize, nw: usize) 
     out
 }
 
-fn bilinear_resize(x: &[f32], c: usize, h: usize, w: usize, nh: usize, nw: usize) -> Vec<f32> {
+// Keep the exact interpolation at the final row and column. The pyramid
+// blends the last sample with itself; the final upscale stops at its centre.
+// The difference in floating-point rounding can affect a saved frame.
+enum Edge {
+    Repeat,
+    Clamp,
+}
+
+fn bilinear_resize(
+    x: &[f32],
+    c: usize,
+    h: usize,
+    w: usize,
+    nh: usize,
+    nw: usize,
+    edge: Edge,
+) -> Vec<f32> {
     let taps = |n: usize, m: usize| -> Vec<(usize, usize, f32)> {
         let scale = n as f32 / m as f32;
+        let end = match edge {
+            Edge::Repeat => f32::INFINITY,
+            Edge::Clamp => (n - 1) as f32,
+        };
         (0..m)
             .map(|i| {
-                let s = ((i as f32 + 0.5) * scale - 0.5).max(0.0);
+                let s = ((i as f32 + 0.5) * scale - 0.5).clamp(0.0, end);
                 let i0 = (s.floor() as usize).min(n - 1);
                 let i1 = (i0 + 1).min(n - 1);
                 (i0, i1, s - i0 as f32)
@@ -1333,6 +1223,26 @@ mod tests {
             h,
             y: vec![y_val; w * h],
             uv,
+        }
+    }
+
+    #[test]
+    fn feather_at_the_last_mask_cell_on_both_sides_of_the_half_size_threshold() {
+        let opts = SmoothOptions {
+            expand: 0,
+            feather: 0,
+            border_blur: 0,
+            ..Default::default()
+        };
+        let mut mask = vec![false; 16 * 16];
+        mask[255] = true;
+        for (side, last) in [(30, [0., 0., 0., 1.]), (32, [0., 0.25, 0.75, 1.])] {
+            let frame = solid_frame(side, side, 70, 110, 145, 0.0);
+            let rect = (side - 16, side - 16, side, side);
+            let crop = compute_crop_fill(&frame, rect, &mask, opts);
+            assert_eq!(crop.padded, (0, 0, side, side));
+            assert_eq!(&crop.alpha[side * side - 4..], &last);
+            assert_eq!(crop.alpha[(side - 2) * side + side - 2], last[2] * last[2]);
         }
     }
 

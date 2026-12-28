@@ -314,6 +314,7 @@ impl Running {
 }
 
 /// The renders here.
+#[derive(Default)]
 pub struct Renders {
     running: Mutex<HashMap<String, Arc<Running>>>,
     pub(crate) repairs: effect_cloud::Repairs,
@@ -324,25 +325,9 @@ pub struct Renders {
     /// Code failures awaiting the next message, independent of retries and the render cooldown.
     untold: Mutex<HashMap<String, HashMap<String, String>>>,
     preparing: Mutex<Vec<(String, Arc<AtomicBool>)>>,
-    settling: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    settling: Arc<crate::timers::Timers>,
     pub(super) turns: Arc<turns::Turns>,
     stopped: AtomicBool,
-}
-
-impl Default for Renders {
-    fn default() -> Self {
-        Self {
-            running: Mutex::new(HashMap::new()),
-            repairs: effect_cloud::Repairs::default(),
-            failed: Mutex::new(HashMap::new()),
-            failures: Mutex::default(),
-            untold: Mutex::default(),
-            preparing: Mutex::default(),
-            settling: Mutex::new(HashMap::new()),
-            turns: Arc::default(),
-            stopped: AtomicBool::new(false),
-        }
-    }
 }
 
 fn id(project: &str, name: &str, key: &str) -> String {
@@ -529,9 +514,7 @@ impl Renders {
         for running in self.running.lock().values() {
             running.cancelled.store(true, Ordering::Release);
         }
-        for (_, waiting) in self.settling.lock().drain() {
-            waiting.abort();
-        }
+        self.settling.stop();
         self.turns.wake();
     }
 
@@ -550,9 +533,7 @@ impl Renders {
         }
         self.turns.wake();
         if name.is_none() {
-            if let Some(waiting) = self.settling.lock().remove(project) {
-                waiting.abort();
-            }
+            self.settling.cancel(project);
         }
         count
     }
@@ -633,26 +614,19 @@ pub fn render_soon(app: &Arc<App>, project: &str) {
     };
     let weak = Arc::downgrade(app);
     let id = project.to_owned();
-    let task = runtime.spawn(async move {
-        tokio::time::sleep(SETTLE).await;
-        let Some(app) = weak.upgrade() else {
-            return;
-        };
-        app.effects.renders.settling.lock().remove(&id);
-        if !can_auto_render(&app, &id) {
-            return;
-        }
-        if let Err(error) = start_renders(&app, &id, None, Trigger::Automatic).await {
-            crate::diag::warn!("effects", "{id}: starting its renders: {error}");
-        }
-    });
-    if let Some(before) = renders
+    renders
         .settling
-        .lock()
-        .insert(project.to_owned(), task.abort_handle())
-    {
-        before.abort();
-    }
+        .replace(&runtime, project, SETTLE, async move {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if !can_auto_render(&app, &id) {
+                return;
+            }
+            if let Err(error) = start_renders(&app, &id, None, Trigger::Automatic).await {
+                crate::diag::warn!("effects", "{id}: starting its renders: {error}");
+            }
+        });
 }
 
 /// Hold the lease across the gap between asking for renders and registering them in the queue.

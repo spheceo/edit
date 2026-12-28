@@ -39,7 +39,7 @@ pub struct Hearing {
     timing: Mutex<Option<Timing>>,
     /// How often a tool waiting for a file's words looks again (tests make it short).
     poll: Mutex<Option<Duration>>,
-    waits: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    waits: Arc<crate::timers::Timers>,
     refining: KeyedLocks<String>,
 }
 
@@ -65,17 +65,9 @@ impl Hearing {
         *timing = Some(now);
     }
 
-    fn stop_waiting(&self, source: &str) {
-        if let Some(wait) = self.waits.lock().remove(source) {
-            wait.abort();
-        }
-    }
-
     /// Stops every wait (the server stops).
     pub fn stop(&self) {
-        for (_, wait) in self.waits.lock().drain() {
-            wait.abort();
-        }
+        self.waits.stop();
     }
 }
 
@@ -303,7 +295,7 @@ fn start(
     {
         return current;
     }
-    app.hearing.stop_waiting(source);
+    app.hearing.waits.cancel(source);
     app.media.set(source, |status| {
         status.transcript = Stage::Working;
         status.transcript_error = None;
@@ -382,29 +374,33 @@ fn wait_then_hear(
     again: bool,
     whole: bool,
 ) {
-    app.hearing.stop_waiting(source);
     let wait = Duration::from_millis(at.saturating_sub(crate::files::now_ms()));
-    let (app_for, source_for) = (Arc::clone(app), source.to_owned());
-    let task = tokio::spawn(async move {
-        tokio::time::sleep(wait).await;
-        let (app, source) = (app_for, source_for);
-        app.hearing.waits.lock().remove(&source);
-        if app.media.status(&source).transcript != Stage::Waiting {
-            return;
-        }
-        app.media
-            .set(&source, |status| status.transcript_retry_at = None);
-        transcribe(&app, &source, has_audio, &keyterms, again, whole);
-    });
-    app.hearing
-        .waits
-        .lock()
-        .insert(source.to_owned(), task.abort_handle());
+    let weak = Arc::downgrade(app);
+    let path = source.to_owned();
+    app.hearing.waits.replace(
+        &tokio::runtime::Handle::current(),
+        source,
+        wait,
+        async move {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let mut requests = app.hearing.starting.lock();
+            let current = app.media.status(&path);
+            if current.transcript != Stage::Waiting || current.transcript_retry_at != Some(at) {
+                return;
+            }
+            requests.remove(&path);
+            app.media
+                .set(&path, |status| status.transcript_retry_at = None);
+            start(&app, &path, has_audio, &keyterms, again, whole);
+        },
+    );
 }
 
 /// A music-removed sound's words: its source's, once the source has them.
 fn follow_words(app: &Arc<App>, source: &str, original: &str, keyterms: &[String], whole: bool) {
-    app.hearing.stop_waiting(source);
+    app.hearing.waits.cancel(source);
     app.media.set(source, |status| {
         status.transcript = Stage::Working;
         status.transcript_error = None;

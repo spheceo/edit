@@ -1,0 +1,116 @@
+//! A newer render request or retry replaces only the timer for the same file or project.
+//! Aborting a task can race its final wake, so it must still own its entry to start work.
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::{AbortHandle, Id};
+
+#[derive(Default)]
+struct Pending {
+    tasks: HashMap<String, AbortHandle>,
+    stopped: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Timers(Mutex<Pending>);
+
+impl Timers {
+    pub(crate) fn replace(
+        self: &Arc<Self>,
+        runtime: &tokio::runtime::Handle,
+        key: &str,
+        delay: Duration,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let mut pending = self.0.lock();
+        if pending.stopped {
+            return;
+        }
+        let timers = Arc::downgrade(self);
+        let name = key.to_owned();
+        // Register before the task can take the entry, even when the delay is zero.
+        let task = runtime.spawn(async move {
+            tokio::time::sleep(delay).await;
+            if timers
+                .upgrade()
+                .is_some_and(|timers| timers.take(&name, tokio::task::id()))
+            {
+                work.await;
+            }
+        });
+        if let Some(previous) = pending.tasks.insert(key.to_owned(), task.abort_handle()) {
+            previous.abort();
+        }
+    }
+
+    fn take(&self, key: &str, id: Id) -> bool {
+        let mut pending = self.0.lock();
+        if pending.tasks.get(key).is_none_or(|task| task.id() != id) {
+            return false;
+        }
+        pending.tasks.remove(key);
+        true
+    }
+
+    pub(crate) fn cancel(&self, key: &str) {
+        if let Some(task) = self.0.lock().tasks.remove(key) {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        let mut pending = self.0.lock();
+        pending.stopped = true;
+        for (_, task) in pending.tasks.drain() {
+            task.abort();
+        }
+    }
+}
+impl Drop for Timers {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_late_task_cannot_take_the_replacement_and_shutdown_rejects_new_work() {
+        let timers = Arc::new(Timers::default());
+        let rt = tokio::runtime::Handle::current();
+        let delay = Duration::from_secs(60);
+        let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let record = |value| {
+            let send = send.clone();
+            async move {
+                let _ = send.send(value);
+            }
+        };
+        timers.replace(&rt, "A", delay, record(1));
+        let stale = timers.0.lock().tasks["A"].id();
+        timers.replace(&rt, "A", Duration::ZERO, record(2));
+        assert!(!timers.take("A", stale));
+        timers.replace(&rt, "B", delay, record(3));
+        timers.cancel("B");
+        let next = tokio::time::timeout(Duration::from_secs(2), seen.recv())
+            .await
+            .unwrap();
+        assert_eq!(next, Some(2));
+        assert!(timers.0.lock().tasks.is_empty());
+        timers.replace(&rt, "C", delay, record(4));
+        timers.stop();
+        timers.replace(&rt, "A", Duration::ZERO, record(5));
+        drop(send);
+        assert!(timers.0.lock().tasks.is_empty());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), seen.recv())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}

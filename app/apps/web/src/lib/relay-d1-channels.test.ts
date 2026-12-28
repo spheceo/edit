@@ -76,6 +76,25 @@ describe("the library, channels and groups on D1", () => {
     }, 60_000);
     afterEach(() => d1?.dispose());
 
+    it("checks the complete shape before a query or write and leaves the caller's input alone", async () => {
+      const ctx = ctxOf(d1.db);
+      const invalid = [
+        ["channels:listChannels", "query", { archived: "false" }, ".archived"],
+        ["groups:setGroup", "mutation", { key: "g", lanes: { edit: false } }, ".lanes.edit"],
+        ["edit:saveLibraryVersion", "mutation", { key: "k", name: "x", files: [{ path: "a", sha256: "s", size: null }] }, ".files[0].size"],
+        ["edit:listLibrary", "query", { caller: { ...TEACH, perms: [true] } }, ".caller.perms[0]"],
+        ["channels:getChannel", "query", { key: "c", toString: "extra" }, ".toString"],
+      ] as const;
+      for (const [path, kind, fields, where] of invalid) {
+        const raw = Object.freeze({ token: "ignored", ...fields });
+        const reply = await answerOf(path, kind, ctx, raw);
+        expect(reply).toMatchObject({ status: "error", errorMessage: expect.stringContaining("Path: " + where + " ") });
+      }
+      expect(await count(d1.db, 'SELECT count(*) AS n FROM "_changes"')).toBe(0);
+      const valid = Object.freeze({ token: "ignored", archived: false, caller: TEACH });
+      expect(await answerOf("channels:listChannels", "query", ctx, valid)).toMatchObject({ status: "success", value: [] });
+    });
+
     it("writes a channel, its adder's grant and the grant's audit in one batch, the change log's entries in it", async () => {
       const people = (await d1.db.prepare('SELECT "number" FROM "_tables" WHERE "name" = ?').bind("accountPeople").first<{ number: number }>())!.number;
       const id = encode(people, new Uint8Array(16).fill(7));

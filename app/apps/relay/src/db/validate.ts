@@ -69,7 +69,7 @@ function checkObject(shape: Record<string, Validator>, value: unknown, path: str
     }
     validator.check(field, `${path}.${name}`);
   }
-  for (const [name, field] of Object.entries(value)) if (field !== undefined && !(name in shape)) refuse(`${path}.${name}`, "an extra field");
+  for (const [name, field] of Object.entries(value)) if (field !== undefined && !Object.hasOwn(shape, name)) refuse(`${path}.${name}`, "an extra field");
 }
 
 /** A port's arguments checked against its validators (Convex's `args`), the relay's `token` left out. */

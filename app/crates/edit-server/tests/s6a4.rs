@@ -939,6 +939,34 @@ async fn a_draft_is_told_what_other_videos_asked_for() {
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
 }
 
+#[tokio::test]
+async fn all_workspaces_preview_the_same_lesson_before_writing() {
+    use edit_server::lanes::{self, Place};
+    let home = Home::new();
+    let (base, world) = mock().await;
+    let client = open(&home, &base);
+    let _checked = claude(&client);
+    let mut previews = Vec::new();
+    let initial = world.lock().unwrap().library.len();
+    for lane in ["ideas", "thumbnails", "script", "edit"] {
+        let place = Place::of(Some("case-files"), lane, "").unwrap();
+        let mut args = json!({"skill":"tone","text":"Explain what the camera shows.","reason":"Use plain language","dry_run":true});
+        let said = lanes::remember(&client.app, &place, &args).await.unwrap();
+        assert!(
+            said.contains("Dry run, nothing kept.") && said.contains("Length: fits"),
+            "{said}"
+        );
+        previews.push(said);
+        args["note"] = json!("x".repeat(161));
+        assert!(lanes::remember(&client.app, &place, &args)
+            .await
+            .unwrap_err()
+            .contains("160 characters"));
+    }
+    assert!(previews.windows(2).all(|s| s[0] == s[1]), "{previews:?}");
+    assert_eq!(world.lock().unwrap().library.len(), initial);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_channel_keeps_its_lessons_drafts_and_add_ons() {
     let home = Home::new();

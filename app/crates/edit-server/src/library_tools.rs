@@ -32,7 +32,7 @@ use crate::asked_before;
 use crate::effect_tools::{settings, text, Answer, Call, Content};
 use crate::effects::{self, fonts};
 use crate::lanes;
-use crate::skills::{self, Keeping};
+use crate::skills;
 use crate::teaching::{self, Draft, DraftEffect, DraftLesson};
 use crate::App;
 
@@ -74,7 +74,7 @@ fn cloud_on(app: &App) -> Result<(), String> {
 const NOT_TEACHER: &str = "is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.";
 
 /// A teacher's tool: refused, in words, to anyone else, and while what's taught hasn't been read.
-fn teacher_only(app: &App, what: &str) -> Result<(), String> {
+pub(crate) fn teacher_only(app: &App, what: &str) -> Result<(), String> {
     if !skills::teacher(app) {
         return Err(format!("{what} {NOT_TEACHER}"));
     }
@@ -810,14 +810,14 @@ fn note_in_project(app: &App, project: &str, media: &str, meta: &AudioMeta) {
     let Some(live) = app.store.get(project) else {
         return;
     };
-    let Some(there) = live.project.media.iter().find(|one| one.id == media) else {
+    let Some(there) = live.project.media(media) else {
         return;
     };
     if there.library.is_some() && (markers.is_empty() || !there.markers.is_empty()) {
         return;
     }
     let _ = app.store.update(project, "agent", |edited| {
-        if let Some(one) = edited.media.iter_mut().find(|one| one.id == media) {
+        if let Some(one) = edited.media_mut(media) {
             if one.library.is_none() {
                 one.library = Some(kind);
             }
@@ -1980,68 +1980,29 @@ pub async fn remember_edit_lesson(
         .map(str::to_owned)
         .or_else(|| channel_of(app, project))
         .ok_or(NO_CHANNEL)?;
-    let skill = library_name(args.get("skill"), "skill")?;
-    if skill == library::GLOBAL {
-        return Err("the global skill is Edit's own: give your own a name".to_owned());
-    }
-    if let Some(reserved) = skills::reserved_name(&skill) {
-        return Err(reserved);
-    }
-    let given_text = args.owned_string("text");
-    let changing = args.get("change").is_some_and(|one| !one.is_null());
-    let intro_given = args.get("intro_sounds").is_some_and(|one| !one.is_null());
-    if !changing
-        && !intro_given
-        && given_text
-            .as_deref()
-            .is_none_or(|text| text.trim().is_empty())
-    {
-        return Err("text is required (or change, for part of a skill that's there)".to_owned());
-    }
-    let reason_said = filled(&args, "reason")
-        .ok_or("reason is required: what the person said")?
-        .to_owned();
-    let note = filled(&args, "note").map(|note| note.trim().to_owned());
-    if note
-        .as_deref()
-        .is_some_and(|note| teaching::js_len(note) > 160)
-    {
-        return Err("note is at most 160 characters: when to read it".to_owned());
-    }
-    let queued = args.owned_string("queued_source");
-    let dry = args.get("dry_run") == Some(&Value::Bool(true));
-    if !skills::known(app) && queued.is_none() {
-        skills::refresh(app).await;
-    }
-    if !skills::known(app) && queued.is_none() && !dry {
-        return Ok(teaching::enqueue(app, project, &args, Some(&channel)));
-    }
-    teacher_only(app, "Remembering it for this channel's agents")?;
-    tokio::join!(skills::refresh(app), crate::channels::refresh(app));
-    let places = skills::places_of(&channel, "edit");
-    let (place, words) = app.channels.kept_in(&channel, "edit", args.get("for"))?;
-    let before = skills::skill(app, &skill, &places);
-    if changing && before.is_none() {
-        return Err(format!(
-            "there's no {skill} to change: give its text to keep it as a new skill"
-        ));
-    }
-    if !changing && given_text.is_none() && before.is_none() {
-        return Err(format!(
-            "there's no {skill} to attach sounds to: give its text to keep it as a new skill"
-        ));
-    }
-    let before_text = before
-        .as_ref()
-        .map(|one| one.text.clone())
-        .unwrap_or_default();
-    let (changed_text, added) = if changing {
-        teaching::change_lesson(&skill, &before_text, args.get("change"))?
-    } else if let Some(given) = &given_text {
-        (given.trim().to_owned(), given.trim().to_owned())
-    } else {
-        (before_text.clone(), String::new())
-    };
+    lanes::remember_in(
+        app,
+        &lanes::Place {
+            channel,
+            lane: "edit",
+            work: project.to_owned(),
+        },
+        &args,
+    )
+    .await
+}
+
+/// Optional sounds belong only to the edit lane. They travel with a
+/// lesson when its text changes, including when that edit is replayed.
+pub(crate) async fn edit_sounds(
+    app: &Arc<App>,
+    places: &[String],
+    args: &Value,
+    change: bool,
+    before: &str,
+    changed: String,
+) -> Result<(String, String), String> {
+    let intro_given = args.get("intro_sounds").is_some_and(|v| !v.is_null());
     let mut intro_names: Option<Vec<String>> = None;
     if intro_given {
         let given = args
@@ -2055,7 +2016,7 @@ pub async fn remember_edit_lesson(
                 names.push(name);
             }
         }
-        let sounds = skills::for_place(&library::list(app, "sound", false).await?, &places);
+        let sounds = skills::for_place(&library::list(app, "sound", false).await?, places);
         let mut bad = Vec::new();
         for one in &names {
             match sounds.iter().find(|sound| sound.name == *one) {
@@ -2073,168 +2034,22 @@ pub async fn remember_edit_lesson(
         }
         intro_names = Some(names);
     }
-    let kept_intro =
-        if intro_names.is_none() && changing && required_in_lesson(&changed_text).is_empty() {
-            required_in_lesson(&before_text)
-        } else {
-            Vec::new()
-        };
+    let kept_intro = if intro_names.is_none() && change && required_in_lesson(&changed).is_empty() {
+        required_in_lesson(before)
+    } else {
+        Vec::new()
+    };
     let final_text = match &intro_names {
-        Some(names) => with_required(&changed_text, names),
-        None if !kept_intro.is_empty() => with_required(&changed_text, &kept_intro),
-        None => changed_text.clone(),
+        Some(names) => with_required(&changed, names),
+        None if !kept_intro.is_empty() => with_required(&changed, &kept_intro),
+        None => changed,
     };
-    let before_len = teaching::js_len(&before_text);
-    let part = note.is_some()
-        || before.as_ref().is_some_and(|one| one.note.is_some())
-        || before_len > teaching::MEMORY_MOST;
-    let ceiling = if part {
-        teaching::part_most("edit")
-    } else {
-        teaching::MEMORY_MOST
-    };
-    let most = if changing {
-        teaching::changed_most(ceiling, before_len)
-    } else {
-        ceiling
-    };
-    let refused = teaching::lesson_refusal(
-        &final_text,
-        "edit",
-        part,
-        most,
-        changing.then_some(before_len),
-    );
-    if let Some(refused) = refused.as_ref().filter(|_| !dry) {
-        return Err(refused.clone());
-    }
-    let settled = filled(&args, "settled").map(|said| said.trim().to_owned());
-    let rewriting = before
-        .as_ref()
-        .is_some_and(|one| final_text.trim() != one.text.trim());
-    let note_scope = if project.is_empty() {
-        format!("channel:{channel}")
-    } else {
-        project.to_owned()
-    };
-    let cross = if settled.is_some() {
-        None
-    } else {
-        teaching::cross_lesson_rewrite_refusal(&note_scope, &reason_said, &skill, rewriting)
-    };
-    let mut clashes: Option<Vec<teaching::Problem>> = Some(Vec::new());
-    let mut scope: Vec<teaching::Problem> = Vec::new();
-    if settled.is_none() && !added.is_empty() {
-        let checked = teaching::review(
-            app,
-            &skill,
-            &added,
-            &skills::memories(app, &places),
-            changing.then_some(final_text.as_str()),
-            Some(&reason_said),
-        )
-        .await;
-        clashes = checked.as_ref().and_then(|found| found.conflicts.clone());
-        scope = checked.map(|found| found.scope).unwrap_or_default();
-    }
-    if dry {
-        return Ok(teaching::dry_run(
-            &skill,
-            &final_text,
-            most,
-            before.as_ref().map(|one| one.text.as_str()),
-            refused.as_deref(),
-            &teaching::dry_line(clashes.as_deref()),
-            &teaching::scope_dry_line(&scope),
-            cross.as_deref(),
-        ));
-    }
-    if let Some(cross) = cross {
-        return Err(cross);
-    }
-    teaching::note_lesson_used(&note_scope, &reason_said, &skill);
-    let put_away = format!("archive_in_library kind skill name {skill}");
-    if let Some(found) = clashes.as_ref().filter(|found| !found.is_empty()) {
-        if !scope.is_empty() {
-            return Err(teaching::scope_clash_refusal(&scope, found, &put_away));
-        }
-    }
-    if !scope.is_empty() {
-        return Err(teaching::scope_refusal(&scope));
-    }
-    if let Some(found) = clashes.as_ref().filter(|found| !found.is_empty()) {
-        return Err(teaching::refusal(found, &put_away));
-    }
-    let key = library::own_key("skill", &place, &skill);
-    let reason = match &settled {
-        Some(settled) => format!(
-            "{} (settled against what was taught: {settled})",
-            reason_said.trim()
-        ),
-        None => reason_said.trim().to_owned(),
-    };
-    let source =
-        queued.unwrap_or_else(|| format!("teaching-queue:{}", teaching::queue_id(project, &args)));
-    let latest = before
-        .as_ref()
-        .filter(|one| one.key.as_deref() == Some(key.as_str()))
-        .and_then(|one| one.latest);
-    let keeping = Keeping {
-        key: Some(key.clone()),
-        latest,
-        source: Some(source),
-    };
-    let kept_note = note
-        .clone()
-        .or_else(|| before.as_ref().and_then(|one| one.note.clone()));
-    let n = match skills::save_skill(
-        app,
-        &skill,
-        &final_text,
-        &reason,
-        kept_note.as_deref(),
-        keeping,
-    )
-    .await
-    {
-        Ok(n) => n,
-        Err(failure) if teaching::cloud_unanswered(&failure) => {
-            return Ok(teaching::enqueue(app, project, &args, Some(&channel)));
-        }
-        Err(failure) => {
-            let said = failure.message();
-            if said.contains("newer") || said.contains("latest") {
-                return Err(skills::changed_since(app, &skill, &key).await);
-            }
-            return Err(said);
-        }
-    };
-    let shadowed = places.first().is_some_and(|first| {
-        *first != place
-            && before
-                .as_ref()
-                .and_then(|one| one.key.as_deref())
-                .and_then(library::own_place_of)
-                == Some(first.as_str())
-    });
-    skills::forget(app);
-    let changed_existing = changing || (given_text.is_none() && intro_names.is_some());
     let sounds_said = match &intro_names {
         None => String::new(),
         Some(names) if names.is_empty() => " Required intro sounds removed.".to_owned(),
         Some(names) => format!(" Required intro sounds attached: {}.", names.join(", ")),
     };
-    Ok(format!(
-        "{} {skill} (version {n}) in this channel's edit style{}: its agents have it from their next turn.{sounds_said}{}{}",
-        if changed_existing { "Changed" } else { "Remembered as" },
-        if words.is_empty() { String::new() } else { format!(" {words}") },
-        if shadowed {
-            format!(" This channel's own {skill} still wins here: change that one (for: \"channel\") to change it for this channel.")
-        } else {
-            String::new()
-        },
-        if clashes.is_none() { teaching::UNCHECKED } else { "" }
-    ))
+    Ok((final_text, sounds_said))
 }
 
 // ── The teaching draft ──

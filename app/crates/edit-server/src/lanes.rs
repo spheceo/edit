@@ -23,6 +23,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::agent_library::{self as library, Item};
+use crate::library_tools::teacher_only;
 use crate::script::styles::{self, Style};
 use crate::skills::{self, Keeping, Skill};
 use crate::teaching;
@@ -642,37 +643,8 @@ fn need_cloud(app: &App) -> Result<(), String> {
     }
 }
 
-fn teacher_only(app: &App, what: &str) -> Result<(), String> {
-    if !skills::teacher(app) {
-        return Err(format!("{what} is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com."));
-    }
-    // Not read yet, a lesson kept now could replace one the team has, unseen.
-    if !skills::known(app) {
-        return Err("What's taught couldn't be read from Edit's cloud yet, so nothing is kept now. Say so to the person, and keep it in a moment, once it reads.".to_owned());
-    }
-    Ok(())
-}
-
 fn name_arg(args: &Value, what: &str) -> Result<String, String> {
-    let given = args.get(what).unwrap_or(&Value::Null);
-    given
-        .as_str()
-        .filter(|name| {
-            (1..=60).contains(&name.len())
-                && !name.starts_with('-')
-                && name
-                    .chars()
-                    .all(|char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '-')
-        })
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            format!(
-                "{what} is lower-case letters, digits and hyphens: \"{}\" isn't",
-                given
-                    .as_str()
-                    .map_or_else(|| given.to_string(), str::to_owned)
-            )
-        })
+    crate::library_tools::library_name(Some(args.get(what).unwrap_or(&Value::Null)), what)
 }
 
 fn filled<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
@@ -711,28 +683,59 @@ pub async fn call(
 }
 
 /// Keeps a lesson in the lane (a teacher's), answered in words.
-#[allow(clippy::too_many_lines)]
 pub async fn remember(app: &Arc<App>, place: &Place, args: &Value) -> Result<String, String> {
     need_cloud(app)?;
     refresh(app).await;
-    let (channel, lane) = (place.channel.as_str(), place.lane);
+    if place.lane == "edit" {
+        return crate::library_tools::remember_edit_lesson(
+            app,
+            &place.work,
+            args.clone(),
+            Some(&place.channel),
+        )
+        .await;
+    }
+    let lane = place.lane;
     teacher_only(
         app,
         &format!("Keeping a lesson for this channel's {}", many_of(lane)),
     )?;
-    let skill = name_arg(args, "skill")?;
-    // A channel's add-ons are kept by their own tool, never written over by hand.
+    remember_in(app, place, args).await
+}
+
+/// A channel lesson has one validation, review and versioning path. Each
+/// caller checks access first. Only the edit lane supports queued writes,
+/// attached sounds and project-scoped feedback.
+pub(crate) async fn remember_in(
+    app: &Arc<App>,
+    place: &Place,
+    args: &Value,
+) -> Result<String, String> {
+    let (channel, lane, work) = (place.channel.as_str(), place.lane, place.work.as_str());
+    let edit = lane == "edit";
+    let skill = if edit {
+        crate::library_tools::library_name(args.get("skill"), "skill")?
+    } else {
+        name_arg(args, "skill")?
+    };
+    if edit && skill == library::GLOBAL {
+        return Err("the global skill is Edit's own: give your own a name".to_owned());
+    }
     if let Some(reserved) = skills::reserved_name(&skill) {
         return Err(reserved);
     }
-    let change = args.get("change").filter(|one| !one.is_null());
+    let change = args.get("change").filter(|v| !v.is_null());
+    let intro = edit && args.get("intro_sounds").is_some_and(|v| !v.is_null());
     let given = filled(args, "text");
-    if change.is_none() && given.is_none() {
-        return Err("text is required (or change, for part of a lesson that's there)".to_owned());
+    if change.is_none() && !intro && given.is_none() {
+        let what = if edit { "skill" } else { "lesson" };
+        return Err(format!(
+            "text is required (or change, for part of a {what} that's there)"
+        ));
     }
     // A script style is learned whole from its references, and its default chosen with use_style.
-    let is_style = styles::is_style(&skill);
-    if skill == styles::DEFAULT {
+    let is_style = !edit && styles::is_style(&skill);
+    if !edit && skill == styles::DEFAULT {
         return Err("The channel's default script style is chosen with use_style (default: true), never kept as a lesson.".to_owned());
     }
     if is_style && change.is_none() {
@@ -743,25 +746,62 @@ pub async fn remember(app: &Arc<App>, place: &Place, args: &Value) -> Result<Str
     if note.is_some_and(|note| teaching::js_len(note) > 160) {
         return Err("note is at most 160 characters: when to read it".to_owned());
     }
+
+    let dry = args.boolean("dry_run") == Some(true);
+    let queued = args.string("queued_source");
+    if edit {
+        if !skills::known(app) && queued.is_none() {
+            skills::refresh(app).await;
+        }
+        if !skills::known(app) && queued.is_none() && !dry {
+            return Ok(teaching::enqueue(app, work, args, Some(channel)));
+        }
+        teacher_only(app, "Remembering it for this channel's agents")?;
+        refresh(app).await;
+    }
     let (kept_place, words) = app.channels.kept_in(channel, lane, args.get("for"))?;
     let key = library::own_key("skill", &kept_place, &skill);
-    let known = lessons_of(app, channel, lane);
-    let before = known.iter().find(|one| one.name == skill).cloned();
-    let (text, added) = match change {
-        Some(_) => {
-            let before = before.as_ref().ok_or_else(|| {
-                format!("there's no {skill} to change: give its text to keep it as a new lesson")
-            })?;
-            teaching::change_lesson(&skill, &before.text, change)?
-        }
-        None => {
-            let given = given.unwrap_or_default().to_owned();
-            (given.clone(), given)
-        }
+    let places = skills::places_of(channel, lane);
+    let mut known = if edit {
+        skills::memories(app, &places)
+    } else {
+        lessons_of(app, channel, lane)
     };
-    let before_length = before.as_ref().map_or(0, |one| teaching::js_len(&one.text));
+    let before = known.iter().find(|one| one.name == skill).cloned();
+    let old = before.as_ref().map(|one| one.text.as_str());
+    let (text, added) = if change.is_some() {
+        let old = old.ok_or_else(|| {
+            let what = if edit { "skill" } else { "lesson" };
+            format!("there's no {skill} to change: give its text to keep it as a new {what}")
+        })?;
+        teaching::change_lesson(&skill, old, change)?
+    } else if let Some(text) = given {
+        (text.to_owned(), text.to_owned())
+    } else {
+        let old = old.ok_or_else(|| {
+            format!(
+                "there's no {skill} to attach sounds to: give its text to keep it as a new skill"
+            )
+        })?;
+        (old.to_owned(), String::new())
+    };
+    let (text, sounds) = if edit {
+        crate::library_tools::edit_sounds(
+            app,
+            &places,
+            args,
+            change.is_some(),
+            old.unwrap_or_default(),
+            text,
+        )
+        .await?
+    } else {
+        (text, String::new())
+    };
+    let before_length = old.map_or(0, teaching::js_len);
     // A guide is never written over by a short lesson. Kept whole again (its next version, as long), it's the guide.
-    if change.is_none()
+    if !edit
+        && change.is_none()
         && before_length > teaching::GUIDE_FROM
         && teaching::js_len(&text) < before_length / 2
     {
@@ -788,7 +828,6 @@ pub async fn remember(app: &Arc<App>, place: &Place, args: &Value) -> Result<Str
     } else {
         teaching::lesson_refusal(&text, lane, part, most, change.map(|_| before_length))
     };
-    let dry = args.get("dry_run") == Some(&Value::Bool(true));
     if let Some(refused) = refused.as_ref().filter(|_| !dry) {
         return Err(refused.clone());
     }
@@ -797,7 +836,12 @@ pub async fn remember(app: &Arc<App>, place: &Place, args: &Value) -> Result<Str
     let rewriting = before
         .as_ref()
         .is_some_and(|one| text.trim() != one.text.trim());
-    let scope_key = format!("{channel}--{lane}--{}", place.work);
+
+    let scope_key = match (edit, work.is_empty()) {
+        (false, _) => format!("{channel}--{lane}--{work}"),
+        (true, true) => format!("channel:{channel}"),
+        (true, false) => work.to_owned(),
+    };
     let cross = if settled.is_some() {
         None
     } else {
@@ -806,16 +850,14 @@ pub async fn remember(app: &Arc<App>, place: &Place, args: &Value) -> Result<Str
     let mut clashes = Some(Vec::new());
     let mut scope = Vec::new();
     if settled.is_none() && !added.is_empty() && !is_style {
-        let beside: Vec<Skill> = known
-            .iter()
-            .filter(|one| !styles::is_style(&one.name))
-            .cloned()
-            .collect();
+        if !edit {
+            known.retain(|one| !styles::is_style(&one.name));
+        }
         let checked = teaching::review(
             app,
             &skill,
             &added,
-            &beside,
+            &known,
             change.map(|_| text.as_str()),
             Some(reason_said),
         )
@@ -828,7 +870,7 @@ pub async fn remember(app: &Arc<App>, place: &Place, args: &Value) -> Result<Str
             &skill,
             &text,
             most,
-            before.as_ref().map(|one| one.text.as_str()),
+            old,
             refused.as_deref(),
             &teaching::dry_line(clashes.as_deref()),
             &teaching::scope_dry_line(&scope),
@@ -839,11 +881,16 @@ pub async fn remember(app: &Arc<App>, place: &Place, args: &Value) -> Result<Str
         return Err(cross);
     }
     teaching::note_lesson_used(&scope_key, reason_said, &skill);
+    let forget = if edit {
+        format!("archive_in_library kind skill name {skill}")
+    } else {
+        "forget".to_owned()
+    };
     let clashing = clashes.as_deref().filter(|found| !found.is_empty());
     match (scope.is_empty(), clashing) {
-        (false, Some(found)) => return Err(teaching::scope_clash_refusal(&scope, found, "forget")),
+        (false, Some(found)) => return Err(teaching::scope_clash_refusal(&scope, found, &forget)),
         (false, None) => return Err(teaching::scope_refusal(&scope)),
-        (true, Some(found)) => return Err(teaching::refusal(found, "forget")),
+        (true, Some(found)) => return Err(teaching::refusal(found, &forget)),
         (true, None) => {}
     }
     let reason = match settled {
@@ -859,15 +906,23 @@ pub async fn remember(app: &Arc<App>, place: &Place, args: &Value) -> Result<Str
         .as_ref()
         .filter(|one| one.key.as_deref() == Some(key.as_str()))
         .and_then(|one| one.latest);
+
     let keeping = Keeping {
         key: Some(key.clone()),
         latest,
-        source: None,
+        source: edit.then(|| {
+            queued
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("teaching-queue:{}", teaching::queue_id(work, args)))
+        }),
     };
     let saved =
         skills::save_skill(app, &skill, &text, &reason, kept_note.as_deref(), keeping).await;
     let n = match saved {
         Ok(n) => n,
+        Err(failure) if edit && teaching::cloud_unanswered(&failure) => {
+            return Ok(teaching::enqueue(app, work, args, Some(channel)));
+        }
         Err(failure) => {
             let said = failure.message();
             if said.contains("newer") || said.contains("latest") {
@@ -876,21 +931,36 @@ pub async fn remember(app: &Arc<App>, place: &Place, args: &Value) -> Result<Str
             return Err(said);
         }
     };
-    // Kept for the group while this channel has its own of that name: the channel's still wins here.
-    let shadowed = kept_place != channels::lane_key(channel, lane)
-        && before
-            .as_ref()
-            .is_some_and(|one| own_lesson(one, channel, lane));
-    Ok(format!(
-        "{} {skill} (version {n}) in {}'s {} style{}: its agents have it from their next turn.{}{}",
-        if change.is_some() {
-            "Changed"
+    // The channel's own version still wins over a group lesson of the same name.
+    let shadowed = places.first().is_some_and(|first| {
+        *first != kept_place && before.as_ref().and_then(place_of_lesson) == Some(first.as_str())
+    });
+    let (style, verb) = if edit {
+        skills::forget(app);
+        let detail = if words.is_empty() {
+            String::new()
         } else {
-            "Kept as"
-        },
-        name_of(app, channel),
-        word_of(lane),
-        comma(&words),
+            format!(" {words}")
+        };
+        (
+            format!("this channel's edit style{detail}"),
+            "Remembered as",
+        )
+    } else {
+        (
+            format!(
+                "{}'s {} style{}",
+                name_of(app, channel),
+                word_of(lane),
+                comma(&words)
+            ),
+            "Kept as",
+        )
+    };
+    let changed = change.is_some() || (intro && given.is_none());
+    Ok(format!(
+        "{} {skill} (version {n}) in {style}: its agents have it from their next turn.{sounds}{}{}",
+        if changed { "Changed" } else { verb },
         if shadowed {
             format!(" This channel's own {skill} still wins here: change that one (for: \"channel\") to change it for this channel.")
         } else {

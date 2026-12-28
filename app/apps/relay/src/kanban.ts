@@ -16,18 +16,10 @@
 import { placeOf } from "@edit/types/cards";
 
 import type { D1 } from "./db/d1";
-import { isObject } from "./http";
-import { listKey, type TrelloEnv } from "./trello";
+import { isObject, json, Refused as KanbanError } from "./http";
+import { ATTACHMENT, attachmentImage, coverId, listKey, previewOf, type CardFiles, type TrelloEnv } from "./trello";
 
-/** What can't be done and what to do instead, for the agent to read. */
-export class KanbanError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
+export { KanbanError };
 
 export interface On {
   env: TrelloEnv & { DB?: D1 };
@@ -136,10 +128,9 @@ interface Card {
   idLabels?: string[];
   idMembers?: string[];
 }
-interface Whole extends Card {
+interface Whole extends Card, CardFiles {
   board: Board;
   checklists?: { id: string; name: string; pos?: number; checkItems?: { id: string; name: string; state: string; pos?: number }[] }[];
-  attachments?: { name?: string; url?: string }[];
   actions?: { date?: string; data?: { text?: string }; memberCreator?: Member | null }[];
 }
 
@@ -238,24 +229,63 @@ function brief(board: Around, card: Card) {
   };
 }
 
-/** A card with all that's on it, and its board's lists, labels and members. */
-async function open(on: On, person: Person, id: string): Promise<{ card: Whole; board: Around }> {
-  const card = await trello<Whole>(on, "GET", `cards/${id}`, { fields: `${CARD_FIELDS},desc`, board: "true", board_fields: BOARD_FIELDS, checklists: "all", checklist_fields: "name,pos", attachments: "true", attachment_fields: "name,url", actions: "commentCard", actions_limit: "30" });
+/** An image read rechecks this card's board too. It needs no lists, actions or checklist. */
+async function onBoard(on: On, person: Person, id: string, detail: boolean, previews = false): Promise<Whole> {
+  const card = await trello<Whole>(on, "GET", `cards/${id}`, {
+    fields: `${detail ? CARD_FIELDS + ",desc," : ""}idAttachmentCover,cover`,
+    board: "true", board_fields: BOARD_FIELDS, attachments: "true", attachment_fields: previews ? "id,name,url,mimeType,isUpload,previews" : "id,name,url,mimeType,isUpload",
+    ...(detail ? { checklists: "all", checklist_fields: "name,pos", actions: "commentCard", actions_limit: "30" } : {}),
+  });
   allowed(person, card.board);
+  return card;
+}
+
+async function open(on: On, person: Person, id: string): Promise<{ card: Whole; board: Around }> {
+  const card = await onBoard(on, person, id, true);
   return { card, board: await trello<Around>(on, "GET", `boards/${card.idBoard}`, AROUND) };
+}
+
+/** Never send the team's key to a link pasted in a description or supplied by a caller. */
+export async function cardPicture(on: On, given: Given, preview = false): Promise<Response> {
+  const image = said(given, "image");
+  if (image === null) throw new KanbanError(400, 'Give image as "cover" or an attachment id.');
+  const card = await onBoard(on, await personOf(on), cardGiven({ card: given.link }), false, preview);
+  const id = image === "cover" ? coverId(card) : image;
+  const file = card.attachments?.find((one) => one.id === id);
+  if (!file?.url) throw new KanbanError(404, "No such picture on that card. Read the card again for its attachments.");
+  const belongs = (url: string) => {
+    const match = ATTACHMENT.exec(url);
+    return match?.[1] === card.id && match?.[2] === id;
+  };
+  if (!belongs(file.url) || file.isUpload === false) throw new KanbanError(400, "Only pictures uploaded to this card can be opened.");
+  const small = preview && previewOf(file);
+  if (small && belongs(small)) {
+    // A newly uploaded file may not have its preview yet.
+    try {
+      return await attachmentImage(small, on.env, on.send);
+    } catch (error) {
+      if (!(error instanceof KanbanError)) throw error;
+    }
+  }
+  return attachmentImage(file.url, on.env, on.send);
 }
 
 const listsOf = (card: Whole) => [...(card.checklists ?? [])].sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0)).map((one) => ({ ...one, items: [...(one.checkItems ?? [])].sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0)) }));
 
 function whole(board: Around, card: Whole) {
   const checklists = listsOf(card);
+  const cover = coverId(card);
+  const attached = (card.attachments ?? []).map(({ id, name, url, mimeType }) => ({
+    id, name, url, mimeType, in_description: card.desc?.includes("/attachments/" + id + "/") ?? false,
+  }));
   return {
     ...brief(board, card),
     board: board.name,
     list: board.lists.find((one) => one.id === card.idList)?.name ?? "an archived list",
     description: card.desc ?? "",
     ...(checklists.length === 0 ? {} : { checklists: checklists.map((one) => ({ checklist: one.name, items: one.items.map((item) => ({ item: item.name, done: item.state === "complete" })) })) }),
-    attached: (card.attachments ?? []).map(({ name, url }) => ({ name, url })),
+    cover: cover === null ? null : attached.find((one) => one.id === cover) ?? { id: cover },
+    attached,
     comments: (card.actions ?? []).map((one) => {
       const words = one.data?.text ?? "";
       const signed = SIGNED.exec(words);
@@ -445,15 +475,16 @@ export async function addCard(on: On, given: Given): Promise<Given> {
 const DOES: Record<string, (on: On, given: Given) => Promise<Given>> = { read: readKanban, change: changeCard, add: addCard };
 
 /** `POST /v1/kanban/<read|change|add>`, for Edit's own agent: the tool's arguments in, its answer out. */
-export async function kanbanRoute(on: On, does: string, request: Request): Promise<{ status: number; body: unknown }> {
+export async function kanbanRoute(on: On, does: string, request: Request): Promise<Response> {
   const run = Object.hasOwn(DOES, does) ? DOES[does] : undefined;
-  if (run === undefined) return { status: 404, body: { error: "not found" } };
+  if (run === undefined) return json(404, { error: "not found" });
   const given: unknown = await request.json().catch(() => null);
-  if (!isObject(given)) return { status: 400, body: { error: "Send the tool's arguments as JSON." } };
+  if (!isObject(given)) return json(400, { error: "Send the tool's arguments as JSON." });
   try {
-    return { status: 200, body: await run(on, given) };
+    if (does === "read" && "image" in given) return await cardPicture(on, given);
+    return json(200, await run(on, given));
   } catch (error) {
-    if (error instanceof KanbanError) return { status: error.status, body: { error: error.message } };
+    if (error instanceof KanbanError) return json(error.status, { error: error.message });
     throw error;
   }
 }

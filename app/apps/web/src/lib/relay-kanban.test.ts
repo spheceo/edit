@@ -4,6 +4,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { cardLink, isCard, placeOf } from "@edit/types/cards";
 
+import { limitedBytes } from "../../../relay/src/http";
 import { local, type Local } from "../../../relay/src/db/local";
 import { addCard, changeCard, kanbanRoute, readKanban, type On } from "../../../relay/src/kanban";
 import { hasImportLinks } from "./import-input";
@@ -113,6 +114,22 @@ describe("a card's or a board's link", () => {
 });
 
 describe("reading", () => {
+  it("cancels an oversized image with or without a content length, and keeps a split image at the limit", async () => {
+    for (const declared of [false, true]) {
+      let cancelled = false;
+      const body = new ReadableStream({ pull(controller) { controller.enqueue(Uint8Array.of(1, 2)); }, cancel() { cancelled = true; } });
+      const response = new Response(body, { headers: declared ? { "content-length": "99" } : undefined });
+      expect(await limitedBytes(response, 3)).toBeNull();
+      expect(cancelled).toBe(true);
+    }
+    const split = new ReadableStream({ start(controller) {
+      controller.enqueue(Uint8Array.of(1, 2));
+      controller.enqueue(Uint8Array.of(3));
+      controller.close();
+    } });
+    expect(await limitedBytes(new Response(split), 3)).toEqual(Uint8Array.of(1, 2, 3).buffer);
+  });
+
   it("lists the boards a person has on Kanban, and nobody's from a workspace left out", async () => {
     const names = async (on: On) => ((await readKanban(on, {})).boards as Json[]).map((one) => one.board);
     expect(await names(as("cases"))).toEqual(["Cases"]);
@@ -130,6 +147,60 @@ describe("reading", () => {
       comments: [{ by: "Ada Example", text: "Looks good" }],
       lists_on_this_board: ["Ready for script", "✅ In review", "Done"],
     });
+  });
+
+  it("identifies the cover and pictures in the description without downloading them", async () => {
+    const link = (n: number) => "https://trello.com/1/cards/" + id(20) + "/attachments/" + id(n) + "/download/thumb.png";
+    const cover = { id: id(70), name: "New", url: link(70) };
+    const other = { id: id(71), name: "First", url: link(71) };
+    const card = trello.cards[0];
+    expect((await readKanban(as("cases"), { link: LINK })).cover).toBeNull();
+    Object.assign(card, { idAttachmentCover: cover.id, desc: "Earlier ![thumb](" + other.url + ")", attachments: [other, cover] });
+    const requests: URL[] = [];
+    const on: On = { ...as("cases"), send: (input, init) => { requests.push(new URL(input)); return send(input, init); } };
+    expect(await readKanban(on, { link: LINK })).toMatchObject({ cover, attached: [{ ...other, in_description: true }, { ...cover, in_description: false }] });
+    expect(requests).toHaveLength(2);
+    expect(requests[0].searchParams.get("fields")?.split(",")).toContain("idAttachmentCover");
+    expect(requests[0].searchParams.get("attachment_fields")?.split(",")).toContain("id");
+    card.idAttachmentCover = null;
+    card.cover = { idAttachment: other.id };
+    expect((await readKanban(on, { link: LINK })).cover).toMatchObject(other);
+  });
+
+  it("serves only a picture on the requested card, with fresh board permission and no credentials on redirected requests", async () => {
+    const card = trello.cards[0];
+    const picture = (n: number, cardId = card.id) => ({ id: id(n), url: "https://trello.com/1/cards/" + cardId + "/attachments/" + id(n) + "/download/frame.jpg" });
+    const cover = picture(81), other = picture(82);
+    Object.assign(card, { idAttachmentCover: cover.id, attachments: [cover, other, picture(83, id(21)), { ...picture(84), url: "https://outside.test/" }, { ...picture(85), url: cover.url }] });
+    const fetched: string[] = [];
+    const on: On = { ...as("cases"), send: async (input, init) => {
+      if (!input.includes("/attachments/") && !input.startsWith("https://storage.test/")) return send(input, init);
+      fetched.push(input);
+      if (input === "https://storage.test/cover") {
+        expect(new Headers(init.headers).has("authorization")).toBe(false);
+        return new Response(new Uint8Array([7, 8, 9]), { headers: { "content-type": "image/jpeg" } });
+      }
+      expect(init.redirect).toBe("manual");
+      expect(new Headers(init.headers).get("authorization")).toContain("the-key");
+      if (input === other.url) return new Response("not an image", { headers: { "content-type": "text/html" } });
+      return Response.redirect("https://storage.test/cover");
+    } };
+    const ask = (image: string, link = LINK) => kanbanRoute(on, "read", new Request("https://relay", { method: "POST", body: JSON.stringify({ link, image }) }));
+    const read = await ask("cover");
+    expect(read).toBeInstanceOf(Response);
+    expect(read.headers.get("content-type")).toBe("image/jpeg");
+    expect(read.headers.get("cache-control")).toContain("private");
+    expect([...new Uint8Array(await read.arrayBuffer())]).toEqual([7, 8, 9]);
+    expect((await ask(other.id)).status).toBe(415);
+    expect((await ask(cover.id)).status).toBe(200);
+    const count = fetched.length;
+    for (const invalid of [id(83), id(84), id(85), id(86), other.url, "../", ""]) expect((await ask(invalid)).status).toBeGreaterThanOrEqual(400);
+    expect((await ask("cover", "https://trello.com/b/BoArD001")).status).toBe(400);
+    card.idAttachmentCover = null;
+    expect((await ask("cover")).status).toBe(404);
+    card.idBoard = OTHER;
+    expect((await ask(cover.id)).status).toBe(403);
+    expect(fetched).toHaveLength(count);
   });
 
   it("keeps a card, a board and a search to the person's own boards", async () => {
@@ -216,7 +287,10 @@ describe("adding a card", () => {
   });
 
   it("answers Edit's own agent over the relay, refusals in words", async () => {
-    const ask = (does: string, given: Json) => kanbanRoute(as("cases"), does, new Request("https://relay", { method: "POST", body: JSON.stringify(given) }));
+    const ask = async (does: string, given: Json) => {
+      const answer = await kanbanRoute(as("cases"), does, new Request("https://relay", { method: "POST", body: JSON.stringify(given) }));
+      return { status: answer.status, body: await answer.json() };
+    };
     expect(await ask("read", { link: LINK })).toMatchObject({ status: 200, body: { list: "Ready for script" } });
     expect(await ask("add", { board: "Cases", list: "Ideas", name: "x" })).toMatchObject({ status: 404, body: { error: expect.stringContaining("no list called Ideas") } });
     expect((await ask("toString", {})).status).toBe(404);

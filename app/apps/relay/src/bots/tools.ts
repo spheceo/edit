@@ -7,8 +7,8 @@
 
 import { cardLink, placeOf } from "@edit/types/cards";
 import type { Listed } from "../devices";
-import { isObject } from "../http";
-import { addCard, changeCard, KanbanError, readKanban, type On } from "../kanban";
+import { isObject, limitedBytes } from "../http";
+import { addCard, cardPicture, changeCard, KanbanError, readKanban, type On } from "../kanban";
 import { ask, computersOf, fileLink, forNew, freest, look, Missing, onlineOf, reach, Refused, type Ctx, type Live, type Row } from "./computers";
 import { askEvents, askForKey, EventError, KINDS, WHATS } from "./events";
 import { ALL_RELEASES, changelog } from "./releases";
@@ -187,8 +187,8 @@ export const TOOLS = [
   tool(
     "read_kanban",
     "Look at Kanban",
-    "The team's boards. With nothing: the person's boards. work: the card a piece of work is from, and the list it's on now. link: a card's or a board's link, on Kanban or Trello. A card comes with its list, labels, people, due date, description, checklists, attachments and comments, and the lists it can move to. A board comes with its lists and the first cards on each; add list for all of one list's cards. find: cards by words, on one board or all of them.",
-    { work: string("A piece of work, like edit:p1797921731351-7, for the card it's from."), link: string("A card's or a board's link."), board: string("A board's name."), list: string("With a board: one of its lists, by name."), find: string("Words to find cards by.") },
+    "The team's boards. With nothing: the person's boards. work: the card a piece of work is from, and the list it's on now. link: a card's or a board's link, on Kanban or Trello. A card comes with its list, labels, people, due date, description, checklists, cover, attachments, comments and possible lists. A board comes with its lists and the first cards on each; add list for all of one list's cards. find: cards by words, on one board or all of them.",
+    { work: string("A piece of work, like edit:p1797921731351-7, for the card it's from."), link: string("A card's or a board's link."), image: string("To see one card picture, give 'cover' or an id from attached. Pictures linked in its description are marked in_description."), board: string("A board's name."), list: string("With a board: one of its lists, by name."), find: string("Words to find cards by.") },
     [],
     "read",
   ),
@@ -579,9 +579,17 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
 
   async read_kanban(ctx, given) {
     const { work, ...rest } = given;
-    if (said(given, "work") === null) return readKanban(onKanban(ctx), rest);
-    if (["link", "board", "find"].some((key) => said(given, key) !== null)) throw new Refused("Give work, or a link, board or words to find. Not both.");
-    return { work, ...(await readKanban(onKanban(ctx), { link: await cardOf(ctx, workOf(must(given, "work"))) })) };
+    const on = onKanban(ctx);
+    const own = said(given, "work");
+    if (own !== null) {
+      if (["link", "board", "find"].some((key) => said(given, key) !== null)) throw new Refused("Give work, or a link, board or words to find. Not both.");
+      rest.link = await cardOf(ctx, workOf(own));
+    }
+    if ("image" in rest) {
+      const file = await cardPicture(on, rest, true);
+      return [{ type: "text", text: "Kanban " + must(rest, "image") }, await inlinePicture(file)];
+    }
+    return { work, ...(await readKanban(on, rest)) };
   },
 
   async change_card(ctx, given) {
@@ -870,18 +878,24 @@ async function editFromScript(ctx: Ctx, script: Work, named: string | null, want
 
 // ---- Pictures ----------
 
-async function picture(ctx: Ctx, computer: Listed, path: string): Promise<{ type: "image"; data: string; mimeType: string; length: string | null }> {
+async function picture(ctx: Ctx, computer: Listed, path: string) {
   const answer = await reach(ctx, computer, "GET", path);
+  const image = await inlinePicture(answer, computer.name + " couldn't draw it just now.");
+  return { ...image, length: answer.headers.get("x-edit-length") };
+}
+
+async function inlinePicture(answer: Response, fallback = "That picture isn't readable."): Promise<Extract<Content, { type: "image" }>> {
   const mimeType = (answer.headers.get("content-type") ?? "").split(";")[0];
   if (!answer.ok || !mimeType.startsWith("image/")) {
     const why = (await answer.json().catch(() => null)) as { error?: unknown } | null;
-    throw new Refused(typeof why?.error === "string" ? why.error : `${computer.name} couldn't draw it just now.`);
+    throw new Refused(typeof why?.error === "string" ? why.error : fallback);
   }
-  const bytes = new Uint8Array(await answer.arrayBuffer());
-  if (bytes.length > 4_000_000) throw new Refused("That picture is too big to send.");
+  const data = await limitedBytes(answer, 4_000_000);
+  if (data === null) throw new Refused("That picture is too big to send.");
+  const bytes = new Uint8Array(data);
   let binary = "";
   for (let at = 0; at < bytes.length; at += 32_768) binary += String.fromCharCode(...bytes.subarray(at, at + 32_768));
-  return { type: "image", data: btoa(binary), mimeType, length: answer.headers.get("x-edit-length") };
+  return { type: "image", data: btoa(binary), mimeType };
 }
 
 // ---- Moving ----------

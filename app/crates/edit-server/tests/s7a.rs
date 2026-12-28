@@ -646,7 +646,16 @@ async fn kanban(
     if body["move_to"] == "Nowhere" {
         return refused(StatusCode::NOT_FOUND, "There's no list called Nowhere.");
     }
+    let picture = body["image"].as_str().map(str::to_owned);
     world.lock().unwrap().kanban.push((does, body));
+    if let Some(name) = picture {
+        if name == "unavailable" {
+            return refused(StatusCode::FORBIDDEN, "This card is on a different board.");
+        }
+        if name != "legacy" {
+            return image(State(world), Path(name)).await;
+        }
+    }
     Json(json!({ "card": "Two stops", "list": "Scripted" })).into_response()
 }
 
@@ -3046,7 +3055,7 @@ async fn a_failed_recording_upload_is_reported_and_held_narration_pays_for_nothi
 }
 
 /// A chat's tool called at `path`: (failed, its words).
-async fn told(client: &Client, path: &str, name: &str, args: Value) -> (bool, String) {
+async fn call_result(client: &Client, path: &str, name: &str, args: Value) -> Value {
     let answer = client
         .post(
             path,
@@ -3054,8 +3063,12 @@ async fn told(client: &Client, path: &str, name: &str, args: Value) -> (bool, St
         )
         .await
         .json();
-    let result = &answer["result"];
-    assert!(result.is_object(), "{answer}");
+    assert!(answer["result"].is_object(), "{answer}");
+    answer["result"].clone()
+}
+
+async fn told(client: &Client, path: &str, name: &str, args: Value) -> (bool, String) {
+    let result = call_result(client, path, name, args).await;
     (
         result["isError"] == json!(true),
         result["content"][0]["text"]
@@ -3118,6 +3131,64 @@ async fn chats_see_and_move_their_card_on_kanban() {
         failed && said == "There's no list called Nowhere.",
         "{said}"
     );
+    let pixels = png(home.path(), 640, 360, "red");
+    world
+        .lock()
+        .unwrap()
+        .images
+        .insert("cover".to_owned(), pixels.clone());
+    let reply = call_result(&client, chat, "read_kanban", json!({"image":"cover"})).await;
+    let picture = &reply["content"][0];
+    assert_eq!(picture["type"], "image", "{reply}");
+    assert_eq!(picture["mimeType"], "image/png");
+    assert_eq!(
+        picture["data"],
+        base64::engine::general_purpose::STANDARD.encode(pixels)
+    );
+    assert_eq!(
+        asked(),
+        [("read".to_owned(), json!({"link":card,"image":"cover"}))]
+    );
+    for (which, message) in [
+        ("unavailable", "different board"),
+        ("legacy", "No readable picture"),
+    ] {
+        let (failed, said) = told(
+            &client,
+            chat,
+            "read_kanban",
+            json!({"image":which,"link":there}),
+        )
+        .await;
+        assert!(failed && said.contains(message), "{said}");
+    }
+    asked();
+    if common::ffmpeg().is_some() {
+        let large = png(home.path(), 3840, 2160, "blue");
+        let id = "f".repeat(24);
+        world.lock().unwrap().images.insert(id.clone(), large);
+        let reply = call_result(
+            &client,
+            chat,
+            "read_kanban",
+            json!({"image":id,"link":there}),
+        )
+        .await;
+        let picture = &reply["content"][0];
+        assert_eq!(picture["type"], "image", "{reply}");
+        assert_eq!(picture["mimeType"], "image/jpeg");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(picture["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            edit_server::research::image_dimensions(&bytes),
+            Some((1600, 900))
+        );
+        assert_eq!(
+            asked(),
+            [("read".to_owned(), json!({"link":there,"image":id}))]
+        );
+    }
     // The review's notes come from outside the team: not in a turn that has read the board.
     let (failed, said) = told(&client, chat, "pull_feedback", json!({})).await;
     assert!(

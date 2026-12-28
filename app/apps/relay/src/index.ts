@@ -267,8 +267,7 @@ export default {
       const found = await allow(request, env, "use", "kanban");
       if (found instanceof Response) return found;
       if (found.kind !== "person") return json(401, { error: "Sign in to Edit." });
-      const { status, body } = await kanbanRoute({ env, who: found, send: (input, init) => fetch(input, init) }, url.pathname.slice("/v1/kanban/".length), request);
-      return json(status, body);
+      return kanbanRoute({ env, who: found, send: (input, init) => fetch(input, init) }, url.pathname.slice("/v1/kanban/".length), request);
     }
     // YouTube links checked before Script mode imports them (ideas.ts youtubeCheck), and its search for more of a case's
     // footage (youtubeSearch): people who edit or write scripts, a channel's included (Nov 21).

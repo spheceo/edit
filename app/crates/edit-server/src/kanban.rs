@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::mcp::registry::{Answer, Content, ToolCall};
 use crate::script::trello;
-use crate::App;
+use crate::{App, ResultMessage};
 
 pub const READ: &str = "read_kanban";
 pub const NAMES: [&str; 3] = [READ, "change_card", "add_card"];
@@ -97,7 +97,7 @@ pub async fn answer(
             }
         }
     }
-    let said = trello::trello(
+    let response = trello::response(
         app,
         Method::POST,
         &format!("/v1/kanban/{does}"),
@@ -109,7 +109,41 @@ pub async fn answer(
         crate::diag::warn!("kanban", "{name} was refused ({status})");
         why
     })?;
+    if name == READ && args.get("image").is_some() {
+        let data = crate::service::read_at_most(
+            response,
+            crate::research::MAX_BYTES,
+            "That card picture is larger than 25 MB.",
+        )
+        .await?;
+        let root = app.store.cache_dir();
+        let which = args.text("image").to_owned();
+        return crate::blocking(move || picture(&root, data, &which)).await?;
+    }
+    let said = trello::json_answer(response)
+        .await
+        .map_err(|(status, value)| trello::refusal(status, &value))?;
     Ok(vec![Content::Text(said.to_string())])
+}
+
+/// Keep ordinary thumbnails byte for byte. Shrink large uploads before
+/// base64 encoding so a single picture fits in an agent's reply.
+fn picture(root: &std::path::Path, data: Vec<u8>, which: &str) -> Result<Vec<Content>, String> {
+    use crate::thumbnails::size;
+    let (w,h)=size::size_of(&data).ok_or("No readable picture came back. Read the card again and choose its cover or an uploaded picture.")?;
+    if u64::from(w) * u64::from(h) > 100_000_000 {
+        return Err("That picture is too large to inspect (over 100 megapixels).".to_owned());
+    }
+    let caption = format!("Kanban {which} ({w}×{h})");
+    if data.len() <= 3_500_000 && w.max(h) <= 2048 {
+        let mime = size::type_of(&data).ok_or("Unknown image format.")?;
+        return Ok(crate::mcp::registry::image(data, caption, mime));
+    }
+    let temp = crate::files::Scratch::new(root, "kanban-").or_message()?;
+    let path = temp.path().join("upload");
+    std::fs::write(&path, data).or_message()?;
+    let frame = crate::clean::still(&path.to_string_lossy(), w, h, 1600)?;
+    crate::mcp::tools::look::picture(&frame, caption)
 }
 
 #[cfg(test)]

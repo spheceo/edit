@@ -4,11 +4,51 @@
 // relay. The only write is moving a card, asked by Edit when a video is done
 // or by `edit card --move`.
 
-import { json } from "./http";
+import { json, Refused } from "./http";
 
 export interface TrelloEnv {
   TRELLO_API_KEY?: string;
   TRELLO_TOKEN?: string;
+}
+
+export type Attachment = { id: string; name?: string; url?: string; mimeType?: string | null; isUpload?: boolean; previews?: { url?: string; width?: number }[] | null };
+export interface CardFiles {
+  idAttachmentCover?: string | null;
+  cover?: { idAttachment?: string | null } | null;
+  attachments?: Attachment[];
+}
+
+export const coverId = (card: CardFiles) => card.idAttachmentCover ?? card.cover?.idAttachment ?? null;
+
+/** Trello's largest preview up to 1280 px fits an agent reply. */
+export function previewOf(file: Attachment): string | undefined {
+  return file.previews?.filter((one) => one.url && (one.width ?? 0) <= 1280).sort((a, b) => (b.width ?? 0) - (a.width ?? 0))[0]?.url;
+}
+
+/** Trello keeps the card and attachment ids in both full and preview URLs. */
+export const ATTACHMENT = /^https:\/\/(?:api\.)?trello\.com\/1\/cards\/([a-f0-9]{24})\/attachments\/([a-f0-9]{24})\/(?:download\/[^/?#\\]+|previews\/[a-f0-9]{24}\/download)(?:[?#].*)?$/;
+type Send = (input: string, init: RequestInit) => Promise<Response>;
+
+/** Workers forward headers on followed redirects. Only the Trello request gets OAuth. */
+export async function trelloFile(url: string, env: TrelloEnv, send: Send = fetch): Promise<Response> {
+  if (!ATTACHMENT.test(url) || !ATTACHMENT.test(new URL(url).href)) throw new Refused(400, "Only a Trello card's attachments can be fetched here.");
+  if (!env.TRELLO_API_KEY || !env.TRELLO_TOKEN) throw new Refused(503, "Trello is not configured on the relay yet.");
+  const headers = { authorization: `OAuth oauth_consumer_key="${env.TRELLO_API_KEY}", oauth_token="${env.TRELLO_TOKEN}"` };
+  const signal = AbortSignal.timeout(30_000);
+  let answer = await send(url, { headers, redirect: "manual", signal }).catch(() => null);
+  const location = answer?.headers.get("location");
+  if (location && answer && answer.status >= 300 && answer.status < 400 && location.startsWith("https://")) {
+    answer = await send(location, { redirect: "follow", signal }).catch(() => null);
+  }
+  if (!answer?.ok) throw new Refused(502, `Trello's file answered ${answer?.status ?? "nothing"}.`);
+  return answer;
+}
+
+export async function attachmentImage(url: string, env: TrelloEnv, send?: Send): Promise<Response> {
+  const answer = await trelloFile(url, env, send);
+  const type = answer.headers.get("content-type") ?? "application/octet-stream";
+  if (!type.startsWith("image/")) throw new Refused(415, "That attachment isn't a picture.");
+  return new Response(answer.body, { status: 200, headers: { "content-type": type, "cache-control": "private, max-age=3600" } });
 }
 
 /** The Trello lists scripts come from, as Repack's workspaces name them. Only these are read. */

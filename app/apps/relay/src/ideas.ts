@@ -30,7 +30,8 @@
 import { placeOf, type Place } from "@edit/types/cards";
 import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { actorOf, portCtx, type CloudEnv } from "./cloud";
-import { Upstream, isObject, json, postObject } from "./http";
+import { Refused, Upstream, isObject, json, limitedBytes, postObject } from "./http";
+import { ATTACHMENT, attachmentImage, coverId, previewOf, trelloFile, type Attachment, type CardFiles, type TrelloEnv } from "./trello";
 import { r2Config, r2Fetch } from "./r2";
 import { holdsAnyChannel } from "./authz";
 import { channelsLive } from "./live_channels";
@@ -39,9 +40,7 @@ import { mayUsePicture, mayIdeaOf } from "./db/access";
 import { THUMBNAIL_APP } from "./db/ports/review-rules";
 import { tellChanged } from "./changes";
 
-export interface IdeasEnv extends CloudEnv {
-  TRELLO_API_KEY?: string;
-  TRELLO_TOKEN?: string;
+export interface IdeasEnv extends CloudEnv, TrelloEnv {
   /** The YouTube Data API v3 key (Repack's root YOUTUBE_API_KEY). */
   YOUTUBE_API_KEY?: string;
 }
@@ -183,15 +182,6 @@ export const ideaCallable = (path: string, kind: string): boolean => IDEA_FUNCTI
 const MAX_BODY = 1024 * 1024;
 const MAX_IMAGES = 8;
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
-
-class Refused extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
 
 export async function ideasRoute(request: Request, url: URL, env: IdeasEnv, found: Caller): Promise<Response> {
   const route = url.pathname.slice("/v1/ideas/".length);
@@ -468,8 +458,7 @@ async function trello<T = unknown>(env: IdeasEnv, method: string, path: string, 
 class TrelloRefused extends Upstream {}
 
 type List = { id: string; name: string; closed: boolean; pos: number };
-type Attachment = { id: string; name?: string; url?: string; mimeType?: string | null; isUpload?: boolean; previews?: { url?: string; width?: number }[] | null };
-type Card = {
+type Card = CardFiles & {
   id: string;
   name: string;
   desc?: string;
@@ -480,8 +469,6 @@ type Card = {
   idLabels?: string[];
   closed?: boolean;
   dateLastActivity?: string;
-  idAttachmentCover?: string | null;
-  attachments?: Attachment[];
 };
 
 /** A short while of the board's lists and cards: one repackaging run asks for the duplicates, the approved titles and a send. */
@@ -546,10 +533,9 @@ async function duplicates(given: unknown, env: IdeasEnv, board: Board) {
 
 /** A cover's image: its largest preview up to about 1280 px, else the file. */
 function coverOf(card: Card): string | null {
-  const cover = (card.attachments ?? []).find((one) => one.id === card.idAttachmentCover);
+  const cover = (card.attachments ?? []).find((one) => one.id === coverId(card));
   if (cover === undefined) return null;
-  const previews = (cover.previews ?? []).filter((one) => typeof one.url === "string").sort((a, b) => (a.width ?? 0) - (b.width ?? 0));
-  return previews.findLast((one) => (one.width ?? 0) <= 1280)?.url ?? cover.url ?? null;
+  return previewOf(cover) ?? cover.url ?? null;
 }
 
 /** A card's name as a title: without the board's case number ("745) …"). */
@@ -634,24 +620,6 @@ async function oneCard(id: string, env: IdeasEnv, board: Board) {
 /** The board's own id (its short link resolves to it). */
 const boardId = (env: IdeasEnv, board: Board) => cached(`${board.id}:board`, 24 * 3600_000, async () => (await trello<{ id: string }>(env, "GET", `boards/${board.id}`, { fields: "id" })).id);
 
-const ATTACHMENT = /^https:\/\/trello\.com\/1\/cards\/[a-f0-9]{24}\/attachments\/[a-f0-9]{24}\/(?:download|previews)\//;
-
-/** An attachment's bytes: Trello's files answer only with the key, sent as OAuth (never in the URL). */
-async function trelloFile(url: string, env: IdeasEnv): Promise<Response> {
-  if (!ATTACHMENT.test(url)) throw new Refused(400, "Only a Trello card's attachments can be fetched here.");
-  if (!env.TRELLO_API_KEY || !env.TRELLO_TOKEN) throw new Refused(503, "Trello is not configured on the relay yet.");
-  const answer = await fetch(url, { headers: { authorization: `OAuth oauth_consumer_key="${env.TRELLO_API_KEY}", oauth_token="${env.TRELLO_TOKEN}"` }, redirect: "follow", signal: AbortSignal.timeout(30_000) }).catch(() => null);
-  if (answer === null || !answer.ok) throw new Upstream(`Trello's file answered ${answer?.status ?? "nothing"}.`);
-  return answer;
-}
-
-async function attachmentImage(url: string, env: IdeasEnv): Promise<Response> {
-  const answer = await trelloFile(url, env);
-  const type = answer.headers.get("content-type") ?? "application/octet-stream";
-  if (!type.startsWith("image/")) throw new Refused(415, "That attachment isn't a picture.");
-  return new Response(answer.body, { status: 200, headers: { "content-type": type, "cache-control": "private, max-age=3600" } });
-}
-
 // ---------------------------------------------------------------- Sending
 
 type Image = { name: string; key?: string; url?: string };
@@ -728,8 +696,8 @@ async function imageBytes(image: Image, env: IdeasEnv): Promise<{ bytes: ArrayBu
     if (got === null || !got.ok) throw new Upstream(`The picture ${image.name} couldn't be read.`);
     answer = got;
   }
-  const bytes = await answer.arrayBuffer();
-  if (bytes.byteLength > MAX_IMAGE_BYTES) throw new Refused(413, `The picture ${image.name} is over 15 MB.`);
+  const bytes = await limitedBytes(answer, MAX_IMAGE_BYTES);
+  if (bytes === null) throw new Refused(413, `The picture ${image.name} is over 15 MB.`);
   const type = answer.headers.get("content-type")?.split(";")[0] ?? "image/jpeg";
   return { bytes, type: type.startsWith("image/") ? type : "image/jpeg" };
 }

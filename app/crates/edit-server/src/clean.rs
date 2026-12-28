@@ -1069,6 +1069,15 @@ pub(crate) fn raw_frame(
     sheet_frame(path, time, scaled(width, height))
 }
 
+/// One still for inspection at a larger size than a cell in a sheet.
+pub(crate) fn still(path: &str, width: u32, height: u32, limit: u32) -> Result<RgbaImage, String> {
+    sheet_frame(
+        path,
+        0.0,
+        sheet_size(width, height, width.max(height).min(limit)),
+    )
+}
+
 fn sheet_frame(path: &str, time: f64, (w, h): (u32, u32)) -> Result<RgbaImage, String> {
     let at = format!("{time:.3}");
     let filter = format!("scale={w}:{h},format=rgba");

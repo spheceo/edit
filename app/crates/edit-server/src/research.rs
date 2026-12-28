@@ -26,7 +26,7 @@ use crate::{diag, App, ResultMessage};
 
 /// Smaller than this on its short side isn't worth a look (thumbnails, icons).
 const MIN_SIDE: u32 = 360;
-const MAX_BYTES: usize = 25_000_000;
+pub(crate) const MAX_BYTES: usize = 25_000_000;
 /// Bing's pages of image results.
 const PAGE: usize = 35;
 const MAX_REDIRECTS: usize = 5;

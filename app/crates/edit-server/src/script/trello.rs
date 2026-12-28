@@ -44,6 +44,26 @@ pub(crate) async fn trello(
     route: &str,
     body: Option<&Value>,
 ) -> Result<Value, (u16, Value)> {
+    let response = response(app, method, route, body).await?;
+    json_answer(response).await
+}
+
+pub(crate) async fn json_answer(response: reqwest::Response) -> Result<Value, (u16, Value)> {
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| (0, json!({"error":crate::service::request_error(error)})))?;
+    let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    Ok(value)
+}
+
+/// Keep successful picture responses streaming. Refusals are JSON on every route.
+pub(crate) async fn response(
+    app: &App,
+    method: Method,
+    route: &str,
+    body: Option<&Value>,
+) -> Result<reqwest::Response, (u16, Value)> {
     let url = format!("{}{route}", app.relay.url().trim_end_matches('/'));
     let mut ask = app
         .relay
@@ -67,13 +87,12 @@ pub(crate) async fn trello(
             json!({"error": format!("{}: {error}", crate::relay::UNREACHABLE)}),
         )
     })?;
-    let status = answer.status().as_u16();
-    let bytes = answer.bytes().await.unwrap_or_default();
-    let value: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
-    if !(200..300).contains(&status) {
-        return Err((status, value));
+    if answer.status().is_success() {
+        return Ok(answer);
     }
-    Ok(value)
+    let status = answer.status().as_u16();
+    let value = json_answer(answer).await?;
+    Err((status, value))
 }
 
 pub(crate) fn refusal(status: u16, value: &Value) -> String {

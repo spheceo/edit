@@ -13,19 +13,14 @@
 // /videos, /shorts, /featured…), a /user/ link, a video's link (its channel),
 // and a /c/ link or a bare name (searched, the first channel found).
 
+import { json, Refused } from "./http";
+
+export { Refused };
+
 const API = "https://www.googleapis.com/youtube/v3";
 
 export interface ChannelsEnv {
   YOUTUBE_API_KEY?: string;
-}
-
-export class Refused extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
 }
 
 type Found = { id?: string; snippet?: Record<string, unknown>; statistics?: Record<string, unknown>; contentDetails?: Record<string, unknown>; brandingSettings?: Record<string, unknown> };
@@ -167,7 +162,6 @@ export async function channelVideos(given: string, order: "top" | "recent", coun
 }
 
 export async function channelsRoute(request: Request, url: URL, env: ChannelsEnv): Promise<Response> {
-  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   if (request.method !== "GET" || (url.pathname !== "/v1/channels/resolve" && url.pathname !== "/v1/channels/videos")) return json(404, { error: "No such route." });
   try {
     if (url.pathname === "/v1/channels/videos") {

@@ -320,9 +320,9 @@ describe("its tools", () => {
       else book = { ...ready, ...share };
       return { ...ready, ...share };
     };
-    const status = () => use("get_status", { work });
-    const start = () => use("share_for_review", { work });
-    const notes = () => use("get_feedback", { work });
+    const status = use.bind(null, "get_status", { work });
+    const start = use.bind(null, "share_for_review", { work });
+    const notes = use.bind(null, "get_feedback", { work });
     const first = (await status()).computer;
     devices.reverse();
     expect((await status()).computer).toBe(first);
@@ -407,6 +407,18 @@ describe("its tools", () => {
     env.TRELLO_API_KEY = "k";
     env.TRELLO_TOKEN = "t";
     let on = list;
+    const attachment = "a".repeat(24), before = "b".repeat(24);
+    const url = (id: string) => "https://trello.com/1/cards/" + card + "/attachments/" + id + "/";
+    const preview = url(attachment) + "previews/" + "c".repeat(24) + "/download";
+    const attachments = [
+      { id: attachment, url: url(attachment) + "download/final.png", previews: [{ url: preview, width: 1280 }] },
+      { id: before, url: url(before) + "download/first.png" },
+    ];
+    answers["trello.com"] = ({ path, headers }) => {
+      expect(headers.get("authorization")).toContain('oauth_token="t"');
+      const bytes = path === new URL(preview).pathname ? [1, 2, 3] : [4, 5, 6];
+      return new Response(new Uint8Array(bytes), { headers: { "content-type": "image/png" } });
+    };
     answers["POST /api/script/trello/card"] = () => ({ url: "https://trello.com/c/CaRd0001/12-a-case", name: "A case", lines: ["https://youtu.be/dQw4w9WgXcQ"], channel: "ch-2" });
     answers["GET /api/host/scripts"] = () => ({ scripts: [] });
     answers["POST /api/script/scripts/youtube"] = () => ({ id: "script-1" });
@@ -420,15 +432,29 @@ describe("its tools", () => {
       if (method === "PUT") on = body.idList;
       const place = { id: board, name: "Cases", shortLink: "BoArD001" };
       if (path.includes("/boards/")) return { ...place, lists: [{ id: list, name: "Scripting" }, { id: review, name: "In review" }], labels: [], members: [] };
-      return { id: card, shortLink: "CaRd0001", name: "A case", idBoard: board, idList: on, board: place };
+      return { id: card, shortLink: "CaRd0001", name: "A case", idBoard: board, idList: on, board: place, desc: attachments[1].url, idAttachmentCover: attachment, attachments };
     };
     const admin = await token({ admin: true });
     for (const work of ["script:script-1", `edit:${PROJECT}`]) expect(await use("read_kanban", { work }, admin)).toMatchObject({ work, card: "A case", list: "Scripting" });
+    expect(await use("read_kanban", { link }, admin)).toMatchObject({ cover: { id: attachment }, attached: [{ id: attachment }, { id: before, in_description: true }] });
+    expect(asked.some((one) => one.host === "trello.com")).toBe(false);
+    for (const args of [{ link }, { work: "script:script-1" }, { work: "edit:" + PROJECT }]) {
+      const result = await use("read_kanban", { ...args, image: "cover" }, admin);
+      expect(result).toContainEqual({ type: "image", data: "AQID", mimeType: "image/png" });
+    }
+    expect(await use("read_kanban", { link, image: before }, admin)).toContainEqual({ type: "image", data: "BAUG", mimeType: "image/png" });
+    expect((await use("read_kanban", { link, image: "d".repeat(24) }, admin)).refused).toContain("No such picture");
+    const original = answers["trello.com"];
+    answers["trello.com"] = (request) => request.path.includes("/previews/") ? new Response("", { status: 404 }) : original(request);
+    expect(await use("read_kanban", { link, image: "cover" }, admin)).toContainEqual({ type: "image", data: "BAUG", mimeType: "image/png" });
+    answers["trello.com"] = () => new Response(new Uint8Array(4_000_001), { headers: { "content-type": "image/png" } });
+    expect((await use("read_kanban", { link, image: before }, admin)).refused).toContain("too big");
     expect(await use("change_card", { work: `edit:${PROJECT}`, move_to: "in review" }, admin)).toMatchObject({ changed: ["moved to In review"], list: "In review" });
     // Neither the key nor a card goes to a person Kanban hasn't let in.
     asked = [];
     expect((await use("read_kanban", { link })).refused).toContain("You do not have permission");
-    expect(asked.some((one) => one.host === "api.trello.com")).toBe(false);
+    expect((await use("read_kanban", { link, image: "cover" })).refused).toContain("You do not have permission");
+    expect(asked.some((one) => one.host === "api.trello.com" || one.host === "trello.com")).toBe(false);
     expect((await use("read_kanban", { work: "script:script-2" }, admin)).refused).toContain("wasn't made from a card");
   });
 

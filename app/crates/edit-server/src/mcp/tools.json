@@ -1640,13 +1640,17 @@
   },
   {
     "name": "read_kanban",
-    "description": "The team's boards on Kanban (kanban.spheceo.com; the same boards and cards are on Trello). With nothing given: the card this work is from, and the list it's on now (the person's boards when it's from none). link: any card's or board's link. A card comes with its list, labels, people, due date, description, checklists, attachments and comments, and the lists it can move to. A board comes with its lists and the first cards on each; add list for all of one list's cards. find: cards by words, on one board or all of them.",
+    "description": "The team's boards on Kanban (kanban.spheceo.com; the same boards and cards are on Trello). With nothing given: the card this work is from, and the list it's on now (the person's boards when it's from none). link: any card's or board's link. A card comes with its list, labels, people, due date, description, checklists, cover, attachments, comments and possible lists. A board comes with its lists and the first cards on each; add list for all of one list's cards. find: cards by words, on one board or all of them.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "link": {
           "type": "string",
           "description": "A card's or a board's link, on Kanban or Trello."
+        },
+        "image": {
+          "type": "string",
+          "description": "To see a picture from a card, give 'cover' or an id from attached. Pictures linked in its description are marked in_description. Returns one image instead of the card text."
         },
         "board": {
           "type": "string",

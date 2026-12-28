@@ -40,7 +40,12 @@ pub const HEADER: &str = "x-edit-span";
 /// A stage this long or longer is said in the human log.
 const SLOW_MS: f64 = 2000.0;
 /// How far a stage told after it ended may stray from the one holding it.
-const TOLD_SLACK_MS: f64 = 50.0;
+pub(crate) const TOLD_SLACK_MS: f64 = 50.0;
+
+fn contained(start: f64, end: f64, outer_start: f64, outer_end: f64) -> bool {
+    start >= outer_start - TOLD_SLACK_MS && end <= outer_end + TOLD_SLACK_MS
+}
+
 /// Spans written at most this often; more than this many waiting and they're written at once.
 const FLUSH_MS: u64 = 1000;
 const FLUSH_MOST: usize = 2000;
@@ -106,6 +111,10 @@ fn ok() -> String {
 }
 
 impl SpanRecord {
+    pub(crate) fn end(&self) -> f64 {
+        self.start + self.ms
+    }
+
     /// A job's own span.
     pub fn is_job(&self) -> bool {
         self.id == self.job
@@ -212,6 +221,48 @@ struct TallyNow {
     start: f64,
 }
 
+/// The engine reports completed stages, usually many chunks and then the
+/// stage wrapping them. Count repeat names over the same bounded history.
+#[derive(Default)]
+struct Reported {
+    // Name, start, end and the latest start up to and including this entry.
+    recent: VecDeque<(Arc<str>, f64, f64, f64)>,
+    counts: HashMap<Arc<str>, usize>,
+}
+
+impl Reported {
+    fn record(&mut self, name: &str, start: f64, end: f64) -> f64 {
+        // A long stage may be reported after a short one. Its start can go
+        // backwards. The running maximum is ordered even when that happens.
+        let first = self.recent.partition_point(|v| v.3 < start - TOLD_SLACK_MS);
+        let held = self
+            .recent
+            .range(first..)
+            .filter(|(one, from, to, _)| {
+                one.as_ref() != name
+                    && contained(*from, *to, start, end)
+                    && self.counts.get(one).is_some_and(|n| *n >= 2)
+            })
+            .map(|(_, from, to, _)| to - from)
+            .sum();
+        let latest = self.recent.back().map_or(start, |v| v.3.max(start));
+        let key = Arc::<str>::from(name);
+        *self.counts.entry(Arc::clone(&key)).or_default() += 1;
+        self.recent.push_back((key, start, end, latest));
+        if self.recent.len() > 2000 {
+            if let Some((old, _, _, _)) = self.recent.pop_front() {
+                if let Some(count) = self.counts.get_mut(&old) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.counts.remove(&old);
+                    }
+                }
+            }
+        }
+        held
+    }
+}
+
 #[derive(Default)]
 struct NodeState {
     attrs: Option<Attrs>,
@@ -222,8 +273,19 @@ struct NodeState {
     /// A job's: time by stage name, for its line.
     stages: Vec<(String, f64)>,
     child_ms: f64,
-    told: VecDeque<(String, f64, f64)>,
+    told: Reported,
     done: bool,
+}
+
+impl NodeState {
+    fn finish_wait(&mut self) {
+        if let Some((was, since)) = self.waiting_for.take() {
+            let ms = since.elapsed().as_secs_f64() * 1000.0;
+            if ms > 0.0 {
+                add_to(&mut self.waits_by, &was, ms);
+            }
+        }
+    }
 }
 
 fn add_to(list: &mut Vec<(String, f64)>, what: &str, ms: f64) {
@@ -440,24 +502,13 @@ impl Span {
         {
             return;
         }
-        if let Some((was, since)) = state.waiting_for.take() {
-            let ms = since.elapsed().as_secs_f64() * 1000.0;
-            if ms > 0.0 {
-                add_to(&mut state.waits_by, &was, ms);
-            }
-        }
+        state.finish_wait();
         state.waiting_for = Some((what.to_owned(), Instant::now()));
     }
 
     /// It works again (a `waiting` ends).
     pub fn working(&self) {
-        let mut state = self.0.state.lock();
-        if let Some((was, since)) = state.waiting_for.take() {
-            let ms = since.elapsed().as_secs_f64() * 1000.0;
-            if ms > 0.0 {
-                add_to(&mut state.waits_by, &was, ms);
-            }
-        }
+        self.0.state.lock().finish_wait();
     }
 
     /// Small facts about it: frames, bytes, model, tokens, usd.
@@ -504,6 +555,47 @@ impl Span {
         add_to(&mut self.0.state.lock().waits_by, what, ms);
     }
 
+    fn reported_stage(
+        &self,
+        name: &str,
+        start: f64,
+        ms: f64,
+        wait_ms: f64,
+        outcome: &str,
+    ) -> SpanRecord {
+        SpanRecord {
+            id: span_id(),
+            job: self.0.job.clone(),
+            parent: Some(self.0.id.clone()),
+            kind: self.0.kind.clone(),
+            name: name.to_owned(),
+            subject: self.0.subject.clone(),
+            key: None,
+            title: None,
+            start: start.round(),
+            ms: round(ms),
+            wait_ms: round(wait_ms),
+            waits: None,
+            wait: None,
+            outcome: outcome.to_owned(),
+            reason: None,
+            attrs: None,
+            n: None,
+            max_ms: None,
+            after: None,
+        }
+    }
+
+    fn write_stage(&self, stage: &SpanRecord, own: f64, wait_ms: f64) {
+        write(stage);
+        self.root().note_stage(&stage.name, own);
+        let mut state = self.0.state.lock();
+        state.child_ms += own;
+        if wait_ms > 0.0 {
+            add_to(&mut state.waits_by, &stage.name, wait_ms);
+        }
+    }
+
     /// A stage that ran elsewhere and has ended (the engine's): `ms` long, ending now.
     pub fn record(
         &self,
@@ -516,57 +608,14 @@ impl Span {
     ) {
         let end = crate::files::now_ms() as f64;
         let start = end - ms;
-        let held = {
-            let mut state = self.0.state.lock();
-            let mut units: HashMap<&str, usize> = HashMap::new();
-            for (one, _, _) in &state.told {
-                *units.entry(one.as_str()).or_default() += 1;
-            }
-            let held: f64 = state
-                .told
-                .iter()
-                .filter(|(one, from, to)| {
-                    one != name
-                        && units.get(one.as_str()).copied().unwrap_or(0) >= 2
-                        && *from >= start - TOLD_SLACK_MS
-                        && *to <= end + TOLD_SLACK_MS
-                })
-                .map(|(_, from, to)| to - from)
-                .sum();
-            state.told.push_back((name.to_owned(), start, end));
-            if state.told.len() > 2000 {
-                state.told.pop_front();
-            }
-            held
-        };
+        let held = self.0.state.lock().told.record(name, start, end);
         let record = SpanRecord {
-            id: span_id(),
-            job: self.0.job.clone(),
-            parent: Some(self.0.id.clone()),
-            kind: self.0.kind.clone(),
-            name: name.to_owned(),
-            subject: self.0.subject.clone(),
-            key: None,
-            title: None,
-            start: start.round(),
-            ms: round(ms),
-            wait_ms: round(wait_ms.min(ms)),
-            waits: None,
-            wait: None,
-            outcome: outcome.to_owned(),
             reason: reason.map(clip),
             attrs: attrs.filter(|attrs| !attrs.is_empty()),
-            n: None,
-            max_ms: None,
             after: Some(true),
+            ..self.reported_stage(name, start, ms, wait_ms.min(ms), outcome)
         };
-        write(&record);
-        let own = (ms - held).max(0.0);
-        self.root().note_stage(name, own);
-        self.0.state.lock().child_ms += own;
-        if wait_ms > 0.0 {
-            self.add_wait(name, wait_ms);
-        }
+        self.write_stage(&record, (ms - held).max(0.0), wait_ms);
         self.said(&record);
     }
 
@@ -584,72 +633,19 @@ impl Span {
         let ms = self.elapsed();
         let tallies = std::mem::take(&mut self.0.state.lock().tallies);
         for (name, one) in tallies {
-            write(&SpanRecord {
-                id: span_id(),
-                job: self.0.job.clone(),
-                parent: Some(self.0.id.clone()),
-                kind: self.0.kind.clone(),
-                name: name.clone(),
-                subject: self.0.subject.clone(),
-                key: None,
-                title: None,
-                start: one.start.round(),
-                ms: round(one.ms),
-                wait_ms: round(one.wait),
-                waits: None,
-                wait: None,
-                outcome: "ok".to_owned(),
-                reason: None,
-                attrs: None,
+            let record = SpanRecord {
                 n: Some(one.n),
                 max_ms: Some(round(one.max)),
-                after: None,
-            });
-            self.root().note_stage(&name, one.ms);
-            self.0.state.lock().child_ms += one.ms;
-            if one.wait > 0.0 {
-                self.add_wait(&name, one.wait);
-            }
+                ..self.reported_stage(&name, one.start, one.ms, one.wait, "ok")
+            };
+            self.write_stage(&record, one.ms, one.wait);
         }
         let (waits_by, attrs, child_ms) = {
             let mut state = self.0.state.lock();
-            if self.0.is_wait {
-                let name = self.0.name.clone();
-                match state.waits_by.iter_mut().find(|(one, _)| *one == name) {
-                    Some((_, total)) => *total = ms,
-                    None => state.waits_by.push((name, ms)),
-                }
-            }
+            self.count_own_wait(ms, &mut state.waits_by);
             (state.waits_by.clone(), state.attrs.clone(), state.child_ms)
         };
-        let wait_ms = ms.min(waits_by.iter().map(|(_, ms)| ms).sum());
-        let shown_waits = !(waits_by.is_empty() || (self.0.is_wait && waits_by.len() == 1));
-        let record = SpanRecord {
-            id: self.0.id.clone(),
-            job: self.0.job.clone(),
-            parent: self.0.parent.clone(),
-            kind: self.0.kind.clone(),
-            name: self.0.name.clone(),
-            subject: self.0.subject.clone(),
-            key: self.0.key.clone(),
-            title: self.0.title.clone(),
-            start: self.0.start as f64,
-            ms: round(ms),
-            wait_ms: round(wait_ms),
-            waits: shown_waits.then(|| {
-                waits_by
-                    .iter()
-                    .map(|(what, ms)| (what.clone(), json_number(round(*ms))))
-                    .collect()
-            }),
-            wait: self.0.is_wait.then_some(true),
-            outcome: outcome.to_owned(),
-            reason: reason.map(clip),
-            attrs,
-            n: None,
-            max_ms: None,
-            after: None,
-        };
+        let record = self.as_record(ms, &waits_by, attrs, Some((outcome, reason)));
         write(&record);
         match &self.0.root {
             None => {
@@ -689,20 +685,26 @@ impl Span {
         );
     }
 
-    /// The span as it stands, as a running one (`open_records`).
-    pub fn snapshot(&self) -> SpanRecord {
-        let ms = self.elapsed();
-        let state = self.0.state.lock();
-        let mut waits: Vec<(String, f64)> = state.waits_by.clone();
-        if let Some((what, since)) = &state.waiting_for {
-            add_to(&mut waits, what, since.elapsed().as_secs_f64() * 1000.0);
-        }
+    fn count_own_wait(&self, ms: f64, waits: &mut Vec<(String, f64)>) {
         if self.0.is_wait {
             match waits.iter_mut().find(|(one, _)| *one == self.0.name) {
                 Some((_, total)) => *total = ms,
                 None => waits.push((self.0.name.clone(), ms)),
             }
         }
+    }
+
+    fn as_record(
+        &self,
+        ms: f64,
+        waits_by: &[(String, f64)],
+        attrs: Option<Attrs>,
+        ending: Option<(&str, Option<&str>)>,
+    ) -> SpanRecord {
+        let wait_ms = ms.min(waits_by.iter().map(|(_, ms)| ms).sum());
+        let shown_waits =
+            ending.is_some() && !(waits_by.is_empty() || (self.0.is_wait && waits_by.len() == 1));
+        let (outcome, reason) = ending.unwrap_or(("running", None));
         SpanRecord {
             id: self.0.id.clone(),
             job: self.0.job.clone(),
@@ -714,16 +716,33 @@ impl Span {
             title: self.0.title.clone(),
             start: self.0.start as f64,
             ms: round(ms),
-            wait_ms: round(ms.min(waits.iter().map(|(_, ms)| ms).sum())),
-            waits: None,
+            wait_ms: round(wait_ms),
+            waits: shown_waits.then(|| {
+                waits_by
+                    .iter()
+                    .map(|(what, ms)| (what.clone(), json_number(round(*ms))))
+                    .collect()
+            }),
             wait: self.0.is_wait.then_some(true),
-            outcome: "running".to_owned(),
-            reason: None,
-            attrs: state.attrs.clone(),
+            outcome: outcome.to_owned(),
+            reason: reason.map(clip),
+            attrs,
             n: None,
             max_ms: None,
             after: None,
         }
+    }
+
+    /// The span as it stands, as a running one (`open_records`).
+    pub fn snapshot(&self) -> SpanRecord {
+        let ms = self.elapsed();
+        let state = self.0.state.lock();
+        let mut waits: Vec<(String, f64)> = state.waits_by.clone();
+        if let Some((what, since)) = &state.waiting_for {
+            add_to(&mut waits, what, since.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.count_own_wait(ms, &mut waits);
+        self.as_record(ms, &waits, state.attrs.clone(), None)
     }
 
     /// A stage's line in the human log: failed, or slow.
@@ -1196,6 +1215,62 @@ pub fn file_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_time_counts_only_repeated_stages_and_expires_old_occurrences() {
+        let mut history = Reported::default();
+        assert_eq!(history.record("chunk", 100., 110.), 0.);
+        assert_eq!(history.record("other", 100., 110.), 0.);
+        assert_eq!(history.record("chunk", 200., 210.), 0.);
+        // The containing stage can start earlier than the last report and
+        // its clocks can disagree by up to 50 ms on either side.
+        assert_eq!(history.record("render", 150., 160.), 20.);
+        assert_eq!(history.record("begin", 150.01, 160.), 10.);
+        assert_eq!(history.record("end", 150., 159.99), 10.);
+        for _ in 0..1995 {
+            history.record("tick", 1000., 1001.);
+        }
+        assert_eq!(history.record("late", 80., 240.), 0.);
+        assert_eq!(history.recent.len(), 2000);
+        assert_eq!(history.counts.get("chunk"), Some(&1));
+        assert!(!history.counts.contains_key("other"));
+    }
+
+    #[test]
+    fn active_and_completed_records_agree_on_waits_and_attributes() {
+        let job = Span::new(
+            "capture",
+            "job",
+            None,
+            Options {
+                quiet: true,
+                ..Options::default()
+            },
+            false,
+            None,
+        );
+        let span = job.wait_span("codec", Options::default());
+        span.set(Map::from_iter([("size".to_owned(), Value::from(3))]));
+        span.add_wait("disk", 4.2);
+        let snapshot = span.snapshot();
+        assert_eq!(snapshot.wait, Some(true));
+        assert_eq!(snapshot.ms, snapshot.wait_ms);
+        assert!(snapshot.waits.is_none());
+        let mut waits = vec![("codec".to_owned(), 1.), ("disk".to_owned(), 4.2)];
+        span.count_own_wait(8., &mut waits);
+        let done = span.as_record(
+            8.,
+            &waits,
+            snapshot.attrs.clone(),
+            Some(("failed", Some("disconnected"))),
+        );
+        assert_eq!(done.wait_ms, 8.);
+        assert_eq!(done.waits.unwrap()["codec"], 8);
+        assert_eq!(done.attrs, snapshot.attrs);
+        assert_eq!(done.reason.as_deref(), Some("disconnected"));
+        span.end("ok", None);
+        job.end("ok", None);
+    }
 
     #[test]
     fn a_job_and_its_stages_are_written_as_they_end() {

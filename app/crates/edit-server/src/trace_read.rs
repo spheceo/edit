@@ -57,7 +57,7 @@ pub fn read(dir: &Path, since: u64) -> Vec<SpanRecord> {
         out.extend(
             parse(&text)
                 .into_iter()
-                .filter(|span| span.start + span.ms >= since as f64),
+                .filter(|span| span.end() >= since as f64),
         );
     }
     out
@@ -205,53 +205,47 @@ pub fn timeline(spans: &[SpanRecord], query: &str) -> Option<Timeline> {
 /// Stages told after they ended (the engine's, `after`) under the one of them that holds them: only units told
 /// again and again (two or more of a name) move; within 50 ms, the smallest that holds it.
 fn nest_told(mut spans: Vec<SpanRecord>) -> Vec<SpanRecord> {
-    let told: Vec<&SpanRecord> = spans
-        .iter()
-        .filter(|span| span.after == Some(true))
-        .collect();
-    if told.len() < 2 {
-        return spans;
+    let mut units = HashMap::new();
+    let mut told = Vec::new();
+    let mut shortest = 0.0_f64;
+    for (at, span) in spans.iter().enumerate() {
+        if span.after == Some(true) {
+            *units.entry((&span.parent, &span.name)).or_insert(0usize) += 1;
+            shortest = shortest.min(span.ms);
+            told.push((at, span));
+        }
     }
-    let unit = |span: &SpanRecord| {
-        format!(
-            "{}\u{0}{}",
-            span.parent.as_deref().unwrap_or("null"),
-            span.name
-        )
-    };
-    let mut units: HashMap<String, usize> = HashMap::new();
-    for one in &told {
-        *units.entry(unit(one)).or_default() += 1;
-    }
-    let mut moved: HashMap<String, String> = HashMap::new();
-    for (at, one) in told.iter().enumerate() {
-        if units.get(&unit(one)).copied().unwrap_or(0) < 2 {
+    // Sweep in start order. Even a malformed negative duration in an old
+    // log mustn't make us discard a possible parent before its last child.
+    told.sort_by(|(_, a), (_, b)| a.start.total_cmp(&b.start));
+    let mut pending = told.as_slice();
+    let mut active = Vec::new();
+    let mut moved = Vec::new();
+    for &(at, one) in &told {
+        if units.get(&(&one.parent, &one.name)).is_none_or(|n| *n < 2) {
             continue;
         }
-        let mut best: Option<&SpanRecord> = None;
-        for (other_at, other) in told.iter().enumerate() {
-            if other_at == at
-                || other.parent != one.parent
-                || other.name == one.name
-                || other.ms <= one.ms
-            {
-                continue;
-            }
-            if one.start < other.start - 50.0 || one.start + one.ms > other.start + other.ms + 50.0
-            {
-                continue;
-            }
-            if best.is_none_or(|best| other.ms < best.ms) {
-                best = Some(other);
-            }
-        }
-        if let Some(best) = best {
-            moved.insert(one.id.clone(), best.id.clone());
+        let n = pending.partition_point(|(_, s)| s.start - trace::TOLD_SLACK_MS <= one.start);
+        let (begun, rest) = pending.split_at(n);
+        pending = rest;
+        active.extend_from_slice(begun);
+        active.retain(|(_, s)| s.end() + trace::TOLD_SLACK_MS >= one.start + shortest);
+        let best = active
+            .iter()
+            .filter(|(_, other)| {
+                other.ms > one.ms
+                    && other.parent == one.parent
+                    && other.name != one.name
+                    && one.end() <= other.end() + trace::TOLD_SLACK_MS
+            })
+            .min_by(|(a, x), (b, y)| x.ms.total_cmp(&y.ms).then(a.cmp(b)));
+        if let Some((_, parent)) = best {
+            moved.push((at, parent.id.clone()));
         }
     }
-    for span in &mut spans {
-        if let Some(parent) = moved.get(&span.id) {
-            span.parent = Some(parent.clone());
+    for (at, parent) in moved {
+        if let Some(span) = spans.get_mut(at) {
+            span.parent = Some(parent);
         }
     }
     spans
@@ -460,8 +454,7 @@ pub fn where_went(line: &Timeline) -> Vec<Went> {
     };
     let mut seen: HashSet<&str> = HashSet::new();
     // Each span as far as it lies within what it's under, and how deep (walked without recursion).
-    let mut stack: Vec<(&SpanRecord, f64, f64, usize)> =
-        vec![(root, root.start, root.start + root.ms, 0)];
+    let mut stack: Vec<(&SpanRecord, f64, f64, usize)> = vec![(root, root.start, root.end(), 0)];
     while let Some((span, from, to, depth)) = stack.pop() {
         if !seen.insert(span.id.as_str()) {
             continue;
@@ -475,7 +468,7 @@ pub fn where_went(line: &Timeline) -> Vec<Went> {
         });
         for child in children.get(span.id.as_str()).into_iter().flatten().rev() {
             let a = from.max(child.start);
-            let b = to.min(child.start + child.ms);
+            let b = to.min(child.end());
             if b > a {
                 stack.push((child, a, b, depth + 1));
             }
@@ -634,10 +627,7 @@ pub fn stats(spans: &[SpanRecord], filter: &Filter) -> Stats {
         if span.outcome == "running" {
             continue;
         }
-        if filter
-            .since
-            .is_some_and(|since| span.start + span.ms < since as f64)
-        {
+        if filter.since.is_some_and(|since| span.end() < since as f64) {
             continue;
         }
         if !kinds.is_empty() && !kinds.contains(&span.kind.to_lowercase()) {
@@ -1074,6 +1064,29 @@ mod tests {
             max_ms: None,
             after: None,
         }
+    }
+
+    #[test]
+    fn nested_reports_use_the_smallest_sibling_and_keep_ties_stable() {
+        let mut list = vec![
+            span("b", "j", Some("j"), "piece", 200., 10.),
+            span("a", "j", Some("j"), "piece", 100., 10.),
+            span("w", "j", Some("j"), "whole", 0., 240.),
+            span("x", "j", Some("j"), "first", 148., 18.),
+            span("y", "j", Some("j"), "second", 144., 18.),
+            span("z", "j", Some("k"), "unrelated", 100., 11.),
+            span("q", "j", Some("j"), "single", 112., 3.),
+            span("p", "j", Some("k"), "piece", 112., 3.),
+        ];
+        for v in &mut list {
+            v.after = Some(true);
+        }
+        let actual = nest_told(list);
+        let parents: Vec<_> = actual
+            .iter()
+            .map(|s| s.parent.as_deref().unwrap())
+            .collect();
+        assert_eq!(parents, ["x", "x", "j", "j", "j", "k", "j", "k"]);
     }
 
     #[test]

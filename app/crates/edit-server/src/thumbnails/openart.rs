@@ -967,10 +967,7 @@ fn keep_pending(app: &App, key: &str, one: Option<Value>) -> Result<(), String> 
         }
     }
     if let Some(home) = state.home.lock().clone() {
-        if let Err(error) = crate::files::write_atomic(
-            &home.join(PENDING),
-            Value::Object(list.clone()).to_string().as_bytes(),
-        ) {
+        if let Err(error) = crate::files::write_compact_json(&home.join(PENDING), &list) {
             // If a paid job returned an ID but the disk is now full,
             // keep its handle for a retry in this process. The durable
             // submitting marker still guards against a duplicate on restart.

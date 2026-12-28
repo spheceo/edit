@@ -69,11 +69,7 @@ impl History {
             .retain(|r| r.at > new.at.saturating_sub(KEEP) && r.at != new.at);
         self.readings.push(new);
         self.readings.sort_by_key(|r| r.at);
-        files::write_atomic(
-            &home.join("claude-plan.json"),
-            &serde_json::to_vec(self).or_message()?,
-        )
-        .or_message()
+        files::write_compact_json(&home.join("claude-plan.json"), self).or_message()
     }
 }
 

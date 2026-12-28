@@ -42,7 +42,7 @@ use serde_json::{json, Map, Value};
 use super::locks::{self, State};
 use super::{cloud, jobs, scripting, sources, storage, store};
 use crate::cloud::SCRIPT_KEYS;
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, write_atomic, write_compact_json};
 use crate::{diag, App, ResultMessage};
 
 /// Who the relay's footage sweep says archived a script (script-archive-plan.ts `ARCHIVED_BY`).
@@ -187,7 +187,7 @@ fn change_local(data: &Path, id: &str, edit: impl FnOnce(&mut Map<String, Value>
     edit(&mut local);
     all.insert(id.to_owned(), Value::Object(local));
     let _ = std::fs::create_dir_all(data.join("cloud"));
-    let _ = write_atomic(&local_path(data), Value::Object(all).to_string().as_bytes());
+    let _ = write_compact_json(&local_path(data), &all);
 }
 
 /// The rows' archive states, as the cloud's pull reads them.

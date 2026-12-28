@@ -904,8 +904,7 @@ pub fn make_thumbs(
     engine::run_background(&mut command)?;
     std::fs::rename(&tmp, &paths.thumbs).or_message()?;
     let meta = json!({ "count": count, "interval": interval });
-    edit_engine::util::write_atomic(&paths.thumbs_meta, meta.to_string().as_bytes())
-        .or_message()?;
+    crate::files::write_compact_json(&paths.thumbs_meta, &meta).or_message()?;
     u32::try_from(count).or_message()
 }
 

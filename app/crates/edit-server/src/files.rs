@@ -213,6 +213,36 @@ pub(crate) fn ensure_parent(path: &Path) -> std::io::Result<()> {
     path.parent().map_or(Ok(()), std::fs::create_dir_all)
 }
 
+/// Write compact JSON into an existing directory. In particular, a background
+/// save must not recreate a project that was removed while the work ran.
+/// Finish serializing before replacing any previous, readable copy.
+pub(crate) fn write_compact_json(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    write_atomic(path, &bytes)
+}
+
+#[test]
+fn compact_json_recovers_from_a_failed_save_without_replacing_the_last_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kept/state.json");
+    let value = serde_json::json!({"label":"🎥\nword","data":[true,1.25,null]});
+    assert_eq!(
+        write_compact_json(&path, &value).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    ensure_parent(&path).unwrap();
+    write_compact_json(&path, &value).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), value.to_string());
+    let unsupported = std::collections::BTreeMap::from([((1, 2), 4)]);
+    assert!(write_compact_json(&path, &unsupported).is_err());
+    assert_eq!(read_json(&path).as_ref(), Some(&value));
+    write_compact_json(&path, &vec![1, 2]).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"[1,2]");
+}
+
 /// Save a JSON state file, including its parent when this is the first save.
 pub(crate) fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;

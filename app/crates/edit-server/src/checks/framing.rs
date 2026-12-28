@@ -173,7 +173,7 @@ fn find(media: &Media, file: &Path) -> Result<(), String> {
     KNOWN.lock().insert(media.path.clone(), found);
     crate::files::ensure_parent(file).or_message()?;
     let kept = json!({ "left": found.left, "right": found.right, "top": found.top, "bottom": found.bottom });
-    edit_engine::util::write_atomic(file, kept.to_string().as_bytes()).or_message()
+    crate::files::write_compact_json(file, &kept).or_message()
 }
 
 /// A picture over its alpha (a cleaned strip, an effect's subtitles) is see-through round what it draws.

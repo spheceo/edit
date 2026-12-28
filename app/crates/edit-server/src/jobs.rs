@@ -35,7 +35,7 @@ use serde_json::{json, Map, Value};
 
 use crate::accounts::who::Who;
 use crate::failure::{self, Failure, Kind as FailureKind};
-use crate::files::{now_ms, read_state, write_atomic};
+use crate::files::{now_ms, read_state, write_atomic, write_compact_json};
 use crate::{diag, ResultMessage};
 
 /// Cut short this many times in a row without ending or getting further: it waits and is tried again by itself.
@@ -1466,7 +1466,7 @@ impl Inner {
     /// Noted just before Edit restarts itself on purpose: the next start carries every job on without counting it.
     pub fn planned_restart(&self) {
         let note = json!({ "at": now_ms(), "pid": std::process::id() });
-        if let Err(error) = write_atomic(&self.restart_note(), note.to_string().as_bytes()) {
+        if let Err(error) = write_compact_json(&self.restart_note(), &note) {
             diag::warn!("jobs", "couldn't note the planned restart: {error}");
         }
     }
@@ -1760,7 +1760,7 @@ impl Inner {
         let mut next = self.held();
         crate::extend_unique(&mut next, kinds);
         let note = json!({ "kinds": next, "at": now_ms() });
-        if let Err(error) = write_atomic(&self.held_file(), note.to_string().as_bytes()) {
+        if let Err(error) = write_compact_json(&self.held_file(), &note) {
             diag::warn!("jobs", "couldn't hold the work back: {error}");
         }
         next

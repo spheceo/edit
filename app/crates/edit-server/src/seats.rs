@@ -613,10 +613,8 @@ pub fn read(file: &Path) -> Option<Value> {
 
 /// Keeps an answer; one that can't be written is worked out again next time.
 pub fn write(file: &Path, value: &Value) {
-    let written = file
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| crate::files::write_atomic(file, value.to_string().as_bytes()));
+    let written = crate::files::ensure_parent(file)
+        .and_then(|()| crate::files::write_compact_json(file, value));
     diag::warn_on_err!("watch", written, "keeping {}", file.display());
 }
 

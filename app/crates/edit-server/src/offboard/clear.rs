@@ -1346,7 +1346,7 @@ impl Clearing {
         if changed {
             step();
             let at = cloud.join("ledger.json");
-            if crate::files::write_atomic(&at, ledger.to_string().as_bytes()).is_err() {
+            if crate::files::write_compact_json(&at, &ledger).is_err() {
                 self.stick(SCRIPTS, &at);
             }
         }
@@ -1419,12 +1419,7 @@ impl Clearing {
                 step();
                 if all.is_empty() {
                     self.remove(&list, EXPORTS);
-                } else if crate::files::write_atomic(
-                    &list,
-                    Value::Object(all).to_string().as_bytes(),
-                )
-                .is_err()
-                {
+                } else if crate::files::write_compact_json(&list, &all).is_err() {
                     self.stick(EXPORTS, &list);
                 }
             }

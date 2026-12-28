@@ -243,7 +243,7 @@ impl Support {
             saved.put_if_object("unverified", json!(true));
         }
         let _ = crate::files::ensure_parent(&self.file);
-        if let Err(error) = crate::files::write_atomic(&self.file, saved.to_string().as_bytes()) {
+        if let Err(error) = crate::files::write_compact_json(&self.file, &saved) {
             diag::warn!("claude", "saving the diagnosis: {error}");
         }
     }

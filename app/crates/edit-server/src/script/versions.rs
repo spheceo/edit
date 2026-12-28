@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, write_compact_json};
 use crate::ids::uuid;
 
 /// Edits by one author this close together are one version.
@@ -257,16 +257,10 @@ pub fn keep_overtaken(dir: &Path, ours: &Value, line: &str) -> bool {
         std::fs::create_dir_all(&root)?;
         let mut versions = list(dir);
         let id = uuid();
-        write_atomic(
-            &root.join(format!("{id}.json")),
-            ours.to_string().as_bytes(),
-        )?;
+        write_compact_json(&root.join(format!("{id}.json")), ours)?;
         versions.push(json!({"id": id, "at": now_ms(), "author": "kept", "summary": line}));
         trim(&root, &mut versions);
-        write_atomic(
-            &root.join("index.json"),
-            Value::Array(versions).to_string().as_bytes(),
-        )
+        write_compact_json(&root.join("index.json"), &versions)
     })()
     .is_ok()
 }
@@ -294,10 +288,7 @@ pub fn carry_kept(dir: &Path, kept: &[Value]) {
         let at = |one: &Value| one.number_or_zero("at");
         at(a).total_cmp(&at(b))
     });
-    let _ = write_atomic(
-        &folder(dir).join("index.json"),
-        Value::Array(versions).to_string().as_bytes(),
-    );
+    let _ = write_compact_json(&folder(dir).join("index.json"), &versions);
 }
 
 fn record(
@@ -309,12 +300,8 @@ fn record(
 ) -> std::io::Result<()> {
     let root = folder(dir);
     std::fs::create_dir_all(&root)?;
-    let put = |id: &str, snapshot: &Value| {
-        write_atomic(
-            &root.join(format!("{id}.json")),
-            snapshot.to_string().as_bytes(),
-        )
-    };
+    let put =
+        |id: &str, snapshot: &Value| write_compact_json(&root.join(format!("{id}.json")), snapshot);
     let mut versions = list(dir);
     let now = now_ms();
     // The first recorded edit keeps the script as it was before it too.
@@ -367,10 +354,7 @@ fn record(
         versions.push(Value::Object(version));
     }
     trim(&root, &mut versions);
-    write_atomic(
-        &root.join("index.json"),
-        Value::Array(versions).to_string().as_bytes(),
-    )
+    write_compact_json(&root.join("index.json"), &versions)
 }
 
 /// The oldest versions past KEPT go; a Mac's version kept from an overtake ("kept") never does.

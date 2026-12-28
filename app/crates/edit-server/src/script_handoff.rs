@@ -30,7 +30,7 @@ use axum::Router;
 use edit_core::{ScriptBlock, ScriptComment, Settings, Style};
 use serde_json::{json, Map, Value};
 
-use crate::files::write_atomic;
+use crate::files::write_compact_json;
 use crate::http::error::bad;
 use crate::script::preview::{self, Parsed};
 use crate::script::store;
@@ -67,11 +67,7 @@ pub fn forget_project(home: &Path, project: &str) -> Result<Vec<String>, String>
     for script in &gone {
         made.remove(script);
     }
-    write_atomic(
-        &imports_file(home),
-        Value::Object(made).to_string().as_bytes(),
-    )
-    .or_message()?;
+    write_compact_json(&imports_file(home), &made).or_message()?;
     Ok(gone)
 }
 
@@ -520,7 +516,7 @@ fn carry_names(app: &App, script: &str, project: &str) {
             .collect();
         if !articles.is_empty() {
             if let Err(e) = std::fs::create_dir_all(app.store.home().join("research").join(project))
-                .and_then(|()| write_atomic(&path, json!(articles).to_string().as_bytes()))
+                .and_then(|()| write_compact_json(&path, &json!(articles)))
             {
                 diag::warn!("script", "{project}: carrying research: {e}");
             }
@@ -761,11 +757,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     crate::project_script::start(app, &project, false);
     let mut made = imports(app.store.home());
     made.insert(id.to_owned(), json!(project));
-    write_atomic(
-        &imports_file(app.store.home()),
-        Value::Object(made).to_string().as_bytes(),
-    )
-    .or_message()?;
+    write_compact_json(&imports_file(app.store.home()), &made).or_message()?;
     diag::info!(
         "script",
         "{title}: imported from script mode ({count} blocks)"

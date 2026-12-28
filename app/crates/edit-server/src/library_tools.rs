@@ -270,11 +270,9 @@ fn for_library(dir: &Path) -> Result<(), String> {
 
 /// Notes that the folder `dir` is library item `name`.
 fn note_from(dir: &Path, name: &str, version: &Version) -> Result<(), String> {
-    crate::files::write_atomic(
+    crate::files::write_compact_json(
         &dir.join(effects::FROM),
-        json!({ "name": name, "key":version.key, "n":version.n })
-            .to_string()
-            .as_bytes(),
+        &json!({ "name": name, "key":version.key, "n":version.n }),
     )
     .or_message()
 }

@@ -38,7 +38,7 @@ use serde_json::{json, Map, Value};
 
 use crate::cloud_media;
 use crate::diag;
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, write_compact_json};
 use crate::jobs::{Resume, Resumers};
 use crate::App;
 
@@ -93,12 +93,8 @@ fn change(app: &App, edit: impl FnOnce(&mut BTreeMap<String, Here>)) {
     let _held = app.archive.file.lock();
     let mut all = archived(home);
     edit(&mut all);
-    let written = std::fs::create_dir_all(home.join("cloud")).and_then(|()| {
-        write_atomic(
-            &file(home),
-            serde_json::to_string(&all).unwrap_or_default().as_bytes(),
-        )
-    });
+    let written = std::fs::create_dir_all(home.join("cloud"))
+        .and_then(|()| write_compact_json(&file(home), &all));
     diag::warn_on_err!("cloud", written, "noting the archived projects");
 }
 

@@ -40,7 +40,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::exports::TurnAsk;
-use crate::files::{is_file, now_ms, write_atomic};
+use crate::files::{is_file, now_ms, write_compact_json};
 use crate::playback_stream::{self, Found};
 use crate::App;
 
@@ -748,10 +748,7 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
                         before.whole,
                     )
                 {
-                    let _ = write_atomic(
-                        &record_file(&previous_file(app, id)),
-                        &serde_json::to_vec(&before).unwrap_or_default(),
-                    );
+                    let _ = write_compact_json(&record_file(&previous_file(app, id)), &before);
                 }
             }
             if found.is_some() {
@@ -781,10 +778,7 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
                 key: key.clone(),
             };
             let mut state = app.playback.state.lock();
-            let _ = write_atomic(
-                &record_file(&file(app, id)),
-                &serde_json::to_vec(&made).unwrap_or_default(),
-            );
+            let _ = write_compact_json(&record_file(&file(app, id)), &made);
             state.made.insert(id.to_owned(), made);
             drop(state);
             let how = if let Some(key) = key {

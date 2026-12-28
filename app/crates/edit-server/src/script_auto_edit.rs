@@ -16,7 +16,7 @@ use axum::Json;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, write_compact_json};
 use crate::http::error::bad;
 use crate::script::store;
 use crate::{diag, App};
@@ -32,10 +32,7 @@ fn read(home: &Path) -> Map<String, Value> {
 }
 
 fn write(home: &Path, waiting: &Map<String, Value>) {
-    if let Err(error) = write_atomic(
-        &file_of(home),
-        Value::Object(waiting.clone()).to_string().as_bytes(),
-    ) {
+    if let Err(error) = write_compact_json(&file_of(home), waiting) {
         diag::warn!("script", "keeping the queued edits: {error}");
     }
 }

@@ -254,7 +254,7 @@ pub async fn reconcile(app: &App, seen: &[Seen], dir: &Path) -> Option<Reconcile
         let dir = dir.to_path_buf();
         let written = crate::spawn_blocking(move || {
             std::fs::create_dir_all(&dir)?;
-            crate::files::write_atomic(&file, keep.to_string().as_bytes())
+            crate::files::write_compact_json(&file, &keep)
         })
         .await;
         if let Ok(Err(error)) = written {

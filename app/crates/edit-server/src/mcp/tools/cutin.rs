@@ -127,7 +127,7 @@ pub(crate) async fn scan(media: &Media, start: f64) -> Option<f64> {
             let mut all = openings(&file);
             all.insert(key, cut);
             std::fs::create_dir_all(dir).or_message()?;
-            edit_engine::util::write_atomic(&file, json!(all).to_string().as_bytes()).or_message()
+            crate::files::write_compact_json(&file, &json!(all)).or_message()
         })
         .await;
     }

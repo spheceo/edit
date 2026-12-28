@@ -669,15 +669,8 @@ fn save(media: &Media, state: &State) {
     let Some(file) = state_file(&media.path) else {
         return;
     };
-    let written = file
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            crate::files::write_atomic(
-                &file,
-                serde_json::to_string(state).unwrap_or_default().as_bytes(),
-            )
-        });
+    let written = crate::files::ensure_parent(&file)
+        .and_then(|()| crate::files::write_compact_json(&file, state));
     diag::warn_on_err!(
         "media",
         written,

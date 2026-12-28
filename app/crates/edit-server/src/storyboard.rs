@@ -14,7 +14,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::files::write_atomic;
+use crate::files::write_compact_json;
 use crate::{App, ResultMessage};
 
 /// A sheet's frames across and down.
@@ -115,11 +115,7 @@ fn make(id: &str, path: &Path, stamp: &str, width: u32, height: u32) -> Result<(
             height,
             times,
         };
-        write_atomic(
-            &into.join("board.json"),
-            &serde_json::to_vec(&board).unwrap_or_default(),
-        )
-        .or_message()?;
+        write_compact_json(&into.join("board.json"), &board).or_message()?;
         Ok(count)
     })();
     let count = match cut {

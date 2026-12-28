@@ -183,7 +183,7 @@ async fn cases_of(app: &App, file: &str, words: &[Word], length: f64) -> Result<
         cases: read_answer(&answer, &lines)?,
     };
     std::fs::create_dir_all(dir).or_message()?;
-    crate::files::write_atomic(&path, &serde_json::to_vec(&saved).or_message()?).or_message()?;
+    crate::files::write_compact_json(&path, &saved).or_message()?;
     Ok(saved.cases)
 }
 

@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
 
-use crate::files::write_atomic;
+use crate::files::write_compact_json;
 
 /// How far each new measurement moves its figure.
 const PULL: f64 = 0.4;
@@ -69,9 +69,7 @@ fn note(home: &Path, key: &str, value: f64) {
     now.insert(key.to_owned(), Value::from(next));
     kept().lock().insert(home.to_path_buf(), now.clone());
     // Kept for this run when it can't be written.
-    let _ = serde_json::to_vec(&Value::Object(now))
-        .map_err(std::io::Error::other)
-        .and_then(|text| write_atomic(&file(home), &text));
+    let _ = write_compact_json(&file(home), &now);
 }
 
 pub fn note_graphic(home: &Path, map: bool, frames: u64, seconds: f64) {

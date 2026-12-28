@@ -21,7 +21,7 @@ use tokio::sync::{watch, Notify};
 use super::live::Turn;
 use super::{chat, store};
 use crate::diag;
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, write_compact_json};
 
 pub const STOPPED: &str = "Stopped by you. Completed work is saved.";
 pub(super) const INTERRUPTED: &str =
@@ -232,7 +232,7 @@ fn keep(data: &Path, id: &str, status: &Value) {
     if !path.parent().is_some_and(Path::is_dir) {
         return;
     }
-    if let Err(error) = write_atomic(&path, status.to_string().as_bytes()) {
+    if let Err(error) = write_compact_json(&path, status) {
         diag::warn!("script", "{id}: saving the script job: {error}");
     }
 }

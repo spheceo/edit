@@ -348,8 +348,7 @@ pub(crate) fn stop(app: &App, id: &str) -> Result<bool, String> {
         let dir = store::script_dir(&data, id)?;
         let path = dir.join("build.json");
         let status = json!({"running":false,"stage":"Stopped","error":super::jobs::STOPPED,"finishedAt":now_ms()});
-        crate::files::write_atomic(&path, status.to_string().as_bytes())
-            .map_err(|e| e.to_string())?;
+        crate::files::write_compact_json(&path, &status).map_err(|e| e.to_string())?;
     }
     Ok(running || pending)
 }

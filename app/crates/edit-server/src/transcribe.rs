@@ -1202,7 +1202,7 @@ where
         "transcript": serde_json::from_str::<Value>(&transcript.serialize()).unwrap_or(Value::Null),
     });
     let _ = crate::files::ensure_parent(file);
-    if let Err(error) = crate::files::write_atomic(file, written.to_string().as_bytes()) {
+    if let Err(error) = crate::files::write_compact_json(file, &written) {
         diag::warn!(
             "media",
             "keeping what was heard in {}: {error}",
@@ -1449,7 +1449,7 @@ async fn job_hearing(
                 })?;
             let (id, request) = start_job(app, &key, keyterms, again).await?;
             let job = json!({ "id": id, "request": request, "key": key, "tag": tag, "at": now });
-            if let Err(error) = crate::files::write_atomic(file, job.to_string().as_bytes()) {
+            if let Err(error) = crate::files::write_compact_json(file, &job) {
                 diag::warn!("media", "keeping its job in {}: {error}", file.display());
             }
             diag::info!(

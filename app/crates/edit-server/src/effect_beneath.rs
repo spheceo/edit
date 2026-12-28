@@ -471,10 +471,7 @@ fn read_adopted(cache: &Path) -> Map<String, Value> {
 
 fn write_adopted(cache: &Path, adopted: &Map<String, Value>) {
     let _ = std::fs::create_dir_all(cache);
-    let _ = crate::files::write_atomic(
-        &cache.join(ADOPTED),
-        Value::Object(adopted.clone()).to_string().as_bytes(),
-    );
+    let _ = crate::files::write_compact_json(&cache.join(ADOPTED), adopted);
 }
 
 /// A mark made here is what was beneath: only a change from it makes it again.

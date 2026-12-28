@@ -124,7 +124,7 @@ fn kept<T: serde::de::DeserializeOwned>(source: &Path, file: &str) -> Option<T> 
 fn keep(source: &Path, file: &str, value: &Value) -> Result<(), String> {
     let dir = edit_engine::util::media_cache(source).ok_or("no media cache")?;
     std::fs::create_dir_all(&dir).or_message()?;
-    edit_engine::util::write_atomic(&dir.join(file), value.to_string().as_bytes()).or_message()
+    crate::files::write_compact_json(&dir.join(file), value).or_message()
 }
 
 #[derive(serde::Deserialize)]

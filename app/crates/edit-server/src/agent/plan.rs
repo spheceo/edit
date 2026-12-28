@@ -420,10 +420,7 @@ pub fn record(home: &Path, label: &str, usd: f64, now: u64, ms: u64, session: Op
                 .iter()
                 .map(|(id, total)| json!([id, super::chat::js_number(*total)]))
                 .collect();
-            let _ = crate::files::write_atomic(
-                &sessions_file,
-                Value::Array(text).to_string().as_bytes(),
-            );
+            let _ = crate::files::write_compact_json(&sessions_file, &text);
             spent
         }
         None if usd.is_finite() => usd,
@@ -461,7 +458,7 @@ pub fn record(home: &Path, label: &str, usd: f64, now: u64, ms: u64, session: Op
         }
     }
     keep_days(&mut days);
-    let _ = crate::files::write_atomic(&usage_file, Value::Object(days).to_string().as_bytes());
+    let _ = crate::files::write_compact_json(&usage_file, &days);
     spent
 }
 
@@ -478,7 +475,7 @@ pub fn limit_hit(home: &Path, now: u64) {
         day.insert("limits".to_owned(), json!(limits));
     }
     keep_days(&mut days);
-    let _ = crate::files::write_atomic(&usage_file, Value::Object(days).to_string().as_bytes());
+    let _ = crate::files::write_compact_json(&usage_file, &days);
 }
 
 fn keep_days(days: &mut Map<String, Value>) {

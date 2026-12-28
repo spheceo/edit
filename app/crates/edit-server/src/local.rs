@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, write_atomic, write_compact_json};
 use crate::store::{compact, parse, valid_id};
 use crate::ResultMessage;
 
@@ -167,10 +167,7 @@ pub fn give_first_prompt(home: &Path, project: &str, text: &str) -> std::io::Res
         project.to_owned(),
         serde_json::json!({ "text": text, "at": now_ms() }),
     );
-    write_atomic(
-        &first_prompts_file(home),
-        Value::Object(waiting).to_string().as_bytes(),
-    )
+    write_compact_json(&first_prompts_file(home), &waiting)
 }
 
 /// `project`'s first message went, or its project did (blocking).
@@ -180,10 +177,7 @@ pub fn forget_first_prompt(home: &Path, project: &str) -> std::io::Result<()> {
     if waiting.remove(project).is_none() {
         return Ok(());
     }
-    write_atomic(
-        &first_prompts_file(home),
-        Value::Object(waiting).to_string().as_bytes(),
-    )
+    write_compact_json(&first_prompts_file(home), &waiting)
 }
 
 /// The first message still waiting for `project`, if any (blocking).

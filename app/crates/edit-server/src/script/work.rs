@@ -372,10 +372,7 @@ pub(super) fn speaker_check(dir: &Path) -> Option<Value> {
 fn applied(dir: &Path) {
     if let Some(mut status) = speaker_check(dir) {
         store::object(&mut status).put("needsApply", false);
-        let _ = crate::files::write_atomic(
-            &dir.join("watch/status.json"),
-            status.to_string().as_bytes(),
-        );
+        let _ = crate::files::write_compact_json(&dir.join("watch/status.json"), &status);
     }
 }
 

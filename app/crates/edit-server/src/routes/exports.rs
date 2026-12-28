@@ -39,7 +39,7 @@ use serde_json::{json, Value};
 
 use crate::export_capacity::THIS_MACHINE;
 use crate::exports::{self, Extra};
-use crate::files::{expand_home, is_file, now_ms, write_atomic};
+use crate::files::{expand_home, is_file, now_ms, write_compact_json};
 use crate::http::body::{bad_shape, kind_of, Body};
 use crate::http::error::{bad, bad_if, bad_query, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
@@ -486,10 +486,7 @@ pub(super) fn viewed_at(home: &FilePath, now: u64) -> u64 {
 }
 
 fn mark_viewed(home: &FilePath, now: u64) -> u64 {
-    let _ = write_atomic(
-        &home.join(VIEWED),
-        json!({ "at": now }).to_string().as_bytes(),
-    );
+    let _ = write_compact_json(&home.join(VIEWED), &json!({ "at": now }));
     now
 }
 

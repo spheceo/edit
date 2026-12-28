@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::changes::Changes;
 use crate::events::{Event, Events, ProjectChange};
-use crate::files::{is_file, next_file_id, now_ms, write_atomic};
+use crate::files::{is_file, next_file_id, now_ms, write_atomic, write_compact_json};
 
 /// How often a project's previous version is kept, and how many are kept.
 const HISTORY_EVERY_MS: u64 = 10 * 60 * 1000;
@@ -460,12 +460,7 @@ impl Store {
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| {
-                write_atomic(
-                    &path,
-                    serde_json::json!({ "rev": rev, "hash": hash })
-                        .to_string()
-                        .as_bytes(),
-                )
+                write_compact_json(&path, &serde_json::json!({ "rev": rev, "hash": hash }))
             });
         if let Err(error) = written {
             // The next start then gives the file a revision nobody holds: a reload, never a wrong match.
@@ -559,9 +554,7 @@ impl Store {
                 .map(|(id, cached)| (id.clone(), cached.clone()))
                 .collect(),
         };
-        let written = serde_json::to_vec(&kept)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| write_atomic(&self.summaries_path(), &bytes));
+        let written = write_compact_json(&self.summaries_path(), &kept);
         crate::diag::warn_on_err!("store", written, "keeping the summaries");
     }
 

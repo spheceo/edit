@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::files::{now_ms, user_home, write_atomic};
+use crate::files::{now_ms, user_home, write_atomic, write_compact_json};
 
 /// This build as people see it: `nightly-12`, `v1.2.3`, or the crate's version in a dev build.
 pub fn current_build() -> &'static str {
@@ -107,8 +107,7 @@ pub fn mark_running(home: &Path, port: u16, token: &str) {
     let dir = home.join("logs");
     let path = dir.join("running.json");
     let mark = json!({ "pid": std::process::id(), "started": now_ms(), "build": current_build(), "port": port, "token": token });
-    let written = std::fs::create_dir_all(&dir)
-        .and_then(|()| write_atomic(&path, mark.to_string().as_bytes()));
+    let written = std::fs::create_dir_all(&dir).and_then(|()| write_compact_json(&path, &mark));
     match written {
         Ok(()) => restrict(&path),
         Err(error) => crate::diag::warn!("edit", "couldn't mark this run as running: {error}"),

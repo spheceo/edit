@@ -103,11 +103,9 @@ fn keep(cache: &Path, key: &str, share: Known) {
         share.map_or(Value::Null, |share| json!(share)),
     );
     let _ = std::fs::create_dir_all(cache);
-    let _ = crate::files::write_atomic(
+    let _ = crate::files::write_compact_json(
         &cache_file(cache),
-        Value::Object(kept.into_iter().collect())
-            .to_string()
-            .as_bytes(),
+        &Value::Object(kept.into_iter().collect()),
     );
 }
 

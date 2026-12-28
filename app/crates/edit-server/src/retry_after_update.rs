@@ -5,7 +5,7 @@ use crate::fields::Fields as _;
 use crate::{
     config::current_build,
     exports, failure,
-    files::{now_ms, write_atomic},
+    files::{now_ms, write_compact_json},
     jobs::{Job, Jobs, State},
     reviews, App,
 };
@@ -62,10 +62,7 @@ fn note(jobs: &Jobs, build: &str, now: u64) -> std::io::Result<()> {
             jobs.queue_retry(&j.key, retry);
         }
     }
-    write_atomic(
-        &path,
-        json!({"build":build,"at":now}).to_string().as_bytes(),
-    )
+    write_compact_json(&path, &json!({"build":build,"at":now}))
 }
 
 fn next(jobs: &Jobs, build: &str) -> Option<Job> {

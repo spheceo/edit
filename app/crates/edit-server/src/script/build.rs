@@ -1084,7 +1084,7 @@ fn keep_progress(path: &Path, key: &str, cost: f64, outline: &Outline, sections:
             .collect();
         store::object(&mut kept).put("sections", json!(written));
     }
-    if let Err(error) = crate::files::write_atomic(path, kept.to_string().as_bytes()) {
+    if let Err(error) = crate::files::write_compact_json(path, &kept) {
         diag::warn!("script", "a build's progress wasn't kept: {error}");
     }
 }

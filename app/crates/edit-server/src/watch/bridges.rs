@@ -266,10 +266,9 @@ pub async fn settle(
             let found = answered(&value, shown.len(), candidates.len())
                 .ok_or_else(|| "the answer doesn't answer the lines".to_owned())?;
             let keep = file.clone();
-            let written = crate::spawn_blocking(move || {
-                crate::files::write_atomic(&keep, value.to_string().as_bytes())
-            })
-            .await;
+            let written =
+                crate::spawn_blocking(move || crate::files::write_compact_json(&keep, &value))
+                    .await;
             if let Ok(Err(error)) = written {
                 diag::warn!("watch", "couldn't keep the second look: {error}");
             }

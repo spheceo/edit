@@ -65,7 +65,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cloud_media::{self, Record};
 use crate::failure::{self, Failure};
-use crate::files::{is_file, now_ms, write_atomic};
+use crate::files::{is_file, now_ms, write_compact_json};
 use crate::jobs::{self, Resume, Resumers, State};
 use crate::{diag, App, ResultMessage};
 
@@ -884,7 +884,7 @@ fn note_stopped(home: &Path, key: &str) {
     };
     let path = stopped_file(home);
     let _ = crate::files::ensure_parent(&path);
-    if let Err(why) = write_atomic(&path, json!(kept).to_string().as_bytes()) {
+    if let Err(why) = write_compact_json(&path, &json!(kept)) {
         diag::warn!("cloud", "keeping {key}'s cancel: {why}");
     }
 }

@@ -55,7 +55,7 @@ pub(crate) fn edit<T>(
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("{}: {error}", parent.display()))?;
         }
-        crate::files::write_atomic(path, state.to_string().as_bytes())
+        crate::files::write_compact_json(path, &state)
             .map_err(|error| format!("Saving {}: {error}", path.display()))?;
     }
     Ok((out, state))

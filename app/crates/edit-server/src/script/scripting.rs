@@ -859,7 +859,7 @@ fn remember(dir: &Path, asked: &Message) {
     if let Ok(script) = read(dir) {
         let saved =
             json!({"request":asked,"clips":script.get("clips"),"at":crate::files::now_ms()});
-        let _ = crate::files::write_atomic(&dir.join(RESUME), saved.to_string().as_bytes());
+        let _ = crate::files::write_compact_json(&dir.join(RESUME), &saved);
     }
 }
 

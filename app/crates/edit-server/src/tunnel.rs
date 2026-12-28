@@ -671,7 +671,7 @@ fn write_pid(home: &Path, pid: u32, program: &Path, metrics: u16) {
     let data =
         json!({"pid": pid, "program": program, "metrics": metrics, "fingerprint": fingerprint});
     let written = std::fs::create_dir_all(home.join("run"))
-        .and_then(|()| crate::files::write_atomic(&pid_file(home), data.to_string().as_bytes()));
+        .and_then(|()| crate::files::write_compact_json(&pid_file(home), &data));
     diag::warn_on_err!("tunnel", written, "keeping cloudflared's pid");
 }
 
@@ -961,10 +961,8 @@ pub fn hold_lock(home: &Path, file: &Path, pid: u32, is_alive: impl Fn(u32) -> b
         return false;
     }
     let mine = json!({ "pid": pid, "home": home, "rank": rank });
-    let written = file
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| crate::files::write_atomic(file, mine.to_string().as_bytes()));
+    let written = crate::files::ensure_parent(file)
+        .and_then(|()| crate::files::write_compact_json(file, &mine));
     if let Err(error) = written {
         diag::warn!("tunnel", "the tunnel's lock: {error}");
         return false;

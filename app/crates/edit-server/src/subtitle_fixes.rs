@@ -330,15 +330,8 @@ impl Kept {
             return;
         }
         let target = file(home, id);
-        let written = target
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| {
-                crate::files::write_atomic(
-                    &target,
-                    &serde_json::to_vec(self).map_err(std::io::Error::other)?,
-                )
-            });
+        let written = crate::files::ensure_parent(&target)
+            .and_then(|()| crate::files::write_compact_json(&target, self));
         crate::diag::warn_on_err!("subtitles", written, "{id}: keeping a hand fix");
     }
 

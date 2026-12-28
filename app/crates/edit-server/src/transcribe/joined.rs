@@ -131,8 +131,7 @@ pub(crate) async fn hear(
     let (dir, lengths) = audio_of(source, spans, work).await?;
     let audio = dir.path().join("joined.ogg");
     let duration = lengths.iter().sum::<f64>() + lengths.len().saturating_sub(1) as f64;
-    crate::files::write_atomic(&lengths_file, json!(lengths).to_string().as_bytes())
-        .or_message()?;
+    crate::files::write_compact_json(&lengths_file, &json!(lengths)).or_message()?;
     let heard = hear_file(
         app,
         &app.hearing.timing(),

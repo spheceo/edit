@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, write_compact_json};
 use crate::kinds::SignedIn;
 use crate::service::ServiceError;
 use crate::{diag, App};
@@ -835,10 +835,9 @@ impl<S: Doc> TeamDocs<S> {
             state.rows = Some(rows);
             state.listed_at = now();
             if let (Some(dir), Some(rows)) = (&state.dir, &state.rows) {
-                if let Err(error) = write_atomic(
-                    &dir.join(LIST),
-                    serde_json::json!({ "rows": rows }).to_string().as_bytes(),
-                ) {
+                if let Err(error) =
+                    write_compact_json(&dir.join(LIST), &serde_json::json!({ "rows": rows }))
+                {
                     diag::warn!(S::KIND, "couldn't keep the list here: {error}");
                 }
             }
@@ -1249,9 +1248,7 @@ fn take<T: Doc>(
 
 fn save<T: Doc>(dir: Option<&Path>, held: &Held<T>) {
     let Some(dir) = dir else { return };
-    let saved = serde_json::to_vec(held)
-        .map_err(std::io::Error::other)
-        .and_then(|bytes| write_atomic(&dir.join(file_name(held.body.id())), &bytes));
+    let saved = write_compact_json(&dir.join(file_name(held.body.id())), held);
     diag::warn_on_err!(
         "team-docs",
         saved,

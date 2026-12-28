@@ -281,7 +281,7 @@ where
     };
     let mut now = read();
     now.insert(key.to_owned(), answer.clone());
-    let _ = crate::files::write_atomic(&path, Value::Object(now).to_string().as_bytes());
+    let _ = crate::files::write_compact_json(&path, &now);
     Ok(Some(answer))
 }
 

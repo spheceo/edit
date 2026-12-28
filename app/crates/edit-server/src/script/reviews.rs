@@ -27,7 +27,7 @@ use serde_json::{json, Map, Value};
 
 use super::{blocks, cloud, store};
 use crate::cloud::SCRIPT_KEYS;
-use crate::files::{now_ms, optional_json, write_atomic};
+use crate::files::{now_ms, optional_json, write_compact_json};
 use crate::review_notes;
 use crate::{diag, App};
 
@@ -869,11 +869,9 @@ fn read_shared(dir: &Path) -> Option<Value> {
 }
 
 fn keep_shared(dir: &Path, version: i64, texts: Map<String, Value>) {
-    let _ = write_atomic(
+    let _ = write_compact_json(
         &dir.join(SHARED_TEXT),
-        json!({"version": version, "blocks": texts})
-            .to_string()
-            .as_bytes(),
+        &json!({"version": version, "blocks": texts}),
     );
 }
 

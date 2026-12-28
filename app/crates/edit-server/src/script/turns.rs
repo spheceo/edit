@@ -29,7 +29,7 @@ use super::finder::clock;
 use super::tidy::{self, part_at, Word};
 use super::{research, store};
 use crate::ask_claude::{self, Question, OPUS};
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, write_compact_json};
 use crate::subtitles::TimedWord;
 use crate::{diag, App};
 
@@ -152,7 +152,7 @@ async fn ask_model(
     };
     let question = Question::new(model, SYSTEM, prompt, label).with_schema(schema);
     let answer = ask_claude::ask_json(app, question).await?;
-    let _ = write_atomic(&file, answer.to_string().as_bytes());
+    let _ = write_compact_json(&file, &answer);
     Ok((answer, false))
 }
 
@@ -541,7 +541,7 @@ fn as_heard(kept: &Path, words: &[Value]) -> Vec<Value> {
     {
         return saved;
     }
-    let _ = write_atomic(&heard, json!(words).to_string().as_bytes());
+    let _ = write_compact_json(&heard, &json!(words));
     words.to_vec()
 }
 

@@ -63,7 +63,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cloud::{valid_key, Verb};
 use crate::cloud_blocks::{Sign, Source};
-use crate::files::{is_file, next_file_id, now_ms, write_atomic};
+use crate::files::{is_file, next_file_id, now_ms, write_atomic, write_compact_json};
 use crate::http::host::{PLAYBACK_ROUTE, READER_PREFIX};
 use crate::jobs::{Job, Resume, Resumers};
 use crate::media::{cloud_local_path, playback_key, probe_of, stream_key};
@@ -3162,14 +3162,8 @@ pub fn set_no_footage(home: &Path, id: &str, on: bool) {
     }
     let mut sorted: Vec<String> = ids.into_iter().collect();
     sorted.sort();
-    let written = std::fs::create_dir_all(home.join("cloud")).and_then(|()| {
-        write_atomic(
-            &home.join("cloud").join("no-footage.json"),
-            serde_json::to_string(&sorted)
-                .unwrap_or_default()
-                .as_bytes(),
-        )
-    });
+    let written = std::fs::create_dir_all(home.join("cloud"))
+        .and_then(|()| write_compact_json(&home.join("cloud").join("no-footage.json"), &sorted));
     diag::warn_on_err!("cloud", written, "noting {id}'s footage");
 }
 

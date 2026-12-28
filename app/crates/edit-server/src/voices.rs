@@ -24,7 +24,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, write_atomic, write_compact_json};
 use crate::transcribe::{Transcript, Word};
 use crate::{diag, hearing_log as log, App};
 
@@ -264,11 +264,9 @@ async fn heard_by_key(app: &App, key: &str, keep: &Path) -> Result<Vec<Turn>, St
             .ok()
             .and_then(|value| value.owned_string("id"))
             .ok_or("the relay's answer has no job id")?;
-        let _ = write_atomic(
+        let _ = write_compact_json(
             &job_file,
-            json!({ "key": key, "id": made, "at": now_ms() })
-                .to_string()
-                .as_bytes(),
+            &json!({ "key": key, "id": made, "at": now_ms() }),
         );
         id = Some(made);
     }
@@ -295,11 +293,9 @@ async fn heard_by_key(app: &App, key: &str, keep: &Path) -> Result<Vec<Turn>, St
             if answer.status == 200 {
                 let value: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
                 let turns = read_turns(value.get("segments"))?;
-                let _ = write_atomic(
+                let _ = write_compact_json(
                     keep,
-                    json!({ "key": key, "model": MODEL, "turns": turns_json(&turns) })
-                        .to_string()
-                        .as_bytes(),
+                    &json!({ "key": key, "model": MODEL, "turns": turns_json(&turns) }),
                 );
                 let _ = std::fs::remove_file(&job_file);
                 return Ok(turns);
@@ -368,11 +364,9 @@ pub async fn of_file(app: &Arc<App>, source: &str, keep: &Path) -> Result<Vec<Tu
     }
     let key = key.unwrap_or_default();
     let turns = of_key(app, &key, keep).await?;
-    let _ = write_atomic(
+    let _ = write_compact_json(
         keep,
-        json!({ "file": source, "model": MODEL, "turns": turns_json(&turns) })
-            .to_string()
-            .as_bytes(),
+        &json!({ "file": source, "model": MODEL, "turns": turns_json(&turns) }),
     );
     Ok(turns)
 }

@@ -139,13 +139,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             Err(words) => Err(Fail::new(words)),
         },
     };
-    done.map_err(|fail| {
-        if fail.message.is_empty() {
-            fail
-        } else {
-            fail.with_code(1)
-        }
-    })
+    done.map_err(Fail::command_error)
 }
 
 fn query(pairs: &[(&str, Option<String>)]) -> String {

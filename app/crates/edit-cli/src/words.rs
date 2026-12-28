@@ -292,9 +292,34 @@ pub fn iso_utc(ms: f64) -> String {
     )
 }
 
+/// Leading and trailing whitespace kept as one space each, as `replace(/\s+/g, " ")` keeps them.
+pub(crate) fn spaced(text: &str) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for one in text.chars() {
+        if one.is_whitespace() {
+            if !space {
+                out.push(' ');
+            }
+            space = true;
+        } else {
+            out.push(one);
+            space = false;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spaced_keeps_whitespace_at_the_edges() {
+        assert_eq!(spaced(" \nfoo\u{2003} bar\n"), " foo bar ");
+        assert_eq!(spaced("   \t"), " ");
+        assert_eq!(spaced(""), "");
+    }
 
     #[test]
     fn says_utc_times() {

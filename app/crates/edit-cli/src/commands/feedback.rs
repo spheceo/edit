@@ -18,6 +18,7 @@ use crate::flags::Flags;
 use crate::json::J;
 use crate::short_id::encode;
 use crate::table::terminal_columns;
+use crate::words::spaced;
 use crate::{obj, out, Fail, Res};
 
 const USAGE: &str = "usage:
@@ -30,23 +31,6 @@ fn chars(text: &str) -> usize {
 
 fn take(text: &str, most: usize) -> String {
     text.chars().take(most).collect()
-}
-
-fn flat(text: &str) -> String {
-    let mut out = String::new();
-    let mut space = false;
-    for one in text.chars() {
-        if one.is_whitespace() {
-            if !space {
-                out.push(' ');
-            }
-            space = true;
-        } else {
-            out.push(one);
-            space = false;
-        }
-    }
-    out
 }
 
 fn replies(note: &J) -> String {
@@ -70,7 +54,7 @@ pub fn script_note_line(note: &J, width: usize) -> String {
     let quote = note
         .string("quote")
         .filter(|quote| !quote.is_empty())
-        .map(|quote| format!("on “{}”: ", take(&flat(quote), 32)))
+        .map(|quote| format!("on “{}”: ", take(&spaced(quote), 32)))
         .unwrap_or_default();
     let text = note.text_at("text");
     let body = match note.string("replacement") {
@@ -92,7 +76,7 @@ pub fn script_note_line(note: &J, width: usize) -> String {
         } else {
             format!("{author}: ")
         },
-        flat(&body),
+        spaced(&body),
         replies(note)
     );
     let tail = format!("  [{}]", note.text_at("status"));
@@ -141,11 +125,11 @@ pub fn note_line(note: &J, width: usize) -> String {
         } else {
             format!("{author}: ")
         },
-        flat(note.text_at("text")),
+        spaced(note.text_at("text")),
         replies(note)
     );
     let room = width.saturating_sub(chars(&head)).max(16);
-    let status = flat(note.text_at("status"));
+    let status = spaced(note.text_at("status"));
     // The words come first; the status takes the rest, up to 30 columns, more when the words leave it room.
     let need = chars(&status) + 4;
     let words = chars(&said).min(room.saturating_sub(need.min(30)).max(10));

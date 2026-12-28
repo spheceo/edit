@@ -80,13 +80,7 @@ pub fn changed(event: &J, seen: &mut Vec<(String, String)>) -> bool {
 
 /// `edit events …`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
-    run_given(client, args).await.map_err(|fail| {
-        if fail.message.is_empty() {
-            fail
-        } else {
-            fail.with_code(1)
-        }
-    })
+    run_given(client, args).await.map_err(Fail::command_error)
 }
 
 async fn run_given(client: &Client, args: &[String]) -> Res<()> {

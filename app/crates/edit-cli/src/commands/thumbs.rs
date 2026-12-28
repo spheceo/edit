@@ -68,13 +68,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         "overlay" => overlay(client, &given).await,
         _ => card(client, &given, ideas).await,
     };
-    done.map_err(|fail| {
-        if fail.message.is_empty() {
-            fail
-        } else {
-            fail.with_code(1)
-        }
-    })
+    done.map_err(Fail::command_error)
 }
 
 fn doing(summary: &J) -> String {

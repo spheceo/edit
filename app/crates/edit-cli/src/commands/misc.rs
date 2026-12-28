@@ -95,13 +95,9 @@ const IMPORT: Duration = Duration::from_secs(3 * 3600);
 /// (files and folders on this machine, or a Google Drive link downloaded here first). What it added is printed, a
 /// line each, and what it couldn't on stderr (exit 1); how long it's been goes to stderr while it works.
 pub async fn import(client: &Client, args: &[String]) -> Res<()> {
-    import_given(client, args).await.map_err(|fail| {
-        if fail.message.is_empty() {
-            fail
-        } else {
-            fail.with_code(1)
-        }
-    })
+    import_given(client, args)
+        .await
+        .map_err(Fail::command_error)
 }
 
 async fn import_given(client: &Client, args: &[String]) -> Res<()> {

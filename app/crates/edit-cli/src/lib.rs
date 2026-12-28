@@ -72,6 +72,15 @@ impl Fail {
         }
     }
 
+    /// Commands that report errors as exit 1 keep a wait's explicit, silent exit code.
+    pub(crate) fn command_error(self) -> Self {
+        if self.message.is_empty() {
+            self
+        } else {
+            self.with_code(1)
+        }
+    }
+
     /// The same failure, exiting with `code`.
     pub fn with_code(mut self, code: i32) -> Self {
         self.code = code;

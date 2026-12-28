@@ -307,20 +307,8 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     match command {
         "stills" => stills(client, &given).await,
         // A failure of frames or clip exits 1 (cli_make.ts); a wait's own code is kept.
-        "clip" => clip(client, &given).await.map_err(|fail| {
-            if fail.message.is_empty() {
-                fail
-            } else {
-                fail.with_code(1)
-            }
-        }),
-        _ => frames(client, &given).await.map_err(|fail| {
-            if fail.message.is_empty() {
-                fail
-            } else {
-                fail.with_code(1)
-            }
-        }),
+        "clip" => clip(client, &given).await.map_err(Fail::command_error),
+        _ => frames(client, &given).await.map_err(Fail::command_error),
     }
 }
 

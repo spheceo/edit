@@ -24,7 +24,7 @@ use crate::json::J;
 use crate::short_id::{encode, short_id};
 use crate::table::{clip, table_fit, width, Fit};
 use crate::wait::{timeout_of, wait_and_say, Notify, Say};
-use crate::words::{ago_of, channel_words, to_fixed};
+use crate::words::{ago_of, channel_words, spaced, to_fixed};
 use crate::{obj, out, Fail, Res};
 use edit_formats::{one_line, JoinText as _};
 
@@ -71,24 +71,6 @@ pub fn detach_words(name: &str, short: &str, answer: &J) -> String {
 
 /// A length as `m:ss`, or `h:mm:ss` from an hour.
 use edit_formats::time::clock_ms as clock;
-
-/// Leading and trailing whitespace kept as one space each, as `replace(/\s+/g, " ")` keeps them.
-fn spaced(text: &str) -> String {
-    let mut out = String::new();
-    let mut space = false;
-    for one in text.chars() {
-        if one.is_whitespace() {
-            if !space {
-                out.push(' ');
-            }
-            space = true;
-        } else {
-            out.push(one);
-            space = false;
-        }
-    }
-    out
-}
 
 /// `edit scripts`: a line each, its channel by name; the title, review link and full id cut first.
 pub fn scripts_table(scripts: &[J], room: usize, channels: &[(String, String)]) -> String {

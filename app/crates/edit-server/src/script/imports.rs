@@ -42,6 +42,7 @@
 //! no room even for that, the import waits, saying how much it needs, and carries on by itself once there is.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -659,8 +660,7 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
                 .dropped
                 .iter()
                 .map(|one| one.url.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+                .join_text(", ")
         );
         store::object(&mut made_script).insert(
             "duplicatesDropped".to_owned(),

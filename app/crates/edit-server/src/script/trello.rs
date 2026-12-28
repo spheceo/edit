@@ -11,6 +11,7 @@
 //! channel whose Trello board it's on, or else the one channel a label of the card names.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1195,12 +1196,7 @@ const DONE: &[&str] = &[
 ];
 
 fn stage_list<'a>(lists: &'a [String], wanted: &[&str]) -> Option<&'a str> {
-    let key = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
+    let key = |s: &str| s.split_whitespace().join_text(" ").to_lowercase();
     wanted.iter().find_map(|name| {
         lists
             .iter()

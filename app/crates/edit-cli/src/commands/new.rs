@@ -16,6 +16,7 @@ use crate::short_id::{encode, short_id};
 use crate::wait::{wait_and_say, Notify, Say};
 use crate::words::now_ms;
 use crate::{err, obj, out, Fail, Res};
+use edit_formats::JoinText as _;
 
 const USAGE: &str = "usage: edit new <script-url|script-link|script-id> [<url2> …] [--channel <name>] [--name \"…\"] [--start] [--wait] [--notify] [--hold-narration] [--machine <name|id>] [--json]\n       edit new --blank --name \"…\" [--channel <name>] [--machine <name|id>] [--json]";
 
@@ -68,15 +69,13 @@ pub fn channel_named(name: &str, channels: &[J]) -> Res<J> {
             "--channel {name} could be {}",
             part.iter()
                 .map(|one| one.text_at("title"))
-                .collect::<Vec<_>>()
-                .join(" or ")
+                .join_text(" or ")
         )));
     }
     let listed = channels
         .iter()
         .map(|one| one.text_at("title"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .join_text(", ");
     Err(Fail::new(format!(
         "no channel is called {name}: {}",
         if listed.is_empty() {
@@ -683,8 +682,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
                     channels
                         .iter()
                         .map(|one| one.text_at("title"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                        .join_text(", ")
                 )));
             }
             if let Some((one, why)) = picked {

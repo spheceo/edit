@@ -20,6 +20,7 @@
 //! else a part only it has). What's saved lands in --out (else a fresh temp folder), its path printed; what Claude is
 //! on goes to stderr. Any failure exits 1. `--on`/`--anywhere` (the farm) aren't in the Rust server.
 
+use edit_formats::JoinText as _;
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
@@ -236,10 +237,7 @@ async fn named_channel(client: &Client, named: &str) -> Res<String> {
         [] => Err(Fail::new(format!("no channel matches \"{named}\""))),
         many => Err(Fail::new(format!(
             "\"{named}\" could be {}",
-            many.iter()
-                .map(|one| one.cell_at("title"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            many.iter().map(|one| one.cell_at("title")).join_text(", ")
         ))),
     }
 }
@@ -265,9 +263,7 @@ pub fn message_of(words: &[String]) -> (String, Vec<String>) {
     let text = words
         .iter()
         .filter(|word| !is_picture(word))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
         .trim()
         .to_owned();
     let pictures = words
@@ -618,8 +614,7 @@ async fn save_to(client: &Client, given: &Flags, thumb: &J) -> Res<String> {
         .collect();
     let stem: String = cleaned
         .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
         .chars()
         .take(80)
         .collect();
@@ -802,15 +797,14 @@ async fn make_ideas(client: &Client, given: &Flags, words: &[String]) -> Res<()>
     let steer = words
         .iter()
         .filter(|word| !is_link(word))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
         .trim()
         .to_owned();
     if links.is_empty() {
         return Err(Fail::new(IDEA_USAGE));
     }
-    let mut body = obj! { "links" => links.iter().map(|one| one.as_str()).collect::<Vec<_>>().join("\n"), "steer" => steer };
+    let mut body =
+        obj! { "links" => links.iter().map(|one| one.as_str()).join_text("\n"), "steer" => steer };
     if let Some(named) = given.get("channel") {
         body.set("channel", J::from(named_channel(client, &named).await?));
     }

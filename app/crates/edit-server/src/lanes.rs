@@ -17,6 +17,7 @@
 //! even its global skill.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::sync::Arc;
 
 use regex::Regex;
@@ -223,8 +224,7 @@ fn listed<'a>(lessons: impl IntoIterator<Item = &'a Skill>) -> String {
     lessons
         .into_iter()
         .map(|one| format!("- {}: {}", one.name, one.text))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 /// The lane's part of an agent's system prompt, after its tool mechanics: "" for work that isn't a channel's. `picked`
@@ -1234,8 +1234,7 @@ pub async fn other_channels(
                     one.category.as_deref().map(|category| format!(" [{category}]")).unwrap_or_default(),
                     one.note.as_deref().unwrap_or_default()
                 ))
-                .collect::<Vec<_>>()
-                .join("\n")
+                .join_text("\n")
         )));
     };
     let bring = bring

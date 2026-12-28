@@ -11,6 +11,7 @@
 
 use crate::fields::Fields as _;
 use crate::keyed_locks::KeyedLocks;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -830,8 +831,7 @@ pub async fn remove_music(
             short
                 .iter()
                 .map(|one| one.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+                .join_text(", ")
         ));
     }
     let mut paid_seconds = 0.0;

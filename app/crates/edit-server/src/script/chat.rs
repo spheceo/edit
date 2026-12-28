@@ -4,6 +4,7 @@
 //! how long it worked) is added by the job that writes it (Slice 7b).
 
 use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use edit_formats::JoinText as _;
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
@@ -167,6 +168,5 @@ pub fn recent(dir: &Path) -> String {
                 turn.text("text")
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        .join_text("\n\n")
 }

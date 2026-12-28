@@ -10,6 +10,7 @@
 //! Reference comparisons use project pixels and the same grid on both sides.
 use crate::fields::Fields as _;
 use crate::tool_work as blocking;
+use edit_formats::JoinText as _;
 #[path = "effect_compare.rs"]
 mod compare;
 pub(crate) mod settings;
@@ -164,8 +165,7 @@ fn error_lines(errors: &[String]) -> Vec<String> {
         errors
             .iter()
             .map(|error| format!("- {error}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+            .join_text("\n")
     };
     let computer: Vec<&String> = errors.iter().filter(|error| no_webgl(error)).collect();
     let tiles: Vec<&String> = errors
@@ -354,8 +354,7 @@ async fn look_at_effect(call: Call) -> Answer {
                 .problems
                 .iter()
                 .map(|problem| format!("- {problem}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+                .join_text("\n")
         ));
     }
     lines.extend(cost_line(&looked, fps));
@@ -521,8 +520,7 @@ async fn look_at_stretch(call: &Call, name: &str, fps: f64) -> Answer {
                 .problems
                 .iter()
                 .map(|problem| format!("- {problem}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+                .join_text("\n")
         ));
     }
     if !lines.is_empty() {
@@ -958,8 +956,7 @@ async fn effect_versions(call: Call) -> Answer {
                     one.files.as_ref().map_or(0, Vec::len),
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n"),
+            .join_text("\n"),
     ))
 }
 

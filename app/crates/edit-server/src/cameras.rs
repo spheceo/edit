@@ -9,6 +9,7 @@
 //! on each cut, where cameras change (a 25-minute video's took 101 s decoding every frame, 8 s this way). Read once
 //! Scribe's words are in (transcribe.rs) and again after new voices (voices.rs); nothing here ever fails a transcript.
 
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
@@ -121,7 +122,7 @@ async fn read_sheets(app: &App, source: &str, seconds: f64) -> Result<Reading, S
     let said = if shown.is_empty() {
         "none".to_owned()
     } else {
-        shown.into_iter().collect::<Vec<_>>().join(", ")
+        shown.into_iter().join_text(", ")
     };
     diag::info!(
         "media",

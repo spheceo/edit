@@ -26,6 +26,7 @@ use crate::table::{clip, table_fit, width, Fit};
 use crate::wait::{timeout_of, wait_and_say, Notify, Say};
 use crate::words::{ago_of, channel_words, to_fixed};
 use crate::{obj, out, Fail, Res};
+use edit_formats::{one_line, JoinText as _};
 
 pub const SCRIPTS_USAGE: &str = "usage: edit scripts [--all] [--json]";
 pub const SCRIPT_USAGE: &str = "usage:
@@ -59,8 +60,7 @@ pub fn detach_words(name: &str, short: &str, answer: &J) -> String {
             scripts
                 .iter()
                 .map(|one| short_id(one.text()))
-                .collect::<Vec<_>>()
-                .join(", ")
+                .join_text(", ")
         )
     };
     format!(
@@ -71,11 +71,6 @@ pub fn detach_words(name: &str, short: &str, answer: &J) -> String {
 
 /// A length as `m:ss`, or `h:mm:ss` from an hour.
 use edit_formats::time::clock_ms as clock;
-
-/// Its runs of whitespace as one space.
-fn flat(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
 
 /// Leading and trailing whitespace kept as one space each, as `replace(/\s+/g, " ")` keeps them.
 fn spaced(text: &str) -> String {
@@ -222,7 +217,7 @@ pub fn proposals_text(script: &J, short: &str) -> String {
                 .map(|clip| clip.text_at("narration").trim().to_owned())
                 .unwrap_or_default(),
         };
-        let before = flat(&before);
+        let before = one_line(&before);
         lines.push(format!(
             "  {}\n    before: {}\n    after:  {}",
             one.text_at("id"),
@@ -231,7 +226,7 @@ pub fn proposals_text(script: &J, short: &str) -> String {
             } else {
                 before.as_str()
             },
-            flat(one.text_at("after"))
+            one_line(one.text_at("after"))
         ));
     }
     lines.push(format!("Accept all: edit script proposals {short} accept  (or: reject, or pass specific proposal ids)"));

@@ -11,6 +11,7 @@
 
 use crate::fields::Fields as _;
 use crate::ResultMessage;
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -51,11 +52,7 @@ pub async fn read_render_log(call: ToolCall) -> Answer {
     }
     let grep = match &effect {
         Some(effect) => regex::escape(effect),
-        None => names
-            .iter()
-            .map(|one| regex::escape(one))
-            .collect::<Vec<_>>()
-            .join("|"),
+        None => names.iter().map(|one| regex::escape(one)).join_text("|"),
     };
     let home = call.app.store.home().to_path_buf();
     let from = crate::files::now_ms().saturating_sub(since.unwrap_or(2 * 3_600_000));
@@ -319,8 +316,7 @@ pub async fn set_ranges(call: ToolCall) -> Answer {
                 fixed(one.end as f64 / fps, 2)
             )
         })
-        .collect::<Vec<_>>()
-        .join("; ");
+        .join_text("; ");
     Ok(text(format!(
         "{} stretch{} marked to export (on the progress bar; the person exports each, or them joined, from Export): {listed}",
         ranges.len(),

@@ -4,6 +4,7 @@
 //! handler each tool name runs (`crate::mcp::tools`).
 
 use crate::fields::{Fields as _, ObjectField as _};
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -191,8 +192,7 @@ impl Failure {
                     Content::Text(text) => Some(text.as_str()),
                     Content::Image { .. } => None,
                 })
-                .collect::<Vec<_>>()
-                .join("\n"),
+                .join_text("\n"),
         }
     }
 }

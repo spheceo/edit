@@ -17,6 +17,7 @@
 //! add them to every session (mcp/scoped.rs), and `LINKS` tells each agent when to use them.
 
 use crate::fields::Fields as _;
+use edit_formats::{one_line, JoinText as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -153,12 +154,8 @@ pub(crate) fn count(args: &Value, name: &str, fallback: usize, least: usize, mos
     })
 }
 
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn listed(lines: impl Iterator<Item = String>) -> String {
-    let all = lines.collect::<Vec<_>>().join("\n");
+    let all = lines.join_text("\n");
     if all.is_empty() {
         "nothing found".to_owned()
     } else {
@@ -681,8 +678,7 @@ async fn channel_videos(
         .chain(&rest)
         .enumerate()
         .map(|(at, line)| format!("{}. {line}", at + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .join_text("\n");
     let (mut out, note) = match sheet {
         Ok(sheet) => (
             vec![sheet],

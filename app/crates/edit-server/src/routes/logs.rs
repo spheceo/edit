@@ -17,6 +17,7 @@
 
 use crate::fields::Fields as _;
 use crate::http::Reply;
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -127,8 +128,7 @@ fn show_in_files(path: &std::path::Path) -> bool {
     let uri: String = shown
         .split('/')
         .map(crate::http::uri::component)
-        .collect::<Vec<_>>()
-        .join("/");
+        .join_text("/");
     let item = format!("['file://{}']", uri.replace('\'', "%27"));
     ran(
         "gdbus",

@@ -28,6 +28,7 @@
 //! (style_learn.rs), or when it wasn't one after all.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -368,8 +369,7 @@ fn normal(text: &str) -> String {
         .map(|char| if char.is_alphanumeric() { char } else { ' ' })
         .collect::<String>()
         .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
 }
 
 /// The videos worth reading, best first: every search's results with those already in the script, live or
@@ -580,23 +580,14 @@ pub fn case_of(script: &Value, names: &[String], research: Option<&Value>) -> St
         if names.is_empty() {
             String::new()
         } else {
-            format!(
-                "Names: {}",
-                names
-                    .iter()
-                    .take(40)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            format!("Names: {}", names.iter().take(40).join_text(", "))
         },
         format!("Footage already in the case:\n{}", footage.join("\n")),
         edit_formats::list_note!(articles, "\n", "Research:\n{}").unwrap_or_default(),
     ]
     .into_iter()
     .filter(|one| !one.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n\n")
+    .join_text("\n\n")
 }
 
 // ------------------------------------------------------------------------------------------------- Claude
@@ -807,8 +798,7 @@ pub fn fitted(lines: &[Line], chars: usize) -> String {
                 line.text.chars().take(each).collect::<String>()
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 async fn read_one(

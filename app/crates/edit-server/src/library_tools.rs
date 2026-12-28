@@ -20,6 +20,7 @@
 use crate::fields::{Fields as _, OptionalFields as _};
 use crate::keyed_locks::KeyedLocks;
 use crate::tool_work as blocking;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -741,8 +742,7 @@ pub fn with_required(text: &str, names: &[String]) -> String {
     let clean = text
         .split('\n')
         .filter(|line| requirement_of(line).is_none())
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
         .trim()
         .to_owned();
     if names.is_empty() {
@@ -1002,8 +1002,7 @@ pub async fn library_tool(call: Call) -> Answer {
                                     }
                                 )
                             })
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                            .join_text(", ")
                     },
                 );
                 format!(
@@ -1146,12 +1145,7 @@ async fn read_one(call: &Call, kind: &str, name: &str, here: &[String]) -> Answe
     } else {
         format!(
             "\nBeside its page: {}{}",
-            files
-                .iter()
-                .take(40)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", "),
+            files.iter().take(40).join_text(", "),
             if files.len() > 40 { ", …" } else { "" }
         )
     };
@@ -1244,7 +1238,7 @@ async fn sounds_elsewhere(app: &Arc<App>, project: &str, words: &[String]) -> St
                 format!(
                     "- {name}: {uses} use{} in {}{}",
                     if *uses == 1 { "" } else { "s" },
-                    edits.iter().take(4).cloned().collect::<Vec<_>>().join(", "),
+                    edits.iter().take(4).join_text(", "),
                     if edits.len() > 4 { ", …" } else { "" }
                 )
             })
@@ -2270,8 +2264,7 @@ fn text_of(content: &[Content]) -> String {
             Content::Text(said) => Some(said.as_str()),
             Content::Image { .. } => None,
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
         .trim()
         .to_owned()
 }
@@ -2468,19 +2461,13 @@ pub async fn teach_drafted(call: Call) -> Answer {
     } else {
         format!(
             "Kept:\n{}",
-            kept.iter()
-                .map(|one| format!("- {one}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            kept.iter().map(|one| format!("- {one}")).join_text("\n")
         )
     }];
     if !left.is_empty() {
         parts.push(format!(
             "Left in the draft:\n{}",
-            left.iter()
-                .map(|one| format!("- {one}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            left.iter().map(|one| format!("- {one}")).join_text("\n")
         ));
     }
     Ok(text(parts.join("\n")))
@@ -2508,11 +2495,7 @@ pub async fn read_skill(call: Call) -> Answer {
         format!(
             "{}\n\nRequired intro sounds for this project:\n{}",
             found.text,
-            sounds
-                .iter()
-                .map(|one| format!("- {one}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            sounds.iter().map(|one| format!("- {one}")).join_text("\n")
         )
     }))
 }

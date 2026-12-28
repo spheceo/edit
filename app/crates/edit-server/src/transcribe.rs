@@ -21,6 +21,7 @@
 //! Not here yet: reading a pieced cloud proxy from its original (S5's `analysisInput`).
 
 use crate::fields::{Fields as _, ObjectField as _};
+use edit_formats::JoinText as _;
 pub(crate) mod joined;
 
 use crate::patterns::PatternExt as _;
@@ -1357,8 +1358,7 @@ async fn job_hearing(
     #[allow(clippy::cast_possible_truncation)]
     let tag = std::iter::once((seconds.round() as i64).to_string())
         .chain(keyterms.iter().cloned())
-        .collect::<Vec<_>>()
-        .join("|");
+        .join_text("|");
     let now = crate::files::now_ms();
     let kept = crate::files::optional_json::<Value>(file).filter(|job| {
         ["id", "request", "key", "tag"]

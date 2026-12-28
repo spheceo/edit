@@ -11,6 +11,7 @@
 
 use crate::fields::{Fields as _, OptionalFields as _};
 use crate::patterns::PatternExt as _;
+use edit_formats::{one_line, JoinText as _};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -132,10 +133,6 @@ fn without(regex: &Option<Regex>, text: &str, by: &str) -> String {
     )
 }
 
-fn spaced(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// A Latin letter without its accent.
 fn plain(letter: char) -> char {
     const LETTERS: [(&str, char); 11] = [
@@ -176,7 +173,7 @@ fn comparable(text: &str) -> String {
             }
         })
         .collect();
-    spaced(&letters)
+    one_line(&letters)
 }
 
 /// `what` word for word in `said` (both compared forms).
@@ -199,7 +196,7 @@ fn clean_name(given: &str) -> String {
             _ => {}
         }
     }
-    spaced(out.trim().trim_end_matches(':'))
+    one_line(out.trim().trim_end_matches(':'))
 }
 
 /// The words an effect's code may show: its string literals that aren't names, and its page's text.
@@ -240,9 +237,8 @@ pub fn strings_in_effect(code: &str) -> Vec<String> {
             .replace("\\\\", "\\");
         let text = without(&TAG, &unescaped, " ")
             .lines()
-            .map(spaced)
-            .collect::<Vec<_>>()
-            .join("\n")
+            .map(one_line)
+            .join_text("\n")
             .trim()
             .to_owned();
         let length = text.chars().count();
@@ -448,7 +444,7 @@ fn verdicts(project: &Project, shown: &[Shown]) -> Vec<Value> {
 fn candidate(given: &str) -> Option<String> {
     let bare = given.replace("\\n", " ");
     let bare = bare.trim_end_matches([',', ';', ':', '.', '!', '?']);
-    let name = spaced(&without(&SAID_OF, bare, ""));
+    let name = one_line(&without(&SAID_OF, bare, ""));
     let key = comparable(&name);
     (name.chars().count() >= 2 && !key.is_empty() && !NOT_PEOPLE.contains(&key.as_str()))
         .then_some(name)

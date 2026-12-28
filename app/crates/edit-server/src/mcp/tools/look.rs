@@ -8,6 +8,7 @@
 //! Language and channel marks are applied to a private copy, as in export.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -512,8 +513,7 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
             times
                 .iter()
                 .map(|time| format!("{}s", fixed(*time, 2)))
-                .collect::<Vec<_>>()
-                .join(", ")
+                .join_text(", ")
         ),
         said,
     );
@@ -805,8 +805,7 @@ async fn look_at_ready(call: &ToolCall, media: Media, label: String) -> Answer {
         raw.len(),
         raw.iter()
             .map(|time| format!("{}s", fixed(*time, 2)))
-            .collect::<Vec<_>>()
-            .join(", ")
+            .join_text(", ")
     );
     Ok(blocking(move || {
         let composed = media_sheet(&source, &decode, budget, columns, zoom)?;
@@ -944,10 +943,7 @@ async fn study(call: &ToolCall, source: MediaFrames, start: f64, end: f64, count
                     fixed(fps, 2)
                 )
             } else {
-                part.iter()
-                    .map(|time| said(*time))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                part.iter().map(|time| said(*time)).join_text(", ")
             };
             let caption = format!("{}: {what}, left-to-right then down", media.id);
             let source = source.clone();

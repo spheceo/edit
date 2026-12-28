@@ -1,6 +1,7 @@
 //! Time spent working on an edit (edit_time.ts). Read only timing metadata,
 //! skipping chat bodies and tool results even in very long conversations.
 
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -111,8 +112,7 @@ pub(super) fn report_lines(chats: Vec<(String, String, PathBuf)>, now: u64) -> V
             .iter()
             .take(4)
             .map(|(tool, spent, calls)| format!("{tool} {} ×{calls}", human(*spent)))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .join_text(", ");
         let mut line = format!(
             "{id} \"{name}\": {} over {} turn(s), the longest {}, tools {}, the model the rest",
             human(time.worked),

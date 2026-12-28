@@ -22,6 +22,7 @@
 //! it again.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -328,8 +329,7 @@ impl Details {
         self.chapters
             .iter()
             .map(|(at, title)| format!("{} {title}", clock(*at)))
-            .collect::<Vec<_>>()
-            .join(" · ")
+            .join_text(" · ")
     }
 
     fn about(&self) -> String {

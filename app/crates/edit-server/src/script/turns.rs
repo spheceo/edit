@@ -17,6 +17,7 @@
 //! speaker checks reads them again.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -164,8 +165,7 @@ fn label(value: Option<&Value>) -> String {
         .filter(|char| !"()[]".contains(*char))
         .collect();
     text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
         .chars()
         .take(48)
         .collect()

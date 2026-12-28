@@ -6,6 +6,7 @@
 //!   edit report "<what's wrong>" ["<what happened>"] [--project <id>] [--json]
 //!   edit render <id|link> [--effect <name>] [--force] [--wait] [--timeout 2h] [--notify] [--json]
 
+use edit_formats::JoinText as _;
 use std::path::PathBuf;
 
 use crate::client::Client;
@@ -39,13 +40,7 @@ pub async fn report(client: &Client, args: &[String]) -> Res<()> {
     let Some(title) = given.rest.first().filter(|one| !one.trim().is_empty()) else {
         return Err(Fail::new(format!("Usage: {USAGE}")));
     };
-    let what = given
-        .rest
-        .iter()
-        .skip(1)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let what = given.rest.iter().skip(1).join_text(" ");
     let mut body = obj! { "title" => title.as_str(), "what" => what.as_str() };
     if let Some(project) = given.get("project") {
         let found = client.resolve_project(&project).await?;
@@ -295,11 +290,10 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
         .items("fonts_missing")
         .iter()
         .map(|one| {
-            let names = one.items("fonts").iter().map(J::cell).collect::<Vec<_>>().join(", ");
+            let names = one.items("fonts").iter().map(J::cell).join_text(", ");
             format!("{} names fonts it hasn't, drawn in a stand-in: {names} (not on Google Fonts by that name: fetch_font the closest, or use one of Edit's faces)", one.text_at("name"))
         })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .join_text("\n");
     let placement = if done.get("placed_here").bool() == Some(false) {
         format!(
             "{} ({}): {}",
@@ -332,8 +326,7 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
                 failed
                     .iter()
                     .map(|one| format!("{}: {}", one.text_at("name"), one.text_at("state")))
-                    .collect::<Vec<_>>()
-                    .join("; ")
+                    .join_text("; ")
             ));
         }
         if parts.is_empty() {

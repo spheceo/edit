@@ -13,6 +13,7 @@
 //!
 //! Errors exit 2; a tool's refusal (its words on stderr) exits 1.
 
+use edit_formats::JoinText as _;
 use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -172,7 +173,7 @@ pub fn help_of(one: &J) -> String {
     let type_of = |schema: &J| -> String {
         let options = schema.items("enum");
         if !options.is_empty() {
-            return options.iter().map(J::compact).collect::<Vec<_>>().join("|");
+            return options.iter().map(J::compact).join_text("|");
         }
         match schema.string("type") {
             Some("array") => format!("{}[]", schema.get("items").string("type").unwrap_or("any")),
@@ -347,8 +348,7 @@ pub async fn call_tool(client: &Client, name: &str, args: J, project: Option<&st
         let words = parts
             .iter()
             .map(|part| part.cell_at("text"))
-            .collect::<Vec<_>>()
-            .join("\n")
+            .join_text("\n")
             .trim()
             .to_owned();
         return Err(Fail::new(if words.is_empty() {

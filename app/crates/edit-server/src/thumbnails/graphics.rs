@@ -7,6 +7,7 @@
 //! lane's thumbnails uses it again.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -396,8 +397,7 @@ pub async fn call(
                         one.note.as_deref().unwrap_or("")
                     )
                 })
-                .collect::<Vec<_>>()
-                .join("\n"))
+                .join_text("\n"))
         }
         "use_graphic" => {
             let wanted = args.string("name").map(str::trim).unwrap_or("");

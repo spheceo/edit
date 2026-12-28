@@ -9,6 +9,7 @@
 //! as it was, so the next start carries it on as the same turn (`team_chat::resume`).
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -924,8 +925,7 @@ async fn call(
                         },
                     )
                 })
-                .collect::<Vec<_>>()
-                .join("\n"))
+                .join_text("\n"))
         }
         "model_options" => {
             let model = args
@@ -2145,8 +2145,7 @@ async fn prompt(
     parts
         .into_iter()
         .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        .join_text("\n\n")
 }
 
 impl crate::team_chat::Conversation for Thumbnail {

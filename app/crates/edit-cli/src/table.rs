@@ -2,6 +2,7 @@
 //! line of the terminal, whatever its width; whole lines in a pipe, for a script to read. Widths count characters.
 
 use crate::json::J;
+use edit_formats::JoinText as _;
 
 /// A column `fit` may cut is cut below this only once every column `drop` names is gone: a name still reads here.
 const READABLE: usize = 16;
@@ -203,13 +204,11 @@ pub fn table_fit(rows: &[J], columns: &[&str], how: Fit<'_>) -> String {
                         width,
                     )
                 })
-                .collect::<Vec<_>>()
-                .join("  ")
+                .join_text("  ")
                 .trim_end()
                 .to_owned()
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 /// Line breaks and the spaces around them as one space (`/\s*\n\s*/g`).

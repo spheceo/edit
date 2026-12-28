@@ -24,6 +24,7 @@
 use crate::fields::Fields as _;
 use crate::http::{Reply, Target};
 use crate::keyed_locks::KeyedLocks;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -82,8 +83,7 @@ fn codes() -> String {
         .iter()
         .map(|(code, _)| *code)
         .filter(|code| *code != ORIGINAL)
-        .collect::<Vec<_>>()
-        .join(", ")
+        .join_text(", ")
 }
 
 /// What a clip says now (a text clip's words and label, a voice-over's take); None: nothing to translate.
@@ -1523,8 +1523,7 @@ pub fn said(report: &Translated) -> String {
                 .tight
                 .iter()
                 .map(|(cut_in, speed)| format!("cut-in {cut_in} at {speed}×"))
-                .collect::<Vec<_>>()
-                .join(", ")
+                .join_text(", ")
         ));
     }
     if !report.left.is_empty() {

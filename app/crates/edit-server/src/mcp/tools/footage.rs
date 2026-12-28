@@ -16,6 +16,7 @@
 //! Confirm candidate cuts at frame precision before interpolating a slowed clip.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use edit_formats::JoinText as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -204,8 +205,7 @@ pub async fn set_loudness(call: ToolCall) -> Answer {
         gains
             .iter()
             .map(|(id, gain)| format!("{id} volume {} dB", signed(*gain, 1)))
-            .collect::<Vec<_>>()
-            .join(", ")
+            .join_text(", ")
     )))
 }
 

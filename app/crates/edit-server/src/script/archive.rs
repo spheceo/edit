@@ -30,6 +30,7 @@
 //! archive here, and the relay keeps that archive too.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -638,8 +639,7 @@ fn keep_result(
             let said = gone
                 .iter()
                 .map(|one| format!("{}: {}", one.title, one.why))
-                .collect::<Vec<_>>()
-                .join("; ");
+                .join_text("; ");
             change_local(data, id, |local| {
                 forget_tries(local);
                 if !gone.is_empty() {

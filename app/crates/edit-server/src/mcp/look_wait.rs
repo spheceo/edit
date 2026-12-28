@@ -2,6 +2,7 @@
 //! The same deadline covers source selection, rendering and encoding. Explicit
 //! waits for effect renders have their own deadline before the look starts.
 
+use edit_formats::JoinText as _;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -121,11 +122,7 @@ pub(super) async fn until<T>(
                 .collect();
             if !away.is_empty() {
                 let owner = Arc::clone(app);
-                let names = away
-                    .iter()
-                    .map(|one| one.name.clone())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let names = away.iter().map(|one| &one.name).join_text(", ");
                 if let Ok(Ok(lines)) = timeout(
                     PROGRESS_WAIT,
                     crate::spawn_blocking(move || {
@@ -166,8 +163,7 @@ pub(super) async fn until<T>(
                 .iter()
                 .take(3)
                 .map(|one| one.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+                .join_text(", ");
             Err(if names.is_empty() {
                 "The look didn't finish within 60 seconds".to_owned()
             } else {

@@ -14,6 +14,7 @@
 use crate::fields::{Fields as _, OptionalFields as _};
 pub use crate::http::uri::decode_segment as percent_decode;
 use crate::patterns::PatternExt as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -607,7 +608,7 @@ pub fn find_ranges(text: &str) -> Vec<Range> {
 pub fn collapse(text: &str) -> String {
     let mut out = String::new();
     for (index, raw) in text.split('\n').enumerate() {
-        let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = raw.split_whitespace().join_text(" ");
         if index > 0 && !line.is_empty() && !out.is_empty() {
             out.push('\n');
         }
@@ -2384,11 +2385,7 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
         crate::diag::info!(
             "script",
             "the same source pasted twice, read once: {}",
-            dropped
-                .iter()
-                .map(|one| one.url.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            dropped.iter().map(|one| one.url.as_str()).join_text(", ")
         );
     }
     if title.is_empty() {

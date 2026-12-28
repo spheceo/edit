@@ -5,6 +5,7 @@
 //! the team's queued comments and previously unreported effect code failures.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -150,8 +151,7 @@ fn playhead_context(
             .into_iter()
             .take(60)
             .map(|(_, text)| text)
-            .collect::<Vec<_>>()
-            .join(" ");
+            .join_text(" ");
         lines.push(format!("Said around it: \"{text}\""));
     }
     if !near.is_empty() {

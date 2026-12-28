@@ -24,6 +24,7 @@
 
 use crate::fields::{Fields as _, ObjectField as _};
 use crate::keyed_locks::KeyedLocks;
+use edit_formats::JoinText as _;
 #[path = "looks.rs"]
 mod looks;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1133,7 +1134,7 @@ async fn apply(
                 "this section is frames {} to {}, and the plan changes {}{}: leave what's in another section to it; nothing saved",
                 section.start,
                 section.end,
-                outside.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
+                outside.iter().take(6).join_text(", "),
                 if outside.len() > 6 { format!(" and {} more", outside.len() - 6) } else { String::new() },
             )
             .into());

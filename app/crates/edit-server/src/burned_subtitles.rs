@@ -15,6 +15,7 @@
 //! agent's save that lays a subtitle of ours over theirs is refused in one line) and the intro's captions (they keep
 //! off the band).
 
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -587,8 +588,7 @@ pub fn spans_text(spans: &[(f64, f64)]) -> String {
     spans
         .iter()
         .map(|(a, b)| format!("{}–{}s", a.round(), b.round()))
-        .collect::<Vec<_>>()
-        .join(", ")
+        .join_text(", ")
 }
 
 /// The band as the agent reads it: "80–92% down, 22–78% across".

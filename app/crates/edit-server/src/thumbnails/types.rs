@@ -3,6 +3,7 @@
 //! whatever a newer Edit adds rides along untouched (`rest`).
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -337,9 +338,8 @@ impl Thumbnail {
             .as_deref()
             .unwrap_or(&[])
             .iter()
-            .map(|one| one.name.clone())
-            .collect::<Vec<_>>()
-            .join(", ")
+            .map(|one| &one.name)
+            .join_text(", ")
     }
 
     /// The thumbnail's pictures, the newest 60 kept.

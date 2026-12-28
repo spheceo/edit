@@ -20,6 +20,7 @@
 //! Translated shares start with a fresh export in each requested language.
 
 use crate::fields::{Fields as _, ObjectField as _};
+use edit_formats::{one_line, JoinText as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,10 +79,6 @@ fn fixed(value: f64, places: usize) -> String {
 /// The first `most` characters of `text`.
 fn first_chars(text: &str, most: usize) -> String {
     text.chars().take(most).collect()
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // ── Each home's fixes under way (changes.ts `taken`, `credited`) ──
@@ -258,12 +255,7 @@ pub fn fix_for(
             if !unknown.is_empty() {
                 return Err(format!(
                     "no clip {} in the edit or in what changed since the note was taken",
-                    unknown
-                        .iter()
-                        .take(5)
-                        .map(|id| id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    unknown.iter().take(5).map(|id| id.as_str()).join_text(", ")
                 ));
             }
             chosen = pieces
@@ -968,8 +960,7 @@ fn draw_filter(asks: &Value) -> Option<String> {
                     boxed(side("x"), side("y"), side("w"), side("h"), colour)
                 }
             })
-            .collect::<Vec<_>>()
-            .join(","),
+            .join_text(","),
     )
 }
 
@@ -1018,8 +1009,7 @@ pub fn fix_message(
                 let shown = on_screen(shown_in.as_ref().unwrap_or(project), frame)
                     .into_iter()
                     .take(4)
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                    .join_text("; ");
                 place = format!(
                     " at {}{} of v{n} (timeline {}s{}, frame {frame}; there: {shown})",
                     review_clock(ms / 1000.0),
@@ -1055,8 +1045,7 @@ pub fn fix_message(
                     marks
                         .iter()
                         .map(|mark| drawn_words(mark, size))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                        .join_text(", ")
                 ));
             } else if let Some(area) = asks.get("box").filter(|area| area.is_object()) {
                 let (width, height) = size;
@@ -1432,11 +1421,7 @@ fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize
             );
             said.push(format!(
                 "there: {}",
-                on_screen(project, now)
-                    .into_iter()
-                    .take(4)
-                    .collect::<Vec<_>>()
-                    .join("; ")
+                on_screen(project, now).into_iter().take(4).join_text("; ")
             ));
             if let Some(clip_id) = note.string("clipId") {
                 let still = project.clips.iter().any(|clip| clip.id == clip_id);
@@ -1491,8 +1476,7 @@ fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize
                 Value::String(one_line(note.string("text").unwrap_or_default()))
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 /// Only team comments go into ordinary chat. Guest review claims stay in pull_feedback under the review guard.
@@ -2061,11 +2045,7 @@ pub async fn done_feedback(app: &Arc<App>, project: &str) -> Result<String, Stri
         "{} {} fixed on the review, oldest first (read only: nothing was taken):\n\n{}",
         roots.len(),
         if roots.len() == 1 { "note" } else { "notes" },
-        roots
-            .iter()
-            .map(|note| one(note))
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        roots.iter().map(|note| one(note)).join_text("\n\n")
     ))
 }
 

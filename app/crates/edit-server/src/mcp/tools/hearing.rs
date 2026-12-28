@@ -6,6 +6,7 @@
 //! A transcript hit also carries a warning when the cached picture shows the uploader's own text.
 
 use crate::fields::{Fields as _, ObjectField as _};
+use edit_formats::JoinText as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -202,8 +203,7 @@ pub fn media_words(media: &Media, said: &Transcript, from: f64, to: f64, words: 
                     word.text
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .join_text("\n");
     }
     let mut out = String::new();
     let mut phrase: Option<(f64, Option<String>, String, f64)> = None;
@@ -635,10 +635,7 @@ fn lines_of(transcript: &Transcript, from: f64, to: f64) -> Vec<(f64, f64, Strin
                 first.start,
                 last.end,
                 who(first),
-                run.iter()
-                    .map(|word| word.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
+                run.iter().map(|word| word.text.as_str()).join_text(" "),
             ));
         }
         run.clear();
@@ -785,8 +782,7 @@ fn strip(levels: &[f64], from: f64) -> String {
                 fixed(from + (row * per_row) as f64 * STEP, 1)
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 fn listened(media: &Media, from: f64, to: f64, heard: &Heard, transcribed: bool) -> String {

@@ -16,6 +16,7 @@
 //! mtime}}, summary}}, copied?, attempts?: {id: {base, bodyKey, known}}}`, as the Bun server keeps it.
 
 use crate::fields::{Fields as _, ObjectField as _};
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1808,9 +1809,8 @@ pub fn local_files(dir: &Path, original_path: &str) -> BTreeMap<String, Kept> {
             };
             let relative = relative
                 .components()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
+                .map(|part| part.as_os_str().to_string_lossy())
+                .join_text("/");
             if relative == "script.json"
                 || relative == "build.json"
                 || relative.starts_with("footage/")

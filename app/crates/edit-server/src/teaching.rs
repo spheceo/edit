@@ -15,6 +15,7 @@
 //!   here and saved once it reads, with its id as the version's source so it's never saved twice.
 
 use crate::fields::{Fields as _, ObjectField as _};
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -323,8 +324,7 @@ fn note_key(project: &str, reason: &str) -> Option<String> {
         .trim()
         .to_lowercase()
         .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+        .join_text(" ");
     let without_speaker = regex::Regex::new(r"^[a-z][a-z .'-]{0,40}:\s+")
         .map(|pattern| pattern.replace(&plain, "").into_owned())
         .unwrap_or_else(|_| plain.clone());
@@ -378,7 +378,7 @@ pub fn cross_lesson_rewrite_refusal(
         .find(|(one, _)| one != skill)?
         .0
         .clone();
-    let quote = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let quote = reason.split_whitespace().join_text(" ");
     let short = if js_len(&quote) > 140 {
         format!("{}…", quote.chars().take(139).collect::<String>())
     } else {
@@ -472,8 +472,7 @@ pub fn quotes(text: &str, line: &str) -> bool {
             })
             .collect::<String>()
             .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
+            .join_text(" ")
     };
     let whole = plain(text);
     let parts: Vec<String> = line
@@ -540,8 +539,7 @@ pub async fn review(
                 one.text
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n\n");
+        .join_text("\n\n");
     let mut parts = vec![given];
     if !quote.is_empty() {
         parts.push(format!(
@@ -665,8 +663,7 @@ fn clash_lines(found: &[Problem]) -> String {
     found
         .iter()
         .map(|one| format!("- {}: \"{}\"{}", one.skill, one.line, why(one)))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 fn scope_lines(found: &[Problem]) -> String {
@@ -685,8 +682,7 @@ fn scope_lines(found: &[Problem]) -> String {
                 why(one)
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 /// What the agent is told when the lesson isn't kept for its conflicts.
@@ -899,7 +895,7 @@ pub(crate) async fn pull_draft(app: &Arc<App>, project: &str) -> Result<(), Stri
 }
 
 fn short(text: &str, most: usize) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = text.split_whitespace().join_text(" ");
     if js_len(&line) <= most {
         line
     } else {
@@ -1005,10 +1001,7 @@ fn write_queue(home: &Path, entries: &[Queued]) {
 
 fn stable(value: &Value) -> String {
     match value {
-        Value::Array(items) => format!(
-            "[{}]",
-            items.iter().map(stable).collect::<Vec<_>>().join(",")
-        ),
+        Value::Array(items) => format!("[{}]", items.iter().map(stable).join_text(",")),
         Value::Object(fields) => {
             let mut keys: Vec<&String> = fields.keys().collect();
             keys.sort();
@@ -1020,8 +1013,7 @@ fn stable(value: &Value) -> String {
                         Value::String((*key).clone()),
                         stable(fields.get(*key).unwrap_or(&Value::Null))
                     ))
-                    .collect::<Vec<_>>()
-                    .join(",")
+                    .join_text(",")
             )
         }
         other => other.to_string(),

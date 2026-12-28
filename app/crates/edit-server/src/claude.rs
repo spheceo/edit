@@ -14,6 +14,7 @@
 //! (`agent::Agents::use_claude`), so the whole stdin/stdout loop runs against a stand-in script.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -266,8 +267,7 @@ pub fn result_text(content: &Value) -> String {
                 Some(other) => other.to_string(),
             })
             .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
+            .join_text("\n"),
         _ => String::new(),
     }
 }
@@ -641,8 +641,7 @@ impl Session {
             .stderr()
             .lines()
             .filter(|line| !line.starts_with("[claude-code:unrecognized_model]"))
-            .collect::<Vec<_>>()
-            .join("\n")
+            .join_text("\n")
             .trim()
             .to_owned()
     }

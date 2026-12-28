@@ -19,6 +19,7 @@ use crate::json::J;
 use crate::short_id::encode;
 use crate::table::terminal_columns;
 use crate::{obj, out, Fail, Res};
+use edit_formats::JoinText as _;
 
 const USAGE: &str = "usage:
   edit feedback <project|script|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach]] [--json]
@@ -273,8 +274,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         let said = parts
             .iter()
             .map(|part| part.cell_at("text"))
-            .collect::<Vec<_>>()
-            .join("\n")
+            .join_text("\n")
             .trim()
             .to_owned();
         if given.json {

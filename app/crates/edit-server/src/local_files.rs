@@ -12,6 +12,7 @@
 
 use crate::http::uri::component as uri_part;
 use crate::http::Reply;
+use edit_formats::JoinText as _;
 use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -137,10 +138,7 @@ pub async fn reveal(path: &FilePath) -> Result<(), String> {
             return Ok(());
         }
     } else {
-        let uri = format!(
-            "file://{}",
-            shown.split('/').map(uri_part).collect::<Vec<_>>().join("/")
-        );
+        let uri = format!("file://{}", shown.split('/').map(uri_part).join_text("/"));
         let item = format!("['{}']", uri.replace('\'', "%27"));
         let args: Vec<String> = [
             "call",

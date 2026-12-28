@@ -9,6 +9,7 @@
 //! (`marks`).
 
 use edit_core::{Clip, ClipContent, LibraryKind, Media, MediaKind, Project};
+use edit_formats::JoinText as _;
 use serde_json::{json, Value};
 
 use crate::mcp::tools::footage::is_voiceover;
@@ -85,7 +86,7 @@ fn kind_of(project: &Project, clip: &Clip) -> Option<&'static str> {
 fn name_of(project: &Project, clip: &Clip) -> String {
     let media = |id: &str| project.media(id).map(|media: &Media| media.name.as_str());
     let name = match &clip.content {
-        ClipContent::Text { text, .. } => text.split_whitespace().collect::<Vec<_>>().join(" "),
+        ClipContent::Text { text, .. } => text.split_whitespace().join_text(" "),
         ClipContent::Video { media: id, .. } | ClipContent::Audio { media: id, .. } => {
             let name = clip.name.as_deref().or_else(|| media(id));
             shown(name.unwrap_or_default())

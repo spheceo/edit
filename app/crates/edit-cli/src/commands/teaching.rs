@@ -15,6 +15,7 @@
 //!
 //! On a terminal each row is a line cut to its width; piped, lines are whole. `--json` gives the server's answer.
 
+use edit_formats::{one_line, JoinText as _};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -172,10 +173,6 @@ pub fn when(ms: f64) -> String {
     )
 }
 
-fn flat(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 // ---------------------------------------------------------------- edit chat
 
 /// The messages `--last` and `-n` keep (#97): the agent's latest message alone, or the last `n`; all without either.
@@ -221,19 +218,14 @@ pub fn talk_text(messages: &[J], room: usize) -> String {
             let head = format!("{}  {who}: ", when(one.number("at").unwrap_or(0.0)));
             let said = one.text_at("text");
             let text = if one.string("who") == Some("agent") && room != ANY {
-                let joined = said
-                    .split('\n')
-                    .map(str::trim)
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let joined = said.split('\n').map(str::trim).join_text(" ");
                 clip(&joined, room.saturating_sub(head.chars().count()).max(20))
             } else {
                 said.to_owned()
             };
             format!("{tools}{head}{text}")
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 /// The teaching calls, one a line: when, the tool, what of, what it answered, what it did, the person's words.
@@ -559,7 +551,7 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
         .map(|one| {
             let says = match one.string("note") {
                 Some(note) => format!("(a part, read when: {note})"),
-                None => flat(one.text_at("text")),
+                None => one_line(one.text_at("text")),
             };
             obj! { "name" => one.get("name").clone(), "lane" => one.get("lane").clone(), "from" => one.get("scope").clone(), "v" => version(one), "changed" => changed(one), "state" => state(one), "says" => says }
         })
@@ -782,8 +774,7 @@ async fn lessons(client: &Client, given: &Flags) -> Res<()> {
             .iter()
             .map(lesson_text)
             .chain(found.1.iter().map(piece_text))
-            .collect::<Vec<_>>()
-            .join("\n\n---\n\n")
+            .join_text("\n\n---\n\n")
     });
     Ok(())
 }
@@ -1095,8 +1086,7 @@ async fn remember(client: &Client, given: &Flags) -> Res<()> {
     let said = parts
         .iter()
         .map(|part| part.cell_at("text"))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
         .trim()
         .to_owned();
     print(
@@ -1112,20 +1102,13 @@ async fn remember(client: &Client, given: &Flags) -> Res<()> {
 /// A channel page's add-ons, by lane (`{ edit: [...], script: [...] }`) or a plain list (#51).
 pub fn addons_text(addons: &J) -> String {
     match addons {
-        J::Arr(list) if !list.is_empty() => list.iter().map(J::cell).collect::<Vec<_>>().join(", "),
+        J::Arr(list) if !list.is_empty() => list.iter().map(J::cell).join_text(", "),
         J::Obj(lanes) => {
             let parts: Vec<String> = lanes
                 .iter()
                 .filter(|(_, list)| !list.arr().is_empty())
                 .map(|(lane, list)| {
-                    format!(
-                        "{lane}: {}",
-                        list.arr()
-                            .iter()
-                            .map(J::cell)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
+                    format!("{lane}: {}", list.arr().iter().map(J::cell).join_text(", "))
                 })
                 .collect();
             if parts.is_empty() {
@@ -1398,8 +1381,7 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
     table_fit(&shown, &["setting", "value"], Fit::within(&["value"], room))
         .split('\n')
         .skip(1)
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 /// Every channel, active first: the list `edit channel <name>` chooses from.

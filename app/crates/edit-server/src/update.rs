@@ -25,6 +25,7 @@
 //!   every program in it swapped in beside this one, the one running kept as `<name>.prev`.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -686,7 +687,7 @@ pub(crate) async fn refreshed(app: &App) -> Result<Value, String> {
             }
             Err(error) => {
                 if state.check_error.is_none() {
-                    let reason = error.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let reason = error.split_whitespace().join_text(" ");
                     diag::warn!("update", "{channel} check failed: {reason}");
                 }
                 state.check_error = Some(error);

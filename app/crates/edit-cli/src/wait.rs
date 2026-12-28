@@ -11,6 +11,7 @@
 //! --then runs a command once it's done with EDIT_* set, --detach leaves the wait to the server (a watch).
 
 use edit_formats::uri::form_part;
+use edit_formats::JoinText as _;
 use std::cell::RefCell;
 use std::time::Duration;
 
@@ -63,7 +64,7 @@ pub fn key_query(key: &str) -> Query {
     let mut parts = key.split(':');
     let kind = parts.next().unwrap_or("");
     let project = parts.next().unwrap_or("");
-    let part = parts.collect::<Vec<_>>().join(":");
+    let part = parts.join_text(":");
     match (kind, part.is_empty()) {
         ("export", true) => vec![pair("what", "export"), pair("project", project)],
         ("share", true) => vec![pair("what", "review"), pair("project", project)],
@@ -90,11 +91,7 @@ pub fn job_key_of(reference: &str, keys: &[String]) -> Result<Option<String>, St
     if found.len() > 1 {
         return Err(format!(
             "\"{reference}\" matches {}",
-            found
-                .iter()
-                .map(|one| one.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            found.iter().map(|one| one.as_str()).join_text(", ")
         ));
     }
     Ok(found.first().map(|one| (*one).clone()))
@@ -105,8 +102,7 @@ pub fn form(pairs: &[(String, String)]) -> String {
     pairs
         .iter()
         .map(|(name, value)| format!("{}={}", form_part(name), form_part(value)))
-        .collect::<Vec<_>>()
-        .join("&")
+        .join_text("&")
 }
 
 /// How a stream read ended.

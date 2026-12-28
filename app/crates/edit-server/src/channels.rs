@@ -15,6 +15,7 @@
 //! it without a change here.
 
 use crate::fields::{Fields as _, ObjectField as _};
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -853,11 +854,7 @@ pub fn known_style(given: &str) -> bool {
 }
 
 pub fn style_values() -> String {
-    STYLES
-        .iter()
-        .map(|(value, _, _)| *value)
-        .collect::<Vec<_>>()
-        .join(", ")
+    STYLES.iter().map(|(value, _, _)| *value).join_text(", ")
 }
 
 // ── An older edit onto a channel (channel_move.ts, prepare_channel.ts) ──

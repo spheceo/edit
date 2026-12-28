@@ -18,6 +18,7 @@
 //! - The case's names keep narration to one spelling of each person (`names::one_spelling`).
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use edit_formats::JoinText as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -117,8 +118,7 @@ impl Outline {
                     one.plan
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .join_text("\n")
     }
 
     fn value(&self) -> Value {
@@ -405,12 +405,7 @@ impl Draft {
                 item.get("lastWordId").unwrap_or(&Value::Null)
             );
         };
-        let text = |some: &[tidy::Word]| {
-            some.iter()
-                .map(|word| word.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
+        let text = |some: &[tidy::Word]| some.iter().map(|word| word.text.as_str()).join_text(" ");
         let (start, end) = (
             range.first().map_or(0.0, |word| word.start),
             range.last().map_or(0.0, |word| word.end),

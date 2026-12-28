@@ -42,6 +42,7 @@
 
 use crate::fields::Fields as _;
 use crate::keyed_locks::KeyedLocks;
+use edit_formats::JoinText as _;
 pub(crate) mod prepare;
 mod reuse;
 mod room;
@@ -1952,8 +1953,7 @@ pub fn unshown(
                     .bbox
                     .iter()
                     .map(|value| js_text(*value))
-                    .collect::<Vec<_>>()
-                    .join(","),
+                    .join_text(","),
                 why(seen)
             )),
             None => kept_regions.push(raw),
@@ -3058,7 +3058,7 @@ fn times(all: impl IntoIterator<Item = [f64; 2]>) -> String {
             format!("{start}–{end} s")
         }
     });
-    let named = named.collect::<Vec<_>>().join(", ");
+    let named = named.join_text(", ");
     match all.count() {
         0 => named,
         more => format!("{named} and {more} more"),
@@ -3084,7 +3084,7 @@ fn found_notes(asked: &Options, found: &engine::Found, gone: bool) -> Vec<String
             .map(|(guide, all)| format!("{}: {}", name(&format!("guide {guide}")), seconds(all)));
         notes.push(format!(
             "Removed, frame for frame in source time. {}.",
-            each.collect::<Vec<_>>().join("; ")
+            each.join_text("; ")
         ));
     }
     if found.left.is_empty() && gone {
@@ -3099,7 +3099,7 @@ fn found_notes(asked: &Options, found: &engine::Found, gone: bool) -> Vec<String
         let each = each.map(|(id, all)| format!("{}: {}", name(id), seconds(all)));
         notes.push(format!(
             "STILL READABLE after the repair, in source time: {}. Look at those. Nothing else that was removed can be read.",
-            each.collect::<Vec<_>>().join("; ")
+            each.join_text("; ")
         ));
     }
     notes
@@ -3153,7 +3153,7 @@ fn unsure_notes(
     };
     Some(format!(
         "Left alone, as it may be part of the scene: lettering on screen for under a second at {}{more}. Look at those, and guide the ones that are captions.",
-        each.collect::<Vec<_>>().join("; ")
+        each.join_text("; ")
     ))
 }
 

@@ -7,6 +7,7 @@
 //! from the XML inside them (`unzip -p`), and HTML and RTF have their markup taken out here. Each program is ended
 //! after two minutes.
 
+use edit_formats::JoinText as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -282,8 +283,7 @@ pub async fn read_upload(call: ToolCall) -> Answer {
                         .map_or(0, |meta| meta.len());
                     format!("\"{}\" ({} KB)", entry.name, (size as f64 / 1024.0).round())
                 })
-                .collect::<Vec<_>>()
-                .join("\n"));
+                .join_text("\n"));
         }
         let lowered = name.to_lowercase();
         let found = files

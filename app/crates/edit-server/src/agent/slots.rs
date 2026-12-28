@@ -9,6 +9,7 @@
 //! on renders now, and the agent's latest words ("working · 34 min so far · waiting on renders · last: “…”").
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -125,7 +126,7 @@ pub fn last_line(text: &str) -> String {
         .chars()
         .filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>'))
         .collect();
-    let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = cleaned.split_whitespace().join_text(" ");
     if line.chars().count() > LAST_MOST {
         format!(
             "{}…",

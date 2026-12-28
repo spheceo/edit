@@ -22,6 +22,7 @@
 
 use crate::fields::Fields as _;
 use crate::http::Reply;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -148,8 +149,7 @@ fn quoted(words: &str) -> String {
         .trim()
         .lines()
         .map(|line| format!("> {line}").trim_end().to_owned())
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 /// One lane's skill: its files by their path in the skill's folder. None when the lane is taught nothing.
@@ -268,8 +268,7 @@ fn skill(
                 let about = [one.text("note"), one.text("brief")]
                     .into_iter()
                     .filter(|words| !words.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                    .join_text(" ");
                 format!(
                     "- **{}** ({}), {place}: {about}",
                     one.text("name"),

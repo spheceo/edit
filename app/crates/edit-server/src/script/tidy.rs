@@ -5,6 +5,7 @@
 //! what a clip says are UTF-16 units, as the page counts them.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -205,8 +206,7 @@ pub(super) fn retime_notes(source: &Clip, clip: &mut Clip, old: &[Word], new: &[
             .iter()
             .filter_map(|(i, _)| words.get(*i))
             .map(|w| w.said.as_str())
-            .collect::<Vec<_>>()
-            .join(" ")
+            .join_text(" ")
             .encode_utf16()
             .collect::<Vec<_>>()
     };
@@ -284,8 +284,7 @@ pub fn share_notes(source: &Clip, mut pieces: Vec<Clip>, words: &[Word]) -> Vec<
         .iter()
         .filter_map(|(index, _)| words.get(*index))
         .map(|word| word.said.as_str())
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
         .encode_utf16()
         .collect();
     for note in notes {
@@ -489,8 +488,7 @@ pub fn boundary_issues(clips: &[Clip], words: &[Word]) -> Vec<Issue> {
     let span = |from: usize, to: usize| {
         (from..to.min(words.len()).max(from))
             .map(text)
-            .collect::<Vec<_>>()
-            .join(" ")
+            .join_text(" ")
     };
     let mut issues = Vec::new();
     for clip in clips.iter().filter(|clip| !clip.cut_in) {

@@ -7,6 +7,7 @@
 //! Only what's been heard already is read: a file not transcribed yet is never waited on here. The person reads one
 //! line of it, and only when it did something.
 
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -257,7 +258,7 @@ pub fn effect_line(project: &Project, code: &str) -> String {
     } else {
         format!(
             "Star these visible house words in the effect: {}",
-            found.into_iter().collect::<Vec<_>>().join(", ")
+            found.into_iter().join_text(", ")
         )
     }
 }

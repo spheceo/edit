@@ -13,6 +13,7 @@
 //!   edit effect <project> <name> set key=value…      change matching constants in scene.html (or params.json)
 //!   edit effect <project> <name> edit --file <path>  replace scene.html (`-` reads stdin)
 
+use edit_formats::JoinText as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -184,11 +185,11 @@ pub fn media_table(rows: &[J], room: usize) -> String {
     if rows.is_empty() {
         return "No media in this project".to_owned();
     }
-    let joined = |list: &J| list.arr().iter().map(J::cell).collect::<Vec<_>>().join(",");
+    let joined = |list: &J| list.arr().iter().map(J::cell).join_text(",");
     let shown: Vec<J> = rows
         .iter()
         .map(|row| {
-            let used = row.items("used_source_ranges_s").iter().map(|range| format!("{}–{}", range.at(0).cell(), range.at(1).cell())).collect::<Vec<_>>().join(", ");
+            let used = row.items("used_source_ranges_s").iter().map(|range| format!("{}–{}", range.at(0).cell(), range.at(1).cell())).join_text(", ");
             obj! {
                 "id" => row.get("id").clone(), "name" => row.get("name").clone(), "kind" => row.get("kind").clone(),
                 "length" => format!("{}s", row.cell_at("duration_s")), "clips" => row.get("clips").clone(), "used" => used,
@@ -458,8 +459,7 @@ async fn look(client: &Client, project: &str, name: &str) -> Res<String> {
         .iter()
         .filter(|part| part.string("type") == Some("text"))
         .map(|part| part.cell_at("text"))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .join_text("\n");
     if result.flag("isError") {
         return Err(Fail::new(if words.is_empty() {
             "the effect check failed".to_owned()

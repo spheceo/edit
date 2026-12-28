@@ -24,6 +24,7 @@
 
 use crate::fields::Fields as _;
 use crate::keyed_locks::KeyedLocks;
+use edit_formats::JoinText as _;
 pub mod chat;
 pub mod context;
 pub mod disk;
@@ -669,8 +670,7 @@ impl Agents {
                     json!(chat),
                     serde_json::to_string(pending).unwrap_or_else(|_| "null".to_owned())
                 ))
-                .collect::<Vec<_>>()
-                .join(",")
+                .join_text(",")
         );
         drop(list);
         self.disk.write(self.dir.join("claude-pending.json"), text);

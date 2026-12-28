@@ -29,6 +29,7 @@
 //! nothing at work on it, no project's media inside it), and the rest are said once.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -1864,8 +1865,7 @@ fn short_ids(ids: &[String]) -> String {
         .iter()
         .take(10)
         .map(|id| id.chars().take(8).collect::<String>())
-        .collect::<Vec<_>>()
-        .join(", ");
+        .join_text(", ");
     if ids.len() > 10 {
         out.push_str(&format!(", and {} more", ids.len() - 10));
     }

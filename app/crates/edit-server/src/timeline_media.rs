@@ -9,6 +9,7 @@
 //! Blocking throughout (callers are on the blocking pool): two FFmpeg runs at once (each one thread, niced), each
 //! ended after 45 s; two waveforms at once.
 
+use edit_formats::JoinText as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -214,8 +215,7 @@ fn run(input: &str, times: &[f64], outs: &[PathBuf], h: u32, media: &Media) -> b
     }
     let graph = (0..times.len())
         .map(|at| format!("[{at}:v]{crop}scale=-2:{h}:flags=bilinear,setsar=1[o{at}]"))
-        .collect::<Vec<_>>()
-        .join(";");
+        .join_text(";");
     argv.extend([
         "-filter_threads".to_owned(),
         "1".to_owned(),

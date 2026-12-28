@@ -4,6 +4,7 @@
 //! Reading it helps the script and never holds it up: given up on after a minute, and a failure leaves no stamp.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -249,8 +250,7 @@ pub fn text(stamps: &[Value], recordings: usize, unit: &str) -> Option<String> {
                     one.text("shown")
                 )
             })
-            .collect::<Vec<_>>()
-            .join("; ")
+            .join_text("; ")
     };
     let opening = if one_day {
         format!("the case opening (\"On {}, …\")", date(first))

@@ -16,6 +16,7 @@
 //! Waits read the same live state as the project, script and review routes from the moment the app opens.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use edit_formats::{one_line, JoinText as _};
 mod live;
 
 use std::collections::{HashMap, HashSet};
@@ -283,11 +284,6 @@ fn chars(text: &str, most: usize) -> String {
     text.chars().take(most).collect()
 }
 
-/// Runs of white space as one space.
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// "about 20 s", "about 4 min" (progress.ts `about`).
 pub fn about(ms: u64) -> String {
     if ms < 60_000 {
@@ -328,7 +324,7 @@ pub fn effect_names(names: &[String]) -> String {
     }
     format!(
         "{} and {} more ({} effects)",
-        names.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+        names.iter().take(3).join_text(", "),
         names.len() - 3,
         names.len()
     )
@@ -784,12 +780,7 @@ fn renders_everywhere(app: &App, now: u64) -> Outcome {
             "every project's effects are rendered"
         });
     }
-    let shown = pending
-        .iter()
-        .take(3)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
+    let shown = pending.iter().take(3).join_text("; ");
     let more = if pending.len() > 3 {
         format!("; and {} more", pending.len() - 3)
     } else {

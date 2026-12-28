@@ -3,6 +3,7 @@
 //! voice label in two recordings is two people. Names already there (the producer's, or an earlier run's) win.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
@@ -87,7 +88,7 @@ fn plain(text: &str) -> String {
         .chars()
         .filter(|char| !matches!(char, '(' | ')' | '[' | ']'))
         .collect();
-    let joined = bare.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = bare.split_whitespace().join_text(" ");
     joined.chars().take(48).collect()
 }
 

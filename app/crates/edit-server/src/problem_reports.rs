@@ -7,6 +7,7 @@
 //!   GET /api/reports?days=7   the team's reports of the last days, newest first (admins)
 //!   GET /api/reports/latest   every computer's latest report (admins)
 
+use edit_formats::JoinText as _;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -162,8 +163,7 @@ fn pulled(key: &str, path: &Path) -> Pulled {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .take(3)
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
         .chars()
         .take(300)
         .collect();

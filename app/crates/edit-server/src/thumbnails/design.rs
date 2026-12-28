@@ -4,6 +4,7 @@
 //! timeline, its versions and its comments, each a change on the thumbnail made in place.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
@@ -456,8 +457,7 @@ fn words_key(layer: &Value) -> String {
         .string("text")
         .unwrap_or("")
         .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
         .to_lowercase()
 }
 

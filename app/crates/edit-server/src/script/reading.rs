@@ -3,6 +3,7 @@
 //! reused case's script are read here.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -305,10 +306,9 @@ pub fn doc_text(html: &str) -> String {
         }
     }
     out.lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|line| line.split_whitespace().join_text(" "))
         .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 #[cfg(test)]

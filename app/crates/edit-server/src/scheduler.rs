@@ -7,6 +7,7 @@
 //! Exports and explicitly requested effects can always proceed.
 //! Background renders recheck at chunk boundaries, cleans run one at a time.
 use crate::{files::now_ms, App};
+use edit_formats::JoinText as _;
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -119,8 +120,7 @@ impl Snapshot {
             .jobs()
             .take(3)
             .map(|w| w.label.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .join_text(", ");
         let more = self.jobs().count().saturating_sub(3);
         if more > 0 {
             names.push_str(&format!(", and {more} more"));

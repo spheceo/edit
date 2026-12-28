@@ -4,6 +4,7 @@
 //! `systemd-run --user` unit), else a detached child. File names, unit names and their texts are host.ts's, so the
 //! TypeScript and Rust commands see one host mode and one server per home.
 
+use edit_formats::JoinText as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -307,8 +308,7 @@ pub fn plist_text(
     let strings = args
         .iter()
         .map(|value| format!("\t\t<string>{}</string>", xml(value)))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .join_text("\n");
     let vars = env
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -320,8 +320,7 @@ pub fn plist_text(
                 xml(value)
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .join_text("\n");
     let keep = if once {
         ""
     } else {
@@ -358,8 +357,7 @@ pub fn unit_text(args: &[String], log: &str) -> String {
                 arg.clone()
             }
         })
-        .collect::<Vec<_>>()
-        .join(" ");
+        .join_text(" ");
     format!(
         "[Unit]\nDescription=Edit's server\nAfter=network-online.target\n\n[Service]\nExecStart={quoted}\nEnvironment=EDIT_ADOPT_SHELL_ENV=1\nRestart=on-failure\nRestartSec=5\n# A stop asked for (SIGINT, SIGTERM: Edit quits with 130, 143) isn't a failure to restart after.\nSuccessExitStatus=130 143\nTimeoutStopSec=20\nStandardOutput=append:{log}\nStandardError=append:{log}\n\n[Install]\nWantedBy=default.target\n"
     )

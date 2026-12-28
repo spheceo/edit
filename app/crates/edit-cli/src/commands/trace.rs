@@ -12,6 +12,7 @@
 //! without starting a server. Another Mac's (`--mac`) needs Edit signed in.
 //! Any failure exits 1.
 
+use edit_formats::JoinText as _;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -320,8 +321,7 @@ pub fn stats_text(found: &J, width: usize, limit: usize) -> String {
             .iter()
             .zip(&widths)
             .map(|(value, width)| format!("{value:>width$}"))
-            .collect::<Vec<_>>()
-            .join("  ")
+            .join_text("  ")
     };
     let mut lines: Vec<String> = Vec::new();
     if !job_lines.is_empty() {

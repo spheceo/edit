@@ -6,6 +6,7 @@
 //!
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::time::Duration;
 
 use edit_core::{Project, ScriptBlock};
@@ -136,8 +137,7 @@ async fn case_articles(call: ToolCall) -> Answer {
                     article.text("summary")
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n"),
+            .join_text("\n"),
     ))
 }
 
@@ -189,8 +189,7 @@ async fn look_at_found(call: ToolCall) -> Answer {
                 item.text("page")
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .join_text("\n");
     Ok(text(format!(
         "found images {}–{} of {total} waiting (listed; this server shows no contact sheet yet):\n{list}",
         offset + 1,

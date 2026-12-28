@@ -3,6 +3,56 @@ pub mod dates;
 pub mod time;
 pub mod uri;
 
+/// Write the parts directly, so a long transcript or list never needs a
+/// second allocation holding every word. Empty parts still count.
+pub trait JoinText: Iterator + Sized {
+    fn join_text(self, separator: &str) -> String
+    where
+        Self::Item: AsRef<str>,
+    {
+        let mut text = String::new();
+        for (position, part) in self.enumerate() {
+            if position != 0 {
+                text.push_str(separator);
+            }
+            text.push_str(part.as_ref());
+        }
+        text
+    }
+}
+
+impl<I: Iterator> JoinText for I {}
+
+/// Trim both ends and collapse runs of Unicode whitespace to a single space.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().join_text(" ")
+}
+
+#[test]
+fn text_lists_preserve_empty_entries_and_unicode() {
+    let pieces = ["", "𐐀", "Straße", "", "1", "\n", ""];
+    for separator in ["", " \n", "☁️"] {
+        for n in 0..=pieces.len() {
+            let expected = pieces
+                .iter()
+                .take(n)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(separator);
+            assert_eq!(pieces.iter().take(n).join_text(separator), expected);
+            assert_eq!(
+                pieces
+                    .iter()
+                    .take(n)
+                    .map(|s| s.to_string())
+                    .join_text(separator),
+                expected
+            );
+        }
+    }
+    assert_eq!(one_line("  \t hello\u{a0} \n再见\r\n"), "hello 再见");
+}
+
 /// A line or suffix with its heading and punctuation only when there are entries.
 /// Extend a string or a list of lines with the result. The template is checked
 /// by format! and receives the joined entries as its positional argument.

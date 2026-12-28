@@ -3,6 +3,7 @@
 //! team's approved titles run, one title never twice. A tool refuses what breaks them and says why, so Claude fixes it
 //! in the same turn.
 
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
@@ -43,7 +44,7 @@ pub struct LengthStyle {
 pub fn length_style(examples: &[String]) -> Option<LengthStyle> {
     let mut unique: Vec<(String, String)> = Vec::new();
     for value in examples {
-        let title = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = value.split_whitespace().join_text(" ");
         if !title.chars().any(char::is_alphabetic) {
             continue;
         }
@@ -89,7 +90,7 @@ pub fn clean_title(title: &str) -> String {
         }
         text = inner.trim().to_owned();
     }
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.split_whitespace().join_text(" ")
 }
 
 /// The quoted runs of a title: `"…"`/`“…”` anywhere, `'…'`/`‘…’` after a space or the start and before a space,
@@ -169,7 +170,7 @@ pub fn title_problem(title: &str, style: Option<&LengthStyle>) -> Option<String>
 
 /// A thumbnail guide as the board writes it: the note's first letter lowercase.
 pub fn clean_guide(guide: &str) -> String {
-    let text = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = guide.split_whitespace().join_text(" ");
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_lowercase().chain(chars).collect(),
@@ -231,7 +232,7 @@ pub fn guide_problem(guide: &str, frames: usize) -> Option<String> {
         if !named.is_empty() {
             return Some(format!(
                 "has {} in capitals: write it in lowercase (only the caption, in quotes, keeps its own)",
-                named.iter().take(3).copied().collect::<Vec<_>>().join(", ")
+                named.iter().take(3).join_text(", ")
             ));
         }
     }

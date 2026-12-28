@@ -8,6 +8,7 @@
 //! `fresh_prompt`), and a tool call's one-line summary (`summarize_args`).
 
 use crate::fields::Fields as _;
+use edit_formats::one_line;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -583,10 +584,6 @@ pub fn take_chars(text: &str, count: usize) -> String {
     text.chars().take(count).collect()
 }
 
-fn squeeze(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// What was said before the turn now starting: the person's messages and the agent's answers, the tools it ran
 /// between them, newest kept first up to RECAP_CHARS. Empty when there was nothing before.
 pub fn recap_of(entries: &[Entry]) -> String {
@@ -630,7 +627,7 @@ pub fn recap_of(entries: &[Entry]) -> String {
             continue;
         }
         ran(&mut tools, &mut lines);
-        let text = squeeze(&one.text);
+        let text = one_line(&one.text);
         let said = if text.chars().count() > RECAP_MESSAGE_CHARS {
             format!("{}…", take_chars(&text, RECAP_MESSAGE_CHARS))
         } else {
@@ -717,7 +714,7 @@ pub fn handoff_brief(project: Option<&Project>) -> String {
             let notes: Vec<String> = comments
                 .iter()
                 .take(3)
-                .map(|text| take_chars(&squeeze(text), 120))
+                .map(|text| take_chars(&one_line(text), 120))
                 .collect();
             line.push_str(&format!(" Notes: {}", notes.join(" · ")));
         }

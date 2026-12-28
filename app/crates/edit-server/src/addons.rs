@@ -7,6 +7,7 @@
 //! own list.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -71,8 +72,7 @@ pub fn settings_text(settings: &Map<String, Value>) -> String {
     settings
         .iter()
         .map(|(key, value)| format!("{key} {}", said_value(value)))
-        .collect::<Vec<_>>()
-        .join("; ")
+        .join_text("; ")
 }
 
 fn between(value: &Value, low: f64, high: f64, whole: bool) -> bool {
@@ -374,8 +374,7 @@ pub fn checked(name: &str, given: Option<&Value>) -> Result<Map<String, Value>, 
             own.settings
                 .iter()
                 .map(|setting| format!("{}: {}", setting.key, setting.words))
-                .collect::<Vec<_>>()
-                .join("; ")
+                .join_text("; ")
         )
     };
     let Some(given) = given.filter(|value| !value.is_null()) else {
@@ -401,8 +400,7 @@ fn said_value(value: &Value) -> String {
             let joined = list
                 .iter()
                 .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .join_text(", ");
             if joined.is_empty() {
                 "none".to_owned()
             } else {

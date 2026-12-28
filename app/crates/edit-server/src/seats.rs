@@ -10,6 +10,7 @@
 //! moves has no seats: moving_seats.rs.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -459,10 +460,7 @@ async fn look(
 }
 
 pub fn listed(told: &[String]) -> String {
-    told.iter()
-        .map(|one| format!("- {one}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    told.iter().map(|one| format!("- {one}")).join_text("\n")
 }
 
 /// The answer's list of named faces.

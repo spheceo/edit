@@ -3,6 +3,7 @@
 //!   edit [status] | start | stop | host [on|off] | login | logout | whoami
 //!   edit projects [--channel "<name|id>"] | project <id|link> | open <id|link> | jobs [--all] [cancel <key>]
 
+use edit_formats::JoinText as _;
 use std::time::{Duration, Instant};
 
 use crate::client::{sign_in_line, Client, Found, SignIn};
@@ -169,8 +170,7 @@ pub fn heavy_line(heavy: &J) -> Option<String> {
         .iter()
         .take(4)
         .map(|one| one.cell_at("label"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .join_text(", ");
     let more = if entries.len() > 4 {
         format!(", and {} more", entries.len() - 4)
     } else {
@@ -181,7 +181,7 @@ pub fn heavy_line(heavy: &J) -> Option<String> {
     } else {
         format!(
             " · agent turns waiting for memory: {}",
-            waits.iter().map(J::cell).collect::<Vec<_>>().join(", ")
+            waits.iter().map(J::cell).join_text(", ")
         )
     };
     let work = if work.is_empty() {
@@ -241,8 +241,7 @@ pub fn memory_line(rss: f64, memory: &J) -> String {
                                 size(one.number("bytes").unwrap_or(0.0))
                             )
                         })
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                        .join_text(", ");
                     format!("{} (server {}, {parts})", size(total), size(rss))
                 }
                 _ => size(rss),
@@ -516,10 +515,7 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
     let load = heavy.number("load").unwrap_or(0.0);
     let cores = heavy.number("cores").unwrap_or(0.0);
     lines.push(if !running.is_empty() {
-        format!(
-            "Running: {}",
-            running.iter().map(J::cell).collect::<Vec<_>>().join("; ")
-        )
+        format!("Running: {}", running.iter().map(J::cell).join_text("; "))
     } else if !busy.is_empty() {
         format!("Busy: {}", busy.join("; "))
     } else if !heavy.is_null() && heavy.items("entries").is_empty() && load >= cores * 0.7 {
@@ -1054,8 +1050,7 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
                 }
             )
         })
-        .collect::<Vec<_>>()
-        .join(", ");
+        .join_text(", ");
     let footage = if !footage.is_empty() {
         footage
     } else if one.flag("here") {
@@ -1248,7 +1243,7 @@ pub fn job_key_shown(key: &str) -> String {
     let mut parts = key.split(':');
     let kind = parts.next().unwrap_or("");
     let project = parts.next().unwrap_or("");
-    let part = parts.collect::<Vec<_>>().join(":");
+    let part = parts.join_text(":");
     if kind != "archive" || part.is_empty() {
         return key.to_owned();
     }

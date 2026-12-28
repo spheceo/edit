@@ -38,6 +38,7 @@
 //! Bun server's to the byte, so the renders already on every team Mac and in
 //! the cloud stay current when this server takes over.
 
+use edit_formats::JoinText as _;
 pub mod fonts;
 pub mod hash;
 pub mod live;
@@ -189,8 +190,7 @@ fn faces(only_keyed: bool) -> String {
                 font.family, font.weight, font.file
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 /// The faces, declared for the page: loaded only when the page uses one.
@@ -968,8 +968,7 @@ pub fn fonts_missing_line(missing: &[String]) -> String {
     let listed = missing
         .iter()
         .map(|family| format!("\"{family}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .join_text(", ");
     format!(
         "It names {} it hasn't, {listed}: {} drawn in a stand-in. Google Fonts has no family by {} (Edit fetches one it has by itself): fetch_font the closest there by its exact name, or use one of Edit's faces.",
         if one { "a font" } else { "fonts" },

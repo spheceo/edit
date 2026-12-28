@@ -8,6 +8,7 @@ use crate::{
     transcribe::Word,
     App,
 };
+use edit_formats::JoinText as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -146,19 +147,14 @@ async fn cases_of(app: &App, file: &str, words: &[Word], length: f64) -> Result<
         .enumerate()
         .filter_map(|(i, line)| {
             let first = line.first()?;
-            let text = line
-                .iter()
-                .map(|w| w.text.trim())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let text = line.iter().map(|w| w.text.trim()).join_text(" ");
             Some(format!(
                 "{i} [{}] {}: {text}",
                 stamp(first.start),
                 first.speaker.as_deref().unwrap_or("?")
             ))
         })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .join_text("\n");
     let prompt=format!("The video runs {}. Its transcript, one line per sentence or stretch of speech, as <line> [<time>] <voice>: <words>:\n\n{transcript}",stamp(length));
     let question=Question::new(OPUS,SYSTEM,prompt,"Claude opus finding a reused video's cases").with_schema(json!({
         "type":"object","additionalProperties":false,"required":["cases"],"properties":{"cases":{"type":"array","items":{

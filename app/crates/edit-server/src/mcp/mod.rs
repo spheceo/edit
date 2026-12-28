@@ -15,6 +15,7 @@
 
 use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::Target;
+use edit_formats::JoinText as _;
 pub mod instructions;
 mod look_wait;
 pub(crate) mod path_guard;
@@ -682,8 +683,7 @@ pub async fn call(
     let swap_note = swapped
         .iter()
         .map(|(old, now)| format!("{old} was replaced by {now}; used {now}"))
-        .collect::<Vec<_>>()
-        .join("; ");
+        .join_text("; ");
     if caller.in_app {
         if let Some((_, kind)) = CANCELLABLE_BY_TOOL.iter().find(|(tool, _)| *tool == name) {
             if app

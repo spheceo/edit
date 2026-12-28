@@ -5,6 +5,7 @@
 //! an intro that doesn't end on the arrest.
 
 use crate::patterns::PatternExt as _;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -510,14 +511,21 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
 /// audit issue. Times refer to the edit, not the original recording.
 pub fn subtitle_coverage(project: &edit_core::Project, heard: &Heard) -> Value {
     let coverage = uncaptioned(&View::new(project), heard);
-    let examples: Vec<_> = coverage.gaps.iter().take(20).map(|gap| json!({
-        "start": gap.start,
-        "end": gap.end,
-        "clip": gap.clip.id,
-        "media": gap.clip.media_id(),
-        "speaker": gap.speaker,
-        "words": gap.words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "),
-    })).collect();
+    let examples: Vec<_> = coverage
+        .gaps
+        .iter()
+        .take(20)
+        .map(|gap| {
+            json!({
+                "start": gap.start,
+                "end": gap.end,
+                "clip": gap.clip.id,
+                "media": gap.clip.media_id(),
+                "speaker": gap.speaker,
+                "words": gap.words.iter().map(|word| word.text.as_str()).join_text(" "),
+            })
+        })
+        .collect();
     json!({
         "checked_words": coverage.checked,
         "uncovered_words": coverage.gaps.iter().map(|gap| gap.words.len()).sum::<usize>(),
@@ -604,7 +612,7 @@ fn unsubtitled(view: &View, heard: &Heard) -> Vec<Value> {
             "start": (gap.start * view.fps).floor() as i64,
             "end": (gap.end * view.fps).ceil() as i64,
             "speaker": gap.speaker,
-            "words": gap.words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "),
+            "words": gap.words.iter().map(|word| word.text.as_str()).join_text(" "),
             "fix": fix,
         });
         if let Some(fields) = issue.as_object_mut() {
@@ -852,8 +860,7 @@ fn narration_cut_off(view: &View, heard: &Heard) -> Vec<Value> {
                 .unwrap_or_default()
                 .iter()
                 .map(|word| word.text.trim())
-                .collect::<Vec<_>>()
-                .join(" ")
+                .join_text(" ")
         };
         let mut start = first;
         while start > 0
@@ -1420,8 +1427,7 @@ fn no_arrest(view: &View, heard: &Heard, teasers: &[(i64, i64)]) -> Vec<Value> {
                 .skip(index)
                 .take(8)
                 .map(|word| word.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
+                .join_text(" ");
             if ARREST_FIRST.is(&line) {
                 return vec![json!({
                     "kind": "intro_no_arrest",

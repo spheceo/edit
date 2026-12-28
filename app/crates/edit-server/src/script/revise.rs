@@ -13,6 +13,7 @@
 //!   beside its edits (`keep_lesson`).
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -249,8 +250,7 @@ fn said(words: &[Word], from: usize, to: usize) -> String {
         .unwrap_or_default()
         .iter()
         .map(|word| word.said.as_str())
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
 }
 
 /// " on "its words"", for a note anchored on some.
@@ -1390,7 +1390,7 @@ fn slug(text: &str) -> String {
             }
         })
         .collect();
-    let joined = plain.split_whitespace().collect::<Vec<_>>().join("-");
+    let joined = plain.split_whitespace().join_text("-");
     let short: String = joined.chars().take(60).collect();
     short.trim_end_matches('-').to_owned()
 }
@@ -1414,11 +1414,7 @@ pub async fn keep_lesson(app: &Arc<App>, script: &Value, lesson: Option<&Value>)
     };
     let words = lesson.text("lesson").trim();
     let named = match lesson.text("name").trim() {
-        "" => words
-            .split_whitespace()
-            .take(5)
-            .collect::<Vec<_>>()
-            .join(" "),
+        "" => words.split_whitespace().take(5).join_text(" "),
         name => name.to_owned(),
     };
     let quote = match lesson.text("quote").trim() {
@@ -1450,8 +1446,7 @@ pub async fn keep_lesson(app: &Arc<App>, script: &Value, lesson: Option<&Value>)
                 .map(|(_, rest)| {
                     rest.lines()
                         .take_while(|line| line.starts_with('-'))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                        .join_text("\n")
                 });
             match clash {
                 Some(clash) => format!("\n\nI haven't kept that for later scripts: it goes against what this channel's scripts are taught already:\n{clash}\nSay which holds, and change the other on the channel's page if it's the new one."),

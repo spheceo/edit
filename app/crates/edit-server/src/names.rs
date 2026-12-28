@@ -12,6 +12,7 @@
 
 use crate::fields::Fields as _;
 use crate::keyed_locks::KeyedLocks;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -247,7 +248,7 @@ pub fn key_terms(people: &[String], places: &[String], said: &str) -> Vec<String
             .filter(|one| !"<>{}[]\\\"".contains(*one))
             .map(|one| if one == '’' { '\'' } else { one })
             .collect();
-        bare.split_whitespace().collect::<Vec<_>>().join(" ")
+        bare.split_whitespace().join_text(" ")
     };
     let fits = |name: &str| {
         (3..50).contains(&name.chars().count())

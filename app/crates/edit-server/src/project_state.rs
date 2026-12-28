@@ -24,6 +24,7 @@
 
 use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::{Reply, Target};
+use edit_formats::{one_line, JoinText as _};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -84,10 +85,6 @@ fn pct(fraction: f64) -> String {
     format!("{}%", (fraction.clamp(0.0, 1.0) * 100.0).round())
 }
 
-fn one_space(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 // ------------------------------------------------------------------------------------------------ questions
 
 /// What a footage file is called in the script: its case and source notes, else its link.
@@ -116,8 +113,7 @@ pub fn footage_label(project: &Project, file: &str) -> String {
         .into_iter()
         .flatten()
         .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+        .join_text(" · ");
     if label.is_empty() {
         blocks
             .first()
@@ -214,7 +210,7 @@ pub fn questions_of(app: &App, project: &Project) -> Vec<Value> {
                 .map(|error| {
                     format!(
                         " ({})",
-                        one_space(error).chars().take(160).collect::<String>()
+                        one_line(error).chars().take(160).collect::<String>()
                     )
                 })
                 .unwrap_or_default();
@@ -725,8 +721,7 @@ pub async fn answer(app: &Arc<App>, id: &str, question: &str, value: &str) -> Ap
                 asked
                     .iter()
                     .filter_map(|one| one.string("id"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                    .join_text(", ")
             )
         }));
     };
@@ -1223,8 +1218,7 @@ fn names_of(rows: &[&Value]) -> String {
                 row.string("title").unwrap_or("")
             )
         })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .join_text(", ")
 }
 
 /// The script `query` names among `rows`: its review link, id, short id, title, a unique prefix (3+) or a unique

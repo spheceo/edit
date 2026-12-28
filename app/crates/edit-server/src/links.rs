@@ -15,6 +15,7 @@
 //! (`map_allowed`, shared with `capture_evidence`): Edit's maps are edit-map's 3D city (map_source.ts).
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -187,7 +188,7 @@ fn safe_name(name: &str) -> String {
             }
         })
         .collect();
-    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = cleaned.split_whitespace().join_text(" ");
     cleaned.trim_start_matches('.').chars().take(80).collect()
 }
 
@@ -514,7 +515,7 @@ fn squash(text: &str) -> String {
             }
         })
         .collect();
-    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+    spaced.split_whitespace().join_text(" ")
 }
 
 /// Whether `words` (the agent's quote of the person) are in one of the person's own messages.

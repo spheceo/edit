@@ -10,6 +10,7 @@
 //! A stage whose operations were refused is kept whole: the next call gives `fixes` (plan.rs) and the rest runs as given.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
@@ -136,10 +137,7 @@ pub fn compact_report(text: &str) -> String {
         let Some(kind) = fields.string("kind") else {
             return text.to_owned();
         };
-        let key = format!(
-            "{kind}\u{0}{}",
-            fields.keys().cloned().collect::<Vec<_>>().join("\u{0}")
-        );
+        let key = format!("{kind}\u{0}{}", fields.keys().join_text("\u{0}"));
         match groups.iter_mut().find(|(seen, _)| *seen == key) {
             Some((_, rows)) => rows.push(fields.clone()),
             None => groups.push((key, vec![fields.clone()])),

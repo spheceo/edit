@@ -7,6 +7,7 @@
 //! Loudness targets use the part that plays and take precedence over manual gain.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use edit_formats::JoinText as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -104,9 +105,8 @@ pub fn sound_times(project: &Project, args: &Value) -> Result<Vec<f64>, String> 
                         project
                             .markers
                             .iter()
-                            .map(|marker| marker.name.clone())
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                            .map(|marker| &marker.name)
+                            .join_text(", ")
                     }
                 ));
             }
@@ -140,8 +140,7 @@ pub fn sound_times(project: &Project, args: &Value) -> Result<Vec<f64>, String> 
                         past.iter()
                             .take(3)
                             .map(|time| fixed(time / fps, 2))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                            .join_text(", ")
                     )
                 } else {
                     "are past the end".to_owned()
@@ -450,11 +449,7 @@ pub async fn add_sound_effect(call: ToolCall) -> Answer {
     let Some((_, file, hit)) = SOUNDS.iter().find(|(own, _, _)| *own == name).copied() else {
         return Err(format!(
             "no sound {name}; use one of {}",
-            SOUNDS
-                .iter()
-                .map(|(own, _, _)| *own)
-                .collect::<Vec<_>>()
-                .join(", ")
+            SOUNDS.iter().map(|(own, _, _)| *own).join_text(", ")
         )
         .into());
     };

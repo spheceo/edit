@@ -9,6 +9,7 @@
 //! as it was, so the next start carries it on as the same run (`team_chat::resume`).
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -404,8 +405,7 @@ async fn call(
         "save_summary" => {
             let summary = words(args.get("summary"), "summary")?
                 .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+                .join_text(" ");
             if !working.taught {
                 if let Some(problem) = summary_problem(&summary) {
                     return Err(format!("The summary {problem}. Save it again."));

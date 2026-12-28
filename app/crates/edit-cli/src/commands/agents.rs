@@ -9,6 +9,7 @@
 //!
 //! The render farm was retired, so `farm` is always empty (kept in `--json` for the scripts that read it).
 
+use edit_formats::{one_line, JoinText as _};
 use std::io::Read;
 
 use crate::client::Client;
@@ -204,10 +205,6 @@ pub fn random_uuid() -> String {
     )
 }
 
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn clip_end(text: &str, most: usize) -> String {
     if text.chars().count() <= most {
         return text.to_owned();
@@ -232,8 +229,7 @@ pub fn queue_lines(queue: &[J]) -> String {
                 item.text_at("id")
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 /// `edit steer|queue|pause|resume …`.

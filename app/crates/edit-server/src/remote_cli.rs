@@ -8,6 +8,7 @@
 
 use crate::fields::Fields as _;
 use crate::ResultMessage;
+use edit_formats::JoinText as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -233,10 +234,7 @@ pub fn find_device<'a>(all: &'a [Value], name: &str) -> Result<&'a Value, String
             if all.is_empty() {
                 "none".to_owned()
             } else {
-                all.iter()
-                    .map(|one| one.text("name"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                all.iter().map(|one| one.text("name")).join_text(", ")
             }
         )),
         many => Err(format!(
@@ -254,8 +252,7 @@ pub fn find_device<'a>(all: &'a [Value], name: &str) -> Result<&'a Value, String
                         }
                     )
                 })
-                .collect::<Vec<_>>()
-                .join(", ")
+                .join_text(", ")
         )),
     }
 }
@@ -358,8 +355,7 @@ pub fn crash_summary(text: &str) -> Option<String> {
     ]
     .into_iter()
     .flatten()
-    .collect::<Vec<_>>()
-    .join(" ");
+    .join_text(" ");
     let why = body
         .object("asi")
         .map(|asi| {
@@ -367,8 +363,7 @@ pub fn crash_summary(text: &str) -> Option<String> {
                 .filter_map(Value::as_array)
                 .flatten()
                 .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join("; ")
+                .join_text("; ")
         })
         .unwrap_or_default();
     let faulting = body.unsigned("faultingThread").unwrap_or(0);
@@ -432,8 +427,7 @@ pub fn crash_summary(text: &str) -> Option<String> {
         ]
         .into_iter()
         .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("; "),
+        .join_text("; "),
     )
 }
 

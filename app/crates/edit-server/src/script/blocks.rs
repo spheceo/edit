@@ -6,6 +6,7 @@
 //! and `target_ms` the format's length. Offsets are UTF-16 units, as the review page counts them.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use serde_json::{json, Map, Value};
 
 use super::store;
@@ -62,8 +63,7 @@ pub fn edit_note(text: &str) -> Result<String, String> {
     Ok(lines
         .iter()
         .map(|line| format!("edit: {line}"))
-        .collect::<Vec<_>>()
-        .join("\n"))
+        .join_text("\n"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,8 +124,7 @@ fn spoken(script: &Value, indexes: &[usize]) -> String {
         .iter()
         .filter_map(|at| words.get(*at))
         .map(|word| word_text(script, word))
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
 }
 
 /// Where `needle` first is in `hay`, in UTF-16 units, from `from` on.

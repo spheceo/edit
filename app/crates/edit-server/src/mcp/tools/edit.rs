@@ -7,6 +7,7 @@
 //! sound that plays only a silent stretch of its file named (checks/sounds.rs).
 
 use crate::fields::{Fields as _, ObjectField as _};
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -900,11 +901,7 @@ pub async fn remove_media(call: ToolCall) -> Answer {
         if !missing.is_empty() {
             return Err(format!(
                 "no media {}",
-                missing
-                    .iter()
-                    .map(|id| id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                missing.iter().map(|id| id.as_str()).join_text(", ")
             ));
         }
         let mut in_use: Vec<(String, Vec<String>)> = Vec::new();
@@ -938,7 +935,7 @@ pub async fn remove_media(call: ToolCall) -> Answer {
                 .map(|(id, clips)| {
                     format!(
                         "{id} (clips: {}{})",
-                        clips.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                        clips.iter().take(5).join_text(", "),
                         if clips.len() > 5 { ", …" } else { "" }
                     )
                 })
@@ -1188,11 +1185,7 @@ pub fn marker_listing(project: &Project, span: Option<(i64, i64)>) -> Vec<String
             let place = if shown.is_empty() {
                 "not on the timeline".to_owned()
             } else {
-                shown
-                    .iter()
-                    .map(i64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
+                shown.iter().map(i64::to_string).join_text(",")
             };
             rows.push((
                 at,

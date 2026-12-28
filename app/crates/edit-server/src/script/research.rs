@@ -6,6 +6,7 @@
 //! (`documents.json`) ahead of what the web gave.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -249,8 +250,7 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
             .items("suspects")
             .iter()
             .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
+            .join_text(", ");
         let (articles, queries) = find_case(
             app,
             title,

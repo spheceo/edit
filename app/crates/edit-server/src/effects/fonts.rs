@@ -19,6 +19,7 @@
 
 use crate::fields::Fields as _;
 use crate::ResultMessage;
+use edit_formats::JoinText as _;
 pub mod project;
 
 use std::collections::{HashMap, HashSet};
@@ -177,8 +178,7 @@ pub fn faces_of(fonts: &[Font]) -> String {
                 )
             })
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 /// A font file an effect page asks for at edit-fonts/<slug>/<file>, or None.
@@ -201,12 +201,10 @@ pub fn key_of(fonts: &[Font]) -> String {
                         std::fs::metadata(font.dir.join(&face.file)).map_or(0, |meta| meta.len());
                     format!("{}@{size}", face.file)
                 })
-                .collect::<Vec<_>>()
-                .join(",");
+                .join_text(",");
             format!("{}:{files}", font.family)
         })
-        .collect::<Vec<_>>()
-        .join(";")
+        .join_text(";")
 }
 
 // ---------------------------------------------------------------- fonts an effect names that it hasn't
@@ -521,11 +519,7 @@ pub async fn fetch_google(
         if with_weights && !asked.is_empty() {
             format!(
                 "{CSS}?family={encoded}:wght@{}",
-                asked
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(";")
+                asked.iter().map(u32::to_string).join_text(";")
             )
         } else {
             format!("{CSS}?family={encoded}")

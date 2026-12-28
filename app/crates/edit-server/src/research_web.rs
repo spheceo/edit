@@ -9,6 +9,7 @@
 
 use crate::fields::Fields as _;
 use crate::http::uri::decode_segment as percent_decode;
+use edit_formats::JoinText as _;
 mod reader;
 
 use std::path::Path;
@@ -79,10 +80,7 @@ pub fn decode(text: &str) -> String {
 /// Markup's words, tags dropped and space collapsed.
 pub fn text_of(markup: &str) -> String {
     let bare = crate::patterns::replaced(crate::re!(r"(?s)<[^>]*>"), markup, " ");
-    decode(&bare)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    decode(&bare).split_whitespace().join_text(" ")
 }
 
 /// DuckDuckGo's HTML results page, read.

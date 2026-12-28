@@ -11,6 +11,7 @@
 //! thread id, resumed with `thread/resume`. Stopping interrupts the turn (`turn/interrupt`) and kills the process group.
 
 use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use edit_formats::JoinText as _;
 pub(crate) mod confine;
 pub(crate) mod media;
 
@@ -1243,8 +1244,7 @@ fn tool_result(item: &Value) -> (bool, String) {
                 .items("contentItems")
                 .iter()
                 .filter_map(|one| one.string("text"))
-                .collect::<Vec<_>>()
-                .join("\n");
+                .join_text("\n");
             (failed, said)
         }
         _ => (false, String::new()),

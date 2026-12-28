@@ -14,6 +14,7 @@
 //! is one person (`by_voice`).
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
@@ -190,8 +191,7 @@ pub fn items_text(seen: &[Seen]) -> String {
             }
             format!("{index}. {}", parts.join("; "))
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
 }
 
 use crate::ids::hex;

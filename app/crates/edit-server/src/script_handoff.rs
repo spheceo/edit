@@ -17,6 +17,7 @@
 
 use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::Target;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -518,8 +519,7 @@ fn carry_names(app: &App, script: &str, project: &str) {
                 let summary = a.text("summary");
                 let body = std::iter::once(summary)
                     .chain(a.items("facts").iter().filter_map(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                    .join_text("\n");
                 Some(json!({
                     "id":id, "url":url, "title":a.text("title"), "outlet":a.text("outlet"),
                     "summary":summary, "published":a.string("published"), "text":body

@@ -11,6 +11,7 @@
 //! line each, said as the team's notes say it.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -835,7 +836,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         })
         .collect();
     if !paused.is_empty() {
-        flags.push(format!("{} intro clips hold a pause over {:.1} s: {}. The team: \"Dead space like this must be removed.\" Cut each at its pause, or choose a tighter moment.", paused.len(), TEASER_PAUSE_MS / 1000.0, paused.iter().take(4).cloned().collect::<Vec<_>>().join(", ")));
+        flags.push(format!("{} intro clips hold a pause over {:.1} s: {}. The team: \"Dead space like this must be removed.\" Cut each at its pause, or choose a tighter moment.", paused.len(), TEASER_PAUSE_MS / 1000.0, paused.iter().take(4).join_text(", ")));
     }
     let opening: f64 = clips
         .iter()
@@ -887,7 +888,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         last = Some(clip);
     }
     if !back.is_empty() {
-        flags.push(format!("A case's footage goes back to a moment it already passed: {}. The team: \"It seems like there is some switching up in the footage that shouldn't be there.\" Play each case's footage in its own order; only the intro clips come from later.", back.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
+        flags.push(format!("A case's footage goes back to a moment it already passed: {}. The team: \"It seems like there is some switching up in the footage that shouldn't be there.\" Play each case's footage in its own order; only the intro clips come from later.", back.iter().take(3).join_text("; ")));
     }
     let mid: Vec<String> = clips
         .iter()

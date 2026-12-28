@@ -14,6 +14,7 @@
 //!
 //! The ids of jobs, projects and scripts stay: they're how the team finds the work.
 
+use edit_formats::JoinText as _;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -714,8 +715,7 @@ fn json_line(line: &str, places: &Places) -> Option<String> {
         } else {
             text.split('\n')
                 .map(|line| plain(line, places))
-                .collect::<Vec<_>>()
-                .join("\n")
+                .join_text("\n")
         };
         if clean != text {
             out.push_str(line.get(from..at)?);

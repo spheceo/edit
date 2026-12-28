@@ -3,6 +3,7 @@
 //! repeat or land together, a pause that jumps, copies stacked on themselves, stills with nothing designed round them.
 
 use crate::patterns::PatternExt as _;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use edit_core::{Clip, ClipContent, Media, MediaKind, ScriptBlock};
@@ -490,7 +491,7 @@ fn repetitive_transitions(view: &View, issues: &mut Vec<Value>) {
             "start": run.first().map(|cut| cut.0),
             "end": run.last().map(|cut| cut.0),
             "count": run.len(),
-            "pattern": run.iter().take(2).map(|cut| cut.1).collect::<Vec<_>>().join(", "),
+            "pattern": run.iter().take(2).map(|cut| cut.1).join_text(", "),
             "fix": "vary them for their moments: flash or shutter, crossfade, dip, drop",
         }));
         at = stop;

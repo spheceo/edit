@@ -21,6 +21,7 @@
 
 use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
 use crate::http::{Reply, Target};
+use edit_formats::JoinText as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -270,8 +271,7 @@ pub fn described(tool: &str, args: &Value) -> (String, String, Option<String>) {
                             arg(one.get("old"), ""),
                             arg(one.get("new"), "")
                         ))
-                        .collect::<Vec<_>>()
-                        .join("; ")
+                        .join_text("; ")
                 )
             } else {
                 words(args.get("text")).unwrap_or_default()
@@ -975,8 +975,7 @@ pub fn project_summary_of(project: &Project) -> String {
                 .iter()
                 .take(20)
                 .map(|(frame, name)| format!("{} {name}", clock(*frame)))
-                .collect::<Vec<_>>()
-                .join(" | ")
+                .join_text(" | ")
         ));
     }
     let texts: Vec<(i64, String)> = project
@@ -1026,8 +1025,7 @@ pub fn project_summary_of(project: &Project) -> String {
                 .iter()
                 .take(4)
                 .map(|(key, count)| format!("{count} {key}"))
-                .collect::<Vec<_>>()
-                .join(", ")
+                .join_text(", ")
         };
         lines.push(format!(
             "Text/captions before {}: {}",
@@ -1062,12 +1060,7 @@ pub fn project_summary_of(project: &Project) -> String {
         let more = effects.len().saturating_sub(30);
         lines.push(format!(
             "Effects on project: {}{}",
-            effects
-                .iter()
-                .take(30)
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", "),
+            effects.iter().take(30).join_text(", "),
             if more > 0 {
                 format!(" (+{more} more)")
             } else {
@@ -1607,7 +1600,7 @@ pub fn lesson_name_of(text: &str) -> Result<String, String> {
                 .all(|char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '-')
         })
         .collect();
-    let mut name = words.iter().take(5).copied().collect::<Vec<_>>().join("-");
+    let mut name = words.iter().take(5).join_text("-");
     while name.contains("--") {
         name = name.replace("--", "-");
     }

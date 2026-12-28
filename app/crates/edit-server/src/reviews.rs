@@ -31,6 +31,7 @@
 //! Review copies reuse matching export chunks and carry chapters and timed speaker transcripts, and the edit's timeline
 //! for the page to draw (`timeline.rs`).
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 mod ahead;
 mod copy;
 pub mod timeline;
@@ -1181,13 +1182,7 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
         Ok(published) => {
             let failed = share_job(app, project).and_then(|job| {
                 let failed = job.args.object("languageFailures")?;
-                Some(
-                    failed
-                        .values()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                )
+                Some(failed.values().filter_map(Value::as_str).join_text("; "))
             });
             let detail = match failed {
                 Some(failed) => format!(" {}. {failed}", published.line()),
@@ -1301,11 +1296,7 @@ async fn run_share_steps(app: &Arc<App>, project: &str) -> Result<Published, Str
         }
         app.reviews.halted(project)?;
         if languages.iter().all(|code| failed.contains_key(code)) {
-            let why = failed
-                .values()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join("; ");
+            let why = failed.values().filter_map(Value::as_str).join_text("; ");
             return Err(format!("{NO_SHARE_LANGUAGES} {why}"));
         }
         let first = if failed.len() > already_failed {

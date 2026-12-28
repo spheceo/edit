@@ -17,6 +17,7 @@
 //! A take Edit spoke is laid by the line it was spoken for, never by hearing it again: its words are the line's.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -583,10 +584,7 @@ fn cut_ins(project: &Project) -> Vec<(usize, Option<String>, String)> {
 }
 
 fn preview(text: &str) -> String {
-    text.split_whitespace()
-        .take(8)
-        .collect::<Vec<_>>()
-        .join(" ")
+    text.split_whitespace().take(8).join_text(" ")
 }
 
 // ------------------------------------------------------------------------------------------------- recordings

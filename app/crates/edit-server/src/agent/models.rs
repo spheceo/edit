@@ -5,6 +5,7 @@
 //! models an edit chat offers; and what each chat's latest turn ran on and spent (`<home>/agent/turns-used.json`).
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -327,11 +328,7 @@ pub fn names(models: &[Value]) -> String {
         })
         .collect();
     if aliased.is_empty() {
-        return all
-            .iter()
-            .map(|row| row.alias.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        return all.iter().map(|row| row.alias.as_str()).join_text(", ");
     }
     let older = all.len() - aliased.len();
     let listed: Vec<String> = aliased

@@ -1,6 +1,7 @@
 //! The small words every command says things in (cli_client.ts, cli_wait.ts, events.ts): how long ago, how big,
 //! how long, this machine's name, a time of day.
 
+use edit_formats::JoinText as _;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -90,8 +91,7 @@ pub fn turn_words(turn: &J) -> String {
     ]
     .into_iter()
     .filter(|one| !one.is_empty())
-    .collect::<Vec<_>>()
-    .join(" · ")
+    .join_text(" · ")
 }
 
 /// "2h", "90m", "1h30m", "45s", "1d", or seconds, as milliseconds; None when it isn't one (cli_wait.ts `duration`).

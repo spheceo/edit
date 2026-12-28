@@ -4,6 +4,7 @@
 //! /api/trace/timings), and the text both print. Callers run it off the async workers (`routes::blocking`): up to
 //! 96 MB of timings is read and walked in one go there.
 
+use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -834,7 +835,7 @@ fn facts(attrs: Option<&Map<String, Value>>) -> String {
             .strip_suffix("_ms")
             .or_else(|| name.strip_suffix("_usd"))
             .unwrap_or(name);
-        let words = base.split('_').collect::<Vec<_>>().join(" ");
+        let words = base.split('_').join_text(" ");
         let Some(value) = value.as_f64() else {
             let text = match value {
                 Value::String(text) => text.clone(),
@@ -998,8 +999,7 @@ pub fn timeline_text(line: &Timeline, width: usize) -> String {
             .iter()
             .zip(&widths)
             .map(|(value, width)| pad(value, *width))
-            .collect::<Vec<_>>()
-            .join("  ")
+            .join_text("  ")
     };
     let mut lines = vec![format!("{}  stage", join(columns))];
     for [start, took, wait, work, label] in &cells {
@@ -1044,8 +1044,7 @@ pub fn timeline_text(line: &Timeline, width: usize) -> String {
     head.into_iter()
         .chain(lines)
         .chain(tail)
-        .collect::<Vec<_>>()
-        .join("\n")
+        .join_text("\n")
         .trim_end()
         .to_owned()
 }

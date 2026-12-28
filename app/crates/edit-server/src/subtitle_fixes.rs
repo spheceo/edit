@@ -13,6 +13,7 @@
 //! Here too: which lines a cleanup pass reworded or deleted (`changed_lines`, the tools' `lines_changed`).
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -202,8 +203,7 @@ fn words_key(text: &str) -> String {
             let first = bare.chars().next()?;
             Some(format!("{first}{}", bare.encode_utf16().count()))
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
 }
 
 impl Span {

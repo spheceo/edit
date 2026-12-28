@@ -38,6 +38,7 @@
 //! pass at a time, on the blocking pool.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -2548,8 +2549,7 @@ impl Cleaner {
 pub fn held_line(held: &[HeldFiles]) -> String {
     held.iter()
         .map(|one| format!("{} {}", one.files, one.why))
-        .collect::<Vec<_>>()
-        .join("; ")
+        .join_text("; ")
 }
 
 /// What keeps a project's copies here, or when they go.

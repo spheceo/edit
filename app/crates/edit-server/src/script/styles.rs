@@ -3,6 +3,7 @@
 //! style (`style`); one that names none is written in the channel's default (`style-default`, whose text is a style's
 //! name), and the other styles stay out of its instructions. Pure: `crate::lanes` reads the lessons and says them.
 
+use edit_formats::JoinText as _;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -168,8 +169,7 @@ fn plain(text: &str) -> String {
     text.to_lowercase()
         .split(|char: char| !(char.is_ascii_lowercase() || char.is_ascii_digit()))
         .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+        .join_text(" ")
 }
 
 /// Words just before a style's name that turn it away ("not Documentary", "instead of the old one").

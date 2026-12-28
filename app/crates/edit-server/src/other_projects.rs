@@ -8,6 +8,7 @@
 //! agent reading it.
 
 use crate::fields::Fields as _;
+use edit_formats::JoinText as _;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
@@ -254,11 +255,7 @@ fn line(app: &App, one: &Other) -> String {
 }
 
 fn lines<'a>(app: &App, given: impl IntoIterator<Item = &'a Other>) -> String {
-    given
-        .into_iter()
-        .map(|one| line(app, one))
-        .collect::<Vec<_>>()
-        .join("\n")
+    given.into_iter().map(|one| line(app, one)).join_text("\n")
 }
 
 /// One exchange of a chat: what the person asked, and the answer it got (None: none, or it failed).

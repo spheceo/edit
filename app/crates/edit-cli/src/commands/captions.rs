@@ -10,6 +10,7 @@ use crate::short_id::encode;
 use crate::table::{table, table_fit, Fit};
 use crate::words::js_number;
 use crate::{err, obj, out, Fail, Res};
+use edit_formats::JoinText as _;
 
 const TRANSCRIBE_USAGE: &str =
     "usage: edit transcribe <project> --range <start>-<end> [--media <id|name>] [--json]";
@@ -50,8 +51,7 @@ async fn tool_text(client: &Client, name: &str, args: J, project: &str) -> Res<S
         .filter(|part| part.string("type") == Some("text"))
         .filter_map(|part| part.string("text"))
         .filter(|one| !one.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+        .join_text("\n");
     if result.flag("isError") {
         err(&if text.is_empty() {
             format!("{name} failed")

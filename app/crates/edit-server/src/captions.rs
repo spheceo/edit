@@ -16,6 +16,7 @@
 //!
 //! The intro's speaker captions are speaker_captions.rs.
 
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -83,8 +84,7 @@ impl Line {
         self.words
             .iter()
             .map(|word| word.text.trim())
-            .collect::<Vec<_>>()
-            .join(" ")
+            .join_text(" ")
     }
     pub fn who(&self) -> String {
         self.name

@@ -21,6 +21,7 @@
 //! across the whole video (people.rs).
 
 use crate::fields::{Fields as _, ObjectField as _};
+use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -411,11 +412,7 @@ pub fn segment(words: &[TimedWord]) -> Vec<Cue> {
                 .map(|word| word.end_ms)
                 .fold(f64::MIN, f64::max)
                 .round(),
-            text: part
-                .iter()
-                .map(|word| word.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
+            text: part.iter().map(|word| word.text.as_str()).join_text(" "),
             speaker: first.speaker.clone(),
         });
         *group = group.end..group.end;

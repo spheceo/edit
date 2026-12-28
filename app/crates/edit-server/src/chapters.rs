@@ -5,6 +5,7 @@
 
 use edit_core::{Project, ScriptBlock, SectionKind};
 use edit_engine::export::Chapter;
+use edit_formats::JoinText as _;
 use std::collections::HashMap;
 
 /// YouTube's rule: chapters at least this far apart (seconds).
@@ -14,12 +15,7 @@ const WORDS: usize = 7;
 
 fn title(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
-    let head = words
-        .iter()
-        .take(WORDS)
-        .copied()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let head = words.iter().take(WORDS).join_text(" ");
     let head = head.trim_end_matches(|c: char| c.is_whitespace() || ",;:.–—-".contains(c));
     if words.len() > WORDS {
         format!("{head}…")

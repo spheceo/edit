@@ -28,7 +28,7 @@
 //! under it) drawn and read back at 1,300 frames a second, its alpha within
 //! 2 steps of what it composites to over black and over white; 30 s of it
 //! rendered end to end at 146 (stacked) and 197 (opaque) frames a second on
-//! NVENC. Not yet used by effects.ts: see `TODO.md`.
+//! NVENC.
 
 use std::io::Write;
 use std::path::Path;
@@ -391,91 +391,15 @@ pub struct Rendered {
 }
 
 /// FFmpeg's arguments after its input for `effect`'s video: effects.ts
-/// `encodeArgs` for premultiplied frames, word for word. `hardware`: the
-/// video hardware's encoder and its options (tools.ts `hardwareH264`), else
-/// libx264.
+/// The compositor provides premultiplied frames.
 pub fn encode_args(effect: &FastEffect, hardware: Option<&[String]>) -> Vec<String> {
-    let (width, height, fps) = (
-        f64::from(effect.width),
-        f64::from(effect.height),
-        effect.fps,
-    );
-    let cap = (width * height * fps * 0.14 * 2.0).round();
-    let rate = if effect.stacked() {
-        (cap * 1.5).round()
-    } else {
-        cap
+    use crate::effect::{self, Frame, Input};
+    let frame = Frame {
+        width: effect.width,
+        height: effect.height,
+        fps: effect.fps,
     };
-    let shrink = (4096.0 / (height * 2.0)).min(1.0);
-    let even = |value: f64| ((value / 2.0).round() * 2.0).max(2.0) as u32;
-    let to_video = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
-    let mut args: Vec<String> = Vec::new();
-    if effect.stacked() {
-        let shrunk = if shrink < 1.0 {
-            format!(
-                ",scale={}:{}",
-                even(width * shrink),
-                even(height * 2.0 * shrink)
-            )
-        } else {
-            String::new()
-        };
-        args.push("-filter_complex".into());
-        args.push(format!(
-            "[0:v]split[c][m];[c]{to_video}[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2{shrunk}"
-        ));
-    } else {
-        args.extend(["-vf".into(), to_video.into()]);
-    }
-    let (rate, twice) = (format!("{rate}"), format!("{}", rate * 2.0));
-    match hardware {
-        Some(hardware) => {
-            args.extend(hardware.iter().cloned());
-            args.extend([
-                "-b:v".into(),
-                rate.clone(),
-                "-maxrate".into(),
-                rate,
-                "-bufsize".into(),
-                twice,
-            ]);
-        }
-        None => args.extend(
-            [
-                "-c:v",
-                "libx264",
-                "-preset",
-                "medium",
-                "-crf",
-                "17",
-                "-maxrate",
-                rate.as_str(),
-                "-bufsize",
-                twice.as_str(),
-            ]
-            .map(str::to_owned),
-        ),
-    }
-    args.extend([
-        "-g".into(),
-        format!("{}", (fps / 2.0).round().max(1.0)),
-        "-bf".into(),
-        "0".into(),
-    ]);
-    args.extend(
-        [
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
-        ]
-        .map(str::to_owned),
-    );
-    args
+    effect::encode_args(frame, effect.stacked(), Input::Compositor, hardware)
 }
 
 /// Stream from `first` until `advance` declines the next frame. Drain in-flight frames

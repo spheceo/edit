@@ -1418,79 +1418,11 @@ fn hardware(label: &str, over: bool) -> (Option<Vec<String>>, Option<edit_engine
     }
 }
 
-/// A render's bitrate and keyframe interval (effects.ts `videoRate`).
-pub fn video_rate(frame: Frame, stacked: bool) -> (u64, u64) {
-    let cap = (f64::from(frame.width) * f64::from(frame.height) * frame.fps * 0.14 * 2.0).round();
-    let bitrate = if stacked { (cap * 1.5).round() } else { cap };
-    (bitrate as u64, (frame.fps / 2.0).round().max(1.0) as u64)
-}
+pub use edit_engine::effect::video_rate;
 
-fn even(value: f64) -> u32 {
-    ((value / 2.0).round() * 2.0).max(2.0) as u32
-}
-
-const TO_VIDEO: &str = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
-const TAGGED: &str = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
-
-/// FFmpeg's arguments after its input (effects.ts `encodeArgs`, straight-alpha frames).
+/// A page supplies straight-alpha pixels, including when printing individual frames.
 pub fn encode_args(frame: Frame, stacked: bool, hardware: Option<&[String]>) -> Vec<String> {
-    let (rate, gop) = video_rate(frame, stacked);
-    let shrink = (4096.0 / (f64::from(frame.height) * 2.0)).min(1.0);
-    let mut args: Vec<String> = Vec::new();
-    if stacked {
-        let shrunk = if shrink < 1.0 {
-            format!(
-                ",scale={}:{}",
-                even(f64::from(frame.width) * shrink),
-                even(f64::from(frame.height) * 2.0 * shrink)
-            )
-        } else {
-            String::new()
-        };
-        args.push("-filter_complex".into());
-        args.push(format!(
-            "[0:v]format=rgba,split[c][m];[c]premultiply=inplace=1,{TO_VIDEO}[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2{shrunk},{TAGGED}"
-        ));
-    } else {
-        args.push("-vf".into());
-        args.push(format!("{TO_VIDEO},{TAGGED}"));
-    }
-    match hardware {
-        Some(hardware) => {
-            args.extend(hardware.iter().cloned());
-            args.extend([
-                "-b:v".into(),
-                rate.to_string(),
-                "-maxrate".into(),
-                rate.to_string(),
-                "-bufsize".into(),
-                (rate * 2).to_string(),
-            ]);
-        }
-        None => args.extend(
-            [
-                "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-maxrate",
-            ]
-            .map(str::to_owned)
-            .into_iter()
-            .chain([rate.to_string(), "-bufsize".into(), (rate * 2).to_string()]),
-        ),
-    }
-    args.extend(["-g".into(), gop.to_string(), "-bf".into(), "0".into()]);
-    args.extend(
-        [
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
-        ]
-        .map(str::to_owned),
-    );
-    args
+    edit_engine::effect::encode_args(frame, stacked, edit_engine::effect::Input::Page, hardware)
 }
 
 /// A fast effect's scene, at the project's size and rate.

@@ -282,38 +282,7 @@ pub(crate) fn fast_scene(dir: &Path) -> std::io::Result<String> {
     std::fs::read_to_string(real)
 }
 
-/// The size an effect is drawn at, and its frames a second: the project's.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Frame {
-    pub width: u32,
-    pub height: u32,
-    pub fps: f64,
-}
-
-impl Frame {
-    pub fn of(project: &Project) -> Self {
-        Self {
-            width: project.settings.width,
-            height: project.settings.height,
-            fps: project.fps(),
-        }
-    }
-
-    /// As a key has it: `1920x1080@30`, `1920x1080@29.97002997002997` (JavaScript's numbers, which Rust's match).
-    pub fn key_text(&self) -> String {
-        format!("{}x{}@{}", self.width, self.height, self.fps)
-    }
-
-    /// The project's rate as FFmpeg reads it ("30", "30000/1001").
-    pub fn rate_arg(project: &Project) -> String {
-        let whole = project.settings.fps.max(1);
-        if project.settings.ntsc {
-            format!("{}/1001", whole * 1000)
-        } else {
-            whole.to_string()
-        }
-    }
-}
+pub use edit_engine::effect::Frame;
 
 /// One of a project's effects as the page and the agent see it.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

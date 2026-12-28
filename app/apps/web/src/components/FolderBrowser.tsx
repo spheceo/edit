@@ -8,7 +8,8 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { api, type FsEntry, type FsListing } from "../lib/api";
 import { formatBytes } from "../lib/time";
-import { Button, cx, DialogTitle, escapeCloses, Modal } from "./ui";
+import { useEscape } from "../lib/dialog";
+import { Button, cx, DialogTitle, Modal } from "./ui";
 import { Loader } from "./Logo";
 
 const AUDIO = /\.(wav|mp3|m4a|aac|flac|aif|aiff|ogg|opus)$/i;
@@ -41,10 +42,7 @@ function Naming({ make, close }: { make: (name: string) => Promise<void>; close:
   const [name, setName] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const leave = useRef(close);
-  leave.current = close;
-  // Escape leaves the naming, not the dialog under it.
-  useEffect(() => escapeCloses(() => leave.current()), []);
+  useEscape(true, close);
   const submit = () => {
     if (busy) return;
     if (name.trim() === "") return close();

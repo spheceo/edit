@@ -1,8 +1,9 @@
 import { ChevronDown } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { createPortal } from "react-dom";
-import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { type ButtonHTMLAttributes, type ReactNode } from "react";
 
+import { useDialog } from "../lib/dialog";
 import { toggleMenu } from "./ContextMenu";
 
 const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
@@ -124,28 +125,7 @@ export function Switch({ checked, onChange }: { checked: boolean; onChange: (val
   );
 }
 
-/** Open dialogs, oldest first. Escape closes the latest one, so a picker over Share doesn't close Share. */
-const openModals: { close: () => void }[] = [];
-
-function onEscape(event: KeyboardEvent) {
-  if (event.key !== "Escape") return;
-  const top = openModals[openModals.length - 1];
-  if (!top) return;
-  event.stopPropagation();
-  top.close();
-}
-
-/** Joins the dialogs Escape closes, on top (a picker over a dialog closes before it); returns its leaving. */
-export function escapeCloses(close: () => void): () => void {
-  const entry = { close };
-  openModals.push(entry);
-  if (openModals.length === 1) window.addEventListener("keydown", onEscape, true);
-  return () => {
-    const at = openModals.indexOf(entry);
-    if (at !== -1) openModals.splice(at, 1);
-    if (openModals.length === 0) window.removeEventListener("keydown", onEscape, true);
-  };
-}
+export { escapeCloses } from "../lib/dialog";
 
 export function Modal({
   open,
@@ -158,12 +138,7 @@ export function Modal({
   children: ReactNode;
   width?: number;
 }) {
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  useEffect(() => {
-    if (!open) return;
-    return escapeCloses(() => onCloseRef.current());
-  }, [open]);
+  const box = useDialog(open, onClose);
   // On the page's body, so nothing it's written inside (a hidden, inert sidebar; a clipped row) can hide it or stop its clicks.
   return createPortal(
     <AnimatePresence>
@@ -178,7 +153,10 @@ export function Modal({
         >
           {/* The kit’s dialog: 14 px corners, a fade and a 4 px rise, nothing bouncing. */}
           <motion.div
+            ref={box}
             role="dialog"
+            tabIndex={-1}
+            aria-modal="true"
             className="max-w-[calc(100vw-24px)] overflow-hidden rounded-[14px] border border-line-strong bg-panel text-[14px] shadow-[0_24px_64px_#000a]"
             style={{ width }}
             initial={{ opacity: 0, y: 4 }}

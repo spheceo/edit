@@ -1,5 +1,6 @@
 import { type CSSProperties, Fragment, type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useDialog } from "../lib/dialog";
 import { portalRoot } from "./portal";
 
 /** Keeps something mounted for the length of its closing animation. */
@@ -23,11 +24,6 @@ function usePresence(open: boolean, ms = 140) {
   return { mounted, closing };
 }
 
-/** Open dialogs, newest last: only the top one answers Escape and keeps Tab inside it. */
-const OPEN_DIALOGS: object[] = [];
-
-const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
-
 export function Dialog({
   open,
   onClose,
@@ -48,44 +44,7 @@ export function Dialog({
   className?: string;
 }) {
   const { mounted, closing } = usePresence(open);
-  const box = useRef<HTMLDivElement>(null);
-  const close = useRef(onClose);
-  close.current = onClose;
-
-  useEffect(() => {
-    if (!open) return;
-    const me = {};
-    OPEN_DIALOGS.push(me);
-    const before = document.activeElement as HTMLElement | null;
-    const node = box.current;
-    const first = node?.querySelector<HTMLElement>("[data-autofocus]") ?? node?.querySelector<HTMLElement>("input, textarea");
-    (first ?? node)?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      // A menu open over the dialog takes its own Escape, and a dialog over this one its keys.
-      if ((event.target as HTMLElement | null)?.closest?.(".menu-list") || OPEN_DIALOGS[OPEN_DIALOGS.length - 1] !== me) return;
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        close.current();
-      }
-      if (event.key !== "Tab" || !box.current) return;
-      const items = [...box.current.querySelectorAll<HTMLElement>(FOCUSABLE)];
-      if (!items.length) return;
-      const [head, tail] = [items[0], items[items.length - 1]];
-      if (event.shiftKey && document.activeElement === head) {
-        event.preventDefault();
-        tail.focus();
-      } else if (!event.shiftKey && document.activeElement === tail) {
-        event.preventDefault();
-        head.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      OPEN_DIALOGS.splice(OPEN_DIALOGS.indexOf(me), 1);
-      before?.focus?.();
-    };
-  }, [open]);
+  const box = useDialog(open && mounted, onClose, true);
 
   if (!mounted) return null;
   return (

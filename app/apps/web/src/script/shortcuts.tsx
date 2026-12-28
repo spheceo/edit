@@ -44,21 +44,17 @@ export const FOOTAGE_SHORTCUTS: { title: string; items: Shortcut[] }[] = [
 export function Shortcuts({ groups, open: shown, onOpenChange }: { groups: { title: string; items: Shortcut[] }[]; open?: boolean; onOpenChange?: (open: boolean) => void }) {
   const [own, setOwn] = useState(false);
   const open = shown ?? own;
-  const setOpen = (next: boolean | ((now: boolean) => boolean)) => {
-    const value = typeof next === "function" ? next(open) : next;
-    if (onOpenChange) onOpenChange(value);
-    else setOwn(value);
-  };
+  const setOpen = onOpenChange ?? setOwn;
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (event.key !== "?" || (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable))) return;
       event.preventDefault();
-      setOpen((now) => !now);
+      setOpen(!open);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [open, setOpen]);
   return (
     <>
       {!onOpenChange && (

@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { createPortal } from "react-dom";
 import { create } from "zustand";
 
+import { useEscape } from "../lib/dialog";
 import { CLIP_HEX } from "../lib/colors";
 import { CLIP_COLORS, type ClipColor } from "../lib/types";
 import { StartedBy } from "./StartedBy";
@@ -230,15 +231,11 @@ function Panel({ x, y, back, items, root, onEnter, width }: { x: number; y: numb
     });
   }, [x, y, back]);
 
+  useEscape(!!root, () => open ? setOpen(null) : closeMenu());
   useEffect(() => {
     if (!root) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (open) setOpen(null);
-        else closeMenu();
-      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         event.stopPropagation();
         const at = actions.indexOf(active);

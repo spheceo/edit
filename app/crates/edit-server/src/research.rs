@@ -22,6 +22,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::files::write_atomic;
+use crate::keyed_locks::InFlight;
 use crate::{diag, App, ResultMessage};
 
 /// Smaller than this on its short side isn't worth a look (thumbnails, icons).
@@ -406,24 +407,22 @@ pub async fn image_search(query: &str, per_query: usize) -> Result<Vec<Hit>, Str
         .unwrap_or_else(|| "https://www.bing.com".to_owned());
     let mut hits: Vec<Hit> = Vec::new();
     let mut first = 1;
+    let encoded = crate::script::encode(query);
     while hits.len() < per_query {
-        let encoded = crate::script::encode(query);
         let url = if first == 1 {
             format!("{base}/images/search?q={encoded}&first=1")
         } else {
             format!("{base}/images/async?q={encoded}&first={first}&count={PAGE}&mmasync=1")
         };
-        let page = match fetch(&url, None, Duration::from_secs(20)).await {
-            Ok(answer) => answer.text().await.map_err(crate::service::request_error)?,
+        let request = || fetch(&url, None, Duration::from_secs(20));
+        let answer = match request().await {
+            Ok(answer) => answer,
             Err(_) => {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                fetch(&url, None, Duration::from_secs(20))
-                    .await?
-                    .text()
-                    .await
-                    .map_err(crate::service::request_error)?
+                request().await?
             }
         };
+        let page = answer.text().await.map_err(crate::service::request_error)?;
         let found = image_hits(&page);
         if found.is_empty() {
             break;
@@ -557,22 +556,22 @@ pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) ->
     let bytes = crate::service::read_at_most(answer, MAX_BYTES, "image too large")
         .await
         .ok()?;
-    let extension = crate::channel_marks::picture_type(&bytes)?;
-    let (width, height) = image_dimensions(&bytes)?;
-    if width.min(height) < MIN_SIDE {
-        return None;
-    }
-    let digest = Sha256::digest(&bytes);
-    let id: String = crate::ids::hex_prefix(&digest, 8);
-    let name = format!("{id}.{extension}");
-    let path = folder.join(&name);
-    if !path.exists() {
-        let (folder, name, bytes) = (folder.to_path_buf(), name.clone(), bytes);
-        crate::spawn_blocking(move || link_pooled(&folder, &name, &bytes))
-            .await
-            .ok()?
-            .ok()?;
-    }
+    let folder = folder.to_owned();
+    let (id, path, width, height) = crate::blocking_default(move || {
+        let extension = crate::channel_marks::picture_type(&bytes)?;
+        let (width, height) = image_dimensions(&bytes)?;
+        if width.min(height) < MIN_SIDE {
+            return None;
+        }
+        let id = crate::ids::hex_prefix(&Sha256::digest(&bytes), 8);
+        let name = format!("{id}.{extension}");
+        let path = folder.join(&name);
+        if !path.exists() {
+            link_pooled(&folder, &name, &bytes).ok()?;
+        }
+        Some((id, path, width, height))
+    })
+    .await?;
     Some(json!({
         "id": id,
         "file": path.to_string_lossy(),
@@ -586,46 +585,91 @@ pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) ->
     }))
 }
 
-pub(crate) async fn store_hits(
-    home: &Path,
-    project: &str,
-    query: &str,
-    hits: Vec<Hit>,
-) -> Result<(usize, usize, usize), String> {
-    let folder = dir(home, project);
-    tokio::fs::create_dir_all(&folder).await.or_message()?;
-    let (mut added, mut had, mut failed) = (0, 0, 0);
-    for batch in hits.chunks(8) {
-        let found =
-            futures_util::future::join_all(batch.iter().map(|hit| download(&folder, hit, query)))
-                .await;
-        let path = folder.join("index.json");
-        let (fresh, known, broken) = crate::tool_work(move || {
-            edit_list(&path, |index| {
-                let (mut fresh, mut had, mut failed) = (0, 0, 0);
-                for item in found {
-                    let Some(item) = item else {
-                        failed += 1;
-                        continue;
-                    };
-                    if index.iter().any(|own| {
-                        own.get("id") == item.get("id") || own.get("image") == item.get("image")
-                    }) {
-                        had += 1;
-                    } else {
-                        index.push(item);
-                        fresh += 1;
+/// Overlapping searches can return the same link. Share only requests
+/// with the same referring page. A failed download remains retryable.
+#[derive(Default)]
+pub(crate) struct Pictures {
+    fetching: InFlight<(String, String), Option<Value>>,
+    seen: Mutex<HashSet<String>>,
+}
+pub(crate) const SEARCHES: usize = 3;
+const DOWNLOADS: usize = 8;
+impl Pictures {
+    async fn batch(&self, folder: &Path, query: &str, hits: &[Hit]) -> Vec<Option<Value>> {
+        let unseen = hits
+            .iter()
+            .filter(|(image, _, _)| !self.seen.lock().contains(image));
+        futures_util::future::join_all(unseen.map(|hit| async move {
+            let (image, page, title) = hit;
+            let mut row = self
+                .fetching
+                .share((image.clone(), page.clone()), download(folder, hit, query))
+                .await?;
+            // Each match keeps its own attribution even when another query fetched it.
+            row.put_if_object("query", query.into());
+            row.put_if_object("title", title.as_str().into());
+            Some(row)
+        }))
+        .await
+    }
+
+    pub(crate) async fn for_sheet(
+        &self,
+        folder: &Path,
+        query: &str,
+        most: usize,
+    ) -> Result<Vec<Value>, String> {
+        let hits = image_search(query, most * 2).await?;
+        let mut kept = Vec::new();
+        for batch in hits.chunks(DOWNLOADS) {
+            for item in self.batch(folder, query, batch).await.into_iter().flatten() {
+                if self.seen.lock().insert(item.text("image").to_owned()) {
+                    kept.push(item);
+                    if kept.len() == most {
+                        return Ok(kept);
                     }
                 }
-                Ok(((fresh, had, failed), fresh > 0))
-            })
-        })
-        .await?;
-        added += fresh;
-        had += known;
-        failed += broken;
+            }
+        }
+        Ok(kept)
     }
-    Ok((added, had, failed))
+
+    pub(crate) async fn store_hits(
+        &self,
+        folder: &Path,
+        query: &str,
+        hits: &[Hit],
+    ) -> Result<(usize, usize, usize), String> {
+        tokio::fs::create_dir_all(folder).await.or_message()?;
+        let (mut added, mut failed) = (0, 0);
+        for batch in hits.chunks(DOWNLOADS) {
+            let found = self.batch(folder, query, batch).await;
+            if found.is_empty() {
+                continue;
+            }
+            failed += found.iter().filter(|item| item.is_none()).count();
+            let path = folder.join("index.json");
+            let (count, urls) = crate::tool_work(move || {
+                edit_list(&path, |index| {
+                    let start = index.len();
+                    let mut urls = Vec::new();
+                    for item in found.into_iter().flatten() {
+                        urls.push(item.text("image").to_owned());
+                        if !index.iter().any(|old| {
+                            old.get("id") == item.get("id") || old.get("image") == item.get("image")
+                        }) {
+                            index.push(item);
+                        }
+                    }
+                    Ok(((index.len() - start, urls), index.len() != start))
+                })
+            })
+            .await?;
+            added += count;
+            self.seen.lock().extend(urls);
+        }
+        Ok((added, hits.len() - added - failed, failed))
+    }
 }
 
 async fn collect_inner(
@@ -634,41 +678,35 @@ async fn collect_inner(
     queries: &[String],
     per_query: usize,
 ) -> Result<(usize, usize, usize), String> {
-    let seen: HashSet<String> = items(home, project)
-        .iter()
-        .flat_map(|item| {
-            ["id", "image"]
-                .iter()
-                .filter_map(|key| item.owned_string(key))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let folder = dir(home, project);
+    let (root, id) = (home.to_owned(), project.to_owned());
+    let seen = crate::blocking(move || {
+        items(&root, &id)
+            .iter()
+            .flat_map(|item| ["id", "image"].map(|key| item.text(key).to_owned()))
+            .collect()
+    })
+    .await?;
+    let pictures = Pictures {
+        seen: Mutex::new(seen),
+        ..Default::default()
+    };
+    let work = queries.iter().map(|query| async {
+        let hits = image_search(query, per_query).await?;
+        pictures.store_hits(&folder, query, &hits).await
+    });
     let (mut added, mut had, mut failed, mut missed) = (0, 0, 0, 0);
     let mut last_error = String::new();
-    for batch in queries.chunks(3) {
-        let results = futures_util::future::join_all(batch.iter().map(|query| async {
-            let hits = image_search(query, per_query).await?;
-            let before = hits.len();
-            let fresh: Vec<Hit> = hits
-                .into_iter()
-                .filter(|(image, _, _)| !seen.contains(image))
-                .collect();
-            let known = before - fresh.len();
-            let (n, already, broken) = store_hits(home, project, query, fresh).await?;
-            Ok::<_, String>((n, known + already, broken))
-        }))
-        .await;
-        for result in results {
-            match result {
-                Ok((n, a, b)) => {
-                    added += n;
-                    had += a;
-                    failed += b;
-                }
-                Err(error) => {
-                    last_error = error;
-                    missed += 1;
-                }
+    for result in crate::limited::ordered(work.collect(), SEARCHES).await {
+        match result {
+            Ok((n, a, b)) => {
+                added += n;
+                had += a;
+                failed += b;
+            }
+            Err(error) => {
+                last_error = error;
+                missed += 1;
             }
         }
     }

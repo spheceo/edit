@@ -96,6 +96,7 @@ struct World {
     folder: Option<String>,
     exported: Vec<Value>,
     images: HashMap<String, Vec<u8>>,
+    image_reads: HashMap<String, usize>,
     /// What the image search finds: (image, page, title).
     hits: Vec<(String, String, String)>,
     /// Requests the relay heard without the person's sign-in.
@@ -794,7 +795,9 @@ async fn bing_more() -> Response {
 }
 
 async fn image(State(world): State<Shared>, Path(name): Path<String>) -> Response {
-    match world.lock().unwrap().images.get(&name) {
+    let mut world = world.lock().unwrap();
+    *world.image_reads.entry(name.clone()).or_default() += 1;
+    match world.images.get(&name) {
         Some(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes.clone()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -3456,6 +3459,12 @@ async fn research_collects_found_images_for_review() {
                 "https://news.example.com/court".to_owned(),
                 "Courthouse at night".to_owned(),
             ),
+            // A second match on the same page shares the in-flight download.
+            (
+                format!("{base}/img/wide.png"),
+                "https://news.example.com/court".to_owned(),
+                "Another caption".to_owned(),
+            ),
             (
                 format!("{base}/img/small.png"),
                 "https://news.example.com/tiny".to_owned(),
@@ -3529,7 +3538,17 @@ async fn research_collects_found_images_for_review() {
         },
     )
     .await;
+    assert_eq!(world.lock().unwrap().image_reads["wide.png"], 1);
+    let again = edit_server::research::collect(&client.app, &id, &["second".to_owned()], 10)
+        .await
+        .unwrap();
     edit_server::research::use_search(None);
+    assert_eq!(again, (0, 3, 2));
+    {
+        let world = world.lock().unwrap();
+        assert_eq!(world.image_reads["wide.png"], 1);
+        assert_eq!(world.image_reads["missing.png"], 2);
+    }
     let items = found["items"].as_array().unwrap().clone();
     let wide_item = items
         .iter()

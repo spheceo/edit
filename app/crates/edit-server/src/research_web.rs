@@ -384,8 +384,9 @@ pub async fn add_article(
         fields.insert("published".to_owned(), json!(published));
     }
     let folder = research::dir(home, project);
+    let path = folder.join("articles.json");
     let article = crate::tool_work(move || {
-        research::edit_list(&folder.join("articles.json"), |rows| {
+        research::edit_list(&path, |rows| {
             rows.retain(|known| known.get("url") != article.get("url"));
             rows.push(article.clone());
             Ok((article, true))
@@ -406,8 +407,9 @@ pub async fn add_article(
         .take(12)
         .map(|image| (image.clone(), url.to_owned(), page.title.clone()))
         .collect();
-    let (added, _, _) =
-        research::store_hits(home, project, &format!("article: {}", page.outlet), hits).await?;
+    let (added, _, _) = research::Pictures::default()
+        .store_hits(&folder, &format!("article: {}", page.outlet), &hits)
+        .await?;
     Ok((article, added))
 }
 

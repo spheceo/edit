@@ -293,36 +293,6 @@ async fn use_style(
     ))
 }
 
-/// One query's usable pictures, at most `most`, none already seen.
-async fn pictures(
-    folder: &Path,
-    query: &str,
-    most: usize,
-    seen: &Mutex<HashSet<String>>,
-) -> Result<Vec<Value>, String> {
-    let hits = research::image_search(query, most * 2).await?;
-    let mut kept = Vec::new();
-    for batch in hits.chunks(8) {
-        let asked = batch
-            .iter()
-            .filter(|(image, _, _)| !seen.lock().contains(image))
-            .map(|hit| research::download(folder, hit, query));
-        for item in futures_util::future::join_all(asked)
-            .await
-            .into_iter()
-            .flatten()
-        {
-            if kept.len() < most && seen.lock().insert(item.text("image").to_owned()) {
-                kept.push(item);
-            }
-        }
-        if kept.len() >= most {
-            break;
-        }
-    }
-    Ok(kept)
-}
-
 async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<Content>, String> {
     let queries: Vec<&str> = args
         .items("queries")
@@ -338,19 +308,17 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<C
     tokio::fs::create_dir_all(&folder)
         .await
         .map_err(|error| error.to_string())?;
-    let seen = Mutex::new(HashSet::new());
+    let pictures = research::Pictures::default();
+    let work = queries
+        .iter()
+        .map(|query| pictures.for_sheet(&folder, query, most))
+        .collect();
+    let results = crate::limited::ordered(work, research::SEARCHES).await;
     let (mut found, mut missed) = (Vec::new(), Vec::new());
-    // Three searches at a time, as collect_images asks them.
-    for batch in queries.chunks(3) {
-        let asked = batch
-            .iter()
-            .map(|query| pictures(&folder, query, most, &seen));
-        let rounds = futures_util::future::join_all(asked).await;
-        for (query, round) in batch.iter().zip(rounds) {
-            match round {
-                Ok(kept) => found.extend(kept),
-                Err(error) => missed.push(format!("{query}: {error}")),
-            }
+    for (query, round) in queries.into_iter().zip(results) {
+        match round {
+            Ok(kept) => found.extend(kept),
+            Err(error) => missed.push(format!("{query}: {error}")),
         }
     }
     let failed =

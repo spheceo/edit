@@ -1,15 +1,6 @@
-import { WEB_TOOLS } from "../../lib/agentTurns";
-
-export type ScriptToolCall = {
-  id: string;
-  /** Which tool ran; absent on turns saved before tools were recorded by name. */
-  tool?: string;
-  /** What the tool is doing while it runs, and what it did once settled. */
-  label: string;
-  /** What came of it: the tool's own summary, or why it failed. */
-  detail?: string;
-  state: "running" | "done" | "error";
-};
+import type { ChatPart } from "@edit/types/chat";
+import { WEB_TOOLS } from "../../lib/steps";
+import type { ToolCall, ToolGroup } from "../types";
 
 /** What each tool is called while it runs, and once it has run. */
 const TOOLS: Record<string, [doing: string, did: string]> = {
@@ -76,35 +67,22 @@ const TOOLS: Record<string, [doing: string, did: string]> = {
 
 /** A tool's name for the producer: what it is doing, or what it did. */
 export function toolLabel(tool: string, settled: boolean) {
-  const [doing, did] = TOOLS[tool] ?? WEB_TOOLS[tool] ?? [];
-  return (settled ? did : doing) ?? tool.replaceAll("_", " ");
+  const label = TOOLS[tool] ?? WEB_TOOLS[tool];
+  return label?.[settled ? 1 : 0] ?? tool.replaceAll("_", " ");
 }
 
-/** Tools the agent ran back to back, and where in its answer they happened. */
-export type ScriptToolGroup = {
-  /** Length of the answer written before these tools ran. */
-  at: number;
-  calls: ScriptToolCall[];
-};
-export type ScriptTurnPart =
-  | { type: "text"; text: string }
-  | { type: "tools"; calls: ScriptToolCall[] };
-
 /** A turn as it happened: what the agent said and the tools it ran, in order. */
-export function turnParts(
-  text: string,
-  trace: ScriptToolGroup[] = [],
-): ScriptTurnPart[] {
-  const parts: ScriptTurnPart[] = [];
+export function turnParts(text: string, trace: ToolGroup[] = []): ChatPart<ToolCall>[] {
+  const parts: ChatPart<ToolCall>[] = [];
   let from = 0;
   for (const group of trace) {
     const at = Math.min(Math.max(group.at, from), text.length);
     const said = text.slice(from, at).trim();
-    if (said) parts.push({ type: "text", text: said });
-    parts.push({ type: "tools", calls: group.calls });
+    if (said) parts.push({ kind: "text", text: said });
+    parts.push({ kind: "tools", calls: group.calls });
     from = at;
   }
   const rest = text.slice(from).trim();
-  if (rest) parts.push({ type: "text", text: rest });
+  if (rest) parts.push({ kind: "text", text: rest });
   return parts;
 }

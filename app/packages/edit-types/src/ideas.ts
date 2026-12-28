@@ -3,6 +3,8 @@
 // did it. The team's, so it lives in mamagi (`ideas` module) whole: the
 // server keeps nothing of it on the Mac. One shape for the server and the UI.
 
+import type { TeamRun, TeamTool, TeamTurn } from "./chat";
+
 /**
  * The kinds of idea, each with its own board and capability
  * (`ideas.<workspace>`): Interrogation (the Interrogation board) and bodycam
@@ -123,39 +125,9 @@ export const footageLine = (one: Pick<IdeaFootage, "url" | "reuse">): string => 
 /** A thumbnail that already worked (an approved card's cover), the guide's starting point. */
 export type IdeaBase = { title: string; cardUrl: string; image: string };
 
-export type IdeaTool = { name: string; state: "running" | "done" | "error"; detail?: string };
-
-export type IdeaTurn = {
-  role: "you" | "claude";
-  text: string;
-  at: number;
-  /** Who asked (a person's name), on their turns. */
-  by?: string;
-  tools?: IdeaTool[];
-  workedMs?: number;
-  failed?: boolean;
-  /** Pictures the person attached to the message (in R2 under the idea's folder, apart from its eight). */
-  images?: IdeaImage[];
-};
-
-/** Claude's work on an idea: a repackaging or a chat turn, run on one Mac. */
-export type IdeaRun = {
-  what: "repackage" | "chat";
-  state: "queued" | "running" | "done" | "failed" | "stopped";
-  /** The Mac it runs on (cloud_projects' holder). */
-  holder: string;
-  by: string;
-  startedAt: number;
-  /** Its Mac's lease: renewed every minute while it runs; lapsed, another Mac may take the run (run_lease.ts). */
-  renewedAt?: number;
-  endedAt?: number;
-  /** What it's doing now, or why it stopped. */
-  step?: string;
-  error?: string;
-  tools?: IdeaTool[];
-  /** What Claude said on the way, while it runs. */
-  said?: string;
-};
+export type IdeaTool = TeamTool;
+export type IdeaTurn = TeamTurn<IdeaImage>;
+export type IdeaRun = TeamRun & { what: "repackage" | "chat" };
 
 /** Where the idea's card is on the board, as last looked. */
 export type IdeaPlace = { list: string; closed: boolean; approved: boolean; changes: boolean; missing: boolean };

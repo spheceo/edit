@@ -2,9 +2,10 @@
 
 import { expect, test } from "vitest";
 
+import { scriptEntries } from "../script/chat/editor-entries";
 import type { AgentEntry } from "./agent";
 import type { Project } from "./types";
-import { agentSpot, buildTurns, callTitle, groupSummary, hqActivity, isWorking, shortSpan, shownText, thinkingWord } from "./agentTurns";
+import { agentSpot, buildTurns, callTitle, conversationEntries, groupSummary, hqActivity, isWorking, shortSpan, shownText, thinkingWord } from "./agentTurns";
 
 test("a turn is working once it calls a tool or a few seconds in", () => {
   expect(isWorking(1200, false)).toBe(false);
@@ -123,4 +124,65 @@ test("Edit V2's agent is placed on the bar where its newest call of the turn nam
   expect(writing).toEqual({ frame: 900, what: "Writing the graphic · map-route-9" });
   // An earlier turn's calls don't count.
   expect(agentSpot([tool("a", "render_frame", { time: 10 }), user], project, true)).toBeNull();
+});
+
+test("every workspace names a web action while it runs and when it finishes without arguments", () => {
+  const call = { name: "search_web", state: "running" as const };
+  const team = conversationEntries([], 0, { startedAt: 1, tools: [call] }, () => []);
+  const script = scriptEntries([], { text: "", trace: [{ at: 0, calls: [{ id: "tool", tool: call.name, state: call.state, label: "" }] }] });
+  for (const entry of [team[0]!, script[0]!, { id: "edit", kind: "tool" as const, tool: "search_web", status: "running" as const, text: "" }]) {
+    expect(callTitle(entry)).toBe("Searching the web");
+  }
+  const done = { ...team[0]!, status: "done" as const };
+  expect(callTitle(done)).toBe("Searched the web");
+  expect(callTitle({ ...done, detail: JSON.stringify({ query: "B-roll" }) })).toBe("Searched “B-roll”");
+  expect(callTitle({ ...done, tool: "read_page", detail: "Not JSON" })).toBe("Read a page");
+  expect(callTitle({ ...done, tool: "search_youtube", detail: "null" })).toBe("Searched YouTube");
+  expect(callTitle({ ...done, tool: "read_page", detail: '{"url":"https://www.example.org/1"}' })).toBe("Read example.org");
+});
+
+test("an interrupted tool in a saved chat no longer shimmers as though it is still running", () => {
+  const [script] = scriptEntries([{ role: "editor", text: "Interrupted", failed: true, at: 25,
+    trace: [{ at: 0, calls: [{ id: "c1", tool: "find_words", label: "", state: "running" }] }] }]);
+  const [team] = conversationEntries([{ role: "claude", text: "", at: 25,
+    tools: [{ name: "search_web", state: "running" }] }], 0, null, () => []);
+  expect(script?.status).toBe("stopped");
+  expect(team?.status).toBe("stopped");
+});
+
+test("live team and script traces keep stable ids, reasoning and individual tool results in order", () => {
+  const thinking = { kind: "thinking", text: "Checking", active: true } as const;
+  const text = { kind: "text", text: "Here it is" } as const;
+  const calls = [
+    { id: "a", state: "error" as const, name: "read_page", detail: "offline" },
+    { id: "b", state: "done" as const, name: "search_web" },
+  ];
+  const team = conversationEntries([], 0, {
+    startedAt: 42,
+    said: "duplicate",
+    tools: calls,
+    trace: [thinking, { kind: "tools", calls }, text],
+  }, () => []);
+  const script = scriptEntries([], {
+    text: "duplicate",
+    parts: [thinking, { kind: "tools", calls: calls.map(({ name, ...call }) => ({ ...call, tool: name, label: "" })) }, text],
+  }, null, 42);
+  expect(team.map((entry) => entry.id)).toEqual(["live-42-think-0", "live-a", "live-b", "live-42-text-2"]);
+  expect(script.map((entry) => entry.id)).toEqual(["live-think-0", "live-tool-a", "live-tool-b", "live-text-2"]);
+  for (const entries of [team, script]) {
+    expect(entries.map((entry) => entry.status)).toEqual(["running", "failed", "done", undefined]);
+    expect(entries.map((entry) => entry.kind)).toEqual(["thinking", "tool", "tool", "assistant"]);
+    expect(entries[1]).toMatchObject({ detail: "offline", at: 42 });
+    expect(entries.at(-1)?.text).toBe("Here it is");
+  }
+});
+
+test("the web action aliases and Kanban details agree across chats", () => {
+  const call = (tool: string, status: AgentEntry["status"], detail?: string) =>
+    callTitle({ id: "tool", kind: "tool", tool, status, text: "", detail });
+  expect(call("WebSearch", "running")).toBe("Searching the web");
+  expect(call("WebFetch", "done", "{}")).toBe("Read a page");
+  expect(call("change_card", "running")).toBe("Changing the card on Kanban");
+  expect(call("change_card", "done", '{"move_to":"Ready"}')).toBe("Moved the card to Ready");
+  expect(call("add_card", "done")).toBe("Added a card to Kanban");
 });

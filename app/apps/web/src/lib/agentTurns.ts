@@ -1,11 +1,12 @@
 // Shapes the flat chat into phi-style turns: your message, the work (tool
 // calls grouped, interim notes), then the answer.
 
-import type { ThumbRun } from "@edit/types/thumbnails";
+import type { TeamRun, TeamTool, TeamTurn } from "@edit/types/chat";
 
 import type { AgentEntry } from "./agent";
 import { rate, type Project } from "./types";
-import { argsOf, joinPhrases, kindPhrase, stepKind, stepTitle, type StepKind } from "./steps";
+import { traceEntries, toolStatus } from "./chatTrace";
+import { WEB_TOOLS, argsOf, joinPhrases, kindPhrase, stepKind, stepTitle, type StepKind } from "./steps";
 
 export type TurnPart =
   | { kind: "group"; id: string; calls: AgentEntry[] }
@@ -103,14 +104,6 @@ export function keepUnchanged(before: Turn[], after: Turn[]): Turn[] {
   return changed ? turns : before;
 }
 
-const args = (entry: AgentEntry): Record<string, unknown> => {
-  try {
-    return JSON.parse(entry.detail ?? "{}") ?? {};
-  } catch {
-    return {};
-  }
-};
-
 /** A tool argument as words: a string or number as itself, anything else (missing, an object) as `fallback`. */
 const word = (value: unknown, fallback: string): string => (typeof value === "string" || typeof value === "number" ? String(value) : fallback);
 const plural = (count: number, one: string, many = `${one}s`) => `${count === 1 ? "a" : count} ${count === 1 ? one : many}`;
@@ -123,25 +116,6 @@ const IDEA_TOOLS: Record<string, string> = {
   set_main_title: "Chose the main title",
   save_thumbnail_guide: "Wrote the thumbnail guide",
   save_summary: "Wrote the summary",
-  // A channel's lane (the server's lanes.ts).
-  remember: "Kept a lesson for this channel",
-  read_skill: "Read a lesson",
-  other_channels: "Looked at another channel",
-};
-
-/** A script's tools carry their own human label in the entry's text (script/chat/turn.ts). */
-const SCRIPT_TOOLS = new Set(["build_script", "plan_part", "read_timeline", "read_passages", "find_words", "remove_words", "insert_words", "arrange_word_clips", "arrange_time_clips", "insert_cut_in", "set_reuse_link", "move_clips", "reorder_clip", "trim_clip", "split_clip", "delete_items", "close_gaps", "set_label", "correct_word", "history", "select_clips", "move_playhead", "start_export", "inspect_frames", "read_assets", "curate_assets", "read_doc_comments", "find_silences", "read_audio", "review_cuts", "polish_clips", "remove_silences", "load_writing_skill", "read_script", "write_cut_ins", "set_outline", "set_opening", "add_section", "finish_section", "read_plan", "review_plan", "replace_items", "remove_items", "finish"]);
-
-/** What every chat can open (the server's web_tools.rs), as what it is doing and what it did. */
-export const WEB_TOOLS: Record<string, [string, string]> = {
-  read_youtube: ["Looking at a YouTube video", "Looked at a YouTube video"],
-  channel_videos: ["Looking at a YouTube channel", "Looked at a YouTube channel"],
-  search_youtube: ["Searching YouTube", "Searched YouTube"],
-  read_page: ["Reading a page", "Read a page"],
-  search_web: ["Searching the web", "Searched the web"],
-  read_kanban: ["Looking at Kanban", "Looked at Kanban"],
-  change_card: ["Changing the card on Kanban", "Changed the card on Kanban"],
-  add_card: ["Adding a card to Kanban", "Added a card to Kanban"],
 };
 
 /** A thumbnail tool, as what it is doing and what it did. */
@@ -223,7 +197,7 @@ export function shortSpan(ms: number): string {
 }
 
 /** What Claude is doing on a thumbnail right now, in a few words: the tool it's in, else writing, else a thinking word. */
-export function thumbActivity(run: ThumbRun | null, now = Date.now()): string {
+export function thumbActivity(run: TeamRun | null, now = Date.now()): string {
   if (run === null || run.state === "queued") return "Waiting for a turn";
   const calls = run.trace?.flatMap((part) => (part.kind === "tools" ? part.calls : [])) ?? run.tools ?? [];
   const live = [...calls].reverse().find((call) => call.state === "running");
@@ -290,7 +264,7 @@ export function agentSpot(entries: readonly AgentEntry[], project: Project | nul
   for (let index = entries.length - 1; index > asked; index--) {
     const entry = entries[index]!;
     if (entry.kind !== "tool" || entry.tool === undefined) continue;
-    const a = args(entry);
+    const a = argsOf(entry);
     let frame: number | null = null;
     let name: string | null = null;
     switch (entry.tool) {
@@ -343,31 +317,25 @@ export function agentSpot(entries: readonly AgentEntry[], project: Project | nul
   return null;
 }
 
+const FIXED_TITLES: Record<string, string> = {
+  skip_case: "Skipped the case",
+  get_project: "Read the project",
+  list_projects: "Listed projects",
+  read_transcript: "Read the transcript",
+  export: "Started an export",
+  transcribe: "Started transcribing",
+};
+
 /** A short, human title for one call. */
 export function callTitle(entry: AgentEntry): string {
   if (entry.title) return entry.title;
-  if (entry.tool !== undefined && SCRIPT_TOOLS.has(entry.tool) && entry.text) return entry.text;
+  if (entry.tool && Object.hasOwn(FIXED_TITLES, entry.tool)) return FIXED_TITLES[entry.tool]!;
+  if (entry.tool && Object.hasOwn(IDEA_TOOLS, entry.tool)) return entry.text || IDEA_TOOLS[entry.tool]!;
   // Claude Code's Read is a picture to the thumbnail agent; a file of code to Edit V2's.
   const thumb = entry.tool !== undefined && !(entry.tool === "Read" && readsCode(entry)) ? THUMB_TOOLS[entry.tool] : undefined;
   if (thumb !== undefined) return entry.status === "running" ? thumb[0] : thumb[1];
-  const a = args(entry);
+  const a = argsOf(entry);
   switch (entry.tool) {
-    // The idea page's run (ideas/run.ts): the tool's own first sentence says what it did.
-    case "save_titles":
-    case "remove_titles":
-    case "rename_title":
-    case "set_main_title":
-    case "save_thumbnail_guide":
-    case "save_summary":
-      return entry.text || IDEA_TOOLS[entry.tool];
-    case "skip_case":
-      return "Skipped the case";
-    case "get_project":
-      return "Read the project";
-    case "list_projects":
-      return "Listed projects";
-    case "read_transcript":
-      return "Read the transcript";
     case "add_text":
       return typeof a.text === "string" ? `Added “${a.text.split("\n")[0]}”` : "Added a title";
     case "add_clip": {
@@ -390,10 +358,6 @@ export function callTitle(entry: AgentEntry): string {
       return typeof a.time === "number" ? `Looked at ${a.time}s` : typeof a.frame === "number" ? `Looked at frame ${a.frame}` : "Looked at a frame";
     case "contact_sheet":
       return `Looked at ${typeof a.count === "number" ? a.count : 12} frames${typeof a.start === "number" ? ` from ${a.start}s` : ""}`;
-    case "export":
-      return "Started an export";
-    case "transcribe":
-      return "Started transcribing";
     default:
       return stepTitle(entry);
   }
@@ -404,48 +368,32 @@ const readsCode = (entry: AgentEntry) => {
   return typeof path === "string" && path !== "" && !/\.(png|jpe?g|webp|gif|avif)$/iu.test(path);
 };
 
+const GROUPS: Record<string, string> = {
+  add_text: "title",
+  add_clip: "clip",
+  update_clip: "change",
+  set_keyframes: "animation",
+  delete_clips: "deletion",
+  import_media: "import",
+  add_sound_effect: "sound",
+  render_frame: "frame",
+  contact_sheet: "frame",
+  Read: "picture",
+  make_picture: "made",
+  picture_prompt: "read a picture's prompt",
+};
+
+function bucket(tool?: string) {
+  if (!tool) return;
+  if (Object.hasOwn(GROUPS, tool)) return GROUPS[tool];
+  const label = FIXED_TITLES[tool] ?? IDEA_TOOLS[tool] ?? (stepKind(tool) === "other" ? THUMB_TOOLS[tool]?.[1] : undefined);
+  if (typeof label === "string") return label.charAt(0).toLowerCase() + label.slice(1);
+}
+
 /** "Read the project, added 2 titles, looked at a frame". */
 export function groupSummary(calls: AgentEntry[]): string {
   const order: string[] = [];
   const counts = new Map<string, number>();
-  const bucket = (tool?: string) =>
-    ({
-      get_project: "read the project",
-      list_projects: "listed projects",
-      read_transcript: "read the transcript",
-      add_text: "title",
-      add_clip: "clip",
-      update_clip: "change",
-      set_keyframes: "animation",
-      delete_clips: "deletion",
-      import_media: "import",
-      add_sound_effect: "sound",
-      render_frame: "frame",
-      contact_sheet: "frame",
-      export: "started an export",
-      transcribe: "started transcribing",
-      save_titles: "saved titles",
-      remove_titles: "removed titles",
-      rename_title: "renamed a title",
-      set_main_title: "chose the main title",
-      save_thumbnail_guide: "wrote the thumbnail guide",
-      save_summary: "wrote the summary",
-      skip_case: "skipped the case",
-      Read: "picture",
-      make_picture: "made",
-      picture_prompt: "read a picture's prompt",
-      new_version: "started another version",
-      switch_version: "switched version",
-      take_final: "took the final version",
-      openart_models: "checked OpenArt's models",
-      model_options: "read a model's options",
-      set_layers: "laid out the thumbnail",
-      change_layers: "changed the layers",
-      undo: "undid a change",
-      redo: "redid a change",
-      look: "looked at the thumbnail",
-      rename: "renamed the thumbnail",
-    })[tool ?? ""];
   // Steps of no house bucket: by their kind (steps.ts), "edited 2 files".
   const kinds = new Map<StepKind, AgentEntry[]>();
   // Calls under each phrase, to keep the biggest when there are many.
@@ -454,14 +402,21 @@ export function groupSummary(calls: AgentEntry[]): string {
     const key = call.tool === "Read" && readsCode(call) ? undefined : bucket(call.tool);
     if (key === undefined) {
       const kind = stepKind(call.tool);
-      if (!kinds.has(kind)) order.push(`kind:${kind}`);
-      kinds.set(kind, [...(kinds.get(kind) ?? []), call]);
-      steps.set(`kind:${kind}`, (steps.get(`kind:${kind}`) ?? 0) + 1);
+      const group = kinds.get(kind);
+      const key = `kind:${kind}`;
+      if (group) group.push(call);
+      else {
+        order.push(key);
+        kinds.set(kind, [call]);
+      }
+      steps.set(key, group?.length ?? 1);
       continue;
     }
     if (!counts.has(key)) order.push(key);
     steps.set(key, (steps.get(key) ?? 0) + 1);
-    counts.set(key, (counts.get(key) ?? 0) + (call.tool === "contact_sheet" ? Number(args(call).count ?? (Array.isArray(args(call).times) ? (args(call).times as unknown[]).length : 12)) : 1));
+    const sheet = call.tool === "contact_sheet" ? argsOf(call) : undefined;
+    const count = sheet ? Number(sheet.count ?? (Array.isArray(sheet.times) ? sheet.times.length : 12)) : 1;
+    counts.set(key, (counts.get(key) ?? 0) + count);
   }
   const phrase = (key: string, count: number) => {
     switch (key) {
@@ -521,21 +476,11 @@ export function formatWorked(ms: number) {
   return minutes < 60 ? `Worked for ${minutes}m` : `Worked for ${Math.round(minutes / 60)}h`;
 }
 
-/** A tool as an idea's or a thumbnail's conversation keeps it. */
-type KeptTool = { id?: string; name: string; state: "running" | "done" | "error"; detail?: string };
+type LiveRun = Pick<TeamRun, "startedAt" | "said" | "tools" | "trace">;
 
-/** A turn of an idea's or a thumbnail's conversation, kept on the team's record. */
-export type KeptTurn = { role: "you" | "claude"; text: string; at: number; workedMs?: number; tools?: KeptTool[]; failed?: boolean };
-
-/** The turn still running on this Mac: its words, reasoning and tools in order when it has them (`trace`), else its tools and words so far. */
-export type KeptRun = {
-  startedAt: number;
-  said?: string;
-  tools?: KeptTool[];
-  trace?: ({ kind: "thinking"; text: string; active: boolean } | { kind: "text"; text: string } | { kind: "tools"; calls: KeptTool[] })[];
-};
-
-const liveStatus = (state: KeptTool["state"]): AgentEntry["status"] => (state === "running" ? "running" : state === "error" ? "failed" : "done");
+function teamTool(tool: TeamTool, id: string, at: number, live: boolean): AgentEntry {
+  return { id, kind: "tool", tool: tool.name, text: tool.detail ?? "", status: toolStatus(tool.state, live), at };
+}
 
 /**
  * An idea's or a thumbnail's conversation as the editor's chat entries: each
@@ -543,7 +488,7 @@ const liveStatus = (state: KeptTool["state"]): AgentEntry["status"] => (state ==
  * (folded behind "Worked for …" once it's done), its answer, a turn that
  * failed as the chat's problem; then the turn still running, when there is one.
  */
-export function conversationEntries<T extends KeptTurn>(chat: T[], createdAt: number, run: KeptRun | null, attachments: (turn: T) => NonNullable<AgentEntry["attachments"]>): AgentEntry[] {
+export function conversationEntries<T extends TeamTurn>(chat: T[], createdAt: number, run: LiveRun | null, attachments: (turn: T) => NonNullable<AgentEntry["attachments"]>): AgentEntry[] {
   const entries: AgentEntry[] = [];
   let asked = createdAt;
   chat.forEach((turn, index) => {
@@ -555,21 +500,21 @@ export function conversationEntries<T extends KeptTurn>(chat: T[], createdAt: nu
     }
     const began = turn.workedMs !== undefined ? turn.at - turn.workedMs : asked;
     (turn.tools ?? []).forEach((tool, at) =>
-      entries.push({ id: `turn-${index}-${at}`, kind: "tool", tool: tool.name, text: tool.detail ?? "", status: tool.state === "error" ? "failed" : tool.state === "running" ? "stopped" : "done", at: began, updated: began }),
+      entries.push({ ...teamTool(tool, `turn-${index}-${at}`, began, false), updated: began }),
     );
     entries.push({ id: `turn-${index}`, kind: turn.failed ? "error" : "assistant", text: turn.text, at: turn.at, updated: turn.at });
   });
   if (run === null) return entries;
   const at = run.startedAt;
   if (run.trace !== undefined) {
-    run.trace.forEach((part, index) => {
-      if (part.kind === "text") entries.push({ id: `live-${at}-text-${index}`, kind: "assistant", text: part.text, at });
-      else if (part.kind === "thinking") entries.push({ id: `live-${at}-think-${index}`, kind: "thinking", text: part.text, status: part.active ? "running" : "done", at });
-      else part.calls.forEach((tool, call) => entries.push({ id: tool.id ? `live-${tool.id}` : `live-${at}-tool-${index}-${call}`, kind: "tool", tool: tool.name, text: tool.detail ?? "", ...(tool.detail ? { detail: tool.detail } : {}), status: liveStatus(tool.state), at }));
-    });
+    const prefix = `live-${at}`;
+    entries.push(...traceEntries(run.trace, prefix, at, (tool, index, call) => ({
+      ...teamTool(tool, tool.id ? `live-${tool.id}` : `${prefix}-tool-${index}-${call}`, at, true),
+      ...(tool.detail ? { detail: tool.detail } : {}),
+    })));
     return entries;
   }
-  (run.tools ?? []).forEach((tool, index) => entries.push({ id: `live-${at}-${index}`, kind: "tool", tool: tool.name, text: tool.detail ?? "", status: liveStatus(tool.state), at }));
+  run.tools?.forEach((tool, index) => entries.push(teamTool(tool, `live-${at}-${index}`, at, true)));
   if (run.said) entries.push({ id: `live-${at}-said`, kind: "assistant", text: run.said, at });
   return entries;
 }

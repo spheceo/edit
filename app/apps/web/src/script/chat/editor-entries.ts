@@ -4,34 +4,30 @@
 // script tool's label is its entry text, named by toolLabel.
 
 import type { AgentEntry } from "../../lib/agent";
+import { traceEntries, toolStatus } from "../../lib/chatTrace";
 import type { BuildStatus, ChatTurn } from "../types";
 import { toolLabel, turnParts } from "./turn";
 
 type LiveTurn = { text: string; trace?: ChatTurn["trace"]; parts?: NonNullable<BuildStatus["turn"]>["parts"] };
 
-function assistantEntries(prefix: string, text: string, trace: ChatTurn["trace"], at: number, failed?: boolean, workedMs?: number): AgentEntry[] {
-  if (failed) return [...assistantEntries(prefix, "", trace, at, false, workedMs), { id: `${prefix}-error`, kind: "error", text, at }];
-  const entries: AgentEntry[] = [];
-  const updated = workedMs !== undefined ? at + workedMs : undefined;
-  turnParts(text, trace ?? []).forEach((part, index) => {
-    if (part.type === "text") {
-      entries.push({ id: `${prefix}-text-${index}`, kind: "assistant", text: part.text, at, updated });
-    } else {
-      part.calls.forEach((call) => {
-        entries.push({
-          id: `${prefix}-tool-${call.id}`,
-          kind: "tool",
-          tool: call.tool,
-          text: call.label || toolLabel(call.tool ?? "", call.state !== "running"),
-          title: call.label || toolLabel(call.tool ?? "", call.state !== "running"),
-          detail: call.detail,
-          status: call.state === "error" ? "failed" : call.state === "running" ? "running" : "done",
-          at,
-          updated,
-        });
-      });
-    }
-  });
+function assistantEntries(prefix: string, turn: LiveTurn & { failed?: boolean; workedMs?: number }, at: number, live: boolean): AgentEntry[] {
+  const updated = turn.workedMs !== undefined ? at + turn.workedMs : undefined;
+  const parts = turn.parts ?? turnParts(turn.failed ? "" : turn.text, turn.trace);
+  const entries = traceEntries(parts, prefix, at, (call) => {
+    const title = call.label || toolLabel(call.tool ?? "", call.state !== "running");
+    return {
+      id: `${prefix}-tool-${call.id}`,
+      kind: "tool",
+      tool: call.tool,
+      text: title,
+      title,
+      detail: call.detail,
+      status: toolStatus(call.state, live),
+      at,
+      updated,
+    };
+  }, updated);
+  if (turn.failed) entries.push({ id: `${prefix}-error`, kind: "error", text: turn.text, at });
   return entries;
 }
 
@@ -51,30 +47,11 @@ export function scriptEntries(chat: ChatTurn[], live?: LiveTurn | null, sent?: s
     if (turn.role === "producer") {
       entries.push({ id: `saved-${index}-user`, kind: "user", text: turn.text, at: turn.at, ...attachments(turn.files ?? []) });
     } else {
-      entries.push(...assistantEntries(`saved-${index}`, turn.text, turn.trace, turn.at, turn.failed, turn.workedMs));
+      entries.push(...assistantEntries(`saved-${index}`, turn, turn.at, false));
     }
   });
   // Stamped when it was sent, not on every render, so its time and the thinking words keep counting.
   if (sent) entries.push({ id: "live-user", kind: "user", text: sent, at: since, ...attachments(sentFiles) });
-  if (live?.parts !== undefined) entries.push(...liveParts(live.parts, since));
-  else if (live) entries.push(...assistantEntries("live", live.text, live.trace, since));
+  if (live) entries.push(...assistantEntries("live", live, since, true));
   return entries;
-}
-
-/** The live turn's words, reasoning and tools in the order they happened (the server's live.partsOf): its thinking shows as it comes. */
-function liveParts(parts: NonNullable<LiveTurn["parts"]>, at: number): AgentEntry[] {
-  return parts.flatMap((part, index): AgentEntry[] => {
-    if (part.kind === "text") return [{ id: `live-text-${index}`, kind: "assistant", text: part.text, at }];
-    if (part.kind === "thinking") return [{ id: `live-think-${index}`, kind: "thinking", text: part.text, status: part.active ? "running" : "done", at }];
-    return part.calls.map((call) => ({
-      id: `live-tool-${call.id}`,
-      kind: "tool" as const,
-      tool: call.tool,
-      text: call.label || toolLabel(call.tool ?? "", call.state !== "running"),
-      title: call.label || toolLabel(call.tool ?? "", call.state !== "running"),
-      detail: call.detail,
-      status: call.state === "error" ? ("failed" as const) : call.state === "running" ? ("running" as const) : ("done" as const),
-      at,
-    }));
-  });
 }

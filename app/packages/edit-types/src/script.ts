@@ -2,6 +2,7 @@
 // keeps it and the UI shows it: one shape for both sides. A script's file is
 // `<home>/script/scripts/<id>/script.json`, the same body the cloud keeps.
 
+import type { ChatPart } from "./chat";
 import type { SpokenBy } from "./generated";
 
 export type Word = {
@@ -350,7 +351,7 @@ export type BuildStatus = {
   costUsd: number | null;
   error: string | null;
   /** While it runs: what Claude has said so far and the tools it ran, for the chat's live turn; `parts`: its words, reasoning and tools in the order they happened. */
-  turn?: { text: string; trace: ToolGroup[]; parts?: ({ kind: "thinking"; text: string; active: boolean } | { kind: "text"; text: string } | { kind: "tools"; calls: ToolGroup["calls"] })[] };
+  turn?: { text: string; trace: ToolGroup[]; parts?: ChatPart<ToolCall>[] };
 };
 
 /** One thing a reviewer marked on the Doc: a comment, or a highlight on its own. */

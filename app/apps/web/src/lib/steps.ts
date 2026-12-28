@@ -6,6 +6,18 @@
 
 import type { AgentEntry } from "./agent";
 
+/** What every chat can open (the server's web_tools.rs), as what it is doing and what it did. */
+export const WEB_TOOLS: Record<string, [string, string]> = {
+  read_youtube: ["Looking at a YouTube video", "Looked at a YouTube video"],
+  channel_videos: ["Looking at a YouTube channel", "Looked at a YouTube channel"],
+  search_youtube: ["Searching YouTube", "Searched YouTube"],
+  read_page: ["Reading a page", "Read a page"],
+  search_web: ["Searching the web", "Searched the web"],
+  read_kanban: ["Looking at Kanban", "Looked at Kanban"],
+  change_card: ["Changing the card on Kanban", "Changed the card on Kanban"],
+  add_card: ["Adding a card to Kanban", "Added a card to Kanban"],
+};
+
 export type StepKind = "command" | "read" | "search" | "change" | "reference" | "graphic" | "web" | "edit" | "notes" | "picture" | "wait" | "other";
 
 const KINDS: Record<string, StepKind> = {
@@ -100,8 +112,11 @@ const many = (n: number, one: string, more = `${one}s`) => (n === 1 ? `a ${one}`
 
 /** One step as a line: what it did, from its arguments. */
 export function stepTitle(entry: AgentEntry): string {
+  const tool = entry.tool === "WebSearch" ? "search_web" : entry.tool === "WebFetch" ? "read_page" : (entry.tool ?? "step");
+  const web = Object.hasOwn(WEB_TOOLS, tool) ? WEB_TOOLS[tool] : undefined;
+  if (web && entry.status === "running") return web[0];
   const a = argsOf(entry);
-  switch (entry.tool) {
+  switch (tool) {
     case "Bash":
       return str(a.description) || str(a.command).split("\n")[0] || "Ran a command";
     case "Read":
@@ -131,23 +146,22 @@ export function stepTitle(entry: AgentEntry): string {
     case "look_at_effect":
       return `Looked at ${str(a.name) || "the graphic"}${span(a)}${a.every_frame === true ? ", frame by frame" : ""}${a.beside !== undefined ? ", beside the reference" : ""}${a.zoom !== undefined ? ", zoomed in" : ""}`;
     case "search_web":
-    case "WebSearch":
-      return `Searched “${str(a.query)}”`;
-    case "read_page":
-    case "WebFetch":
-      return `Read ${host(str(a.url))}`;
+      if (str(a.query).trim()) return `Searched “${str(a.query)}”`;
+      break;
+    case "read_page": {
+      const site = host(str(a.url)).trim();
+      if (site) return `Read ${site}`;
+      break;
+    }
     case "search_youtube":
-      return `Searched YouTube for “${str(a.query)}”`;
-    case "read_youtube":
-      return "Looked at a YouTube video";
-    case "channel_videos":
-      return "Looked at a YouTube channel";
-    case "read_kanban":
-      return "Looked at Kanban";
+      if (str(a.query).trim()) return `Searched YouTube for “${str(a.query)}”`;
+      break;
     case "change_card":
-      return str(a.move_to) ? `Moved the card to ${str(a.move_to)}` : "Changed the card on Kanban";
+      if (str(a.move_to)) return `Moved the card to ${str(a.move_to)}`;
+      break;
     case "add_card":
-      return `Added ${str(a.name) || "a card"} to Kanban`;
+      if (str(a.name)) return `Added ${str(a.name)} to Kanban`;
+      break;
     case "get_edit_context":
       return count(a.clip_ids) > 0 ? `Read ${many(count(a.clip_ids), "clip")} of the edit` : "Read the edit";
     case "read_skill":
@@ -178,11 +192,10 @@ export function stepTitle(entry: AgentEntry): string {
       return "Waited for work to finish";
     case "import_link":
       return `Brought in ${host(str(a.url))}`;
-    default: {
-      const name = (entry.tool ?? "step").replace(/^mcp__\w+__/u, "").replace(/_/gu, " ");
-      return name.charAt(0).toUpperCase() + name.slice(1);
-    }
   }
+  if (web) return web[1];
+  const name = tool.replace(/^mcp__\w+__/u, "").replace(/_/gu, " ");
+  return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
 /** A kind's words for a group: "ran 2 commands", "changed a file", "looked at the graphic 4 times". */

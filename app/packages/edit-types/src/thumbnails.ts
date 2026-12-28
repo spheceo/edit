@@ -7,6 +7,8 @@
 // module); its pictures on R2 under `edit/thumbnails/<id>/`. One shape for the
 // server and the UI; the drawing is `thumbnail_render.ts`.
 
+import type { ChatPart, TeamRun, TeamTool, TeamTurn } from "./chat";
+
 /** The canvas: YouTube's 1280×720. */
 export const WIDTH = 1280;
 export const HEIGHT = 720;
@@ -182,41 +184,10 @@ export type Layer = ImageLayer | TextLayer;
 /** The thumbnail as it's drawn: the layers bottom first. */
 export type Design = { layers: Layer[] };
 
-export type ThumbTool = { id?: string; name: string; state: "running" | "done" | "error"; detail?: string };
-
-/** One step of a live turn, in the order it happened. `thinking` with `active` is the block being written. */
-export type ThumbTrace =
-  | { kind: "thinking"; text: string; active: boolean }
-  | { kind: "text"; text: string }
-  | { kind: "tools"; calls: ThumbTool[] };
-
-export type ThumbTurn = {
-  role: "you" | "claude";
-  text: string;
-  at: number;
-  by?: string;
-  workedMs?: number;
-  tools?: ThumbTool[];
-  failed?: boolean;
-  /** The pictures the person gave with the message (image ids). */
-  images?: string[];
-};
-
-export type ThumbRun = {
-  state: "queued" | "running" | "done" | "failed" | "stopped";
-  holder: string;
-  by: string;
-  startedAt: number;
-  /** Its Mac's lease: renewed every minute while it runs; lapsed, another Mac may take the run (run_lease.ts). */
-  renewedAt?: number;
-  endedAt?: number;
-  step?: string;
-  error?: string;
-  said?: string;
-  tools?: ThumbTool[];
-  /** Words, reasoning and tools in order, while the turn is running on this Mac. */
-  trace?: ThumbTrace[];
-};
+export type ThumbTool = TeamTool;
+export type ThumbTrace = ChatPart;
+export type ThumbTurn = TeamTurn<string>;
+export type ThumbRun = TeamRun;
 
 /** A layout as it was before a change, and what the change was (Sphe, Nov 2: "we should have undo both for us and for the agent"). */
 export type Step = {

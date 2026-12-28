@@ -2,7 +2,8 @@
 // model policy and any version context. Delivery, drafts and progress work alike.
 import { useRef, type ReactNode } from "react";
 import { workKey } from "../lib/account";
-import { conversationEntries, type KeptRun, type KeptTurn } from "../lib/agentTurns";
+import type { TeamRun, TeamTurn } from "@edit/types/chat";
+import { conversationEntries } from "../lib/agentTurns";
 import type { ChatUploads } from "../lib/chatFiles";
 import { useEditor } from "../lib/store";
 import { working } from "../lib/teamApi";
@@ -10,9 +11,9 @@ import { AgentChat, type ChatAdapter } from "./AgentPanel";
 
 type Document<T> = {
   id: string;
-  chat: (KeptTurn & { images?: T[] })[];
+  chat: TeamTurn<T>[];
   createdAt: number;
-  run: (KeptRun & { state: string; step?: string; holder: string }) | null;
+  run: TeamRun | null;
 };
 
 export function TeamChat<T>({ lane, doc, composer, files, api, picture, version, onSending, onAsked, model, placeholder, children }: {

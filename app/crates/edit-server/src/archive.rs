@@ -164,11 +164,7 @@ pub async fn restore(app: &Arc<App>, id: &str) {
             diag::info!(
                 "cloud",
                 "{id}: restored{}",
-                if lost.is_empty() {
-                    String::new()
-                } else {
-                    format!("; can't come back: {}", lost.join(", "))
-                }
+                edit_formats::list_note!(lost, ", ", "; can't come back: {}").unwrap_or_default()
             );
         }
         Err(why) => {

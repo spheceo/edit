@@ -1362,30 +1362,18 @@ pub async fn other_channels(
             brought.join(", ")
         )
     };
-    if !kept.is_empty() {
-        said.push_str(&format!(
-            " This channel has its own {} already, kept as they are.",
-            kept.join(", ")
-        ));
-    }
-    if !already.is_empty() {
-        said.push_str(&format!(
-            " {} came from it before, as it is there.",
-            already.join(", ")
-        ));
-    }
-    if !unread.is_empty() {
-        said.push_str(&format!(
-            " {} couldn't be read from {title}'s just now, so it isn't here: bring it again in a moment.",
-            unread.join(", ")
-        ));
-    }
-    if !unchecked.is_empty() {
-        said.push_str(&format!(
-            "\n{} couldn't be checked against what's taught here just now: if one might clash with a lesson here, say so to the person.",
-            unchecked.join(", ")
-        ));
-    }
+    said.extend(edit_formats::list_note!(
+        kept,
+        ", ",
+        " This channel has its own {} already, kept as they are."
+    ));
+    said.extend(edit_formats::list_note!(
+        already,
+        ", ",
+        " {} came from it before, as it is there."
+    ));
+    said.extend(edit_formats::list_note!(unread, ", ", " {} couldn't be read from {title}'s just now, so it isn't here: bring it again in a moment."));
+    said.extend(edit_formats::list_note!(unchecked, ", ", "\n{} couldn't be checked against what's taught here just now: if one might clash with a lesson here, say so to the person."));
     if !clashing.is_empty() {
         said.push_str(&format!(
             "\n{} (Here: bring each again by its name with settled.)",

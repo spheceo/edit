@@ -1083,12 +1083,7 @@ pub fn fix_message(
                 .take(LAYERS_MOST)
                 .map(|layer| layer_words(project, version, layer))
                 .collect();
-            if !layers.is_empty() {
-                said.push(format!(
-                    "about exactly this on the timeline: {}",
-                    layers.join(", ")
-                ));
-            }
+            said.extend(edit_formats::list_note!(layers, ", ", "about exactly this on the timeline: {}"));
             let pin = asks.value_or_null("pin");
             if let Some(words) = pin.nonempty("words") {
                 said.push(format!("said there: \"{words}\""));
@@ -1120,11 +1115,7 @@ pub fn fix_message(
             }
             format!(
                 "- [{id}]{place}{}: {}: {}{under}",
-                if said.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", said.join("; "))
-                },
+                edit_formats::list_note!(said, "; ", " ({})").unwrap_or_default(),
                 quoted(note.string("author").unwrap_or_default(), 60),
                 quoted(note.string("text").unwrap_or_default(), 1500),
             )

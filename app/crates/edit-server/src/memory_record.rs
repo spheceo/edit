@@ -145,11 +145,7 @@ pub fn parts_line(parts: &[Part]) -> String {
             bytes as f64 / GB
         ));
     }
-    if said.is_empty() {
-        String::new()
-    } else {
-        format!(", {}", said.join(", "))
-    }
+    edit_formats::list_note!(said, ", ", ", {}").unwrap_or_default()
 }
 
 /// An estimate after a run that took `peak` at most: up to it at once, down 30% of the way a run.

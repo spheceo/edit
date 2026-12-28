@@ -591,11 +591,7 @@ pub fn case_of(script: &Value, names: &[String], research: Option<&Value>) -> St
             )
         },
         format!("Footage already in the case:\n{}", footage.join("\n")),
-        if articles.is_empty() {
-            String::new()
-        } else {
-            format!("Research:\n{}", articles.join("\n"))
-        },
+        edit_formats::list_note!(articles, "\n", "Research:\n{}").unwrap_or_default(),
     ]
     .into_iter()
     .filter(|one| !one.is_empty())

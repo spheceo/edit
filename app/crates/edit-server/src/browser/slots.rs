@@ -145,9 +145,7 @@ impl Slots {
             .collect();
         let more = state.active.len().saturating_sub(labels.len());
         let mut line = format!("{} of {} in use", state.active.len(), self.capacity());
-        if !labels.is_empty() {
-            line.push_str(&format!(": {}", labels.join(", ")));
-        }
+        line.extend(edit_formats::list_note!(labels, ", ", ": {}"));
         if more > 0 {
             line.push_str(&format!(", and {more} more"));
         }

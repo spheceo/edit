@@ -521,11 +521,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
                     .collect();
                 return Err(format!(
                     "no person {who} in the cast{}",
-                    if cast.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", cast.join(", "))
-                    }
+                    edit_formats::list_note!(cast, ", ", " ({})").unwrap_or_default()
                 ));
             };
             person_id = Some(found.id.clone());

@@ -241,24 +241,22 @@ fn skill(
             channel.addons.join(", ")
         ));
     }
-    if !facts.is_empty() {
-        out.push(format!("## The channel\n\n{}", facts.join("\n")));
-    }
-    if !always.is_empty() {
-        out.push(format!("## Always\n\n{}", always.join("\n")));
-    }
-    if !first.is_empty() {
-        out.push(format!(
-            "## Read these whole before you start\n\n{}",
-            first.join("\n")
-        ));
-    }
-    if !when.is_empty() {
-        out.push(format!(
-            "## Read one when it fits the part you're on\n\n{}",
-            when.join("\n")
-        ));
-    }
+    out.extend(edit_formats::list_note!(
+        facts,
+        "\n",
+        "## The channel\n\n{}"
+    ));
+    out.extend(edit_formats::list_note!(always, "\n", "## Always\n\n{}"));
+    out.extend(edit_formats::list_note!(
+        first,
+        "\n",
+        "## Read these whole before you start\n\n{}"
+    ));
+    out.extend(edit_formats::list_note!(
+        when,
+        "\n",
+        "## Read one when it fits the part you're on\n\n{}"
+    ));
     if !effects.is_empty() {
         let rows: Vec<String> = effects
             .iter()

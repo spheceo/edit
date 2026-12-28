@@ -221,11 +221,7 @@ fn addons_text(app: &App, project: &Project, key: &str) -> String {
         .into_iter()
         .filter(|one| !one.is_empty())
         .collect();
-        let said = if said.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", said.join("; "))
-        };
+        let said = edit_formats::list_note!(said, "; ", " ({})").unwrap_or_default();
         lines.push(format!(
             "- {}{said}: {} Runs {}.",
             own.title,
@@ -235,16 +231,8 @@ fn addons_text(app: &App, project: &Project, key: &str) -> String {
     }
     format!(
         "THIS CHANNEL'S ADD-ONS (Edit's own code, set for this channel; each runs by itself):{}{}\nThere are more (addons lists them): when the team asks for something that should hold for every video here, see whether one does it and set it with set_addon.\n\n",
-        if lines.is_empty() {
-            " none on for this project.".to_owned()
-        } else {
-            format!("\n{}", lines.join("\n"))
-        },
-        if off.is_empty() {
-            String::new()
-        } else {
-            format!("\nSwitched off here: {}.", off.join(", "))
-        }
+        edit_formats::list_note!(lines, "\n", "\n{}").unwrap_or_else(|| " none on for this project.".to_owned()),
+        edit_formats::list_note!(off, ", ", "\nSwitched off here: {}.").unwrap_or_default()
     )
 }
 
@@ -291,22 +279,13 @@ fn library_text(app: &App, places: &[String]) -> (String, String) {
                 .map(|note| format!("- {}{}: {note}", one.name, own(one)))
         })
         .collect();
-    let memory = if remembered.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\nWHAT YOU REMEMBER (the library; keep it short, as it says):\n{}",
-            remembered.join("\n")
-        )
-    };
-    let skills = if parts.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\nYOUR SKILLS (the library): how the team does each part of this channel's edit. read_skill one before you work on that part (or answer about it), once per conversation; what you're taught goes into them.\n{}",
-            parts.join("\n")
-        )
-    };
+    let memory = edit_formats::list_note!(
+        remembered,
+        "\n",
+        "\n\nWHAT YOU REMEMBER (the library; keep it short, as it says):\n{}"
+    )
+    .unwrap_or_default();
+    let skills = edit_formats::list_note!(parts, "\n", "\n\nYOUR SKILLS (the library): how the team does each part of this channel's edit. read_skill one before you work on that part (or answer about it), once per conversation; what you're taught goes into them.\n{}").unwrap_or_default();
     (memory, skills)
 }
 

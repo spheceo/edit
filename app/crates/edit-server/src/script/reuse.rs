@@ -596,9 +596,7 @@ async fn bring_in(app: &Arc<App>, job: &Job, id: &str, dir: &Path, chosen: &[Val
         },
         came.join(", ")
     );
-    if !failed.is_empty() {
-        report.push_str(&format!(" {}.", failed.join(". ")));
-    }
+    report.extend(edit_formats::list_note!(failed, ". ", " {}."));
     if picked.count > 0 {
         report.push_str(&format!(
             " Picked {} strong moment{} for the opening's intro clips.",

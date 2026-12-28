@@ -1214,12 +1214,11 @@ async fn sounds_elsewhere(app: &Arc<App>, project: &str, words: &[String]) -> St
                 )
             })
             .collect();
-        if !drive.is_empty() {
-            parts.push(format!(
-                "In the team's sound library (add_from_library {{id}}):\n{}",
-                drive.join("\n")
-            ));
-        }
+        parts.extend(edit_formats::list_note!(
+            drive,
+            "\n",
+            "In the team's sound library (add_from_library {{id}}):\n{}"
+        ));
     }
     if let Ok(edits) = crate::channel_uses::channel_edits(app, project).await {
         let mut counts: BTreeMap<String, (String, usize, Vec<String>)> = BTreeMap::new();
@@ -1250,18 +1249,9 @@ async fn sounds_elsewhere(app: &Arc<App>, project: &str, words: &[String]) -> St
                 )
             })
             .collect();
-        if !lines.is_empty() {
-            parts.push(format!(
-                "In this channel's other edits (channel_uses {{query}} shows how each is placed; its bring puts one here):\n{}",
-                lines.join("\n")
-            ));
-        }
+        parts.extend(edit_formats::list_note!(lines, "\n", "In this channel's other edits (channel_uses {{query}} shows how each is placed; its bring puts one here):\n{}"));
     }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("\n\n{}", parts.join("\n\n"))
-    }
+    edit_formats::list_note!(parts, "\n\n", "\n\n{}").unwrap_or_default()
 }
 
 // ── use_from_library ──

@@ -817,11 +817,8 @@ async fn words_in(app: &Arc<App>, samples: Vec<f32>, start: f64) -> Result<Strin
             )
         })
         .collect();
-    let mut out = if words.is_empty() {
-        "No words are heard.".to_owned()
-    } else {
-        format!("Words heard (word@second): {}", words.join(" "))
-    };
+    let mut out = edit_formats::list_note!(words, " ", "Words heard (word@second): {}")
+        .unwrap_or_else(|| "No words are heard.".to_owned());
     if !events.is_empty() {
         let _ = write!(out, "\nOther sounds heard: {}.", events.join(", "));
     }

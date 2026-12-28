@@ -240,14 +240,7 @@ fn said_of(drafted: &[DraftLesson], others: &[&Asked], away: &[(String, String)]
                 })
         })
         .collect();
-    let gone = if gone.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\nPUT AWAY BY THE TEAM: where what you drafted says the same, it isn't kept as a repeat, only when they plainly tell you to:\n{}",
-            gone.join("\n")
-        )
-    };
+    let gone = edit_formats::list_note!(gone, "\n", "\n\nPUT AWAY BY THE TEAM: where what you drafted says the same, it isn't kept as a repeat, only when they plainly tell you to:\n{}").unwrap_or_default();
     let lines: Vec<String> = drafted
         .iter()
         .filter_map(|lesson| {

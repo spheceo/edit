@@ -142,18 +142,16 @@ pub fn for_writer(script: &Value) -> String {
             if missing.len() == 1 { "it" } else { "them" }
         ));
     }
-    if !left_out.is_empty() {
-        lines.push(format!(
-            "Not in the footage: the producer went on without {}, which didn't come in.",
-            left_out.join(", ")
-        ));
-    }
-    if !damaged.is_empty() {
-        lines.push(format!(
-            "Not in the footage: {} came down damaged and can't be played.",
-            damaged.join(", ")
-        ));
-    }
+    lines.extend(edit_formats::list_note!(
+        left_out,
+        ", ",
+        "Not in the footage: the producer went on without {}, which didn't come in."
+    ));
+    lines.extend(edit_formats::list_note!(
+        damaged,
+        ", ",
+        "Not in the footage: {} came down damaged and can't be played."
+    ));
     lines.push("Don't write around the gap as if the case were whole: where the story needs what's missing, say so in your answer.".to_owned());
     lines.join(" ")
 }

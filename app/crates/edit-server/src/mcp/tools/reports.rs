@@ -394,9 +394,7 @@ pub async fn list_addons(call: ToolCall) -> Answer {
                 line.push_str(&format!(", with {}", addons::settings_text(&one.settings)));
             }
             line.push('.');
-            if !takes.is_empty() {
-                line.push_str(&format!(" Takes {}.", takes.join("; ")));
-            }
+            line.extend(edit_formats::list_note!(takes, "; ", " Takes {}."));
             if differs {
                 line.push_str(" This project keeps the defaults of the style it was made in.");
             }

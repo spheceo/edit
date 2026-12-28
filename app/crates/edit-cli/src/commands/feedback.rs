@@ -175,11 +175,7 @@ pub fn said_line(said: &str) -> String {
         return said.to_owned();
     };
     let changed: Vec<String> = value.items("changed").iter().map(J::cell).collect();
-    let changed = if changed.is_empty() {
-        String::new()
-    } else {
-        format!(" (changed: {})", changed.join(", "))
-    };
+    let changed = edit_formats::list_note!(changed, ", ", " (changed: {})").unwrap_or_default();
     let mut lines = vec![format!(
         "{}: {}{changed}",
         value.string("note").unwrap_or("the note"),

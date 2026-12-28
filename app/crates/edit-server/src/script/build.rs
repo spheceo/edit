@@ -927,11 +927,8 @@ fn finish_phase(outline: &Outline, notes: &[String], empty: &[usize]) -> String 
         .filter(|(_, note)| !note.is_empty())
         .map(|(index, note)| format!("- Section {}: {note}", index + 1))
         .collect();
-    let notes = if kept.is_empty() {
-        String::new()
-    } else {
-        format!("\n\nThe sections' notes:\n{}", kept.join("\n"))
-    };
+    let notes =
+        edit_formats::list_note!(kept, "\n", "\n\nThe sections' notes:\n{}").unwrap_or_default();
     let missing = if empty.is_empty() {
         String::new()
     } else {

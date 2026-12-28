@@ -194,9 +194,7 @@ fn missing_for_agent(home: &Path, project: &Project) -> String {
         let names: Vec<&str> = missing.iter().map(|media| media.name.as_str()).collect();
         lines.push(format!("FOOTAGE MISSING: {}. Its clips have no picture or sound here, and Edit is still trying to bring it in; exporting and sharing wait until it's here or no clip uses it. Don't cut around it or import it again unasked: say so in a line where it matters. When the person asks you to fix it, take out every clip that uses it (its sound too), and either close the gap or cover it with other footage, whichever the story needs, keeping the narration in sync.", crate::missing_media::line(&names)));
     }
-    if !left.is_empty() {
-        lines.push(format!("The person went on without {}, which didn't come in: their clips play black and silent. Say so wherever that leaves a gap.", left.join(", ")));
-    }
+    lines.extend(edit_formats::list_note!(left, ", ", "The person went on without {}, which didn't come in: their clips play black and silent. Say so wherever that leaves a gap."));
     lines.join(" ")
 }
 
@@ -235,9 +233,11 @@ pub async fn message_context(
         if notes {
             problems.extend(crate::effects::render::untold_failures(app, id));
         }
-        if !problems.is_empty() {
-            context.push_str(&format!("\n\n(Edit, automatically) {}", problems.join(" ")));
-        }
+        context.extend(edit_formats::list_note!(
+            problems,
+            " ",
+            "\n\n(Edit, automatically) {}"
+        ));
         if crate::archive::cleared_of(app, id).is_some() && !crate::archive::back_running(app, id) {
             context.push_str(&apart(CLEARED_NOTE.to_owned()));
         }

@@ -277,12 +277,7 @@ pub fn prompt(style: Option<&Style>, all: &[Style], is_default: bool) -> String 
         .filter(|one| style.is_none_or(|style| style.name != one.name))
         .map(|one| one.title.as_str())
         .collect();
-    if !others.is_empty() {
-        lines.push(format!(
-            "The channel's other script styles, not this script's unless the producer asks for one: {}.",
-            others.join(", ")
-        ));
-    }
+    lines.extend(edit_formats::list_note!(others, ", ", "The channel's other script styles, not this script's unless the producer asks for one: {}."));
     lines.join("\n\n")
 }
 #[cfg(test)]

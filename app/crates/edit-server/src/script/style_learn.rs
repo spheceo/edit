@@ -231,11 +231,7 @@ pub fn split(text: &str) -> (String, String) {
         return (whole.to_owned(), whole.to_owned());
     }
     let linked = urls(whole);
-    let links = if linked.is_empty() {
-        String::new()
-    } else {
-        format!("\n(its links: {})", linked.join(" "))
-    };
+    let links = edit_formats::list_note!(linked, " ", "\n(its links: {})").unwrap_or_default();
     let room = MOST_ASKED
         .saturating_sub(links.chars().count() + 10)
         .max(1_000);
@@ -579,11 +575,7 @@ fn rebuild(details: &Details, url: &str, lines: &[Line], marked: &Marked, voiced
                             voices.push(who);
                         }
                     }
-                    let who = if voices.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {}", voices.join(", "))
-                    };
+                    let who = edit_formats::list_note!(voices, ", ", " · {}").unwrap_or_default();
                     format!(
                         "[{at}] CLIP {:.0} s{who}\n\"{}\"",
                         piece.span(),
@@ -1221,16 +1213,10 @@ fn channel_side(app: &App, channel: &str) -> String {
             )
         })
         .collect();
-    let taught = if plain.is_empty() {
-        "The channel's scripts are taught nothing else yet.".to_owned()
-    } else {
-        format!("The channel's script lessons:\n{}", plain.join("\n"))
-    };
-    let styles = if kept.is_empty() {
-        "It has no script styles yet.".to_owned()
-    } else {
-        format!("Its script styles:\n{}", kept.join("\n\n"))
-    };
+    let taught = edit_formats::list_note!(plain, "\n", "The channel's script lessons:\n{}")
+        .unwrap_or_else(|| "The channel's scripts are taught nothing else yet.".to_owned());
+    let styles = edit_formats::list_note!(kept, "\n\n", "Its script styles:\n{}")
+        .unwrap_or_else(|| "It has no script styles yet.".to_owned());
     format!("{taught}\n\n{styles}")
 }
 

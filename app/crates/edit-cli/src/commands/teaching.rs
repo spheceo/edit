@@ -689,12 +689,11 @@ pub fn lesson_text(lesson: &J) -> String {
         );
     }
     let obsolete: Vec<String> = lesson.items("obsolete_tools").iter().map(J::cell).collect();
-    if !obsolete.is_empty() {
-        lines.push(format!(
-            "Warning: references removed tools ({}) — update or put away.",
-            obsolete.join(", ")
-        ));
-    }
+    lines.extend(edit_formats::list_note!(
+        obsolete,
+        ", ",
+        "Warning: references removed tools ({}) — update or put away."
+    ));
     if let Some(note) = lesson.string("note") {
         lines.push(format!("Read when: {note}"));
     }
@@ -1016,14 +1015,12 @@ async fn export(client: &Client, given: &Flags) -> Res<()> {
     print(given, &answer, || {
         let count = |key: &str| answer.get(key).cell();
         let missing: Vec<&str> = answer.items("missing").iter().map(J::text).collect();
-        let without = if missing.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\nLeft out, their files gone from the cloud: {}",
-                missing.join(", ")
-            )
-        };
+        let without = edit_formats::list_note!(
+            missing,
+            ", ",
+            "\nLeft out, their files gone from the cloud: {}"
+        )
+        .unwrap_or_default();
         format!(
             "{}\n{} MB: {} lessons, {} effects and sounds, {} asks never kept, and Edit's code ({}). Unzip it and open Claude Code or Codex in the folder.{without}",
             answer.text_at("path"),
@@ -1300,11 +1297,7 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
             "{} {}{}",
             trello.text_at("name"),
             trello.text_at("url"),
-            if lanes.is_empty() {
-                String::new()
-            } else {
-                format!(" (to {})", lanes.join(", "))
-            }
+            edit_formats::list_note!(lanes, ", ", " (to {})").unwrap_or_default()
         )
     };
     let competitors = channel

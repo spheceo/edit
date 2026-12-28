@@ -369,11 +369,8 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<V
             }
         }
     }
-    let failed = if missed.is_empty() {
-        String::new()
-    } else {
-        format!("\nSearches that failed: {}", missed.join("; "))
-    };
+    let failed =
+        edit_formats::list_note!(missed, "; ", "\nSearches that failed: {}").unwrap_or_default();
     let text = |said: String| json!({ "type": "text", "text": said });
     if found.is_empty() {
         return Ok(vec![text(format!("No usable pictures found.{failed}"))]);

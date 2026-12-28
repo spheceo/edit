@@ -910,11 +910,7 @@ impl Ledger {
             "{} GB in {} files{}",
             gb(totals.bytes),
             totals.files,
-            if kinds.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", kinds.join(", "))
-            }
+            edit_formats::list_note!(kinds, ", ", ": {}").unwrap_or_default()
         )
     }
 }

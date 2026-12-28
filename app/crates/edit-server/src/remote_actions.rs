@@ -694,9 +694,7 @@ pub async fn resume(app: &Arc<App>, id: &str) -> Result<String, String> {
         .filter(|job| app.jobs.wake_now(&job.key, "an admin resumed it"))
         .map(|job| job.key)
         .collect();
-    if !woke.is_empty() {
-        done.push(format!("{} tried again now", woke.join(", ")));
-    }
+    done.extend(edit_formats::list_note!(woke, ", ", "{} tried again now"));
     let status = app.cloud_projects.status(id);
     if let Some(message) = status.nonempty("message") {
         done.push(format!("cloud: {message}"));

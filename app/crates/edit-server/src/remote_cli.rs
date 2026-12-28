@@ -419,11 +419,7 @@ pub fn crash_summary(text: &str) -> Option<String> {
         .and_then(|one| one.get("indicator"))
         .and_then(Value::as_str)
         .unwrap_or("crashed");
-    let at = if shown.is_empty() {
-        String::new()
-    } else {
-        format!("at {}", shown.join(" < "))
-    };
+    let at = edit_formats::list_note!(shown, " < ", "at {}").unwrap_or_default();
     Some(
         [
             if what.is_empty() {

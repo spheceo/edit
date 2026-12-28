@@ -425,14 +425,7 @@ pub fn asks(script: &Value) -> String {
             format!("- {}{source}: {}", one.text("type"), one.text("reason"))
         })
         .collect();
-    let left = if left.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\nSTILL OPEN FROM THE LAST CHECK (give back in blockers only those your edits don't settle)\n{}",
-            left.join("\n")
-        )
-    };
+    let left = edit_formats::list_note!(left, "\n", "\n\nSTILL OPEN FROM THE LAST CHECK (give back in blockers only those your edits don't settle)\n{}").unwrap_or_default();
     format!("{}{left}\n\nWith your answer give {RULE}", told(script))
 }
 

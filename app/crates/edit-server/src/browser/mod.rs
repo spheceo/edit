@@ -447,14 +447,8 @@ pub fn load(
             .iter()
             .map(|path| format!("\"{path}\""))
             .collect();
-        parts.push(if asked.is_empty() {
-            "a picture, font or video whose load it waits for and whose error it never hears, or a Promise nothing resolves".to_owned()
-        } else {
-            format!("it asked for {}, not in its folder", asked.join(", "))
-        });
-        if !errors.is_empty() {
-            parts.push(format!("it said: {}", errors.join("; ")));
-        }
+        parts.push(edit_formats::list_note!(asked, ", ", "it asked for {}, not in its folder").unwrap_or_else(|| "a picture, font or video whose load it waits for and whose error it never hears, or a Promise nothing resolves".to_owned()));
+        parts.extend(edit_formats::list_note!(errors, "; ", "it said: {}"));
         format!(
             "{}. Everything it loads must be in its own folder.",
             parts.join(": ")

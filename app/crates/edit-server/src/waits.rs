@@ -722,11 +722,7 @@ fn render_project(
         return Outcome::done(format!(
             "{} rendered: what plays and exports is current{}",
             effect_names(&names(&mine)),
-            if notes.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", notes.join("; "))
-            }
+            edit_formats::list_note!(notes, "; ", " ({})").unwrap_or_default()
         ))
         .with(data);
     }

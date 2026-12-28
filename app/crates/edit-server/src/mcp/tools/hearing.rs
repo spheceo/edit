@@ -330,9 +330,11 @@ pub fn timeline_transcript(app: &App, project: &Project) -> String {
     if out.is_empty() {
         out = "No transcribed speech on the timeline.".to_owned();
     }
-    if !missing.is_empty() {
-        out.push_str(&format!("\n\nNot transcribed yet: {}.", missing.join(", ")));
-    }
+    out.extend(edit_formats::list_note!(
+        missing,
+        ", ",
+        "\n\nNot transcribed yet: {}."
+    ));
     out
 }
 
@@ -831,11 +833,10 @@ fn listened(media: &Media, from: f64, to: f64, heard: &Heard, transcribed: bool)
         .iter()
         .map(|(start, end)| format!("{}–{}s", fixed(*start, 1), fixed(*end, 1)))
         .collect::<Vec<_>>();
-    out.push(if quiets.is_empty() {
-        "SILENT (1 s+): none".to_owned()
-    } else {
-        format!("SILENT (1 s+): {}", quiets.join(", "))
-    });
+    out.push(
+        edit_formats::list_note!(quiets, ", ", "SILENT (1 s+): {}")
+            .unwrap_or_else(|| "SILENT (1 s+): none".to_owned()),
+    );
     if !transcribed {
         out.push("SAID: no transcript of this file yet (media_transcript makes one)".to_owned());
     } else if heard.lines.is_empty() {

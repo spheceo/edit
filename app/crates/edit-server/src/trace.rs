@@ -819,11 +819,7 @@ impl Span {
             .map(|(on, ms)| format!("{on} {}", diag::human(*ms)))
             .collect();
         let waited = if record.wait_ms >= 1000.0 {
-            let on = if waits.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", waits.join(", "))
-            };
+            let on = edit_formats::list_note!(waits, ", ", " ({})").unwrap_or_default();
             format!("; waited {}{on}", diag::human(record.wait_ms))
         } else {
             String::new()
@@ -835,11 +831,7 @@ impl Span {
             .take(3)
             .map(|(name, ms)| format!("{name} {}", diag::human(*ms)))
             .collect();
-        let most = if top.is_empty() {
-            String::new()
-        } else {
-            format!("; most time: {}", top.join(", "))
-        };
+        let most = edit_formats::list_note!(top, ", ", "; most time: {}").unwrap_or_default();
         let line = format!("{head}{waited}{most}");
         if record.outcome == "failed" {
             diag::warn(&self.0.area, &line);

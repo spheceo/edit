@@ -1635,12 +1635,11 @@ impl crate::team_chat::Workspace for Idea {
                 comments.join("\n")
             ));
         }
-        if !recent.is_empty() {
-            ask.push(format!(
-                "# The conversation so far\n{}",
-                recent.join("\n\n")
-            ));
-        }
+        ask.extend(edit_formats::list_note!(
+            recent,
+            "\n\n",
+            "# The conversation so far\n{}"
+        ));
         ask.push("# The chat\nThe person reads your words as Markdown, and it shows pictures: ![what it is](a picture's file path or image id).".to_owned());
         ask.push(attached_text);
         if cx.carried {

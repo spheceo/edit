@@ -364,12 +364,8 @@ impl ToolSchema {
                 .filter(|arg| !now.contains(arg))
                 .map(String::as_str)
                 .collect();
-            if !gained.is_empty() {
-                parts.push(format!("{name} gained {}", gained.join(", ")));
-            }
-            if !lost.is_empty() {
-                parts.push(format!("{name} lost {}", lost.join(", ")));
-            }
+            parts.extend(edit_formats::list_note!(gained, ", ", "{name} gained {}"));
+            parts.extend(edit_formats::list_note!(lost, ", ", "{name} lost {}"));
         }
         if !added.is_empty() {
             parts.push(format!(
@@ -378,9 +374,7 @@ impl ToolSchema {
                 added.join(", ")
             ));
         }
-        if !removed.is_empty() {
-            parts.push(format!("gone: {}", removed.join(", ")));
-        }
+        parts.extend(edit_formats::list_note!(removed, ", ", "gone: {}"));
         if parts.is_empty() {
             return String::new();
         }

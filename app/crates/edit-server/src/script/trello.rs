@@ -1167,11 +1167,8 @@ pub async fn move_card(app: &App, link: &str, list: &str) -> Result<Value, Strin
     .await
     .map_err(|(status, value)| {
         let lists = value.strings("lists");
-        let choices = if lists.is_empty() {
-            String::new()
-        } else {
-            format!(" Its lists are: {}.", lists.join(", "))
-        };
+        let choices =
+            edit_formats::list_note!(lists, ", ", " Its lists are: {}.").unwrap_or_default();
         format!("{}{choices}", refusal(status, &value))
     })
 }

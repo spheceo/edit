@@ -717,11 +717,7 @@ pub fn thumb_text(thumb: &J, names: &[(String, String)]) -> String {
         "{} layers, {} pictures{}{}",
         thumb.get("design").items("layers").len(),
         thumb.items("images").len(),
-        if versions.is_empty() {
-            String::new()
-        } else {
-            format!(" · versions {}", versions.join(", "))
-        },
+        edit_formats::list_note!(versions, ", ", " · versions {}").unwrap_or_default(),
         if open == 0 {
             String::new()
         } else {

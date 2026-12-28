@@ -249,11 +249,7 @@ pub fn cache_status_line(cache: &J) -> String {
     let held = format!(
         "Edit holds {} here{} · {} free on its disk",
         size(bytes),
-        if areas.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", areas.join(", "))
-        },
+        edit_formats::list_note!(areas, ", ", " ({})").unwrap_or_default(),
         size(free)
     );
     if free < keep {

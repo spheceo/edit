@@ -102,7 +102,7 @@ fn samples(
         format!(
             "{name}'s render(rate) never answered: its page got nowhere for {} s (no code running, nothing loading), waiting on a Promise nothing resolves{}",
             WAITS.quiet.as_secs(),
-            if errors.is_empty() { String::new() } else { format!(": it said: {}", errors.join("; ")) }
+            edit_formats::list_note!(errors, "; ", ": it said: {}").unwrap_or_default()
         )
     };
     let done = browser::settle(

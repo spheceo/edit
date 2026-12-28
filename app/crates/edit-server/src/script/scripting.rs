@@ -218,18 +218,16 @@ fn why_held(held: &[String], unread: &[String]) -> String {
         .map(String::as_str)
         .collect();
     let mut parts = Vec::new();
-    if !own.is_empty() {
-        parts.push(format!(
-            "{}, held back for this channel's own",
-            own.join(", ")
-        ));
-    }
-    if !unread.is_empty() {
-        parts.push(format!(
-            "{}, which couldn't be read just now",
-            unread.join(", ")
-        ));
-    }
+    parts.extend(edit_formats::list_note!(
+        own,
+        ", ",
+        "{}, held back for this channel's own"
+    ));
+    parts.extend(edit_formats::list_note!(
+        unread,
+        ", ",
+        "{}, which couldn't be read just now"
+    ));
     parts.join("; and ")
 }
 

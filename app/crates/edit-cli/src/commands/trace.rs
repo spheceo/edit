@@ -261,11 +261,7 @@ pub fn stats_text(found: &J, width: usize, limit: usize) -> String {
             } else {
                 format!("{kind} · {name}")
             };
-            let bad = if bad.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", bad.join(", "))
-            };
+            let bad = edit_formats::list_note!(bad, ", ", " · {}").unwrap_or_default();
             clip(
                 &format!(
                     "{what}: {} · typical {} · worst {} · {mostly}{bad}",

@@ -74,11 +74,7 @@ pub fn cancel_words(done: &J) -> String {
         .into_iter()
         .filter(|one| !one.is_empty())
         .collect();
-    if said.is_empty() {
-        String::new()
-    } else {
-        format!(": {}", said.join("; "))
-    }
+    edit_formats::list_note!(said, "; ", ": {}").unwrap_or_default()
 }
 
 /// "opus · high · $0.84": a turn's model, effort and spend.

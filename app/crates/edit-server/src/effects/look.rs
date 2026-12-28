@@ -513,11 +513,7 @@ pub fn look(
             .collect();
         return Err(format!(
             "no effect \"{name}\": it needs {ENTRY} at effects/{name}/{ENTRY}{}",
-            if others.is_empty() {
-                String::new()
-            } else {
-                format!("; there are {}", others.join(", "))
-            }
+            edit_formats::list_note!(others, ", ", "; there are {}").unwrap_or_default()
         ));
     }
     let frame = Frame::of(&live.project);

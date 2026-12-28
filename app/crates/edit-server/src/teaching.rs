@@ -658,11 +658,7 @@ fn why(one: &Problem) -> String {
     .into_iter()
     .filter(|part| !part.is_empty())
     .collect();
-    if said.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", said.join(": "))
-    }
+    edit_formats::list_note!(said, ": ", " ({})").unwrap_or_default()
 }
 
 fn clash_lines(found: &[Problem]) -> String {

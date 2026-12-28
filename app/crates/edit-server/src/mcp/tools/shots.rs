@@ -232,11 +232,8 @@ pub async fn check_shots(call: ToolCall) -> Answer {
                 media
                     .map(|media| format!(" [{}]", media.name))
                     .unwrap_or_default(),
-                if words.is_empty() {
-                    "(no narration: its own sound or a pause)".to_owned()
-                } else {
-                    format!("\"{}\"", words.join(" "))
-                }
+                edit_formats::list_note!(words, " ", "\"{}\"")
+                    .unwrap_or_else(|| "(no narration: its own sound or a pause)".to_owned())
             )
         })
         .collect();

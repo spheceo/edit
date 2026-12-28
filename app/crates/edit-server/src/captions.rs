@@ -1171,11 +1171,7 @@ pub async fn redo_speakers(call: ToolCall) -> Answer {
         }
         done.push(media.name.clone());
     }
-    let left = if kept.is_empty() {
-        String::new()
-    } else {
-        format!("; kept as they were: {}", kept.join("; "))
-    };
+    let left = edit_formats::list_note!(kept, "; ", "; kept as they were: {}").unwrap_or_default();
     Ok(text(format!(
         "speakers separated again by pyannote for {} of {} footage files{left}. Now watch_footage {{force: true}} (who is who, per case), then add_subtitles over the whole timeline (start 0), then check the speakers.",
         done.len(),

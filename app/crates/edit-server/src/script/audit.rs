@@ -485,15 +485,6 @@ impl CutIn<'_> {
     }
 }
 
-// Keep the order and wording of the review notes independent of discovery order.
-macro_rules! flag {
-    ($flags:ident, $examples:ident, $sep:literal, $message:literal $(,)?) => {
-        if !$examples.is_empty() {
-            $flags.push(format!($message, $examples.join($sep)));
-        }
-    };
-}
-
 fn name_flags(script: &Value, cut_ins: &[CutIn<'_>], flags: &mut Vec<String>) {
     let known = people(script);
     let mut short_names = Vec::new();
@@ -563,8 +554,8 @@ fn name_flags(script: &Value, cut_ins: &[CutIn<'_>], flags: &mut Vec<String>) {
             }
         }
     }
-    flag!(flags, short_names, ", ", "People first named without their full name: {}. Introduce each person by full name, and age when the evidence gives it, the first time they matter.");
-    flag!(flags, late_names, ", ", "People first named in an outro: {}. Introduce them where they first matter in the case; an outro only uses names the viewer knows.");
+    flags.extend(edit_formats::list_note!(short_names, ", ", "People first named without their full name: {}. Introduce each person by full name, and age when the evidence gives it, the first time they matter."));
+    flags.extend(edit_formats::list_note!(late_names, ", ", "People first named in an outro: {}. Introduce them where they first matter in the case; an outro only uses names the viewer knows."));
 }
 
 /// script mode's house rules on the narration.
@@ -657,21 +648,20 @@ pub(crate) fn text_flags(
         let n = long_outros.len();
         flags.push(format!("{n} outro{} run{} over {OUTRO_WORDS} words ({}). An outro is the outcome in one or two sentences: who was arrested, charged, convicted or sentenced, without every date, count and the judge, and nothing that came after.", plural(n, "", "s"), plural(n, "s", ""), long_outros.join("; ")));
     }
-    flag!(flags, bare, "; ", "Outros that don't open \"In the end, …\": {}. Each case's outro gives its outcome, opening \"In the end, …\".");
-    flag!(flags, judged, "; ", "An outro states a conclusion of guilt ({}). Keep allegations, charges and outcomes distinct: \"he was charged with…\", \"a jury found him guilty of…\".");
-    flag!(flags, long, "; ", "Cut-ins over {CUT_IN_WORDS} words ({}). A cut-in runs 50 to 65 words: what the viewer needs and the footage can't say, never a retelling of what it just showed.");
-    flag!(flags, named, ", ", "Addresses or named places the story doesn't turn on: {}. Give the city, state and agency; leave out streets, room numbers, schools and businesses unless the story turns on them.");
-    flag!(flags, pairs, ", ", "A care word beside \"child\" ({}). Never pair them: write \"images of a child\" or name the charge once in plain terms.");
-    flag!(flags, heavy, "; ", "Care words beyond what the story needs ({}). Use sexual, rape, abuse and the like once to make the charge clear, never in a list of every count.");
-    flag!(flags, struck, ", ", "Harm told by the blow ({}). Say what it meant (\"the baby had been hurt\"), never the blow itself.");
-    flag!(flags, telling, "; ", "Narration about the telling ({}). Tell the story forward; when the footage jumps back, give the time and move on (\"Earlier that afternoon, …\").");
-    flag!(
-        flags,
+    flags.extend(edit_formats::list_note!(bare, "; ", "Outros that don't open \"In the end, …\": {}. Each case's outro gives its outcome, opening \"In the end, …\"."));
+    flags.extend(edit_formats::list_note!(judged, "; ", "An outro states a conclusion of guilt ({}). Keep allegations, charges and outcomes distinct: \"he was charged with…\", \"a jury found him guilty of…\"."));
+    flags.extend(edit_formats::list_note!(long, "; ", "Cut-ins over {CUT_IN_WORDS} words ({}). A cut-in runs 50 to 65 words: what the viewer needs and the footage can't say, never a retelling of what it just showed."));
+    flags.extend(edit_formats::list_note!(named, ", ", "Addresses or named places the story doesn't turn on: {}. Give the city, state and agency; leave out streets, room numbers, schools and businesses unless the story turns on them."));
+    flags.extend(edit_formats::list_note!(pairs, ", ", "A care word beside \"child\" ({}). Never pair them: write \"images of a child\" or name the charge once in plain terms."));
+    flags.extend(edit_formats::list_note!(heavy, "; ", "Care words beyond what the story needs ({}). Use sexual, rape, abuse and the like once to make the charge clear, never in a list of every count."));
+    flags.extend(edit_formats::list_note!(struck, ", ", "Harm told by the blow ({}). Say what it meant (\"the baby had been hurt\"), never the blow itself."));
+    flags.extend(edit_formats::list_note!(telling, "; ", "Narration about the telling ({}). Tell the story forward; when the footage jumps back, give the time and move on (\"Earlier that afternoon, …\")."));
+    flags.extend(edit_formats::list_note!(
         twice,
         ", ",
         "Transitions open the same way: {}. Vary how each transition opens."
-    );
-    flag!(flags, undated, "; ", "Case openings without a date ({}). Open on the verified date (\"On May 29, 2024, …\"); when no source gives one, say so in the report.");
+    ));
+    flags.extend(edit_formats::list_note!(undated, "; ", "Case openings without a date ({}). Open on the verified date (\"On May 29, 2024, …\"); when no source gives one, say so in the report."));
     name_flags(script, &cut_ins, &mut flags);
     flags
 }
@@ -741,7 +731,7 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
             .filter(|(ms, _)| *ms > 0.0 && *ms < BLOCK_LEAST_MS)
             .map(|(ms, from)| format!("{} s from {}", (ms / 1000.0).round(), clock(*from)))
             .collect();
-        flag!(flags, short, "; ", "Cut-ins after too little footage ({}). A cut-in needs a block worth breaking, about a minute or more: join it to the next, or move the cut-in.");
+        flags.extend(edit_formats::list_note!(short, "; ", "Cut-ins after too little footage ({}). A cut-in needs a block worth breaking, about a minute or more: join it to the next, or move the cut-in."));
     }
     let crumbs: Vec<String> = footage
         .iter()
@@ -764,12 +754,11 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
         .take(6)
         .map(|clip| quote(&said_in(script, clip).join(" ")))
         .collect();
-    flag!(
-        flags,
+    flags.extend(edit_formats::list_note!(
         crumbs,
         ", ",
         "Crumbs: clips of only {}. Take them out, or play the stretch around them as one range."
-    );
+    ));
     crate::re!(CHILD, r"(?i)\bchild(?:ren)?\b");
     let child = clips
         .iter()
@@ -880,7 +869,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
             first = None;
         }
     }
-    flag!(flags, long_intros, "; ", "A case's intro clips run long ({}): two to five clips of 1-8 seconds each, the moments the transition promises.");
+    flags.extend(edit_formats::list_note!(long_intros, "; ", "A case's intro clips run long ({}): two to five clips of 1-8 seconds each, the moments the transition promises."));
     let mut back: Vec<String> = Vec::new();
     let mut last: Option<&Value> = None;
     for (at, clip) in clips.iter().enumerate() {
@@ -956,12 +945,11 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         .filter(|clip| length(clip) > INTRO_CLIP_MS)
         .map(|clip| range(clip))
         .collect();
-    flag!(
-        flags,
+    flags.extend(edit_formats::list_note!(
         long,
         ", ",
         "Intro clips over 8 s: {}. Each intro clip is one strong moment of 1 to 8 seconds."
-    );
+    ));
     let filler: Vec<String> = intros
         .iter()
         .filter(|clip| {
@@ -980,7 +968,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         })
         .map(|clip| range(clip))
         .collect();
-    flag!(flags, filler, ", ", "Intro clips with no line in them: {}. An intro clip says something that lands, never a stammer or a stretch with no words.");
+    flags.extend(edit_formats::list_note!(filler, ", ", "Intro clips with no line in them: {}. An intro clip says something that lands, never a stammer or a stretch with no words."));
     let body: Vec<&Value> = clips
         .iter()
         .enumerate()
@@ -992,7 +980,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         .filter(|clip| !reused(clip) && replayed_ms(clip, &body) * 2.0 < length(clip))
         .map(|clip| range(clip))
         .collect();
-    flag!(flags, unplayed, ", ", "Intro clips that never play in the body: {}. Every intro clip is a promise: its moment plays again in that case's body, where it happens.");
+    flags.extend(edit_formats::list_note!(unplayed, ", ", "Intro clips that never play in the body: {}. Every intro clip is a promise: its moment plays again in that case's body, where it happens."));
     let mut first_blocks: Vec<String> = Vec::new();
     let (mut after_opening, mut block, mut from, mut cue) = (false, 0.0, None::<&Value>, 0);
     for clip in clips {
@@ -1013,18 +1001,17 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
             block += length(clip);
         }
     }
-    flag!(flags, first_blocks, "; ", "A case's first block runs long ({}). After the case opening, the first block runs one to two minutes, then a cut-in.");
+    flags.extend(edit_formats::list_note!(first_blocks, "; ", "A case's first block runs long ({}). After the case opening, the first block runs one to two minutes, then a cut-in."));
     let empty: Vec<String> = clips
         .iter()
         .filter(|clip| !store::is_cut_in(clip) && length(clip) < 500.0)
         .map(range)
         .collect();
-    flag!(
-        flags,
+    flags.extend(edit_formats::list_note!(
         empty,
         ", ",
         "Clips under half a second: {}. Take them out."
-    );
+    ));
     flags.extend(text_flags(script, clips, &roles, true));
     flags
 }

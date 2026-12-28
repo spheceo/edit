@@ -295,12 +295,12 @@ pub fn evidence(script: &Value, research: Option<&Value>, case_names: &[String])
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    if !suspects.is_empty() {
-        text.push_str(&format!("\nNamed suspects: {}.", suspects.join(", ")));
-    }
-    if !case_names.is_empty() {
-        text.push_str(&format!("\n\nCASE NAMES, spelled as the case's own titles and reports spell them: {}. Write each person under one spelling everywhere in the narration, preferring these; where the transcript spells the same person another way, treat it as a mishearing. Say in the report which spellings you unified, and flag any same-surname variant you couldn't be sure of.", case_names.join(", ")));
-    }
+    text.extend(edit_formats::list_note!(
+        suspects,
+        ", ",
+        "\nNamed suspects: {}."
+    ));
+    text.extend(edit_formats::list_note!(case_names, ", ", "\n\nCASE NAMES, spelled as the case's own titles and reports spell them: {}. Write each person under one spelling everywhere in the narration, preferring these; where the transcript spells the same person another way, treat it as a mishearing. Say in the report which spellings you unified, and flag any same-surname variant you couldn't be sure of."));
     let reuses = script.items("reuses");
     if compilation && !reuses.is_empty() {
         let listed: Vec<String> = reuses.iter().map(reused_line).collect();
@@ -369,11 +369,8 @@ fn reused_footage(words: usize, parts: &[Value]) -> Option<String> {
                     ))
                 })
                 .collect();
-            let said = if moments.is_empty() {
-                "No moments were picked from it, so leave it out.".to_owned()
-            } else {
-                format!("Picked moments:\n{}", moments.join("\n"))
-            };
+            let said = edit_formats::list_note!(moments, "\n", "Picked moments:\n{}")
+                .unwrap_or_else(|| "No moments were picked from it, so leave it out.".to_owned());
             let from = part.number_or_zero("startMs");
             Some(format!(
                 "Video {} · reused case \"{}\" ({link}), footage {}-{}. {said}",

@@ -685,7 +685,7 @@ pub fn describe(design: &Design) -> String {
                     whole(f("y")),
                     whole(f("width")),
                     whole(f("height")),
-                    if extra.is_empty() { String::new() } else { format!(", {}", extra.join(", ")) }
+                    edit_formats::list_note!(extra, ", ", ", {}").unwrap_or_default()
                 );
             }
             let casing = match layer.string("casing") {
@@ -1294,9 +1294,7 @@ pub fn describe_comments(thumb: &Thumbnail) -> String {
             here.join("\n")
         ));
     }
-    if !elsewhere.is_empty() {
-        parts.push(format!("On other versions, not yours to do unasked: say they're there and ask whether to do them (yes: switch_version to that one first):\n{}", elsewhere.join("\n")));
-    }
+    parts.extend(edit_formats::list_note!(elsewhere, "\n", "On other versions, not yours to do unasked: say they're there and ask whether to do them (yes: switch_version to that one first):\n{}"));
     if open
         .iter()
         .any(|one| super::review::drew(thumb, &one.id).is_some())

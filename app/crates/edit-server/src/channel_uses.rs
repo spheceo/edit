@@ -604,11 +604,7 @@ pub async fn channel_uses(call: Call) -> Answer {
                     all.first()
                         .and_then(|(media, _)| media.effect.clone())
                         .unwrap_or_default(),
-                    if renders.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (renders: {})", renders.join("; "))
-                    }
+                    edit_formats::list_note!(renders, "; ", " (renders: {})").unwrap_or_default()
                 )
             },
         );

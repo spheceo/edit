@@ -808,11 +808,7 @@ async fn drawn(
     Ok(format!(
         "{}{}",
         path.display(),
-        if missing.is_empty() {
-            String::new()
-        } else {
-            format!("\n(Not drawn, missing: {})", missing.join(", "))
-        }
+        edit_formats::list_note!(missing, ", ", "\n(Not drawn, missing: {})").unwrap_or_default()
     ))
 }
 
@@ -1059,11 +1055,7 @@ async fn call(
             Ok(format!(
                 "Removed {}.{} {left}\nRead the drawing: {path}",
                 result.removed,
-                if moved.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}.", moved.join(", "))
-                }
+                edit_formats::list_note!(moved, ", ", " {}.").unwrap_or_default()
             ))
         }
         "take_final" => {
@@ -1303,11 +1295,8 @@ async fn call(
                 area.y.round(),
                 (area.x + area.width).round(),
                 (area.y + area.height).round(),
-                if missing.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (Not drawn, missing: {})", missing.join(", "))
-                },
+                edit_formats::list_note!(missing, ", ", " (Not drawn, missing: {})")
+                    .unwrap_or_default(),
                 path.display()
             ))
         }
@@ -2054,7 +2043,7 @@ async fn prompt(
             if thumb.brief.is_empty() { String::new() } else { format!("\nIts thumbnail guide (the team's, what it's for and what goes in it): {}", thumb.brief) }
         ),
         format!("Canvas {WIDTH}×{HEIGHT}."),
-        if images.is_empty() { "# Its images\nNone yet.".to_owned() } else { format!("# Its images (Read the ones you use)\n{}", images.join("\n")) },
+        edit_formats::list_note!(images, "\n", "# Its images (Read the ones you use)\n{}").unwrap_or_else(|| "# Its images\nNone yet.".to_owned()),
         "# The chat\nThe person reads your words as Markdown, and it shows pictures: ![what it is](a picture's file path or image id).".to_owned(),
         format!("# The layers now, bottom first\n{}", describe(&thumb.design)),
         base_brief(thumb),
@@ -2144,12 +2133,11 @@ async fn prompt(
         .map(|(family, note)| format!("- {family}: {note}"))
         .collect();
     parts.push(format!("# Fonts\n{}", fonts.join("\n")));
-    if !recent.is_empty() {
-        parts.push(format!(
-            "# The conversation so far\n{}",
-            recent.join("\n\n")
-        ));
-    }
+    parts.extend(edit_formats::list_note!(
+        recent,
+        "\n\n",
+        "# The conversation so far\n{}"
+    ));
     if carried {
         parts.push("# Carrying on\nEdit restarted while you were on this turn. What you changed or made before it is in the thumbnail as above; carry on from there rather than making it again.".to_owned());
     }

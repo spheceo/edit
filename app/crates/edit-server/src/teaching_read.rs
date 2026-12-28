@@ -339,13 +339,9 @@ pub fn described(tool: &str, args: &Value) -> (String, String, Option<String>) {
                 )
             }));
             let asked = names(args.get("asked"));
-            if !asked.is_empty() {
-                parts.push(format!("asked about {}", asked.join(", ")));
-            }
+            parts.extend(edit_formats::list_note!(asked, ", ", "asked about {}"));
             let dropped = names(args.get("drop"));
-            if !dropped.is_empty() {
-                parts.push(format!("dropped {}", dropped.join(", ")));
-            }
+            parts.extend(edit_formats::list_note!(dropped, ", ", "dropped {}"));
             let mut all: Vec<String> = Vec::new();
             for name in [
                 names(args.get("lessons")),
@@ -1418,11 +1414,7 @@ pub fn check_prompt(
     parts.push(format!(
         "THE CHANNEL'S EDIT LESSONS NOW:\n{}{}",
         or(&lesson_lines, "(none)", "\n\n"),
-        if put_away.is_empty() {
-            String::new()
-        } else {
-            format!("\n\nLessons put away: {}", put_away.join(", "))
-        }
+        edit_formats::list_note!(put_away, ", ", "\n\nLessons put away: {}").unwrap_or_default()
     ));
     parts.push(format!(
         "ITS EFFECTS AND SOUNDS:\n{}",

@@ -360,9 +360,7 @@ pub async fn add_footage(
         })
         .collect();
     let mut notes = Vec::new();
-    if !named.is_empty() {
-        notes.push(format!("The footage this message brings is in the script now, its words heard: {}. Use it as asked.", named.join("; ")));
-    }
+    notes.extend(edit_formats::list_note!(named, "; ", "The footage this message brings is in the script now, its words heard: {}. Use it as asked."));
     if !failed.is_empty() {
         job.say(dir, &format!("{}.", failed.join(". ")), None, true);
         notes.push(format!("Footage that couldn't be added (the producer has been told): {}. Do what the rest of the message asks with the footage there is.", failed.join("; ")));

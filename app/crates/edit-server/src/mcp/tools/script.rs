@@ -490,21 +490,18 @@ async fn recover_project(call: ToolCall) -> Answer {
         }
     }
     let now = live(&call.app, &call.project)?;
-    let blocks = now
+    let present: std::collections::HashSet<_> = now
         .project
-        .script
-        .as_ref()
-        .map(|script| script.blocks.clone())
-        .unwrap_or_default();
-    let unresolved: Vec<Value> = blocks
+        .clips
+        .iter()
+        .map(|clip| clip.id.as_str())
+        .collect();
+    let unresolved: Vec<Value> = now.project.script_blocks()
         .iter()
         .enumerate()
         .filter_map(|(index, block)| {
-            let clip = match block {
-                ScriptBlock::Footage { clip, .. } | ScriptBlock::Narration { clip, .. } => clip,
-            };
-            match clip {
-                Some(id) if now.project.clip(id).is_none() => Some(json!({"block": index + 1, "state": "removed_or_covered", "why": "Previously placed: do not restore automatically."})),
+            match block.clip_id() {
+                Some(id) if !present.contains(id) => Some(json!({"block": index + 1, "state": "removed_or_covered", "why": "Previously placed: do not restore automatically."})),
                 None => Some(json!({"block": index + 1, "state": "unplaced", "why": "Inspect current edit before inserting; do not re-cut or append blindly."})),
                 Some(_) => None,
             }

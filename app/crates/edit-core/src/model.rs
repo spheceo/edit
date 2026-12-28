@@ -462,6 +462,27 @@ pub enum ScriptBlock {
     },
 }
 
+impl ScriptBlock {
+    pub fn notes(&self) -> &[String] {
+        match self {
+            Self::Footage { notes, .. } | Self::Narration { notes, .. } => notes,
+        }
+    }
+
+    pub fn notes_mut(&mut self) -> &mut Vec<String> {
+        match self {
+            Self::Footage { notes, .. } | Self::Narration { notes, .. } => notes,
+        }
+    }
+
+    /// The timeline clip recorded at placement, even if the editor later removed it.
+    pub fn clip_id(&self) -> Option<&str> {
+        match self {
+            Self::Footage { clip, .. } | Self::Narration { clip, .. } => clip.as_deref(),
+        }
+    }
+}
+
 /// A comment the producer left on a script block for the editor (Script
 /// mode's comments, kept in step with the script): what to do there.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

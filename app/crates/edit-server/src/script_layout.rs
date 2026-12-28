@@ -632,34 +632,24 @@ struct Insertion {
     anchor: Option<String>,
 }
 
-fn notes_of(block: &ScriptBlock) -> &[String] {
-    match block {
-        ScriptBlock::Footage { notes, .. } | ScriptBlock::Narration { notes, .. } => notes,
-    }
+fn pending_receipt(project: &Project) -> Option<&str> {
+    project
+        .script_blocks()
+        .iter()
+        .flat_map(ScriptBlock::notes)
+        .find_map(|note| note.strip_prefix(PENDING))
 }
 
-fn notes_mut(block: &mut ScriptBlock) -> &mut Vec<String> {
-    match block {
-        ScriptBlock::Footage { notes, .. } | ScriptBlock::Narration { notes, .. } => notes,
-    }
-}
-
-fn clip_of_block(block: &ScriptBlock) -> Option<&String> {
-    match block {
-        ScriptBlock::Footage { clip, .. } | ScriptBlock::Narration { clip, .. } => clip.as_ref(),
-    }
+/// Even a damaged receipt is pending. Validate it before mutating the timeline.
+pub fn pending_case(project: &Project) -> bool {
+    pending_receipt(project).is_some()
 }
 
 fn pending(project: &Project) -> Result<Option<Insertion>, String> {
-    let Some(note) = project
-        .script_blocks()
-        .iter()
-        .flat_map(notes_of)
-        .find(|note| note.starts_with(PENDING))
-    else {
+    let Some(receipt) = pending_receipt(project) else {
         return Ok(None);
     };
-    let value: Insertion = serde_json::from_str(note.get(PENDING.len()..).unwrap_or_default())
+    let value: Insertion = serde_json::from_str(receipt)
         .map_err(|_| "The pending case insertion receipt is invalid.".to_owned())?;
     if !valid_request(&value.id) || value.at < 0 || value.count < 1 || value.number < 1 {
         return Err("The pending case insertion receipt is invalid.".to_owned());
@@ -684,7 +674,7 @@ pub fn has_case(project: &Project, id: &str) -> bool {
     project
         .script_blocks()
         .iter()
-        .any(|block| notes_of(block).contains(&tag))
+        .any(|block| block.notes().contains(&tag))
 }
 
 fn boundary(project: &Project, at: i64) -> Result<(), String> {
@@ -760,7 +750,8 @@ pub fn queue_case(
             .script_blocks()
             .iter()
             .position(|block| {
-                clip_of_block(block)
+                block
+                    .clip_id()
                     .and_then(|id| project.clip(id))
                     .is_some_and(|clip| clip.start >= ask.at)
             })
@@ -814,7 +805,7 @@ pub fn queue_case(
                 *media_start = None;
             }
         }
-        let notes = notes_mut(block);
+        let notes = block.notes_mut();
         notes.push(format!("{CASE}{}", ask.id));
         notes.push(format!("Compilation case {}: {title}", ask.number));
     }
@@ -840,7 +831,7 @@ pub fn queue_case(
     };
     let receipt = serde_json::to_string(&receipt).map_err(|error| error.to_string())?;
     if let Some(first) = blocks.first_mut() {
-        notes_mut(first).push(format!("{PENDING}{receipt}"));
+        first.notes_mut().push(format!("{PENDING}{receipt}"));
     }
     if let Some(script) = project.script.as_mut() {
         script.blocks.extend(blocks);
@@ -859,22 +850,19 @@ pub fn finish_case(project: &mut Project, previous: &HashSet<String>) -> Result<
         .as_ref()
         .map(|script| script.blocks.clone())
         .unwrap_or_default();
-    let first = blocks
-        .iter()
-        .position(|block| notes_of(block).contains(&tag));
+    let first = blocks.iter().position(|block| block.notes().contains(&tag));
     let first=first.filter(|first| receipt.before <= *first).ok_or("The script changed while the case was importing; retry after restoring its insertion boundary.")?;
     let added: Vec<ScriptBlock> = blocks
         .get(first..)
         .map(<[ScriptBlock]>::to_vec)
         .unwrap_or_default();
-    if added.len() != receipt.count || added.iter().any(|block| !notes_of(block).contains(&tag)) {
+    if added.len() != receipt.count || added.iter().any(|block| !block.notes().contains(&tag)) {
         return Err("The script changed while the case was importing; retry after restoring its insertion boundary.".to_owned());
     }
-    if added.iter().any(|block| {
-        clip_of_block(block)
-            .and_then(|id| project.clip(id))
-            .is_none()
-    }) {
+    if added
+        .iter()
+        .any(|block| block.clip_id().and_then(|id| project.clip(id)).is_none())
+    {
         return Err("Some of the new case's footage is not ready; retry its import.".to_owned());
     }
     let created: Vec<Clip> = project
@@ -937,10 +925,7 @@ pub fn finish_case(project: &mut Project, previous: &HashSet<String>) -> Result<
     });
     if !project.segments.is_empty() {
         for block in &added {
-            let Some(clip) = clip_of_block(block)
-                .and_then(|id| project.clip(id))
-                .cloned()
-            else {
+            let Some(clip) = block.clip_id().and_then(|id| project.clip(id)).cloned() else {
                 continue;
             };
             project.segments.push(edit_core::Segment {
@@ -958,7 +943,7 @@ pub fn finish_case(project: &mut Project, previous: &HashSet<String>) -> Result<
     }
     let mut added = added;
     for block in &mut added {
-        notes_mut(block).retain(|note| !note.starts_with(PENDING));
+        block.notes_mut().retain(|note| !note.starts_with(PENDING));
     }
     if let Some(script) = project.script.as_mut() {
         script.blocks.truncate(first);

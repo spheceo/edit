@@ -871,18 +871,6 @@ fn footage(
     }
 }
 
-fn notes_of(block: &ScriptBlock) -> &[String] {
-    match block {
-        ScriptBlock::Footage { notes, .. } | ScriptBlock::Narration { notes, .. } => notes,
-    }
-}
-
-fn notes_mut(block: &mut ScriptBlock) -> &mut Vec<String> {
-    match block {
-        ScriptBlock::Footage { notes, .. } | ScriptBlock::Narration { notes, .. } => notes,
-    }
-}
-
 fn is_footage(block: &ScriptBlock) -> bool {
     matches!(block, ScriptBlock::Footage { .. })
 }
@@ -1297,12 +1285,14 @@ pub fn parse(html: &str) -> Parsed {
             .filter(|note| !note.starts_with(CHAPTER_NOTE))
             .collect();
         if let Some(block) = b.blocks.last_mut() {
-            notes_mut(block).extend(left);
+            block.notes_mut().extend(left);
         }
     }
     if let Some(recording) = recording {
         if let Some(block) = b.blocks.iter_mut().find(|block| !is_footage(block)) {
-            notes_mut(block).insert(0, format!("{RECORDING_NOTE}{recording}"));
+            block
+                .notes_mut()
+                .insert(0, format!("{RECORDING_NOTE}{recording}"));
         }
     }
     Parsed {
@@ -1528,11 +1518,12 @@ pub fn join_cases<'a>(
             }
             let mut blocks = inner.blocks;
             for block in &mut blocks {
-                if !notes_of(block)
+                if !block
+                    .notes()
                     .iter()
                     .any(|note| note.starts_with(REUSED_SCRIPT_NOTE))
                 {
-                    notes_mut(block).push(format!(
+                    block.notes_mut().push(format!(
                         "{REUSED_SCRIPT_NOTE}https://docs.google.com/document/d/{doc}/edit"
                     ));
                 }
@@ -1872,7 +1863,7 @@ pub fn parse_script_text(text: &str, title: &str) -> Parsed {
 /// Marks a reused script's blocks as kept as written (`url`: its script).
 pub fn mark_reused_script(parsed: &mut Parsed, url: &str) {
     for block in &mut parsed.blocks {
-        notes_mut(block).push(format!("{REUSED_SCRIPT_NOTE}{url}"));
+        block.notes_mut().push(format!("{REUSED_SCRIPT_NOTE}{url}"));
         if let ScriptBlock::Footage { words, cut, .. } = block {
             *words = None;
             *cut = None;
@@ -2449,7 +2440,7 @@ pub fn summary(parsed: &Parsed) -> Value {
     let mut seconds = 0.0;
     let mut finished: Vec<String> = Vec::new();
     for block in &parsed.blocks {
-        for note in notes_of(block) {
+        for note in block.notes() {
             if let Some(name) = note.strip_prefix("Finished video: ") {
                 let name = name
                     .strip_suffix(", played as it is")

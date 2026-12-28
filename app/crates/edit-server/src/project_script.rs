@@ -43,8 +43,6 @@ pub fn script_of_source(source: &str) -> Option<&str> {
 
 /// The note a range gone without carries (it couldn't be downloaded): it holds its place as a black card.
 pub const GONE_WITHOUT_NOTE: &str = "Gone without (it couldn't be downloaded): ";
-/// A case insertion still to be laid out (case_insertion.ts).
-const PENDING_CASE: &str = "edit:pending-case:v1 ";
 /// The Doc is read at most this often per project for the editor's bar.
 const CHECK_MS: u64 = 60_000;
 
@@ -105,26 +103,18 @@ impl ProjectScripts {
     }
 }
 
-fn is_some_clip(project: &Project, id: Option<&String>) -> bool {
-    id.is_some_and(|id| project.clip(id).is_some())
-}
-
 /// Whether a block was ever put on the timeline (since removed counts: on purpose).
 pub fn placed(project: &Project, block: &ScriptBlock) -> bool {
-    match block {
-        ScriptBlock::Footage { clip, .. } => clip.is_some(),
-        ScriptBlock::Narration {
-            clip, voiceover, ..
-        } => clip.is_some() || is_some_clip(project, voiceover.as_ref()),
-    }
+    block.clip_id().is_some()
+        || matches!(block,ScriptBlock::Narration { voiceover:Some(id), .. } if project.clip(id).is_some())
 }
 
-/// Whether the import already laid the script out: any block placed.
+/// One placed block is enough to count the script as laid out.
 pub fn laid_out(project: &Project) -> bool {
     project
-        .script
-        .as_ref()
-        .is_some_and(|script| script.blocks.iter().any(|block| placed(project, block)))
+        .script_blocks()
+        .iter()
+        .any(|block| placed(project, block))
 }
 
 /// A range the import went on without.
@@ -132,16 +122,7 @@ pub fn gone_without(block: &ScriptBlock) -> bool {
     matches!(block, ScriptBlock::Footage { notes, .. } if notes.iter().any(|note| note.starts_with(GONE_WITHOUT_NOTE)))
 }
 
-/// A case insertion waiting to be laid out.
-pub fn pending_case(project: &Project) -> bool {
-    project.script.as_ref().is_some_and(|script| {
-        script.blocks.iter().any(|block| match block {
-            ScriptBlock::Footage { notes, .. } | ScriptBlock::Narration { notes, .. } => {
-                notes.iter().any(|note| note.starts_with(PENDING_CASE))
-            }
-        })
-    })
-}
+pub use crate::script_layout::pending_case;
 
 /// Footage files the script needs that aren't media in the project yet, in script order.
 pub fn missing_files(project: &Project) -> Vec<String> {
@@ -164,18 +145,10 @@ pub fn missing_files(project: &Project) -> Vec<String> {
     out
 }
 
-/// Whether the script still has footage to fetch or blocks to place.
+/// A pending insertion still needs work even if the rest was laid out.
+/// Otherwise a nonempty script with nothing placed still needs its first layout.
 pub fn unfinished(project: &Project) -> bool {
-    let Some(script) = project.script.as_ref() else {
-        return false;
-    };
-    if pending_case(project) {
-        return true;
-    }
-    if laid_out(project) {
-        return false;
-    }
-    !missing_files(project).is_empty() || script.blocks.iter().any(|block| !placed(project, block))
+    pending_case(project) || (!project.script_blocks().is_empty() && !laid_out(project))
 }
 
 /// The script read in, as the project's.
@@ -648,12 +621,6 @@ fn named(block: &ScriptBlock) -> String {
     }
 }
 
-fn clip_of(block: &ScriptBlock) -> Value {
-    match block {
-        ScriptBlock::Footage { clip, .. } | ScriptBlock::Narration { clip, .. } => json!(clip),
-    }
-}
-
 use edit_formats::time::clock;
 
 /// Why a range's footage can't play all of start–end (what was downloaded covers less), or `None`.
@@ -709,7 +676,7 @@ pub fn compare(project: &Project, now: &[ScriptBlock]) -> Value {
         {
             if range_changed(a, b) {
                 let mut range =
-                    json!({"clip": clip_of(a), "was": was_label, "now": label, "words": words});
+                    json!({"clip": a.clip_id(), "was": was_label, "now": label, "words": words});
                 if let Some(past) = beyond(project, a, *start, *end) {
                     crate::script::store::object(&mut range)
                         .insert("beyond".to_owned(), json!(past));
@@ -723,13 +690,13 @@ pub fn compare(project: &Project, now: &[ScriptBlock]) -> Value {
         ) = (a, b)
         {
             if was_text.trim() != text.trim() {
-                narration.push(json!({"clip": clip_of(a), "was": was_text, "now": text}));
+                narration.push(json!({"clip": a.clip_id(), "was": was_text, "now": text}));
             }
         }
     }
     for (i, block) in was.iter().enumerate() {
         if !paired.contains(&i) {
-            removed.push(json!({"clip": clip_of(block), "block": named(block)}));
+            removed.push(json!({"clip": block.clip_id(), "block": named(block)}));
         }
     }
     for (j, block) in now.iter().enumerate() {

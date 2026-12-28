@@ -21,11 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::provider_process::{Input, Messages};
-use crate::provider_process::{Output, Process, Totals};
+use crate::provider_process::{Input, Messages, Output, Process, Replies, Totals};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::claude;
 use crate::diag;
@@ -134,8 +133,6 @@ impl Options {
     }
 }
 
-type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
-
 /// One running Codex app server: JSON-RPC requests over stdin, notifications translated as Claude Code messages, and
 /// its process group for stopping.
 pub struct Session {
@@ -144,7 +141,7 @@ pub struct Session {
     pub(crate) process: Process,
     output: tokio::sync::Mutex<Output<Translator>>,
     sender: mpsc::WeakUnboundedSender<Value>,
-    waiting: PendingRequests,
+    waiting: Arc<Replies<u64>>,
     next_id: AtomicU64,
     thread_id: Arc<Mutex<Option<String>>>,
     turn_id: Arc<Mutex<Option<String>>>,
@@ -188,7 +185,7 @@ impl Session {
         }
         let (process, stdout) = Process::spawn(command, "Codex")?;
         let (sender, receiver) = mpsc::unbounded_channel();
-        let waiting = PendingRequests::default();
+        let waiting = Replies::open();
         let thread_id = Arc::new(Mutex::new(None));
         let turn_id = Arc::new(Mutex::new(None));
         tokio::spawn(read_events(
@@ -218,17 +215,17 @@ impl Session {
     /// Sends one JSON-RPC request and waits for its response.
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (sender, receiver) = oneshot::channel();
-        self.waiting.lock().insert(id, sender);
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(error) = self.process.stdin.json(&message).await {
-            self.waiting.lock().remove(&id);
-            return Err(error);
+        let value = self
+            .waiting
+            .ask(id, self.process.stdin.json(&message), "Codex closed")
+            .await?;
+        if let Some(error) = value.get("error") {
+            return Err(error
+                .owned_string("message")
+                .unwrap_or_else(|| error.to_string()));
         }
-        match receiver.await {
-            Ok(result) => result,
-            Err(_) => Err("Codex closed".to_owned()),
-        }
+        Ok(value.value_or_null("result"))
     }
 
     /// Sends one JSON-RPC notification (no response expected).
@@ -443,7 +440,7 @@ async fn read_events(
     mut stdout: Messages,
     sender: mpsc::UnboundedSender<Value>,
     stdin: Arc<Input>,
-    waiting: PendingRequests,
+    waiting: Arc<Replies<u64>>,
     thread_id: Arc<Mutex<Option<String>>>,
     turn_id: Arc<Mutex<Option<String>>>,
     media: Option<Arc<dyn media::Tools>>,
@@ -488,22 +485,10 @@ async fn read_events(
                 }
             }
         } else if let Some(id) = value.unsigned("id") {
-            if let Some(waiter) = waiting.lock().remove(&id) {
-                if let Some(error) = value.get("error") {
-                    let message = error
-                        .owned_string("message")
-                        .unwrap_or_else(|| error.to_string());
-                    let _ = waiter.send(Err(message));
-                } else {
-                    let _ = waiter.send(Ok(value.value_or_null("result")));
-                }
-            }
+            waiting.answer(&id, value);
         }
     }
-    let mut pending = waiting.lock();
-    for (_, waiter) in pending.drain() {
-        let _ = waiter.send(Err("Codex closed".to_owned()));
-    }
+    waiting.close();
 }
 
 /// A thread's config with Edit's server on and every other MCP server and app off (`inherited` is `config/read`'s).

@@ -15,17 +15,14 @@
 
 use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::provider_process::Process;
-use crate::provider_process::{Input, Messages};
-use parking_lot::Mutex;
+use crate::provider_process::{Input, Messages, Process, Replies};
 use serde_json::{json, Map, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::diag;
 
@@ -502,16 +499,13 @@ pub fn user_message(text: &str, pictures: &[(String, String)]) -> Value {
 
 // ------------------------------------------------------------------------------------------------------ a session
 
-/// Requests waiting for their control response, by id.
-type Waiting = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
-
 /// One running Claude Code process: messages in on its stdin, out on its stdout.
 pub struct Session {
     // Keep the private files until the child has finished reading them, including on slow starts.
     _files: Vec<tempfile::TempPath>,
     process: Process,
     messages: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
-    waiting: Waiting,
+    waiting: Arc<Replies<String>>,
     next: AtomicU64,
 }
 
@@ -533,7 +527,7 @@ impl Session {
         }
         let (process, stdout) = Process::spawn(command, "Claude Code")?;
         let (sender, receiver) = mpsc::unbounded_channel();
-        let waiting: Waiting = Arc::default();
+        let waiting = Replies::open();
         tokio::spawn(read_messages(
             stdout,
             sender,
@@ -561,31 +555,22 @@ impl Session {
             self.next.fetch_add(1, Ordering::Relaxed),
             crate::files::now_ms()
         );
-        let (answer, answered) = oneshot::channel();
-        self.waiting.lock().insert(id.clone(), answer);
-        let deadline = tokio::time::Instant::now() + time;
-        let sent = tokio::time::timeout_at(
-            deadline,
-            self.send(&json!({ "type": "control_request", "request_id": id, "request": request })),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            // A partial JSON line makes a continuing session unsafe.
-            self.close();
-            Err(format!("Claude Code didn't answer in {} s", time.as_secs()))
-        });
-        if let Err(error) = sent {
-            self.waiting.lock().remove(&id);
-            return Err(error);
-        }
-        let response = match tokio::time::timeout_at(deadline, answered).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) => return Err("Claude Code ended before it answered".to_owned()),
-            Err(_) => {
-                self.waiting.lock().remove(&id);
-                return Err(format!("Claude Code didn't answer in {} s", time.as_secs()));
-            }
+        let message = json!({ "type": "control_request", "request_id": id, "request": request });
+        let mut sent = false;
+        let send = async {
+            self.send(&message).await?;
+            sent = true;
+            Ok(())
         };
+        let answer = self
+            .waiting
+            .ask(id, send, "Claude Code ended before it answered");
+        let response = tokio::time::timeout(time, answer).await.map_err(|_| {
+            if !sent {
+                self.close();
+            }
+            format!("Claude Code didn't answer in {} s", time.as_secs())
+        })??;
         if response.string("subtype") == Some("error") {
             return Err(response
                 .string("error")
@@ -633,7 +618,7 @@ impl Session {
 async fn read_messages(
     mut stdout: Messages,
     sender: mpsc::UnboundedSender<Value>,
-    waiting: Waiting,
+    waiting: Arc<Replies<String>>,
     stdin: Arc<Input>,
 ) {
     while let Some(message) = stdout.next().await {
@@ -641,9 +626,7 @@ async fn read_messages(
             Some("control_response") => {
                 let response = message.value_or_null("response");
                 let id = response.text("request_id").to_owned();
-                if let Some(answer) = waiting.lock().remove(&id) {
-                    let _ = answer.send(response);
-                }
+                waiting.answer(&id, response);
             }
             Some("control_request") => {
                 let id = message.value_or_null("request_id");
@@ -661,8 +644,7 @@ async fn read_messages(
             }
         }
     }
-    // Every request still waiting hears that it won't be answered.
-    waiting.lock().clear();
+    waiting.close();
 }
 
 // -------------------------------------------------------------------------------------------- what callers run

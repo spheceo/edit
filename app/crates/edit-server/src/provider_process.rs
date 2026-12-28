@@ -290,6 +290,57 @@ impl Totals {
     }
 }
 
+/// Match a control reply to its request. Dropping the request (a timeout
+/// or cancellation) unregisters it. Once stdout ends no new wait can start.
+type AnswerMap<K> = std::collections::HashMap<K, tokio::sync::oneshot::Sender<Value>>;
+pub(crate) struct Replies<K> {
+    pending: Mutex<Option<AnswerMap<K>>>,
+}
+
+struct Pending<'a, K: Eq + std::hash::Hash>(&'a Replies<K>, K);
+impl<K: Eq + std::hash::Hash> Drop for Pending<'_, K> {
+    fn drop(&mut self) {
+        if let Some(map) = self.0.pending.lock().as_mut() {
+            map.remove(&self.1);
+        }
+    }
+}
+impl<K: Eq + std::hash::Hash + Clone> Replies<K> {
+    pub fn open() -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(Some(AnswerMap::new())),
+        })
+    }
+    pub async fn ask(
+        &self,
+        id: K,
+        send: impl std::future::Future<Output = Result<(), String>>,
+        closed: &str,
+    ) -> Result<Value, String> {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        self.pending
+            .lock()
+            .as_mut()
+            .ok_or(closed)?
+            .insert(id.clone(), tx);
+        let _pending = Pending(self, id);
+        tokio::select! {
+            biased;
+            result=send=>{result?;rx.await},
+            reply=&mut rx=>reply,
+        }
+        .map_err(|_| closed.to_owned())
+    }
+    pub fn answer(&self, id: &K, reply: Value) {
+        if let Some(tx) = self.pending.lock().as_mut().and_then(|map| map.remove(id)) {
+            let _ = tx.send(reply);
+        }
+    }
+    pub fn close(&self) {
+        self.pending.lock().take();
+    }
+}
+
 pub(crate) struct Input {
     pipe: tokio::sync::Mutex<Option<ChildStdin>>,
     provider: &'static str,
@@ -638,6 +689,33 @@ mod tests {
         assert!(process.exit_failure().await.unwrap().contains("19"));
         process.finish().await;
         assert!(process.child.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_and_eof_remove_requests_and_cannot_swallow_another_reply() {
+        let replies = Replies::open();
+        let ask = |id| replies.ask(id, std::future::ready(Ok(())), "closed");
+        tokio::select! {
+            biased;
+            _=ask(1)=>panic!("no reply yet"),
+            _=std::future::ready(())=>{}
+        }
+        assert!(replies.pending.lock().as_ref().unwrap().is_empty());
+        tokio::time::timeout(EXIT_GRACE, async {
+            let blocked = replies.ask(4, std::future::pending(), "closed");
+            let (a, b, c, ()) = tokio::join!(biased;ask(2),ask(3),blocked,async{
+                replies.answer(&1,json!("late"));
+                replies.answer(&3,json!("third"));
+                replies.answer(&2,json!("second"));
+                replies.close();
+            });
+            assert_eq!(a, Ok(json!("second")));
+            assert_eq!(b, Ok(json!("third")));
+            assert_eq!(c, Err("closed".to_owned()));
+            assert_eq!(ask(5).await, Err("closed".to_owned()));
+        })
+        .await
+        .unwrap();
     }
 
     fn shell(script: &str) -> Command {

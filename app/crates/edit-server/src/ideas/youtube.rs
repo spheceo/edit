@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::team_docs::now;
 use crate::team_turn::Stop;
-use crate::transcribe::Transcript;
+use crate::transcribe::{Transcript, Word};
 use crate::{diag, re, App, ResultMessage};
 
 pub use crate::links::video_id;
@@ -754,98 +754,91 @@ pub fn word_timed(value: &Value) -> bool {
     total > 0 && timed * 2 >= total
 }
 
-/// A json3 track as words, each ">>" opening a turn of its own.
-pub fn parse(value: &Value) -> Option<Transcript> {
-    let events = value.items("events").to_vec();
-    let number =
-        |value: Option<&Value>| value.and_then(Value::as_f64).filter(|one| one.is_finite());
-    let mut said: Vec<(String, f64, bool, Option<f64>)> = Vec::new();
-    for (index, event) in events.iter().enumerate() {
-        let Some(start) = number(event.get("tStartMs")).filter(|start| *start >= 0.0) else {
+/// Each time and the next strictly later time in file order. A track can
+/// have thousands of identical or missing offsets. Scan backwards once
+/// instead of searching the rest of the track for each word.
+fn timed_rows<'a>(
+    rows: &'a [Value],
+    key: &str,
+    missing: Option<f64>,
+) -> impl Iterator<Item = (&'a Value, f64, Option<f64>)> {
+    let mut later = Vec::new();
+    let mut timed = Vec::with_capacity(rows.len());
+    for row in rows.iter().rev() {
+        let Some(at) = row.number(key).or(missing).filter(|at| *at >= 0.0) else {
             continue;
         };
-        let next_event = events
-            .iter()
-            .skip(index + 1)
-            .filter_map(|next| number(next.get("tStartMs")))
-            .find(|at| *at > start);
-        let duration = number(event.get("dDurationMs"))
-            .filter(|duration| *duration > 0.0)
-            .map(|duration| start + duration);
-        let event_end = match (duration, next_event) {
-            (Some(duration), Some(next)) => Some(duration.min(next)),
-            (duration, next) => duration.or(next),
-        };
-        let segs = event.items("segs").to_vec();
-        for (at_index, segment) in segs.iter().enumerate() {
+        while later.last().is_some_and(|next| *next <= at) {
+            later.pop();
+        }
+        timed.push((row, at, later.last().copied()));
+        later.push(at);
+    }
+    timed.into_iter().rev()
+}
+
+/// A json3 track as words, each ">>" opening a turn of its own.
+pub fn parse(value: &Value) -> Option<Transcript> {
+    let mut words = Vec::new();
+    let mut carry = false;
+    let mut bracket = false;
+    for (event, start, next_event) in timed_rows(value.items("events"), "tStartMs", None) {
+        let end = event
+            .number("dDurationMs")
+            .filter(|ms| *ms > 0.)
+            .map(|ms| start + ms)
+            .into_iter()
+            .chain(next_event)
+            .reduce(f64::min);
+        for (segment, offset, next) in timed_rows(event.items("segs"), "tOffsetMs", Some(0.)) {
             let raw = segment.text("utf8").trim();
-            let change = segment.number("isSpeakerChange") == Some(1.0) || raw.starts_with(">>");
-            let text = raw.strip_prefix(">>").unwrap_or(raw).trim();
-            let offset = number(segment.get("tOffsetMs")).unwrap_or(0.0);
-            if offset < 0.0 {
-                continue;
-            }
+            carry |= segment.number("isSpeakerChange") == Some(1.) || raw.starts_with(">>");
+            let text = raw.strip_prefix(">>").unwrap_or(raw);
             let at = start + offset;
-            let next_offset = segs
-                .iter()
-                .skip(at_index + 1)
-                .filter_map(|next| number(next.get("tOffsetMs")))
-                .find(|next| *next > offset);
-            let next = next_offset.map(|next| start + next);
-            let bound = match (next, event_end) {
-                (Some(next), Some(end)) => Some(next.min(end)),
-                (next, end) => next.or(end),
-            };
-            let limit = bound.filter(|bound| *bound > at);
-            let pieces: Vec<&str> = text.split_whitespace().collect();
-            if pieces.is_empty() {
-                if change {
-                    said.push((String::new(), at, true, limit));
-                }
-                continue;
-            }
-            let total: f64 = pieces.iter().map(|piece| spoken_ms(piece)).sum();
+            let limit = next
+                .map(|n| start + n)
+                .into_iter()
+                .chain(end)
+                .reduce(f64::min)
+                .filter(|end| *end > at);
+            let total: f64 = text.split_whitespace().map(spoken_ms).sum();
             let span = limit.map_or(total, |limit| limit - at);
-            let mut elapsed = 0.0;
-            for (index, piece) in pieces.iter().enumerate() {
-                said.push((
-                    (*piece).to_owned(),
-                    at + (elapsed / total) * span,
-                    change && index == 0,
-                    limit,
-                ));
+            let mut elapsed = 0.;
+            for piece in text.split_whitespace() {
+                if bracket || piece.starts_with('[') {
+                    bracket = !piece.ends_with(']');
+                } else {
+                    words.push((piece, at + (elapsed / total) * span, carry, limit));
+                    carry = false;
+                }
                 elapsed += spoken_ms(piece);
             }
         }
     }
-    let mut words: Vec<(String, f64, bool, Option<f64>)> = Vec::new();
-    let mut carry = false;
-    let mut bracket = false;
-    for (text, at, change, limit) in said {
-        let opens = text.starts_with('[');
-        if opens || bracket || text.is_empty() {
-            carry |= change;
-            bracket = (opens || bracket) && !text.ends_with(']');
-            continue;
-        }
-        words.push((text, at, change || carry, limit));
-        carry = false;
-    }
     words.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut turn = 0;
-    let mut out = Vec::new();
-    for (index, (text, at, change, limit)) in words.iter().enumerate() {
-        if *change || index == 0 {
+    let mut out = Vec::with_capacity(words.len());
+    for (index, &(text, at, change, limit)) in words.iter().enumerate() {
+        if change || index == 0 {
             turn += 1;
         }
-        let next = words.get(index + 1).map_or(at + 2_000.0, |next| next.1);
+        let next = words.get(index + 1).map_or(at + 2000., |next| next.1);
         let end = (at + spoken_ms(text))
-            .min(next.max(at + 1.0))
+            .min(next.max(at + 1.))
             .min(limit.unwrap_or(f64::INFINITY))
-            .max(at + 1.0);
-        out.push(json!({ "text": text, "start": at / 1000.0, "end": end / 1000.0, "speaker": format!("caption_turn_{turn}") }));
+            .max(at + 1.);
+        if at.is_finite() && end.is_finite() {
+            let mut word = Word::new(text, at / 1000., end / 1000.);
+            word.speaker = Some(format!("caption_turn_{turn}"));
+            out.push(word);
+        }
     }
-    Transcript::from_json(&json!({ "model": MODEL, "language": "en", "words": out }))
+    Some(Transcript {
+        model: MODEL.to_owned(),
+        language: Some("en".to_owned()),
+        words: out,
+        ..Default::default()
+    })
 }
 
 /// The best English track in `folder` (yt-dlp's `captions.<language>.json3`): the original word-timed one, then any
@@ -1352,6 +1345,29 @@ mod tests {
             session("http://a:b@proxy.example:1"),
             "http://a:b@proxy.example:1"
         );
+    }
+
+    #[test]
+    fn timestamps_use_the_next_strictly_later_cue_even_when_the_track_is_scrambled() {
+        let rows = json!([{"t":5},{"t":5},{},{"t":3},{"t":9},{"t":8},{"t":-1},{"t":10}]);
+        let pairs = |default| {
+            timed_rows(rows.as_array().unwrap(), "t", default)
+                .map(|(_, a, b)| (a, b))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pairs(Some(0.)),
+            vec![
+                (5., Some(9.)),
+                (5., Some(9.)),
+                (0., Some(3.)),
+                (3., Some(9.)),
+                (9., Some(10.)),
+                (8., Some(10.)),
+                (10., None)
+            ]
+        );
+        assert_eq!(pairs(None).len(), 6);
     }
 
     #[test]

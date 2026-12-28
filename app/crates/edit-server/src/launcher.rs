@@ -341,14 +341,17 @@ fn keep_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let failed = |error: std::io::Error| format!("{}: {error}", path.display());
     crate::files::ensure_parent(path).map_err(failed)?;
-    let next = PathBuf::from(format!("{}.{}.next", path.display(), std::process::id()));
-    std::fs::write(&next, bytes).map_err(failed)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o644));
-    }
-    std::fs::rename(&next, path).map_err(failed)
+    edit_engine::util::write_with(path, &mut std::fs::File::options(), |file| {
+        use std::io::Write;
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o644));
+        }
+        Ok(())
+    })
+    .map_err(failed)
 }
 
 #[cfg(test)]

@@ -125,9 +125,7 @@ async fn fetch_to(url: &str, out: &Path) -> Result<bool, String> {
     let out = out.to_path_buf();
     crate::blocking(move || -> std::io::Result<()> {
         crate::files::ensure_parent(&out)?;
-        let tmp = out.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &out)
+        crate::files::write_cache(&out, &bytes)
     })
     .await?
     .map_err(|error| error.to_string())?;

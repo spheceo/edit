@@ -419,7 +419,7 @@ pub fn media_cache(source: &Path) -> Option<PathBuf> {
 /// Writes `bytes` to `path` through a temporary file beside it, synced and
 /// renamed into place, so a reader sees the old file or the new one.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_with(path, |file| {
+    write_with(path, &mut std::fs::File::options(), |file| {
         file.write_all(bytes)?;
         file.sync_all()
     })
@@ -427,21 +427,23 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Regenerable cache data is still published whole, but need not survive a power cut.
 pub fn write_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_with(path, |file| file.write_all(bytes))
+    write_with(path, &mut std::fs::File::options(), |file| {
+        file.write_all(bytes)
+    })
 }
 
 /// A single writer owns its temporary file. A stale name after a restart, or another
 /// writer at the same destination, must never be removed or truncated on a failed open.
-fn create_sibling(path: &Path, mut id: u64) -> std::io::Result<(std::fs::File, TempFileGuard)> {
+fn create_sibling(
+    path: &Path,
+    mut id: u64,
+    options: &mut std::fs::OpenOptions,
+) -> std::io::Result<(std::fs::File, TempFileGuard)> {
     let mut retries = 31;
     loop {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(format!(".{}-{id}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
+        match options.write(true).create_new(true).open(&tmp) {
             Ok(file) => return Ok((file, TempFileGuard::new(tmp.into()))),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
                 retries -= 1;
@@ -453,11 +455,13 @@ fn create_sibling(path: &Path, mut id: u64) -> std::io::Result<(std::fs::File, T
 }
 
 /// The destination changes only after the last byte was written successfully.
-pub(crate) fn write_with(
+/// Supply creation permissions here when the file must be private before the first byte.
+pub fn write_with(
     path: &Path,
+    options: &mut std::fs::OpenOptions,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let (mut file, mut tmp) = create_sibling(path, next_file_id())?;
+    let (mut file, mut tmp) = create_sibling(path, next_file_id(), options)?;
     write(&mut file)?;
     drop(file);
     std::fs::rename(tmp.path(), path)?;
@@ -1161,11 +1165,11 @@ mod tests {
         let other = home.join(format!("state.{}-{}.tmp", std::process::id(), u64::MAX));
         std::fs::write(&other, b"not ours").unwrap();
         write_atomic(&dest, b"previous").unwrap();
-        let (file, guard) = create_sibling(&dest, u64::MAX).unwrap();
+        let (file, guard) = create_sibling(&dest, u64::MAX, &mut std::fs::File::options()).unwrap();
         assert_ne!(guard.path(), other);
         drop(file);
         drop(guard);
-        let failed = write_with(&dest, |file| {
+        let failed = write_with(&dest, &mut std::fs::File::options(), |file| {
             file.write_all(b"incomplete")?;
             Err(std::io::Error::other("out of space"))
         });

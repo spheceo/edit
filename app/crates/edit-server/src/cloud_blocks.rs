@@ -35,7 +35,7 @@ use sha1::{Digest, Sha1};
 use tokio::sync::oneshot;
 
 use crate::diag;
-use crate::files::{next_file_id, now_ms};
+use crate::files::now_ms;
 use crate::mp4_index::{self, Mp4Index, Parsed};
 
 pub const BLOCK: u64 = 2 * 1024 * 1024;
@@ -259,46 +259,11 @@ fn out_of_space(error: &std::io::Error) -> bool {
         || crate::export_bar::out_of_space(&error.to_string())
 }
 
-/// Writes a small file whole; false when the disk refused it.
-fn keep_small(path: &Path, text: &str) -> bool {
-    let tmp = PathBuf::from(format!(
-        "{}.{}-{}.tmp",
-        path.display(),
-        std::process::id(),
-        next_file_id()
-    ));
-    match std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
-        Ok(()) => true,
-        Err(_) => {
-            let _ = std::fs::remove_file(&tmp);
-            false
-        }
-    }
-}
-
 /// Writes a block's file whole (to the side, synced, then renamed); false when the disk refused it.
 fn keep_file(path: &Path, bytes: &[u8]) -> Result<bool, String> {
-    use std::io::Write;
-    let tmp = PathBuf::from(format!(
-        "{}.{}-{}.tmp",
-        path.display(),
-        std::process::id(),
-        next_file_id()
-    ));
-    let written = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    match written {
+    match crate::files::write_atomic(path, bytes) {
         Ok(()) => Ok(true),
         Err(error) => {
-            let _ = std::fs::remove_file(&tmp);
             if out_of_space(&error) || error.kind() == std::io::ErrorKind::NotFound {
                 Ok(false)
             } else {
@@ -947,7 +912,10 @@ impl Blocks {
                         "type": got.kind.as_deref().unwrap_or("video/mp4"),
                         "key": key_owned,
                     });
-                    keep_small(&folder.join("meta.json"), &meta.to_string());
+                    let _ = crate::files::write_cache(
+                        &folder.join("meta.json"),
+                        meta.to_string().as_bytes(),
+                    );
                 }
             }
             if !keepable {

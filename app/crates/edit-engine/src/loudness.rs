@@ -13,7 +13,7 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -624,11 +624,7 @@ fn write(file: &Path, blocks: &Blocks) -> Result<(), String> {
         bytes.extend_from_slice(&energy.to_le_bytes());
         bytes.extend_from_slice(&peak.to_le_bytes());
     }
-    let partial = file.with_extension("partial");
-    let mut out = std::fs::File::create(&partial).map_err(|error| error.to_string())?;
-    out.write_all(&bytes).map_err(|error| error.to_string())?;
-    drop(out);
-    std::fs::rename(&partial, file).map_err(|error| error.to_string())
+    crate::util::write_cache(file, &bytes).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

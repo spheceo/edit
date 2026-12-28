@@ -328,18 +328,15 @@ pub fn keep(
         );
         let file = dir.join(name_of(path, query));
         let before = std::fs::metadata(&file).map_or(0, |meta| meta.len());
-        let temp = dir.join(format!(
-            "{}.{}.{}.partial",
-            name_of(path, query),
-            std::process::id(),
-            crate::files::next_file_id()
-        ));
         let mut bytes = head.into_bytes();
         let head_len = u64::try_from(bytes.len()).unwrap_or(0);
         bytes.extend_from_slice(body);
-        std::fs::write(&temp, &bytes)?;
-        set_used(&temp, now);
-        std::fs::rename(&temp, &file)?;
+        edit_engine::util::write_with(&file, &mut std::fs::File::options(), |out| {
+            use std::io::Write;
+            out.write_all(&bytes)?;
+            let _ = out.set_modified(UNIX_EPOCH + Duration::from_millis(now));
+            Ok(())
+        })?;
         let total = {
             let mut sizes = tiles.sizes.lock();
             let size = sizes.entry(dir.to_path_buf()).or_insert(used);

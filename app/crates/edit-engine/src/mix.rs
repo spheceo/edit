@@ -1520,7 +1520,7 @@ fn save_measurement(path: &Path, value: &impl serde::Serialize) -> Result<(), St
 
 /// `samples` written to `path` whole, a little at a time (no second copy of a minute's mix in memory).
 fn write_samples(path: &Path, samples: &[f32]) -> Result<(), String> {
-    crate::util::write_with(path, |file| {
+    crate::util::write_with(path, &mut std::fs::File::options(), |file| {
         let mut out = BufWriter::with_capacity(1 << 20, file);
         for part in samples.chunks(RATE) {
             out.write_all(&f32_bytes(part))?;

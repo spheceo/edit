@@ -650,11 +650,7 @@ async fn logo_file(app: &App, picture: &DrivePicture) -> Result<PathBuf, String>
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     crate::files::ensure_parent(path).map_err(|error| error.to_string())?;
-    let mut partial = path.as_os_str().to_owned();
-    partial.push(".part");
-    let partial = PathBuf::from(partial);
-    std::fs::write(&partial, bytes).map_err(|error| error.to_string())?;
-    std::fs::rename(&partial, path).map_err(|error| error.to_string())
+    crate::files::write_cache(path, bytes).map_err(|error| error.to_string())
 }
 
 /// A mark's picture on this computer and what it's called, from Drive or Edit's cloud.

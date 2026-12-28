@@ -380,9 +380,8 @@ impl Manifest {
         };
         std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         let text = serde_json::to_string(&manifest).map_err(|error| error.to_string())?;
-        let temporary = dir.join(format!("{MANIFEST}.partial"));
-        std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
-        std::fs::rename(&temporary, dir.join(MANIFEST)).map_err(|error| error.to_string())
+        crate::util::write_cache(&dir.join(MANIFEST), text.as_bytes())
+            .map_err(|error| error.to_string())
     }
 
     /// Where chunk `key` sits in the file, if it's there.
@@ -505,9 +504,7 @@ pub fn write_plan(dir: &Path, chunks: &[Chunk], extension: &str) -> Result<(), S
             .collect::<Vec<_>>(),
     })
     .to_string();
-    let temporary = dir.join(format!("{PLAN}.partial"));
-    std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
-    std::fs::rename(&temporary, dir.join(PLAN)).map_err(|error| error.to_string())
+    crate::util::write_cache(&dir.join(PLAN), text.as_bytes()).map_err(|error| error.to_string())
 }
 
 /// A file being joined beside its render (growing.rs), for a review link to be made of as it's written
@@ -546,9 +543,8 @@ impl Joining<'_> {
             "chunks": chunks,
         })
         .to_string();
-        let temporary = dir.join(format!("{JOINING}.partial"));
-        std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
-        std::fs::rename(&temporary, dir.join(JOINING)).map_err(|error| error.to_string())
+        crate::util::write_cache(&dir.join(JOINING), text.as_bytes())
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -1280,7 +1276,7 @@ mod tests {
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
     const RENDER_SOURCE_SEEN: &str = "15e720886ae140ee";
-    const SOUND_SOURCE_SEEN: &str = "158965c8b1270aba";
+    const SOUND_SOURCE_SEEN: &str = "0acc051e1e83d530";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {

@@ -189,19 +189,15 @@ fn read_file_store(path: &Path) -> Map<String, Value> {
 
 /// Written beside and renamed over, readable only by this user.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     crate::files::ensure_parent(path)?;
-    let next = PathBuf::from(format!(
-        "{}.{}.next",
-        path.to_string_lossy(),
-        std::process::id()
-    ));
-    std::fs::write(&next, bytes)?;
+    let mut options = std::fs::File::options();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    std::fs::rename(&next, path)
+    edit_engine::util::write_with(path, &mut options, |file| file.write_all(bytes))
 }
 
 fn write_file_store(path: &Path, values: &Map<String, Value>) -> Result<(), String> {
@@ -518,6 +514,25 @@ mod tests {
     fn accounts_are_named_by_the_home() {
         assert_eq!(account(Path::new("/x")).len(), "home-".len() + 16);
         assert_ne!(account(Path::new("/x")), account(Path::new("/y")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_file_cannot_receive_another_sign_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("sign-in.json");
+        let leftover = home
+            .path()
+            .join(format!("sign-in.json.{}.next", std::process::id()));
+        std::fs::write(&leftover, b"busy").unwrap();
+        write_private(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&leftover).unwrap(), b"busy");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

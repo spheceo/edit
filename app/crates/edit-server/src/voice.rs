@@ -574,7 +574,6 @@ impl Voices {
 /// next line onto it. Paid until the take is in place.
 async fn speak(app: &App, body: &Value, path: &Path) -> Result<Option<String>, String> {
     let _paid = crate::paid::enter().await;
-    let partial = crate::transcribe::with_extension(path, "partial");
     let mut attempt = 0;
     let answer = loop {
         match app
@@ -610,17 +609,16 @@ async fn speak(app: &App, body: &Value, path: &Path) -> Result<Option<String>, S
     if answer.status != 200 {
         return Err(crate::relay::failure(answer.status, &answer.body, "voices"));
     }
-    let written =
-        std::fs::write(&partial, &answer.body).and_then(|()| std::fs::rename(&partial, path));
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error.to_string());
-    }
-    Ok(answer
+    let path = path.to_path_buf();
+    let request = answer
         .header("x-request-id")
         .map(str::trim)
         .filter(|request| !request.is_empty())
-        .map(str::to_owned))
+        .map(str::to_owned);
+    crate::blocking(move || crate::files::write_cache(&path, &answer.body))
+        .await?
+        .map_err(|error| error.to_string())?;
+    Ok(request)
 }
 
 /// Keeps `text` to what ElevenLabs takes in one line.
